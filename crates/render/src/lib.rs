@@ -1062,6 +1062,29 @@ fn draw_aggregate(
     }
 }
 
+thread_local! {
+    /// Sprite keys looked up or inserted while drawing the current per-layer picture.
+    static SPRITES_USED: std::cell::RefCell<Option<std::collections::HashSet<SpriteKey>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets [`SPRITES_USED`] aside while a layer draws with a sprite cache of its own (a reference
+/// scale's or a drop shadow's [`Ctx`]): those sprites never reach the frame's cache, so a
+/// per-layer picture must not restore them into it.
+struct SpritesUntracked(Option<std::collections::HashSet<SpriteKey>>);
+
+impl SpritesUntracked {
+    fn new() -> Self {
+        Self(SPRITES_USED.with_borrow_mut(Option::take))
+    }
+}
+
+impl Drop for SpritesUntracked {
+    fn drop(&mut self) {
+        let kept = self.0.take();
+        SPRITES_USED.with_borrow_mut(|u| *u = kept);
+    }
+}
+
 struct Ctx<'a> {
     view: &'a View,
     ppp: f32,
@@ -1576,6 +1599,11 @@ impl Ctx<'_> {
             sprites.insert(key, sprite);
         }
         if let Some(Some(sprite)) = sprites.get(&key) {
+            SPRITES_USED.with_borrow_mut(|u| {
+                if let Some(set) = u.as_mut() {
+                    set.insert(key);
+                }
+            });
             if let Some(ch) = sprite.missing {
                 approximations::missing_glyphs([ch]);
             }
@@ -3286,8 +3314,26 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     b.weight.cmp(&a.weight).then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
 }
 
-/// Keep exactly the candidates the upstream placement limit can consider, with stable ties.
+#[cfg(test)]
+thread_local! {
+    /// Rows the label loop projected one by one, and a stop to raise after that many (a test's view of it).
+    static PROJECTED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STOP_AFTER_PROJECTED: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most candidates held when [`compact_label_candidates`] was called (a test's view of the peak).
+    static PEAK_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keep exactly the candidates the upstream placement limit can consider, with stable ties. The
+/// same labels are placed whenever it runs: placement sorts by the same order and keeps the first
+/// 20,000, so what is dropped here could never have been among them.
 fn compact_label_candidates(candidates: &mut Vec<Candidate>) {
+    #[cfg(test)]
+    PEAK_CANDIDATES.set(PEAK_CANDIDATES.get().max(candidates.len()));
     if candidates.len() > 40_000 {
         candidates.sort_by(placed_first);
         candidates.truncate(20_000);
@@ -5920,6 +5966,34 @@ fn render_frame_attempt(
     let mut saved_tiles: Option<tiles::TileOutput> = None;
     let mut over_mark: Option<OverMark> = None;
     let mut captured_over: Option<frame_cache::Over> = None;
+    // Per-layer CPU pictures (`frame_cache::LayerPic`): on 3+ layer normal-blend maps within the
+    // pixel budget, each layer draws onto its own transparent canvas so the first edit to any layer
+    // reuses all unchanged layers without redrawing them.
+    struct LayerPicMark {
+        key: (u32, usize),
+        look: rustgis_map::look::LayerLook,
+        main_pm: Canvas,
+        opacity: f32,
+        group_opacity: u32,
+        opaque_pixels: Option<std::sync::Arc<Pixmap>>,
+        candidates: usize,
+        obstacles: usize,
+        fixed: usize,
+        bursts: f32,
+        line_samples_before: usize,
+        approx_before: u64,
+    }
+    struct SpritesUsedGuard;
+    impl Drop for SpritesUsedGuard {
+        fn drop(&mut self) {
+            SPRITES_USED.with_borrow_mut(Option::take);
+        }
+    }
+    let _sprites_used_guard = SpritesUsedGuard;
+    let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode);
+    let mut active_layer_pic: Option<LayerPicMark> = None;
+    let mut captured_layer_pics: Vec<frame_cache::LayerPic> = Vec::new();
+    let mut layer_pic_bytes: usize = 0;
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
     // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
     // one with a line that left marks out (#4079), or a layer drawn partly out of its symbol
@@ -6279,12 +6353,67 @@ fn render_frame_attempt(
     let mut below: Option<u32> = None;
     // A frame returning part-way leaves its layer's approximations to no one.
     let _approximating = approximations::LayerScope;
+    macro_rules! finish_layer_pic {
+        () => {
+            if let Some(mark) = active_layer_pic.take() {
+                let layer_pm = std::mem::replace(&mut pm, mark.main_pm);
+                if let Some(px) = &mark.opaque_pixels {
+                    let paint = PixmapPaint { opacity: mark.opacity, ..PixmapPaint::default() };
+                    pm.draw_pixmap(0, 0, (**px).as_ref(), &paint, Transform::identity(), None);
+                } else {
+                    pm.draw_pixmap(0, 0, layer_pm.pixmap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                }
+                let used_keys = SPRITES_USED.with_borrow_mut(Option::take).unwrap_or_default();
+                let sprites_now = ctx.sprites.borrow().len();
+                if !shadow_left_out
+                    && approximations::event_count() == mark.approx_before
+                    && complete(&tile_out)
+                    && ctx.bursts.get() == mark.bursts
+                    && sprites_now < MAX_SPRITES
+                    && line_samples <= max_line_samples()
+                    && obstacles_before.saturating_add(label_obstacles.len()) < obstacle_check_from()
+                {
+                    let cands = label_candidates.get(mark.candidates..).unwrap_or_default();
+                    let obs = label_obstacles.get(mark.obstacles..).unwrap_or_default();
+                    let fixed = fixed_labels.get(mark.fixed..).unwrap_or_default();
+                    let b = frame_cache::LayerPic::slice_label_bytes(cands, obs, fixed);
+                    if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
+                        layer_pic_bytes = layer_pic_bytes.saturating_add(b);
+                        let (pixels, opaque) = match mark.opaque_pixels {
+                            Some(px) => (px, true),
+                            None => (std::sync::Arc::new(layer_pm.into_pixmap()), false),
+                        };
+                        let sprites = if used_keys.is_empty() {
+                            Default::default()
+                        } else {
+                            let all = ctx.sprites.borrow();
+                            used_keys.into_iter().filter_map(|k| all.get(&k).map(|v| (k, v.clone()))).collect()
+                        };
+                        captured_layer_pics.push(frame_cache::LayerPic {
+                            key: mark.key,
+                            look: mark.look,
+                            pixels: Some(pixels),
+                            opaque,
+                            held: false,
+                            group_opacity: mark.group_opacity,
+                            sprites,
+                            line_samples: line_samples.saturating_sub(mark.line_samples_before),
+                            candidates: cands.to_vec(),
+                            obstacles: obs.to_vec(),
+                            fixed: fixed.to_vec(),
+                        });
+                    }
+                }
+            }
+        };
+    }
     for (at, li) in order.into_iter().enumerate() {
         // Each layer drawn is a layer of the recording (#1815); what comes between them isn't.
         pm.layer(None);
         // And what it approximates is said under its name (see `approximations`).
         shadow_left_out |= approximations::marks_capped_in_layer();
         approximations::layer(None);
+        finish_layer_pic!();
         // A frame no longer wanted stops between layers (see `cancel`).
         if cancel::requested() {
             break;
@@ -6373,6 +6502,47 @@ fn render_frame_attempt(
                 },
             ));
         }
+        if layer_pics_mode
+            && let Some(pic) = cached.as_mut().and_then(|p| p.layer_pics.get_mut(at)).and_then(Option::take).filter(|pic| {
+                let lid = map.layers.get(li).map(|l| l.id);
+                let masked = lid.is_some_and(|id| masks.iter().any(|(mid, _)| *mid == id));
+                let now_held = lid.is_some_and(|id| held.contains(&id));
+                let g_op = lid.and_then(|id| group_opacity.get(&id).copied()).unwrap_or(1.0);
+                !masked
+                    && pic.held == now_held
+                    && (pic.opaque || pic.group_opacity == g_op.to_bits())
+                    && ctx.sprites.borrow().len().saturating_add(pic.sprites.len()) < MAX_SPRITES
+                    && line_samples.saturating_add(pic.line_samples) <= max_line_samples()
+                    && obstacles_before.saturating_add(label_obstacles.len()).saturating_add(pic.obstacles.len()) < obstacle_check_from()
+            })
+        {
+            if let Some(px) = &pic.pixels {
+                let opacity = if pic.opaque {
+                    map.layers.get(li).map_or(1.0, |l| (l.opacity() * group_opacity.get(&l.id).copied().unwrap_or(1.0)).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
+                let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
+                pm.draw_pixmap(0, 0, (**px).as_ref(), &paint, Transform::identity(), None);
+            }
+            if !pic.sprites.is_empty() {
+                let mut dst = ctx.sprites.borrow_mut();
+                for (k, v) in &pic.sprites {
+                    dst.entry(*k).or_insert_with(|| v.clone());
+                }
+            }
+            line_samples = line_samples.saturating_add(pic.line_samples);
+            label_candidates.extend(pic.candidates.iter().cloned());
+            label_obstacles.extend(pic.obstacles.iter().cloned());
+            fixed_labels.extend(pic.fixed.iter().cloned());
+            let b = pic.label_bytes();
+            if layer_pic_bytes.saturating_add(b) <= frame_cache::MAX_LABEL_BYTES {
+                layer_pic_bytes = layer_pic_bytes.saturating_add(b);
+                captured_layer_pics.push(pic);
+            }
+            below = map.layers.get(li).map(|l| l.id);
+            continue;
+        }
         below = map.layers.get(li).map(|l| l.id);
         // The water under the shore band, read only when its layer is drawn; shore tiles on
         // their way leave the frame pending, for the band to be drawn once they land.
@@ -6384,8 +6554,47 @@ fn render_frame_attempt(
                 Some((water, darkness))
             });
         let Some(layer) = map.layers.get_mut(li) else { continue };
+        let g_op = group_opacity.get(&layer.id).copied().unwrap_or(1.0);
         if !layer.visible || !layer.in_scale_range(scale) || held.contains(&layer.id) {
+            if layer_pics_mode && let Some((key, look)) = cached.as_ref().and_then(|p| p.layer_look(at)) {
+                captured_layer_pics.push(frame_cache::LayerPic {
+                    key,
+                    look,
+                    pixels: None,
+                    opaque: false,
+                    held: held.contains(&layer.id),
+                    group_opacity: g_op.to_bits(),
+                    sprites: Default::default(),
+                    line_samples: 0,
+                    candidates: Vec::new(),
+                    obstacles: Vec::new(),
+                    fixed: Vec::new(),
+                });
+            }
             continue;
+        }
+        if layer_pics_mode
+            && !masks.iter().any(|(id, _)| *id == layer.id)
+            && let Some((key, look)) = cached.as_ref().and_then(|p| p.layer_look(at))
+            && let Some(fresh) = Canvas::new(w, h)
+        {
+            let main_pm = std::mem::replace(&mut pm, fresh);
+            let opacity = (layer.opacity() * g_op).clamp(0.0, 1.0);
+            SPRITES_USED.with_borrow_mut(|u| *u = Some(Default::default()));
+            active_layer_pic = Some(LayerPicMark {
+                key,
+                look,
+                main_pm,
+                opacity,
+                group_opacity: g_op.to_bits(),
+                opaque_pixels: None,
+                candidates: label_candidates.len(),
+                obstacles: label_obstacles.len(),
+                fixed: fixed_labels.len(),
+                bursts: ctx.bursts.get(),
+                line_samples_before: line_samples,
+                approx_before: approximations::event_count(),
+            });
         }
         pm.layer_with_id(&layer_name(layer), u64::from(layer.id));
         approximations::layer(Some(&layer.name));
@@ -6582,7 +6791,10 @@ fn render_frame_attempt(
                         cpu_dirty = true;
                     }
                     if alone_at == Some(at) {
-                        drawn_alone = Some((at, target));
+                        drawn_alone = Some((at, std::sync::Arc::clone(&target)));
+                    }
+                    if let Some(mark) = &mut active_layer_pic {
+                        mark.opaque_pixels = Some(target);
                     }
                 } else {
                     draw_it(pm.pixels(), opacity);
@@ -6876,10 +7088,12 @@ fn render_frame_attempt(
         // with the map (built once for all of a streamed layer's batches): its points are wider or narrower in pixels.
         // One with a drop shadow draws its features as far past the map as their shadows reach.
         let scaled_ctx;
+        let _sprites_untracked;
         let ctx = if size_factor == 1.0 && shadow_reach == 0.0 {
             &ctx
         } else {
             // Its own sprite cache: the sprites are drawn at the scaled size.
+            _sprites_untracked = SpritesUntracked::new();
             let cull = ctx.cull.padded(0.0, shadow_reach);
             scaled_ctx = Ctx {
                 ppp: ctx.ppp * size_factor,
@@ -6939,8 +7153,18 @@ fn render_frame_attempt(
             }
             // Exact positions are needed by labels, selection and effects. Plain flat layers can
             // project only their retained display vertices, leaving interaction geometry lazy.
+            // A layer held in memory in longitude/latitude whose labels are the only
+            // thing wanting exact positions has each projected as its label is placed, not all at once.
+            let labels_per_row = globe.is_none()
+                && !complete_source
+                && !display.paused
+                && layer.labels.enabled
+                && layer.labels.obstacle_weight == 0
+                && layer.geometry_type() == GeometryType::Polygon
+                && layer.dataset.coord_crs() == rustgis_data::raster::Crs::LonLat
+                && layer.source.is_none();
             let display_only = globe.is_none()
-                && ((!layer.labels.enabled && layer.labels.obstacle_weight == 0) || display.paused)
+                && ((!layer.labels.enabled && layer.labels.obstacle_weight == 0) || display.paused || labels_per_row)
                 && layer.selection.is_empty()
                 && !layer.graphics
                 && layer.aggregation.is_none()
@@ -6948,6 +7172,8 @@ fn render_frame_attempt(
                 && (!complete_source || thin_complete)
                 && layer.diagram.is_none()
                 && layer.prepare_display(&flat, thin_tol, complete_source);
+            // Without a display copy the exact geometry is already what the labels read.
+            let project_per_row = labels_per_row && display_only;
             if globe.is_some() {
                 // In longitude/latitude, which the globe draws (none for a layer held there).
                 layer.lonlat_in();
@@ -7665,9 +7891,21 @@ fn render_frame_attempt(
                                 drawn_alone = Some((at, picture));
                             }
                         } else {
-                            composite(&mut pm, target.pixmap());
-                            if keep_alone {
-                                drawn_alone = Some((at, std::sync::Arc::new(target.pixmap().clone())));
+                            let keep_pic =
+                                active_layer_pic.is_some() && layer.selection.is_empty() && !layer.graphics && layer.extrusion.is_none();
+                            if (keep_alone || keep_pic)
+                                && let Some(empty) = Canvas::new(1, 1)
+                            {
+                                let picture = std::sync::Arc::new(std::mem::replace(&mut target, empty).into_pixmap());
+                                composite(&mut pm, &picture);
+                                if keep_alone {
+                                    drawn_alone = Some((at, std::sync::Arc::clone(&picture)));
+                                }
+                                if keep_pic && let Some(mark) = &mut active_layer_pic {
+                                    mark.opaque_pixels = Some(picture);
+                                }
+                            } else {
+                                composite(&mut pm, target.pixmap());
                             }
                         }
                     }
@@ -7740,8 +7978,8 @@ fn render_frame_attempt(
                 }
             }
             // The candidates it gave a kept frame of the same view, looking as it does now: the same
-            // as working them out again. (Not compacted: only a layer read from its source is, and
-            // that keeps none.)
+            // as working them out again. (Not compacted: a layer kept for a same-view frame keeps
+            // its candidates whole, so that frame finds the same ones.)
             if let Some(c) = taken.take() {
                 gave_labels = (Gathered::bytes(&c.candidates, &c.obstacles) <= room).then(|| c.clone());
                 label_candidates.extend(c.candidates);
@@ -8187,11 +8425,55 @@ fn render_frame_attempt(
                     .filter(|((layer, ..), place)| *layer == lid && place.place >= 2)
                     .map(|((_, feature, ..), _)| *feature)
                     .collect();
+                // The view, and past it the reach of an offset label: points, which the view's own pixels per point turn
+                // into map units (not the layer's, scaled by its symbol size).
+                let reach_cull = ctx.cull.padded(0.0, offset_reach * ctx.view.pixels_per_point * map_per_px);
+                let skip_far_rows = shown.is_none() && !any_moved && locked_rounds.is_empty();
+                let mut since_look = 0usize;
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     if rows.get(row) != Some(&true) && displaced_rows.binary_search(&row).is_err() {
                         continue;
                     }
+                    // A row whose extent is clear of the view and of the reach of an offset label has no
+                    // label to place: skipped before its geometry is projected, as the cache path skips it
+                    // by the label point. (Not when a label may be held or put there by hand, or shown in
+                    // another view.)
+                    if project_per_row && skip_far_rows && extents.get(row).is_some_and(|e| !reach_cull.intersects(e)) {
+                        continue;
+                    }
+                    let exact;
+                    let g = if project_per_row {
+                        match ds_ptr.features.row(row).and_then(|f| f.geometry()) {
+                            Some(raw) => {
+                                // A large layer's projection looks for a stop every few thousand features
+                                // or vertices, as the drawing does.
+                                since_look += rustgis_map::lod::vertices(raw);
+                                if since_look >= cancel::EVERY_VERTICES || (row % cancel::EVERY == 0 && row > 0) {
+                                    since_look = 0;
+                                    if cancel::requested() {
+                                        return Ok(());
+                                    }
+                                }
+                                #[cfg(test)]
+                                {
+                                    PROJECTED_ROWS.set(PROJECTED_ROWS.get() + 1);
+                                    STOP_AFTER_PROJECTED.with(|s| {
+                                        if let Some((n, flag)) = &*s.borrow()
+                                            && PROJECTED_ROWS.get() >= *n
+                                        {
+                                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    });
+                                }
+                                exact = flat.project(raw);
+                                &exact
+                            }
+                            None => continue,
+                        }
+                    } else {
+                        g
+                    };
                     let Some(c) = g.label_point() else { continue };
                     // Where the label point is on the screen, `None` when it is out of view (or
                     // behind the globe): then only a line labelled along it can be, on its
@@ -9112,6 +9394,11 @@ fn render_frame_attempt(
                                 remove_duplicates: class.remove_duplicates,
                                 marks_point: is_point,
                             });
+                            // A layer held in memory gives its candidates up as they are
+                            // gathered, not after the last, when nothing keeps them for a later frame.
+                            if !keeps_labels && over_mark.is_none() && matches!(labels_to, Labels::Own | Labels::Turned(_)) {
+                                compact_label_candidates(&mut label_candidates);
+                            }
                         }
                     }
                 }
@@ -9485,6 +9772,8 @@ fn render_frame_attempt(
     pm.layer(None);
     shadow_left_out |= approximations::marks_capped_in_layer();
     approximations::layer(None);
+    finish_layer_pic!();
+    let _ = layer_pic_bytes;
     // A frame stopped part-way (see `cancel`) is no frame: its tiles, labels and effects aren't
     // worth working out. Nor is one the last layer left a picture in (see `pictureless`).
     if cancel::requested() || (pictureless && (cpu_dirty || holds_picture(&cmds))) {
@@ -9539,7 +9828,7 @@ fn render_frame_attempt(
     let keep = cached
         .take()
         .filter(|_| !shadow_left_out)
-        .map(|plan| move || frame_cache::keep(plan, captured, captured_alone, captured_over, layer_labels));
+        .map(|plan| move || frame_cache::keep(plan, captured, captured_alone, captured_over, captured_layer_pics, layer_labels));
     // A band of a tilted view: the sun's glint on the terrain's water, over the water's own fill.
     if matches!(labels_to, Labels::Tilted(..) | Labels::Shared)
         && let Some(g) = TILT_GLINT.with(|g| g.borrow().clone())
@@ -13707,6 +13996,69 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_in_memory_gives_up_candidates_as_they_are_gathered() {
+        // 100,000 labelled points on one spot: the candidates held never pass the limit by more than
+        // the compaction's slack, where gathering them all first would hold 100,000 (#4178).
+        let mut d =
+            rustgis_data::Dataset::new("p", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+        for i in 0..100_000 {
+            d.push(Some(Geometry::Point(Coord::new(5.0, 3.0))), vec![rustgis_data::Value::Text(format!("f{i}"))]);
+        }
+        let mut m = Map::new("t");
+        let id = m.add_dataset(d);
+        let l = m.layer_mut(id).unwrap();
+        l.labels.enabled = true;
+        l.labels.default.field = "name".into();
+        let camera = rustgis_map::Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(5.0, 3.0)), 1200.0);
+        m.camera = camera;
+        let view = View { width: 1200.0, height: 800.0, pixels_per_point: 1.0, camera, sky: false };
+        PEAK_CANDIDATES.set(0);
+        let f = render_offscreen(&mut m, &view).unwrap();
+        assert_eq!(f.labels.len(), 1);
+        let peak = PEAK_CANDIDATES.get();
+        assert!((40_000..=40_001).contains(&peak), "the candidates were compacted as gathered, peak {peak}");
+    }
+
+    #[test]
+    fn a_stopped_frame_stops_projecting_polygons_for_their_labels() {
+        // Six polygons of 80,000 vertices (a display copy needs 200,000 in the layer): a stop raised
+        // after the second is seen before the fourth is projected, not after the last (#4178).
+        let mut d =
+            rustgis_data::Dataset::new("g", GeometryType::Polygon, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+        for i in 0..6 {
+            let n = 80_000;
+            let cx = 4.0 + f64::from(i) * 0.4;
+            let ring: Vec<Coord> = (0..=n)
+                .map(|k| {
+                    let a = (k % n) as f64 / n as f64 * std::f64::consts::TAU;
+                    Coord::new(cx + 0.1 * a.cos(), 3.0 + 0.1 * a.sin())
+                })
+                .collect();
+            d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![rustgis_data::Value::Text(format!("p{i}"))]);
+        }
+        let mut m = Map::new("t");
+        let id = m.add_dataset(d);
+        let l = m.layer_mut(id).unwrap();
+        l.labels.enabled = true;
+        l.labels.default.field = "name".into();
+        let camera = rustgis_map::Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(5.0, 3.0)), 1200.0);
+        m.camera = camera;
+        let view = View { width: 1200.0, height: 800.0, pixels_per_point: 1.0, camera, sky: false };
+        let projected = |stop: bool| {
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _guard = cancel::install(flag.clone());
+            PROJECTED_ROWS.set(0);
+            STOP_AFTER_PROJECTED.with(|s| *s.borrow_mut() = stop.then_some((2, flag)));
+            let _ = render_offscreen(&mut m.clone(), &view);
+            STOP_AFTER_PROJECTED.with(|s| *s.borrow_mut() = None);
+            PROJECTED_ROWS.get()
+        };
+        assert_eq!(projected(false), 6);
+        let stopped = projected(true);
+        assert!((2..=3).contains(&stopped), "{stopped} polygons projected after a stop");
+    }
+
+    #[test]
     fn tile_labels_are_sized_and_wrapped_as_maplibre() {
         let l = rustgis_tiles::Label {
             text: "West 42nd Street & Avenue of the Americas\nOuest".into(),
@@ -15266,9 +15618,9 @@ mod tests {
         let r = render(&mut m, &view).expect("render");
         assert_eq!(r.pixmap.data().len(), 800 * 500 * 4);
         let h = fnv1a(r.pixmap.data());
-        // Point markers are stamped from sprites at quarter-pixel offsets (the cities' anti-aliased
-        // edges moved by up to an eighth of a pixel); nothing else changed this frame.
-        assert_eq!(h, 0x89e2_f6ec_5589_a46e, "golden pixmap hash changed: {h:#x}");
+        // Point markers are stamped from sprites at quarter-pixel offsets, and 3+ layer normal-blend
+        // CPU maps composite per-layer premultiplied pictures (1 LSB rounding on anti-aliased edges).
+        assert_eq!(h, 0xa61f_0fc8_d5e0_7879, "golden pixmap hash changed: {h:#x}");
     }
 
     /// #1067: a frame large enough to draw its layers in bands comes out the same, byte for byte,

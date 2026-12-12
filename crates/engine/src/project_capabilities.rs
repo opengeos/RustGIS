@@ -299,11 +299,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
                 commands_capabilities(lines, depth, reads)
             })
             .unwrap_or_default(),
-        Opened::Styles => crate::project::check_format(text, "style file")
-            .ok()
-            .and_then(|()| serde_json::from_str::<Vec<super::StyleItem>>(text).ok())
-            .map(|styles| style_capabilities(&styles))
-            .unwrap_or_default(),
+        Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
         Opened::LayerFile => {
             crate::project::check_format(text, "layer file").ok().and_then(|()| layer_text_requires(text)).unwrap_or_default()
         }
@@ -3158,7 +3154,7 @@ fn project_needs_wkt(project: &Project) -> bool {
             crs.is_some_and(rustgis_data::raster::Crs::needs_wkt)
         })
         || tables.iter().any(|t| {
-            let super::Table { id: _, dataset, instance_id: _ } = t;
+            let super::Table { id: _, dataset, instance_id: _, selection: _ } = t;
             dataset.needs_wkt()
         })
         || maps.iter().any(Map::needs_wkt)
@@ -3292,6 +3288,44 @@ pub(crate) fn layer_file_bytes(layer: &Layer) -> Result<Vec<u8>, String> {
 /// project, for the file `out` describes.
 pub(crate) fn layer_file_within(layer: &Layer, out: Output<'_>) -> Result<Vec<u8>, String> {
     out.json(&Item { format: FORMAT, requires: layer_file_requires(layer), value: layer })
+}
+
+/// A style file: the bare list of styles, as style files have always been written, or, when a
+/// style uses something an older reader would apply it without ([`style_capabilities`]), that
+/// list under `styles` with a header, `format` and `requires`. A release that checks a style
+/// file's header refuses one requiring what it doesn't know, naming it; an older one refuses it as
+/// not a list. Either way none applies the styles without what they use.
+pub(crate) fn style_file_within(styles: &[super::StyleItem], out: Output<'_>) -> Result<Vec<u8>, String> {
+    let requires = style_capabilities(styles);
+    if requires.is_empty() {
+        return out.json(&styles);
+    }
+    #[derive(Serialize)]
+    struct StyleFile<'a> {
+        format: u32,
+        requires: Vec<&'static str>,
+        styles: &'a [super::StyleItem],
+    }
+    out.json(&StyleFile { format: FORMAT, requires, styles })
+}
+
+/// The styles of the style file in `text`, a bare list or one under `styles` with a header
+/// ([`style_file_within`]), once its header is checked ([`crate::project::check_format`]). An
+/// object without `format` isn't one: only the list is a style file without a header.
+pub(crate) fn style_file_items(text: &str) -> Result<Vec<super::StyleItem>, String> {
+    crate::project::check_format(text, "style file")?;
+    let not_one = |e: serde_json::Error| format!("not a RustGIS style file: {e}");
+    if text.trim_start().starts_with('[') {
+        return serde_json::from_str(text).map_err(not_one);
+    }
+    #[derive(Deserialize)]
+    struct StyleFile {
+        // Required; its value is checked by `check_format`.
+        #[serde(rename = "format")]
+        _format: serde::de::IgnoredAny,
+        styles: Vec<super::StyleItem>,
+    }
+    serde_json::from_str::<StyleFile>(text).map(|file| file.styles).map_err(not_one)
 }
 
 /// What a layer file's header requires for `layer`.
@@ -4874,6 +4908,41 @@ mod tests {
         assert!(needs(json!({"text": sorted})).is_empty());
     }
 
+    /// A style file stays the bare list while its styles use nothing an older reader would apply
+    /// them without. One keeping a class order gets a header requiring it: `style.add` reads its
+    /// styles back, a saved step adding it requires the same, a reader that doesn't know the
+    /// capability refuses it naming it, and one reading only the list refuses it too.
+    #[test]
+    fn a_style_file_has_a_header_only_when_its_styles_require_something() {
+        let ordered: Vec<crate::project::StyleItem> = serde_json::from_str(&kept_order_style()).unwrap();
+        let text = String::from_utf8(style_file_within(&ordered, Output::UNLIMITED).unwrap()).unwrap();
+        let file: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["format"], FORMAT);
+        assert_eq!(file["requires"], json!(["unique-keep-order"]));
+        assert_eq!(style_file_items(&text).unwrap(), ordered);
+        let needs = |text: &str| model_capabilities(&[ModelStep { tool: "style.add".into(), params: json!({"text": text}) }], None);
+        assert_eq!(needs(&text), ["unique-keep-order"]);
+        let future = text.replace("\"unique-keep-order\"", "\"from-the-future\"");
+        let refused = style_file_items(&future).unwrap_err();
+        assert!(refused.contains("can't read") && refused.contains("from-the-future"), "{refused}");
+        assert!(serde_json::from_str::<Vec<crate::project::StyleItem>>(&text).is_err());
+
+        let sorted: Vec<crate::project::StyleItem> =
+            serde_json::from_str(&kept_order_style().replace("\"keep_order\":true", "\"keep_order\":false")).unwrap();
+        let bare = String::from_utf8(style_file_within(&sorted, Output::UNLIMITED).unwrap()).unwrap();
+        assert!(bare.starts_with('['), "{bare}");
+        assert_eq!(style_file_items(&bare).unwrap(), sorted);
+        assert!(style_file_items(r#"{"format": 2}"#).unwrap_err().starts_with("not a RustGIS style file"));
+        assert!(style_file_items(r#"{"styles": []}"#).unwrap_err().starts_with("not a RustGIS style file"));
+
+        // And Add Style takes the header form, as the list.
+        let mut s = crate::Session::new(Project::default());
+        assert_eq!(s.run("style.add", &json!({"text": text})).unwrap()["added"], 1);
+        assert_eq!(s.project.styles, ordered);
+        let refused = s.run("style.add", &json!({"text": future})).unwrap_err();
+        assert!(refused.contains("from-the-future"), "{refused}");
+    }
+
     /// A key hidden behind a `\u` escape is still found: the text pre-filter parses text that
     /// holds one. A Windows path's escaped backslashes and an escaped quote don't send it to a
     /// parse (#3385 review).
@@ -5185,7 +5254,9 @@ mod tests {
         // A notebook cell is cut at `MAX_SOURCE` on load: the task and history containers cover the oversized graphs.
         all(nodes_with_last(MAX_NODES, h3()), Some(json!(["dggs-system"])), "as many nodes as a run takes, the last one needing it");
         all(nodes_with_last(MAX_NODES + 1, h3()), None, "one more is refused");
-        all(nodes_with_last(100_000, h3()), None, "far more is refused");
+        // Ten times as many: each is saved and read whole in four containers, so a hundred thousand
+        // took most of the time.
+        all(nodes_with_last(10 * MAX_NODES, h3()), None, "far more is refused");
         let mut edges = nodes_with_last(2, h3());
         edges["graph"]["edges"] = json!(vec![json!({"from": "j", "to": "h", "toPort": "input"}); MAX_EDGES + 1]);
         all(edges, None, "more connections than a run takes");

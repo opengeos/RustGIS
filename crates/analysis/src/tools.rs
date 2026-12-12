@@ -1602,9 +1602,18 @@ fn selected_rows(sel: &[usize], len: usize) -> impl Iterator<Item = usize> + '_ 
     sel.iter().copied().filter(move |r| *r < len).chain(all)
 }
 
+/// The selection of the input `k` names: a layer's or table's by name, or a standalone table's by the id a
+/// number gives (which [`input`] reads the table by).
+fn selection_of<'a>(inp: &'a dyn Inputs, p: &Json, k: &str) -> &'a [usize] {
+    match p.get(k).filter(|v| v.is_number()).and_then(Json::as_u64).and_then(|id| u32::try_from(id).ok()) {
+        Some(id) => inp.table_selection(id),
+        None => inp.selection(s(p, k)),
+    }
+}
+
 /// Selected rows, or all rows when nothing is selected.
 fn rows(inp: &dyn Inputs, p: &Json, k: &str, ds: &Dataset) -> Vec<usize> {
-    selected_rows(inp.selection(s(p, k)), ds.features.len()).collect()
+    selected_rows(selection_of(inp, p, k), ds.features.len()).collect()
 }
 
 /// The features [`rows`] lists, walked in place: nothing is allocated, so a tool can count what
@@ -1641,7 +1650,7 @@ fn vector_to_pmtiles(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let output = s(p, "output").trim();
     let default_name = ds.name.rsplit(['/', '\\']).find(|name| !name.is_empty()).unwrap_or("output");
     let file_name = if output.is_empty() { format!("{default_name}.pmtiles") } else { output.to_string() };
-    let selected = inp.selection(s(p, "input"));
+    let selected = selection_of(inp, p, "input");
     let (bytes, messages) = inp.vector_to_pmtiles(ds, selected, min_zoom, max_zoom, source_layer, &file_name)?;
     Ok(ToolResult { losses: Vec::new(), output: Output::File { file_name, bytes }, messages })
 }
@@ -4868,7 +4877,7 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
         out.fields.push(field);
     }
     let (kept, width) = (ds.fields.len(), out.fields.len());
-    let sel = inp.selection(s(p, "input"));
+    let sel = selection_of(inp, p, "input");
     let feats = || selected_features(sel, ds);
     // Counted first, so the points are allocated once at their final size: growing the list would
     // copy it and briefly hold it twice. In the browser, whose memory has a ceiling, the points'
@@ -5263,7 +5272,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         out.fields.push(field);
     }
     let (kept, width) = (ds.fields.len(), out.fields.len());
-    let sel = inp.selection(s(p, "input"));
+    let sel = selection_of(inp, p, "input");
     let feats = || selected_features(sel, ds);
     // Counted first from each line's length bound, so the points are allocated once, and their
     // memory checked before anything is built; the bound counts about 0.5 % more
@@ -7283,7 +7292,9 @@ fn merc_extent(g: &impl geo::CoordsIter<Scalar = f64>) -> Extent {
 /// ([`crate::convert::plane`]), where the test runs: the analysis plane, which goes on past 85.05° to
 /// the poles (#1033), or a projected layer's own coordinates. The statistics
 /// asked for, of the point layer's fields, are over the same points, as `<STAT>_<field>` after
-/// `point_count`.
+/// `point_count`. A feature of the point layer with no geometry, or a line or polygon (one read
+/// from a file of mixed geometries), is left out, with its values, and the loss says how many
+/// (#4224).
 fn count_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     count_points_on(inp, p, None)
 }
@@ -7299,7 +7310,22 @@ const POINT_BATCH: usize = if cfg!(test) { 256 } else { 65_536 };
 /// Cancel is looked at, and progress counted, between points.
 fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let polys = input(inp, p, "polygons")?;
+    // A layer with no geometry at all (an empty file, or one of null geometries) is typed `None`:
+    // taken on either side, as before, its rows meet nothing, and a point row's loss is said below.
+    if !matches!(polys.geometry_type, GeometryType::Polygon | GeometryType::None) {
+        return Err(format!("'{}' is not a polygon layer", polys.name));
+    }
     let pts = input(inp, p, "points")?;
+    // A line or polygon feature would be counted, and its whole value summed, in every zone it
+    // meets: a layer of them is refused, and one in a point layer is left out below.
+    if !matches!(pts.geometry_type, GeometryType::Point | GeometryType::None) {
+        let shared = if pts.geometry_type == GeometryType::Polygon {
+            "; Tabulate Intersection shares numeric fields' sums out to the zones by area"
+        } else {
+            ""
+        };
+        return Err(format!("'{}' is not a point layer: Summarize Within counts points{shared}", pts.name));
+    }
     let (requests, separator) = summary_requests(pts, p)?;
     let mut out = polys.clone();
     out.name = out_name(p, format!("{}_Summarize", polys.name));
@@ -7319,6 +7345,9 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             Some((row, mp, ext, poles(&g.extent())))
         })
         .collect();
+    // Zones with no geometry, or a point or line (a polygon layer read from a file of mixed
+    // geometries): kept, with 0, and said, as the overlays say a zone that covers nothing.
+    let no_polygon = out.features.len() - zones.len();
     let index = ExtentIndex::new(zones.iter().map(|(_, _, ext, _)| *ext));
     let at_poles = AtPoles::new(zones.iter().map(|(.., at)| *at));
     let mut counts = vec![0i64; out.features.len()];
@@ -7332,16 +7361,18 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     // grid), so that scratch bounds the threads too.
     let cand_bytes = zones.len().saturating_mul(std::mem::size_of::<usize>());
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(point_rows.len(), PARALLEL_FEATURES, cand_bytes));
+    // Line and polygon features of a point layer (one read from a file of mixed geometries): left
+    // out, each meeting no polygon, and counted as the batches are taken.
+    let mut not_points = 0usize;
     for batch in point_rows.chunks(POINT_BATCH) {
         // Each point's polygons, by their place in `zones`, in the order the index gives them.
         let met_by = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| {
-            let Some(g) = pts.features.geometry(r) else { return Ok::<_, String>(Vec::new()) };
+            let Some(g) = pts.features.geometry(r).filter(|g| is_points(g)) else { return Ok::<_, String>(Vec::new()) };
             let pg = to_geo(g);
             let ext = merc_extent(&pg);
             index.candidates_into(&ext, cand_buf);
-            // A point at a pole touches a polygon reaching it, at whatever longitude (a line or
-            // polygon passed as points, meeting one only there, has no part in it).
-            let at = if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) { poles(&g.extent()) } else { (false, false) };
+            // A point at a pole touches a polygon reaching it, at whatever longitude.
+            let at = poles(&g.extent());
             at_poles.add_to(at, cand_buf);
             // Grown fallibly, one match at a time: a point in very many overlapping polygons is an
             // error, as the polygons' lists of points below are, not an abort, and the list holds
@@ -7359,6 +7390,7 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             Ok(met)
         })?;
         for (&r, met_zones) in batch.iter().zip(met_by) {
+            not_points += usize::from(!pts.features.geometry(r).is_some_and(is_points));
             let mut met = false;
             for zi in met_zones {
                 let Some((row, ..)) = zones.get(zi) else { continue };
@@ -7402,9 +7434,29 @@ fn count_points_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         }
     }
     let mut messages = vec![format!("Summarize Within: {total} points counted")];
-    let (said, losses) = rounded_notice(&rounded, out.fields.get(first..).unwrap_or_default());
+    if no_polygon > 0 {
+        messages.push(format!(
+            "Summarize Within: {no_polygon} feature(s) of '{}' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon",
+            polys.name
+        ));
+    }
+    let (said, mut losses) = rounded_notice(&rounded, out.fields.get(first..).unwrap_or_default());
     messages.extend(said);
+    if not_points > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedFeature,
+            text: format!(
+                "Summarize Within: {not_points} feature(s) of '{}' left out, with their values: no geometry, or a line or polygon rather than a point",
+                pts.name
+            ),
+        });
+    }
     Ok(ToolResult { losses, output: Output::Layer(out), messages })
+}
+
+/// Whether a feature of Summarize Within's point layer is a point, or several (a multipoint).
+fn is_points(g: &Geometry) -> bool {
+    matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_))
 }
 
 /// A lon/lat line or ring as a `geo` line string, in degrees.
@@ -10272,7 +10324,7 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 
     let mut messages = Vec::new();
 
-    let target_sel = inp.selection(s(p, "target"));
+    let target_sel = selection_of(inp, p, "target");
     let target_subset = SelectedSubset::from_selection(target, target_sel)?;
     if !target_sel.is_empty() {
         if target_subset.is_empty() {
@@ -10291,7 +10343,7 @@ fn join_field_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
     }
 
-    let source_sel = inp.selection(s(p, "joinTable"));
+    let source_sel = selection_of(inp, p, "joinTable");
     let source_subset = SelectedSubset::from_selection(source, source_sel)?;
     if !source_sel.is_empty() {
         if source_subset.is_empty() {
@@ -13315,35 +13367,37 @@ mod tests {
         Geodesic.distance(Point::new(a.x, a.y), Point::new(b.x, b.y))
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every `step` metres along it.
-    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
-    /// whose distances are within 0.6% of the sphere's.
+    /// Points every `step` metres along a line, for [`km_to_every`]: taken once for all the
+    /// vertices measured from it.
     #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
-    fn km_to_every(c: Coord, line: &[Coord], step: f64) -> f64 {
-        let samples: Vec<(Coord, f64)> = line
-            .windows(2)
+    fn samples_every(line: &[Coord], step: f64) -> Vec<Coord> {
+        line.windows(2)
             .flat_map(|w| {
                 let n = (rustgis_geom::haversine_m(w[0], w[1]) / step).ceil().max(1.0) as usize;
                 (0..=n).map(move |i| rustgis_geom::geodesic_interpolate(w[0], w[1], i as f64 / n as f64))
             })
-            .map(|p| (p, rustgis_geom::haversine_m(c, p)))
-            .collect();
-        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
+            .collect()
     }
 
-    /// The distance on WGS 84 (km) from `c` to a line, sampled every 500 m along it.
-    fn km_to(c: Coord, line: &[Coord]) -> f64 {
-        km_to_every(c, line, 500.0)
+    /// The distance on WGS 84 (km) from `c` to a line, by its `samples` ([`samples_every`]).
+    /// Only the samples within 1.2% of the nearest on the sphere are measured on the ellipsoid,
+    /// whose distances are within 0.6% of the sphere's.
+    #[expect(clippy::disallowed_methods, reason = "tests sample on the sphere and measure the nearest samples on the ellipsoid")]
+    fn km_to_every(c: Coord, samples: &[Coord]) -> f64 {
+        let samples: Vec<(Coord, f64)> = samples.iter().map(|p| (*p, rustgis_geom::haversine_m(c, *p))).collect();
+        let nearest = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
+        samples.iter().filter(|(_, d)| *d <= nearest * 1.012 + 1.0).map(|(p, _)| on_wgs84_m(c, *p) / 1000.0).fold(f64::INFINITY, f64::min)
     }
 
     /// Every vertex of every ring is `km` from `line`, within 0.2%. Where the arcs of two pieces
     /// cross, the vertex sits inside both circles by up to their chord's sag (0.5% with `geo`'s
     /// 0.2 rad steps), as anywhere between a planar buffer's vertices.
     fn all_at(polys: &[Vec<Vec<Coord>>], line: &[Coord], km: f64) {
+        // Sampled every 500 m along the line.
+        let samples = samples_every(line, 500.0);
         // A cap closed along a pole has corners on the pole, which aren't on the buffer's edge.
         for c in polys.iter().flatten().flatten().filter(|c| c.y.abs() < 90.0) {
-            let d = km_to(*c, line);
+            let d = km_to_every(*c, &samples);
             assert!(d < km * 1.002 && d > km * 0.994, "{c:?} is {d:.2} km away, not {km} km");
         }
     }
@@ -13362,9 +13416,10 @@ mod tests {
         let a = Coord::new(10.5, 46.5);
         for azimuth in [90.0, 0.0, 45.0] {
             let line = [a, rustgis_geom::geodesic_destination(a, azimuth, 2_000.0)];
+            // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
+            let samples = samples_every(&line, 0.5);
             for c in buffered(Geometry::Line(vec![line.to_vec()]), 1.0).iter().flatten().flatten() {
-                // Sampled every 0.5 m along the line, the nearest sample is at most 0.03 mm further.
-                let d = km_to_every(*c, &line, 0.5) * 1000.0;
+                let d = km_to_every(*c, &samples) * 1000.0;
                 assert!((d - 1_000.0).abs() < 1e-3, "{azimuth}: {c:?} is {d} m away");
             }
         }
@@ -15781,6 +15836,144 @@ mod tests {
             .map(|f| (f.attrs[0].as_f64().unwrap(), if let Value::Text(t) = &f.attrs[1] { t.as_str() } else { "" }))
             .collect();
         assert_eq!(rows, [(1.0, "a"), (2.0, "a"), (2.0, "a")]);
+    }
+
+    /// Summarize Within refuses zones that aren't polygons and summary features that aren't points
+    /// (#4224): a polygon or line was counted as a point, its whole value summed in every zone it
+    /// met, and points as zones gave none counted, each without a word.
+    #[test]
+    fn count_points_refuses_layers_of_another_kind() {
+        let square = |x: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x, 0.0),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x, 1.0),
+                Coord::new(x, 0.0),
+            ]]])
+        };
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(square(0.0)), vec![]);
+        zones.push(Some(square(1.0)), vec![]);
+        let mut lakes = Dataset::new("lakes", GeometryType::Polygon, vec![Field::new("capacity", FieldType::Double)]);
+        lakes.push(Some(square(0.5)), vec![Value::Float(30.0)]);
+        let mut roads = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        roads.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![]);
+        let mut wells = Dataset::new("wells", GeometryType::Point, vec![]);
+        wells.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![]);
+        // Layers with no geometry at all, typed `None`: one empty, one of a row with none.
+        let census = Dataset::new("census", GeometryType::None, vec![]);
+        let mut unplaced = Dataset::new("unplaced", GeometryType::None, vec![Field::new("capacity", FieldType::Double)]);
+        unplaced.push(None, vec![Value::Float(4.0)]);
+        // A polygon layer read from a file of mixed geometries: a zone that is a point, or has no
+        // geometry, holds no point, and its 0 is said rather than taken for a count.
+        let mut plots = Dataset::new("plots", GeometryType::Polygon, vec![]);
+        plots.push(Some(square(0.0)), vec![]);
+        plots.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![]);
+        plots.push(None, vec![]);
+        let m = Map([zones, lakes, roads, wells, census, unplaced, plots].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let not_points = "is not a point layer: Summarize Within counts points";
+        let cases = [
+            ("zones", "lakes", format!("'lakes' {not_points}; Tabulate Intersection shares numeric fields' sums out to the zones by area")),
+            ("zones", "roads", format!("'roads' {not_points}")),
+            ("wells", "wells", "'wells' is not a polygon layer".to_string()),
+            ("roads", "wells", "'roads' is not a polygon layer".to_string()),
+        ];
+        for (polygons, points, refused) in cases {
+            let p = serde_json::json!({"polygons": polygons, "points": points, "statistics": [{"field": "capacity", "statistic": "SUM"}]});
+            assert_eq!(count_points(&m, &p).unwrap_err(), refused, "{p}");
+        }
+        // Points in polygons are counted, as before, and nothing is said lost.
+        let counted = count_points(&m, &serde_json::json!({"polygons": "zones", "points": "wells"})).unwrap();
+        assert_eq!(counted.messages, ["Summarize Within: 1 points counted"]);
+        assert!(counted.losses.is_empty(), "{:?}", counted.losses);
+        // A layer with no geometry is taken on either side, as before this check: nothing in it
+        // meets anything, and a point row left out is said.
+        let run = |polygons: &str, points: &str| {
+            let p = serde_json::json!({"polygons": polygons, "points": points});
+            let r = count_points(&m, &p).unwrap();
+            let Output::Layer(out) = &r.output else { panic!("a layer") };
+            let counts: Vec<_> = (0..out.features.len()).map(|row| out.features.value(row, out.fields.len() - 1).clone()).collect();
+            (r.messages, r.losses.iter().map(|l| (l.code, l.text.clone())).collect::<Vec<_>>(), counts)
+        };
+        let none_counted = vec!["Summarize Within: 0 points counted".to_string()];
+        assert_eq!(run("zones", "census"), (none_counted.clone(), vec![], vec![Value::Int(0), Value::Int(0)]));
+        let unplaced_lost = (
+            rustgis_data::loss::LossCode::DroppedFeature,
+            "Summarize Within: 1 feature(s) of 'unplaced' left out, with their values: no geometry, or a line or polygon rather than a point"
+                .to_string(),
+        );
+        assert_eq!(run("zones", "unplaced"), (none_counted.clone(), vec![unplaced_lost], vec![Value::Int(0), Value::Int(0)]));
+        assert_eq!(run("census", "wells"), (none_counted.clone(), vec![], vec![]));
+        let no_polygon = |n: usize, layer: &str| {
+            format!(
+                "Summarize Within: {n} feature(s) of '{layer}' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon"
+            )
+        };
+        assert_eq!(run("unplaced", "wells"), (vec![none_counted[0].clone(), no_polygon(1, "unplaced")], vec![], vec![Value::Int(0)]));
+        let plots = run("plots", "wells");
+        assert_eq!(plots.0, ["Summarize Within: 1 points counted".to_string(), no_polygon(2, "plots")]);
+        assert_eq!(plots.2, [Value::Int(1), Value::Int(0), Value::Int(0)]);
+    }
+
+    /// A line or polygon feature in a point layer (read from a file of mixed geometries) is left
+    /// out of Summarize Within, with its values, and said, rather than counted and summed whole in
+    /// every zone it meets (#4224); so is one with no geometry, which no zone counts.
+    #[test]
+    fn count_points_leaves_out_lines_and_polygons_of_a_point_layer() {
+        let square = |x: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x, 0.0),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x, 1.0),
+                Coord::new(x, 0.0),
+            ]]])
+        };
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(square(0.0)), vec![]);
+        zones.push(Some(square(1.0)), vec![]);
+        let mut mixed = Dataset::new("mixed", GeometryType::Point, vec![Field::new("capacity", FieldType::Double)]);
+        mixed.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![Value::Float(10.0)]);
+        mixed.push(Some(Geometry::MultiPoint(vec![Coord::new(1.5, 0.5), Coord::new(1.6, 0.5)])), vec![Value::Float(5.0)]);
+        // Across both zones: counted, its whole 30 would have gone to each.
+        mixed.push(Some(square(0.5)), vec![Value::Float(30.0)]);
+        mixed.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, 0.1), Coord::new(1.9, 0.1)]])), vec![Value::Float(7.0)]);
+        // A row with no geometry, as a file may have: its 4 goes to no zone either.
+        mixed.push(None, vec![Value::Float(4.0)]);
+        let m = Map([zones, mixed].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let p = serde_json::json!({"polygons": "zones", "points": "mixed", "statistics": [{"field": "capacity", "statistic": "SUM"}]});
+        let r = count_points(&m, &p).unwrap();
+        assert_eq!(r.messages, ["Summarize Within: 2 points counted"]);
+        let lost: Vec<_> = r.losses.iter().map(|l| (l.code, l.text.as_str())).collect();
+        assert_eq!(
+            lost,
+            [(
+                rustgis_data::loss::LossCode::DroppedFeature,
+                "Summarize Within: 3 feature(s) of 'mixed' left out, with their values: no geometry, or a line or polygon rather than a point"
+            )]
+        );
+        let Output::Layer(out) = r.output else { panic!("a layer") };
+        let column = |name: &str| {
+            let i = out.fields.iter().position(|f| f.name == name).unwrap();
+            (0..out.features.len()).map(|row| out.features.value(row, i).clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(column("point_count"), [Value::Int(1), Value::Int(1)]);
+        assert_eq!(column("SUM_capacity"), [Value::Float(10.0), Value::Float(5.0)]);
+        // Only the rows read are counted: with the point and the multipoint selected, nothing is
+        // left out, and the same is counted.
+        struct Picked(Map, Vec<usize>);
+        impl Inputs for Picked {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.0.dataset(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                if layer == "mixed" { &self.1 } else { &[] }
+            }
+        }
+        let picked = count_points(&Picked(m, vec![0, 1, 1]), &p).unwrap();
+        assert_eq!(picked.messages, ["Summarize Within: 2 points counted"]);
+        assert!(picked.losses.is_empty(), "{:?}", picked.losses);
     }
 
     /// Summarize Within, through its index, counts what testing every point against every polygon
