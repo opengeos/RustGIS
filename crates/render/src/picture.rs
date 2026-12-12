@@ -594,6 +594,12 @@ pub(crate) fn north_svg_kept() -> usize {
     NORTH_SVG.with(|kept| kept.borrow().len())
 }
 
+/// The bytes of drawn pixels this thread keeps for north arrows ([`north_svg`]).
+#[cfg(test)]
+pub(crate) fn north_svg_kept_bytes() -> usize {
+    NORTH_SVG.with(|kept| kept.borrow().values().filter_map(|(_, d)| d.as_ref().ok()).map(|pm| pm.data().len()).sum())
+}
+
 /// The bytes this thread's cache of decoded pictures holds ([`held`]).
 #[cfg(test)]
 fn held_here() -> usize {
@@ -683,24 +689,36 @@ pub fn check(b64: &str) -> Result<f32, MarkerRefusal> {
 
 /// The most north arrows' drawn SVGs a thread keeps ([`NORTH_SVG`]): a layout has a few at most.
 const NORTH_SVG_KEPT: usize = 8;
-type NorthKey = (u128, [u8; 8]);
+/// The bytes of drawn pixels a thread keeps for them: a few at the largest size they are drawn.
+const NORTH_SVG_KEPT_BYTES: usize = 8 << 20;
+/// The most text an arrow's SVG may have: a north arrow is a small drawing, and what a colour
+/// picker dragged over it costs a frame is its reading, which this bounds below a marker's.
+pub const NORTH_SVG_BYTES: usize = 256 << 10;
+/// An arrow's SVG by where its text is, and its two colours.
+type NorthKey = (usize, [u8; 8]);
+type NorthKept = HashMap<NorthKey, (Arc<str>, Result<Arc<Pixmap>, MarkerRefusal>)>;
 
 thread_local! {
     /// The answers [`north_svg`] gave on this thread, so a frame drawn again reads no XML; let go
-    /// with the decoded pictures ([`forget_decoded`]).
-    static NORTH_SVG: RefCell<HashMap<NorthKey, Result<Arc<Pixmap>, MarkerRefusal>>> = RefCell::new(HashMap::new());
+    /// with the decoded pictures ([`forget_decoded`]), as they are on the thread that calls it.
+    /// Each holds its text, so the address in its key is never another text's.
+    static NORTH_SVG: RefCell<NorthKept> = RefCell::new(HashMap::new());
 }
 
 /// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and
 /// `param(outline)` set from `fill` and `outline`, read within the same caps ([`north_drawn`]) and
-/// kept for the next frame. Why it isn't drawn when it can't be (`NotAnImage` for text that isn't an SVG).
-pub fn north_svg(text: &str, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba) -> Result<Arc<Pixmap>, MarkerRefusal> {
-    // Refused before it is hashed or parsed, at the cap `marker_in` gives a base64 image.
-    if text.len().div_ceil(3) * 4 > rustgis_map::symbology::MAX_PICTURE_BYTES {
+/// kept for the next frame by where `text` is, so a frame hashes nothing: the element and its
+/// copies share the one text. Why it isn't drawn when it can't be (`NotAnImage` for text that isn't an SVG).
+pub fn north_svg(text: &Arc<str>, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba) -> Result<Arc<Pixmap>, MarkerRefusal> {
+    // Refused before it is parsed, so a refusal costs a frame nothing.
+    if text.len() > NORTH_SVG_BYTES {
         return Err(MarkerRefusal::TooManyBytes);
     }
-    let key: NorthKey = (content_id(text), [fill.r(), fill.g(), fill.b(), fill.a(), outline.r(), outline.g(), outline.b(), outline.a()]);
-    if let Some(found) = NORTH_SVG.with(|kept| kept.borrow().get(&key).cloned()) {
+    let key: NorthKey = (
+        Arc::as_ptr(text).cast::<u8>() as usize,
+        [fill.r(), fill.g(), fill.b(), fill.a(), outline.r(), outline.g(), outline.b(), outline.a()],
+    );
+    if let Some((_, found)) = NORTH_SVG.with(|kept| kept.borrow().get(&key).cloned()) {
         return found;
     }
     // shortcut: the outline's width is the marker default (0.8 pt of 24), not a setting, until a user asks.
@@ -708,13 +726,14 @@ pub fn north_svg(text: &str, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba
     let found = north_drawn(text, &colours).map(Arc::new);
     NORTH_SVG.with(|kept| {
         let mut kept = kept.borrow_mut();
-        // One goes, not all: a ninth colour must not make the other eight be read again each frame.
-        if kept.len() >= NORTH_SVG_KEPT
-            && let Some(old) = kept.keys().next().copied()
-        {
+        let bytes = |kept: &NorthKept| kept.values().filter_map(|(_, drawn)| drawn.as_ref().ok()).map(|pm| pm.data().len()).sum::<usize>();
+        let added = found.as_ref().map_or(0, |pm| pm.data().len());
+        // One goes at a time, not all: a ninth colour must not make the others be read again each frame.
+        while !kept.is_empty() && (kept.len() >= NORTH_SVG_KEPT || bytes(&kept) + added > NORTH_SVG_KEPT_BYTES) {
+            let Some(old) = kept.keys().next().copied() else { break };
             kept.remove(&old);
         }
-        kept.insert(key, found.clone());
+        kept.insert(key, (text.clone(), found.clone()));
     });
     found
 }

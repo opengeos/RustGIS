@@ -79,7 +79,7 @@ pub enum ElementKind {
         /// The user's own SVG (its text) drawn in place of the arrow and the `N`, turned with the
         /// map (#4308); left out when there is none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        svg: Option<String>,
+        svg: Option<std::sync::Arc<str>>,
     },
     ScaleBar {
         frame: u32,

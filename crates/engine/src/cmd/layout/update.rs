@@ -44,36 +44,38 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
 /// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
 /// A file is read on the command's thread, at most the 1.5 MiB (2 MiB as base64) a marker's SVG may
 /// be, as [`picture_given`] reads a picture.
-fn north_svg_given(p: &Value, now: Option<&str>, fill: Rgba, outline: Rgba) -> Result<Option<String>, String> {
+fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, outline: Rgba) -> Result<Option<std::sync::Arc<str>>, String> {
     // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
     let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
     let path = north_path_param(p)?;
     let text = match (svg, path) {
         (Some(_), Some(_)) => return Err("give a north arrow an svg or a path, not both".into()),
-        (Some(Value::String(t)), None) => t.clone(),
+        (Some(Value::String(t)), None) => t.as_str().into(),
         (Some(_), None) => return Err("svg is the text of an SVG image".into()),
         (None, Some(path)) => {
-            let max = rustgis_map::symbology::MAX_PICTURE_BYTES / 4 * 3;
+            let max = rustgis_render::NORTH_SVG_BYTES;
             let bytes = crate::cmd::graphics::read_picture_file(path, max).map_err(|e| e.message(picture_named(path)))?;
             let text = String::from_utf8(bytes).map_err(|_| "the north arrow's SVG file isn't UTF-8 text".to_string())?;
             // A blank file is no SVG: it would take the arrow's away, which only `svg: null` says.
             if text.trim().is_empty() {
                 return Err("the north arrow's SVG file is empty".into());
             }
-            text
+            text.into()
         }
         // `svg: null` alone takes it away.
         (None, None) if p.get("svg").is_some() => return Ok(None),
         (None, None) => match now {
             // Only a new colour can change what the SVG costs: other edits keep the one there is.
-            Some(t) if p.get("fill").is_none() && p.get("outline").is_none() => return Ok(Some(t.to_string())),
-            Some(t) => t.to_string(),
+            Some(t) if p.get("fill").is_none() && p.get("outline").is_none() => return Ok(Some(t.clone())),
+            // The same text, so what the element holds stays where its drawn answers are kept.
+            Some(t) => t.clone(),
             None => return Ok(None),
         },
     };
     if text.trim().is_empty() {
         return Ok(None);
     }
+    // Drawn once here, from the text the element will hold, so its first frame finds it kept.
     rustgis_render::north_svg(&text, fill, outline).map_err(|why| format!("the north arrow's image {}", why.what()))?;
     Ok(Some(text))
 }
@@ -94,7 +96,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             let halo = text_halo(p, *halo)?;
             let (fill, outline) = (color(p, "fill", *fill)?, color(p, "outline", *outline)?);
-            let svg = north_svg_given(p, svg.as_deref(), fill, outline)?;
+            let svg = north_svg_given(p, svg.as_ref(), fill, outline)?;
             Ok(Some(ElementKind::NorthArrow { frame: *frame, style, fill, outline, font, font_name, halo, svg }))
         }
         ElementKind::ScaleBar {

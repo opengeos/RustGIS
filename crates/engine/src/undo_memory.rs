@@ -368,11 +368,11 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
         add(vec_bytes(&layout.guides.y));
     }
     for element in project.layouts.iter().flat_map(|layout| &layout.elements) {
-        if let ElementKind::Picture { image: payload, .. }
-        | ElementKind::Text { text: payload, .. }
-        | ElementKind::NorthArrow { svg: Some(payload), .. } = &element.kind
-        {
+        if let ElementKind::Picture { image: payload, .. } | ElementKind::Text { text: payload, .. } = &element.kind {
             add(block(payload.capacity()));
+        }
+        if let ElementKind::NorthArrow { svg: Some(payload), .. } = &element.kind {
+            add(block(payload.len()));
         }
     }
     for presentation in &project.presentations {
@@ -1407,7 +1407,7 @@ mod tests {
         let without = session.undo_memory.held(&session.project, &[], &[]);
         let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>", "x".repeat(256 << 10));
         if let ElementKind::NorthArrow { svg: held, .. } = &mut session.project.layouts[0].elements[0].kind {
-            *held = Some(svg.clone());
+            *held = Some(svg.as_str().into());
         }
         let with = session.undo_memory.held(&session.project, &[], &[]);
         assert!(with - without >= svg.len() as u64, "{without} {with}");

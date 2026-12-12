@@ -114,6 +114,28 @@ fn a_null_svg_beside_a_path_gives_the_path() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A copy of the layout (an undo step, the view's placed copy) shares the arrow's SVG text, not a
+/// copy of up to 256 KiB, and a colour edit keeps the very text the arrow has.
+#[test]
+fn a_copied_layout_and_a_colour_edit_share_the_arrows_svg_text() {
+    use rustgis_map::layout::ElementKind;
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    let text = |layout: &rustgis_map::layout::Layout| match &layout.elements.iter().find(|e| u64::from(e.id) == id).unwrap().kind {
+        ElementKind::NorthArrow { svg: Some(t), .. } => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    let first = text(&s.project.layouts[0]);
+    assert!(std::sync::Arc::ptr_eq(&first, &text(&s.project.layouts[0].clone())));
+    s.run("layout.update", &json!({"element": id, "fill": "#0a141e"})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &text(&s.project.layouts[0])));
+}
+
+#[test]
+fn an_address_given_as_a_north_arrows_path_says_svg_not_picture() {
+    let Err(err) = arrowed(json!({"path": "https://example.com/n.svg"})) else { panic!("an address was read") };
+    assert!(err.contains("a north arrow's svg is read from a file") && !err.contains("a picture"), "{err}");
+}
+
 #[test]
 fn an_image_given_to_a_north_arrow_is_refused_not_ignored() {
     let (mut s, id) = arrowed(json!({})).unwrap();

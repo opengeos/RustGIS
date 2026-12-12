@@ -2144,6 +2144,7 @@ fn command_uses_north_arrow_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+/// [`ElementKind::north_arrow_uses_svg`] as the `fn(&Element) -> bool` an imported layout is checked with.
 fn north_arrows_with_svg(e: &rustgis_map::layout::Element) -> bool {
     e.kind.north_arrow_uses_svg()
 }

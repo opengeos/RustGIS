@@ -542,8 +542,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   whole box, the N too, which the SVG draws itself as paths, with **Fill** and **Outline** set
   where the SVG has `param(fill)` and `param(outline)`, and turns with the map, N included. It is
   read as a marker's SVG is: one with filters, text, images, links to other files or animation, or
-  with more to draw than a marker's may, is refused and the layout left as it was. The Font and
-  Halo then have no effect, and PDF and SVG exports carry it as an image, drawn at 256 to 700
+  with more to draw than a marker's may, or over 256 KiB of text, is refused and the layout left
+  as it was. The arrow's `"style"`, `"font"`, `"fallback"` and halo are kept but have no
+  effect while it has an SVG, and PDF and SVG exports carry it as an image, drawn at 256 to 700
   pixels on its longer side whatever the export's resolution, so a large arrow in a high-resolution
   print is softer than the built-in vector one.
   A scale bar's pick its

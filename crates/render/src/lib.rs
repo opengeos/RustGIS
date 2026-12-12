@@ -720,7 +720,8 @@ pub fn forget_decoded_pictures() {
 }
 
 pub use picture::{
-    MARKER_PIXELS, MARKER_PIXELS_SIDE, MarkerRefusal, RUN_MARKER_BYTES, RUN_MARKER_PIXELS, SVG_DEPTH, SVG_XML_NODES, north_svg,
+    MARKER_PIXELS, MARKER_PIXELS_SIDE, MarkerRefusal, NORTH_SVG_BYTES, RUN_MARKER_BYTES, RUN_MARKER_PIXELS, SVG_DEPTH, SVG_XML_NODES,
+    north_svg,
 };
 
 /// Base64 `b64` as a picture marker's image (one kept already, or one before it is set): its

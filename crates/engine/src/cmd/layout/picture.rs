@@ -73,7 +73,10 @@ pub(crate) fn picture_path_param(p: &Value) -> Result<Option<&str>, String> {
 /// [`picture_path_param`] for a north arrow's SVG file: its refusals, said for an SVG.
 pub(crate) fn north_path_param(p: &Value) -> Result<Option<&str>, String> {
     picture_path_param(p).map_err(|e| {
-        e.replace("a PNG or JPEG file", "an SVG file").replace("a picture's path", "a north arrow's path").replace("its image", "its svg")
+        e.replace("a PNG or JPEG file", "an SVG file")
+            .replace("a picture's path", "a north arrow's path")
+            .replace("its image", "its svg")
+            .replace("a picture is read", "a north arrow's svg is read")
     })
 }
 

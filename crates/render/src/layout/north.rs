@@ -103,13 +103,18 @@ mod svg_tests {
     const ARROW: &str =
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0 L10 5 L0 5 Z" fill="param(fill) #00f"/></svg>"#;
 
+    fn text(t: &str) -> std::sync::Arc<str> {
+        t.into()
+    }
+
     /// A frame drawn again finds the picture it drew, and another colour makes another.
     #[test]
     fn the_svg_is_read_once_for_a_colour() {
         let (red, green) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 255, 0));
-        let a = crate::picture::north_svg(SQUARE, red, red).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&a, &crate::picture::north_svg(SQUARE, red, red).unwrap()));
-        assert!(!std::sync::Arc::ptr_eq(&a, &crate::picture::north_svg(SQUARE, green, red).unwrap()));
+        let svg = text(SQUARE);
+        let a = crate::picture::north_svg(&svg, red, red).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &crate::picture::north_svg(&svg, red, red).unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(&a, &crate::picture::north_svg(&svg, green, red).unwrap()));
     }
 
     /// A colour picker dragged over an arrow's SVG spends none of what picture markers share: after
@@ -117,9 +122,10 @@ mod svg_tests {
     #[test]
     fn colours_do_not_spend_the_picture_markers_budget() {
         use base64::Engine;
+        let svg = text(SQUARE);
         for i in 0..700_u32 {
             let c = Rgba::rgb((i % 256) as u8, (i / 256) as u8, 7);
-            crate::picture::north_svg(SQUARE, c, c).unwrap();
+            crate::picture::north_svg(&svg, c, c).unwrap();
         }
         let marker = base64::engine::general_purpose::STANDARD
             .encode(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>"#);
@@ -130,27 +136,42 @@ mod svg_tests {
     /// holds must not read every one of them again each frame.
     #[test]
     fn a_ninth_colour_lets_one_kept_svg_go() {
+        let svg = text(SQUARE);
         for i in 0..9_u8 {
             let c = Rgba::rgb(i, 0, 7);
-            crate::picture::north_svg(SQUARE, c, c).unwrap();
+            crate::picture::north_svg(&svg, c, c).unwrap();
         }
         assert_eq!(crate::picture::north_svg_kept(), 8);
     }
 
-    /// A text past the byte cap is refused before it is hashed or kept: a frame drawn again costs it nothing.
+    /// A text past the byte cap is refused before it is parsed or kept: a frame drawn again costs it nothing.
     #[test]
-    fn an_oversized_svg_is_refused_before_it_is_hashed_or_kept() {
-        let big = "x".repeat(rustgis_map::symbology::MAX_PICTURE_BYTES);
+    fn an_oversized_svg_is_refused_before_it_is_parsed_or_kept() {
+        let big = text(&"x".repeat(crate::picture::NORTH_SVG_BYTES + 1));
         let c = Rgba::rgb(1, 2, 3);
         assert!(matches!(crate::picture::north_svg(&big, c, c), Err(crate::picture::MarkerRefusal::TooManyBytes)));
         assert_eq!(crate::picture::north_svg_kept(), 0);
+    }
+
+    /// Large drawings kept for several colours stay within the bytes a thread keeps, one going at a time.
+    #[test]
+    fn kept_pixels_stay_within_the_bytes_a_thread_keeps() {
+        let wide = text(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="param(fill) #00f"/></svg>"#,
+        );
+        for i in 0..12_u8 {
+            let c = Rgba::rgb(i, 9, 9);
+            crate::picture::north_svg(&wide, c, c).unwrap();
+        }
+        assert!(crate::picture::north_svg_kept() <= 8);
+        assert!(crate::picture::north_svg_kept_bytes() <= 8 << 20);
     }
 
     /// What a project replaced lets go ([`crate::picture::forget_decoded`]) leaves no kept SVG.
     #[test]
     fn the_kept_svgs_are_let_go_with_the_decoded_pictures() {
         let blue = Rgba::rgb(0, 0, 255);
-        crate::picture::north_svg(SQUARE, blue, blue).unwrap();
+        crate::picture::north_svg(&text(SQUARE), blue, blue).unwrap();
         assert!(crate::picture::north_svg_kept() > 0);
         crate::picture::forget_decoded();
         assert_eq!(crate::picture::north_svg_kept(), 0);
@@ -161,7 +182,7 @@ mod svg_tests {
     #[test]
     fn the_svg_is_drawn_in_the_fill_and_turned_with_the_map() {
         let red = Rgba::rgb(255, 0, 0);
-        let img = crate::picture::north_svg(ARROW, red, red).unwrap();
+        let img = crate::picture::north_svg(&text(ARROW), red, red).unwrap();
         let r = Rect::from_xywh(10.0, 10.0, 40.0, 40.0).unwrap();
         let is_red = |bearing: f64, at: (u32, u32)| {
             let mut c = Canvas::from_pixmap(Pixmap::new(60, 60).unwrap());

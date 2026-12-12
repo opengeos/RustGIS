@@ -1025,7 +1025,7 @@ fn draw_page(
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
                 // The user's own SVG replaces the whole box, the `N` too; one that can't be drawn
                 // (the command refuses it, a saved file may hold it) leaves the arrow.
-                if let Some(img) = svg.as_deref().and_then(|t| crate::picture::north_svg(t, *fill, *outline).ok()) {
+                if let Some(img) = svg.as_ref().and_then(|t| crate::picture::north_svg(t, *fill, *outline).ok()) {
                     north_svg(&mut pm, r, &img, bearing);
                 } else {
                     let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
