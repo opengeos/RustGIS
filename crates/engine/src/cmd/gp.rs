@@ -5853,7 +5853,12 @@ mod file_tests {
             use std::os::unix::ffi::OsStrExt;
             let (a, b) = (root.join(std::ffi::OsStr::from_bytes(b"\x80.gpkg")), root.join(std::ffi::OsStr::from_bytes(b"\x81.gpkg")));
             assert!(refuse_bad_saves(&s, [a.as_path(), b.as_path()].into_iter(), &[]).is_ok());
-            // In a folder whose name isn't Unicode, the names in it are still compared by case.
+        }
+        // In a folder whose name isn't Unicode, the names in it are still compared by case (APFS
+        // refuses such a folder).
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
             let folder = root.join(std::ffi::OsStr::from_bytes(b"\x80"));
             std::fs::create_dir_all(&folder).unwrap();
             let (upper, lower) = (folder.join("Out.gpkg"), folder.join("out.gpkg"));
