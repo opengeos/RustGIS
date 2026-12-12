@@ -79,7 +79,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.release-build }}
       # Nextest's own checksums are verified by the action, as for the tools the other workflows
       # install; the version is pinned.
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         if: inputs.packages != 'none'
         with:
           tool: cargo-nextest@0.9.151
@@ -163,7 +163,7 @@ jobs:
           # `test` keeps the one Linux had as part of `test`, rather than adding a second.
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.release-build }}
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         if: inputs.packages != 'none'
         with:
           tool: cargo-nextest@0.9.151
@@ -233,7 +233,7 @@ jobs:
         if: inputs.packages != 'none'
         run: cargo xtask layers
       # Last, so a disagreement here doesn't skip the doctests or layering check.
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
       - name: Compare generated polygon overlays with GEOS
         if: github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
@@ -327,7 +327,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-nextest@0.9.151
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
