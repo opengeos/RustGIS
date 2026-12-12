@@ -860,6 +860,23 @@ mod tests {
             let notes = layer.source.as_mut().unwrap().take_read_notes();
             let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
             assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "again, numbered: {numbered}");
+            // A query that reads the layout page reads other rows on another page: the same.
+            layer.definition_query = Some("week = @page_number - 1".into());
+            for number in [2, 3] {
+                let env = rustgis_data::query::Env {
+                    page: Some(std::sync::Arc::new(rustgis_data::query::SeriesPage { feature_id: 1, name: String::new(), number })),
+                    ..Default::default()
+                };
+                layer.selection.clear();
+                if !layer.dataset.features.is_empty() {
+                    layer.selection.push(0);
+                }
+                let _ = layer.source.as_mut().unwrap().take_read_notes();
+                layer.sync_source_with(&extent, None, true, &env);
+                let notes = layer.source.as_mut().unwrap().take_read_notes();
+                let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
+                assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "page {number}, numbered: {numbered}");
+            }
         }
     }
 

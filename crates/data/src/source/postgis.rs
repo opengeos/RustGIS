@@ -1075,15 +1075,15 @@ impl PostgisSource {
             }
         }
         // Ids stable between reads: the key, else the row's place in the table (`ctid`, which an
-        // `UPDATE`, `VACUUM FULL` or `CLUSTER` changes); a view has neither, and a partitioned table's `ctid`s repeat across its partitions, so their
-        // rows are numbered as read.
+        // `UPDATE`, `VACUUM FULL` or `CLUSTER` changes); a view has neither, and a partitioned
+        // table's `ctid`s repeat across its partitions, so their rows are numbered as read.
         let numbered = pk.is_none() && !matches!(relkind.as_str(), "r" | "m");
         let id = match (&pk, relkind.as_str()) {
             (Some(k), _) => format!("{}::int8", ident(k)),
             (None, "r" | "m") => "(((ctid::text::point)[0])::int8 * 65536 + ((ctid::text::point)[1])::int8)".to_string(),
             _ => "(row_number() OVER ())::int8".to_string(),
         };
-        if pk.is_none() && !matches!(relkind.as_str(), "r" | "m") {
+        if numbered {
             notes.push("a view or partitioned table without a single-column key: its features are numbered as read, so their ids can change from one read to the next");
         } else if pk.is_none() {
             notes.push(
