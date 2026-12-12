@@ -231,7 +231,10 @@ fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Styl
             "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn",
         );
     }
-    if all.iter().any(|f| f.shadow.is_some_and(|sh| Some(sh) != shadow) || f.glow.is_some_and(|g| Some(g) != glow)) {
+    // Only a kind taken from them can be drawn as their first; one the renderer had is left out.
+    let differ = (!had.0 && all.iter().any(|f| f.shadow.is_some_and(|sh| Some(sh) != shadow)))
+        || (!had.1 && all.iter().any(|f| f.glow.is_some_and(|g| Some(g) != glow)));
+    if differ {
         super::effects::approximated(report, layer, "different shadows and glows in its symbol layers or classes, all drawn as the first");
     }
 }

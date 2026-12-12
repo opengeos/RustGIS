@@ -545,7 +545,7 @@ Symbol levels were drawn less strictly than set: part of a layer was drawn a fea
 
 ### `approximated.style-effect` { #approximated.style-effect }
 
-Draw effects of an imported style were drawn otherwise than QGIS draws them: a symbol layer's shadow or glow under the whole layer, different ones in a layer's symbols as the first, one drawn over its symbols under them, one drawn without its symbols (no Source effect) with them, a ramp-coloured glow in its first colour, a blending mode other than the default as RustGIS blends, or an offset, spread or blur past what RustGIS draws at its nearest.
+Draw effects of an imported style were drawn otherwise than QGIS draws them: a symbol layer's shadow or glow under the whole layer, different ones in a layer's symbols as the first, one drawn over its symbols under them, one drawn without its symbols (no Source effect) with them, a ramp-coloured glow in its first colour, a blending mode other than the default as RustGIS blends, an offset, spread or blur past what RustGIS draws at its nearest, or one in map units at a fixed scale or in a unit RustGIS doesn't know as millimetres.
 
 **Where you see it:** importing a QGIS project or style with draw effects (`.qgs`, `.qgz`, `.qml`).
 

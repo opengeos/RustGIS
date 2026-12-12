@@ -1042,6 +1042,48 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
         report.notes
     );
 
+    // A shadow drawn Normal is said (RustGIS multiplies), its own Multiply isn't; an offset in map
+    // units is said with the effects' code (#4358 review).
+    for (mode, said) in [("0", true), ("13", false)] {
+        let fx = stack(&format!(
+            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="{mode}"/><Option name="offset_unit" value="MapUnit"/></Option></effect>"#
+        ));
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol" referencescale="25000">{fx}{}</renderer-v2></qgis>"#,
+            symbol("fill", "SimpleFill", "")
+        );
+        let mut report = Report::default();
+        read_style(&qml, "polygons", &mut report).unwrap();
+        assert_eq!(texts(&report).iter().any(|t| t.contains("blending modes")), said, "{:?}", texts(&report));
+        assert!(
+            report.notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedStyleEffect)
+                && n.text.starts_with("a shadow's or glow's sizes in map units")),
+            "{:?}",
+            report.notes
+        );
+    }
+    // The renderer's shadow, and two different ones in its symbol layers: those are left out, not
+    // said to be drawn as the first.
+    let other = stack(
+        r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="offset_distance" value="5"/></Option></effect>"#,
+    );
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{shadow}<symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer><layer class="SimpleFill" enabled="1"><Option type="Map"/>{other}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    read_style(&qml, "polygons", &mut report).unwrap();
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("besides the layer's own")) && !t.iter().any(|t| t.contains("all drawn as the first")), "{t:?}");
+    // Without the renderer's, the first is drawn and the difference said.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer><layer class="SimpleFill" enabled="1"><Option type="Map"/>{other}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(texts(&report).iter().any(|t| t.contains("all drawn as the first")), "{:?}", texts(&report));
+
     // A symbol of its own, as an annotation's or a layout item's: its shadow is said, a plain one
     // says nothing.
     let bare = format!(r#"<effect type="dropShadow">{on}</effect>"#);

@@ -117,7 +117,16 @@ const SPREAD_SCALE: f64 = 0.5;
 fn size(p: &[(String, String)], (k, unit_key): (&str, &str), or: f64, reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
     let v = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(or);
     let unit = prop(p, unit_key);
-    in_points(v, unit, reference, layer, report)
+    // A unit taken otherwise than QGIS takes it (map units at a fixed scale, an unknown unit as
+    // millimetres) is said with the effects' code.
+    let mut units = Report::default();
+    let points = in_points(v, unit, reference, layer, &mut units);
+    for n in &units.notes {
+        for _ in 0..n.count.max(1) {
+            approximated(report, layer, format!("a shadow's or glow's {}", n.text));
+        }
+    }
+    points
 }
 
 /// An effect's blur radius (`blur_level`) in points. One saved before blurs had a unit (no
@@ -139,7 +148,7 @@ fn opacity(p: &[(String, String)]) -> f64 {
 /// Notes a blending mode other than the one RustGIS draws the effect with (`own`: QGIS's
 /// multiply, 13, for a shadow; normal, 0, for a glow).
 fn blending(p: &[(String, String)], own: &str, what: &str, layer: &str, report: &mut Report) {
-    if prop(p, "blend_mode").is_some_and(|m| m.trim() != own && m.trim() != "0") {
+    if prop(p, "blend_mode").is_some_and(|m| m.trim() != own) {
         approximated(report, layer, format!("{what} blending modes, drawn as RustGIS blends them"));
     }
 }
