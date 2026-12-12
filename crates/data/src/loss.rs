@@ -309,7 +309,7 @@ loss_codes! {
         "dropped.north-svg",
         Dropped,
         "A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.",
-        "Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null to keep the built-in arrow.",
+        "Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.",
     ),
     ChangedRepaired => (
         "changed.repaired",

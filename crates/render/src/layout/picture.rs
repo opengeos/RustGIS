@@ -148,9 +148,9 @@ const WAY_BACK: &str = if cfg!(target_arch = "wasm32") {
 
 /// How a notice says to give a north arrow an SVG again, or take it away.
 const WAY_BACK_SVG: &str = if cfg!(target_arch = "wasm32") {
-    "give one an SVG again with layout.update and \"svg\", or take it away with \"svg\": null"
+    "give one an SVG again with layout.update and \"svg\", or take it away with \"svg\": null (unlock the arrow first if it is locked)"
 } else {
-    "give one an SVG again with layout.update and \"svg\" or \"path\", or take it away with \"svg\": null"
+    "give one an SVG again with layout.update and \"svg\" or \"path\", or take it away with \"svg\": null (unlock the arrow first if it is locked)"
 };
 
 /// What is said of `gaps`: one notice for each [`PictureLoss`] among them, in its order, with the

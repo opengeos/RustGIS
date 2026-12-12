@@ -389,7 +389,7 @@ A layout north arrow's own SVG could not be drawn, so the built-in arrow was dra
 arrows drawn as the built-in arrow. `layout.update` refuses such an SVG when it is given, so this
 is a saved layout that holds one: a file written by another version, or edited by hand.
 
-**What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null to keep the built-in arrow.
+**What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.
 
 ## Changed
 

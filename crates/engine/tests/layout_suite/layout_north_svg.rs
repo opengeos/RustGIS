@@ -254,6 +254,8 @@ fn a_saved_svg_that_cant_be_drawn_is_said_by_every_export() {
         assert!(said[0].starts_with("1 north arrow(s) have an SVG that can't be drawn"), "{file}: {said:?}");
         assert!(said[0].contains("are drawn as the built-in arrow: North Arrow ("), "{file}: {said:?}");
         assert!(said[0].contains("take it away with \"svg\": null"), "{file}: {said:?}");
+        // A locked arrow refuses that call, so the way back says to unlock it first.
+        assert!(said[0].contains("unlock the arrow first"), "{file}: {said:?}");
     }
     // Taking the SVG away, as the notice says, ends it.
     s.run("layout.update", &json!({"element": id, "svg": null})).unwrap();
