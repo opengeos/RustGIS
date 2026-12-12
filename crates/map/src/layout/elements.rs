@@ -993,8 +993,8 @@ impl ElementKind {
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
     /// scale bar's `unitLabel` (its unit's abbreviation) and `divisionValue` (the fit, #3741), a
     /// text's, north arrow's, scale bar's or legend's `haloColor` (automatic) and `haloWidth`, a
-    /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg`
-    /// (its own drawing, the built-in arrow back), and a profile's
+    /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg` (its
+    /// own drawing, the built-in arrow back), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own), and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {

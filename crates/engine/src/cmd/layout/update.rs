@@ -882,10 +882,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // file is read on another element.
     let new_picture = match kind_now {
         Some(ElementKind::Picture { .. }) => picture_given(p)?,
-        // A north arrow takes a file (`path`) for its SVG, never an image.
-        Some(ElementKind::NorthArrow { .. }) if gives(p, "image") => {
-            return Err(NORTH_NO_IMAGE.into());
-        }
+        // (`restyle` has refused an `image` for a north arrow already.)
         Some(ElementKind::NorthArrow { .. }) => None,
         _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
         _ => None,

@@ -1050,31 +1050,13 @@ fn draw_page(
                 // (the command refuses it, a saved file may hold it) leaves the arrow.
                 if let Some(img) = svg.as_ref().and_then(|t| crate::picture::north_svg(t, *fill, *outline).ok()) {
                     // Drawn from a picture, not vectors: a PDF or SVG records it as one, and a page
-                    // that enlarges it draws it soft. Said once for each arrow.
+                    // that enlarges it draws it soft. Said in one notice of each kind, naming the arrows.
                     let enlarged = !pm.is_recording() && north::north_svg_scale(r, &img) > 1.0;
                     // Said only of an arrow that can reach the page: one wholly off it draws nothing.
                     if (pm.is_recording() || enlarged) && north::may_show((e.x, e.y, e.w, e.h), (layout.width, layout.height)) {
-                        let how = if enlarged {
-                            format!(
-                                "{} pixels on its longer side, which this page enlarges: it is softer than the built-in arrow",
-                                img.width().max(img.height())
-                            )
-                        } else {
-                            format!(
-                                "{} to {} pixels on its longer side, not as vectors: a large arrow in a high-resolution print is softer than the built-in one",
-                                crate::picture::SVG_SIDE as u32,
-                                crate::picture::MARKER_SIDE
-                            )
-                        };
-                        crate::approximations::note_loss(
-                            format!("\0north svg as a picture {}\0{}\0{enlarged}", e.id, layout.name),
-                            rustgis_data::loss::LossCode::ApproximatedNorthSvg,
-                            format!(
-                                "The north arrow \"{}\" ({}) in layout '{}' is drawn from its SVG as a picture {how}",
-                                notice_cut(&e.name),
-                                e.id,
-                                notice_cut(&layout.name)
-                            ),
+                        crate::approximations::north_svg_picture(
+                            format!("\"{}\" ({}) in layout '{}'", notice_cut(&e.name), e.id, notice_cut(&layout.name)),
+                            enlarged,
                         );
                     }
                     draw_north_svg(&mut pm, r, &img, bearing);
