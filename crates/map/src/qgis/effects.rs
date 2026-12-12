@@ -83,7 +83,7 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
         report.approximated(layer, "drop shadows and outer glows drawn over its symbols, drawn under them");
     }
     if !out.is_empty() && !source {
-        report.approximated(layer, "a shadow or glow drawn without its symbols (no Source in its effect stack), drawn with them");
+        report.approximated(layer, "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them");
     }
     (!out.is_empty()).then_some(out)
 }
@@ -108,7 +108,8 @@ fn size(p: &[(String, String)], (k, unit_key): (&str, &str), or: f64, reference:
 }
 
 /// An effect's blur radius (`blur_level`) in points. One saved before blurs had a unit (no
-/// `blur_unit`) is in pixels at 96 dpi, which QGIS reads as millimetres, times 0.2645.
+/// `blur_unit`) is in pixels at 96 dpi: QGIS converts it to millimetres by multiplying it by
+/// 0.2645, and so does this.
 fn blur(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
     let legacy =
         prop(p, "blur_unit").is_none() && prop(p, "blur_level").and_then(|v| v.trim().parse::<f64>().ok()).is_some_and(f64::is_finite);

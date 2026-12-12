@@ -828,7 +828,7 @@ fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
     assert_eq!(s.glow, Some(None));
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("drawn under the whole layer")), "{t:?}");
-    assert!(t.iter().any(|t| t.contains("no Source in its effect stack")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("no Source effect with it")), "{t:?}");
     assert!(!t.iter().any(|t| t.contains("draw effects")), "{t:?}");
 
     // The outer glow: white, half opaque, spread 2 mm.
@@ -977,6 +977,23 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     let mut report = Report::default();
     let s = read_style(&qml, "polygons", &mut report).unwrap();
     assert!(matches!(s.renderer, Some(Renderer::Single(_))), "{:?}", s.renderer);
+    assert_eq!((s.shadow, s.glow), (Some(None), Some(None)));
+
+    // So does a rule-based renderer drawn with its first rule's symbol, its rules too many to
+    // class by: a later rule's shadow isn't the layer's.
+    let mut rules = String::new();
+    for i in 0..202 {
+        let sy = if i == 1 { "1" } else { "0" };
+        rules.push_str(&format!(r#"<rule key="r{i}" symbol="{sy}" filter="&quot;value&quot; &gt; {i}"/>"#));
+    }
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="RuleRenderer"><rules key="root">{rules}</rules>
+        <symbols><symbol type="fill" name="0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/></layer></symbol>
+        <symbol type="fill" name="1" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(matches!(s.renderer, Some(Renderer::Single(_))), "{:?} {:?}", s.renderer, texts(&report));
     assert_eq!((s.shadow, s.glow), (Some(None), Some(None)));
 
     // A symbol of its own, as an annotation's or a layout item's: its shadow is said, a plain one

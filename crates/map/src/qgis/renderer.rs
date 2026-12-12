@@ -191,8 +191,9 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     }
 }
 
-/// Gives `style` the shadow and the glow of `fx` it has none of yet (each set only while reading
-/// effects, so an outer renderer's wins); whether `fx` had one it already has.
+/// Gives `style` the shadow and the glow of `fx` it hasn't one of yet: renderers are read outermost
+/// first, so a wrapper's shadow wins over the one inside it. Whether `fx` had one `style` already
+/// had.
 fn take_effects(style: &mut Style, fx: super::effects::Effects) -> bool {
     let mut lost = false;
     if let Some(sh) = fx.shadow {
@@ -1312,7 +1313,10 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
         layer,
         format!("its {} rules (filters too long or too many to class by), drawn with the first rule's symbol", drawn.len()),
     );
-    if let Some(c) = drawn.first().and_then(|r| sym(r.node.attribute("symbol"), report)) {
+    // Only that symbol's shadow and glow, not those of the rules read before giving up.
+    let first = drawn.first().and_then(|r| sym(r.node.attribute("symbol"), report));
+    style.kept_effects = Some(first.iter().flat_map(|c| c.effects.iter().map(|f| (f.shadow, f.glow))).collect());
+    if let Some(c) = first {
         single(style, &c);
     }
 }

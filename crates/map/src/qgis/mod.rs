@@ -299,8 +299,9 @@ pub struct Style {
     /// off.
     pub shadow: Option<Option<crate::effects::DropShadow>>,
     pub glow: Option<Option<crate::effects::OuterGlow>>,
-    /// The shadows and glows of the symbols a renderer keeps, where it keeps fewer than it read
-    /// (`None`: every symbol read). Import metadata only.
+    /// While a renderer is read: the shadows and glows of the symbols it keeps, where it keeps fewer
+    /// than it read (`None`: every symbol read). Taken when its symbols' effects are given to the
+    /// layer, so always `None` once the style is read.
     pub kept_effects: Option<Vec<(Option<crate::effects::DropShadow>, Option<crate::effects::OuterGlow>)>>,
     /// Its points drawn as a heat map (QGIS's heat map renderer), applied to a point layer.
     pub heat: Option<crate::effects::HeatMap>,
@@ -1670,10 +1671,11 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
 pub(crate) fn has_effect(node: Node) -> bool {
     let Some(top) = node.children().find(|c| c.has_tag_name("effect")) else { return false };
     // A stack says whether it is on in its `enabled` attribute; an effect saved on its own, in its
-    // `enabled` setting.
-    let on = match top.attribute("enabled") {
-        Some(e) => e == "1",
-        None => prop(&props(top), "enabled").is_none_or(|on| on == "1"),
+    // `enabled` setting, as each effect in a stack does.
+    let on = if top.attribute("type") == Some("effectStack") {
+        top.attribute("enabled") == Some("1")
+    } else {
+        prop(&props(top), "enabled").is_none_or(|on| on == "1")
     };
     if !on {
         return false;
