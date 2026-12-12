@@ -8030,6 +8030,14 @@ mod tests {
         let moved = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(id).unwrap().labels.default.moved.clone();
         let none = egui::Modifiers::NONE;
         let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, escape: bool| {
+            // A press while a frame still settles on the worker for an older revision is dropped,
+            // as it is for a user, so a slow runner waits for the map to finish drawing first.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while h.state().map.drawing() {
+                assert!(std::time::Instant::now() < end, "the map never finished drawing");
+                std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: a settling frame drops a label grab
+                h.step();
+            }
             let at = grab(h);
             selection_pointer(h, at, None, none);
             selection_pointer(h, at, Some(true), none);
