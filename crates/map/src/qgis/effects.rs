@@ -163,18 +163,16 @@ fn colour(p: &[(String, String)], k: &str, layer: &str, report: &mut Report) -> 
 
 /// An effect's opacity, 0 to 1: `opacity`, or QGIS 2's `transparency`.
 fn opacity(p: &[(String, String)], layer: &str, report: &mut Report) -> f64 {
-    let o = match number(p, "opacity", layer, report) {
-        Some(o) => Some(o),
-        None if prop(p, "opacity").is_none() => number(p, "transparency", layer, report).map(|t| 1.0 - t),
-        None => None,
-    };
+    // An opacity that doesn't read (noted) gives way to a transparency, as QGIS reads them.
+    let o = number(p, "opacity", layer, report).or_else(|| number(p, "transparency", layer, report).map(|t| 1.0 - t));
     o.unwrap_or(1.0).clamp(0.0, 1.0)
 }
 
 /// Notes a blending mode other than normal (0), the one RustGIS draws shadows and glows with
-/// (beneath the layer): QGIS's own multiply (13) for a shadow too.
-fn blending(p: &[(String, String)], what: &str, layer: &str, report: &mut Report) {
-    if prop(p, "blend_mode").is_some_and(|m| m.trim() != "0") {
+/// (beneath the layer). `own`: the effect's mode where it saves none (QGIS's multiply, 13, for a
+/// shadow, so one without a mode is noted too; normal, 0, for a glow).
+fn blending(p: &[(String, String)], own: &str, what: &str, layer: &str, report: &mut Report) {
+    if prop(p, "blend_mode").map_or(own, str::trim) != "0" {
         approximated(report, layer, format!("{what} blending modes, drawn as RustGIS blends them"));
     }
 }
@@ -185,7 +183,7 @@ fn shadow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &
     let d = size(p, ("offset_distance", "offset_unit"), 2.0, reference, layer, report);
     let angle = number(p, "offset_angle", layer, report).unwrap_or(135.0);
     let (sin, cos) = angle.to_radians().sin_cos();
-    blending(p, "drop shadows'", layer, report);
+    blending(p, "13", "drop shadows'", layer, report);
     let shadow = DropShadow {
         dx: d * sin,
         dy: -d * cos,
@@ -207,7 +205,7 @@ fn glow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mu
     } else {
         "single_color"
     };
-    blending(p, "outer glows'", layer, report);
+    blending(p, "0", "outer glows'", layer, report);
     let glow = OuterGlow {
         spread: SPREAD_SCALE * size(p, ("spread", "spread_unit"), 2.0, reference, layer, report),
         blur: BLUR_SCALE * blur(p, reference, layer, report),

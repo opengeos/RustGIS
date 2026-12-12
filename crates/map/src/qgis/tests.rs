@@ -1079,9 +1079,11 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
 
     // A shadow's own Multiply is said (RustGIS draws it normally, beneath the layer), Normal isn't;
     // an offset in map units is said with the effects' code.
-    for (mode, said) in [("13", true), ("0", false)] {
+    for (mode, said) in
+        [(r#"<Option name="blend_mode" value="13"/>"#, true), ("", true), (r#"<Option name="blend_mode" value="0"/>"#, false)]
+    {
         let fx = stack(&format!(
-            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="{mode}"/><Option name="offset_unit" value="MapUnit"/></Option></effect>"#
+            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/>{mode}<Option name="offset_unit" value="MapUnit"/></Option></effect>"#
         ));
         let qml = format!(
             r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol" referencescale="25000">{fx}{}</renderer-v2></qgis>"#,
@@ -1116,6 +1118,17 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
         assert_eq!(t.iter().any(|t| t.contains("settings that don't read")), said, "{t:?}");
         assert!(!t.iter().any(|t| t.contains("stacks inside a stack")), "{t:?}");
     }
+    // An opacity that doesn't read gives way to a transparency, as QGIS reads them; still said.
+    let fx = stack(
+        r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="opacity" value="bad"/><Option name="transparency" value="0.75"/></Option></effect>"#,
+    );
+    let qml =
+        format!(r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{fx}{}</renderer-v2></qgis>"#, symbol("fill", "SimpleFill", ""));
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    let sh = s.shadow.flatten().expect("a shadow");
+    assert!((sh.opacity - 0.25).abs() < 1e-9, "{sh:?}");
+    assert!(texts(&report).iter().any(|t| t.contains("settings that don't read")), "{:?}", texts(&report));
     // The renderer's shadow, and two different ones in its symbol layers: those are left out, not
     // said to be drawn as the first.
     let other = stack(
