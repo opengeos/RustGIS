@@ -212,3 +212,78 @@ fn an_empty_file_is_refused_and_leaves_the_svg() {
     assert!(arrowed(json!({"path": empty.to_str().unwrap()})).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A saved SVG that can't be drawn leaves the built-in arrow, and every export says so, once
+/// (#4308); an arrow whose SVG draws, or one with none, says nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_saved_svg_that_cant_be_drawn_is_said_by_every_export() {
+    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-said-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    let said_of = |s: &mut Session, file: &str| -> Vec<String> {
+        let mark = s.notice_mark();
+        let path = dir.join(file).display().to_string();
+        s.run("layout.export", &json!({"path": path, "dpi": 36})).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("north arrow(s)")).collect()
+    };
+    // Clean side: it draws.
+    for file in ["a.png", "a.pdf", "a.svg"] {
+        assert!(said_of(&mut s, file).is_empty(), "{file}");
+    }
+    // A saved file the command would refuse: not an image.
+    let kind = &mut s.project.layouts[0].elements.iter_mut().find(|e| u64::from(e.id) == id).unwrap().kind;
+    let rustgis_map::layout::ElementKind::NorthArrow { svg, .. } = kind else { panic!("a north arrow") };
+    *svg = Some("not an image".into());
+    for file in ["b.png", "b.pdf", "b.svg"] {
+        let said = said_of(&mut s, file);
+        assert_eq!(said.len(), 1, "{file}: {said:?}");
+        assert!(said[0].starts_with("1 north arrow(s) have an SVG that can't be drawn"), "{file}: {said:?}");
+        assert!(said[0].contains("are drawn as the built-in arrow: North Arrow ("), "{file}: {said:?}");
+        assert!(said[0].contains("take it away with \"svg\": null"), "{file}: {said:?}");
+    }
+    // Taking the SVG away, as the notice says, ends it.
+    s.run("layout.update", &json!({"element": id, "svg": null})).unwrap();
+    assert!(said_of(&mut s, "c.png").is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The keys an SVG arrow takes and doesn't draw (#4308): `layout.update` and `layout.addElement`
+/// say so, naming those given; keys that do apply, an arrow with none, or an SVG taken away in the
+/// same call say nothing.
+#[test]
+fn keys_an_svg_arrow_does_not_draw_are_said() {
+    let said_by = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("the SVG draws the arrow")).collect()
+    };
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    let update = |s: &mut Session, p: Value| {
+        let mark = s.notice_mark();
+        let mut p = p;
+        p["element"] = json!(id);
+        s.run("layout.update", &p).unwrap();
+        said_by(s, mark)
+    };
+    let said = update(&mut s, json!({"style": "star", "haloWidth": 1.0, "font": "serif"}));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("Element Properties: "), "{said:?}");
+    assert!(said[0].contains("style, font, haloWidth"), "{said:?}");
+    assert!(!said[0].contains("fill"), "{said:?}");
+    // The colours are drawn into the SVG: nothing to say.
+    assert!(update(&mut s, json!({"fill": "#336699", "outline": "#112233"})).is_empty());
+    // The same keys, with the SVG taken away in the same call: the arrow is drawn from them.
+    assert!(update(&mut s, json!({"svg": null, "style": "star"})).is_empty());
+    // An arrow with none says nothing for them.
+    assert!(update(&mut s, json!({"style": "compass"})).is_empty());
+    // The same for an arrow added with an SVG.
+    let mut w = world();
+    map_layout(&mut w);
+    let mark = w.notice_mark();
+    w.run("layout.addElement", &json!({"kind": "northArrow", "svg": SQUARE, "style": "star"})).unwrap();
+    let said = said_by(&w, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("Add Element: ") && said[0].contains("style"), "{said:?}");
+    let mark = w.notice_mark();
+    w.run("layout.addElement", &json!({"kind": "northArrow", "style": "star"})).unwrap();
+    assert!(said_by(&w, mark).is_empty());
+}

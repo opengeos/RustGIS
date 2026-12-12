@@ -544,7 +544,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   read as a marker's SVG is: one with filters, text, images, links to other files or animation, or
   with more to draw than a marker's may, or over 256 KiB of text, is refused and the layout left
   as it was. The arrow's `"style"`, `"font"`, `"fallback"` and halo are kept but have no
-  effect while it has an SVG, and PDF and SVG exports carry it as an image, drawn at 256 to 700
+  effect while it has an SVG, and a command that gives them says so. A saved SVG that can't be
+  drawn (a file written by another version, or damaged) leaves the built-in arrow, and the view and
+  every export say so, naming the arrow; `"svg":null` takes it away. PDF and SVG exports carry it as an image, drawn at 256 to 700
   pixels on its longer side whatever the export's resolution, so a large arrow in a high-resolution
   print is softer than the built-in vector one.
   A scale bar's pick its

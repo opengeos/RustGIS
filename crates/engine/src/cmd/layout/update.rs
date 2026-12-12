@@ -44,6 +44,18 @@ fn too_long() -> String {
     format!("the north arrow's SVG is over {} KiB", rustgis_render::NORTH_SVG_BYTES >> 10)
 }
 
+/// What a north arrow that has an SVG after `p` is told of the keys `p` gives that it takes and
+/// doesn't draw (#4308): the SVG draws the whole arrow, the `N` too, so the colours apply (they
+/// are set in the SVG) and these do not. Said as `title`, naming the keys given.
+pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: usize, id: u32, p: &Value, title: &str) {
+    let svg = s.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| e.kind.north_arrow_uses_svg());
+    let given: Vec<&str> = ["style", "font", "fallback"].into_iter().chain(HALO_KEYS).filter(|k| gives(p, k)).collect();
+    if svg && !given.is_empty() {
+        let list = given.join(", ");
+        s.notify(format!("{title}: {list} aren't drawn: the SVG draws the arrow, the N too"), false);
+    }
+}
+
 /// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
 /// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
 /// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
@@ -1323,6 +1335,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     say_off_pages(s, &off);
     say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);
+    say_svg_arrow_keys_ignored(s, li, id, p, "Element Properties");
     if let Some(w) = font_told {
         return Ok(json!({"warning": w}));
     }

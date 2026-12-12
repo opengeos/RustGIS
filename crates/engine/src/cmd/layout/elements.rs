@@ -1071,6 +1071,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         held.extend(held_rows(p));
     }
     say_held(s, "Add Element", held);
+    if kind == "northArrow" {
+        update::say_svg_arrow_keys_ignored(s, i, id, p, "Add Element");
+    }
     if kind == "chart"
         && let Some(v) = p.get("barOutline")
         && let Some(said) = nested_ignored_keys("layout.addElement barOutline", v, OUTLINE_STYLE_KEYS)
