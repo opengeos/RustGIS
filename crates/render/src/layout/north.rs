@@ -77,3 +77,142 @@ pub(super) fn north_arrow(
     }
     text::styled_at(pm, "N", left, ny, px, outline, face, 0.0);
 }
+
+/// A north arrow drawn from the user's own SVG `img` (#4308): fitted in `r`, turned about the
+/// middle of `r` so north lies `bearing` degrees anticlockwise of up, as [`north_arrow`] turns its arrow.
+pub(super) fn north_svg(pm: &mut Canvas, r: Rect, img: &tiny_skia::Pixmap, bearing: f64) {
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let s = (r.width() / iw).min(r.height() / ih);
+    let (mx, my) = (r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+    // North lies `bearing` anticlockwise of the page's up, as in `north_arrow`.
+    let degrees = if bearing.is_finite() { -bearing as f32 } else { 0.0 };
+    let t = Transform::from_scale(s, s)
+        .post_translate(mx - iw * s / 2.0, my - ih * s / 2.0)
+        .post_concat(Transform::from_rotate_at(degrees, mx, my));
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+    pm.draw_pixmap(0, 0, img.as_ref(), &paint, t, None);
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+
+    const SQUARE: &str =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="param(fill) #00f"/></svg>"#;
+    /// A triangle pointing up, filling the top half of its square.
+    const ARROW: &str =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0 L10 5 L0 5 Z" fill="param(fill) #00f"/></svg>"#;
+
+    fn text(t: &str) -> std::sync::Arc<str> {
+        t.into()
+    }
+
+    /// A frame drawn again finds the picture it drew, and another colour makes another.
+    #[test]
+    fn the_svg_is_read_once_for_a_colour() {
+        let (red, green) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 255, 0));
+        let svg = text(SQUARE);
+        let a = crate::picture::north_svg(&svg, red, red).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &crate::picture::north_svg(&svg, red, red).unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(&a, &crate::picture::north_svg(&svg, green, red).unwrap()));
+    }
+
+    /// A colour picker dragged over an arrow's SVG spends none of what picture markers share: after
+    /// more colours than the run's bytes allow images, a marker still decodes.
+    #[test]
+    fn colours_do_not_spend_the_picture_markers_budget() {
+        use base64::Engine;
+        let svg = text(SQUARE);
+        for i in 0..700_u32 {
+            let c = Rgba::rgb((i % 256) as u8, (i / 256) as u8, 7);
+            crate::picture::north_svg(&svg, c, c).unwrap();
+        }
+        let marker = base64::engine::general_purpose::STANDARD
+            .encode(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>"#);
+        assert!(crate::picture::check(&marker).is_ok());
+    }
+
+    /// A ninth colour lets one drawn SVG go, not all eight: a layout with more arrows than the cache
+    /// holds must not read every one of them again each frame.
+    #[test]
+    fn a_ninth_colour_lets_one_kept_svg_go() {
+        let svg = text(SQUARE);
+        for i in 0..9_u8 {
+            let c = Rgba::rgb(i, 0, 7);
+            crate::picture::north_svg(&svg, c, c).unwrap();
+        }
+        assert_eq!(crate::picture::north_svg_kept(), 8);
+    }
+
+    /// What goes first is the arrow drawn longest ago, not any: one drawn again each frame stays when others arrive.
+    #[test]
+    fn the_least_recently_drawn_svg_goes_first() {
+        let svg = text(SQUARE);
+        let colour = |i: u8| Rgba::rgb(i, 0, 7);
+        let first = crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap();
+        let second = crate::picture::north_svg(&svg, colour(1), colour(1)).unwrap();
+        for i in 2..8_u8 {
+            crate::picture::north_svg(&svg, colour(i), colour(i)).unwrap();
+        }
+        // Drawn again, so colour 1 is now the oldest; a ninth colour lets that one go.
+        assert!(std::sync::Arc::ptr_eq(&first, &crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap()));
+        crate::picture::north_svg(&svg, colour(8), colour(8)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(&second, &crate::picture::north_svg(&svg, colour(1), colour(1)).unwrap()));
+    }
+
+    /// A text past the byte cap is refused before it is parsed or kept: a frame drawn again costs it nothing.
+    #[test]
+    fn an_oversized_svg_is_refused_before_it_is_parsed_or_kept() {
+        let big = text(&"x".repeat(crate::picture::NORTH_SVG_BYTES + 1));
+        let c = Rgba::rgb(1, 2, 3);
+        assert!(matches!(crate::picture::north_svg(&big, c, c), Err(crate::picture::MarkerRefusal::TooManyBytes)));
+        assert_eq!(crate::picture::north_svg_kept(), 0);
+    }
+
+    /// Large drawings kept for several colours stay within the bytes a thread keeps, one going at a time.
+    #[test]
+    fn kept_pixels_stay_within_the_bytes_a_thread_keeps() {
+        let wide = text(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000"><rect width="1000" height="1000" fill="param(fill) #00f"/></svg>"#,
+        );
+        for i in 0..12_u8 {
+            let c = Rgba::rgb(i, 9, 9);
+            crate::picture::north_svg(&wide, c, c).unwrap();
+        }
+        assert!(crate::picture::north_svg_kept() <= 8);
+        assert!(crate::picture::north_svg_kept_bytes() <= 8 << 20);
+    }
+
+    /// What a project replaced lets go ([`crate::picture::forget_decoded`]) leaves no kept SVG.
+    #[test]
+    fn the_kept_svgs_are_let_go_with_the_decoded_pictures() {
+        let blue = Rgba::rgb(0, 0, 255);
+        crate::picture::north_svg(&text(SQUARE), blue, blue).unwrap();
+        assert!(crate::picture::north_svg_kept() > 0);
+        crate::picture::forget_decoded();
+        assert_eq!(crate::picture::north_svg_kept(), 0);
+    }
+
+    /// The SVG is drawn in the element's fill, upright at bearing 0 and turned with the map: its
+    /// tip is at the top of the box, then, on a map turned a quarter clockwise (north to the left), at its left.
+    #[test]
+    fn the_svg_is_drawn_in_the_fill_and_turned_with_the_map() {
+        let red = Rgba::rgb(255, 0, 0);
+        let img = crate::picture::north_svg(&text(ARROW), red, red).unwrap();
+        let r = Rect::from_xywh(10.0, 10.0, 40.0, 40.0).unwrap();
+        let is_red = |bearing: f64, at: (u32, u32)| {
+            let mut c = Canvas::from_pixmap(Pixmap::new(60, 60).unwrap());
+            north_svg(&mut c, r, &img, bearing);
+            let px = c.into_pixmap().pixel(at.0, at.1).unwrap();
+            (px.red(), px.green(), px.blue(), px.alpha()) == (255, 0, 0, 255)
+        };
+        // The triangle covers the top half of the box: the middle of its top and its base's middle.
+        assert!(is_red(0.0, (30, 22)));
+        assert!(!is_red(0.0, (47, 30)));
+        // North lies to the left on a map turned a quarter clockwise: it covers the left half.
+        assert!(is_red(90.0, (22, 30)));
+        assert!(!is_red(90.0, (38, 30)));
+        assert!(!is_red(90.0, (30, 22)));
+    }
+}

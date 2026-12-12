@@ -293,6 +293,18 @@ loss_codes! {
         "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
         "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
     ),
+    DroppedPicture => (
+        "dropped.picture",
+        Dropped,
+        "A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.",
+        "Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane), or give it an image that is not damaged or too large.",
+    ),
+    DroppedNorthSvg => (
+        "dropped.north-svg",
+        Dropped,
+        "A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.",
+        "Give the north arrow another SVG with layout.update and svg or path, or take it away with svg set to null to keep the built-in arrow.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,

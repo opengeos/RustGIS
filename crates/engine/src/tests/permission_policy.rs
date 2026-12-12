@@ -2813,6 +2813,55 @@ fn permission_policy_full_access_adds_and_changes_layout_elements() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A north arrow's SVG file is bound as a picture's file is (#4308): one in RustGIS's own settings
+/// is refused at Full access, on add and on update.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_refuses_a_north_arrow_svg_in_the_settings() {
+    if isolate_process_test("tests::permission_policy::permission_policy_full_access_refuses_a_north_arrow_svg_in_the_settings") {
+        return;
+    }
+    let mut s = world();
+    s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+    s.run("layout.addFrame", &json!({})).unwrap();
+    let full = outside_agent(AssistantAccess::Full);
+    let arrow = s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"northArrow"}))).unwrap();
+    let protected = std::env::temp_dir().join(format!("rustgis-north-protected-{}", std::process::id()));
+    std::fs::create_dir(&protected).unwrap();
+    rustgis_plugins::store::set_dir(Some(protected.clone()));
+    std::fs::write(
+        protected.join("n.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#,
+    )
+    .unwrap();
+    let said = "n.svg is in, or links into, RustGIS's own settings";
+    let error = s
+        .run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"northArrow","path":protected.join("n.svg")})))
+        .unwrap_err();
+    assert!(error.contains(said), "{error}");
+    let error = s
+        .run_scoped(full, &Call::command("layout.update", json!({"element":arrow["element"],"path":protected.join("n.svg")})))
+        .unwrap_err();
+    assert!(error.contains(said), "{error}");
+    std::fs::remove_dir_all(protected).ok();
+}
+
+/// A scoped run (the Assistant, a plugin) that stops at a north arrow's blank `path` names an SVG
+/// file, as the command's own refusal does, not a picture's PNG or JPEG.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_names_an_svg_when_a_north_arrow_path_is_refused() {
+    let mut s = world();
+    s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+    s.run("layout.addFrame", &json!({})).unwrap();
+    let full = outside_agent(AssistantAccess::Full);
+    let arrow = s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"northArrow"}))).unwrap();
+    let error = s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"northArrow","path":" "}))).unwrap_err();
+    assert!(error.contains("an SVG file") && !error.contains("PNG"), "{error}");
+    let error = s.run_scoped(full, &Call::command("layout.update", json!({"element":arrow["element"],"path":" "}))).unwrap_err();
+    assert!(error.contains("an SVG file") && !error.contains("PNG"), "{error}");
+}
+
 /// A local GeoTIFF and a new project file run at Full access, in the review the assistant's and the
 /// relay's cards come from as in the run; what still asks is refused with its step, the file that
 /// held it back and the way out (#3985).

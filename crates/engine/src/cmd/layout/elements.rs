@@ -1071,6 +1071,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         held.extend(held_rows(p));
     }
     say_held(s, "Add Element", held);
+    if kind == "northArrow" {
+        update::say_svg_arrow_keys_ignored(s, i, id, p, "Add Element");
+    }
     if kind == "chart"
         && let Some(v) = p.get("barOutline")
         && let Some(said) = nested_ignored_keys("layout.addElement barOutline", v, OUTLINE_STYLE_KEYS)
@@ -1422,6 +1425,8 @@ const ADD_NORTH_ARROW_KEYS: &[&str] = &[
     "halo",
     "haloColor",
     "haloWidth",
+    "svg",
+    "path",
 ];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
@@ -2003,7 +2008,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "northArrow", "bold": true})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, rotation, style, fill, outline, font, fallback, halo, haloColor, haloWidth)"
+            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, rotation, style, fill, outline, font, fallback, halo, haloColor, haloWidth, svg, path)"
         );
 
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();

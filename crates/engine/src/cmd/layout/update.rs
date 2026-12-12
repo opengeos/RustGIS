@@ -39,12 +39,79 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
     Ok(list)
 }
 
+/// Why an arrow's SVG of more than [`rustgis_render::NORTH_SVG_BYTES`] is refused.
+fn too_long() -> String {
+    format!("the north arrow's SVG is over {} KiB", rustgis_render::NORTH_SVG_BYTES >> 10)
+}
+
+/// What a north arrow that has an SVG after `p` is told of the keys `p` gives that it takes and
+/// doesn't draw (#4308): the SVG draws the whole arrow, the `N` too, so the colours apply (they
+/// are set in the SVG) and these do not. Said as `title`, naming the keys given.
+pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: usize, id: u32, p: &Value, title: &str) {
+    let svg = s.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| e.kind.north_arrow_uses_svg());
+    let given: Vec<&str> = ["style", "font", "fallback"].into_iter().chain(HALO_KEYS).filter(|k| gives(p, k)).collect();
+    if svg && !given.is_empty() {
+        let list = given.join(", ");
+        s.notify(
+            format!("{title}: {list} {} drawn: the SVG draws the arrow, the N too", if given.len() == 1 { "isn't" } else { "aren't" }),
+            false,
+        );
+    }
+}
+
+/// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
+/// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
+/// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
+/// A file is read on the command's thread, at most the [`rustgis_render::NORTH_SVG_BYTES`] an
+/// arrow's SVG may be, as [`picture_given`] reads a picture.
+fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, outline: Rgba) -> Result<Option<std::sync::Arc<str>>, String> {
+    // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
+    let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let path = north_path_param(p)?;
+    let text = match (svg, path) {
+        (Some(_), Some(_)) => return Err("give a north arrow an svg or a path, not both".into()),
+        (Some(Value::String(t)), None) => t.as_str().into(),
+        (Some(_), None) => return Err("svg is the text of an SVG image".into()),
+        (None, Some(path)) => {
+            let max = rustgis_render::NORTH_SVG_BYTES;
+            let bytes = crate::cmd::graphics::read_picture_file(path, max).map_err(|e| match e {
+                crate::cmd::graphics::PictureFileError::TooLarge(_) => too_long(),
+                e => e.message(picture_named(path)),
+            })?;
+            let text = String::from_utf8(bytes).map_err(|_| "the north arrow's SVG file isn't UTF-8 text".to_string())?;
+            // A blank file is no SVG: it would take the arrow's away, which only `svg: null` says.
+            if text.trim().is_empty() {
+                return Err("the north arrow's SVG file is empty".into());
+            }
+            text.into()
+        }
+        // `svg: null` alone takes it away.
+        (None, None) if p.get("svg").is_some() => return Ok(None),
+        (None, None) => match now {
+            // Only a new colour can change what the SVG costs: other edits keep the one there is.
+            Some(t) if p.get("fill").is_none() && p.get("outline").is_none() => return Ok(Some(t.clone())),
+            // The same text, so what the element holds stays where its drawn answers are kept.
+            Some(t) => t.clone(),
+            None => return Ok(None),
+        },
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    // Drawn once here, from the text the element will hold, so its first frame finds it kept.
+    rustgis_render::north_svg(&text, fill, outline).map_err(|why| match why {
+        rustgis_render::MarkerRefusal::TooManyBytes => too_long(),
+        why => format!("the north arrow's image {}", why.what()),
+    })?;
+    Ok(Some(text))
+}
+
 /// A north arrow or scale bar with the options in `p` over `kind`'s; `None` for other elements
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
-        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo } => {
-            if ["style", "fill", "outline", "font", "fallback"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
+        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo, svg } => {
+            if ["style", "fill", "outline", "font", "fallback", "svg", "path"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "classic, compass, triangle or star")? {
@@ -54,15 +121,9 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             };
             let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             let halo = text_halo(p, *halo)?;
-            Ok(Some(ElementKind::NorthArrow {
-                frame: *frame,
-                style,
-                fill: color(p, "fill", *fill)?,
-                outline: color(p, "outline", *outline)?,
-                font,
-                font_name,
-                halo,
-            }))
+            let (fill, outline) = (color(p, "fill", *fill)?, color(p, "outline", *outline)?);
+            let svg = north_svg_given(p, svg.as_ref(), fill, outline)?;
+            Ok(Some(ElementKind::NorthArrow { frame: *frame, style, fill, outline, font, font_name, halo, svg }))
         }
         ElementKind::ScaleBar {
             frame,
@@ -219,6 +280,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if let Ok(li) = index(s, p)
         && is_profile(s, li, id)
     {
+        // An svg is a north arrow's alone, even null.
+        if p.get("svg").is_some() {
+            return Err("only a north arrow takes an svg".into());
+        }
         // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
         if p.get("divisionValue").is_some() {
             return Err(ONLY_SCALE_BAR_DETAILS.into());
@@ -442,6 +507,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
         return Err(NORTH_ARROW_NO_COLOR.into());
+    }
+    if p.get("svg").is_some() && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
+        return Err("only a north arrow takes an svg".into());
     }
     if gives(p, "outline") && matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
         return Err(SCALE_BAR_NO_OUTLINE.into());
@@ -725,6 +793,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // file is read on another element.
     let new_picture = match kind_now {
         Some(ElementKind::Picture { .. }) => picture_given(p)?,
+        // A north arrow takes a file (`path`) for its SVG, never an image.
+        Some(ElementKind::NorthArrow { .. }) if gives(p, "image") => {
+            return Err("a north arrow takes an svg or a path, not an image".into());
+        }
+        Some(ElementKind::NorthArrow { .. }) => None,
         _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
         _ => None,
     };
@@ -1265,6 +1338,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     say_off_pages(s, &off);
     say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);
+    say_svg_arrow_keys_ignored(s, li, id, p, "Element Properties");
     if let Some(w) = font_told {
         return Ok(json!({"warning": w}));
     }

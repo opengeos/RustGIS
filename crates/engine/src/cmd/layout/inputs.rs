@@ -92,14 +92,19 @@ pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_
             legend_may_read_source(input, layout, frame_of(layout, p)?)
         });
     if !unlisted {
-        bind_picture_file(&mut inputs, p, kind == "picture")?;
+        bind_picture_file(&mut inputs, p, Some(kind).filter(|k| matches!(*k, "picture" | "northArrow")))?;
     }
     Ok(inputs)
 }
 
-/// Binds a picture's exact path, or an empty list for an element that reads no files.
-fn bind_picture_file(inputs: &mut crate::cmd::Inputs, p: &Value, picture: bool) -> Result<(), String> {
-    let path = if picture { picture::picture_path_param(p)?.map(std::path::PathBuf::from) } else { None };
+/// Binds a picture's or a north arrow's SVG's exact path, or an empty list for an element that reads no files.
+/// `kind` is the element's, when it takes a file: a north arrow's refusals say SVG, a picture's say image.
+fn bind_picture_file(inputs: &mut crate::cmd::Inputs, p: &Value, kind: Option<&str>) -> Result<(), String> {
+    let path = match kind {
+        Some("northArrow") => picture::north_path_param(p)?.map(std::path::PathBuf::from),
+        Some(_) => picture::picture_path_param(p)?.map(std::path::PathBuf::from),
+        None => None,
+    };
     inputs.file_given = path.clone();
     inputs.file_places = Some(path.into_iter().collect());
     Ok(())
@@ -291,7 +296,12 @@ pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>
         _ => false,
     };
     if !unlisted {
-        bind_picture_file(&mut inputs, p, matches!(kind, Some(ElementKind::Picture { .. })))?;
+        let file = match kind {
+            Some(ElementKind::Picture { .. }) => Some("picture"),
+            Some(ElementKind::NorthArrow { .. }) => Some("northArrow"),
+            _ => None,
+        };
+        bind_picture_file(&mut inputs, p, file)?;
     }
     Ok(inputs)
 }
