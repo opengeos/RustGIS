@@ -1029,17 +1029,18 @@ fn draw_page(
                     // A PDF or SVG records the picture, not vectors: said once for each arrow.
                     if pm.is_recording() {
                         crate::approximations::note_loss(
-                            format!("\0north svg as a picture {}", e.id),
+                            format!("\0north svg as a picture {}\0{}", e.id, layout.name),
                             rustgis_data::loss::LossCode::ApproximatedNorthSvg,
                             format!(
-                                "The export draws the north arrow \"{}\" ({}) from its SVG as a picture 256 to 700 pixels on its longer side, \
-                                 not as vectors: a large arrow in a high-resolution print is softer than the built-in one",
+                                "The export draws the north arrow \"{}\" ({}) in layout '{}' from its SVG as a picture 256 to 700 pixels on \
+                                 its longer side, not as vectors: a large arrow in a high-resolution print is softer than the built-in one",
                                 notice_cut(&e.name),
-                                e.id
+                                e.id,
+                                notice_cut(&layout.name)
                             ),
                         );
                     }
-                    north_svg(&mut pm, r, &img, bearing);
+                    draw_north_svg(&mut pm, r, &img, bearing);
                 } else {
                     let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
                     north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)

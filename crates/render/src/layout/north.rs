@@ -80,7 +80,7 @@ pub(super) fn north_arrow(
 
 /// A north arrow drawn from the user's own SVG `img` (#4308): fitted in `r`, turned about the
 /// middle of `r` so north lies `bearing` degrees anticlockwise of up, as [`north_arrow`] turns its arrow.
-pub(super) fn north_svg(pm: &mut Canvas, r: Rect, img: &tiny_skia::Pixmap, bearing: f64) {
+pub(super) fn draw_north_svg(pm: &mut Canvas, r: Rect, img: &tiny_skia::Pixmap, bearing: f64) {
     let (iw, ih) = (img.width() as f32, img.height() as f32);
     let s = (r.width() / iw).min(r.height() / ih);
     let (mx, my) = (r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
@@ -161,6 +161,23 @@ mod svg_tests {
         assert!(!std::sync::Arc::ptr_eq(&second, &crate::picture::north_svg(&svg, colour(1), colour(1)).unwrap()));
     }
 
+    /// Whether the colours reach an SVG: only through the `param(fill)` and `param(outline)` that
+    /// are attribute values or `style` entries, not through `param(fill-opacity)`, a title, a
+    /// comment or a style sheet, which are never set.
+    #[test]
+    fn an_svgs_colours_are_taken_only_by_its_own_fill_and_outline_parameters() {
+        let svg = |inner: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">{inner}</svg>"#);
+        let takes = |inner: &str| crate::picture::north_svg_takes_colours(&svg(inner));
+        assert_eq!(takes(r#"<rect width="9" height="9" fill="param(fill) #00f" stroke="param(outline) #000"/>"#), (true, true));
+        assert_eq!(takes(r#"<rect width="9" height="9" style="fill:param(outline) #00f"/>"#), (false, true));
+        assert_eq!(
+            takes(r#"<rect width="9" height="9" fill-opacity="param(fill-opacity) 1" stroke-width="param(outline-width) 1"/>"#),
+            (false, false)
+        );
+        assert_eq!(takes(r#"<title>param(fill)</title><!-- param(outline) --><rect width="9" height="9"/>"#), (false, false));
+        assert_eq!(takes(r#"<style>rect { fill: param(fill) }</style><rect width="9" height="9"/>"#), (false, false));
+    }
+
     /// A text past the byte cap is refused before it is parsed or kept: a frame drawn again costs it nothing.
     #[test]
     fn an_oversized_svg_is_refused_before_it_is_parsed_or_kept() {
@@ -203,7 +220,7 @@ mod svg_tests {
         let r = Rect::from_xywh(10.0, 10.0, 40.0, 40.0).unwrap();
         let is_red = |bearing: f64, at: (u32, u32)| {
             let mut c = Canvas::from_pixmap(Pixmap::new(60, 60).unwrap());
-            north_svg(&mut c, r, &img, bearing);
+            draw_north_svg(&mut c, r, &img, bearing);
             let px = c.into_pixmap().pixel(at.0, at.1).unwrap();
             (px.red(), px.green(), px.blue(), px.alpha()) == (255, 0, 0, 255)
         };

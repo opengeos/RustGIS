@@ -143,6 +143,33 @@ fn parse(text: &str) -> Result<roxmltree::Document<'_>, Refusal> {
 /// the `param(…)` it replaces, but a `style` is written back with its text entities expanded, so
 /// the result isn't bounded by `text`'s length: it is refused once longer than a marker image may
 /// be.
+/// Whether `text` has a `param(fill)` and a `param(outline)` that [`with_params`] sets: as an
+/// attribute's value or an entry of a `style` attribute, as it reads them, not in a title, a
+/// comment or a style sheet. `(true, true)` for text that doesn't parse, which draws no differently.
+pub(super) fn takes_colours(text: &str) -> (bool, bool) {
+    let Ok(doc) = parse(text) else { return (true, true) };
+    let name = |value: &str| {
+        let value = value.trim_start().to_ascii_lowercase();
+        value.strip_prefix("param(")?.split_once(')').map(|(name, _)| name.to_string())
+    };
+    let (mut fill, mut outline) = (false, false);
+    for a in doc.descendants().flat_map(|n| n.attributes()) {
+        let values: Vec<&str> = if a.name() == "style" {
+            a.value().split(';').filter_map(|e| e.split_once(':')).map(|(_, v)| v).collect()
+        } else {
+            vec![a.value()]
+        };
+        for value in values {
+            match name(value).as_deref() {
+                Some("fill") => fill = true,
+                Some("outline") => outline = true,
+                _ => {}
+            }
+        }
+    }
+    (fill, outline)
+}
+
 pub(super) fn with_params(text: &str, colours: &SvgColours) -> Result<Option<String>, Refusal> {
     let doc = parse(text)?;
     let width = outline_width(doc.root_element(), colours);

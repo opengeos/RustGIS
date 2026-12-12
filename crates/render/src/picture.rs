@@ -709,8 +709,7 @@ thread_local! {
 /// Whether an arrow's SVG `text` has a `param(fill…)` and a `param(outline…)` for its colours to
 /// set ([`north_svg`]): the colours reach an SVG only through them.
 pub fn north_svg_takes_colours(text: &str) -> (bool, bool) {
-    let lower = text.to_ascii_lowercase();
-    (lower.contains("param(fill"), lower.contains("param(outline"))
+    svg::takes_colours(text)
 }
 
 /// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and
