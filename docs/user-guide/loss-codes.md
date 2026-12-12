@@ -378,7 +378,7 @@ A layout north arrow's own SVG could not be drawn, so the built-in arrow was dra
 arrows drawn as the built-in arrow. `layout.update` refuses such an SVG when it is given, so this
 is a saved layout that holds one: a file written by another version, or edited by hand.
 
-**What to do:** Give the north arrow another SVG with layout.update and svg or path, or take it away with svg set to null to keep the built-in arrow.
+**What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null to keep the built-in arrow.
 
 ## Changed
 
@@ -609,7 +609,7 @@ arrow drawn from its own SVG (`svg` on a north arrow), and a PNG export, or the 
 page makes that arrow bigger than its picture. A PNG that draws it smaller says nothing, and the
 built-in arrow is vectors, so it never says it.
 
-**What to do:** Where a sharp arrow matters, use the built-in arrow, or make the arrow's box smaller so its picture isn't enlarged.
+**What to do:** Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.
 
 ## Assumed
 

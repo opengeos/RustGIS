@@ -303,7 +303,7 @@ loss_codes! {
         "dropped.north-svg",
         Dropped,
         "A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.",
-        "Give the north arrow another SVG with layout.update and svg or path, or take it away with svg set to null to keep the built-in arrow.",
+        "Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null to keep the built-in arrow.",
     ),
     ChangedRepaired => (
         "changed.repaired",
@@ -375,7 +375,7 @@ loss_codes! {
         "approximated.north-svg",
         Approximated,
         "A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.",
-        "Where a sharp arrow matters, use the built-in arrow, or make the arrow's box smaller so its picture isn't enlarged.",
+        "Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.",
     ),
     ApproximatedDatum => (
         "approximated.datum",
