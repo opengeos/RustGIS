@@ -944,6 +944,11 @@ async fn fetch_reached(
             if range.is_some_and(|(a, _)| whole && a > 0) {
                 return Err(message_with_address(&url, cache::NO_RANGES));
             }
+            // A range answered (206) with other octets than asked for: never read as the range (#4126).
+            let content_range = resp.headers().get("content-range").ok().flatten();
+            if let Some(refused) = crate::request::other_octets_refused(&url, range, resp.status(), content_range.as_deref()) {
+                return Err(refused);
+            }
             // One byte past such a range is read, no further (#3936): a longer file is a server
             // without ranges, however large. The decoded bytes only: a gzipped answer's header gives
             // its wire length, which can pass the range while the file fits.
