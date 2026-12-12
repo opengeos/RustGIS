@@ -254,6 +254,10 @@ jobs:
           if [ ! -x target/debug/rustgis-cli ] || { [ "$PACKAGES" != --workspace ] && [[ " $PACKAGES " != *" -p rustgis-cli "* ]]; }; then
             cargo build --locked -p rustgis-cli
           fi
+          echo "::group::EXPERIMENT: with the page cache as the build left it"
+          cargo xtask memory --cli target/debug/rustgis-cli || echo "EXPERIMENT: failed with a warm page cache"
+          echo "::endgroup::"
+          sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
           cargo xtask memory --cli target/debug/rustgis-cli
 
   # One slice of the tests `linux` built (`--partition slice`: round-robin over every test, so the
