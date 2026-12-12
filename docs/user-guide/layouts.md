@@ -1001,7 +1001,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   with the loss code [`dropped.off-page`](loss-codes.md#dropped.off-page), which `--strict`
   refuses.
 - **Text** and **Dynamic Text**: `{date}`, `{time}`, `{scale}`, `{map}`, `{crs}`, `{page}`,
-  `{pages}`, `{pageName}` and `{layout}` fill in when the page is drawn; the Format pane's
+  `{pages}`, `{pageName}` and `{layout}` fill in when the page is drawn, the date and time as the
+  computer's clock shows them, in its time zone (in the web app, the browser's); the Format pane's
   **Insert Dynamic Text** menu, under the text, lists each with what it shows. A layer's figures
   fill in too (#2853): `{count:Cities}` is how many features the layer has, and `{sum:Cities:pop}`,
   `{mean:Cities:pop}`, `{min:Cities:pop}` and `{max:Cities:pop}` add up, average or pick the least
@@ -1173,6 +1174,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update={"element":4,"background":{"fill":"#FFFFFFCC","radius":1,"padding":1.5}}`; the keys
   not given keep theirs, and `"background":null` removes it. `layout.addElement` takes it too. A
   map frame draws its own map and paper, so a background on one is refused.
+- **Shadow**: a rectangle can cast a soft shadow on what is under it, to lift a box or a card off
+  the page. The shadow is the rectangle's fill and outline, moved right and down, blurred, and
+  drawn just under the rectangle, over what is lower on the page; it moves, resizes, hides and
+  turns with the rectangle, and still falls right and down on the page when the rectangle is
+  turned. Set it by command (there is no Shadow section in the Format pane yet):
+  `layout.update={"element":4,"shadow":{"dx":1.5,"dy":2,"blur":3,"color":"#000000","opacity":0.35}}`,
+  in millimetres (offsets -25 to 25, blur 0 to 12) and an opacity of 0 to 1; those are the defaults,
+  which `"shadow":{}` gives a new shadow (one already there keeps its values), the keys not given
+  keep theirs, and `"shadow":null` removes it. A PNG export draws it at the export's resolution;
+  in a PDF or SVG it is a picture of up to 300 dpi under the rectangle, which stays a vector shape.
+  Other kinds refuse a shadow so far.
 - **Ink**: a legend, a colorbar, a table and a chart draw their text and lines in dark grey; turn on
   **Ink** in the Format pane and pick its colour to read them on a dark page or over imagery. It
   starts white when the colour shown at the element's centre is dark, and dark grey otherwise: that
