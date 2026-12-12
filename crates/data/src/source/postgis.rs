@@ -1880,12 +1880,12 @@ impl FeatureSource for PostgisSource {
         &self.info
     }
 
-    /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
-    /// condition.
     fn numbers_rows(&self) -> bool {
         self.numbered
     }
 
+    /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
+    /// condition.
     fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
         let (source, applied) = self.narrowed_by(query, fields)?;
         Some(Narrowed { source: Box::new(source), applied })

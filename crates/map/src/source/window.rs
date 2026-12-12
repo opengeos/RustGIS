@@ -849,6 +849,17 @@ mod tests {
             let notes = layer.source.as_mut().unwrap().take_read_notes();
             let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
             assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "numbered: {numbered}");
+            // A second clearing, after the first notice was taken, is said again.
+            let rows = &layer.dataset.features;
+            if let Some(row) = (0..rows.len()).find(|&r| rows.value(r, 0) == &Value::Int(1)) {
+                layer.selection.push(row);
+            }
+            layer.definition_query = Some("week >= 1".into());
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            let notes = layer.source.as_mut().unwrap().take_read_notes();
+            let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
+            assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "again, numbered: {numbered}");
         }
     }
 

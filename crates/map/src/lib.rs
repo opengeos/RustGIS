@@ -1024,9 +1024,10 @@ impl Layer {
         let selected = !self.selection.is_empty() || !src.saved_selection.is_empty();
         if src.set_query(self.definition_query.as_deref(), &self.dataset.fields, env) && selected {
             self.selection.clear();
-            src.saw_read_notes(&[rustgis_data::loss::Note::plain(
-                "the selection was cleared: the table has no key, so its features are numbered as read, and the new definition query numbers them anew",
-            )]);
+            // Said on each clearing, not once for the opening: each is a new action of the user's.
+            src.say(rustgis_data::loss::Note::plain(
+                "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew",
+            ));
         }
         // A failed read leaves nothing drawn for it (its error shows in Layers), not the
         // previous view's features.

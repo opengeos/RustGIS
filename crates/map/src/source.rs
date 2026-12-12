@@ -1367,6 +1367,15 @@ impl SourceLayer {
         }
     }
 
+    /// Queues `note` for [`SourceLayer::take_read_notes`] each time something happens to the
+    /// layer, not once for the opening as [`SourceLayer::saw_read_notes`] does: only the same note
+    /// still waiting to be taken isn't queued again.
+    pub(crate) fn say(&mut self, note: rustgis_data::loss::Note) {
+        if !self.read_notes.iter().any(|n| n.text == note.text && n.loss == note.loss) {
+            self.read_notes.push(note);
+        }
+    }
+
     /// What view reads said they lost or assumed ([`Batch::notes`]) and haven't said yet, each
     /// kind once for the opening ([`SourceLayer::saw_read_notes`]).
     pub fn take_read_notes(&mut self) -> rustgis_data::loss::Notes {
