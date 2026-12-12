@@ -459,15 +459,24 @@ fn until_not(h: &mut View, first: Option<web_time::Instant>) {
 
 #[test]
 fn a_drawing_the_page_was_zoomed_under_is_stopped_and_nothing_of_it_is_shown() {
-    let (mut h, release, seen) = view_held(app());
-    let first = started(&h);
+    let mut h = view(app());
+    settle(&mut h);
+    let before = h.state().layout.texture.as_ref().map(|t| t.id());
+    assert!(before.is_some(), "a page to keep");
+    let (release, hold) = mpsc::channel();
+    let seen = Arc::new(AtomicBool::new(false));
+    h.state_mut().layout.worker.hold = Some((hold, seen.clone()));
     h.state_mut().layout.zoom = 2.0;
+    h.step();
+    assert!(h.state().page_drawing());
+    let first = started(&h);
+    h.state_mut().layout.zoom = 4.0;
     h.step();
     assert_eq!(started(&h), first, "no second drawing starts beside it");
     release.send(()).unwrap();
     until_not(&mut h, first);
     assert!(seen.load(Ordering::Relaxed), "the drawing was stopped");
-    assert!(h.state().layout.texture.is_none(), "the stopped drawing's page is not shown, not even as the one before");
+    assert_eq!(h.state().layout.texture.as_ref().map(|t| t.id()), before, "the stopped drawing's page is not shown: the one before stays");
     settle(&mut h);
     assert!(current(&h) && h.state().layout.texture.is_some(), "the new one lands");
     assert_eq!(said(&h, "couldn't be drawn"), 0);
