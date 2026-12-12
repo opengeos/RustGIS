@@ -110,13 +110,6 @@ jobs:
               sed 's/^/- `/; s/$/`/' "flaky-$RUNNER.txt"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-      # A warning for each test that took 5 s or longer, so the slowest don't grow unnoticed: they
-      # set how long the tests take, and the merge queue waits for them. Linux only, as its times
-      # are the ones compared.
-      - name: Slow tests
-        if: ${{ !cancelled() && inputs.packages != 'none' && matrix.os == 'ubuntu-latest' }}
-        shell: bash
-        run: .github/scripts/slow-tests.sh 5 target/nextest/ci/junit.xml
       # ci.yml's `flaky` job reads these on a push to main. The nightly run and pull requests only
       # show the summary.
       - name: Keep the flaky tests' names
@@ -217,7 +210,10 @@ jobs:
           RUSTGIS_REQUIRE_DUCKDB: "1"
         run: |
           set -euo pipefail
-          rm -f target/nextest/ci/junit.xml
+          # The first run's report is kept for `Slow tests`; this run writes its own.
+          if [ -f target/nextest/ci/junit.xml ]; then
+            mv target/nextest/ci/junit.xml target/nextest/ci/junit-first.xml
+          fi
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = merge_group ]; then
             filter="$(python3 .github/scripts/gdal-duckdb-filter.py)"
           else
@@ -248,3 +244,11 @@ jobs:
           name: flaky-programs
           path: flaky-programs.txt
           retention-days: 1
+      # A warning for each test that took 5 s or longer, so the slowest don't grow unnoticed: they
+      # set how long the tests take, and the merge queue waits for them. Both runs' reports, as the
+      # tests that need GDAL or DuckDB do their work only in the second. Linux only, as its times
+      # are the ones compared.
+      - name: Slow tests
+        if: ${{ !cancelled() && inputs.packages != 'none' && matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        run: .github/scripts/slow-tests.sh 5 target/nextest/ci/junit-first.xml target/nextest/ci/junit.xml
