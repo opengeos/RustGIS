@@ -122,7 +122,7 @@ impl Detail {
                 Note::loss(LossCode::ApproximatedNorthSvg, format!("{} north-arrow SVG(s) are drawn as {how}: {named}{more}", arrows.len()))
             }
             Self::MoreLosses { code, first, kinds, more } => {
-                // (`more with no kind left: those held were all said apart by the store it merged into.)
+                // (`more` with no kind left: those held were all said apart by the store it merged into.)
                 let count = if more { format!("at least {}", kinds.len().max(1)) } else { kinds.len().to_string() };
                 Note::loss(
                     code,
