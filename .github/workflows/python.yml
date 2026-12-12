@@ -88,7 +88,7 @@ jobs:
                 if ! grep -zqE '^(apps/rustgis-python/|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$|\.github/scripts/platforms\.sh$)' "$changed_file"; then
                   run_tests=false
                 fi
-                if ! grep -zqE '^(apps/rustgis-python/(pyproject\.toml|build\.rs|README\.md|LICENSE|THIRD-PARTY-LICENSES\.txt|tests/test_session\.py)$|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$)' "$changed_file"; then
+                if ! grep -zqE '^(apps/rustgis-python/(pyproject\.toml|build\.rs|README\.md|LICENSE|THIRD-PARTY-LICENSES\.txt|tests/test_session\.py)$|(.*/)?Cargo\.(toml|lock)$|LICENSE$|THIRD-PARTY-LICENSES\.txt$|\.github/workflows/(python|test-python)\.yml$|\.github/scripts/platforms\.sh$)' "$changed_file"; then
                   pr_fast=true
                 fi
               fi
