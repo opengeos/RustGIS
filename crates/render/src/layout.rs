@@ -1409,16 +1409,16 @@ fn draw_shadow(pm: &mut Canvas, layout: &Layout, e: &rustgis_map::layout::Elemen
 
 /// The soft shadow element `e` casts (#3458), worked out at `sk` pixels a millimetre on the part
 /// of the page `bounds` covers (`bounds` at `k` pixels a millimetre): its shape as it draws it (a
-/// rectangle's or an ellipse's fill and outline), turned with it, moved by the offset, blurred and tinted, cut to
-/// that part of the page. Its place is in `sk` pixels from the corner of `bounds`. Nothing when the
-/// element has no shadow or its kind draws none.
+/// rectangle's or an ellipse's fill and outline), turned with it, moved by the offset, blurred and
+/// tinted, cut to that part of the page. Its place is in `sk` pixels from the corner of `bounds`.
+/// Nothing when the element has no shadow or its kind draws none.
 pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds, k): (tiny_skia::IntRect, f64)) -> crate::shadow::Cast {
     use crate::shadow::{Cast, Pad};
     let Some(shadow) = e.shadow.filter(|_| e.kind.casts_shadow()) else { return Cast::Nothing };
-    let (fill, outline, width) = match &e.kind {
-        ElementKind::Rectangle { fill, outline, width, .. } | ElementKind::Ellipse { fill, outline, width, .. } => {
-            (*fill, *outline, *width)
-        }
+    // A rectangle's corner radius; none for an ellipse.
+    let (fill, outline, width, dash, radius) = match &e.kind {
+        ElementKind::Rectangle { fill, outline, width, dash, radius } => (*fill, *outline, *width, dash.as_ref(), Some(*radius)),
+        ElementKind::Ellipse { fill, outline, width, dash } => (*fill, *outline, *width, dash.as_ref(), None),
         _ => return Cast::Nothing,
     };
     // A clear fill and no outline that shows draw nothing to cast from, however large.
@@ -1472,10 +1472,9 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     let mut c = Canvas::from_pixmap(picture);
     let t = Transform::from_rotate_at(degrees as f32, cx as f32, cy as f32).post_translate(-tx0 as f32, -ty0 as f32);
     let Some(r) = Rect::from_xywh(ex as f32, ey as f32, ew as f32, eh as f32) else { return Cast::Nothing };
-    match &e.kind {
-        ElementKind::Rectangle { radius, dash, .. } => draw_rectangle(&mut c, r, (fill, outline, width, *radius, dash.as_ref()), ppp, t),
-        ElementKind::Ellipse { dash, .. } => draw_ellipse(&mut c, r, (fill, outline, width, dash.as_ref()), ppp, t),
-        _ => return Cast::Nothing,
+    match radius {
+        Some(radius) => draw_rectangle(&mut c, r, (fill, outline, width, radius, dash), ppp, t),
+        None => draw_ellipse(&mut c, r, (fill, outline, width, dash), ppp, t),
     }
     // What of the picture is off the page's part: what is drawn there casts onto it, cut to it.
     let off = |v: f64| v.max(0.0).min(f64::from(u32::MAX)) as u32;
