@@ -2101,6 +2101,95 @@ impl Layer {
         self.geometry_rev
     }
 
+    /// Whether features are selected that no row read holds, parked by their ids for the next read
+    /// of a layer read in place.
+    fn parks_selection(&self) -> bool {
+        self.source.as_ref().is_some_and(|src| !src.saved_selection.is_empty())
+    }
+
+    /// Empties the rows a layer read in place read for the view, as an Undo step holds it: its
+    /// source keeps its settings and opening but no window, and nothing is selected. Does nothing
+    /// to a layer not read in place.
+    pub fn empty_read_rows(&mut self) {
+        let Some(src) = &mut self.source else { return };
+        src.reset();
+        src.hold_read_notes();
+        self.dataset.features = Vec::new().into();
+        self.selection = Vec::new();
+        self.touch_geometry();
+    }
+
+    /// After Undo or Redo puts this layer, read in place, back in place of `live` (the same layer
+    /// as it was until then): takes the rows `live` read for the view, its source's view and what
+    /// drawing made of the rows, when its source reads what `live`'s does
+    /// ([`source::SourceLayer::reads_as`]), with no replacement of its data between the two
+    /// ([`Layer::touch_replacement`]), the same fields and coordinate system, no features
+    /// selected and no failed read on either side. A layer with a selection is read again, as before Undo kept rows:
+    /// what it selects after Undo is left to the read. `live` is left emptied
+    /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
+    /// otherwise the view is read again. A different definition query, projection or datum grid
+    /// is taken from here as when it is changed, by reading again where that needs it.
+    pub fn take_read_rows(&mut self, live: &mut Layer) -> bool {
+        let reads_as = match (&self.source, &live.source) {
+            (Some(restored), Some(read)) => restored.reads_as(read),
+            _ => false,
+        };
+        // The fields' names and types: what the rows' values are read as (an alias isn't).
+        let (fields, live_fields) = (&self.dataset.fields, &live.dataset.fields);
+        let same_schema =
+            fields.len() == live_fields.len() && fields.iter().zip(live_fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
+        let selects = |l: &Layer| !l.selection.is_empty() || l.parks_selection();
+        // A failed read keeps a window over its view with no rows, not read again until the view
+        // moves: the restored layer reads again instead.
+        let failed = |l: &Layer| l.source.as_ref().is_some_and(|src| src.error.is_some());
+        // A replacement of its data between the two (`replace_source`) makes the rows another's.
+        if !reads_as
+            || self.replacement_rev != live.replacement_rev
+            || !same_schema
+            || self.dataset.crs != live.dataset.crs
+            || self.dataset.geometry_type != live.dataset.geometry_type
+            || selects(self)
+            || selects(live)
+            || failed(self)
+            || failed(live)
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.source, &mut live.source);
+        std::mem::swap(&mut self.dataset.features, &mut live.dataset.features);
+        std::mem::swap(&mut self.dataset.held_in, &mut live.dataset.held_in);
+        std::mem::swap(&mut self.dataset.windowed, &mut live.dataset.windowed);
+        // What drawing made of the rows, keyed by them and by their revision, which go together.
+        self.geometry_rev = live.geometry_rev;
+        std::mem::swap(&mut self.projected, &mut live.projected);
+        std::mem::swap(&mut self.projected_own, &mut live.projected_own);
+        std::mem::swap(&mut self.display, &mut live.display);
+        std::mem::swap(&mut self.display_rejected, &mut live.display_rejected);
+        std::mem::swap(&mut self.display_shapes, &mut live.display_shapes);
+        std::mem::swap(&mut self.display_levels, &mut live.display_levels);
+        std::mem::swap(&mut self.projected_extents, &mut live.projected_extents);
+        std::mem::swap(&mut self.projected_vertices, &mut live.projected_vertices);
+        std::mem::swap(&mut self.thinned, &mut live.thinned);
+        std::mem::swap(&mut self.projected_rev, &mut live.projected_rev);
+        std::mem::swap(&mut self.projected_shapes, &mut live.projected_shapes);
+        std::mem::swap(&mut self.projected_for, &mut live.projected_for);
+        std::mem::swap(&mut self.projected_crs, &mut live.projected_crs);
+        std::mem::swap(&mut self.lonlat, &mut live.lonlat);
+        std::mem::swap(&mut self.unplaced, &mut live.unplaced);
+        std::mem::swap(&mut self.flat_unplaced, &mut live.flat_unplaced);
+        std::mem::swap(&mut self.extent_cache, &mut live.extent_cache);
+        std::mem::swap(&mut self.row_boxes, &mut live.row_boxes);
+        std::mem::swap(&mut self.drawn, &mut live.drawn);
+        std::mem::swap(&mut self.view_memory, &mut live.view_memory);
+        std::mem::swap(&mut self.geometry_kinds, &mut live.geometry_kinds);
+        // `live` holds this layer's source and rows now, emptied as an Undo step's layer: rows and
+        // a window the restored layer held (an earlier step's, which couldn't take the rows then)
+        // go too.
+        live.empty_read_rows();
+        live.clear_cache();
+        true
+    }
+
     /// Marks geometry as changed.
     pub fn touch_geometry(&mut self) {
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
@@ -4989,6 +5078,7 @@ mod tests {
     }
 
     use super::*;
+    use rustgis_data::source::Applied;
     use rustgis_data::{Field, FieldType, Value};
     use rustgis_geom::lonlat_to_merc;
 
@@ -6020,6 +6110,83 @@ mod tests {
         assert_eq!(held.feature_count(), Some(1));
         held.definition_query = Some("n > 5".into());
         assert_eq!(held.feature_count(), Some(1), "a definition query doesn't change the size");
+    }
+
+    /// A source that applies the definition query as it reads (a database), and can't be walked:
+    /// its narrowed copy holds the rows of `whole` the query keeps. The flag says how much of the
+    /// query it applies (`None`: none).
+    struct Applies(Box<dyn rustgis_data::source::FeatureSource>, Option<Applied>);
+    impl rustgis_data::source::FeatureSource for Applies {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
+            self.0.read(req)
+        }
+        fn narrowed(&self, query: &rustgis_data::query::Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+            let applied = self.1?;
+            let mut ds = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
+            ds.features = self.0.read(&rustgis_data::source::Request::all()).ok()?.features.into();
+            let mut kept = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
+            for r in (0..ds.features.len()).filter(|&r| rustgis_data::query::eval(query, &ds, r)) {
+                let f = ds.features.row(r)?;
+                kept.push(f.geometry().cloned(), vec![f.value(0).clone()]);
+            }
+            let bytes = rustgis_data::source::fgb::write(&kept).ok()?;
+            let source = Applies(rustgis_data::source::open_bytes("kept.fgb", bytes, None).ok()?, self.1);
+            Some(rustgis_data::source::Narrowed { source: Box::new(source), applied })
+        }
+    }
+
+    /// A view of a layer whose source applies its definition query is a sample of the matches,
+    /// counted as such, and another query reads the view again.
+    #[test]
+    fn a_source_that_applies_the_query_reads_its_matches_again_for_another_query() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+        let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes, None, Box::new(Applies(handle, Some(Applied::Exactly))));
+        src.limit = 50;
+        let mut l = Layer::new_streamed(1, src);
+        let view = Extent::new(-1.0, -1.0, 5.0, 1.0);
+        let weeks = |l: &Layer| -> Vec<Value> {
+            l.visible_rows()
+                .iter()
+                .zip(l.dataset.features.iter())
+                .filter(|(v, _)| **v)
+                .filter_map(|(_, f)| f.attrs.first().cloned())
+                .collect()
+        };
+        for week in [1, 2] {
+            l.definition_query = Some(format!("week = {week}"));
+            l.sync_source(&view, true);
+            let shown = weeks(&l);
+            assert_eq!(shown.len(), 50, "week {week}");
+            assert!(shown.iter().all(|w| *w == Value::Int(week)), "week {week}: {shown:?}");
+            let src = l.source.as_ref().unwrap();
+            assert_eq!((src.sampled(), src.sampled_matches()), (Some((50, 100)), true));
+        }
+    }
+
+    /// What `layer.definitionQuery` says of a crowded view follows how much of the query its source
+    /// applies: all of it (a view a sample of the matches), every term but rechecked, part, or none
+    /// (the query filters a sample of every row). Each can leave matches out of a view.
+    #[test]
+    fn a_crowded_views_query_notice_follows_what_its_source_applies() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        for applies in [Some(Applied::Exactly), Some(Applied::Rechecked), Some(Applied::Part), None] {
+            let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+            let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
+            src.limit = 50;
+            assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
+        }
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition

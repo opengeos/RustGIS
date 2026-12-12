@@ -16,7 +16,8 @@ mod capabilities;
 #[path = "project_label_losses.rs"]
 pub(crate) mod label_losses;
 pub(crate) use capabilities::{
-    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities,
+    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, style_file_items, style_file_within,
+    task_capabilities,
 };
 #[cfg(test)]
 pub(crate) use capabilities::{layer_file_bytes, map_file_bytes};
@@ -133,6 +134,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-grid-halo",
     "layout-grid-labels-outside",
     "layout-grid-step-y",
+    "layout-multi-grid",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -3244,7 +3246,7 @@ pub(crate) fn layout_notices(
     );
     say(
         LossCode::ChangedCut,
-        "{name}: {n} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {places})",
+        "{name}: {n} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
         |r| r.elements_cut,
     );
     say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {

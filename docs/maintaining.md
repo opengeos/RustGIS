@@ -76,6 +76,8 @@ same files. New and changed code follows these rules; not every existing reader 
   writes it.
 - A project, map or layer file, a model or a web tool lists in `requires` each capability it needs
   that an older reader would lose or misread: a reader refuses one it doesn't know, naming it.
+  A style file does too: it stays a bare list of styles unless one uses a capability, and is then
+  `{"format", "requires", "styles"}`, which a release reading only the list refuses.
   A task file does too (#2818): `task.save` lists what its steps need, a `model.run` step's inline
   graph included, and `task.import` refuses one it doesn't know. Presentation and notebook readers
   don't check `requires` yet. A release reads
@@ -469,6 +471,13 @@ and saving the grid again without it (#4019). A saved `layout.addElement` for a 
 `layout.update` or `layout.publication` with a `"grid"` object, require it when they give `stepY`
 (`null` doesn't); a saved `layout.import` or `report.existingTemplate` requires it when the layout
 text it carries inline holds `"step_y"`.
+
+Projects with a map frame holding more than one grid (`grids`, written only then) require
+`layout-multi-grid`, so an older reader refuses them instead of drawing the first alone and saving
+the others away (#4019). A saved `layout.addElement` for a grid, and a saved `layout.update` with a
+`"grid"` object, require it when they give `index` (`null` doesn't); a saved `layout.import` or
+`report.existingTemplate` requires it when the layout text it carries inline has a map frame with a
+non-empty `"grids"` array, even one holding a single grid (an empty array doesn't).
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the

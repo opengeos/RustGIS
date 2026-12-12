@@ -299,11 +299,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
                 commands_capabilities(lines, depth, reads)
             })
             .unwrap_or_default(),
-        Opened::Styles => crate::project::check_format(text, "style file")
-            .ok()
-            .and_then(|()| serde_json::from_str::<Vec<super::StyleItem>>(text).ok())
-            .map(|styles| style_capabilities(&styles))
-            .unwrap_or_default(),
+        Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
         Opened::LayerFile => {
             crate::project::check_format(text, "layer file").ok().and_then(|()| layer_text_requires(text)).unwrap_or_default()
         }
@@ -517,6 +513,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-grid-halo", command_uses_grid_halo),
     ("layout-grid-labels-outside", command_puts_grid_labels_outside),
     ("layout-grid-step-y", command_gives_grid_step_y),
+    ("layout-multi-grid", command_gives_grid_index),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -2262,6 +2259,27 @@ fn command_gives_grid_step_y(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether the frame holds anything in `grids`, which an older reader doesn't have: also a text
+/// whose only grid is there (`grid` absent), as the project reads it into `grid` on load.
+fn several_grids(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { grids, .. } if !grids.is_empty())
+}
+
+/// A layout command that names a grid by `index` (in a grid's own keys or a `"grid"` object): an
+/// older reader refuses it, or changes the only grid it has. Any value but `null` counts.
+fn command_gives_grid_index(id: &str, params: &Value) -> bool {
+    let gives = |p: &Value| p.get("index").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("grid")) && gives(params)
+        }
+        "layout.update" => params.get("grid").is_some_and(gives),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"grids\""], several_grids),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_grid_index)),
+        _ => false,
+    }
+}
+
 fn grids_with_labels_outside(e: &rustgis_map::layout::Element) -> bool {
     e.kind.grid_has_outside_position()
 }
@@ -3259,6 +3277,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(grids_with_halo), "layout-grid-halo"),
         (elements().any(grids_with_labels_outside), "layout-grid-labels-outside"),
         (elements().any(grids_with_step_y), "layout-grid-step-y"),
+        (elements().any(several_grids), "layout-multi-grid"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -3304,6 +3323,44 @@ pub(crate) fn layer_file_bytes(layer: &Layer) -> Result<Vec<u8>, String> {
 /// project, for the file `out` describes.
 pub(crate) fn layer_file_within(layer: &Layer, out: Output<'_>) -> Result<Vec<u8>, String> {
     out.json(&Item { format: FORMAT, requires: layer_file_requires(layer), value: layer })
+}
+
+/// A style file: the bare list of styles, as style files have always been written, or, when a
+/// style uses something an older reader would apply it without ([`style_capabilities`]), that
+/// list under `styles` with a header, `format` and `requires`. A release that checks a style
+/// file's header refuses one requiring what it doesn't know, naming it; an older one refuses it as
+/// not a list. Either way none applies the styles without what they use.
+pub(crate) fn style_file_within(styles: &[super::StyleItem], out: Output<'_>) -> Result<Vec<u8>, String> {
+    let requires = style_capabilities(styles);
+    if requires.is_empty() {
+        return out.json(&styles);
+    }
+    #[derive(Serialize)]
+    struct StyleFile<'a> {
+        format: u32,
+        requires: Vec<&'static str>,
+        styles: &'a [super::StyleItem],
+    }
+    out.json(&StyleFile { format: FORMAT, requires, styles })
+}
+
+/// The styles of the style file in `text`, a bare list or one under `styles` with a header
+/// ([`style_file_within`]), once its header is checked ([`crate::project::check_format`]). An
+/// object without `format` isn't one: only the list is a style file without a header.
+pub(crate) fn style_file_items(text: &str) -> Result<Vec<super::StyleItem>, String> {
+    crate::project::check_format(text, "style file")?;
+    let not_one = |e: serde_json::Error| format!("not a RustGIS style file: {e}");
+    if text.trim_start().starts_with('[') {
+        return serde_json::from_str(text).map_err(not_one);
+    }
+    #[derive(Deserialize)]
+    struct StyleFile {
+        // Required; its value is checked by `check_format`.
+        #[serde(rename = "format")]
+        _format: serde::de::IgnoredAny,
+        styles: Vec<super::StyleItem>,
+    }
+    serde_json::from_str::<StyleFile>(text).map(|file| file.styles).map_err(not_one)
 }
 
 /// What a layer file's header requires for `layer`.
@@ -3882,6 +3939,10 @@ mod tests {
             "layout-grid-labels-outside" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "grid", "labelPosition": "outside"})).unwrap();
             }
+            "layout-multi-grid" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "grid", "index": 0})).unwrap();
+                s.run("layout.addElement", &json!({"kind": "grid", "index": 1, "step": 5})).unwrap();
+            }
             "layout-grid-step-y" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "grid", "step": 10, "stepY": 5})).unwrap();
             }
@@ -3924,6 +3985,7 @@ mod tests {
             "layout-grid-halo",
             "layout-grid-labels-outside",
             "layout-grid-step-y",
+            "layout-multi-grid",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -4813,6 +4875,7 @@ mod tests {
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
+            (&["layout-multi-grid"], "layout.addElement", json!({"kind": "grid", "index": 1})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -4885,6 +4948,41 @@ mod tests {
         let sorted = style.replace("\"keep_order\":true", "\"keep_order\":false");
         assert_ne!(sorted, style);
         assert!(needs(json!({"text": sorted})).is_empty());
+    }
+
+    /// A style file stays the bare list while its styles use nothing an older reader would apply
+    /// them without. One keeping a class order gets a header requiring it: `style.add` reads its
+    /// styles back, a saved step adding it requires the same, a reader that doesn't know the
+    /// capability refuses it naming it, and one reading only the list refuses it too.
+    #[test]
+    fn a_style_file_has_a_header_only_when_its_styles_require_something() {
+        let ordered: Vec<crate::project::StyleItem> = serde_json::from_str(&kept_order_style()).unwrap();
+        let text = String::from_utf8(style_file_within(&ordered, Output::UNLIMITED).unwrap()).unwrap();
+        let file: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["format"], FORMAT);
+        assert_eq!(file["requires"], json!(["unique-keep-order"]));
+        assert_eq!(style_file_items(&text).unwrap(), ordered);
+        let needs = |text: &str| model_capabilities(&[ModelStep { tool: "style.add".into(), params: json!({"text": text}) }], None);
+        assert_eq!(needs(&text), ["unique-keep-order"]);
+        let future = text.replace("\"unique-keep-order\"", "\"from-the-future\"");
+        let refused = style_file_items(&future).unwrap_err();
+        assert!(refused.contains("can't read") && refused.contains("from-the-future"), "{refused}");
+        assert!(serde_json::from_str::<Vec<crate::project::StyleItem>>(&text).is_err());
+
+        let sorted: Vec<crate::project::StyleItem> =
+            serde_json::from_str(&kept_order_style().replace("\"keep_order\":true", "\"keep_order\":false")).unwrap();
+        let bare = String::from_utf8(style_file_within(&sorted, Output::UNLIMITED).unwrap()).unwrap();
+        assert!(bare.starts_with('['), "{bare}");
+        assert_eq!(style_file_items(&bare).unwrap(), sorted);
+        assert!(style_file_items(r#"{"format": 2}"#).unwrap_err().starts_with("not a RustGIS style file"));
+        assert!(style_file_items(r#"{"styles": []}"#).unwrap_err().starts_with("not a RustGIS style file"));
+
+        // And Add Style takes the header form, as the list.
+        let mut s = crate::Session::new(Project::default());
+        assert_eq!(s.run("style.add", &json!({"text": text})).unwrap()["added"], 1);
+        assert_eq!(s.project.styles, ordered);
+        let refused = s.run("style.add", &json!({"text": future})).unwrap_err();
+        assert!(refused.contains("from-the-future"), "{refused}");
     }
 
     /// A key hidden behind a `\u` escape is still found: the text pre-filter parses text that
@@ -5198,7 +5296,9 @@ mod tests {
         // A notebook cell is cut at `MAX_SOURCE` on load: the task and history containers cover the oversized graphs.
         all(nodes_with_last(MAX_NODES, h3()), Some(json!(["dggs-system"])), "as many nodes as a run takes, the last one needing it");
         all(nodes_with_last(MAX_NODES + 1, h3()), None, "one more is refused");
-        all(nodes_with_last(100_000, h3()), None, "far more is refused");
+        // Ten times as many: each is saved and read whole in four containers, so a hundred thousand
+        // took most of the time.
+        all(nodes_with_last(10 * MAX_NODES, h3()), None, "far more is refused");
         let mut edges = nodes_with_last(2, h3());
         edges["graph"]["edges"] = json!(vec![json!({"from": "j", "to": "h", "toPort": "input"}); MAX_EDGES + 1]);
         all(edges, None, "more connections than a run takes");
