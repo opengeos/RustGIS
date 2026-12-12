@@ -1,7 +1,7 @@
 name: Python package
 
-# The `rustgis` package on PyPI (apps/rustgis-python): tested on every change to it or the
-# engine; wheels for every platform built on each published release, attached to it and
+# The `rustgis` package on PyPI (apps/rustgis-python): tested on every push to main and on pull
+# requests that change it (see below); wheels for every platform built on each published release, attached to it and
 # uploaded to PyPI with trusted publishing (the `pypi` environment, no token). The package's
 # version is the workspace's, so each release's wheels carry its tag's version.
 #

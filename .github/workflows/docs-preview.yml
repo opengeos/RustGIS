@@ -1,7 +1,8 @@
 # Builds the docs on a pull request that changes them, forks included, and the web app as well when
 # the pull request has the `preview` label (CI's wasm job already builds and smoke-tests the app on
-# every pull request; a release build here costs several runner minutes). This workflow runs the
-# pull request's code with no secrets and a read-only token, and hands its output over as artifacts:
+# every pull request that changes it or its dependencies; a release build here costs several
+# runner minutes). This workflow runs the pull request's code with no secrets and a read-only
+# token, and hands its output over as artifacts:
 #
 #   preview-pr   - the pull request's number (every run, closed ones too)
 #   preview-site - the built site (open pull requests)
