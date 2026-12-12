@@ -328,3 +328,60 @@ jobs:
             --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
             "${sources[@]}"
           docker buildx imagetools inspect "$CLI_IMAGE:$DOCKER_METADATA_OUTPUT_VERSION"
+
+  report:
+    name: Report
+    needs: [changed, web, cli, cli-manifest]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.changed.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    outputs:
+      result: ${{ steps.report.outputs.result }}
+      issue: ${{ steps.report.outputs.issue }}
+      failed_jobs: ${{ steps.report.outputs.failed_jobs }}
+    steps:
+      - id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ (needs.web.result != 'success' || needs.cli.result != 'success' || needs.cli-manifest.result != 'success') && 'failure' || 'success' }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          failed_jobs="$(jq -r 'to_entries | map(select(.key != "changed" and .value.result != "success") | "\(.key) (\(.value.result))") | join(", ")' <<<"$NEEDS")"
+          title="Nightly Docker image build failed"
+          open="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            | jq -sr --arg t "$title" '[.[][] | select(.pull_request | not) | select(.user.login == "github-actions[bot]") | select(.title == $t)][0].number // ""')"
+          issue="$open"
+          if [ "$RESULT" = success ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" -R "$GITHUB_REPOSITORY" --comment "Fixed: the nightly Docker image build on $GITHUB_SHA passed ($RUN)."
+            fi
+          elif [ -n "$open" ]; then
+            gh issue comment "$open" -R "$GITHUB_REPOSITORY" --body "Still failing on $GITHUB_SHA (failed: ${failed_jobs:-unknown}): $RUN"
+          else
+            url="$(gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The nightly Docker image build on $GITHUB_SHA failed (${failed_jobs:-unknown}): $RUN. This issue closes itself when a nightly Docker run passes.")"
+            issue="${url##*/}"
+          fi
+          {
+            echo "result=$RESULT"
+            echo "issue=$issue"
+            echo "failed_jobs=$failed_jobs"
+          } >> "$GITHUB_OUTPUT"
+
+  autofix:
+    needs: report
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.report.outputs.result == 'failure' && needs.report.outputs.issue != '' }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/daily-autofix.yml
+    with:
+      issue: ${{ needs.report.outputs.issue }}
+      run-id: ${{ github.run_id }}
+      slug: docker
+      failed-jobs: ${{ needs.report.outputs.failed_jobs }}
+    secrets: inherit

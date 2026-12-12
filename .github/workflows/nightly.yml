@@ -396,17 +396,25 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       issues: write
+    outputs:
+      result: ${{ steps.report.outputs.result }}
+      issue: ${{ steps.report.outputs.issue }}
+      failed_jobs: ${{ steps.report.outputs.failed_jobs }}
     steps:
-      - env:
+      - id: report
+        env:
           GH_TOKEN: ${{ github.token }}
           # "incomplete": everything ran passed, but the real-data tests couldn't download their files.
           RESULT: ${{ (needs.rust.result != 'success' || needs.ios.result != 'success' || needs.android.result != 'success' || needs.python.result != 'success' || needs.python-sdist.result != 'success' || needs.wasm.result != 'success' || needs.workflows.result != 'success') && 'failure' || (needs.workflows.outputs.tested == 'true' && 'success' || 'incomplete') }}
+          NEEDS: ${{ toJSON(needs) }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          failed_jobs="$(jq -r 'to_entries | map(select(.key != "changed" and .value.result != "success") | "\(.key) (\(.value.result))") | join(", ")' <<<"$NEEDS")"
           title="Nightly build failed"
           open="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
-            | jq -sr --arg t "$title" '[.[][] | select(.pull_request | not) | select(.title == $t)][0].number // ""')"
+            | jq -sr --arg t "$title" '[.[][] | select(.pull_request | not) | select(.user.login == "github-actions[bot]") | select(.title == $t)][0].number // ""')"
+          issue="$open"
           if [ "$RESULT" = incomplete ]; then
             echo "The real-data tests didn't run (download failed): leaving the nightly issue as it is."
           elif [ "$RESULT" = success ]; then
@@ -414,8 +422,29 @@ jobs:
               gh issue close "$open" -R "$GITHUB_REPOSITORY" --comment "Fixed: the nightly run on $GITHUB_SHA passed ($RUN)."
             fi
           elif [ -n "$open" ]; then
-            gh issue comment "$open" -R "$GITHUB_REPOSITORY" --body "Still failing on $GITHUB_SHA: $RUN"
+            gh issue comment "$open" -R "$GITHUB_REPOSITORY" --body "Still failing on $GITHUB_SHA (failed: ${failed_jobs:-unknown}): $RUN"
           else
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
-              --body "The nightly run on $GITHUB_SHA failed ($RESULT): $RUN. This issue closes itself when a nightly run passes."
+            url="$(gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The nightly run on $GITHUB_SHA failed (${failed_jobs:-unknown}): $RUN. This issue closes itself when a nightly run passes.")"
+            issue="${url##*/}"
           fi
+          {
+            echo "result=$RESULT"
+            echo "issue=$issue"
+            echo "failed_jobs=$failed_jobs"
+          } >> "$GITHUB_OUTPUT"
+
+  autofix:
+    needs: report
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.report.outputs.result == 'failure' && needs.report.outputs.issue != '' }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/daily-autofix.yml
+    with:
+      issue: ${{ needs.report.outputs.issue }}
+      run-id: ${{ github.run_id }}
+      slug: nightly
+      failed-jobs: ${{ needs.report.outputs.failed_jobs }}
+    secrets: inherit
