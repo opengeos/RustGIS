@@ -269,7 +269,9 @@ jobs:
           fi
           # The program's own pages count in its peak as far as the page cache already holds them,
           # and one just linked is held whole: measured straight after the build, the baseline
-          # read 206 MiB rather than 186 with the cache emptied first.
+          # read 206 MiB rather than 186 with the cache emptied first. The limits in
+          # xtask/memory-limits.txt are set against the cold reading, which main's runs (188-192 MiB,
+          # with the tests between the build and this step) already matched.
           sync && echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
           cargo xtask memory --cli target/debug/rustgis-cli
       # Last in the job, when the tests ran here, so the tests above, doctests, overlay comparison
@@ -300,7 +302,8 @@ jobs:
 
   # One slice of the tests `linux` built (`--partition slice`: round-robin over every test, so the
   # numbered parts of a long test land on different shards), then the same slice of the GDAL and
-  # DuckDB tests. Needs no Rust toolchain or cache: nextest runs the archived binaries.
+  # DuckDB tests. Installs no Rust toolchain and restores no cache: nextest runs the archived
+  # binaries, with the runner image's own `cargo` only to start it.
   linux-shard:
     name: Test (ubuntu-latest, ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: linux
