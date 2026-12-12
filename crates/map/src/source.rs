@@ -248,6 +248,10 @@ pub struct SourceLayer {
     /// The layer's definition query, applied while a view is read rather than to the rows read.
     #[serde(skip)]
     pub(crate) query: Option<Query>,
+    /// The extent of the features a definition query keeps, measured for that query on this
+    /// opening ([`SourceLayer::measured_shown`]).
+    #[serde(skip)]
+    shown: Option<Shown>,
     /// A source by its web address being opened (its header or footer being fetched).
     #[serde(skip)]
     opening: Option<Opening>,
@@ -312,6 +316,53 @@ pub struct SourceLayer {
     /// For a layer read live from a SQL Server table (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlserver: Option<SqlServerOrigin>,
+}
+
+/// What measuring the extent of a definition query's features found ([`ShownMeasure::run`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Measured {
+    /// The extent in longitude/latitude of the features it keeps: empty when none is located.
+    Extent(Extent),
+    /// The query shows every feature (one that doesn't parse).
+    Whole,
+    /// It can't be measured on this source, and why.
+    Refused(String),
+}
+
+/// A measured [`Measured`], for the query it was measured for and the source it was measured on.
+#[derive(Clone)]
+struct Shown {
+    query: Query,
+    of: Weak<dyn FeatureSource>,
+    measured: Measured,
+}
+
+/// The measure of the extent of a definition query's features on a source read in place
+/// ([`SourceLayer::shown_measure`]), to run on another thread.
+#[derive(Clone)]
+pub struct ShownMeasure {
+    source: Arc<dyn FeatureSource>,
+    query: Query,
+}
+
+impl ShownMeasure {
+    /// Measures it: by the source itself where it applies the whole query as it reads (a
+    /// database), else by walking every feature, with progress and Cancel. A failure to read is
+    /// an error ([`rustgis_data::DataError::Cancelled`] for Cancel). With it, how many rows the
+    /// walk couldn't read and left out of the extent.
+    pub fn run(&self) -> rustgis_data::Result<(Measured, usize)> {
+        window::shown_extent(self.source.as_ref(), &self.query)
+    }
+}
+
+/// The query a measure is of: as the view applies it, without a map series page.
+fn shown_query(text: &str, fields: &[rustgis_data::Field]) -> Query {
+    Query { text: text.trim().to_string(), fields: fields.to_vec(), env: Default::default() }
+}
+
+/// Whether two handles are the same opening of a source.
+fn same_source(a: &Arc<dyn FeatureSource>, b: &Arc<dyn FeatureSource>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 /// A PostGIS table a layer reads live.
@@ -1002,6 +1053,7 @@ impl SourceLayer {
             grids: _,
             window_fields: _,
             query: _,
+            shown: _,
             opening: _,
             error: _,
             schema_refused: _,
@@ -2136,6 +2188,54 @@ impl SourceLayer {
         self.handle.is_some()
     }
 
+    /// The extent in longitude/latitude of the features `query` keeps (on a layer of `fields`),
+    /// measured on this opening of the source by [`ShownMeasure::run`] (opened again, it is
+    /// measured again).
+    pub fn measured_shown(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<Measured> {
+        let (shown, h) = (self.shown.as_ref()?, self.handle.as_ref()?);
+        let same = shown.of.upgrade().is_some_and(|of| same_source(&of, h));
+        (same && shown.query == shown_query(query, fields)).then(|| shown.measured.clone())
+    }
+
+    /// What measuring the extent of the features `query` keeps (on a layer of `fields`) needs, to
+    /// run on another thread: `None` before the source opens, and when it is measured already. A
+    /// source that applies the query as it reads (a database) is measured each time: its rows can
+    /// change while it is open, and asking costs one request.
+    pub fn shown_measure(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<ShownMeasure> {
+        let (source, query) = (self.handle.clone()?, shown_query(query, fields));
+        if self.measured_shown(&query.text, fields).is_some() && window::narrows(source.as_ref(), &query).is_none() {
+            return None;
+        }
+        Some(ShownMeasure { source, query })
+    }
+
+    /// Whether `m` measures `query` (on a layer of `fields`) on this opening of the source.
+    fn measures_now(&self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        self.handle.as_ref().is_some_and(|h| same_source(h, &m.source)) && m.query == shown_query(query, fields)
+    }
+
+    /// Keeps what `m` measured, when it measures `query` (on a layer of `fields`) on this opening
+    /// of the source: whether it did. A measure of another query or opening is dropped, so it
+    /// can't stand in later without what it said.
+    pub fn keep_shown(&mut self, m: &ShownMeasure, measured: Measured, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = Some(Shown { query: m.query.clone(), of: Arc::downgrade(&m.source), measured });
+        }
+        now
+    }
+
+    /// Forgets what was measured, when `m`, which failed, measures `query` (on a layer of
+    /// `fields`) on this opening, so no earlier extent stands in: whether it did. A failed measure
+    /// of another query or opening leaves the current one.
+    pub fn forget_shown(&mut self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = None;
+        }
+        now
+    }
+
     /// When a crowded view with `query` (on a layer of `fields`) can leave matches out, the
     /// source's feature count (`None` when it doesn't say), the most a view reads, and how much of
     /// the query the source applies as it reads ([`FeatureSource::narrowed`]; `None` for none of
@@ -2825,6 +2925,7 @@ impl SourceLayer {
             grids: _,
             window_fields: _,
             query: _,
+            shown: _,
             opening: _,
             error: _,
             schema_refused: _,

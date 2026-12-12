@@ -487,6 +487,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "info.chart") => tl_raw!("Chart a Layer"),
         (true, "data.similar") => tl_raw!("Find Similar"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
+        (true, "map.zoomFull") => tl_raw!("Full Extent"),
+        (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
         (true, "select.byRadius") => tl_raw!("Select by Radius"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
@@ -2251,6 +2254,47 @@ mod tests {
         let steps = app.ws.recording.clone().unwrap();
         let step = steps.iter().find(|s| s.command == "layer.sizeBy").expect("recorded");
         assert_eq!(step.params["layer"], json!("towns"));
+    }
+
+    /// Zoom To Layer on a file read in place with a definition query walks the file on the read
+    /// thread, not on the frame, and zooms to the features the query shows once it lands (#4301).
+    #[test]
+    fn zooming_to_a_filtered_layer_read_in_place_measures_it_off_the_frame() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let dir = tempfile::tempdir().unwrap();
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        for i in 0..5 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
+        }
+        let path = dir.path().join("sites.shp");
+        rustgis_engine::data::io::write_path(&ds, &path).unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let added = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+        let id = added["layer"].as_u64().unwrap() as u32;
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
+        app.reads_off_frame = true;
+        let shown = |app: &RustGisApp| app.session.map().layer(id).unwrap().shown_extent();
+        let whole = app.session.map().layer(id).unwrap().extent();
+        app.run("layer.zoomTo", json!({"layer": id})).unwrap();
+        assert_eq!(shown(&app), whole, "measured on the frame");
+        landed(&mut app, 60);
+        assert_eq!(shown(&app), rustgis_engine::geom::Extent::new(30.0, 5.0, 30.0, 5.0));
+        assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        // As the ribbon asks, without params: Zoom To Layer lands on the layer selected when it was
+        // asked, though another is selected by then, and Full Extent measures too.
+        let other = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+        let other = other["layer"].as_u64().unwrap() as u32;
+        app.session.run("layer.definitionQuery", &json!({"layer": other, "where": "site = 1"})).unwrap();
+        app.session.run("layer.select", &json!({"layer": id})).unwrap();
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3 OR site = 9"})).unwrap();
+        app.run("layer.zoomTo", Value::Null).unwrap();
+        app.session.run("layer.select", &json!({"layer": other})).unwrap();
+        landed(&mut app, 60);
+        assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        app.run("map.zoomFull", Value::Null).unwrap();
+        landed(&mut app, 60);
+        let shown = app.session.map().layer(other).unwrap().shown_extent();
+        assert_eq!(shown, rustgis_engine::geom::Extent::new(10.0, 5.0, 10.0, 5.0));
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it
