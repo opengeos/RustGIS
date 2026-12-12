@@ -165,7 +165,11 @@ fn colour(p: &[(String, String)], k: &str, layer: &str, report: &mut Report) -> 
 fn opacity(p: &[(String, String)], layer: &str, report: &mut Report) -> f64 {
     // An opacity that doesn't read (noted) gives way to a transparency, as QGIS reads them.
     let o = number(p, "opacity", layer, report).or_else(|| number(p, "transparency", layer, report).map(|t| 1.0 - t));
-    o.unwrap_or(1.0).clamp(0.0, 1.0)
+    let o = o.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&o) {
+        approximated(report, layer, "a shadow's or glow's opacity outside 0 to 1, drawn at its nearest");
+    }
+    o.clamp(0.0, 1.0)
 }
 
 /// Notes a blending mode other than normal (0), the one RustGIS draws shadows and glows with

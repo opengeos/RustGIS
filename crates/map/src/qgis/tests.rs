@@ -1129,6 +1129,21 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     let sh = s.shadow.flatten().expect("a shadow");
     assert!((sh.opacity - 0.25).abs() < 1e-9, "{sh:?}");
     assert!(texts(&report).iter().any(|t| t.contains("settings that don't read")), "{:?}", texts(&report));
+    // An opacity outside 0 to 1 is drawn at its nearest, said; one within it isn't.
+    for (value, said) in [("1.5", true), ("-0.2", true), ("0.5", false)] {
+        let fx = stack(&format!(
+            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="0"/><Option name="opacity" value="{value}"/></Option></effect>"#
+        ));
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{fx}{}</renderer-v2></qgis>"#,
+            symbol("fill", "SimpleFill", "")
+        );
+        let mut report = Report::default();
+        let s = read_style(&qml, "polygons", &mut report).unwrap();
+        let sh = s.shadow.flatten().expect("a shadow");
+        assert!((0.0..=1.0).contains(&sh.opacity), "{sh:?}");
+        assert_eq!(texts(&report).iter().any(|t| t.contains("opacity outside 0 to 1")), said, "{value}: {:?}", texts(&report));
+    }
     // The renderer's shadow, and two different ones in its symbol layers: those are left out, not
     // said to be drawn as the first.
     let other = stack(
