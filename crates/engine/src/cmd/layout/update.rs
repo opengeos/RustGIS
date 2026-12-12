@@ -54,6 +54,10 @@ pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: us
     else {
         return;
     };
+    // Nothing to report unless a key the SVG doesn't draw is given: most updates give none and cost nothing here.
+    if !["style", "font", "fallback", "fill", "outline"].into_iter().chain(HALO_KEYS).any(|k| gives(p, k)) {
+        return;
+    }
     // An SVG that can't be drawn leaves the built-in arrow, which applies every one of these keys:
     // the view and every export say what happened to the SVG.
     if rustgis_render::north_svg(text, *fill, *outline).is_err() {
