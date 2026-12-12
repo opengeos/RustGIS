@@ -509,3 +509,11 @@ fn keys_are_not_said_ignored_for_a_saved_svg_that_cant_be_drawn() {
     let said = said_by(&s, mark);
     assert!(said.is_empty(), "{said:?}");
 }
+
+/// An `image` on a north arrow is the mistake the call says, before any `path` is read (#4308).
+#[test]
+fn an_image_given_with_a_path_is_refused_before_the_file_is_read() {
+    let (mut s, id) = arrowed(json!({})).unwrap();
+    refused(&mut s, id, json!({"image": "x", "path": "/nonexistent/folder/arrow.svg"}), "not an image");
+    refused(&mut s, id, json!({"image": "x"}), "not an image");
+}

@@ -39,6 +39,9 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
     Ok(list)
 }
 
+/// What a north arrow that is given an `image` is told: its drawing is an SVG.
+const NORTH_NO_IMAGE: &str = "a north arrow takes an svg or a path, not an image";
+
 /// Why an arrow's SVG of more than [`rustgis_render::NORTH_SVG_BYTES`] is refused.
 fn too_long() -> String {
     format!("the north arrow's SVG is over {} KiB", rustgis_render::NORTH_SVG_BYTES >> 10)
@@ -166,6 +169,10 @@ fn north_svg_given(
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
         ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo, svg } => {
+            // The mistake the call says, before a `path` is read.
+            if gives(p, "image") {
+                return Err(NORTH_NO_IMAGE.into());
+            }
             if ["style", "fill", "outline", "font", "fallback", "svg", "path"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
@@ -853,7 +860,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Picture { .. }) => picture_given(p)?,
         // A north arrow takes a file (`path`) for its SVG, never an image.
         Some(ElementKind::NorthArrow { .. }) if gives(p, "image") => {
-            return Err("a north arrow takes an svg or a path, not an image".into());
+            return Err(NORTH_NO_IMAGE.into());
         }
         Some(ElementKind::NorthArrow { .. }) => None,
         _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
