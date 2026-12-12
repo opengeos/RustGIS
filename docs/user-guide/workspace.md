@@ -913,7 +913,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   choose numeric X and Y fields. Each feature with two finite values adds one point, including
   zeros. The chart reports how many features it skipped. Above 4,096 points, filter the layer
   or choose **In view** and zoom in. Both charts respect the layer's definition query.
-  The default bar chart shows one bar per group. Each bar counts features or shows the sum, mean, minimum or maximum of a numeric field,
+  The default bar chart shows one bar per group. Each bar counts features or shows
+  the sum, mean, minimum or maximum of a numeric field,
   over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
   largest first; with more values than that, the tenth is one **Other** bar for the rest. A field
   with more distinct values than this computer can tally is refused: group by a field with fewer

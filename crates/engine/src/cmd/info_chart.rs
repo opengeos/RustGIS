@@ -94,6 +94,11 @@ fn resolve(s: &Session, p: &Value) -> Result<Target, String> {
     let (group, statistic, field) = if axes.is_some() {
         (String::new(), StatKind::Count, None)
     } else {
+        for key in ["x", "y"] {
+            if p.get(key).is_some_and(|v| !v.is_null()) {
+                return Err(format!("{key} requires form \"scatter\""));
+            }
+        }
         let group = field_of(named("group").ok_or("give the field to group by (\"group\")")?)?.name.clone();
         let statistic = match p.get("statistic").filter(|v| !v.is_null()) {
             None => StatKind::Count,

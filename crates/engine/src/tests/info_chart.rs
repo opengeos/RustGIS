@@ -427,3 +427,15 @@ fn scatter_refuses_an_extra_point_but_accepts_the_limit() {
     assert_eq!(result["form"], "scatter");
     assert_eq!(result["points"].as_array().unwrap().len(), 4096);
 }
+
+#[test]
+fn bar_charts_reject_scatter_axes_even_when_form_is_omitted() {
+    let mut s = shops();
+    for key in ["x", "y"] {
+        let mut p = json!({"layer":"Shops","group":"region"});
+        p[key] = json!("n");
+        assert!(s.run("info.chart", &p).unwrap_err().contains(key));
+        p["form"] = json!("bar");
+        assert!(s.run("info.chart", &p).unwrap_err().contains(key));
+    }
+}
