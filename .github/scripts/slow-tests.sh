@@ -20,14 +20,15 @@ done
 
 # "<seconds> <binary> <test>" a line, the seconds as the report gives them: sorted whole and only
 # rounded when shown. As in flaky-tests.sh, a `<testcase` on a line is always a test's own: the
-# output of failed attempts in the report is escaped.
+# output of failed attempts in the report is escaped. A test in two reports (one run without GDAL
+# and DuckDB, one with) is listed once, at its longest.
 slow=$(awk -v min="$seconds" '
   function attr(line, name) {
     if (match(line, " " name "=\"[^\"]*\"") == 0) return ""
     return substr(line, RSTART + length(name) + 3, RLENGTH - length(name) - 4)
   }
   /<testcase / { t = attr($0, "time") + 0; if (t >= min) print attr($0, "time"), attr($0, "classname"), attr($0, "name") }
-' "${reports[@]}" | sort -k1,1nr)
+' "${reports[@]}" | sort -k1,1nr | awk '!seen[$2 " " $3]++')
 [ -n "$slow" ] || exit 0
 
 count=$(wc -l <<< "$slow")
