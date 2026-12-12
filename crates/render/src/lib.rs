@@ -1598,12 +1598,14 @@ impl Ctx<'_> {
             });
             sprites.insert(key, sprite);
         }
+        // A key whose sprite failed to allocate still counts toward `MAX_SPRITES`, so a layer
+        // picture records it too, for a reused picture to leave the cache as a cold draw does.
+        SPRITES_USED.with_borrow_mut(|u| {
+            if let Some(set) = u.as_mut() {
+                set.insert(key);
+            }
+        });
         if let Some(Some(sprite)) = sprites.get(&key) {
-            SPRITES_USED.with_borrow_mut(|u| {
-                if let Some(set) = u.as_mut() {
-                    set.insert(key);
-                }
-            });
             if let Some(ch) = sprite.missing {
                 approximations::missing_glyphs([ch]);
             }
@@ -16655,6 +16657,51 @@ mod tests {
         let outer = approximations::take();
         assert!(outer.iter().any(|n| n.contains("U+10FFFE")), "{outer:?}");
         assert!(!outer.iter().any(|n| n.contains("U+10FFFD")), "{outer:?}");
+    }
+
+    /// A sprite that failed to allocate keeps its key in the cache, so a layer picture records
+    /// it, and restoring the picture leaves the cache as long as the cold draw did.
+    #[test]
+    fn a_failed_sprite_key_is_recorded_for_a_layer_picture() {
+        let view = View {
+            width: 120.0,
+            height: 80.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 1.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let ctx = Ctx {
+            view: &view,
+            ppp: 1.0,
+            wireframe: false,
+            cull: Extent::EMPTY,
+            past: 0.0,
+            globe: None,
+            sprites: Default::default(),
+            bursts: Default::default(),
+        };
+        let symbol =
+            Symbol { fill: Rgba::rgb(200, 60, 30), stroke: Rgba::rgb(20, 20, 20), stroke_width: 1.0, size: 9.0, marker: Marker::Circle };
+        let reach = ((symbol.size * marker_reach(symbol.marker) + symbol.stroke_width) * ctx.ppp).ceil() as u32 + 3;
+        let side = 2 * reach + 1;
+        let mut image = Pixmap::new(120, 80).unwrap();
+        SPRITES_USED.with_borrow_mut(|u| *u = Some(Default::default()));
+        crate::canvas::FAIL_SIDE.set(Some((side, side)));
+        crate::canvas::with_canvas(&mut image, |canvas| ctx.stamp(canvas, Coord::new(0.0, 0.0), &symbol));
+        crate::canvas::FAIL_SIDE.set(None);
+        let used = SPRITES_USED.with_borrow_mut(Option::take).unwrap_or_default();
+        let cold = ctx.sprites.borrow();
+        assert_eq!(cold.len(), 1);
+        assert!(cold.values().all(Option::is_none), "the sprite must have failed");
+        assert_eq!(used.len(), 1, "the failed key must be recorded");
+        // What the layer picture keeps, restored into a cache the way a reused picture does.
+        let pic: Sprites = used.into_iter().filter_map(|k| cold.get(&k).map(|v| (k, v.clone()))).collect();
+        assert_eq!(pic.len(), 1);
+        let mut fresh = Sprites::default();
+        for (k, v) in &pic {
+            fresh.entry(*k).or_insert_with(|| v.clone());
+        }
+        assert_eq!(fresh.len(), cold.len());
     }
 
     /// Reusing a missing-character sprite must keep the notice attached to every using layer.

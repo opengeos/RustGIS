@@ -50,9 +50,19 @@ struct Recording {
     past: Pad,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook: [`Canvas::new`] fails for this size, as when memory runs out.
+    pub(crate) static FAIL_SIDE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Canvas {
     /// A transparent canvas `width` × `height` pixels; `None` for a size tiny-skia can't hold.
     pub fn new(width: u32, height: u32) -> Option<Canvas> {
+        #[cfg(test)]
+        if FAIL_SIDE.get() == Some((width, height)) {
+            return None;
+        }
         Pixmap::new(width, height).map(Canvas::from_pixmap)
     }
 
