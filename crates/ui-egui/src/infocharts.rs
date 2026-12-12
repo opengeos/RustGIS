@@ -536,10 +536,10 @@ fn form(app: &mut RustGisApp, ui: &mut Ui) {
         }
     });
     if let Some((x, y)) = &mut asked.axes {
-        for (label, axis) in [(tl!("X field"), x), (tl!("Y field"), y)] {
+        for (id, label, axis) in [("info_chart_x", tl!("X field"), x), ("info_chart_y", tl!("Y field"), y)] {
             ui.horizontal_wrapped(|ui| {
                 ui.label(label);
-                egui::ComboBox::from_id_salt(label).selected_text(axis.as_str()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(id).selected_text(axis.as_str()).show_ui(ui, |ui| {
                     for n in &numbers {
                         ui.selectable_value(axis, n.clone(), n.as_str());
                     }
