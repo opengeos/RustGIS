@@ -86,10 +86,11 @@ pub struct Report {
     #[serde(skip)]
     closing: HashMap<(NoteKind, Option<LossCode>), usize>,
     /// The notes counted past the cap, by identity, so only one of them is taken back out of its
-    /// closing note ([`Report::forget`]). At most [`MAX_NOTES`] identities: one past those stays
-    /// counted.
+    /// closing note ([`Report::forget`]). Every one is kept, as hashes of its layer and text
+    /// ([`PastKey`]) rather than the text itself, so a hostile project's many notes cost a few
+    /// words each.
     #[serde(skip)]
-    past: HashMap<NoteKey, usize>,
+    past: HashMap<PastKey, usize>,
     /// Raster image and SVG markers' images by their path (`imageFile`, `name`) and the colours
     /// set in them, read before the symbols showing them (`symbol::read_images`): each kept image,
     /// or why it isn't drawn. Carried here because every symbol reader already takes the report;
@@ -154,6 +155,23 @@ pub enum NoteKind {
 /// A note's identity: a coded note never merges with a plain one or one of another code.
 type NoteKey = (String, NoteKind, Option<LossCode>, String);
 
+/// A note past the cap: its kind, loss code and the hashes of its layer and of its text
+/// ([`text_hash`]), so [`Report::merge_as`] can give it another layer.
+type PastKey = (NoteKind, Option<LossCode>, u64, u64);
+
+/// A hash of `text`, for [`PastKey`] (kept in memory only, never saved).
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// The [`PastKey`] of a note.
+fn past_key(layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str) -> PastKey {
+    (kind, loss, text_hash(layer), text_hash(text))
+}
+
 impl Report {
     /// Notes `text` about `layer`, counting a repeat rather than listing it again.
     pub fn note(&mut self, layer: &str, kind: NoteKind, text: impl Into<String>) {
@@ -161,8 +179,14 @@ impl Report {
     }
 
     /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
-    /// `other`'s closing notes (past its cap) are counted in this report's, never listed.
+    /// `other`'s closing notes (past its cap) are counted in this report's, never listed, and the
+    /// notes in them can still be withdrawn as `layer`'s.
     pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
+        let layer_hash = text_hash(layer);
+        for (&(kind, loss, _, text), &n) in &other.past {
+            let at = self.past.entry((kind, loss, layer_hash, text)).or_default();
+            *at = at.saturating_add(n);
+        }
         for (i, n) in other.notes.iter().enumerate() {
             if other.closing.get(&(n.kind, n.loss)) == Some(&i) {
                 self.count_past_cap(n.kind, n.loss, other.more.get(&(n.kind, n.loss)).copied().unwrap_or(n.count));
@@ -184,9 +208,9 @@ impl Report {
             let (layer, kind, loss, text) = key;
             self.notes.push(Note { layer, kind, text, count: 1, loss });
         } else {
-            if self.past.len() < MAX_NOTES || self.past.contains_key(&key) {
-                *self.past.entry(key).or_default() += 1;
-            }
+            let (layer, kind, loss, text) = key;
+            let past = self.past.entry(past_key(&layer, kind, loss, &text)).or_default();
+            *past = past.saturating_add(1);
             self.count_past_cap(kind, loss, 1);
         }
     }
@@ -245,8 +269,7 @@ impl Report {
     fn forget_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str) {
         let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss == loss && n.text == text) else {
             // Not listed: if said past the cap, counted in its closing note.
-            let key: NoteKey = (layer.to_string(), kind, loss, text.to_string());
-            if let Some(n) = self.past.get_mut(&key).filter(|n| **n > 0) {
+            if let Some(n) = self.past.get_mut(&past_key(layer, kind, loss, text)).filter(|n| **n > 0) {
                 *n -= 1;
                 self.uncount_past_cap(kind, loss);
             }
