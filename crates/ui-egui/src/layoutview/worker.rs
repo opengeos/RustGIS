@@ -6,6 +6,7 @@ use crate::RustGisApp;
 use rustgis_engine::cmd::layout::{PageMaps, ViewFailed, ViewPage, draw_view_page};
 use rustgis_engine::map::layout::Layout;
 use rustgis_engine::render::layout::PageInfo;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 /// A page to draw. Sent to one long-lived thread: decoded pictures and charts are kept per
@@ -19,10 +20,19 @@ struct Job {
     diagnostics: rustgis_engine::data::diagnostics::Capture,
     ctx: egui::Context,
     reply: mpsc::Sender<Done>,
+    /// Set to stop the drawing: the page asked for has changed ([`stop_stale`]).
+    stop: Arc<AtomicBool>,
     /// A test's drawing that panics.
     #[cfg(test)]
     panic: bool,
+    /// A test's drawing that waits here before it draws, and then says whether it found itself
+    /// stopped.
+    #[cfg(test)]
+    hold: Option<Held>,
 }
+
+#[cfg(test)]
+pub(super) type Held = (mpsc::Receiver<()>, Arc<AtomicBool>);
 
 struct Done {
     drawn: Result<ViewPage, ViewFailed>,
@@ -31,6 +41,8 @@ struct Done {
     /// The coordinate systems the drawing asked for, as the thread notes them: said by the session
     /// ([`rustgis_engine::Session::crs_used_elsewhere`]), as when the interface's thread draws.
     crs_used: Vec<(String, String)>,
+    /// It was stopped: whatever it drew is out of date.
+    stopped: bool,
 }
 
 /// The drawing under way.
@@ -42,6 +54,8 @@ struct Flight {
     name: String,
     landed: (u64, u64),
     started: web_time::Instant,
+    /// Stops it ([`stop_stale`]).
+    stop: Arc<AtomicBool>,
     /// A new drawing was asked for while this one ran ([`super::LayoutView::redraw`]).
     again: bool,
     /// Memory was released while it ran ([`Worker::release_memory`]).
@@ -69,6 +83,8 @@ pub(super) struct Worker {
     pub(super) refuse: bool,
     #[cfg(test)]
     pub(super) panic: bool,
+    #[cfg(test)]
+    pub(super) hold: Option<Held>,
 }
 
 impl Worker {
@@ -130,8 +146,10 @@ impl Worker {
     }
 }
 
-/// The thread's loop. Drawing a page has no Cancel check: one out of date (the page edited, zoomed
-/// or another project's) runs to its end before the next starts (stopping it is #3253's next step).
+/// The thread's loop. A drawing out of date (the page edited, zoomed, another layout's or another
+/// project's) is stopped ([`stop_stale`]): the renderer and the reads it waits for look at its flag,
+/// and what it drew is thrown away. A step with no look (a picture, one feature's path) runs to
+/// its end first, so the next drawing starts only then.
 fn run(jobs: mpsc::Receiver<Option<Job>>) {
     for job in jobs {
         let Some(Job {
@@ -143,8 +161,11 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
             diagnostics,
             ctx,
             reply,
+            stop,
             #[cfg(test)]
             panic,
+            #[cfg(test)]
+            hold,
         }) = job
         else {
             // A bug here goes to the crash log, and the thread goes on.
@@ -152,20 +173,32 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
             continue;
         };
         let _diagnostics = diagnostics.enter();
+        let _frames = rustgis_engine::render::cancel::install(stop.clone());
+        let _reads = rustgis_engine::data::progress::also_stop_when(stop.clone());
         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
-            assert!(!panic, "a bug in drawing");
+            {
+                if let Some((hold, seen)) = hold {
+                    let _ = hold.recv();
+                    seen.store(
+                        rustgis_engine::render::cancel::requested() && rustgis_engine::data::progress::check().is_err(),
+                        Ordering::Relaxed,
+                    );
+                }
+                assert!(!panic, "a bug in drawing");
+            }
             draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
         }));
         let crs_used = rustgis_engine::data::raster::crs::take_used();
         // Its conversions are noted for this thread alone ([`on_worker`]), and nothing here says them.
         let _ = rustgis_engine::data::raster::crs::take_converted();
+        let stopped = stop.load(Ordering::Relaxed);
         let done = match drawn {
-            Ok(drawn) => Done { drawn, copy: Some(copy), crs_used },
+            Ok(drawn) => Done { drawn, copy: Some(copy), crs_used, stopped },
             Err(payload) => {
                 let incident = rustgis_engine::data::incident::caught(payload.as_ref());
                 let error = rustgis_engine::data::incident::message("Layout view", false, &incident.id);
-                Done { drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }), copy: None, crs_used }
+                Done { drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }), copy: None, crs_used, stopped }
             }
         };
         // The view may be gone: nothing to tell then.
@@ -206,6 +239,7 @@ pub(super) fn start(
     let kept = app.layout.worker.copy.take().filter(|c| app.session.page_maps_current(c));
     let copy = kept.unwrap_or_else(|| app.session.page_maps());
     let (reply, done) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
     let job = Job {
         layout: layout.clone(),
         copy,
@@ -215,8 +249,11 @@ pub(super) fn start(
         diagnostics: app.session.diagnostics.capture(),
         ctx: ctx.clone(),
         reply,
+        stop: stop.clone(),
         #[cfg(test)]
         panic: app.layout.worker.panic,
+        #[cfg(test)]
+        hold: app.layout.worker.hold.take(),
     };
     if jobs.send(Some(job)).is_err() {
         // The thread ended: another is started next time.
@@ -231,6 +268,7 @@ pub(super) fn start(
         name: layout.name.clone(),
         landed,
         started: web_time::Instant::now(),
+        stop,
         again: false,
         trimmed: false,
         done,
@@ -263,6 +301,15 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         }
     };
     let Some(flight) = app.layout.worker.flight.take() else { return };
+    if done.stopped {
+        // Out of date: its page isn't shown, what it noted doesn't land and its copy is let go,
+        // so the next drawing starts from the layers as they are. A bug in it, which leaves no
+        // copy, is said all the same.
+        if let (Err(failed), None) = (&done.drawn, &done.copy) {
+            say_not_drawn(app, (flight.pictured, &flight.name), &failed.error);
+        }
+        return;
+    }
     if done.drawn.is_ok() {
         app.layout.worker.said_failures.remove(&flight.pictured);
     }
@@ -305,6 +352,18 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     }
     // One of an earlier revision, asked to be let go, or holding rows of its own is not kept.
     app.layout.worker.copy = copy.filter(|c| !flight.again && !flight.trimmed && !c.reads_in_place() && app.session.page_maps_current(c));
+}
+
+/// Stops the drawing under way when the page it draws is no longer the one wanted: `wanted` is the
+/// layout shown ([`Layout::instance_id`]) and the key its page is now drawn for, none when no page
+/// is to be drawn (a map series whose index is blocked). A drawing of another project is out of
+/// date too. It ends at its next look at the flag; none starts before, as one drawing runs at a time.
+pub(super) fn stop_stale(app: &mut RustGisApp, wanted: Option<(u64, PageKey)>) {
+    if let Some(f) = &app.layout.worker.flight
+        && (f.opened != app.session.opened || wanted != Some((f.pictured, f.key)))
+    {
+        f.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Says that a layout, given as its [`Layout::instance_id`] and the name it had when its drawing

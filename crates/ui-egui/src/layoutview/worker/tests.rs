@@ -423,3 +423,96 @@ fn a_hidden_layer_read_in_place_lets_the_copy_be_kept() {
     settle(&mut h);
     assert!(h.state().layout.worker.copy.is_some(), "nothing was read in place");
 }
+
+// A drawing out of date is stopped (#3253).
+
+use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
+
+/// The view after the frame that starts the first drawing, which waits until `release` is sent,
+/// and whether it found itself stopped once let go.
+fn view_held(mut app: RustGisApp) -> (View, mpsc::Sender<()>, Arc<AtomicBool>) {
+    let (release, hold) = mpsc::channel();
+    let seen = Arc::new(AtomicBool::new(false));
+    app.layout.worker.hold = Some((hold, seen.clone()));
+    let mut h = view(app);
+    h.step();
+    assert!(h.state().page_drawing());
+    (h, release, seen)
+}
+
+fn started(h: &View) -> Option<web_time::Instant> {
+    h.state().layout.worker.flight.as_ref().map(|f| f.started)
+}
+
+/// Runs frames until the drawing under way is another one than `first`, or none.
+fn until_not(h: &mut View, first: Option<web_time::Instant>) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while started(h) == first {
+        assert!(std::time::Instant::now() < end, "the stopped drawing never ended");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        h.step();
+    }
+}
+
+#[test]
+fn a_drawing_the_page_changed_under_is_stopped_and_nothing_of_it_is_shown() {
+    let (mut h, release, seen) = view_held(app());
+    let first = started(&h);
+    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    h.step();
+    assert_eq!(started(&h), first, "no second drawing starts beside it");
+    release.send(()).unwrap();
+    until_not(&mut h, first);
+    assert!(seen.load(Ordering::Relaxed), "the drawing was stopped");
+    assert!(h.state().layout.texture.is_none(), "the stopped drawing's page is not shown, not even as the one before");
+    settle(&mut h);
+    assert!(current(&h) && h.state().layout.texture.is_some(), "the new one lands");
+    assert_eq!(said(&h, "couldn't be drawn"), 0);
+}
+
+#[test]
+fn a_drawing_of_a_layout_since_left_is_stopped() {
+    let (mut h, release, seen) = view_held(app());
+    let first = started(&h);
+    h.state_mut().run("layout.new", json!({"name": "Other", "template": "blank"})).unwrap();
+    h.step();
+    assert_eq!(started(&h), first, "no second drawing starts beside it");
+    release.send(()).unwrap();
+    until_not(&mut h, first);
+    assert!(seen.load(Ordering::Relaxed), "the drawing was stopped");
+    settle(&mut h);
+    assert!(current(&h) && h.state().layout.texture.is_some());
+    assert_eq!(said(&h, "couldn't be drawn"), 0);
+}
+
+#[test]
+fn a_series_index_that_is_blocked_during_a_drawing_stops_it_and_clears_the_page() {
+    let mut app = RustGisApp::with_sample();
+    app.reads_off_frame = true;
+    app.run("layout.new", json!({"name": "Series", "template": "map"})).unwrap();
+    app.run("layout.series", json!({"layer": "Countries"})).unwrap();
+    let (mut h, release, seen) = view_held(app);
+    let first = started(&h);
+    h.state_mut().session.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap().dataset.windowed = true;
+    h.step();
+    release.send(()).unwrap();
+    until_not(&mut h, first);
+    assert!(seen.load(Ordering::Relaxed), "the drawing was stopped");
+    assert!(h.state().layout.texture.is_none() && !h.state().page_drawing(), "no page, and none drawn");
+}
+
+#[test]
+fn a_bug_in_a_stopped_drawing_is_still_said() {
+    let mut app = app();
+    app.layout.worker.panic = true;
+    let (mut h, release, _) = view_held(app);
+    let first = started(&h);
+    h.state_mut().layout.worker.panic = false;
+    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    h.step();
+    release.send(()).unwrap();
+    until_not(&mut h, first);
+    settle(&mut h);
+    assert_eq!(said(&h, "failed unexpectedly"), 1);
+    assert!(current(&h));
+}
