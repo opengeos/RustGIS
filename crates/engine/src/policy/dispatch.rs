@@ -1312,9 +1312,10 @@ impl Session {
         self.policy.epoch.store(self.opened, std::sync::atomic::Ordering::SeqCst);
     }
     /// Carries the complete admitted predicate, including enclosing scopes and reach marks,
-    /// into the assigned point cloud opens of the project this command is about to install.
+    /// into the opens off the frame of the project this command is about to install (its assigned
+    /// point clouds and its saved database layers).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn replacement_point_cloud_still(&self) -> rustgis_data::source::remote::Still {
+    pub(crate) fn replacement_still(&self) -> rustgis_data::source::remote::Still {
         use rustgis_data::source::remote;
 
         let mut still = super::scope::replacement_still(
