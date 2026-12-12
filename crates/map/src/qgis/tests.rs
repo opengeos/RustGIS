@@ -363,6 +363,23 @@ fn a_note_past_many_past_the_cap_can_be_withdrawn() {
     assert_eq!((few.notes.len(), closing(&few)), (1, None));
 }
 
+/// Past [`MAX_PAST`] remembered notes, a further one stays counted when withdrawn (more, never
+/// fewer); one remembered before is still withdrawn.
+#[test]
+fn notes_past_the_remembered_ones_stay_counted() {
+    let count = |r: &Report| r.notes.iter().find(|n| n.text.ends_with(" more note(s) not listed")).map(|n| n.count);
+    let mut r = Report::default();
+    for i in 0..(MAX_NOTES + MAX_PAST) {
+        r.approximated("a", format!("note {i}"));
+    }
+    r.approximated("a", "after");
+    assert_eq!(count(&r), Some(MAX_PAST + 1));
+    r.forget("a", NoteKind::Approximated, "after");
+    assert_eq!(count(&r), Some(MAX_PAST + 1), "not remembered, it stays counted");
+    r.forget("a", NoteKind::Approximated, &format!("note {MAX_NOTES}"));
+    assert_eq!(count(&r), Some(MAX_PAST), "a remembered one is withdrawn");
+}
+
 #[test]
 fn paths_on_a_drive_are_told_apart_from_absolute_ones() {
     for p in ["C:roads.gpkg", "d:data\\x.shp", "C:"] {

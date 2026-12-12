@@ -186,8 +186,8 @@ impl Report {
     /// notes in them can still be withdrawn as `layer`'s.
     pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
         let layer_hash = text_hash(layer);
-        for (&(kind, loss, _, text_hash), &n) in &other.past {
-            self.remember_past((kind, loss, layer_hash, text_hash), n);
+        for (&(kind, loss, _, other_text), &n) in &other.past {
+            self.remember_past((kind, loss, layer_hash, other_text), n);
         }
         for (i, n) in other.notes.iter().enumerate() {
             if other.closing.get(&(n.kind, n.loss)) == Some(&i) {
