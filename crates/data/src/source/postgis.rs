@@ -924,6 +924,8 @@ pub struct PostgisSource {
     /// The part of the layer's definition query every read adds to its condition
     /// ([`FeatureSource::narrowed`]).
     pushed: Option<Arc<Where>>,
+    /// Whether its ids are the rows' numbers as read: a view or partitioned table without a key.
+    numbered: bool,
 }
 
 impl std::fmt::Debug for PostgisSource {
@@ -1065,6 +1067,7 @@ impl PostgisSource {
         // Ids stable between reads: the key, else the row's place in the table (`ctid`, which an
         // `UPDATE`, `VACUUM FULL` or `CLUSTER` changes); a view has neither, and a partitioned table's `ctid`s repeat across its partitions, so their
         // rows are numbered as read.
+        let numbered = pk.is_none() && !matches!(relkind.as_str(), "r" | "m");
         let id = match (&pk, relkind.as_str()) {
             (Some(k), _) => format!("{}::int8", ident(k)),
             (None, "r" | "m") => "(((ctid::text::point)[0])::int8 * 65536 + ((ctid::text::point)[1])::int8)".to_string(),
@@ -1108,6 +1111,7 @@ impl PostgisSource {
             lonlat_wkb,
             columns,
             pushed: None,
+            numbered,
         };
         src.info.indexed = src.has_index();
         src.info.count = src.count_rows();
@@ -1829,6 +1833,10 @@ impl FeatureSource for PostgisSource {
 
     /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
     /// condition.
+    fn numbers_rows(&self) -> bool {
+        self.numbered
+    }
+
     fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
         let (source, applied) = self.narrowed_by(query, fields)?;
         Some(Narrowed { source: Box::new(source), applied })
@@ -2016,6 +2024,7 @@ mod tests {
             lonlat_wkb: String::new(),
             columns: Vec::new(),
             pushed: None,
+            numbered: false,
         }
     }
 
