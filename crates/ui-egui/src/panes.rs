@@ -4882,7 +4882,7 @@ fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// The name Save As starts with: what's typed, else the plugin's suggestion.
 #[cfg(not(target_arch = "wasm32"))]
-fn save_name(typed: Option<&String>, default: Option<&str>, exts: &[&str]) -> String {
+pub(crate) fn save_name(typed: Option<&String>, default: Option<&str>, exts: &[&str]) -> String {
     // A pick leaves the whole path in the box; the dialog takes only a name.
     let typed = typed.and_then(|v| std::path::Path::new(v.trim()).file_name()).and_then(|n| n.to_str());
     typed.map(str::to_string).unwrap_or_else(|| match default {

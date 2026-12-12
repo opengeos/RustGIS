@@ -694,7 +694,12 @@ fn a_picture_drawn_as_a_grey_box_is_said_by_every_export() {
     let said = |s: &mut Session, run: &dyn Fn(&mut Session)| -> Vec<String> {
         let mark = s.notice_mark();
         run(s);
-        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("layout picture(s)")).collect()
+        let notices = s.notices_since(mark);
+        let said: Vec<String> = notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("layout picture(s)")).collect();
+        // Said as a loss, so --strict, Python and MCP see it.
+        let coded = notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedPicture)).count();
+        assert_eq!(coded, said.len(), "{said:?}");
+        said
     };
     let export = |file: &'static str| {
         let path = at(file);

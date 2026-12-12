@@ -1377,4 +1377,32 @@ mod tests {
         wrong.extend(crate::layout::pin_mismatches("PDF", &pdf, &PINNED_PICTURE_PDF));
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// Two layouts drawn in one export (a report) say their SVG arrows are pictures in one notice
+    /// that counts them and names each with its layout, though the arrows share an id.
+    #[test]
+    fn two_layouts_with_svg_arrows_of_one_id_say_they_are_pictures_in_one_notice() {
+        let svg: std::sync::Arc<str> =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0 L10 9 L0 9 Z"/></svg>"#.into();
+        let mut layouts = Vec::new();
+        for name in ["First", "Second"] {
+            let (mut layout, maps, frame) = page();
+            layout.name = name.to_string();
+            let mut arrow = ElementKind::north_arrow(frame);
+            if let ElementKind::NorthArrow { svg: slot, .. } = &mut arrow {
+                *slot = Some(svg.clone());
+            }
+            layout.add("N", (10.0, 10.0, 20.0, 30.0), arrow);
+            layouts.push((layout, maps));
+        }
+        let ((), said) = crate::shadows_said(|| {
+            for (layout, maps) in &mut layouts {
+                layout_svg(layout, maps, 72.0, &PageInfo::default()).unwrap();
+            }
+        });
+        let texts: Vec<&str> = said.notices.iter().map(|n| n.text.as_str()).filter(|t| t.contains("as a picture")).collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("2 north-arrow SVG(s)"), "{texts:?}");
+        assert!(texts[0].contains("in layout 'First'") && texts[0].contains("in layout 'Second'"), "{texts:?}");
+    }
 }

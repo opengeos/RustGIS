@@ -29,6 +29,7 @@ mod layout_line_length;
 mod layout_multi_grid;
 mod layout_north_font;
 mod layout_north_halo;
+mod layout_north_svg;
 mod layout_open;
 mod layout_panel_cut;
 mod layout_panel_figures;
