@@ -1787,7 +1787,14 @@ fn command_paths_are_full_and_checked() {
     // Any other path is taken as given: spaces may start or end a file's name.
     let r = run(json!({"out": " new.gpkg "})).unwrap();
     assert_eq!(r, json!({"out": text(&here.join(SPACED_AS_WRITTEN))}));
-    assert!(run(json!({"models": format!("{} ", text(&dir))})).unwrap_err().starts_with("models: "));
+    // A folder named with a space after it is another, missing folder, except on Windows, where
+    // the space is dropped (as for `SPACED_AS_WRITTEN`) and the path names the folder itself.
+    let spaced = run(json!({"models": format!("{} ", text(&dir))}));
+    if cfg!(windows) {
+        assert_eq!(spaced.unwrap(), json!({"models": text(&dir)}));
+    } else {
+        assert!(spaced.unwrap_err().starts_with("models: "));
+    }
     // A link to a file that isn't there would write it under another name: refused.
     #[cfg(unix)]
     {
