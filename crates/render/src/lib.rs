@@ -1139,37 +1139,13 @@ pub(crate) fn line_stroke(st: &LineStroke, width: f32) -> Stroke {
 
 /// A polygon ring on the globe, as it is filled and as its labels read it. Hidden vertices
 /// are moved radially onto the horizon circle at their own bearing, so the hidden part of the
-/// ring runs along the limb in its true order and encloses no area. A wholly hidden ring becomes
-/// the full limb when it encloses the side facing the observer, and stays empty otherwise. Empty
-/// too for a ring with fewer than three places.
+/// ring runs along the limb in its true order and encloses no area; empty for a ring that is
+/// wholly hidden or has fewer than three places.
 pub(crate) fn globe_ring_vectors(g: &Globe, ring: &[Coord]) -> Vec<V3> {
-    globe_ring(g, ring).0
-}
-
-/// A globe ring's fill vectors and whether they are the synthetic full limb used when a wholly
-/// hidden ring encloses the visible side.
-fn globe_ring(g: &Globe, ring: &[Coord]) -> (Vec<V3>, bool) {
     let vs = Ctx::globe_vectors(g, ring);
     let h = g.horizon();
-    if vs.len() < 3 {
-        return (Vec::new(), false);
-    }
-    if vs.iter().all(|v| v[2] <= h) {
-        let (cx, cy) = g.center();
-        if !g.inverse(cx, cy).is_some_and(|centre| unwrapped_ring_contains(ring, centre)) {
-            return (Vec::new(), false);
-        }
-        let r = (1.0 - h * h).sqrt();
-        let n = (std::f64::consts::TAU / 0.05).ceil() as usize;
-        return (
-            (0..n)
-                .map(|i| {
-                    let a = std::f64::consts::TAU * i as f64 / n as f64;
-                    [r * a.cos(), r * a.sin(), h]
-                })
-                .collect(),
-            true,
-        );
+    if vs.len() < 3 || vs.iter().all(|v| v[2] <= h) {
+        return Vec::new();
     }
     let r = (1.0 - h * h).sqrt();
     let limb = |v: V3| {
@@ -1208,155 +1184,7 @@ fn globe_ring(g: &Globe, ring: &[Coord]) -> (Vec<V3>, bool) {
     {
         out.extend(g.horizon_arc(last, first));
     }
-    (out, false)
-}
-
-/// Tests a longitude/latitude ring as the globe draws it: finite places joined by their
-/// short-way longitude steps, with a whole turn closed over the pole it surrounds.
-fn unwrapped_ring_contains(ring: &[Coord], centre: Coord) -> bool {
-    let mut unwrapped = Vec::with_capacity(ring.len() + 3);
-    for &c in ring.iter().filter(|c| c.is_finite()) {
-        let x = unwrapped.last().map_or(c.x, |last: &Coord| last.x + (c.x - last.x + 180.0).rem_euclid(360.0) - 180.0);
-        unwrapped.push(Coord::new(x, c.y));
-    }
-    let (Some(&first), Some(&last)) = (unwrapped.first(), unwrapped.last()) else { return false };
-    let turn = last.x - first.x;
-    if (turn.abs() - 360.0).abs() <= 1e-6 {
-        let pole = if last.x < first.x { 90.0 } else { -90.0 };
-        unwrapped.extend([Coord::new(last.x, pole), Coord::new(first.x, pole), first]);
-    } else if turn.abs() > 1e-6 {
-        return false;
-    }
-    let (west, east) = unwrapped.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(west, east), c| (west.min(c.x), east.max(c.x)));
-    let first_shift = ((west - centre.x) / 360.0).ceil();
-    let last_shift = ((east - centre.x) / 360.0).floor();
-    if !first_shift.is_finite() || !last_shift.is_finite() || first_shift > last_shift {
-        return false;
-    }
-    (first_shift as i64..=last_shift as i64)
-        .any(|shift| rustgis_data::geometry::ring_contains(&unwrapped, Coord::new(centre.x + shift as f64 * 360.0, centre.y)))
-}
-
-#[cfg(test)]
-mod globe_ring_tests {
-    use super::*;
-
-    fn globe_at(lon: f64, lat: f64) -> Globe {
-        let camera = Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(lon, lat)), res: 25_000.0, bearing: 0.0, pitch: 0.0 };
-        Globe::new(&camera, 800.0, 600.0)
-    }
-
-    fn globe() -> Globe {
-        globe_at(0.0, 0.0)
-    }
-
-    fn ring(points: &[(f64, f64)]) -> Vec<Coord> {
-        points.iter().chain(points.first()).map(|&(lon, lat)| Coord::new(lon, lat)).collect()
-    }
-
-    fn around_centre() -> Vec<Coord> {
-        ring(&[(-150.0, -82.0), (-30.0, -82.0), (30.0, -82.0), (150.0, -82.0), (150.0, 82.0), (30.0, 82.0), (-30.0, 82.0), (-150.0, 82.0)])
-    }
-
-    fn view() -> View {
-        View {
-            width: 800.0,
-            height: 600.0,
-            pixels_per_point: 1.0,
-            camera: Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0)), res: 25_000.0, bearing: 0.0, pitch: 0.0 },
-            sky: false,
-        }
-    }
-
-    fn ctx(view: &View) -> Ctx<'_> {
-        Ctx {
-            view,
-            ppp: 1.0,
-            wireframe: false,
-            cull: Extent::EMPTY,
-            past: 0.0,
-            globe: Some(globe()),
-            sprites: std::cell::RefCell::new(Default::default()),
-            bursts: std::rc::Rc::new(std::cell::Cell::new(0.0)),
-        }
-    }
-
-    #[test]
-    fn a_hidden_ring_around_the_visible_centre_becomes_the_full_limb() {
-        let g = globe();
-        let around = around_centre();
-        let seen = globe_ring_vectors(&g, &around);
-
-        assert_eq!(seen.len(), 126);
-        assert!(seen.iter().all(|v| v[2] == g.horizon()), "not all on the limb: {seen:?}");
-        let r = (1.0 - g.horizon() * g.horizon()).sqrt();
-        let (min_x, max_x) = seen.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v[0]), hi.max(v[0])));
-        let (min_y, max_y) = seen.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v[1]), hi.max(v[1])));
-        assert!((min_x + r).abs() < 1e-12 && (max_x - r).abs() < 1e-12, "x span {min_x}..{max_x}, radius {r}");
-        assert!((min_y + r).abs() < 1e-3 && (max_y - r).abs() < 1e-3, "y span {min_y}..{max_y}, radius {r}");
-    }
-
-    #[test]
-    fn a_hidden_ring_away_from_the_visible_centre_stays_empty() {
-        let g = globe();
-        let away = ring(&[(170.0, -10.0), (190.0, -10.0), (190.0, 10.0), (170.0, 10.0)]);
-
-        assert!(globe_ring_vectors(&g, &away).is_empty());
-    }
-
-    #[test]
-    fn a_hidden_antimeridian_box_away_from_the_centre_stays_empty() {
-        let g = globe_at(0.0, -16.5);
-        let fiji = ring(&[(179.0, -16.0), (-179.0, -16.0), (-179.0, -17.0), (179.0, -17.0)]);
-
-        assert!(globe_ring_vectors(&g, &fiji).is_empty());
-    }
-
-    #[test]
-    fn a_hidden_wide_longitude_ring_enclosing_the_centre_fills_the_limb() {
-        let g = globe_at(180.0, 0.0);
-        let around = ring(&[
-            (30.0, -80.0),
-            (150.0, -80.0),
-            (270.0, -80.0),
-            (330.0, -80.0),
-            (330.0, 80.0),
-            (270.0, 80.0),
-            (150.0, 80.0),
-            (30.0, 80.0),
-        ]);
-
-        assert!(!globe_ring_vectors(&g, &around).is_empty());
-    }
-
-    #[test]
-    fn a_hidden_ring_round_the_north_pole_fills_when_the_globe_looks_at_it() {
-        // Globe targets are clamped to 89 degrees; an equatorial boundary is still wholly hidden.
-        let g = globe_at(0.0, 90.0);
-        let arctic = ring(&[(180.0, 0.0), (90.0, 0.0), (0.0, 0.0), (-90.0, 0.0), (-180.0, 0.0)]);
-
-        assert!(!globe_ring_vectors(&g, &arctic).is_empty());
-    }
-
-    #[test]
-    fn a_wholly_hidden_polygon_has_no_outline_edge_obstacle_path() {
-        let view = view();
-        let ctx = ctx(&view);
-        let around = around_centre();
-
-        assert!(ctx.globe_polygon_paths(&[vec![around]]).1.is_none());
-    }
-
-    #[test]
-    fn a_partly_visible_ring_has_the_same_fill_and_outline_path() {
-        let view = view();
-        let ctx = ctx(&view);
-        let partial = ring(&[(-100.0, -40.0), (20.0, -40.0), (20.0, 40.0), (-100.0, 40.0)]);
-        let (Some(fill), Some(outline)) = ctx.globe_polygon_paths(&[vec![partial]]) else { panic!("partly visible ring has paths") };
-
-        assert_eq!(outline.verbs(), fill.verbs());
-        assert_eq!(outline.points(), fill.points());
-    }
+    out
 }
 
 impl Ctx<'_> {
@@ -1398,12 +1226,7 @@ impl Ctx<'_> {
 
     /// A polygon ring's path on the globe ([`globe_ring_vectors`]).
     fn globe_ring(&self, g: &Globe, pb: &mut PathBuilder, ring: &[Coord]) {
-        let (out, _) = globe_ring(g, ring);
-        self.globe_ring_path(g, pb, &out);
-    }
-
-    /// Adds already classified globe-ring vectors to a path.
-    fn globe_ring_path(&self, g: &Globe, pb: &mut PathBuilder, out: &[V3]) {
+        let out = globe_ring_vectors(g, ring);
         for (i, v) in out.iter().enumerate() {
             let (x, y) = self.vpx(g, *v);
             if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
@@ -1512,19 +1335,12 @@ impl Ctx<'_> {
     /// Draws polygons' rings, filled even-odd with `fill`, outlined with `stroke` (its paint and
     /// width in points).
     fn polygon(&self, pm: &mut Canvas, polys: &[Vec<Vec<Coord>>], fill: Option<Paint>, stroke: Option<(Paint, f32)>) {
-        let (path, globe_outline) = if self.globe.is_some() { self.globe_polygon_paths(polys) } else { (self.polygon_path(polys), None) };
-        let Some(path) = path else { return };
+        let Some(path) = self.polygon_path(polys) else { return };
         if let Some(f) = fill {
             pm.fill_path(&path, &f, FillRule::EvenOdd, Transform::identity(), None);
         }
         if let Some((s, w)) = stroke {
-            if self.globe.is_some() {
-                if let Some(outline) = globe_outline {
-                    self.outline(pm, &outline, &s, w);
-                }
-            } else {
-                self.outline(pm, &path, &s, w);
-            }
+            self.outline(pm, &path, &s, w);
         }
     }
 
@@ -1538,28 +1354,6 @@ impl Ctx<'_> {
             }
         }
         pb.finish()
-    }
-
-    /// A globe polygon's fill and stroke paths, classified together so each ring is densified
-    /// once. A fill may include the limb for a wholly hidden ring enclosing the visible side;
-    /// that synthetic edge is not part of the ring and is not added to the stroke path.
-    fn globe_polygon_paths(&self, polys: &[Vec<Vec<Coord>>]) -> (Option<tiny_skia::Path>, Option<tiny_skia::Path>) {
-        self.globe_ring_paths(polys.iter().flatten().map(Vec::as_slice))
-    }
-
-    /// Globe fill and outline paths for a chosen set of polygon rings.
-    fn globe_ring_paths<'a>(&self, rings: impl Iterator<Item = &'a [Coord]>) -> (Option<tiny_skia::Path>, Option<tiny_skia::Path>) {
-        let Some(g) = self.globe.as_ref() else { return (None, None) };
-        let mut fill = PathBuilder::new();
-        let mut outline = PathBuilder::new();
-        for ring in rings {
-            let (vectors, synthetic_limb) = globe_ring(g, ring);
-            self.globe_ring_path(g, &mut fill, &vectors);
-            if !synthetic_limb && !vectors.is_empty() {
-                self.globe_ring_path(g, &mut outline, &vectors);
-            }
-        }
-        (fill.finish(), outline.finish())
     }
 
     /// A polygon's outline `w` points wide (round joins); none for no width.
@@ -1830,17 +1624,9 @@ impl Ctx<'_> {
             // A small filled polygon's outline may be mitred; one without a fill is its outline
             // alone, which keeps its round joins.
             Geometry::Polygon(polys) if s.fill.a() > 0 => {
-                let (path, globe_outline) =
-                    if self.globe.is_some() { self.globe_polygon_paths(polys) } else { (self.polygon_path(polys), None) };
-                let Some(path) = path else { return };
+                let Some(path) = self.polygon_path(polys) else { return };
                 pm.fill_path(&path, &paint(s.fill, 1.0), FillRule::EvenOdd, Transform::identity(), None);
-                if self.globe.is_some() {
-                    if let Some(outline) = globe_outline {
-                        self.fill_outline(pm, &outline, &paint(s.stroke, 1.0), s.stroke_width);
-                    }
-                } else {
-                    self.fill_outline(pm, &path, &paint(s.stroke, 1.0), s.stroke_width);
-                }
+                self.fill_outline(pm, &path, &paint(s.stroke, 1.0), s.stroke_width);
             }
             Geometry::Polygon(polys) => self.polygon(pm, polys, None, Some((paint(s.stroke, 1.0), s.stroke_width))),
         }
@@ -8386,57 +8172,56 @@ fn render_frame_attempt(
                                         // with no Cancel check, as the drawing builds it; the walks
                                         // along and over it check.)
                                         // (The oblique extrusion draws each part's outer ring alone.)
-                                        let outer_only = raised.is_some() && !tilted_roofs;
-                                        let (path, outline) = if globe.is_some() && outer_only {
-                                            ctx.globe_ring_paths(polys.iter().filter_map(|p| p.first().map(Vec::as_slice)))
-                                        } else if globe.is_some() {
-                                            ctx.globe_polygon_paths(polys)
-                                        } else if outer_only {
+                                        let path = if raised.is_some() && !tilted_roofs {
                                             let mut pb = PathBuilder::new();
                                             for ring in polys.iter().filter_map(|p| p.first()) {
                                                 ctx.ring_path(&mut pb, ring, true);
                                             }
-                                            (pb.finish(), None)
+                                            pb.finish()
                                         } else {
-                                            (ctx.polygon_path(polys), None)
+                                            ctx.polygon_path(polys)
                                         };
-                                        let edge_path = if globe.is_some() { outline.as_ref() } else { path.as_ref() };
-                                        if let (Some(r), Some(edge_path)) = (edge, edge_path) {
-                                            let step = f64::from(if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) });
-                                            let rings = path_rings(edge_path, ctx.view.pixels_per_point);
-                                            // Short of the box the path is cut by, whose edges are no
-                                            // outline: nearer than `near` in a small view.
-                                            let short = near.min(-ctx.clip_box().min_x / ctx.view.pixels_per_point - 1.0);
-                                            let (w, h) = (ctx.view.width + short, ctx.view.height + short);
-                                            let rect = [-short, -short, w, h];
-                                            sample_line(&rings, &|c| Some((c.x, c.y)), step, rect, &mut |x, y| take(x, y, r));
-                                        }
-                                        if painted && let Some(path) = path {
-                                            let (b, ppp) = (path.bounds(), ctx.view.pixels_per_point as f32);
-                                            let (w, h) = (b.width() / ppp, b.height() / ppp);
-                                            // On a flat map a polygon's own size says whether
-                                            // it is small: the cut may leave little of a large
-                                            // one. The globe knows only the size drawn.
-                                            if (globe.is_some() || size < SMALL_OBSTACLE_POLYGON)
-                                                && w.max(h) < SMALL_OBSTACLE_POLYGON as f32
-                                            {
-                                                // A small one the shortcut above left (under a
-                                                // mask, on the globe) may hold no cell's middle:
-                                                // one box over it as drawn, kept whole while a mask
-                                                // shows any of its fill (the box reaches past it).
-                                                if mask.is_none_or(|m| mask_shows_fill(m, &path)) {
-                                                    let (x, y) = ((b.left() + b.right()) / 2.0 / ppp, (b.top() + b.bottom()) / 2.0 / ppp);
-                                                    take(x, y, w.hypot(h) / 2.0);
-                                                }
-                                            } else {
-                                                let view_size = (ctx.view.width, ctx.view.height);
-                                                let spent = fill_cells(&path, view_size, ctx.view.pixels_per_point, walked, &mut |x, y| {
-                                                    take(x, y, FILL_CELL / 2.0)
-                                                });
-                                                if spent {
-                                                    // As a line past the walk: said, whatever
-                                                    // the rest of it shows.
-                                                    (shows, kept_all) = (true, false);
+                                        if let Some(path) = path {
+                                            if let Some(r) = edge {
+                                                let step =
+                                                    f64::from(if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) });
+                                                let rings = path_rings(&path, ctx.view.pixels_per_point);
+                                                // Short of the box the path is cut by, whose edges are no
+                                                // outline: nearer than `near` in a small view.
+                                                let short = near.min(-ctx.clip_box().min_x / ctx.view.pixels_per_point - 1.0);
+                                                let (w, h) = (ctx.view.width + short, ctx.view.height + short);
+                                                let rect = [-short, -short, w, h];
+                                                sample_line(&rings, &|c| Some((c.x, c.y)), step, rect, &mut |x, y| take(x, y, r));
+                                            }
+                                            if painted {
+                                                let (b, ppp) = (path.bounds(), ctx.view.pixels_per_point as f32);
+                                                let (w, h) = (b.width() / ppp, b.height() / ppp);
+                                                // On a flat map a polygon's own size says whether
+                                                // it is small: the cut may leave little of a large
+                                                // one. The globe knows only the size drawn.
+                                                if (globe.is_some() || size < SMALL_OBSTACLE_POLYGON)
+                                                    && w.max(h) < SMALL_OBSTACLE_POLYGON as f32
+                                                {
+                                                    // A small one the shortcut above left (under a
+                                                    // mask, on the globe) may hold no cell's middle:
+                                                    // one box over it as drawn, kept whole while a mask
+                                                    // shows any of its fill (the box reaches past it).
+                                                    if mask.is_none_or(|m| mask_shows_fill(m, &path)) {
+                                                        let (x, y) =
+                                                            ((b.left() + b.right()) / 2.0 / ppp, (b.top() + b.bottom()) / 2.0 / ppp);
+                                                        take(x, y, w.hypot(h) / 2.0);
+                                                    }
+                                                } else {
+                                                    let view_size = (ctx.view.width, ctx.view.height);
+                                                    let spent =
+                                                        fill_cells(&path, view_size, ctx.view.pixels_per_point, walked, &mut |x, y| {
+                                                            take(x, y, FILL_CELL / 2.0)
+                                                        });
+                                                    if spent {
+                                                        // As a line past the walk: said, whatever
+                                                        // the rest of it shows.
+                                                        (shows, kept_all) = (true, false);
+                                                    }
                                                 }
                                             }
                                         }

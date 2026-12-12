@@ -325,9 +325,8 @@ pub(super) fn glyphs(
 /// The rings of the polygon `polys` near the view on the screen, thinned before they are projected
 /// (about [`MAX_VERTICES`] in all). On the globe they are cut at the horizon as its fill is
 /// ([`crate::globe_ring_vectors`], which draws them whole, so this never costs more): a
-/// polygon with a wholly hidden outer ring becomes the whole disc only when it encloses the
-/// visible side; a wholly hidden hole does the same, cutting that disc from the label search.
-/// Other wholly hidden rings are left out. `None` when none is left.
+/// polygon with its outer ring wholly behind is left out, holes and all, as is a hole wholly
+/// behind. `None` when none is left.
 pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<(f32, f32)>>> {
     let near = |ring: &Vec<Coord>| {
         let mut e = Extent::EMPTY;
