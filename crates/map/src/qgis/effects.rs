@@ -48,7 +48,8 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
     } else {
         vec![top]
     };
-    let on = |e: &Node| prop(&props(*e), "enabled").is_none_or(|v| v == "1");
+    // A nested stack keeps its switch as an attribute: off where it says so.
+    let on = |e: &Node| e.attribute("enabled") != Some("0") && prop(&props(*e), "enabled").is_none_or(|v| v == "1");
     let mut out = Effects::default();
     let mut unread: Vec<&'static str> = Vec::new();
     let mut source = false;
@@ -115,7 +116,7 @@ const SPREAD_SCALE: f64 = 0.5;
 /// A size setting `k` of an effect, `or` when it has none, in its unit `unit_key` (`offset_unit`,
 /// `blur_unit`, `spread_unit`; millimetres when it has none), in points.
 fn size(p: &[(String, String)], (k, unit_key): (&str, &str), or: f64, reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
-    let v = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(or);
+    let v = number(p, k, layer, report).unwrap_or(or);
     let unit = prop(p, unit_key);
     // A unit taken otherwise than QGIS takes it (map units at a fixed scale, an unknown unit as
     // millimetres) is said with the effects' code.
@@ -139,16 +140,41 @@ fn blur(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mu
     if legacy { v * 0.2645 } else { v }
 }
 
-/// An effect's opacity, 0 to 1: `opacity`, or QGIS 2's `transparency`.
-fn opacity(p: &[(String, String)]) -> f64 {
-    let num = |k: &str| prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
-    num("opacity").or_else(|| num("transparency").map(|t| 1.0 - t)).unwrap_or(1.0).clamp(0.0, 1.0)
+/// The note for an effect's setting that is there but doesn't read.
+const UNREAD_SETTING: &str = "a shadow's or glow's settings that don't read, drawn at QGIS's defaults";
+
+/// An effect's number setting `k`; one that is there but isn't a number is noted.
+fn number(p: &[(String, String)], k: &str, layer: &str, report: &mut Report) -> Option<f64> {
+    let n = prop(p, k)?.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    if n.is_none() {
+        approximated(report, layer, UNREAD_SETTING);
+    }
+    n
 }
 
-/// Notes a blending mode other than the one RustGIS draws the effect with (`own`: QGIS's
-/// multiply, 13, for a shadow; normal, 0, for a glow).
-fn blending(p: &[(String, String)], own: &str, what: &str, layer: &str, report: &mut Report) {
-    if prop(p, "blend_mode").is_some_and(|m| m.trim() != own) {
+/// An effect's colour setting `k`; one that is there but isn't a colour is noted.
+fn colour(p: &[(String, String)], k: &str, layer: &str, report: &mut Report) -> Option<crate::Rgba> {
+    let c = color(prop(p, k)?);
+    if c.is_none() {
+        approximated(report, layer, UNREAD_SETTING);
+    }
+    c
+}
+
+/// An effect's opacity, 0 to 1: `opacity`, or QGIS 2's `transparency`.
+fn opacity(p: &[(String, String)], layer: &str, report: &mut Report) -> f64 {
+    let o = match number(p, "opacity", layer, report) {
+        Some(o) => Some(o),
+        None if prop(p, "opacity").is_none() => number(p, "transparency", layer, report).map(|t| 1.0 - t),
+        None => None,
+    };
+    o.unwrap_or(1.0).clamp(0.0, 1.0)
+}
+
+/// Notes a blending mode other than normal (0), the one RustGIS draws shadows and glows with
+/// (beneath the layer): QGIS's own multiply (13) for a shadow too.
+fn blending(p: &[(String, String)], what: &str, layer: &str, report: &mut Report) {
+    if prop(p, "blend_mode").is_some_and(|m| m.trim() != "0") {
         approximated(report, layer, format!("{what} blending modes, drawn as RustGIS blends them"));
     }
 }
@@ -157,15 +183,15 @@ fn blending(p: &[(String, String)], own: &str, what: &str, layer: &str, report: 
 /// up, QGIS's 135 down to the right), blurred by `blur_level`.
 fn shadow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mut Report) -> DropShadow {
     let d = size(p, ("offset_distance", "offset_unit"), 2.0, reference, layer, report);
-    let angle = prop(p, "offset_angle").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(135.0);
+    let angle = number(p, "offset_angle", layer, report).unwrap_or(135.0);
     let (sin, cos) = angle.to_radians().sin_cos();
-    blending(p, "13", "drop shadows'", layer, report);
+    blending(p, "drop shadows'", layer, report);
     let shadow = DropShadow {
         dx: d * sin,
         dy: -d * cos,
         blur: BLUR_SCALE * blur(p, reference, layer, report),
-        color: prop(p, "color").and_then(color).unwrap_or(crate::Rgba::rgb(0, 0, 0)),
-        opacity: opacity(p),
+        color: colour(p, "color", layer, report).unwrap_or(crate::Rgba::rgb(0, 0, 0)),
+        opacity: opacity(p, layer, report),
     };
     held(shadow.drawn() != shadow, layer, report);
     shadow.drawn()
@@ -175,18 +201,18 @@ fn shadow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &
 /// colour (a ramp's first colour, noted).
 fn glow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mut Report) -> OuterGlow {
     let ramp = prop(p, "color_type").is_some_and(|t| t.trim() == "1");
-    let colour = if ramp {
+    let key = if ramp {
         approximated(report, layer, "outer glows coloured by a ramp, drawn in its first colour");
-        prop(p, "color1")
+        "color1"
     } else {
-        prop(p, "single_color")
+        "single_color"
     };
-    blending(p, "0", "outer glows'", layer, report);
+    blending(p, "outer glows'", layer, report);
     let glow = OuterGlow {
         spread: SPREAD_SCALE * size(p, ("spread", "spread_unit"), 2.0, reference, layer, report),
         blur: BLUR_SCALE * blur(p, reference, layer, report),
-        color: colour.and_then(color).unwrap_or(crate::Rgba::rgb(255, 255, 255)),
-        opacity: opacity(p),
+        color: colour(p, key, layer, report).unwrap_or(crate::Rgba::rgb(255, 255, 255)),
+        opacity: opacity(p, layer, report),
     };
     held(glow.drawn() != glow, layer, report);
     glow.drawn()

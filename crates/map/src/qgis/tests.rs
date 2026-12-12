@@ -305,6 +305,22 @@ fn hostile_files_are_refused_or_bounded() {
     assert_eq!(closers, 2, "one closing note a kind");
     let approximated = r.notes.iter().find(|n| n.kind == NoteKind::Approximated && n.text.ends_with(" more note(s) not listed"));
     assert_eq!(approximated.map(|n| (n.text.as_str(), n.count)), Some(("503 more note(s) not listed", 503)));
+    // A note withdrawn past the cap comes out of its closing note; with its last one, the closing
+    // note goes (a coded one too).
+    r.forget("a", NoteKind::Approximated, "past the cap again");
+    let approximated = r.notes.iter().find(|n| n.kind == NoteKind::Approximated && n.text.ends_with(" more note(s) not listed"));
+    assert_eq!(approximated.map(|n| (n.text.as_str(), n.count)), Some(("502 more note(s) not listed", 502)));
+    let code = rustgis_data::loss::LossCode::DroppedStyleEffect;
+    r.lost("a", NoteKind::Skipped, code, "a coded one past the cap");
+    assert!(r.notes.iter().any(|n| n.loss == Some(code) && n.text == "1 more note(s) not listed"));
+    r.forget_coded("a", NoteKind::Skipped, Some(code), "a coded one past the cap");
+    assert!(!r.notes.iter().any(|n| n.loss == Some(code)), "{:?}", r.notes.last());
+    // One never said past the cap (or said for another layer) takes nothing away.
+    r.forget("b", NoteKind::Approximated, "past the cap once more");
+    r.forget("a", NoteKind::Approximated, "never said");
+    r.approximated("a", "past the cap once more");
+    let approximated = r.notes.iter().find(|n| n.kind == NoteKind::Approximated && n.text.ends_with(" more note(s) not listed"));
+    assert_eq!(approximated.map(|n| n.count), Some(503), "the closing note is still found");
     let mut few = Report::default();
     few.skipped("a", "one");
     assert!(!few.notes.iter().any(|n| n.text.contains("not listed")), "under the cap, nothing is counted apart");
@@ -838,11 +854,12 @@ fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
     assert_eq!(s.shadow, Some(None));
 
     // As QGIS's dialog makes them, the source drawn after: the renderer's shadow, 1.5 mm to the
-    // right, 60% opaque, read as it is; a symbol layer's blue glow under the whole layer.
+    // right, 60% opaque, read as it is (only its Multiply said, drawn normally); a symbol layer's
+    // blue glow under the whole layer.
     let (s, report) = corpus_style("effect-renderer-dropShadow-source.qml");
     let sh = s.shadow.flatten().expect("a shadow");
     assert!(near(sh.dx, 1.5 * 96.0 / 25.4) && near(sh.dy, 0.0) && near(sh.opacity, 0.6), "{sh:?}");
-    assert!(texts(&report).iter().all(|t| !t.contains("shadow") && !t.contains("glow")), "{:?}", texts(&report));
+    assert_eq!(texts(&report), ["drop shadows' blending modes, drawn as RustGIS blends them"]);
     let (s, report) = corpus_style("effect-outerGlow-source.qml");
     let g = s.glow.flatten().expect("a glow");
     assert!(near(g.spread, 0.5 * 96.0 / 25.4) && g.color == Rgba::rgb(0, 0, 255), "{g:?}");
@@ -1060,9 +1077,9 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
         report.notes
     );
 
-    // A shadow drawn Normal is said (RustGIS multiplies), its own Multiply isn't; an offset in map
-    // units is said with the effects' code.
-    for (mode, said) in [("0", true), ("13", false)] {
+    // A shadow's own Multiply is said (RustGIS draws it normally, beneath the layer), Normal isn't;
+    // an offset in map units is said with the effects' code.
+    for (mode, said) in [("13", true), ("0", false)] {
         let fx = stack(&format!(
             r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="{mode}"/><Option name="offset_unit" value="MapUnit"/></Option></effect>"#
         ));
@@ -1079,6 +1096,25 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
             "{:?}",
             report.notes
         );
+    }
+    // A setting that is there but doesn't read is said, drawn at QGIS's default; a switched-off
+    // stack inside the stack is passed over, not said as one RustGIS hasn't.
+    for (bad, said) in
+        [(r#"<Option name="offset_distance" value="x"/>"#, true), (r#"<Option name="color" value="nope"/>"#, true), ("", false)]
+    {
+        let fx = stack(&format!(
+            r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="0"/>{bad}</Option></effect><effect enabled="0" type="effectStack">{shadow}</effect>"#
+        ));
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{fx}{}</renderer-v2></qgis>"#,
+            symbol("fill", "SimpleFill", "")
+        );
+        let mut report = Report::default();
+        let s = read_style(&qml, "polygons", &mut report).unwrap();
+        assert!(s.shadow.flatten().is_some());
+        let t = texts(&report);
+        assert_eq!(t.iter().any(|t| t.contains("settings that don't read")), said, "{t:?}");
+        assert!(!t.iter().any(|t| t.contains("stacks inside a stack")), "{t:?}");
     }
     // The renderer's shadow, and two different ones in its symbol layers: those are left out, not
     // said to be drawn as the first.

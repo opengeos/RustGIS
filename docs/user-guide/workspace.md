@@ -452,8 +452,9 @@ Each layer keeps its look:
   cluster's or displacement's own symbol (RustGIS draws the centre its own way). A glow coloured by
   a ramp takes its first colour, a shadow or glow over the symbols is drawn under them, one drawn
   without them (no Source effect with it) is drawn with them, and a blending mode other than
-  QGIS's default is drawn as RustGIS blends, each noted. Inner shadows and glows, blurs, colour
-  effects, transforms, stacks inside a stack, shadows and glows that only change the next effect
+  normal (a shadow's default multiply too; RustGIS draws both beneath the layer, normally) is
+  drawn as RustGIS blends, and a setting that doesn't read takes QGIS's default, each noted.
+  Inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack, shadows and glows that only change the next effect
   and effects of other kinds are left out, noted. These notes carry the loss codes
   [`dropped.style-effect`](loss-codes.md#dropped.style-effect) and
   [`approximated.style-effect`](loss-codes.md#approximated.style-effect).

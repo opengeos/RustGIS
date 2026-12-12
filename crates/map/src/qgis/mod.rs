@@ -85,6 +85,11 @@ pub struct Report {
     /// Where each closing note is in `notes`, kept in step by [`Report::forget`].
     #[serde(skip)]
     closing: HashMap<(NoteKind, Option<LossCode>), usize>,
+    /// The notes counted past the cap, by identity, so only one of them is taken back out of its
+    /// closing note ([`Report::forget`]). At most [`MAX_NOTES`] identities: one past those stays
+    /// counted.
+    #[serde(skip)]
+    past: HashMap<NoteKey, usize>,
     /// Raster image and SVG markers' images by their path (`imageFile`, `name`) and the colours
     /// set in them, read before the symbols showing them (`symbol::read_images`): each kept image,
     /// or why it isn't drawn. Carried here because every symbol reader already takes the report;
@@ -179,6 +184,9 @@ impl Report {
             let (layer, kind, loss, text) = key;
             self.notes.push(Note { layer, kind, text, count: 1, loss });
         } else {
+            if self.past.len() < MAX_NOTES || self.past.contains_key(&key) {
+                *self.past.entry(key).or_default() += 1;
+            }
             self.count_past_cap(kind, loss, 1);
         }
     }
@@ -236,6 +244,12 @@ impl Report {
     /// [`Self::forget`] for a note said with the loss code `loss` (`None`: a plain one).
     fn forget_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str) {
         let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss == loss && n.text == text) else {
+            // Not listed: if said past the cap, counted in its closing note.
+            let key: NoteKey = (layer.to_string(), kind, loss, text.to_string());
+            if let Some(n) = self.past.get_mut(&key).filter(|n| **n > 0) {
+                *n -= 1;
+                self.uncount_past_cap(kind, loss);
+            }
             return;
         };
         if let Some(note) = self.notes.get_mut(at)
@@ -244,6 +258,31 @@ impl Report {
             note.count -= 1;
             return;
         }
+        self.remove_note(at);
+    }
+
+    /// Takes one note of `kind` and `loss` back out of the closing note it was counted in past the
+    /// cap ([`Self::count_past_cap`]); the closing note goes with its last one.
+    fn uncount_past_cap(&mut self, kind: NoteKind, loss: Option<LossCode>) {
+        let at = (kind, loss);
+        let Some(more) = self.more.get(&at).copied().filter(|&m| m > 0) else {
+            return;
+        };
+        let more = more - 1;
+        self.more.insert(at, more);
+        let Some(i) = self.closing.get(&at).copied() else {
+            return;
+        };
+        if more == 0 {
+            self.remove_note(i);
+        } else if let Some(closing) = self.notes.get_mut(i) {
+            closing.text = format!("{more} more note(s) not listed");
+            closing.count = closing.count.saturating_sub(1);
+        }
+    }
+
+    /// Removes the note at `at`, the index and the closing notes following.
+    fn remove_note(&mut self, at: usize) {
         self.notes.remove(at);
         // The index follows: its entry goes, the ones after it move up (no rebuild).
         self.index.retain(|_, i| *i != at);
