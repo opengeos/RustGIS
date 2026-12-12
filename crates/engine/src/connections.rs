@@ -227,6 +227,13 @@ pub fn database_key(address: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// Whether a window opens this saved database layer off the frame: one
+/// ([`rustgis_map::source::SourceLayer::reopens_database`]) whose database has a key to group and
+/// log in by. One without (an address read as a file's) opens in place as it is read.
+pub(crate) fn defers_database(src: &rustgis_map::source::SourceLayer) -> bool {
+    src.reopens_database() && layer_database(src).and_then(|(_, db)| database_key(&crate::sources::redact(db))).is_some()
+}
+
 /// The kind and database address a streamed layer reads.
 pub fn layer_database(src: &rustgis_map::source::SourceLayer) -> Option<(&'static str, &str)> {
     if let Some(origin) = &src.postgis {

@@ -228,14 +228,15 @@ pub(crate) fn notice_landed(s: &mut Session) {
             );
         }
         if result.refused && s.database_logins.activation(&o.key.1) != o.activation {
-            // A login given while they opened wasn't tried on them (`connection.login` passes
-            // over layers still opening), and the refusal of the one they opened with doesn't
-            // reject it: they wait, refused, for a Log In, which reopens them with it.
+            // A password was put in use for the database since they began (a login, or the same
+            // password again), which a login given while they opened wasn't tried on
+            // (`connection.login` passes over layers still opening). The refusal rejects
+            // nothing: they wait, refused, for a Log In, which reopens them with what is in use.
             let name =
                 o.login.as_ref().map_or_else(|| "their connection".to_string(), |w| format!("the connection '{}'", w.connection.name));
             s.notify(
                 format!(
-                    "{refused} layer(s) were refused the login they opened with, before the login given to {name} since: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In… to open them with it"
+                    "{refused} layer(s) reading the database of {name} were refused the login: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In… to open them"
                 ),
                 true,
             );
@@ -258,15 +259,32 @@ pub(crate) fn notice_landed(s: &mut Session) {
                 }
             }
             // Its login was asked for as the project opened (`resolve`); a login given since
-            // opens them again (`connection.login`), never here on the frame.
-            None if result.refused => super::note_waiting_for(s, Some(&o.key)),
-            // No saved connection reads it: what couldn't be opened is said, as a layer's own
-            // error says only on hover.
-            None if result.failed > 0 => s.notify(
-                format!("{} layer(s) reading a database couldn't be opened: {}", result.failed, first_error.as_deref().unwrap_or("")),
-                true,
-            ),
-            None => {}
+            // opens them again (`connection.login`), never here on the frame. What failed is said
+            // whatever saved connections there are, as a layer's own error says only on hover;
+            // what opened isn't, as an open in place doesn't say it.
+            None => {
+                if refused > 0 {
+                    let said = s.notices_given;
+                    super::note_waiting_for(s, Some(&o.key));
+                    // No saved connection to log in to said it.
+                    if s.notices_given == said {
+                        s.notify(
+                            format!(
+                                "{refused} layer(s) reading a database were refused the login: right-click one of the layers and choose Log In… to open them"
+                            ),
+                            true,
+                        );
+                    }
+                }
+                let others = result.failed - refused;
+                if others > 0 {
+                    let other = if refused > 0 { " other" } else { "" };
+                    s.notify(
+                        format!("{others}{other} layer(s) reading a database couldn't be opened: {}", first_other.as_deref().unwrap_or("")),
+                        true,
+                    );
+                }
+            }
         }
     }
 }

@@ -45134,7 +45134,13 @@ fn a_refusal_landing_keeps_the_login_given_since() {
     // Nothing connects on the frame: the layers wait for a Log In, which the newer login opens.
     assert_eq!(*server.passwords.lock().unwrap(), ["first"]);
     assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login && !src.is_open())));
-    assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s) were refused the login they opened with")), "{:?}", t.notices);
+    assert!(
+        t.notices
+            .iter()
+            .any(|n| n.text.starts_with("2 layer(s) reading the database of the connection 'Production GIS' were refused the login")),
+        "{:?}",
+        t.notices
+    );
     let id = t.run("connection.list", &Value::Null).unwrap()["connections"][0]["id"].as_str().unwrap().to_string();
     assert!(t.database_logins.session_password(&id).is_some_and(|pw| pw.expose() == "second"));
 }
@@ -45172,7 +45178,10 @@ fn postgis_live_project_reopens_off_the_frame() {
     // A project keeps no password: each session logs in to its saved connection for this session.
     // Split as a connection's address is, keeping any option after the password.
     use rustgis_data::source::duckdb::Database;
-    let given = if dsn.contains("://") || dsn.starts_with("postgres:") { dsn.clone() } else { format!("postgres:{dsn}") };
+    // A URI or a labelled address as it is; a keyword DSN given its label.
+    let lower = dsn.to_ascii_lowercase();
+    let labelled = ["postgres://", "postgresql://", "postgres:"].iter().any(|p| lower.starts_with(p));
+    let given = if labelled { dsn.clone() } else { format!("postgres:{dsn}") };
     let (database @ Database::Postgres(_), password) = Database::parse_secret(&given) else {
         panic!("RUSTGIS_TEST_POSTGIS is not a PostgreSQL address");
     };
@@ -45230,7 +45239,13 @@ fn a_refusal_landing_after_a_newer_login_says_the_other_failures() {
     land_databases(&mut t);
     let layers: Vec<_> = t.map().layers.iter().take(2).map(|l| l.source.as_ref().unwrap()).collect();
     assert!(!layers[0].login && layers[0].error.is_some() && layers[1].login, "{:?}", layers.iter().map(|l| &l.error).collect::<Vec<_>>());
-    assert!(t.notices.iter().any(|n| n.text.starts_with("1 layer(s) were refused the login")), "{:?}", t.notices);
+    assert!(
+        t.notices
+            .iter()
+            .any(|n| n.text.starts_with("1 layer(s) reading the database of the connection 'Production GIS' were refused the login")),
+        "{:?}",
+        t.notices
+    );
     assert!(
         t.notices.iter().any(|n| n.error && n.text.starts_with("1 other layer(s) of the database still can't be read: ")),
         "{:?}",
@@ -45274,6 +45289,48 @@ fn a_database_open_stopped_by_a_rolled_back_replacement_waits_for_a_login() {
         t.notices
     );
     assert!(t.notices.iter().any(|n| n.text.contains("1 layer(s) reading a database couldn't be opened")), "{:?}", t.notices);
+}
+
+/// A database layer whose address has no key to group and log in by (a keyword DSN saved
+/// without its `postgres:` label) opens in place, as before, rather than being left unopened.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_database_layer_without_a_key_opens_in_place_in_a_window() {
+    let mut s = world();
+    s.map_mut().layers[0].source = Some(
+        serde_json::from_value(
+            json!({"postgis":{"database":"host=127.0.0.1 port=1 dbname=nokey user=me","table":"roads","family":"Lines"}}),
+        )
+        .unwrap(),
+    );
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("project.openText", &json!({"text":text})).unwrap();
+    let source = t.map().layers[0].source.as_ref().unwrap();
+    assert!(!source.is_pending() && source.error.is_some(), "{:?}", source.error);
+    assert!(t.opening_databases.is_empty());
+}
+
+/// A database no saved connection reads says both its refusals and its other failures.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_database_without_a_saved_connection_says_its_refusals_and_failures() {
+    // The first open fails on its own; the second is refused, having no password.
+    let server = HeldPostgres::starting(1, true);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    assert!(t.map().layers[1].source.as_ref().is_some_and(|src| src.login));
+    assert!(t.notices.iter().any(|n| n.text.starts_with("1 layer(s) reading a database were refused the login")), "{:?}", t.notices);
+    assert!(
+        t.notices.iter().any(|n| n.error && n.text.starts_with("1 other layer(s) reading a database couldn't be opened: ")),
+        "{:?}",
+        t.notices
+    );
 }
 
 /// Every copy of a layer duplicated while it opened takes what landed; each open is said once.

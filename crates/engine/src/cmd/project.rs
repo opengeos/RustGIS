@@ -834,7 +834,10 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
 /// A saved database layer a window opens off the frame ([`rustgis_map::source::open_databases`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
-    layer.source.as_ref().is_some_and(|src| src.reopens_database() && !src.is_open() && !src.is_pending() && src.error.is_none())
+    layer
+        .source
+        .as_ref()
+        .is_some_and(|src| crate::connections::defers_database(src) && !src.is_open() && !src.is_pending() && src.error.is_none())
 }
 
 fn new(s: &mut Session, p: &Value) -> CmdResult {

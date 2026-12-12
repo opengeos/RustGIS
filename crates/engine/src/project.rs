@@ -2041,7 +2041,7 @@ impl Project {
                         && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
                         // A window opens these off the frame once the project is in
                         // (`connection_logins::resolve_project` for database layers).
-                        && !(defer_point_clouds && src.reopens_assigned_point_cloud() || defer_databases && src.reopens_database())
+                        && !(defer_point_clouds && src.reopens_assigned_point_cloud() || defer_databases && crate::connections::defers_database(src))
                     {
                         match l.open_saved_source() {
                             Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
