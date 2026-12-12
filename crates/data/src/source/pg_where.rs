@@ -12,13 +12,15 @@
 //! collation. NaN and the infinities in a float column take the answers the expression gives them.
 //! Values the user gave are bound parameters, never spliced into the statement.
 //!
-//! A `LIKE` is sent but doesn't count as exact: the expression gives up on one past its step limit
-//! ([`crate::query::MAX_LIKE_STEPS`]), calling it unknown, where the server decides it. That needs
-//! a long text and a pattern of many `%`s, and can only let a row through, which the layer's own
-//! filter then drops; but the server's count of rows is then not quite of the layer's matches.
+//! A `LIKE` is sent but doesn't count as exact ([`Applied::Rechecked`]): the expression gives up
+//! on one past its step limit ([`crate::query::MAX_LIKE_STEPS`]), calling it unknown, where the
+//! server decides it. That needs a long text and a pattern of many `%`s, and can only let a row
+//! through, which the layer's own filter then drops; but the server's count of rows is then not
+//! quite of the layer's matches.
 
 use crate::Value;
 use crate::query::{Expr, Op};
+use crate::source::Applied;
 
 /// How a column of a source is compared on the server.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,9 +111,10 @@ impl Where {
 }
 
 /// The condition for `expr` (parsed against fields whose columns are `columns`, `None` for one the
-/// server can't compare): every top-level AND-term that translates exactly, and whether that is
-/// all of `expr`, exactly (not with a `LIKE`). `None` when no term does.
-pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>]) -> Option<(Where, bool)> {
+/// server can't compare): every top-level AND-term that translates exactly, and how much of `expr`
+/// that applies (every term with a `LIKE` among them is [`Applied::Rechecked`]). `None` when no
+/// term does.
+pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>]) -> Option<(Where, Applied)> {
     let terms: Vec<&Expr> = match expr {
         Expr::And(terms) => terms.iter().collect(),
         e => vec![e],
@@ -131,8 +134,12 @@ pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>]) -> Option<(Wher
         w.append(term);
         any = true;
     }
-    let all = all && !w.like;
-    any.then_some((w, all))
+    let applied = match (all, w.like) {
+        (false, _) => Applied::Part,
+        (true, true) => Applied::Rechecked,
+        (true, false) => Applied::Exactly,
+    };
+    any.then_some((w, applied))
 }
 
 /// Writes `e` as a condition, or returns false, leaving what it wrote for the caller to drop.
@@ -296,13 +303,15 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
     let Some(c) = c else { return false };
     // Nulls in the list match nothing in the expression (`x IN (1, NULL)` is false, not unknown,
     // where 1 isn't x), so they are left out; a list of only nulls isn't sent.
-    let params: Option<Vec<Param>> = values.iter().filter(|v| !v.is_null()).map(|v| literal(c.kind, v)).collect();
-    let Some(params) = params.filter(|p| !p.is_empty()) else { return false };
+    let values: Vec<&Value> = values.iter().filter(|v| !v.is_null()).collect();
+    if values.is_empty() {
+        return false;
+    }
     if c.kind == Kind::Float {
         // Each value compared as `=` compares it, with the expression's answers for NaN and the
         // infinities (an infinity equals 1e308 there, both written "inf").
         w.push(if negate { "(NOT (" } else { "(" });
-        for (i, v) in values.iter().filter(|v| !v.is_null()).enumerate() {
+        for (i, v) in values.into_iter().enumerate() {
             if i > 0 {
                 w.push(" OR ");
             }
@@ -313,6 +322,8 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
         w.push(if negate { "))" } else { ")" });
         return true;
     }
+    let params: Option<Vec<Param>> = values.into_iter().map(|v| literal(c.kind, v)).collect();
+    let Some(params) = params else { return false };
     let lhs = if c.kind == Kind::Text { lowered(&c.sql) } else { c.sql.clone() };
     w.push(&format!("({lhs} {}IN (", if negate { "NOT " } else { "" }));
     for (i, p) in params.into_iter().enumerate() {
@@ -363,7 +374,7 @@ mod tests {
 
     fn sql(text: &str) -> Option<(String, Vec<Param>, bool)> {
         let e = crate::query::parse(text, &ds()).unwrap();
-        translate(&e, &cols()).map(|(w, all)| (w.sql(5), w.params, all))
+        translate(&e, &cols()).map(|(w, applied)| (w.sql(5), w.params, applied == Applied::Exactly))
     }
 
     const LOW: &str = "translate(replace(\"site\"::text, '\u{130}', 'i\u{307}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{212A}\u{17F}', 'abcdefghijklmnopqrstuvwxyzks') COLLATE \"C\"";
@@ -426,6 +437,11 @@ mod tests {
             Some((format!("({LOW} NOT LIKE $5::text ESCAPE '')"), vec![Param::Text("n\\_%".into())], false))
         );
         assert!(!sql("week = 1 AND (site LIKE 'a%' OR week = 2)").unwrap().2);
+        // Every term sent with a LIKE among them is rechecked by the layer; a term left out is part.
+        let applied = |text: &str| translate(&crate::query::parse(text, &ds()).unwrap(), &cols()).map(|(_, a)| a);
+        assert_eq!(applied("week = 1 AND site LIKE 'a%'"), Some(Applied::Rechecked));
+        assert_eq!(applied("upper(site) = 'A' AND site LIKE 'a%'"), Some(Applied::Part));
+        assert_eq!(applied("week = 1"), Some(Applied::Exactly));
         assert_eq!(sql("site IN ('A', 'b')").unwrap().1, vec![Param::Text("a".into()), Param::Text("b".into())]);
     }
 
@@ -451,7 +467,7 @@ mod tests {
         // A list past the parameters a statement can bind stays local, the terms before it sent.
         // Built directly: the parser's length limit refuses one this long as text.
         let list = |n: usize| Expr::In { field: 0, values: (0..n as i64).map(Value::Int).collect(), negate: false };
-        let sent = |e: &Expr| translate(e, &cols()).map(|(w, all)| (w.sql(5), w.params, all));
+        let sent = |e: &Expr| translate(e, &cols()).map(|(w, applied)| (w.sql(5), w.params, applied == Applied::Exactly));
         assert_eq!(sent(&list(MAX_PARAMS + 1)), None);
         let first = crate::query::parse("week = 1", &ds()).unwrap();
         assert_eq!(sent(&Expr::And(vec![first, list(MAX_PARAMS + 1)])), Some(("(\"week\" = $5::int8)".into(), vec![Param::Int(1)], false)));

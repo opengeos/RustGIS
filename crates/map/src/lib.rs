@@ -4988,6 +4988,7 @@ mod tests {
     }
 
     use super::*;
+    use rustgis_data::source::Applied;
     use rustgis_data::{Field, FieldType, Value};
     use rustgis_geom::lonlat_to_merc;
 
@@ -6022,9 +6023,9 @@ mod tests {
     }
 
     /// A source that applies the definition query as it reads (a database), and can't be walked:
-    /// its narrowed copy holds the rows of `whole` the query keeps. The flag says whether it applies
-    /// all of the query (`Some(true)`), part of it, or (`None`) none.
-    struct Applies(Box<dyn rustgis_data::source::FeatureSource>, Option<bool>);
+    /// its narrowed copy holds the rows of `whole` the query keeps. The flag says how much of the
+    /// query it applies (`None`: none).
+    struct Applies(Box<dyn rustgis_data::source::FeatureSource>, Option<Applied>);
     impl rustgis_data::source::FeatureSource for Applies {
         fn info(&self) -> &rustgis_data::source::SourceInfo {
             self.0.info()
@@ -6033,7 +6034,7 @@ mod tests {
             self.0.read(req)
         }
         fn narrowed(&self, query: &rustgis_data::query::Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
-            let all = self.1?;
+            let applied = self.1?;
             let mut ds = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
             ds.features = self.0.read(&rustgis_data::source::Request::all()).ok()?.features.into();
             let mut kept = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
@@ -6043,7 +6044,7 @@ mod tests {
             }
             let bytes = rustgis_data::source::fgb::write(&kept).ok()?;
             let source = Applies(rustgis_data::source::open_bytes("kept.fgb", bytes, None).ok()?, self.1);
-            Some(rustgis_data::source::Narrowed { source: Box::new(source), all })
+            Some(rustgis_data::source::Narrowed { source: Box::new(source), applied })
         }
     }
 
@@ -6057,7 +6058,7 @@ mod tests {
         }
         let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
         let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
-        let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes, None, Box::new(Applies(handle, Some(true))));
+        let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes, None, Box::new(Applies(handle, Some(Applied::Exactly))));
         src.limit = 50;
         let mut l = Layer::new_streamed(1, src);
         let view = Extent::new(-1.0, -1.0, 5.0, 1.0);
@@ -6081,8 +6082,8 @@ mod tests {
     }
 
     /// What `layer.definitionQuery` says of a crowded view follows how much of the query its source
-    /// applies: all of it (a view a sample of the matches), part, or none (the query filters a
-    /// sample of every row). Each can leave matches out of a view.
+    /// applies: all of it (a view a sample of the matches), every term but rechecked, part, or none
+    /// (the query filters a sample of every row). Each can leave matches out of a view.
     #[test]
     fn a_crowded_views_query_notice_follows_what_its_source_applies() {
         let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
@@ -6090,7 +6091,7 @@ mod tests {
             ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
         }
         let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
-        for applies in [Some(true), Some(false), None] {
+        for applies in [Some(Applied::Exactly), Some(Applied::Rechecked), Some(Applied::Part), None] {
             let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
             let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
             src.limit = 50;

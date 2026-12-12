@@ -13,7 +13,7 @@
 
 use super::edits::{Conflict, Edits, Saved};
 use super::pg_where::{self, Kind, Where};
-use super::{Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
+use super::{Applied, Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
 use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use postgres::types::ToSql;
@@ -1294,7 +1294,7 @@ impl PostgisSource {
 
     /// [`FeatureSource::narrowed`], as this type: a field is compared on the server only when it
     /// is the source's field of that place, name and type.
-    fn narrowed_by(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<(PostgisSource, bool)> {
+    fn narrowed_by(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<(PostgisSource, Applied)> {
         let columns: Vec<Option<pg_where::Column>> = fields
             .iter()
             .enumerate()
@@ -1303,10 +1303,10 @@ impl PostgisSource {
                 self.columns.get(i).filter(|_| same).cloned().flatten()
             })
             .collect();
-        let (w, all) = pg_where::translate(query, &columns)?;
+        let (w, applied) = pg_where::translate(query, &columns)?;
         let mut source = self.clone();
         source.pushed = Some(Arc::new(w));
-        Some((source, all))
+        Some((source, applied))
     }
 
     /// The `WHERE` condition of a read and its parameters: [`Self::filter`], in the box `native`
@@ -1774,8 +1774,8 @@ impl FeatureSource for PostgisSource {
     /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
     /// condition.
     fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
-        let (source, all) = self.narrowed_by(query, fields)?;
-        Some(Narrowed { source: Box::new(source), all })
+        let (source, applied) = self.narrowed_by(query, fields)?;
+        Some(Narrowed { source: Box::new(source), applied })
     }
 
     fn reads_own_box(&self) -> bool {
@@ -1950,8 +1950,8 @@ mod tests {
         src.columns = vec![compared("week", "int4", FieldType::Integer, true), compared("site", "varchar", FieldType::Text, true)];
         let ds = crate::Dataset::new("t", GeometryType::Point, src.info.fields.clone());
         let query = crate::query::parse("week = 49 AND site = 'North' AND week + 1 > 2", &ds).unwrap();
-        let (narrowed_src, all) = src.narrowed_by(&query, &ds.fields).unwrap();
-        assert!(!all);
+        let (narrowed_src, applied) = src.narrowed_by(&query, &ds.fields).unwrap();
+        assert_eq!(applied, Applied::Part);
         let (sql, params) = narrowed_src.condition(Some(Extent::new(0.0, 0.0, 1.0, 1.0)));
         assert!(sql.ends_with(" AND ((\"week\" = $5::int8) AND (translate(replace(\"site\"::text, '\u{130}', 'i\u{307}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{212A}\u{17F}', 'abcdefghijklmnopqrstuvwxyzks') COLLATE \"C\" = $6::text))"), "{sql}");
         assert_eq!(params.len(), 6);
@@ -2041,9 +2041,10 @@ mod tests {
             "site = 'north' AND week = 49 AND area IS NOT NULL",
         ] {
             let expr = crate::query::parse(text, &ds).unwrap_or_else(|e| panic!("{text}: {e}"));
-            let (narrowed, all) = src.narrowed_by(&expr, &ds.fields).unwrap_or_else(|| panic!("{text}: not sent"));
+            let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap_or_else(|| panic!("{text}: not sent"));
             // A LIKE isn't counted as exact (the expression may give up on one).
-            assert_eq!(all, !text.contains("LIKE"), "{text}");
+            let like = if text.contains("LIKE") { Applied::Rechecked } else { Applied::Exactly };
+            assert_eq!(applied, like, "{text}");
             let read = narrowed.read(&Request::all()).unwrap_or_else(|e| panic!("{text}: {e}"));
             let mut server: Vec<u64> = read.features.iter().map(|f| f.id).collect();
             server.sort_unstable();
@@ -2056,8 +2057,8 @@ mod tests {
         }
         // A part sent: the server keeps the rows of the terms it can compare.
         let expr = crate::query::parse("week = 49 AND upper(site) = 'NORTH'", &ds).unwrap();
-        let (narrowed, all) = src.narrowed_by(&expr, &ds.fields).unwrap();
-        assert!(!all);
+        let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap();
+        assert_eq!(applied, Applied::Part);
         assert_eq!(narrowed.read(&Request::all()).unwrap().matched, 3);
     }
 

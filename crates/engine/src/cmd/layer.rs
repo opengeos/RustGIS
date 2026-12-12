@@ -737,7 +737,7 @@ pub fn commands() -> Vec<C> {
             }
             // A crowded view of a source that isn't walked with the query can leave matches out:
             // a sample of every row filtered, of the rows matching the part a database applies,
-            // or of the matches when it applies the whole query.
+            // or of the matches when it applies every term (checked again with a LIKE).
             let sampled = match s.map().layer(id) {
                 Some(l) if !q.is_empty() => {
                     l.source.as_ref().and_then(|src| src.query_sample(&q, &l.dataset.fields)).map(|n| (l.name.clone(), n))
@@ -749,13 +749,18 @@ pub fn commands() -> Vec<C> {
                     Some(count) => format!("at most {most} of the layer's {count} features"),
                     None => format!("at most {most} features; the layer doesn't say how many it holds"),
                 };
+                use rustgis_data::source::Applied;
                 let notice = match applies {
                     // The view is a sample of the matches.
-                    Some(true) => format!(
+                    Some(Applied::Exactly) => format!(
                         "{name}: the database applies the query, and each view reads its matches ({read}), a sample where a view holds more, so some matches may not show (Load All Features reads every one)"
                     ),
+                    // Every term sent, with a LIKE the layer may answer otherwise: it checks again.
+                    Some(Applied::Rechecked) => format!(
+                        "{name}: the database applies the query (the layer checks its LIKE again), and each view reads its matches ({read}), a sample where a view holds more, so some matches may not show (Load All Features reads every one)"
+                    ),
                     // A database applies the part it can; the rest filters what it sends.
-                    Some(false) => format!(
+                    Some(Applied::Part) => format!(
                         "{name}: the database applies part of the query, and the rest filters the features each view reads ({read}), a sample where a view holds more, so some matches may not show (Load All Features filters every one)"
                     ),
                     None => format!(

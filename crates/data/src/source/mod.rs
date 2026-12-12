@@ -596,10 +596,21 @@ pub enum DrawRows<'a> {
 /// A source that reads only the rows a definition query keeps ([`FeatureSource::narrowed`]).
 pub struct Narrowed {
     pub source: Box<dyn FeatureSource>,
-    /// Whether it applies all of the query, so each row it reads matches and its counts
-    /// ([`Batch::matched`]) count matches. Otherwise it applies some of the query's AND-terms, and
-    /// the rows it reads still need the whole query.
-    pub all: bool,
+    /// How much of the query it applies.
+    pub applied: Applied,
+}
+
+/// How much of a definition query a [`Narrowed`] source applies as it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// All of it, exactly: each row it reads matches, and its counts ([`Batch::matched`]) count
+    /// matches.
+    Exactly,
+    /// Every term, but one (a `LIKE`) where the expression may answer otherwise: its counts are
+    /// of the rows it matches, and the layer checks each row it reads again.
+    Rechecked,
+    /// Some of the query's AND-terms: the rows it reads still need the whole query.
+    Part,
 }
 
 /// A vector data source read in place.
