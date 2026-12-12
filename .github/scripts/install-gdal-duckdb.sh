@@ -8,7 +8,9 @@ set -euo pipefail
 DUCKDB_VERSION=2.0.1
 DUCKDB_SHA256=b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
 
-sudo apt-get update -qq
+# A source the runner's image adds but GDAL doesn't come from (one answered 403) fails the update
+# on its own; installing from Ubuntu's archive then says whether that matters.
+sudo apt-get update -qq || echo "::warning::apt-get update failed for a package source; installing GDAL anyway"
 sudo apt-get install -y --no-install-recommends gdal-bin
 curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/duckdb.tar.gz" \
   "https://github.com/duckdb/duckdb/releases/download/v$DUCKDB_VERSION/duckdb-cli-linux-amd64.tar.gz"
