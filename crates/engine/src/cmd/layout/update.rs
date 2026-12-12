@@ -80,6 +80,8 @@ fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, out
     let path = north_path_param(p)?;
     let text = match (svg, path) {
         (Some(_), Some(_)) => return Err("give a north arrow an svg or a path, not both".into()),
+        // Refused before it is copied, as the file is before it is read.
+        (Some(Value::String(t)), None) if t.len() > rustgis_render::NORTH_SVG_BYTES => return Err(too_long()),
         (Some(Value::String(t)), None) => t.as_str().into(),
         (Some(_), None) => return Err("svg is the text of an SVG image".into()),
         (None, Some(path)) => {

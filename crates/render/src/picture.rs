@@ -715,7 +715,8 @@ pub fn north_svg_takes_colours(text: &str) -> (bool, bool) {
 /// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and
 /// `param(outline)` set from `fill` and `outline`, read within the same caps ([`north_drawn`]) and
 /// kept for the next frame by where `text` is, so a frame hashes nothing: the element and its
-/// copies share the one text. Why it isn't drawn when it can't be (`NotAnImage` for text that isn't an SVG).
+/// copies share the one text. It refuses with the reason the text can't be drawn, `NotAnImage` for text
+/// that isn't an SVG.
 pub fn north_svg(text: &Arc<str>, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba) -> Result<Arc<Pixmap>, MarkerRefusal> {
     // Refused before it is parsed, so a refusal costs a frame nothing.
     if text.len() > NORTH_SVG_BYTES {
@@ -737,8 +738,7 @@ pub fn north_svg(text: &Arc<str>, fill: rustgis_map::Rgba, outline: rustgis_map:
     if let Some(found) = hit {
         return found;
     }
-    // shortcut: `param(outline-width)` is always the marker default (0.8 pt of a 24 pt box), as no setting
-    // of the arrow gives it; add one when a user asks.
+    // `param(outline-width)` is the marker default (0.8 pt of a 24 pt box): no setting of the arrow gives it yet.
     let colours = SvgColours { fill, outline, outline_width: 0.8, size: 24.0 };
     let found = north_drawn(text, &colours).map(Arc::new);
     NORTH_SVG.with(|kept| {

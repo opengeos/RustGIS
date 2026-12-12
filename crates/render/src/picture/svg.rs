@@ -133,16 +133,6 @@ fn parse(text: &str) -> Result<roxmltree::Document<'_>, Refusal> {
     Ok(doc)
 }
 
-/// SVG text `text` with the values it leaves to its marker layer set from `colours`, or `None` if
-/// it leaves none. Such a value starts, in any letter case, with `param(fill)`, `param(outline)`,
-/// `param(fill-opacity)`, `param(outline-opacity)` or `param(outline-width)`, and is replaced whole,
-/// whatever default follows: an attribute's, or an entry's of a `style` attribute. Style sheets and
-/// text are left as they are, as QGIS leaves them (seen in what QGIS 4.4.0 writes).
-///
-/// The text is edited where the values are (roxmltree writes no XML). A value set is shorter than
-/// the `param(…)` it replaces, but a `style` is written back with its text entities expanded, so
-/// the result isn't bounded by `text`'s length: it is refused once longer than a marker image may
-/// be.
 /// Whether `text` has a `param(fill)` and a `param(outline)` that [`with_params`] sets: as an
 /// attribute's value or an entry of a `style` attribute, as it reads them, not in a title, a
 /// comment or a style sheet. `(true, true)` for text that doesn't parse, which draws no differently.
@@ -170,6 +160,16 @@ pub(super) fn takes_colours(text: &str) -> (bool, bool) {
     (fill, outline)
 }
 
+/// SVG text `text` with the values it leaves to its marker layer set from `colours`, or `None` if
+/// it leaves none. Such a value starts, in any letter case, with `param(fill)`, `param(outline)`,
+/// `param(fill-opacity)`, `param(outline-opacity)` or `param(outline-width)`, and is replaced whole,
+/// whatever default follows: an attribute's, or an entry's of a `style` attribute. Style sheets and
+/// text are left as they are, as QGIS leaves them (seen in what QGIS 4.4.0 writes).
+///
+/// The text is edited where the values are (roxmltree writes no XML). A value set is shorter than
+/// the `param(…)` it replaces, but a `style` is written back with its text entities expanded, so
+/// the result isn't bounded by `text`'s length: it is refused once longer than a marker image may
+/// be.
 pub(super) fn with_params(text: &str, colours: &SvgColours) -> Result<Option<String>, Refusal> {
     let doc = parse(text)?;
     let width = outline_width(doc.root_element(), colours);
