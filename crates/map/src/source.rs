@@ -918,48 +918,79 @@ impl LocalOpen {
     }
 }
 
-/// The most layers of one database opened at once: a server's reads share a few connections
-/// (four for PostGIS), so more would only wait for them.
+/// Opens the databases' layers off the frame ([`SourceLayer::defer_database_open`]), each
+/// database's opens together: the databases side by side on the threads there are, and within
+/// one, the first open alone, so a server that refuses the login is asked once and the others
+/// land refused without sending it again; then the rest side by side, as many as the server's
+/// shared clients ([`rustgis_data::source::postgis::read_clients`]: the thread count, at most the
+/// pool's limit, as more would only wait for a client). Each looks at its own Cancel. A thread the
+/// system refuses lands every open as an error.
 #[cfg(not(target_arch = "wasm32"))]
-const OPENED_AT_ONCE: usize = 4;
-
-/// Opens one database's layers off the frame ([`SourceLayer::defer_database_open`]): the first
-/// alone, so a server that refuses the login is asked once and the others land refused without
-/// sending it again; then the rest side by side on the threads there are, up to
-/// [`OPENED_AT_ONCE`]. Each looks at its own Cancel. A thread the system refuses lands every
-/// open as an error.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn open_together(opens: Vec<LocalOpen>) {
-    if opens.is_empty() {
+pub fn open_databases(databases: Vec<Vec<LocalOpen>>) {
+    if databases.iter().all(Vec::is_empty) {
         return;
     }
     let capture = rustgis_data::diagnostics::Capture::current();
-    let waiting = Arc::new(Mutex::new(Some(opens)));
+    let waiting = Arc::new(Mutex::new(Some(databases)));
     let job = {
         let waiting = waiting.clone();
         move || {
             let _diagnostics = capture.enter();
-            let opens = waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default();
-            run_together(opens);
+            let databases = waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default();
+            side_by_side(databases, usize::MAX, &capture, run_together);
             wake();
         }
     };
     if let Err(e) = std::thread::Builder::new().name("rustgis-database-open".into()).spawn(job) {
         let message = format!("couldn't start opening the layer: {e}");
-        for open in waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default() {
+        for open in waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default().into_iter().flatten() {
             open.skip(Err(message.clone()), false);
         }
         wake();
     }
 }
 
+/// Runs `each` on every item, side by side on up to the threads there are for them and at most
+/// `at_most`, each worker in the job's diagnostics. A thread the system refuses costs speed: this
+/// one runs what is left.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_together(opens: Vec<LocalOpen>) {
+fn side_by_side<T: Send>(
+    items: Vec<T>,
+    at_most: usize,
+    capture: &rustgis_data::diagnostics::Capture,
+    each: impl Fn(T, &rustgis_data::diagnostics::Capture) + Sync,
+) {
+    let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|o| Mutex::new(Some(o))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let _diagnostics = capture.enter();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = slots.get(i) else { return };
+            if let Some(item) = slot.lock().ok().and_then(|mut o| o.take()) {
+                each(item, capture);
+            }
+        }
+    };
+    let at_once = rustgis_data::threads::for_items(slots.len()).clamp(1, at_most.max(1));
+    std::thread::scope(|scope| {
+        for _ in 1..at_once {
+            if std::thread::Builder::new().name("rustgis-database-open".into()).spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_together(opens: Vec<LocalOpen>, capture: &rustgis_data::diagnostics::Capture) {
     let mut opens = opens.into_iter();
     let Some(first) = opens.next() else { return };
     let refused = {
         let land = first.land.clone();
         let refused = first.run();
+        wake();
         // The first one's refusal, said by each of the others.
         refused.then(|| land.upgrade().and_then(|slot| slot.lock().ok().and_then(|r| r.clone())))
     };
@@ -971,27 +1002,11 @@ fn run_together(opens: Vec<LocalOpen>) {
         }
         return;
     }
-    let slots: Vec<Mutex<Option<LocalOpen>>> = rest.into_iter().map(|o| Mutex::new(Some(o))).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(slot) = slots.get(i) else { return };
-            if let Some(open) = slot.lock().ok().and_then(|mut o| o.take()) {
-                open.run();
-                wake();
-            }
-        }
-    };
-    let at_once = rustgis_data::threads::for_items(slots.len()).clamp(1, OPENED_AT_ONCE);
-    std::thread::scope(|scope| {
-        for _ in 1..at_once {
-            // A thread the system refuses costs speed: this one opens what is left.
-            if std::thread::Builder::new().name("rustgis-database-open".into()).spawn_scoped(scope, work).is_err() {
-                break;
-            }
-        }
-        work();
+    // The pool's limit, not a thread count of its own: what `read_clients` gives is the thread
+    // count already, at most the clients a server's reads share.
+    side_by_side(rest, rustgis_data::source::postgis::read_clients(), capture, |open, _| {
+        open.run();
+        wake();
     });
 }
 
@@ -2136,7 +2151,7 @@ impl SourceLayer {
     }
 
     /// Makes this saved database layer wait for an open off the frame, run with its database's
-    /// other layers by [`open_together`]; `None` when it isn't one to open so (already open or
+    /// other layers by [`open_databases`]; `None` when it isn't one to open so (already open or
     /// opening, failed, or not a database layer).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn defer_database_open(&mut self) -> Option<LocalOpen> {
@@ -2524,6 +2539,8 @@ impl SourceLayer {
             schema_refused: _,
             error_said: _,
             login: _,
+            // The number of its open goes with the opening, compared above.
+            deferred_open: _,
             reconnect_required,
             limit,
             reads: _,

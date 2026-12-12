@@ -1400,6 +1400,10 @@ pub struct Session {
     /// ([`Session::notice_landed_databases`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) opening_databases: Vec<cmd::connections::OpeningDatabase>,
+    /// The database opens said without their layer, away when they landed (removed, held by
+    /// Undo): one back later waits for a Log In ([`cmd::connections::came_back`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) missed_opens: std::collections::HashSet<u64>,
     /// A read the app made on a thread of its own for the command it runs next, which takes it
     /// instead of reading again ([`cmd::reads`]).
     pub(crate) read_ahead: Option<cmd::reads::Ready>,
@@ -1891,6 +1895,8 @@ impl Session {
             deferred_databases: None,
             #[cfg(not(target_arch = "wasm32"))]
             opening_databases: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            missed_opens: Default::default(),
             read_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             statistics_window_thread: None,
@@ -4707,6 +4713,9 @@ impl Session {
         } else {
             self.undo();
         }
+        // A database layer back still opening, or landed while away, is reopened by hand.
+        #[cfg(not(target_arch = "wasm32"))]
+        cmd::connections::came_back(self);
         Ok(Value::Null)
     }
 

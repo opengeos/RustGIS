@@ -44949,10 +44949,12 @@ fn a_window_opens_database_layers_off_the_frame() {
 }
 
 /// A stand-in PostgreSQL server that asks for a password and refuses every one, holding its
-/// first `held` connections until `release` is set; `passwords` are those it was sent.
+/// first `held` connections until `release` is set; `passwords` are those it was sent, and
+/// `accepted` how many connections it took.
 #[cfg(not(target_arch = "wasm32"))]
 struct HeldPostgres {
     port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     release: std::sync::Arc<std::sync::atomic::AtomicBool>,
     passwords: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -44966,10 +44968,12 @@ impl HeldPostgres {
         let port = listener.local_addr().unwrap().port();
         let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let passwords = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (released, sent) = (release.clone(), passwords.clone());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (released, sent, took) = (release.clone(), passwords.clone(), accepted.clone());
         std::thread::spawn(move || {
             for (i, stream) in listener.incoming().take(16).enumerate() {
                 let Ok(mut stream) = stream else { continue };
+                took.fetch_add(1, Ordering::SeqCst);
                 let (released, sent) = (released.clone(), sent.clone());
                 std::thread::spawn(move || {
                     while i < held && !released.load(Ordering::SeqCst) {
@@ -45007,11 +45011,20 @@ impl HeldPostgres {
                 });
             }
         });
-        Self { port, release, passwords }
+        Self { port, accepted, release, passwords }
     }
 
     fn dsn(&self) -> String {
         format!("postgres:host=127.0.0.1 port={} dbname=held user=me sslmode=disable", self.port)
+    }
+
+    /// Waits for the server to take `n` connections: an open's password is chosen before it connects.
+    fn wait_accepted(&self, n: usize) {
+        let start = std::time::Instant::now();
+        while self.accepted.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the server was never connected to");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the opens connect on their own thread; nothing signals it
+        }
     }
 
     fn let_go(&self) {
@@ -45072,6 +45085,7 @@ fn a_reopen_passes_over_database_layers_still_opening() {
     t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
     t.run("connection.login", &json!({"id":"Production GIS","password":"first"})).unwrap();
     t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    server.wait_accepted(1);
     // Another layer of the database, not opening: what reopens the connection's layers.
     let mut other = t.map().layers[0].clone();
     other.id = t.map().layers.iter().map(|l| l.id).max().unwrap() + 1;
@@ -45093,7 +45107,7 @@ fn a_reopen_passes_over_database_layers_still_opening() {
 }
 
 /// A login given while the layers opened isn't rejected by the refusal of the one they opened
-/// with: it is tried on them as they land.
+/// with, nor tried on the frame as they land: they wait for a Log In, said once.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_refusal_landing_keeps_the_login_given_since() {
@@ -45103,12 +45117,17 @@ fn a_refusal_landing_keeps_the_login_given_since() {
     t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
     t.run("connection.login", &json!({"id":"Production GIS","password":"first"})).unwrap();
     t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    server.wait_accepted(1);
     t.run("connection.login", &json!({"id":"Production GIS","password":"second"})).unwrap();
+    t.notices.clear();
     server.let_go();
     land_databases(&mut t);
-    let sent = server.passwords.lock().unwrap().clone();
-    assert_eq!(sent.first().map(String::as_str), Some("first"));
-    assert!(sent.iter().any(|p| p == "second"), "{sent:?}");
+    // Nothing connects on the frame: the layers wait for a Log In, which the newer login opens.
+    assert_eq!(*server.passwords.lock().unwrap(), ["first"]);
+    assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login && !src.is_open())));
+    assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s) were refused the login they opened with")), "{:?}", t.notices);
+    let id = t.run("connection.list", &Value::Null).unwrap()["connections"][0]["id"].as_str().unwrap().to_string();
+    assert!(t.database_logins.session_password(&id).is_some_and(|pw| pw.expose() == "second"));
 }
 
 /// A project replaced within a command that fails comes back with its layers still opening,
@@ -45177,4 +45196,46 @@ fn postgis_live_project_reopens_off_the_frame() {
     assert!(window.map().layers.iter().take(3).all(|l| l.source.as_ref().is_some_and(|s| !s.is_open() && s.is_pending())));
     land_databases(&mut window);
     assert_eq!(opened(&here), opened(&window));
+}
+
+/// Every copy of a layer duplicated while it opened takes what landed; each open is said once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_layers_duplicated_while_opening_all_land() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    let name = t.project.maps[0].name.clone();
+    t.run("map.duplicate", &json!({"map": name})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    for map in &t.project.maps {
+        assert!(map.layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login && !src.is_pending())), "{}", map.name);
+    }
+    // Both copies of each wait for its login.
+    assert!(t.notices.iter().any(|n| n.text.contains("4 layer(s)") && n.text.contains("Production GIS")), "{:?}", t.notices);
+}
+
+/// A database layer removed while it opened, and back with Undo after the others were said,
+/// comes back waiting to be connected again, with a notice.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_database_layer_back_with_undo_after_its_open_was_said_waits_for_a_login() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    let removed = t.map().layers[0].id;
+    t.run("layer.remove", &json!({"layer": removed})).unwrap();
+    server.let_go();
+    land_databases(&mut t);
+    t.notices.clear();
+    t.run("edit.undo", &json!({})).unwrap();
+    let back = t.map().layers.iter().find(|l| l.id == removed).unwrap().source.as_ref().unwrap();
+    assert!(back.reconnect_required() && !back.is_pending());
+    assert!(t.notices.iter().any(|n| n.text.contains("1 database layer(s)") && n.text.contains("came back with Undo")), "{:?}", t.notices);
 }

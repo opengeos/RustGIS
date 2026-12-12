@@ -701,7 +701,8 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
-        // The command's own authority: nothing is replaced.
+        // The command's own authority: nothing is replaced. With none, a still that never
+        // stops, as no authority restricts nothing.
         s.deferred_databases = Some(rustgis_data::source::remote::current_still().unwrap_or_else(|| std::sync::Arc::new(|| true)));
     }
     super::connections::restore_active(s);
