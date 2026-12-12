@@ -21,6 +21,7 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
         c.background = e.background;
         c.rotation = e.rotation;
         c.anchor = e.anchor;
+        c.shadow = e.shadow;
     }
     // A profile's copy keeps beside the same frame: its box is the frame's side.
     l.fit_profiles();
@@ -246,6 +247,50 @@ pub(in crate::cmd::layout) fn element_background(p: &Value, current: Option<Back
         }
         .clamped(),
     ))
+}
+
+/// What a command's `shadow` asks for (#3458).
+pub(in crate::cmd::layout) enum ShadowParam {
+    /// Not given: the element keeps what it has.
+    Absent,
+    /// `null`: none.
+    Remove,
+    /// The shadow to cast.
+    Set(Shadow),
+}
+
+/// Said when a shadow is given to a kind that doesn't draw one yet.
+pub(in crate::cmd::layout) const NO_SHADOW: &str = "only a rectangle casts a shadow so far";
+
+/// An element's `shadow` from `p` (#3458): `null` for none, else `{"dx"?, "dy"?, "blur"?, "color"?,
+/// "opacity"?}` over `current`, the keys it doesn't give keeping theirs (a new one is 1.5 mm right,
+/// 2 mm down, blurred by 3 mm, black at 0.35). A number out of its range, or a bad colour, is refused.
+pub(in crate::cmd::layout) fn element_shadow(p: &Value, current: Option<Shadow>) -> Result<ShadowParam, String> {
+    let Some(v) = p.get("shadow") else { return Ok(ShadowParam::Absent) };
+    let o = match v {
+        Value::Null => return Ok(ShadowParam::Remove),
+        Value::Object(o) => o,
+        _ => return Err("shadow is an object of dx, dy, blur, color and opacity, or null for none".into()),
+    };
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "dx" | "dy" | "blur" | "color" | "opacity")) {
+        return Err(format!("shadow takes dx, dy, blur, color and opacity, not '{k}'"));
+    }
+    let base = current.unwrap_or_default();
+    let amount = |k: &str, d: f64| -> Result<f64, String> {
+        match o.get(k).filter(|x| !x.is_null()) {
+            None => Ok(d),
+            Some(x) => x.as_f64().ok_or_else(|| format!("a shadow's {k} is a number")),
+        }
+    };
+    let shadow = Shadow {
+        dx: amount("dx", base.dx)?,
+        dy: amount("dy", base.dy)?,
+        blur: amount("blur", base.blur)?,
+        color: color(v, "color", base.color).map_err(|e| format!("a shadow's {e}"))?,
+        opacity: amount("opacity", base.opacity)?,
+    };
+    shadow.check()?;
+    Ok(ShadowParam::Set(shadow))
 }
 
 /// What a command's `anchor` asks for (#3925).

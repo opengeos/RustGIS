@@ -231,7 +231,6 @@ pub(crate) enum Cast {
 }
 
 /// [`cast_within`] on a grid of at most [`grid_limit`] cells.
-#[cfg(test)]
 pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Cast {
     cast_within(drawn, s, ppp, pad, grid_limit())
 }

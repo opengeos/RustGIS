@@ -932,6 +932,12 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
+    /// Whether an element of this kind draws the soft shadow it is given (#3458): a rectangle so
+    /// far, which casts the shadow of its fill and its outline.
+    pub fn casts_shadow(&self) -> bool {
+        matches!(self, ElementKind::Rectangle { .. })
+    }
+
     /// Whether an element of this kind turns about its centre: all but a map frame, which has its
     /// map's bearing, and a line, which has its angle.
     pub fn takes_rotation(&self) -> bool {

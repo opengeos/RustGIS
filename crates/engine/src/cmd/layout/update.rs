@@ -277,7 +277,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         given_name(p, "title", "text")?;
     }
     let null_changes =
-        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor") || current.is_some_and(|kind| kind.null_resets(k));
+        |k: &str| matches!(k, "dash" | "background" | "border" | "anchor" | "shadow") || current.is_some_and(|kind| kind.null_resets(k));
     let changes = p.as_object().is_some_and(|o| {
         o.iter().any(|(k, v)| (!v.is_null() || null_changes(k.as_str())) && !matches!(k.as_str(), "layout" | "element" | "locked"))
     });
@@ -627,6 +627,16 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             BackgroundParam::Absent => None,
         }
     };
+    // Its soft shadow (#3458): the keys given over those it has, or none with null.
+    let new_shadow = {
+        let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
+        match element_shadow(p, e.shadow)? {
+            ShadowParam::Set(_) if !e.kind.casts_shadow() => return Err(NO_SHADOW.into()),
+            ShadowParam::Set(sh) => Some(Some(sh)),
+            ShadowParam::Remove => Some(None),
+            ShadowParam::Absent => None,
+        }
+    };
     // Where it follows its frame's map (#3925): the keys given over those it has, or none with null.
     let new_anchor = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
@@ -785,6 +795,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(v) = new_background {
         e.background = v;
+    }
+    if let Some(v) = new_shadow {
+        e.shadow = v;
     }
     if let Some(v) = new_anchor {
         e.anchor = v;
