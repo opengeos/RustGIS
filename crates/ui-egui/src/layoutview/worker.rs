@@ -304,8 +304,10 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     // The flag too: the frame may have stopped it after the thread looked, before this took its reply.
     if done.stopped || flight.stop.load(Ordering::Relaxed) {
         // Out of date: its page isn't shown, what it noted doesn't land and its copy is let go,
-        // so the next drawing starts from the layers as they are. A bug in it, which leaves no
-        // copy, is said all the same.
+        // so the next drawing starts from the layers as they are. Nor is a failure of it that isn't
+        // a bug said: a real one is repeated by the next drawing, of the same layers, which says it,
+        // and one the stop itself caused (a frame cut short) is no failure. A bug in it, which
+        // leaves no copy, is said all the same.
         if let (Err(failed), None) = (&done.drawn, &done.copy) {
             say_not_drawn(app, (flight.pictured, &flight.name), &failed.error);
         }

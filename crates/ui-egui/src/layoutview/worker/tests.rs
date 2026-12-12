@@ -483,7 +483,7 @@ fn a_drawing_the_page_was_zoomed_under_is_stopped_and_nothing_of_it_is_shown() {
 }
 
 #[test]
-fn a_drawing_of_a_layout_since_left_is_stopped() {
+fn a_drawing_of_a_layout_switched_away_from_is_stopped() {
     let (mut h, release, seen) = view_held(app());
     let first = started(&h);
     h.state_mut().run("layout.new", json!({"name": "Other", "template": "blank"})).unwrap();
