@@ -6115,9 +6115,46 @@ fn hostile_skips(id: &str) -> bool {
     )
 }
 
-/// Every command with junk parameters returns Ok or Err, never panics, and leaves a usable session.
-/// Runs the commands of one shard: those whose place in the registry is `shard` modulo
-/// [`HOSTILE_SHARDS`].
+/// The panic a command's error or notice `text` says was caught ("… failed unexpectedly, a bug in
+/// RustGIS (incident 7F3A2C)…"): its message and where it happened, as kept for Messages. `None`
+/// for a refusal. `Session::run` turns a panic into such an error, so a sweep of junk parameters
+/// that only looks for a crash would pass over it.
+pub(crate) fn caught_panic(text: &str) -> Option<String> {
+    let id = rustgis_data::incident::named_in(text)?;
+    Some(match rustgis_data::incident::find(id) {
+        Some(i) => format!("{} at {}", i.message, i.location.as_deref().unwrap_or("an unknown place")),
+        None => text.to_string(),
+    })
+}
+
+/// Runs `id` with `p` on `s` (the fixture named `on`), and adds to `panics` each panic the run's
+/// error or the notices it gave say was caught (see [`caught_panic`]).
+pub(crate) fn run_seeing_panics(s: &mut Session, on: &str, id: &str, p: &Value, panics: &mut Panics) -> Result<Value, String> {
+    let given = s.notices_given();
+    let result = s.run(id, p);
+    let new = usize::try_from(s.notices_given().saturating_sub(given)).unwrap_or(usize::MAX).min(s.notices.len());
+    let notices = s.notices.get(s.notices.len() - new..).unwrap_or_default();
+    let error = result.as_ref().err().into_iter();
+    for caught in error.chain(notices.iter().map(|n| &n.text)).filter_map(|t| caught_panic(t)) {
+        let seen = panics.entry((id.to_string(), caught)).or_insert_with(|| (0, format!("on {on} with {p}")));
+        seen.0 += 1;
+    }
+    result
+}
+
+/// The panics a sweep met, one entry per command and panic: how many runs met it, and the first.
+pub(crate) type Panics = std::collections::BTreeMap<(String, String), (usize, String)>;
+
+/// Fails, listing every panic in `panics`, when there is one.
+pub(crate) fn assert_no_panics(panics: &Panics) {
+    let list: Vec<String> =
+        panics.iter().map(|((id, caught), (n, first))| format!("{id}: {caught}\n    {n} run(s), first {first}")).collect();
+    assert!(list.is_empty(), "{} panic(s) caught:\n{}", list.len(), list.join("\n"));
+}
+
+/// Every command with junk parameters returns Ok or Err, never panics (not even one
+/// `Session::run` catches), and leaves a usable session. Runs the commands of one shard: those
+/// whose place in the registry is `shard` modulo [`HOSTILE_SHARDS`].
 fn hostile_params_never_panic(shard: usize) {
     #[cfg(not(target_arch = "wasm32"))]
     if isolate_process_test(&format!("tests::hostile_params_never_panic_{shard}")) {
@@ -6167,6 +6204,7 @@ fn hostile_params_never_panic(shard: usize) {
             .collect();
         (s.states, s.unsaved_marks, s.opened, s.active_layer, s.tool, s.project.maps.len(), cam, layers)
     };
+    let mut panics = Panics::new();
     for (id, keys) in ids {
         if hostile_skips(id) {
             continue;
@@ -6195,23 +6233,26 @@ fn hostile_params_never_panic(shard: usize) {
             // full fixture constructor whenever the command succeeded or changed session/project
             // state (`Session::run` bumps `revision` on every call, including errors, so compare
             // `state_of` instead).
-            let changed = s_world.run(id, p).is_ok() || state_of(&s_world) != base_world;
-            let _ = s_world.run("info.project", &Value::Null);
+            let changed = run_seeing_panics(&mut s_world, "world", id, p, &mut panics).is_ok() || state_of(&s_world) != base_world;
+            let _ = run_seeing_panics(&mut s_world, &format!("world, after {id} with {p},"), "info.project", &Value::Null, &mut panics);
             if changed {
                 s_world = world();
             }
-            let changed = s_raster.run(id, p).is_ok() || state_of(&s_raster) != base_raster;
-            let _ = s_raster.run("info.project", &Value::Null);
+            let changed = run_seeing_panics(&mut s_raster, "raster", id, p, &mut panics).is_ok() || state_of(&s_raster) != base_raster;
+            let _ = run_seeing_panics(&mut s_raster, &format!("raster, after {id} with {p},"), "info.project", &Value::Null, &mut panics);
             if changed {
                 s_raster = with_raster();
             }
-            let changed = s_streamed.run(id, p).is_ok() || state_of(&s_streamed) != base_streamed;
-            let _ = s_streamed.run("info.project", &Value::Null);
+            let changed =
+                run_seeing_panics(&mut s_streamed, "streamed", id, p, &mut panics).is_ok() || state_of(&s_streamed) != base_streamed;
+            let _ =
+                run_seeing_panics(&mut s_streamed, &format!("streamed, after {id} with {p},"), "info.project", &Value::Null, &mut panics);
             if changed {
                 s_streamed = with_streamed(&streamed);
             }
         }
     }
+    assert_no_panics(&panics);
 }
 
 #[cfg(feature = "geolibre")]

@@ -128,14 +128,27 @@ fn a_crs_of_any_shape_never_panics() {
         json!({"type": "link", "properties": {"href": "http://127.0.0.1:9/crs", "type": "ogcwkt"}}),
         json!({"type": ["name"], "properties": {"name": "EPSG:28992"}}),
     ];
+    // A panic `Session::run` caught is an error that names its incident: listed, all of them.
+    let mut panics = Vec::new();
+    let short = |v: &Value| v.to_string().chars().take(200).collect::<String>();
+    let mut seen = |what: String, r: Result<Value, String>| {
+        if let Err(e) = r
+            && let Some(i) = rustgis_data::incident::named(&e)
+        {
+            panics.push(format!("{what}: {} at {:?}", i.message, i.location));
+        }
+    };
     for (n, crs) in crs.iter().enumerate() {
         let p = file(&format!("junk{n}.geojson"), &rd(crs));
         for stream in [false, true] {
             let mut s = Session::new(Project::default());
-            if let Ok(id) = add(&mut s, &p, stream) {
+            let added = s.run("layer.addData", &json!({"path": p, "stream": stream}));
+            let id = added.as_ref().ok().and_then(|r| r["layer"].as_u64());
+            seen(format!("adding a CRS of {}, stream {stream}", short(crs)), added);
+            if let Some(id) = id {
                 // Added, drawn and described.
-                let _ = s.map().layer(id).map(|l| l.extent());
-                let _ = s.run("info.project", &Value::Null);
+                let _ = s.map().layer(id as u32).map(|l| l.extent());
+                seen(format!("describing a CRS of {}, stream {stream}", short(crs)), s.run("info.project", &Value::Null));
             }
         }
     }
@@ -148,9 +161,10 @@ fn a_crs_of_any_shape_never_panics() {
         let p = file("odd.geojson", text);
         for stream in [false, true] {
             let mut s = Session::new(Project::default());
-            let _ = add(&mut s, &p, stream);
+            seen(format!("adding {text}, stream {stream}"), s.run("layer.addData", &json!({"path": p, "stream": stream})));
         }
     }
+    assert!(panics.is_empty(), "{} panic(s) caught:\n{}", panics.len(), panics.join("\n"));
 }
 
 #[test]

@@ -929,18 +929,25 @@ fn hostile_arguments_never_panic() {
         json!({"query": "∑≈ç√ 🙂 a b c d e f g h i j k l m n o p", "limit": 100000}),
         json!({"tool": "buffer", "params": {"input": "Cities", "distance": "far"}}),
     ];
+    // A panic the session caught names its incident in the result or the error: listed, all of them.
+    let mut panics = Vec::new();
     for def in tools::defs() {
         for args in &junk {
             let c = ToolCall { id: "x".into(), name: def.name.into(), args: args.clone() };
             let _ = tools::gate(&s, &c);
             let _ = tools::summary(&c);
-            if let Ok(r) = run_tool_call(&mut s, &c) {
+            let r = run_tool_call(&mut s, &c);
+            if let Some(i) = rustgis_engine::data::incident::named(r.as_ref().unwrap_or_else(|e| e)) {
+                panics.push(format!("{} with {args}: {} at {:?}", def.name, i.message, i.location));
+            }
+            if let Ok(r) = r {
                 assert!(r.len() <= tools::MAX_RESULT);
                 assert!(serde_json::from_str::<Value>(&r).is_ok());
             }
         }
     }
     let _ = run_tool_call(&mut s, &ToolCall { id: "x".into(), name: "rm_rf".into(), args: Value::Null });
+    assert!(panics.is_empty(), "{} panic(s) caught:\n{}", panics.len(), panics.join("\n"));
 }
 
 #[test]
@@ -2219,18 +2226,25 @@ fn mcp_hostile_messages_never_panic() {
         "prompts/list",
         "x",
     ];
+    // A panic the session caught names its incident in the answer: listed, all of them.
+    let mut panics = Vec::new();
     for allow in [false, true] {
         let (server, mut s) = (mcp::Server::new(allow), sample());
         for m in methods {
             for p in &junk {
                 let msg = json!({"jsonrpc": "2.0", "id": "a", "method": m, "params": p}).to_string();
-                assert!(server.handle(&mut s, &msg).is_some(), "{m} {p}");
+                let answer = server.handle(&mut s, &msg);
+                assert!(answer.is_some(), "{m} {p}");
+                if let Some(i) = answer.as_deref().and_then(rustgis_engine::data::incident::named) {
+                    panics.push(format!("{m} with {p}: {} at {:?}", i.message, i.location));
+                }
             }
         }
         for raw in ["", "[]", "[{}]", "null", "\"x\"", r#"{"id":{},"method":"ping"}"#, r#"{"id":1,"method":7}"#, "\u{0}"] {
             let _ = server.handle(&mut s, raw);
         }
     }
+    assert!(panics.is_empty(), "{} panic(s) caught:\n{}", panics.len(), panics.join("\n"));
 }
 
 /// Cut replies keep calls paired with not-run results across provider wire formats.
