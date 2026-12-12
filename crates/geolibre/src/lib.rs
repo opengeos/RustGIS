@@ -488,7 +488,7 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
     Crs::from_epsg(if c.y >= 0.0 { 32600 + zone } else { 32700 + zone }).unwrap_or(Crs::LonLat)
 }
 
-/// What a run says of the system its vector inputs were staged in by [`working_crs`] with no
+/// What a run says of the system the map's vector layers were staged in by [`working_crs`] with no
 /// raster input, `crs` (converted to by `tf`) for data of extent `e` (longitude/latitude): the UTM
 /// zone, and, when the data reach far enough from its central meridian that lengths there come out
 /// more than [`STAGING_SCALE_WARN`] too large, by how much at most (#4195). A tool measuring on the
@@ -507,11 +507,12 @@ fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<Note> {
         // The other system working_crs gives with no raster input.
         _ => {
             return Some(Note::plain(
-                "vector inputs are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees",
+                "the map's vector layers are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees",
             ));
         }
     };
-    let said = format!("vector inputs are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre", zone.0, zone.1);
+    let said =
+        format!("the map's vector layers are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre", zone.0, zone.1);
     // The zone's scale is largest at the place of the data farthest from the meridian and nearest
     // the equator. It is measured there with the conversion the inputs are staged with: a step
     // along the parallel, as staged, over its length on the WGS 84 ellipsoid.
@@ -610,6 +611,10 @@ pub struct Job {
     crs: Crs,
     /// Problems found while staging that don't stop the run; a loss keeps its code to [`finish`].
     notes: Vec<Note>,
+    /// The system the map's vector layers were staged in ([`staging_note`]), said first. It says
+    /// how the run was set up, not what it gave, so a run that gives nothing else still says it
+    /// finished without output.
+    staging: Option<Note>,
 }
 
 impl Job {
@@ -661,6 +666,12 @@ pub fn arg_text(v: &Value) -> String {
     }
 }
 
+/// Whether [`stage`] writes layer `ds`, given as `data`, as a table (CSV, in longitude/latitude)
+/// rather than as features in the working system.
+fn as_table(ds: &Dataset, data: Data) -> bool {
+    data == Data::Table || (ds.features.rows().all(|f| f.geometry().is_none()) && data != Data::Vector)
+}
+
 /// Stages one input (a layer by name, or a file path) for `job`.
 fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &mut Job) -> Result<FileRef, String> {
     // A raster layer holds no features: given for vector data or a table, it would be staged as an
@@ -700,7 +711,7 @@ fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &m
         ));
     }
     if let Some(ds) = inputs.dataset(value) {
-        if data == Data::Table || (ds.features.rows().all(|f| f.geometry().is_none()) && data != Data::Vector) {
+        if as_table(ds, data) {
             let text = rustgis_data::io::to_csv(ds).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
@@ -971,18 +982,27 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     let value_of = |name: &str| value_of(params, name);
     let names = rustgis_analysis::layer_list;
 
-    // Rasters set the coordinate system; otherwise the vector data's UTM zone.
+    // Rasters set the coordinate system; otherwise the UTM zone of the layers staged as features.
+    // A layer written as a table keeps longitude/latitude, so it takes no part.
     let mut raster_crs = Vec::new();
     let mut vector_extents = Vec::new();
-    for n in input_names(meta, params)? {
-        if let Some(r) = inputs.raster(n) {
-            raster_crs.push(r.raster.crs);
-        } else if let Some(ds) = inputs.dataset(n) {
-            vector_extents.push(ds.lonlat_extent());
+    for p in meta.params.iter().filter(|p| p.role == Role::Input) {
+        for n in value_of(&p.name).map(names).transpose()?.unwrap_or_default() {
+            if let Some(r) = inputs.raster(n) {
+                raster_crs.push(r.raster.crs);
+            } else if let Some(ds) = inputs.dataset(n).filter(|ds| !as_table(ds, p.data)) {
+                vector_extents.push(ds.lonlat_extent());
+            }
         }
     }
     let crs = working_crs(&raster_crs, &vector_extents);
     let tf = crs.transformer()?;
+    let staging = if raster_crs.is_empty() {
+        let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+        staging_note(crs, &e, &tf).map(|n| n.prefixed(spec.name))
+    } else {
+        None
+    };
     let mut job = Job {
         tool: id.to_string(),
         name: spec.name.to_string(),
@@ -991,11 +1011,8 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         outputs: Vec::new(),
         crs,
         notes: Vec::new(),
+        staging,
     };
-    if raster_crs.is_empty() {
-        let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
-        job.notes.extend(staging_note(crs, &e, &tf).map(|n| n.prefixed(spec.name)));
-    }
 
     let n_outputs = meta.params.iter().filter(|p| p.role == Role::Output).count();
     let given = if meta.names_outputs { output_name(spec, params, &mut job.notes)? } else { None };
@@ -1679,7 +1696,7 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
     };
     let mut messages = Vec::new();
     let mut losses = Vec::new();
-    for note in job.notes.iter().cloned() {
+    for note in job.staging.iter().chain(&job.notes).cloned() {
         match note.loss {
             Some(code) => losses.push(LossMessage { code, text: note.text }),
             None => messages.push(note.text),
@@ -1718,7 +1735,8 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
         let text: String = text.chars().take(2000).collect();
         messages.push(format!("{}: {text}", label_of(k)));
     }
-    if layers.is_empty() && messages.is_empty() && losses.is_empty() {
+    // The staging note alone says how the run was set up, not what it gave.
+    if layers.is_empty() && messages.len() + losses.len() == usize::from(job.staging.is_some()) {
         messages.push(format!("{} finished without output", job.name));
     }
     ToolResult { losses, output: Output::Layers(layers), messages }

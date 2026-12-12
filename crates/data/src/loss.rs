@@ -422,8 +422,8 @@ loss_codes! {
     ApproximatedStagingScale => (
         "approximated.staging-scale",
         Approximated,
-        "A GeoLibre tool's vector inputs were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.",
-        "Run the tool on the part within a few degrees of one zone, or measure on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`) or Tabulate Intersection (`tabulateIntersection`)."
+        "A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.",
+        "Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`)."
     ),
     DroppedPdfAppearance => (
         "dropped.pdf-appearance",
