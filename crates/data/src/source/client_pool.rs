@@ -26,12 +26,6 @@ pub trait Client {
     fn is_closed(&self) -> bool;
 }
 
-impl Client for postgres::Client {
-    fn is_closed(&self) -> bool {
-        postgres::Client::is_closed(self)
-    }
-}
-
 /// The clients not in use, how many are out (in use, or being connected), and until when no
 /// other is made after one was refused.
 pub(super) struct Slots<C> {
@@ -121,7 +115,10 @@ impl<C: Client> Pool<C> {
                     }
                 }
             }
-            slots = self.freed.wait_timeout(slots, WAIT_STEP).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
+            slots = match self.freed.wait_timeout(slots, WAIT_STEP) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
             crate::progress::check()?;
         }
     }
