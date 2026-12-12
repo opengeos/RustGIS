@@ -309,7 +309,7 @@ mod tests {
                 (5, PictureLoss::Undrawable, None),
             ]
         );
-        assert!(gaps.iter().all(|g| g.name.starts_with("Picture")));
+        assert_eq!(gaps.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Picture 2", "Picture 3", "Picture 4", "Picture 5"]);
     }
 
     /// Only a picture whose box has some of the page under it is listed: one partly on the page

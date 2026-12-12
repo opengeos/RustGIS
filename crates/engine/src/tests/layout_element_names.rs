@@ -118,3 +118,11 @@ fn a_repeated_name_of_a_saved_project_is_kept_and_asks_for_the_id() {
     s.run("layout.update", &json!({"element": ids[0], "name": "A", "x": 30})).unwrap();
     s.run("layout.update", &json!({"element": ids[0], "name": "a"})).unwrap();
 }
+
+#[test]
+fn a_name_with_spaces_from_a_file_addresses_its_own_element() {
+    let (mut s, ids) = layout_with(&["A", "B"]);
+    force_name(&mut s, ids[1], " A ");
+    s.run("layout.removeElement", &json!({"element": " A "})).unwrap();
+    assert_eq!(names(&s), ["A"]);
+}
