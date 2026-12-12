@@ -4733,7 +4733,7 @@ fn database_key(p: &Value) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn reads_database_ahead(p: &Value) -> bool {
     let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else { return false };
-    matches!(rustgis_data::source::duckdb::Database::parse(d), rustgis_data::source::duckdb::Database::Postgres(_))
+    matches!(rustgis_data::source::duckdb::Database::parse_secret(d).0, rustgis_data::source::duckdb::Database::Postgres(_))
 }
 
 /// What `layer.addDatabase` reads of a PostGIS database, made by the desktop app on a thread of
@@ -4749,10 +4749,12 @@ pub fn reads_database_ahead(p: &Value) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     use rustgis_data::source::duckdb::Database;
-    let Some(db @ Database::Postgres(_)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse) else {
+    let Some((db @ Database::Postgres(_), inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret)
+    else {
         return Ok(super::reads::Preparation::default());
     };
-    let password = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string);
+    // As `database_param` takes them: the `password` given over one in the address.
+    let password = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string).or(inline);
     let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedDatabase {

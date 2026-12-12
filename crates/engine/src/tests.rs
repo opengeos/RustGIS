@@ -44595,4 +44595,15 @@ fn queued_database_reads_keep_their_own_passwords() {
     let _second = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": dsn, "password": "second"})).unwrap();
     let _ = first.run(&Control::new());
     assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
+    // So with the password in the address; and nothing is remembered before the command runs.
+    let inline = |pw: &str| format!("postgres:host=127.0.0.1 port={port} dbname=queued_inline user=me password={pw} sslmode=disable");
+    let first = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": inline("first")})).unwrap();
+    let _second = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &json!({"database": inline("second")})).unwrap();
+    let rustgis_data::source::duckdb::Database::Postgres(stored) = rustgis_data::source::duckdb::Database::parse_secret(&inline("x")).0
+    else {
+        panic!("a PostgreSQL address")
+    };
+    assert!(!rustgis_data::source::duckdb::has_explicit_password(&stored));
+    let _ = first.run(&Control::new());
+    assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
 }
