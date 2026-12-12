@@ -121,10 +121,13 @@ mod browser_exports;
 
 #[path = "tests/held_layers.rs"]
 mod held_layers;
+
 #[path = "tests/map_system_places.rs"]
 mod map_system_places;
 #[path = "tests/project_crs.rs"]
 mod project_crs;
+#[path = "tests/shown.rs"]
+mod shown;
 
 #[path = "tests/task_reentry.rs"]
 mod task_reentry;
@@ -41204,6 +41207,8 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         line_spacing: rustgis_map::layout::LINE_SPACING,
         case: Default::default(),
         halo: Default::default(),
+        outline: None,
+        fill: Default::default(),
     };
     let card = || ElementKind::Rectangle {
         fill: rustgis_map::Rgba::new(0, 0, 0, 0),
