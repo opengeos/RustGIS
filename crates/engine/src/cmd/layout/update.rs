@@ -42,8 +42,13 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
 /// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
 /// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
 /// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
-/// A file is read on the command's thread, at most the 1.5 MiB (2 MiB as base64) a marker's SVG may
-/// be, as [`picture_given`] reads a picture.
+/// A file is read on the command's thread, at most the [`rustgis_render::NORTH_SVG_BYTES`] an
+/// arrow's SVG may be, as [`picture_given`] reads a picture.
+/// Why an arrow's SVG of more than [`rustgis_render::NORTH_SVG_BYTES`] is refused.
+fn too_long() -> String {
+    format!("the north arrow's SVG is over {} KiB", rustgis_render::NORTH_SVG_BYTES >> 10)
+}
+
 fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, outline: Rgba) -> Result<Option<std::sync::Arc<str>>, String> {
     // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
     let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
@@ -54,7 +59,10 @@ fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, out
         (Some(_), None) => return Err("svg is the text of an SVG image".into()),
         (None, Some(path)) => {
             let max = rustgis_render::NORTH_SVG_BYTES;
-            let bytes = crate::cmd::graphics::read_picture_file(path, max).map_err(|e| e.message(picture_named(path)))?;
+            let bytes = crate::cmd::graphics::read_picture_file(path, max).map_err(|e| match e {
+                crate::cmd::graphics::PictureFileError::TooLarge(_) => too_long(),
+                e => e.message(picture_named(path)),
+            })?;
             let text = String::from_utf8(bytes).map_err(|_| "the north arrow's SVG file isn't UTF-8 text".to_string())?;
             // A blank file is no SVG: it would take the arrow's away, which only `svg: null` says.
             if text.trim().is_empty() {
@@ -76,7 +84,10 @@ fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, out
         return Ok(None);
     }
     // Drawn once here, from the text the element will hold, so its first frame finds it kept.
-    rustgis_render::north_svg(&text, fill, outline).map_err(|why| format!("the north arrow's image {}", why.what()))?;
+    rustgis_render::north_svg(&text, fill, outline).map_err(|why| match why {
+        rustgis_render::MarkerRefusal::TooManyBytes => too_long(),
+        why => format!("the north arrow's image {}", why.what()),
+    })?;
     Ok(Some(text))
 }
 

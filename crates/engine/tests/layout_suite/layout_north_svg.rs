@@ -158,7 +158,16 @@ fn a_blank_svg_beside_a_path_gives_the_path() {
 fn an_svg_over_the_cap_is_refused() {
     let (mut s, id) = arrowed(json!({})).unwrap();
     let big = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>", "x".repeat(2 << 20));
-    refused(&mut s, id, json!({"svg": big}), "longer than 2 MiB");
+    refused(&mut s, id, json!({"svg": big}), "over 256 KiB");
+    // Over the arrow's own cap, well under a marker's.
+    let mid = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>", "x".repeat(300 << 10));
+    refused(&mut s, id, json!({"svg": mid}), "over 256 KiB");
+    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.svg");
+    std::fs::write(&file, &mid).unwrap();
+    refused(&mut s, id, json!({"path": file.to_str().unwrap()}), "over 256 KiB");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
