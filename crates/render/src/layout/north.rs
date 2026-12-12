@@ -144,6 +144,23 @@ mod svg_tests {
         assert_eq!(crate::picture::north_svg_kept(), 8);
     }
 
+    /// What goes first is the arrow drawn longest ago, not any: one drawn again each frame stays when others arrive.
+    #[test]
+    fn the_least_recently_drawn_svg_goes_first() {
+        let svg = text(SQUARE);
+        let colour = |i: u8| Rgba::rgb(i, 0, 7);
+        let first = crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap();
+        let second = crate::picture::north_svg(&svg, colour(1), colour(1)).unwrap();
+        for i in 2..8_u8 {
+            crate::picture::north_svg(&svg, colour(i), colour(i)).unwrap();
+        }
+        // Drawn again, so colour 1 is now the oldest; a ninth colour lets that one go.
+        assert!(std::sync::Arc::ptr_eq(&first, &crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap()));
+        crate::picture::north_svg(&svg, colour(8), colour(8)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(&second, &crate::picture::north_svg(&svg, colour(1), colour(1)).unwrap()));
+    }
+
     /// A text past the byte cap is refused before it is parsed or kept: a frame drawn again costs it nothing.
     #[test]
     fn an_oversized_svg_is_refused_before_it_is_parsed_or_kept() {
@@ -157,7 +174,7 @@ mod svg_tests {
     #[test]
     fn kept_pixels_stay_within_the_bytes_a_thread_keeps() {
         let wide = text(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="param(fill) #00f"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000"><rect width="1000" height="1000" fill="param(fill) #00f"/></svg>"#,
         );
         for i in 0..12_u8 {
             let c = Rgba::rgb(i, 9, 9);

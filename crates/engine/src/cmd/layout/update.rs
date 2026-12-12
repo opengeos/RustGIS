@@ -39,16 +39,16 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
     Ok(list)
 }
 
-/// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
-/// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
-/// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
-/// A file is read on the command's thread, at most the [`rustgis_render::NORTH_SVG_BYTES`] an
-/// arrow's SVG may be, as [`picture_given`] reads a picture.
 /// Why an arrow's SVG of more than [`rustgis_render::NORTH_SVG_BYTES`] is refused.
 fn too_long() -> String {
     format!("the north arrow's SVG is over {} KiB", rustgis_render::NORTH_SVG_BYTES >> 10)
 }
 
+/// A north arrow's SVG after `p` (#4308): `svg` (its text) or `path` (a file), checked to draw in
+/// `fill` and `outline` as a marker's image is, before anything changes; `null` or blank removes it;
+/// `now` when `p` gives neither (checked again then, as a new colour may change what it costs).
+/// A file is read on the command's thread, at most the [`rustgis_render::NORTH_SVG_BYTES`] an
+/// arrow's SVG may be, as [`picture_given`] reads a picture.
 fn north_svg_given(p: &Value, now: Option<&std::sync::Arc<str>>, fill: Rgba, outline: Rgba) -> Result<Option<std::sync::Arc<str>>, String> {
     // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
     let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));

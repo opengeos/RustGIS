@@ -597,7 +597,7 @@ pub(crate) fn north_svg_kept() -> usize {
 /// The bytes of drawn pixels this thread keeps for north arrows ([`north_svg`]).
 #[cfg(test)]
 pub(crate) fn north_svg_kept_bytes() -> usize {
-    NORTH_SVG.with(|kept| kept.borrow().values().filter_map(|(_, d)| d.as_ref().ok()).map(|pm| pm.data().len()).sum())
+    NORTH_SVG.with(|kept| kept.borrow().iter().filter_map(|(_, _, d)| d.as_ref().ok()).map(|pm| pm.data().len()).sum())
 }
 
 /// The bytes this thread's cache of decoded pictures holds ([`held`]).
@@ -696,13 +696,14 @@ const NORTH_SVG_KEPT_BYTES: usize = 8 << 20;
 pub const NORTH_SVG_BYTES: usize = 256 << 10;
 /// An arrow's SVG by where its text is, and its two colours.
 type NorthKey = (usize, [u8; 8]);
-type NorthKept = HashMap<NorthKey, (Arc<str>, Result<Arc<Pixmap>, MarkerRefusal>)>;
+/// Least recently used first; each holds its text, so the address in its key is never another text's.
+type NorthKept = Vec<(NorthKey, Arc<str>, Result<Arc<Pixmap>, MarkerRefusal>)>;
 
 thread_local! {
     /// The answers [`north_svg`] gave on this thread, so a frame drawn again reads no XML; let go
     /// with the decoded pictures ([`forget_decoded`]), as they are on the thread that calls it.
     /// Each holds its text, so the address in its key is never another text's.
-    static NORTH_SVG: RefCell<NorthKept> = RefCell::new(HashMap::new());
+    static NORTH_SVG: RefCell<NorthKept> = const { RefCell::new(Vec::new()) };
 }
 
 /// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and
@@ -718,7 +719,16 @@ pub fn north_svg(text: &Arc<str>, fill: rustgis_map::Rgba, outline: rustgis_map:
         Arc::as_ptr(text).cast::<u8>() as usize,
         [fill.r(), fill.g(), fill.b(), fill.a(), outline.r(), outline.g(), outline.b(), outline.a()],
     );
-    if let Some((_, found)) = NORTH_SVG.with(|kept| kept.borrow().get(&key).cloned()) {
+    // A hit moves to the back, so what goes first is the one drawn longest ago.
+    let hit = NORTH_SVG.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let at = kept.iter().position(|(k, ..)| *k == key)?;
+        let entry = kept.remove(at);
+        let found = entry.2.clone();
+        kept.push(entry);
+        Some(found)
+    });
+    if let Some(found) = hit {
         return found;
     }
     // shortcut: the outline's width is the marker default (0.8 pt of 24), not a setting, until a user asks.
@@ -726,14 +736,13 @@ pub fn north_svg(text: &Arc<str>, fill: rustgis_map::Rgba, outline: rustgis_map:
     let found = north_drawn(text, &colours).map(Arc::new);
     NORTH_SVG.with(|kept| {
         let mut kept = kept.borrow_mut();
-        let bytes = |kept: &NorthKept| kept.values().filter_map(|(_, drawn)| drawn.as_ref().ok()).map(|pm| pm.data().len()).sum::<usize>();
+        let bytes = |kept: &NorthKept| kept.iter().filter_map(|(.., drawn)| drawn.as_ref().ok()).map(|pm| pm.data().len()).sum::<usize>();
         let added = found.as_ref().map_or(0, |pm| pm.data().len());
-        // One goes at a time, not all: a ninth colour must not make the others be read again each frame.
+        // The least recently drawn goes, one at a time: a ninth colour must not make every other arrow be read again.
         while !kept.is_empty() && (kept.len() >= NORTH_SVG_KEPT || bytes(&kept) + added > NORTH_SVG_KEPT_BYTES) {
-            let Some(old) = kept.keys().next().copied() else { break };
-            kept.remove(&old);
+            drop(kept.remove(0));
         }
-        kept.insert(key, (text.clone(), found.clone()));
+        kept.push((key, text.clone(), found.clone()));
     });
     found
 }
