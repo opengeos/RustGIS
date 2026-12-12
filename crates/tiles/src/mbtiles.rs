@@ -478,6 +478,8 @@ mod tests {
     #[test]
     fn an_archives_metadata_is_read_under_the_guard_of_the_run_that_asked() {
         use rustgis_data::open_guard::{Guard, with_guard};
+        // Its metadata read stays in the cache till the assertion: no test clears it meanwhile.
+        let _turn = crate::cache::turn();
         let dir = std::env::temp_dir().join(format!("rustgis-mbtiles-info-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (protected, ordinary) = (dir.join("protected"), dir.join("ordinary"));
