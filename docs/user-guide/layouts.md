@@ -1151,9 +1151,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   turned. Set it by command (there is no Shadow section in the Format pane yet):
   `layout.update={"element":4,"shadow":{"dx":1.5,"dy":2,"blur":3,"color":"#000000","opacity":0.35}}`,
   in millimetres (offsets -25 to 25, blur 0 to 12) and an opacity of 0 to 1; those are the defaults,
-  which `"shadow":{}` gives, the keys not given keep theirs, and `"shadow":null` removes it. A PNG
-  export draws it at the export's resolution; in a PDF or SVG it is a picture of up to 300 dpi
-  under the rectangle, which stays a vector shape. Other kinds refuse a shadow so far.
+  which `"shadow":{}` gives a new shadow (one already there keeps its values), the keys not given
+  keep theirs, and `"shadow":null` removes it. A PNG export draws it at the export's resolution;
+  in a PDF or SVG it is a picture of up to 300 dpi under the rectangle, which stays a vector shape.
+  Other kinds refuse a shadow so far.
 - **Ink**: a legend, a colorbar, a table and a chart draw their text and lines in dark grey; turn on
   **Ink** in the Format pane and pick its colour to read them on a dark page or over imagery. It
   starts white when the colour shown at the element's centre is dark, and dark grey otherwise: that

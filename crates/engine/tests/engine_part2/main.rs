@@ -3161,9 +3161,12 @@ fn layout_element_shadows_from_commands() {
     assert_eq!(shadow(&s, rect), Some(Shadow::default()));
     s.run("layout.update", &json!({"element": rect, "shadow": null})).unwrap();
     assert_eq!(shadow(&s, rect), None);
-    // Refused, changing nothing.
     s.run("layout.update", &json!({"element": rect, "shadow": {"dx": 3}})).unwrap();
+    // On a shadow already there, `{}` keeps its values.
+    s.run("layout.update", &json!({"element": rect, "shadow": {}})).unwrap();
     let kept = shadow(&s, rect);
+    assert_eq!(kept, Some(Shadow { dx: 3.0, ..Shadow::default() }));
+    // Refused, changing nothing.
     let line = add(&mut s, "line");
     for (id, bad, says) in [
         (rect, json!({"dx": 26}), "a shadow's dx and dy are -25 to 25 millimetres"),
