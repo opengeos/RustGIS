@@ -161,12 +161,16 @@ impl Kept {
     }
 }
 
-/// Two kept guards are alike: the guard a layer keeps isn't part of what the layer is, so two
-/// layers alike are equal whichever run added them. A change of guard alone is no change to a
-/// comparison of layers.
+/// Two kept guards are the same when neither keeps one, or one is a copy of the other (the same
+/// run's): a layer copied keeps comparing equal, and one put in its place by another run, alike in
+/// all else, doesn't, so a frame or scene drawn for the one isn't kept for the other.
 impl PartialEq for Kept {
-    fn eq(&self, _: &Self) -> bool {
-        true
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.roots, &b.roots) && Arc::ptr_eq(&a.bound, &b.bound),
+            _ => false,
+        }
     }
 }
 

@@ -1897,6 +1897,36 @@ fn open_guard_refuses_a_pmtiles_archive_packaged_for_the_field_or_exported_after
     assert!(said.iter().any(|n| n.contains(&swap.refusal(YOURSELF))), "{said:?}");
 }
 
+/// A tile export is written under the open guard of the run that exports, not the one its layer
+/// kept for its tiles: a layer an agent's run added, its guard binding only the archive, exported
+/// under a guard binding the destination, that folder swapped for a link into the plugin folder
+/// after the export's work was made, is refused. (An agent's export runs inline once approved, with
+/// no moment to swap it; this is the export's work as it runs on its own thread.)
+#[test]
+fn open_guard_refuses_a_tile_export_whose_destination_was_swapped_after_its_admission() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tile_export_whose_destination_was_swapped_after_its_admission") {
+        return;
+    }
+    use rustgis_data::open_guard::{Guard, Kept, with_guard};
+    let mut s = world();
+    let archive = Swap::fresh("tile-export-out", "red.pmtiles", &red_pmtiles());
+    s.run("layer.addData", &json!({"path": archive.file})).unwrap();
+    assert_eq!(s.map().tiles.len(), 1, "added as a tile layer");
+    let destination = Swap::new(&archive.root, &archive.root.join("out"), "notes.txt", b"");
+    let roots = vec![destination.protected.clone(), std::fs::canonicalize(&destination.protected).unwrap()];
+    // The layer keeps the guard of the run that added it, which binds its archive alone.
+    let added = Guard::new(roots.clone(), std::slice::from_ref(&archive.file), YOURSELF);
+    s.map_mut().tiles[0].open_guard = with_guard(Some(added), Kept::now);
+    let out = destination.folder.join("red.tif");
+    let p = json!({"tiles": "red", "path": out, "bbox": [-20, -40, 60, 40], "zoom": 0});
+    let work = crate::cmd::tile_export::export_work(&s, &p, 0).unwrap();
+    destination.swap();
+    let export = Guard::new(roots, std::slice::from_ref(&out), YOURSELF);
+    let Err(error) = with_guard(Some(export), work) else { panic!("written through the link") };
+    assert!(error.contains(&refusal_at(&out, YOURSELF)), "{error}");
+    assert!(!destination.protected.join("red.tif").exists(), "written into the plugin folder");
+}
+
 /// A vector PMTiles archive of one park in the middle of the world, as its file holds it.
 fn parks_pmtiles() -> Vec<u8> {
     use crate::render::rustgis_tiles::{mvt, pmtiles};
@@ -1962,10 +1992,40 @@ fn open_guard_leaves_the_users_own_mbtiles_archive_drawn_with_a_linked_companion
     let mut s = world();
     let swap = Swap::fresh("mbtiles-user", "red.mbtiles", &red_mbtiles());
     s.run("layer.addData", &json!({"path": swap.file})).unwrap();
-    // Its `-wal`: on Unix a `-journal` linked to a file with any bytes in it is a hot journal,
-    // which a read-only connection won't roll back, linked or not; a database in rollback mode
-    // never opens its `-wal`.
-    link_into_plugins(&swap, "red.mbtiles-wal");
+    // Its `-shm`, which a database in rollback mode never opens. On Unix SQLite opens a `-wal` or
+    // `-journal` that is there (to recover from it) with `O_NOFOLLOW`, so one that is a link fails
+    // to open with SQLite's own error, the user's or not.
+    link_into_plugins(&swap, "red.mbtiles-shm");
     let errors = drawn_tiles(&mut s);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A tile layer repaired to another archive keeps the open guard of the run that named it, as a
+/// raster relinked does; repaired to its own file, the one it had.
+#[test]
+fn open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_named_it() {
+    if isolate_process_test("tests::open_guard::open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_named_it") {
+        return;
+    }
+    use rustgis_data::open_guard::Kept;
+    let mut s = world();
+    let swap = Swap::fresh("mbtiles-repair", "red.mbtiles", &red_mbtiles());
+    let mine = swap.root.join("mine").join("old.mbtiles");
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(&mine, red_mbtiles()).unwrap();
+    s.run("layer.addData", &json!({"path": mine})).unwrap();
+    assert_eq!(s.map().tiles.len(), 1, "added as a tile layer");
+    let repaired = |s: &mut Session, path: &Path| {
+        let scope = assistant(AssistantAccess::Full);
+        let repair = Call::command("map.repairTiles", json!({"index": 0, "path": path}));
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &repair) else { panic!("repairing a tile archive asks at Full access") };
+        s.run_permitted(scope, approved.allow(), &repair).unwrap();
+        s.map().tiles[0].open_guard.clone()
+    };
+    assert_eq!(repaired(&mut s, &mine), Kept::default(), "the user's layer repaired to its own file keeps none");
+    let agents = repaired(&mut s, &swap.file);
+    assert_ne!(agents, Kept::default(), "the user's layer repaired by the assistant to another archive");
+    assert_eq!(repaired(&mut s, &swap.file), agents, "the assistant's layer repaired to its own file keeps its own");
+    s.run("map.repairTiles", &json!({"index": 0, "path": mine})).unwrap();
+    assert_eq!(s.map().tiles[0].open_guard, Kept::default(), "repaired by the user to another archive");
 }
