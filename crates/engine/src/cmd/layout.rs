@@ -14,7 +14,7 @@ use rustgis_map::layout::{
     MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS, MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_COLUMNS, MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS,
     MAX_LINE_SPACING, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS,
     MAX_SECTIONS, MAX_TICK_MM, MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MIN_SCALE_DIVISION_VALUE, MapSeries, Orientation,
-    PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT,
+    PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, Shadow, TABLE_TEXT_PT,
     TEXT_HALO_PT, TextAlign, TextCase, TextHalo, TextVAlign, TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle,
     line_length,
 };
@@ -454,7 +454,8 @@ pub fn commands() -> Vec<C> {
                 r##""descending"?: bool, "selectedOnly"?: bool (table, as in layout.addElement; null leaves each as it is), "##,
                 r##""image"?: base64 (picture: its new image, its file no longer remembered, which is said when it had one), "##,
                 r##""path"?: a PNG or JPEG file (picture: read again, its image replacing the one it has, and remembered as its file; a file missing, over 16 MB, not a PNG or JPEG, or one that can't be drawn is refused and the picture left as it was; image and path together are refused; refused in the browser, which has no file paths: give its image; null leaves each as it is; refused for other elements), "##,
-                r##""background"?: {"fill"?, "outline"?, "width"?, "radius"?, "padding"?, as in layout.addElement, the keys not given keeping theirs} | null (removes it); a map frame takes none}"##,
+                r##""background"?: {"fill"?, "outline"?, "width"?, "radius"?, "padding"?, as in layout.addElement, the keys not given keeping theirs} | null (removes it); a map frame takes none, "##,
+                r##""shadow"?: {"dx"?: mm right, "dy"?: mm down (each -25 to 25; default 1.5 and 2), "blur"?: mm the edge spreads (0 to 12, default 3), "color"?: "#RRGGBB"|"#RRGGBBAA" (default black), "opacity"?: 0 to 1 (default 0.35)}, the keys not given keeping theirs | null (removes it) (a soft shadow drawn just under the element, cast by its fill and outline and turned with it; in PNG at the export's resolution, in PDF and SVG as a picture of up to 300 dpi under its vectors; only a rectangle casts one so far)}"##,
             ),
 
         ),
