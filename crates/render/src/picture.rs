@@ -687,8 +687,10 @@ pub fn check(b64: &str) -> Result<f32, MarkerRefusal> {
     }
 }
 
-/// The most north arrows' drawn SVGs a thread keeps ([`NORTH_SVG`]): a layout has a few at most.
-const NORTH_SVG_KEPT: usize = 8;
+/// The most north arrows' drawn SVGs a thread keeps ([`NORTH_SVG`]): a layout has a few at most,
+/// and a frame that draws more than are kept reads each of them again, so it is the bytes below
+/// that bound what is held, as 24 arrows at the smallest size they are drawn come to under them.
+pub(crate) const NORTH_SVG_KEPT: usize = 24;
 /// The bytes of drawn pixels a thread keeps for them: a few at the largest size they are drawn.
 const NORTH_SVG_KEPT_BYTES: usize = 8 << 20;
 /// The most text an arrow's SVG may have: a north arrow is a small drawing, and what a colour
@@ -724,7 +726,8 @@ impl NorthSvgParams {
 
 /// What an arrow's SVG `text` takes of its colours ([`north_svg`]), read as it reads them.
 pub fn north_svg_takes_colours(text: &str) -> NorthSvgParams {
-    svg::takes_colours(text)
+    // Read as the drawing reads it: past a byte order mark and the spaces before the text.
+    svg::takes_colours(text.trim_start_matches('\u{feff}').trim_start())
 }
 
 /// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and

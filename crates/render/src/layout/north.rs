@@ -147,16 +147,17 @@ mod svg_tests {
         assert!(crate::picture::check(&marker).is_ok());
     }
 
-    /// A ninth colour lets one drawn SVG go, not all eight: a layout with more arrows than the cache
-    /// holds must not read every one of them again each frame.
+    /// One colour past the count lets one drawn SVG go, not all it keeps: a layout with more arrows
+    /// than the cache holds must not read every one of them again each frame.
     #[test]
-    fn a_ninth_colour_lets_one_kept_svg_go() {
+    fn a_colour_past_the_count_lets_one_kept_svg_go() {
         let svg = text(SQUARE);
-        for i in 0..9_u8 {
+        let kept = crate::picture::NORTH_SVG_KEPT;
+        for i in 0..=kept as u8 {
             let c = Rgba::rgb(i, 0, 7);
             crate::picture::north_svg(&svg, c, c).unwrap();
         }
-        assert_eq!(crate::picture::north_svg_kept(), 8);
+        assert_eq!(crate::picture::north_svg_kept(), kept);
     }
 
     /// What goes first is the arrow drawn longest ago, not any: one drawn again each frame stays when others arrive.
@@ -166,14 +167,27 @@ mod svg_tests {
         let colour = |i: u8| Rgba::rgb(i, 0, 7);
         let first = crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap();
         let second = crate::picture::north_svg(&svg, colour(1), colour(1)).unwrap();
-        for i in 2..8_u8 {
+        let kept = crate::picture::NORTH_SVG_KEPT as u8;
+        for i in 2..kept {
             crate::picture::north_svg(&svg, colour(i), colour(i)).unwrap();
         }
-        // Drawn again, so colour 1 is now the oldest; a ninth colour lets that one go.
+        // Drawn again, so colour 1 is now the oldest; one colour past the count lets that one go.
         assert!(std::sync::Arc::ptr_eq(&first, &crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap()));
-        crate::picture::north_svg(&svg, colour(8), colour(8)).unwrap();
+        crate::picture::north_svg(&svg, colour(kept), colour(kept)).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &crate::picture::north_svg(&svg, colour(0), colour(0)).unwrap()));
         assert!(!std::sync::Arc::ptr_eq(&second, &crate::picture::north_svg(&svg, colour(1), colour(1)).unwrap()));
+    }
+
+    /// A layout with nine arrows, each its own colour, draws every one from what is kept on the next
+    /// frame: a cache that drew them in turn and held fewer would read each of them again each time.
+    #[test]
+    fn nine_arrows_are_each_kept_between_frames() {
+        let svg = text(SQUARE);
+        let colour = |i: u8| Rgba::rgb(i, 3, 7);
+        let drawn: Vec<_> = (0..9_u8).map(|i| crate::picture::north_svg(&svg, colour(i), colour(i)).unwrap()).collect();
+        for (i, first) in (0..9_u8).zip(&drawn) {
+            assert!(std::sync::Arc::ptr_eq(first, &crate::picture::north_svg(&svg, colour(i), colour(i)).unwrap()), "arrow {i}");
+        }
     }
 
     /// Whether the colours reach an SVG: only through the `param(fill)` and `param(outline)` that
@@ -199,6 +213,9 @@ mod svg_tests {
         );
         assert_eq!(takes(r#"<title>param(fill)</title><!-- param(outline) --><rect width="9" height="9"/>"#), none);
         assert_eq!(takes(r#"<style>rect { fill: param(fill) }</style><rect width="9" height="9"/>"#), none);
+        // A byte order mark and spaces before the text, as the drawing reads past them.
+        let marked = format!("\u{feff} \n<?xml version=\"1.0\"?>{}", svg(r#"<rect width="9" height="9" fill="param(fill) #00f"/>"#));
+        assert_eq!(crate::picture::north_svg_takes_colours(&marked), P { fill: true, ..none });
         // Text that isn't an SVG draws no differently: it is taken to have them all.
         assert_eq!(crate::picture::north_svg_takes_colours("not an image"), P::ALL);
     }
@@ -241,7 +258,7 @@ mod svg_tests {
             let c = Rgba::rgb(i, 9, 9);
             crate::picture::north_svg(&wide, c, c).unwrap();
         }
-        assert!(crate::picture::north_svg_kept() <= 8);
+        assert!(crate::picture::north_svg_kept() <= crate::picture::NORTH_SVG_KEPT);
         assert!(crate::picture::north_svg_kept_bytes() <= 8 << 20);
     }
 
