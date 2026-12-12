@@ -61,6 +61,43 @@ pub(in crate::cmd::layout) fn frame_of(l: &Layout, p: &Value) -> Result<u32, Str
 
 pub(in crate::cmd::layout) const ONLY_GRID_LABEL_SIZE: &str = "only grids take labelSize (a map frame's in its \"grid\" options)";
 
+/// What a change of grid type in `p` cleared of `base`'s steps (#4067), for a notice with its loss
+/// code: none when the type stays or the grid had no step of its own. A step the call gives itself
+/// takes the old one's place, so it isn't lost; a null step is no step given ([`grid_params`]
+/// reads it so), while a null step across asks for the step's.
+pub(in crate::cmd::layout) fn cleared_steps(p: &Value, base: &Grid, new: &Grid) -> Option<crate::notice_text::NoticeText> {
+    use crate::notice_text::NoticeText;
+    if base.kind == new.kind {
+        return None;
+    }
+    // In the old type's units: degrees for a graticule, its system's for a measured grid.
+    let shown = |v: f64| match base.kind {
+        GridKind::Graticule => format!("{v}\u{b0}"),
+        GridKind::Measured => v.to_string(),
+    };
+    let step = (base.step > 0.0 && p.get("step").is_none_or(Value::is_null)).then(|| shown(base.step));
+    let across = base.step_y.filter(|_| p.get("stepY").is_none()).map(shown);
+    let kind = NoticeText::term(match new.kind {
+        GridKind::Graticule => "a graticule",
+        GridKind::Measured => "a measured grid",
+    });
+    Some(match (step, across) {
+        (Some(step), Some(across)) => NoticeText::format(
+            "The grid is now {kind}, so its step of {step} and its step across of {across} are cleared, as degrees and metres don't carry over: it picks its own step",
+            [("kind", kind), ("step", step.into()), ("across", across.into())],
+        ),
+        (Some(step), None) => NoticeText::format(
+            "The grid is now {kind}, so its step of {step} is cleared, as degrees and metres don't carry over: it picks its own step",
+            [("kind", kind), ("step", step.into())],
+        ),
+        (None, Some(across)) => NoticeText::format(
+            "The grid is now {kind}, so its step across of {across} is cleared, as degrees and metres don't carry over: the lines across take its step",
+            [("kind", kind), ("across", across.into())],
+        ),
+        (None, None) => return None,
+    })
+}
+
 /// A grid with the options in `p` over `base`'s; a bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid) -> Result<Grid, String> {
     let mut g = base;

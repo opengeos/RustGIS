@@ -14,6 +14,7 @@ mod layout_grid_halo;
 mod layout_grid_labels_outside;
 mod layout_grid_step;
 mod layout_grid_step_y;
+mod layout_grid_type_steps;
 mod layout_halo_damage;
 mod layout_import_reads;
 mod layout_legend_counts;

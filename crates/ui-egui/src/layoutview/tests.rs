@@ -3952,6 +3952,52 @@ fn with_format(app: &mut RustGisApp, ui: &mut egui::Ui) {
     super::save_drafts(app);
 }
 
+/// The grid's Type picked in the Format pane goes through `layout.update`, so the step a type
+/// change clears is said with its loss code, once (#4067).
+#[test]
+fn the_format_panes_grid_type_says_the_step_it_cleared() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::data::loss::LossCode;
+    use rustgis_engine::map::layout::{ElementKind, GridKind};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Hike"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| e.kind.code() == "mapFrame").unwrap().id;
+    app.run("layout.addElement", json!({"kind": "grid", "step": 10})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mark = app.session.notice_mark();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Type").click();
+    h.run_steps(2);
+    h.get_by_label("Measured grid").click();
+    h.run_steps(3);
+    let kind = &h.state().session.project.layouts[li].element(frame).unwrap().kind;
+    assert!(matches!(kind, ElementKind::MapFrame { grid: Some(g), .. } if g.kind == GridKind::Measured && g.step == 0.0), "{kind:?}");
+    let said: Vec<_> = h
+        .state()
+        .session
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(LossCode::ChangedGridTypeStep))
+        .map(|n| n.text.clone())
+        .collect();
+    assert!(said.len() == 1 && said[0].contains("step of 10\u{b0}"), "{said:?}");
+}
+
 /// A frame's grid in the Format pane: a graticule's degree rows, or a measured grid's
 /// coordinate system (typed, set once left), short labels and MGRS labels.
 #[test]

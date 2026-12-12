@@ -965,10 +965,15 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 Some(ElementKind::MapFrame { grid: Some(g), .. }) => g.clone(),
                 _ => Grid::default(),
             };
-            let new = if b(p, "off").unwrap_or(false) { None } else { Some(grid_params(p, base)?) };
+            let new = if b(p, "off").unwrap_or(false) { None } else { Some(grid_params(p, base.clone())?) };
+            // A grid of another type over the frame's clears its steps (#4067).
+            let cleared = new.as_ref().and_then(|g| cleared_steps(p, &base, g));
             let l = active(s, p)?;
             if let Some(ElementKind::MapFrame { grid, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
                 *grid = new;
+            }
+            if let Some(text) = cleared {
+                s.notify_loss(rustgis_data::loss::LossCode::ChangedGridTypeStep, text);
             }
             if !b(p, "off").unwrap_or(false)
                 && let Some(text) = ps(p, "crs")
