@@ -5297,6 +5297,7 @@ dependencies = [
  "s2",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
