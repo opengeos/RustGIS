@@ -80,16 +80,23 @@ impl Project {
                 required.push(name);
             }
         }
-        let commands: Vec<&'static str> =
-            COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| self.uses_commands(&uses).then_some(name)).collect();
-        required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
+        // One walk over the saved commands for every check: a notebook's lines are parsed on each
+        // walk, and a walk for each check made saving a 10,000-line notebook take 0.7 s. The walk
+        // doesn't depend on the check, so this finds what a walk for each would.
+        let found = RefCell::new(vec![false; COMMAND_CAPABILITIES.len()]);
         // And what a project, model, task or notebook that a saved step opens from its text requires
         // (#3462, #3476).
         let opened = RefCell::new(Vec::new());
         self.uses_commands(&|id: &str, params: &Value| {
+            for (hit, &(_, uses)) in found.borrow_mut().iter_mut().zip(COMMAND_CAPABILITIES) {
+                *hit = *hit || uses(id, params);
+            }
             collect_opened_project(&opened, reads, depth, id, params);
             false
         });
+        let commands: Vec<&'static str> =
+            COMMAND_CAPABILITIES.iter().zip(found.into_inner()).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
+        required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
         merge_opened(&mut required, opened);
         let export_order = &command_uses_table_export_order;
         if self
