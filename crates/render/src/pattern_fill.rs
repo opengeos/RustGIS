@@ -50,7 +50,8 @@ impl Ctx<'_> {
     /// Draws `polys` with its stacked `fills`, bottom first (a fill without a colour of its own
     /// takes the symbol's), then the symbol's outline over them.
     pub(crate) fn filled(&self, pm: &mut Canvas, polys: &[Vec<Vec<Coord>>], s: &Symbol, fills: &[FillLayer]) {
-        let Some(path) = self.polygon_path(polys) else { return };
+        let (path, globe_outline) = if self.globe.is_some() { self.globe_polygon_paths(polys) } else { (self.polygon_path(polys), None) };
+        let Some(path) = path else { return };
         // The map's origin in device pixels, in f64: the patterns' lattice point.
         let origin = match self.globe {
             Some(_) => (0.0, 0.0),
@@ -110,7 +111,13 @@ impl Ctx<'_> {
             }
         }
         if s.stroke.a() > 0 {
-            self.outline(pm, &path, &paint(s.stroke, 1.0), s.stroke_width);
+            if self.globe.is_some() {
+                if let Some(outline) = globe_outline {
+                    self.outline(pm, &outline, &paint(s.stroke, 1.0), s.stroke_width);
+                }
+            } else {
+                self.outline(pm, &path, &paint(s.stroke, 1.0), s.stroke_width);
+            }
         }
     }
 }
@@ -385,6 +392,53 @@ fn tile(key: &Key, settled: impl FnOnce() -> bool, w: f32, h: f32, draw: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stacked_globe_fill_does_not_stroke_a_synthetic_limb() {
+        let view = crate::View {
+            width: 800.0,
+            height: 600.0,
+            pixels_per_point: 1.0,
+            camera: crate::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0)), res: 25_000.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let globe = crate::Globe::new(&view.camera, view.width, view.height);
+        let ctx = Ctx {
+            view: &view,
+            ppp: 1.0,
+            wireframe: false,
+            cull: rustgis_geom::Extent::EMPTY,
+            past: 0.0,
+            globe: Some(globe),
+            sprites: Default::default(),
+            bursts: Default::default(),
+        };
+        let ring = [
+            (-150.0, -82.0),
+            (-30.0, -82.0),
+            (30.0, -82.0),
+            (150.0, -82.0),
+            (150.0, 82.0),
+            (30.0, 82.0),
+            (-30.0, 82.0),
+            (-150.0, 82.0),
+            (-150.0, -82.0),
+        ]
+        .map(|(lon, lat)| Coord::new(lon, lat))
+        .to_vec();
+        let symbol =
+            Symbol { fill: Rgba::rgb(0, 0, 255), stroke: Rgba::rgb(255, 0, 0), stroke_width: 4.0, size: 0.0, marker: Marker::Circle };
+        let fills = [FillLayer { level: None, color: None, pattern: FillPattern::Solid }];
+        let mut canvas = Canvas::new(800, 600).unwrap();
+
+        ctx.filled(&mut canvas, &[vec![ring]], &symbol, &fills);
+
+        let pm = canvas.into_pixmap();
+        let (x, y) = globe.center();
+        let centre = pm.pixel(x as u32, y as u32).unwrap();
+        assert_eq!((centre.red(), centre.green(), centre.blue(), centre.alpha()), (0, 0, 255, 255));
+        assert!(!pm.pixels().iter().any(|p| p.red() > 0), "the synthetic limb was stroked");
+    }
 
     #[test]
     fn a_full_tile_cache_lets_its_oldest_go_and_keeps_the_rest() {

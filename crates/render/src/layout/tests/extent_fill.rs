@@ -159,3 +159,36 @@ fn a_fill_round_a_pole_takes_the_pole_inside() {
         assert!(!filled(-60.0), "the far south, bearing {bearing}");
     }
 }
+
+/// A frame whose edge is wholly behind a globe still fills the visible disc when it encloses
+/// the side facing the observer (#4293).
+#[test]
+fn a_hidden_extent_around_the_visible_side_fills_the_disc() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    let ring: Vec<_> = [
+        (-150.0, -82.0),
+        (-30.0, -82.0),
+        (30.0, -82.0),
+        (150.0, -82.0),
+        (150.0, 82.0),
+        (30.0, 82.0),
+        (-30.0, 82.0),
+        (-150.0, 82.0),
+        (-150.0, -82.0),
+    ]
+    .into_iter()
+    .map(|(lon, lat)| Some(Coord::new(lon, lat)))
+    .collect();
+    let mut canvas = Canvas::new(600, 600).unwrap();
+
+    fill_outline(&mut canvas, &map, &view, &ring, false, Rgba::rgb(0, 0, 255));
+
+    let pm = canvas.into_pixmap();
+    let g = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height);
+    let (x, y) = g.center();
+    let centre = pm.pixel(x as u32, y as u32).unwrap();
+    assert_eq!((centre.red(), centre.green(), centre.blue(), centre.alpha()), (0, 0, 255, 255));
+}
