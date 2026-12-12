@@ -121,7 +121,9 @@ impl Worker {
         }
         if self.jobs.is_none() {
             let (tx, rx) = mpsc::channel::<Option<Job>>();
-            std::thread::Builder::new().name("Layout page".into()).spawn(move || rustgis_engine::data::raster::crs::on_worker(|| run(rx)))?;
+            std::thread::Builder::new()
+                .name("Layout page".into())
+                .spawn(move || rustgis_engine::data::raster::crs::on_worker(|| run(rx)))?;
             self.jobs = Some(tx);
         }
         self.jobs.as_ref().ok_or_else(|| std::io::Error::other("no thread"))

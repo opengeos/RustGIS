@@ -154,8 +154,9 @@ struct PageWait {
 }
 
 /// How long after a drawing that took `cost` is over the next one for what lands may start: at
-/// least [`FRAMES_REDRAW_S`], and four times as long as the drawing took (#3253): where it is drawn
-/// on the interface's thread, it held the window that long.
+/// least [`FRAMES_REDRAW_S`], and four times `cost` (#3253). `cost` is the time from the drawing's
+/// start to its landing: the drawing itself where it is on the interface's thread, which it held
+/// that long, and on the page's thread that plus the wait for the frame that takes the result.
 fn redraw_pause(cost: std::time::Duration) -> f64 {
     FRAMES_REDRAW_S.max(4.0 * cost.as_secs_f64())
 }
