@@ -440,11 +440,12 @@ Each layer keeps its look:
   the glow's spread, the blur, colour and opacity, sizes in any unit as points. So that they draw as in QGIS
   4.4.0, the blur in RustGIS's settings is one and a half times QGIS's, and a glow's spread half
   of QGIS's (QGIS fades a glow out across its spread; RustGIS widens it whole, then blurs it). The renderer's effect (the whole
-  layer's) is read as it is, an outer renderer's (a point cluster's) before the one inside it. A
+  layer's) is read as it is, an outer renderer's (a point cluster's) before the one inside it, whose shadow or glow
+  is left out, noted, where the outer one has one of that kind. A
   symbol layer's shadow or glow, where the renderer has none of that kind, draws under the whole
   layer rather than under each feature in turn, noted; different ones in a layer's symbols take the
   first, and ones besides the renderer's are left out, each noted. An annotation's or a layout
-  item's shadow or glow is left out, noted. A glow coloured by a ramp takes its first colour, a shadow
+  item's shadow or glow is left out, noted, as are those of a pattern fill's lines and markers. A glow coloured by a ramp takes its first colour, a shadow
   or glow over the symbols is drawn under them, one drawn without them (no Source in its stack)
   is drawn with them, and a blending mode other than QGIS's default is drawn as RustGIS blends, each noted. Inner
   shadows and glows, blurs, colour effects, transforms, stacks inside a stack and effects of

@@ -72,10 +72,6 @@ pub(super) fn turns_by_field(sym: Node) -> bool {
             .any(|n| active_properties(n).into_iter().any(|(name, p)| name == "angle" && field_angle(p).is_some()))
 }
 
-/// The symbol `sym` (a `<symbol>` element), its sizes at the reference scale `reference` where
-/// they are in map units. `turned`: the layer's markers turn by a field, so a marker symbol that
-/// doesn't is drawn as a mark that keeps still. `levels`: the renderer draws in symbol levels, so
-/// a marker layer's pass is its mark's level (QGIS ignores passes otherwise).
 /// [`read`] for a symbol that isn't a layer's (an annotation's, a layout item's): the shadows and
 /// glows of its layers' draw effects, which RustGIS draws only for a layer, are noted.
 pub(super) fn read_alone(sym: Node, layer: &str, report: &mut Report) -> Converted {
@@ -86,6 +82,20 @@ pub(super) fn read_alone(sym: Node, layer: &str, report: &mut Report) -> Convert
     c
 }
 
+/// [`read`] for the symbol inside a pattern fill (its hatch lines, its markers): the shadows and
+/// glows of its layers' draw effects, which RustGIS draws only under a whole layer, are noted.
+fn read_inner(sym: Node, reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
+    let c = read(sym, reference, false, false, layer, report);
+    if !c.effects.is_empty() {
+        report.skipped(layer, "drop shadows and outer glows of a pattern fill's lines or markers");
+    }
+    c
+}
+
+/// The symbol `sym` (a `<symbol>` element), its sizes at the reference scale `reference` where
+/// they are in map units. `turned`: the layer's markers turn by a field, so a marker symbol that
+/// doesn't is drawn as a mark that keeps still. `levels`: the renderer draws in symbol levels, so
+/// a marker layer's pass is its mark's level (QGIS ignores passes otherwise).
 pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
     // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
     // line's) is see-through.
@@ -491,7 +501,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
             }
             // Hatch lines: its line's colour and width, its angle and spacing.
             "LinePatternFill" => {
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, false, layer, report));
+                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read_inner(s, reference, layer, report));
                 // QGIS 3 saves it as `angle`, QGIS 2 as `lineangle`.
                 let angle = num(p, "angle").or(num(p, "lineangle")).unwrap_or(45.0);
                 // QGIS's default: 5 mm apart.
@@ -519,7 +529,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
             }
             // Markers on a grid: its marker, its spacing and shifted rows and columns.
             "PointPatternFill" => {
-                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read(s, reference, false, false, layer, report));
+                let sub = l.children().find(|c| c.has_tag_name("symbol")).map(|s| read_inner(s, reference, layer, report));
                 let m = sub.as_ref().map_or_else(
                     || Symbol {
                         fill: Rgba::rgb(0, 0, 0),

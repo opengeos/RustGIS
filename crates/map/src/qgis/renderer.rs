@@ -209,7 +209,9 @@ fn take_effects(style: &mut Style, fx: super::effects::Effects) -> bool {
 /// first of each, drawn under the whole layer rather than under each feature's symbol layer in
 /// turn, as QGIS draws it. Different ones, or ones besides the renderer's, are noted.
 fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Style, report: &mut Report) {
-    let Some(first) = all.first() else { return };
+    if all.is_empty() {
+        return;
+    }
     let shadow = all.iter().find_map(|f| f.shadow);
     let glow = all.iter().find_map(|f| f.glow);
     let had = (style.shadow.flatten().is_some(), style.glow.flatten().is_some());
@@ -220,7 +222,7 @@ fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Styl
         report
             .approximated(layer, "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn");
     }
-    if all.iter().any(|f| f != first) {
+    if all.iter().any(|f| f.shadow.is_some_and(|sh| Some(sh) != shadow) || f.glow.is_some_and(|g| Some(g) != glow)) {
         report.approximated(layer, "different shadows and glows in its symbol layers or classes, all drawn as the first");
     }
 }

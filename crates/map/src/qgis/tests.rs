@@ -937,6 +937,15 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
         t.iter().any(|t| t.contains("drawn under the whole layer")) && !t.iter().any(|t| t.contains("besides the layer's own")),
         "{t:?}"
     );
+    // A shadow in one symbol layer and a glow in another: both, nothing said to differ.
+    let two = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer><layer class="SimpleFill" enabled="1"><Option type="Map"/>{glow}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&two, "polygons", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_some() && s.glow.flatten().is_some());
+    assert!(!texts(&report).iter().any(|t| t.contains("different shadows")), "{:?}", texts(&report));
     // The same shadow on both: the symbol layer's is left out, said.
     let qml = format!(
         r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{shadow}{}</renderer-v2></qgis>"#,
