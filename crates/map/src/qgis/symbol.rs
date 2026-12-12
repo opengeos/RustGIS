@@ -82,12 +82,15 @@ pub(super) fn read_alone(sym: Node, layer: &str, report: &mut Report) -> Convert
     c
 }
 
+/// The note for the shadows and glows of a pattern fill's own symbol.
+const INNER_EFFECTS: &str = "drop shadows and outer glows of a pattern fill's lines or markers";
+
 /// [`read`] for the symbol inside a pattern fill (its hatch lines, its markers): the shadows and
 /// glows of its layers' draw effects, which RustGIS draws only under a whole layer, are noted.
 fn read_inner(sym: Node, reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
     let c = read(sym, reference, false, false, layer, report);
     if !c.effects.is_empty() {
-        report.skipped(layer, "drop shadows and outer glows of a pattern fill's lines or markers");
+        report.skipped(layer, INNER_EFFECTS);
     }
     c
 }
@@ -566,11 +569,15 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                 fill = Some(tint(if m.fill.a() > 0 { m.fill } else { m.stroke }));
             }
             class @ ("SVGFill" | "RasterFill" | "RandomMarkerFill") => {
-                // The pattern's own symbol's colour, as a tint over what's below.
+                // The pattern's own symbol's colour, as a tint over what's below (its other notes
+                // don't apply: only its colour is taken; its shadows and glows are said).
                 let sub = l
                     .children()
                     .find(|c| c.has_tag_name("symbol"))
                     .map(|s| read(s, reference, false, false, layer, &mut Report::default()));
+                if sub.as_ref().is_some_and(|s| !s.effects.is_empty()) {
+                    report.skipped(layer, INNER_EFFECTS);
+                }
                 let c = sub.map(|s| if s.symbol.stroke.a() > 0 && s.symbol.fill.a() == 0 { s.symbol.stroke } else { s.symbol.fill });
                 if let Some(c) = c.or_else(|| prop(p, "color").and_then(color)) {
                     fill = Some(tint(c));
