@@ -75,7 +75,7 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     if let Some(fx) = super::effects::read(r, reference, layer, report)
         && take_effects(style, fx)
     {
-        report.approximated(layer, "a shadow or glow of the renderer inside another renderer that has its own, left out");
+        super::effects::dropped(report, layer, "a shadow or glow of the renderer inside another renderer that has its own");
     }
     // The symbols the renderer names, by name.
     let symbols: BTreeMap<String, Node> = child(r, "symbols")
@@ -222,14 +222,17 @@ fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Styl
     let glow = all.iter().find_map(|f| f.glow);
     let had = (style.shadow.flatten().is_some(), style.glow.flatten().is_some());
     if take_effects(style, super::effects::Effects { shadow, glow }) {
-        report.approximated(layer, "its symbol layers' shadows and glows besides the layer's own, left out");
+        super::effects::dropped(report, layer, "its symbol layers' shadows and glows besides the layer's own");
     }
     if (shadow.is_some() && !had.0) || (glow.is_some() && !had.1) {
-        report
-            .approximated(layer, "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn");
+        super::effects::approximated(
+            report,
+            layer,
+            "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn",
+        );
     }
     if all.iter().any(|f| f.shadow.is_some_and(|sh| Some(sh) != shadow) || f.glow.is_some_and(|g| Some(g) != glow)) {
-        report.approximated(layer, "different shadows and glows in its symbol layers or classes, all drawn as the first");
+        super::effects::approximated(report, layer, "different shadows and glows in its symbol layers or classes, all drawn as the first");
     }
 }
 

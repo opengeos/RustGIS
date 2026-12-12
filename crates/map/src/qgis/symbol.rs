@@ -77,7 +77,7 @@ pub(super) fn turns_by_field(sym: Node) -> bool {
 pub(super) fn read_alone(sym: Node, layer: &str, report: &mut Report) -> Converted {
     let c = convert(sym, None, false, false, false, layer, report);
     if !c.effects.is_empty() {
-        report.skipped(layer, "drop shadows and outer glows of annotations' and layout items' symbols");
+        super::effects::dropped(report, layer, "drop shadows and outer glows of annotations' and layout items' symbols");
     }
     c
 }
@@ -97,7 +97,10 @@ fn left_out<'a>(
     let effects = layers.filter_map(|l| super::effects::read(l, reference, layer, &mut how)).collect();
     for n in how.notes.iter().filter(|n| n.kind == NoteKind::Skipped) {
         for _ in 0..n.count.max(1) {
-            report.skipped(layer, n.text.clone());
+            match n.loss {
+                Some(code) => report.lost(layer, n.kind, code, n.text.clone()),
+                None => report.skipped(layer, n.text.clone()),
+            }
         }
     }
     effects
@@ -108,7 +111,7 @@ fn left_out<'a>(
 fn read_inner(sym: Node, reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
     let c = convert(sym, reference, false, false, false, layer, report);
     if !c.effects.is_empty() {
-        report.skipped(layer, INNER_EFFECTS);
+        super::effects::dropped(report, layer, INNER_EFFECTS);
     }
     c
 }
@@ -604,7 +607,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                 let on =
                     inner.into_iter().flat_map(|s| s.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")));
                 if !left_out(on, reference, layer, report).is_empty() {
-                    report.skipped(layer, INNER_EFFECTS);
+                    super::effects::dropped(report, layer, INNER_EFFECTS);
                 }
                 let c = sub.map(|s| if s.symbol.stroke.a() > 0 && s.symbol.fill.a() == 0 { s.symbol.stroke } else { s.symbol.fill });
                 if let Some(c) = c.or_else(|| prop(p, "color").and_then(color)) {
@@ -958,7 +961,7 @@ fn along(
             report.skipped(layer, "data-defined symbol settings (from fields or expressions)");
         }
         if has_effect(sub) {
-            report.skipped(layer, "draw effects of the markers along a line");
+            super::effects::dropped(report, layer, "draw effects of the markers along a line");
         }
         let sp = settings(sub, unit);
         let class = sub.attribute("class").unwrap_or_default();

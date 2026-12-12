@@ -1619,7 +1619,7 @@ fn group_notes(tree: &Tree, blended: &[String], effects: &[String], report: &mut
     }
     if !effects.is_empty() {
         let names: Vec<&str> = effects.iter().map(String::as_str).collect();
-        report.skipped("", format!("the draw effects of groups drawn as one ({})", listed(&names)));
+        effects::dropped(report, "", format!("the draw effects of groups drawn as one ({})", listed(&names)));
     }
     if tree.custom_order {
         report.approximated("", "its layer order (set apart from the layer tree): drawn in the layer tree's order");

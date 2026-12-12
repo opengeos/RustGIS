@@ -1017,6 +1017,31 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
         assert_eq!(texts(&report).iter().any(|t| t.contains("of a pattern fill's lines or markers")), said, "{:?}", texts(&report));
     }
 
+    // Each draw-effect note carries its loss code; a shadow that only changes the next effect
+    // (QGIS's draw mode 0) is said as left out.
+    let modifier = stack(
+        r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="draw_mode" value="0"/></Option></effect>"#,
+    );
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{modifier}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", &glow)
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_none() && s.glow.flatten().is_some(), "{:?} {:?}", s.shadow, s.glow);
+    let coded = |code: rustgis_data::loss::LossCode, text: &str| report.notes.iter().any(|n| n.loss == Some(code) && n.text.contains(text));
+    assert!(coded(rustgis_data::loss::LossCode::DroppedStyleEffect, "only change the next effect"), "{:?}", report.notes);
+    assert!(coded(rustgis_data::loss::LossCode::ApproximatedStyleEffect, "drawn under the whole layer"), "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .filter(|n| n.text.contains("shadow") || n.text.contains("glow") || n.text.contains("draw effects"))
+            .all(|n| n.loss.is_some()),
+        "{:?}",
+        report.notes
+    );
+
     // A symbol of its own, as an annotation's or a layout item's: its shadow is said, a plain one
     // says nothing.
     let bare = format!(r#"<effect type="dropShadow">{on}</effect>"#);

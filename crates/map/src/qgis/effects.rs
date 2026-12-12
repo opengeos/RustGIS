@@ -5,8 +5,21 @@
 
 use roxmltree::Node;
 
-use super::{Report, child, color, in_points, prop, props};
+use rustgis_data::loss::LossCode;
+
+use super::{NoteKind, Report, child, color, in_points, prop, props};
 use crate::effects::{DropShadow, OuterGlow};
+
+/// Notes draw effects of a style left out (`dropped.style-effect`).
+pub(super) fn dropped(report: &mut Report, layer: &str, text: impl Into<String>) {
+    report.lost(layer, NoteKind::Skipped, LossCode::DroppedStyleEffect, text);
+}
+
+/// Notes draw effects of a style drawn otherwise than QGIS draws them
+/// (`approximated.style-effect`).
+pub(super) fn approximated(report: &mut Report, layer: &str, text: impl Into<String>) {
+    report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedStyleEffect, text);
+}
 
 /// What a QGIS effect stack gives a layer: its first drop shadow and outer glow that draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -61,7 +74,7 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
                     Some(_) => second = true,
                 }
             }
-            "dropShadow" | "outerGlow" => {}
+            "dropShadow" | "outerGlow" => unread.push("drop shadows and outer glows that only change the next effect"),
             "innerShadow" => unread.push("inner shadows"),
             "innerGlow" => unread.push("inner glows"),
             "blur" => unread.push("blurs"),
@@ -74,16 +87,16 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
     unread.sort_unstable();
     unread.dedup();
     if !unread.is_empty() {
-        report.skipped(layer, format!("draw effects RustGIS hasn't: {}", unread.join(", ")));
+        dropped(report, layer, format!("draw effects RustGIS hasn't: {}", unread.join(", ")));
     }
     if second {
-        report.approximated(layer, "a second drop shadow or outer glow in one effect stack, left out");
+        dropped(report, layer, "a second drop shadow or outer glow in one effect stack");
     }
     if over_source {
-        report.approximated(layer, "drop shadows and outer glows drawn over its symbols, drawn under them");
+        approximated(report, layer, "drop shadows and outer glows drawn over its symbols, drawn under them");
     }
     if !out.is_empty() && !source {
-        report.approximated(layer, "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them");
+        approximated(report, layer, "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them");
     }
     (!out.is_empty()).then_some(out)
 }
@@ -127,7 +140,7 @@ fn opacity(p: &[(String, String)]) -> f64 {
 /// multiply, 13, for a shadow; normal, 0, for a glow).
 fn blending(p: &[(String, String)], own: &str, what: &str, layer: &str, report: &mut Report) {
     if prop(p, "blend_mode").is_some_and(|m| m.trim() != own && m.trim() != "0") {
-        report.approximated(layer, format!("{what} blending modes, drawn as RustGIS blends them"));
+        approximated(report, layer, format!("{what} blending modes, drawn as RustGIS blends them"));
     }
 }
 
@@ -154,7 +167,7 @@ fn shadow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &
 fn glow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mut Report) -> OuterGlow {
     let ramp = prop(p, "color_type").is_some_and(|t| t.trim() == "1");
     let colour = if ramp {
-        report.approximated(layer, "outer glows coloured by a ramp, drawn in its first colour");
+        approximated(report, layer, "outer glows coloured by a ramp, drawn in its first colour");
         prop(p, "color1")
     } else {
         prop(p, "single_color")
@@ -173,7 +186,8 @@ fn glow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mu
 /// Notes an offset, a spread or a blur outside what RustGIS draws, drawn at its nearest.
 fn held(past: bool, layer: &str, report: &mut Report) {
     if past {
-        report.approximated(
+        approximated(
+            report,
             layer,
             "shadows and glows outside what RustGIS draws (offsets up to 100 points either way, spreads and blurs from 0 to 50), drawn at its nearest",
         );
