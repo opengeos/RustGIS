@@ -1299,12 +1299,14 @@
           "layout-scale-bar-halo",
           "layout-north-arrow-halo",
           "layout-text-halo",
+          "layout-text-outline",
           "layout-legend-halo",
           "layout-scale-bar-division-value",
           "layout-element-rotation",
           "layout-grid-halo",
           "layout-grid-labels-outside",
           "layout-grid-step-y",
+          "layout-multi-grid",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1388,7 +1390,8 @@
           "point-displacement",
           "displacement-centre-outline",
           "shared-item-remote",
-          "raster-class-style"
+          "raster-class-style",
+          "layout-element-shadow"
         ],
         "type": "string"
       },
@@ -1499,12 +1502,14 @@
     "layout-scale-bar-halo",
     "layout-north-arrow-halo",
     "layout-text-halo",
+    "layout-text-outline",
     "layout-legend-halo",
     "layout-scale-bar-division-value",
     "layout-element-rotation",
     "layout-grid-halo",
     "layout-grid-labels-outside",
     "layout-grid-step-y",
+    "layout-multi-grid",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1588,7 +1593,8 @@
     "point-displacement",
     "displacement-centre-outline",
     "shared-item-remote",
-    "raster-class-style"
+    "raster-class-style",
+    "layout-element-shadow"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

@@ -544,6 +544,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Check DEM | `checkDem` | Analysis › Terrain |
 | Flowpath Characteristics | `flowpathCharacteristics` | Analysis › Terrain |
 | Texture Shading | `textureShading` | Analysis › Terrain |
+| Contour | `contour` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
@@ -1143,6 +1144,12 @@ into a `target` table or layer based on matching key values:
   rejected with a clear message (`the target layer is streamed; load all features first`) so incomplete
   results are never committed as a whole layer. Rows with attribute counts exceeding the schema definition
   are rejected with a clear error rather than silently truncated. Unmatched target records receive null values.
+- **Unmatched keys and near misses:** matching stays exact, and the notes say what did not match.
+  One line names the target records with no match, and one the join-table rows that matched no
+  target, each with its first 10 keys (an empty key shows as `(empty)`) and `… and N more`. A third
+  line lists up to 10 pairs of unmatched text keys, one from each side, that would match if edge
+  spaces, upper/lower case or Unicode composition were ignored (`'Delta ' ~ 'Delta' (trailing space)`),
+  so a name that looks the same in both tables but does not join can be fixed.
 
 ```text
 gp.run={"tool":"joinField","params":{"target":"parcels","targetField":"owner_id","joinTable":"owners","fields":["name","phone"],"duplicates":"First"}}
@@ -1770,6 +1777,15 @@ list syntax, and check the tool's own help for what a weight field left blank me
 - Raster inputs are passed as their own files; vector layers (or their selection) are written
   in the first raster input's coordinate system, or, with no raster input, the UTM zone around
   the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
+  With no raster input, the run's messages name that system. A tool that measures on the plane
+  measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
+  of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and
+  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths gain more than 0.5%,
+  the message also says how far, and by how much at most. To measure such data, make a layer of
+  the part within a few degrees of one zone with **Make Layer From Selected Features**
+  (`select.layerFromSelection`) and run the tool on it, since a selection alone is staged in its
+  whole layer's zone; or measure lengths and areas on the ellipsoid with **Calculate Geometry**
+  (`edit.calculateGeometry`).
 - The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
   **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
   code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
@@ -1899,6 +1915,21 @@ aren't converted). On a geographic DEM the cell size is worked out in metres onc
 raster, at the latitude of its centre (longitude spacing × 111,320 × cos(latitude), latitude
 spacing × 110,574), so elevations must be in metres. `zFactor` multiplies the elevations first:
 `0.3048` turns feet into metres.
+
+A DEM in a Mercator system (Web Mercator, EPSG:3857, World Mercator, EPSG:3395 or ESRI:54004, or
+another projection of that method) has cells shorter on the ground than stored, by about the cosine
+of the latitude, so slope and percent slope come out too low and hillshade is shaded from slopes
+that are too flat (so its values are wrong, not always lower). A custom definition can turn this
+round: with a `+lat_ts` farther from the equator than the DEM, or a `+k_0` below the cosine of the
+DEM's latitude, the cells are longer instead and slopes come out too steep (a `+k_0` below 1 alone
+doesn't do it: at 60° N, `+k_0=0.99` still leaves the cells shorter). One notice
+([`approximated.cell-scale`](loss-codes.md#approximated.cell-scale)) lists each raster and function
+with the factor at the DEM's centre latitude and says to project the DEM to a local system (a UTM
+zone) first, or to set `zFactor` to its inverse, which is right only near that latitude (with a
+`zFactor` already set, it says the factor in use may already make up for it, and only says to
+project). Aspect isn't affected. A DEM gets no notice where the ground scale is within half a
+percent of 1 (0.995 to 1.005): for a default-scale Mercator system that is within about 5.7° of the
+equator, but a custom `+k_0` or `+lat_ts` moves that band (`+k_0=0.99` has a notice at the equator).
 
 A remap range, in Raster Functions, the Function Editor and the Suitability Modeler, takes values
 from its low end up to, but not including, its high end: `[21, 22, 1]` maps class 21 to 1, and
@@ -2808,6 +2839,56 @@ background with progress and Cancel.
 
 A Shaded Relief layer can draw the same texture as one more light, with no raster written: see
 **Texture** under [Rasters](data.md#rasters).
+
+## Contour lines and polygons
+
+**Contour** (`contour`) draws the contour lines of a raster band, or the **contour polygons**: the
+areas between two levels, each with its lower and upper value. Lines and bands come from one
+marching squares on the cell centres, so the edges of a band are the contour lines, vertex for
+vertex.
+
+- `input` is the raster and `band` (default 1) the band. The levels are `interval` (more than 0)
+  counted from `base` (default 0), so an interval of 10 and a base of 5 give 5, 15, 25…, or `levels`,
+  a list such as `[100, 250, 500]` or text such as `"100, 250, 500"` (sorted, repeats dropped); give
+  one of the two (a `base` other than 0 goes with an interval only, and is refused with a list).
+  `zFactor` (default 1) multiplies the values first, to change their unit: levels,
+  `ELEV`, `ELEV_MIN` and `ELEV_MAX` are in the values times it. At most 10,000 levels are made: an
+  interval that would make more is refused, saying how many.
+- `outputType` is `Lines` (default) or `Polygons`. Lines are one feature per line, with the level in
+  `ELEV` (a Double); a closed line ends where it starts. Polygons are one multipolygon per band, with
+  `ELEV_MIN` and `ELEV_MAX` (Doubles, the names GDAL uses): a band holds what is at or above
+  `ELEV_MIN` and below `ELEV_MAX`, except the last band, which also holds its `ELEV_MAX`, the
+  highest value. The first band starts at the lowest value, and the last ends at the highest, which
+  the message says only when those bands are written. Bands with no area are not written. The bands
+  that are written add up to the area covered, with no overlap, and have holes where a higher band
+  lies inside and where cells have no value; a ring left out (one with no area, or too little to
+  tell from rounding, or one that could not be closed) is reported as a loss, so a band may have a
+  gap there.
+- A cell exactly at a level is above it, so on a model of whole metres a level at a whole number
+  usually runs through the cells at that value: a ridge one cell wide is one line. A single cell
+  alone at a level has no line around it (the line collapses to a point): it is reported as left
+  out, and if no line is left at all the tool says so. Where four values around a saddle are
+  alternately above and below a level, the average of the four says which pair is joined, the same
+  for lines and bands.
+- A square of four neighbouring cell centres with a cell with no value takes no part: nothing is
+  drawn through it, and the tool says how many squares there are. The polygons cover the squares of
+  four values, the area from the first cell centre to the last, half a cell inside the raster's edge,
+  and not the holes of no-data; the lines stop there too.
+- The result is in the raster's own coordinate system, with the raster's coordinates, not converted
+  to longitude and latitude. A raster read as an overview of its file is contoured as it is held, and
+  the tool says so as an approximation. On the desktop it runs in the background with progress and
+  Cancel. It keeps the lines' segments in memory, with the index that joins them into lines and, for
+  polygons, the pieces of the bands' boundaries: past a limit that the machine's memory sets (tens
+  of millions of segments) it is refused, with the way out of a larger interval or a clipped raster.
+
+```json
+{"tool":"contour","params":{"input":"dem","interval":50,"output":"Contours 50 m"}}
+{"tool":"contour","params":{"input":"dem","interval":50,"outputType":"Polygons","output":"Bands 50 m"}}
+```
+
+Style the bands with Unique Values or Graduated on `ELEV_MIN`, and label the lines with `ELEV`.
+Smoothing the lines, closing the bands against a study area's boundary, and a contour *shell*
+(everything above each level) are not part of this tool yet.
 
 ## Zonal statistics and polygon clipping
 

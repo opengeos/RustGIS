@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::projection::Flat;
 use rustgis_data::RowRef;
-use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo, WindowRowOrder};
+use rustgis_data::source::{Applied, Batch, FeatureSource, Request, SourceInfo, WindowRowOrder};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
@@ -248,6 +248,10 @@ pub struct SourceLayer {
     /// The layer's definition query, applied while a view is read rather than to the rows read.
     #[serde(skip)]
     pub(crate) query: Option<Query>,
+    /// The extent of the features a definition query keeps, measured for that query on this
+    /// opening ([`SourceLayer::measured_shown`]).
+    #[serde(skip)]
+    shown: Option<Shown>,
     /// A source by its web address being opened (its header or footer being fetched).
     #[serde(skip)]
     opening: Option<Opening>,
@@ -264,6 +268,10 @@ pub struct SourceLayer {
     /// The last open failed because the server refused the login (no password given this session, or a wrong one).
     #[serde(skip)]
     pub login: bool,
+    /// Which open off the frame ([`SourceLayer::defer_database_open`]) this source was last given,
+    /// kept by its copies and once it has landed: what tells its layer apart wherever it moved.
+    #[serde(skip)]
+    deferred_open: Option<u64>,
     /// Runtime-only: imported source selection awaits an explicit reconnect or exact peer retention.
     #[serde(skip)]
     reconnect_required: bool,
@@ -312,6 +320,51 @@ pub struct SourceLayer {
     /// For a layer read live from a SQL Server table (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlserver: Option<SqlServerOrigin>,
+}
+
+/// What measuring the extent of a definition query's features found ([`ShownMeasure::run`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Measured {
+    /// The extent in longitude/latitude of the features it keeps: empty when none is located.
+    Extent(Extent),
+    /// The query shows every feature (one that doesn't parse).
+    Whole,
+    /// It can't be measured on this source, and why.
+    Refused(String),
+}
+
+/// A measured [`Measured`], for the query it was measured for and the source it was measured on.
+#[derive(Clone)]
+struct Shown {
+    query: Query,
+    of: Weak<dyn FeatureSource>,
+    measured: Measured,
+}
+
+/// The measure of the extent of a definition query's features on a source read in place
+/// ([`SourceLayer::shown_measure`]), to run on another thread.
+#[derive(Clone)]
+pub struct ShownMeasure {
+    source: Arc<dyn FeatureSource>,
+    query: Query,
+}
+
+impl ShownMeasure {
+    /// Measures it: by the source itself, which applies the whole query as it reads (a database),
+    /// in one request. A failure to read is an error.
+    pub fn run(&self) -> rustgis_data::Result<Measured> {
+        window::shown_extent(self.source.as_ref(), &self.query)
+    }
+}
+
+/// The query a measure is of: as the view applies it, without a map series page.
+fn shown_query(text: &str, fields: &[rustgis_data::Field]) -> Query {
+    Query { text: text.trim().to_string(), fields: fields.to_vec(), env: Default::default() }
+}
+
+/// Whether two handles are the same opening of a source.
+fn same_source(a: &Arc<dyn FeatureSource>, b: &Arc<dyn FeatureSource>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 /// A PostGIS table a layer reads live.
@@ -711,6 +764,8 @@ fn open_postgis(pg: &PostgisOrigin) -> rustgis_data::Result<Box<dyn FeatureSourc
             )));
         };
         let conn = postgis::connect(&dsn, false).map_err(database_open_error)?;
+        // A source let go while it connected stops here, before reading its table.
+        rustgis_data::progress::check()?;
         let table = postgis::find_table(&conn, &pg.table)?;
         Ok(Box::new(postgis::PostgisSource::open(conn, table, pg.family, pg.crs.as_deref())?))
     }
@@ -734,6 +789,8 @@ fn open_mysql(my: &MysqlOrigin) -> rustgis_data::Result<Box<dyn FeatureSource>> 
             )));
         };
         let conn = mysql::connect(&address, false).map_err(database_open_error)?;
+        // A source let go while it connected stops here, before reading its table.
+        rustgis_data::progress::check()?;
         let table = mysql::find_table(&conn, &my.table)?;
         Ok(Box::new(mysql::MysqlSource::open(conn, table, my.family, my.crs.as_deref())?))
     }
@@ -757,6 +814,8 @@ fn open_sqlserver(ms: &SqlServerOrigin) -> rustgis_data::Result<Box<dyn FeatureS
             )));
         };
         let conn = sqlserver::connect(&address, false).map_err(database_open_error)?;
+        // A source let go while it connected stops here, before reading its table.
+        rustgis_data::progress::check()?;
         let table = sqlserver::find_table(&conn, &ms.table)?;
         Ok(Box::new(sqlserver::SqlServerSource::open(conn, table, ms.family, ms.crs.as_deref())?))
     }
@@ -777,6 +836,9 @@ pub struct Window {
     pub kept: usize,
     /// The read kept the definition query's matches: `matched` counts them.
     pub filtered: bool,
+    /// How much of the definition query the source applied as it read, when it applied some
+    /// ([`rustgis_data::source::Narrowed`]): `matched` counts the rows it kept.
+    pub narrowed: Option<Applied>,
     /// The same box in map units, when it was read in the map's own system, which is the
     /// source's ([`SourceLayer::wanted_in`]): a later view is tested against it there.
     pub own: Option<Extent>,
@@ -797,6 +859,9 @@ struct OpeningState {
     still: Option<rustgis_data::source::remote::Still>,
     #[cfg(not(target_arch = "wasm32"))]
     progress: Option<Arc<OpeningProgress>>,
+    /// Whether the open that landed was refused for its login, as [`SourceLayer::login`] says.
+    #[cfg(not(target_arch = "wasm32"))]
+    login: std::sync::atomic::AtomicBool,
 }
 impl OpeningState {
     /// Owns the initiating carrier before an asynchronous source open can leave this thread.
@@ -806,6 +871,8 @@ impl OpeningState {
             still: rustgis_data::source::remote::current_still(),
             #[cfg(not(target_arch = "wasm32"))]
             progress: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            login: Default::default(),
         })
     }
     /// Retains the existing completion-slot locking behavior; authority stays outside its payload.
@@ -837,6 +904,168 @@ impl rustgis_data::progress::Probe for OpeningProgress {
     fn advance(&self, n: u64) {
         self.done.fetch_add(n, Ordering::Relaxed);
     }
+}
+
+/// What opens a source off the frame.
+#[cfg(not(target_arch = "wasm32"))]
+type LocalWork = Box<dyn FnOnce() -> rustgis_data::Result<Box<dyn FeatureSource>> + Send>;
+
+/// A source's open waiting to run off the frame: its result lands in the source's slot, which
+/// it doesn't keep alive. Once every copy of the source is let go (a layer removed, a project
+/// replaced for good), its Cancel says so ([`OpeningProgress`]): one not started yet doesn't
+/// start, and one connecting stops once it has connected, before reading its table (connecting
+/// has no check of its own).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct LocalOpen {
+    land: Weak<OpeningState>,
+    progress: Option<Arc<OpeningProgress>>,
+    still: Option<rustgis_data::source::remote::Still>,
+    work: Option<LocalWork>,
+}
+
+/// An open let go without landing (its thread gone) lands as an error, so its layer doesn't
+/// wait for ever.
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LocalOpen {
+    fn drop(&mut self) {
+        if let Some(slot) = self.land.upgrade()
+            && let Ok(mut out) = slot.lock()
+            && out.is_none()
+        {
+            *out = Some(Err("opening the layer stopped before it finished".into()));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalOpen {
+    /// Runs the open with its Cancel and authority, and lands its result; returns whether it was
+    /// refused for its login.
+    fn run(mut self) -> bool {
+        let work = self.work.take();
+        let _progress = rustgis_data::progress::install(self.progress.clone().map(|p| p as Arc<dyn rustgis_data::progress::Probe>));
+        let result = rustgis_data::source::remote::with_optional_still(self.still.clone(), || {
+            rustgis_data::progress::check()?;
+            let work = work.ok_or_else(|| rustgis_data::DataError::Format("opening the layer stopped before it finished".into()))?;
+            let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+                let incident = rustgis_data::incident::caught(payload.as_ref());
+                Err(rustgis_data::DataError::Format(rustgis_data::incident::message("Opening the layer", false, &incident.id)))
+            })?;
+            rustgis_data::progress::check()?;
+            Ok(Arc::from(source))
+        });
+        let login = matches!(result, Err(rustgis_data::DataError::Login(_)));
+        Self::land(&self.land, result.map_err(|e: rustgis_data::DataError| e.to_string()), login);
+        login
+    }
+
+    /// Lands `result` without running the open.
+    fn skip(self, result: Result<Arc<dyn FeatureSource>, String>, login: bool) {
+        Self::land(&self.land, result, login);
+    }
+
+    fn land(land: &Weak<OpeningState>, result: Result<Arc<dyn FeatureSource>, String>, login: bool) {
+        if let Some(slot) = land.upgrade() {
+            slot.login.store(login, Ordering::Relaxed);
+            if let Ok(mut out) = slot.lock() {
+                *out = Some(result);
+            }
+        }
+    }
+}
+
+/// Opens the databases' layers off the frame ([`SourceLayer::defer_database_open`]), each
+/// database's opens together, on at most the threads there are in all: the databases side by
+/// side, each with its share of the threads. Within one, the first open runs alone, so a server
+/// that refuses the login is asked once and the others land refused without sending it again;
+/// then the rest side by side on its share, at most the server's shared clients
+/// ([`rustgis_data::source::postgis::read_clients`]), as more would only wait for a client. Each
+/// looks at its own Cancel. A thread the system refuses lands every open as an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_databases(databases: Vec<Vec<LocalOpen>>) {
+    if databases.iter().all(Vec::is_empty) {
+        return;
+    }
+    let capture = rustgis_data::diagnostics::Capture::current();
+    let waiting = Arc::new(Mutex::new(Some(databases)));
+    let job = {
+        let waiting = waiting.clone();
+        move || {
+            let _diagnostics = capture.enter();
+            let databases = waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default();
+            // One budget for both levels: each database's share of the threads.
+            let side = rustgis_data::threads::for_items(databases.len()).max(1);
+            let share = (rustgis_data::threads::max() / side).clamp(1, rustgis_data::source::postgis::read_clients());
+            side_by_side(databases, side, &capture, |opens, capture| run_together(opens, share, capture));
+            wake();
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("rustgis-database-open".into()).spawn(job) {
+        let message = format!("couldn't start opening the layer: {e}");
+        for open in waiting.lock().ok().and_then(|mut w| w.take()).unwrap_or_default().into_iter().flatten() {
+            open.skip(Err(message.clone()), false);
+        }
+        wake();
+    }
+}
+
+/// Runs `each` on every item, side by side on up to the threads there are for them and at most
+/// `at_most`, each worker in the job's diagnostics. A thread the system refuses costs speed: this
+/// one runs what is left.
+#[cfg(not(target_arch = "wasm32"))]
+fn side_by_side<T: Send>(
+    items: Vec<T>,
+    at_most: usize,
+    capture: &rustgis_data::diagnostics::Capture,
+    each: impl Fn(T, &rustgis_data::diagnostics::Capture) + Sync,
+) {
+    let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|o| Mutex::new(Some(o))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let _diagnostics = capture.enter();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = slots.get(i) else { return };
+            if let Some(item) = slot.lock().ok().and_then(|mut o| o.take()) {
+                each(item, capture);
+            }
+        }
+    };
+    let at_once = rustgis_data::threads::for_items(slots.len()).clamp(1, at_most.max(1));
+    std::thread::scope(|scope| {
+        for _ in 1..at_once {
+            if std::thread::Builder::new().name("rustgis-database-open".into()).spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+}
+
+/// Runs one database's opens on up to `share` threads, this one among them.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_together(opens: Vec<LocalOpen>, share: usize, capture: &rustgis_data::diagnostics::Capture) {
+    let mut opens = opens.into_iter();
+    let Some(first) = opens.next() else { return };
+    let refused = {
+        let land = first.land.clone();
+        let refused = first.run();
+        wake();
+        // The first one's refusal, said by each of the others.
+        refused.then(|| land.upgrade().and_then(|slot| slot.lock().ok().and_then(|r| r.clone())))
+    };
+    let rest: Vec<LocalOpen> = opens.collect();
+    if let Some(said) = refused {
+        let said = said.and_then(|r| r.err()).unwrap_or_else(|| "the server refused the login".into());
+        for open in rest {
+            open.skip(Err(said.clone()), true);
+        }
+        return;
+    }
+    side_by_side(rest, share, capture, |open, _| {
+        open.run();
+        wake();
+    });
 }
 
 /// Asks the app for a frame (the waker) with nothing new to draw: what landed while the map drew
@@ -999,11 +1228,13 @@ impl SourceLayer {
             grids: _,
             window_fields: _,
             query: _,
+            shown: _,
             opening: _,
             error: _,
             schema_refused: _,
             error_said: _,
             login: _,
+            deferred_open: _,
             reconnect_required: _,
             limit: _,
             reads: _,
@@ -1743,7 +1974,9 @@ impl SourceLayer {
             return match done {
                 Some(result) => {
                     self.opening = None;
-                    self.opened(result)
+                    let r = self.opened(result);
+                    self.login = r.is_err() && slot.login.load(Ordering::Relaxed);
+                    r
                 }
                 None => Ok(()),
             };
@@ -1924,6 +2157,24 @@ impl SourceLayer {
     /// Copies share its result and Cancel; the initiating authority is checked during the scan.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_local(&mut self, work: impl FnOnce() -> rustgis_data::Result<Box<dyn FeatureSource>> + Send + 'static) -> Result<(), String> {
+        let open = self.begin_local(Box::new(work));
+        let capture = rustgis_data::diagnostics::Capture::current();
+        let job = move || {
+            let _diagnostics = capture.enter();
+            open.run();
+            wake();
+        };
+        if let Err(e) = std::thread::Builder::new().name("rustgis-source-open".into()).spawn(job) {
+            self.opening = None;
+            return self.opened(Err(format!("couldn't start opening the layer: {e}")));
+        }
+        Ok(())
+    }
+
+    /// Makes this source wait for `work`, run by the [`LocalOpen`] returned: its slot carries
+    /// the authority current now, and Cancel.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_local(&mut self, work: LocalWork) -> LocalOpen {
         let slot = Arc::new_cyclic(|owner| OpeningState {
             result: Mutex::new(None),
             still: rustgis_data::source::remote::current_still(),
@@ -1933,40 +2184,60 @@ impl SourceLayer {
                 done: AtomicU64::new(0),
                 total: AtomicU64::new(0),
             })),
+            login: Default::default(),
         });
-        let land = Arc::downgrade(&slot);
-        let progress = slot.progress.clone();
-        let still = slot.still.clone();
-        let capture = rustgis_data::diagnostics::Capture::current();
-        let job = move || {
-            let _diagnostics = capture.enter();
-            let _progress = rustgis_data::progress::install(progress.map(|p| p as Arc<dyn rustgis_data::progress::Probe>));
-            let result = rustgis_data::source::remote::with_optional_still(still, || {
-                rustgis_data::progress::check()?;
-                let source = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
-                    let incident = rustgis_data::incident::caught(payload.as_ref());
-                    Err(rustgis_data::DataError::Format(rustgis_data::incident::message("Opening the layer", false, &incident.id)))
-                })?;
-                rustgis_data::progress::check()?;
-                Ok(Arc::from(source))
-            });
-            if let Some(slot) = land.upgrade()
-                && let Ok(mut out) = slot.lock()
-            {
-                *out = Some(result.map_err(|e: rustgis_data::DataError| e.to_string()));
-            }
-            wake();
-        };
+        let open = LocalOpen { land: Arc::downgrade(&slot), progress: slot.progress.clone(), still: slot.still.clone(), work: Some(work) };
         self.handle = None;
         self.clear_error();
         self.reset();
-        if let Err(e) = std::thread::Builder::new().name("rustgis-source-open".into()).spawn(job) {
-            return self.opened(Err(format!("couldn't start opening the layer: {e}")));
-        }
         self.conversion_info = None;
         self.login = false;
+        self.deferred_open = None;
         self.opening = Some(slot);
-        Ok(())
+        open
+    }
+
+    /// Whether this layer reads a database table (PostGIS, MySQL, SQL Server).
+    pub fn is_database(&self) -> bool {
+        self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some()
+    }
+
+    /// Whether a project opening in a window opens this saved database layer off the frame
+    /// ([`SourceLayer::defer_database_open`]), rather than as it is read. One waiting to be
+    /// connected again by hand isn't.
+    pub fn reopens_database(&self) -> bool {
+        cfg!(not(target_arch = "wasm32")) && self.is_database() && !self.reconnect_required
+    }
+
+    /// Makes this saved database layer wait for an open off the frame, run with its database's
+    /// other layers by [`open_databases`]; `None` when it isn't one to open so (already open or
+    /// opening, failed, or not a database layer).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn defer_database_open(&mut self) -> Option<LocalOpen> {
+        if !self.reopens_database() || self.is_open() || self.is_pending() || self.error.is_some() {
+            return None;
+        }
+        let columns = self.columns.clone();
+        let work: LocalWork = if let Some(pg) = self.postgis.clone() {
+            Box::new(move || open_postgis(&pg).map(|s| with_columns(s, &columns)))
+        } else if let Some(my) = self.mysql.clone() {
+            Box::new(move || open_mysql(&my).map(|s| with_columns(s, &columns)))
+        } else {
+            let ms = self.sqlserver.clone()?;
+            Box::new(move || open_sqlserver(&ms).map(|s| with_columns(s, &columns)))
+        };
+        self.conversion_fallback = None;
+        self.conversion_notes_unsaid.clear();
+        let open = self.begin_local(work);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.deferred_open = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+        Some(open)
+    }
+
+    /// The open off the frame this source was last given ([`SourceLayer::defer_database_open`]),
+    /// still opening or landed: one number for each, never reused.
+    pub fn deferred_open(&self) -> Option<u64> {
+        self.deferred_open
     }
 
     /// A local source still opening: items read, known total and Cancel state.
@@ -2133,19 +2404,79 @@ impl SourceLayer {
         self.handle.is_some()
     }
 
-    /// When `query` (on a layer of `fields`) can filter only a sample of a view, the source's
-    /// feature count (`None` when it doesn't say) and the most a view reads. That is when the view
-    /// isn't walked with it (a database, GeoJSON or LiDAR read in place, a file by its web address,
-    /// or a query using a row number), and the source holds more features than a view reads,
-    /// doesn't say how many, or the view read now is already a sample (of more bytes than a view
-    /// holds). `None` until open.
-    pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize)> {
+    /// The extent in longitude/latitude of the features `query` keeps (on a layer of `fields`),
+    /// measured on this opening of the source by [`ShownMeasure::run`] (opened again, it is
+    /// measured again).
+    pub fn measured_shown(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<Measured> {
+        let (shown, h) = (self.shown.as_ref()?, self.handle.as_ref()?);
+        let same = shown.of.upgrade().is_some_and(|of| same_source(&of, h));
+        (same && shown.query == shown_query(query, fields)).then(|| shown.measured.clone())
+    }
+
+    /// What measuring the extent of the features `query` keeps (on a layer of `fields`) needs, to
+    /// run on another thread: `None` before the source opens, when it can't be measured
+    /// ([`SourceLayer::shown_refusal`]), and when it is measured already. A source that applies the
+    /// query as it reads (a database) is measured each time: its rows can change while it is open,
+    /// and asking costs one request.
+    pub fn shown_measure(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<ShownMeasure> {
+        let (source, query) = (self.handle.clone()?, shown_query(query, fields));
+        if window::unmeasured(source.as_ref(), &query).is_some()
+            || (self.measured_shown(&query.text, fields).is_some() && window::narrows(source.as_ref(), &query).is_none())
+        {
+            return None;
+        }
+        Some(ShownMeasure { source, query })
+    }
+
+    /// Why the extent of the features `query` keeps (on a layer of `fields`) isn't measured on this
+    /// source, such as a file, which isn't read whole to find them: `None` when it is, or the source
+    /// isn't open. Reads nothing.
+    pub fn shown_refusal(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<&'static str> {
+        window::unmeasured(self.handle.as_deref()?, &shown_query(query, fields))
+    }
+
+    /// Whether `m` measures `query` (on a layer of `fields`) on this opening of the source.
+    fn measures_now(&self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        self.handle.as_ref().is_some_and(|h| same_source(h, &m.source)) && m.query == shown_query(query, fields)
+    }
+
+    /// Keeps what `m` measured, when it measures `query` (on a layer of `fields`) on this opening
+    /// of the source: whether it did. A measure of another query or opening is dropped, so it
+    /// can't stand in later without what it said.
+    pub fn keep_shown(&mut self, m: &ShownMeasure, measured: Measured, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = Some(Shown { query: m.query.clone(), of: Arc::downgrade(&m.source), measured });
+        }
+        now
+    }
+
+    /// Forgets what was measured, when `m`, which failed, measures `query` (on a layer of
+    /// `fields`) on this opening, so no earlier extent stands in: whether it did. A failed measure
+    /// of another query or opening leaves the current one.
+    pub fn forget_shown(&mut self, m: &ShownMeasure, query: &str, fields: &[rustgis_data::Field]) -> bool {
+        let now = self.measures_now(m, query, fields);
+        if now {
+            self.shown = None;
+        }
+        now
+    }
+
+    /// When a crowded view with `query` (on a layer of `fields`) can leave matches out, the
+    /// source's feature count (`None` when it doesn't say), the most a view reads, and how much of
+    /// the query the source applies as it reads ([`FeatureSource::narrowed`]; `None` for none of
+    /// it, and with all of it a view is a sample of the matches). That is when the
+    /// view isn't walked with it (GeoJSON or LiDAR read in place, a file by its web address, a
+    /// database, or a query using a row number), and the source holds more features than a view
+    /// reads, doesn't say how many, or the view read now is already a sample (of more bytes than a
+    /// view holds). `None` until open.
+    pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize, Option<Applied>)> {
         let h = self.handle.as_ref()?;
         let most = self.view_limit();
         let count = h.info().count;
         let query = Query { text: query.to_string(), fields: fields.to_vec(), env: Default::default() };
         let crowded = count.is_none_or(|c| c > most as u64) || self.sampled().is_some();
-        (window::walked(h.as_ref(), &query).is_none() && crowded).then_some((count, most))
+        (crowded && window::walked(h.as_ref(), &query).is_none()).then(|| (count, most, window::narrows(h.as_ref(), &query)))
     }
 
     pub fn info(&self) -> Option<&SourceInfo> {
@@ -2272,6 +2603,98 @@ impl SourceLayer {
         handles && openings && self.path == other.path && self.table == other.table
     }
 
+    /// Whether `other` (this source in another version of the project, before or after an Undo)
+    /// reads what this one reads: the same opening ([`SourceLayer::same_opening`]) with the same
+    /// settings. Its definition query isn't one of them: a view's rows are filtered by the query
+    /// as it is drawn, and a source given another one takes it as when it is changed
+    /// ([`SourceLayer::set_query`]).
+    pub fn reads_as(&self, other: &SourceLayer) -> bool {
+        // Every field named, so a new setting is compared here or said to be the view's own.
+        let SourceLayer {
+            path: _,
+            file_name,
+            table: _,
+            shapefile_crs,
+            lidar_crs,
+            dbf_encoding,
+            columns,
+            embedded,
+            handle: _,
+            conversion_info: _,
+            conversion_fallback: _,
+            conversion_notes_unsaid: _,
+            unread_dates: _,
+            rounded_dates: _,
+            unread_dates_said: _,
+            rounded_dates_said: _,
+            null_text: _,
+            null_text_said: _,
+            not_utf8: _,
+            not_utf8_in: _,
+            not_utf8_said: _,
+            read_notes: _,
+            read_note_kinds: _,
+            window: _,
+            row_order: _,
+            row_order_refused: _,
+            render_lod: _,
+            render_view: _,
+            render_projection: _,
+            render_drawn: _,
+            pending: _,
+            projection: _,
+            ready_cache: _,
+            byte_budget: _,
+            estimated_row_bytes: _,
+            full_read: _,
+            saved_selection: _,
+            grids: _,
+            window_fields: _,
+            query: _,
+            opening: _,
+            error: _,
+            schema_refused: _,
+            error_said: _,
+            login: _,
+            // The number of its open goes with the opening, compared above.
+            deferred_open: _,
+            reconnect_required,
+            limit,
+            reads: _,
+            display_read_said: _,
+            noted_window: _,
+            recovered: _,
+            shared: _,
+            area_counts: _,
+            area_features: _,
+            shown: _,
+            gdal,
+            duckdb,
+            postgis,
+            mysql,
+            sqlserver,
+        } = self;
+        let embedded_same = match (embedded, &other.embedded) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.same_opening(other)
+            && embedded_same
+            && *file_name == other.file_name
+            && *shapefile_crs == other.shapefile_crs
+            && *lidar_crs == other.lidar_crs
+            && *dbf_encoding == other.dbf_encoding
+            && *columns == other.columns
+            && *reconnect_required == other.reconnect_required
+            && *limit == other.limit
+            && *gdal == other.gdal
+            && *duckdb == other.duckdb
+            && *postgis == other.postgis
+            && *mysql == other.mysql
+            && *sqlserver == other.sqlserver
+    }
+
     /// On a copy made to be drawn elsewhere: leaves to the layer it was copied from what that one
     /// had still to say, so [`SourceLayer::take_noted`] gives back only what the copy's own reads
     /// noted, and nothing the layer has said or got over since.
@@ -2392,6 +2815,8 @@ impl SourceLayer {
         self.render_view = Default::default();
         self.render_projection = Default::default();
         self.render_drawn = Default::default();
+        // Its contents may have changed (edits saved): what was measured is measured again.
+        self.shown = None;
         self.reset_window();
     }
 
@@ -2408,13 +2833,18 @@ impl SourceLayer {
         let text = text.map(str::trim).filter(|t| !t.is_empty());
         let page = env.page.as_ref().filter(|_| text.is_some_and(rustgis_data::query::reads_series_page));
         if self.query.as_ref().map(|q| (q.text.as_str(), q.fields.as_slice(), q.env.page.as_ref())) != text.map(|t| (t, fields, page)) {
-            let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks())
-                || [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
-            self.query = text.map(|t| Query {
+            let new = text.map(|t| Query {
                 text: t.to_string(),
                 fields: fields.to_vec(),
                 env: rustgis_data::query::Env { page: page.cloned(), ..Default::default() },
             });
+            // A source that applies the query as it reads reads other rows for another one.
+            let narrowed =
+                |h: &Arc<dyn FeatureSource>| [&new, &self.query].into_iter().flatten().any(|q| window::narrows(h.as_ref(), q).is_some());
+            let numbered =
+                [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
+            let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks() || narrowed(h)) || numbered;
+            self.query = new;
             // Row numbering also needs a fresh window to verify its order or report a refusal.
             if reread {
                 self.reread();
@@ -2591,7 +3021,8 @@ impl SourceLayer {
                 Err(e) => {
                     self.saved_selection.clear();
                     self.error = Some(format!("couldn't start reading the layer: {e}"));
-                    self.window = Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own });
+                    self.window =
+                        Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own });
                 }
             }
             return;
@@ -2612,8 +3043,8 @@ impl SourceLayer {
                     self.pending = None;
                     self.estimated_row_bytes = cache.mean_bytes;
                     let (extent, own) = (p.extent, p.own);
-                    let (kept, filtered, whole) = (b.features.len(), cache.filtered, cache.whole);
-                    let w = Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, own };
+                    let (kept, filtered, narrowed, whole) = (b.features.len(), cache.filtered, cache.narrowed, cache.whole);
+                    let w = Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, narrowed, own };
                     self.row_order = cache.row_order;
                     self.row_order_refused = cache.row_order_refused;
                     self.ready_cache = Some(cache);
@@ -2633,7 +3064,8 @@ impl SourceLayer {
                     self.error = Some(e.clone());
                     // Not read again until the view moves past it.
                     let (extent, own) = (p.extent, p.own);
-                    self.window = Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own });
+                    self.window =
+                        Some(Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own });
                     return Polled::Failed(e);
                 }
                 None if block && cfg!(not(target_arch = "wasm32")) && start.elapsed() < web_time::Duration::from_secs(60) => {
@@ -2675,6 +3107,12 @@ impl SourceLayer {
     /// counts matches rather than every feature in view.
     pub fn sampled_matches(&self) -> bool {
         self.window.as_ref().is_some_and(|w| w.filtered)
+    }
+
+    /// How much of the definition query the view read's source applied, when it applied some, so
+    /// [`SourceLayer::sampled`] counts the rows it kept.
+    pub fn sampled_narrowed(&self) -> Option<Applied> {
+        self.window.as_ref().and_then(|w| w.narrowed)
     }
 }
 
@@ -2807,11 +3245,13 @@ impl SourceLayer {
             grids: _,
             window_fields: _,
             query: _,
+            shown: _,
             opening: _,
             error: _,
             schema_refused: _,
             error_said: _,
             login: _,
+            deferred_open: _,
             reconnect_required: _,
             limit: _,
             reads: _,
@@ -2923,7 +3363,8 @@ mod tests {
         let mut copy = live.clone();
         copy.area_counts = ambiguous();
         let extent = rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0);
-        let window = super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own: None };
+        let window =
+            super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own: None };
         (copy.window, copy.reads) = (Some(window), 1);
         assert!(live.take_noted(&mut copy, true));
         (copy.window, copy.reads) = (None, 2);
@@ -2960,7 +3401,7 @@ mod tests {
 
     fn a_window(west: f64) -> super::Window {
         let extent = rustgis_geom::Extent::new(west, 0.0, west + 1.0, 1.0);
-        super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, own: None }
+        super::Window { extent, complete: true, whole: false, matched: 0, kept: 0, filtered: false, narrowed: None, own: None }
     }
 
     /// Whether the layer, holding `window` as its read `reads`, looks at it.
@@ -3287,7 +3728,7 @@ mod tests {
         // first's counts.
         let mut apart = Tally::default();
         let own = Some(Extent::new(0.0, 0.0, 1.0, 1.0));
-        let first = super::Window { extent: a, complete: true, whole: true, matched: 1, kept: 1, filtered: false, own };
+        let first = super::Window { extent: a, complete: true, whole: true, matched: 1, kept: 1, filtered: false, narrowed: None, own };
         let second = super::Window { own: Some(Extent::new(5.0, 5.0, 6.0, 6.0)), ..first };
         apart.saw(&first, &[1]);
         apart.saw(&second, &[0]);
@@ -3634,5 +4075,25 @@ mod tests {
         assert_eq!(c.insert_rows, vec![2, 3]);
         // The hash is the same however often it is taken.
         assert_eq!(super::row_hash(now[1].as_row()), super::row_hash(row(2, "bee").as_row()));
+    }
+
+    /// A deferred open whose source was let go before it ran doesn't start: its Cancel says so.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_deferred_open_whose_source_was_let_go_never_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let mut src = super::SourceLayer::default();
+        let work = {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.store(true, Ordering::Relaxed);
+                Err(rustgis_data::DataError::Format("opened".into()))
+            })
+        };
+        let open = src.begin_local(work);
+        drop(src);
+        assert!(!open.run());
+        assert!(!ran.load(Ordering::Relaxed));
     }
 }

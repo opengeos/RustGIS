@@ -123,8 +123,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "name"?: string}"#),
         C::new("style.add", "Add Style", "Style › Styles", |s, p| {
             let text = read_text(p)?;
-            crate::project::check_format(&text, "style file")?;
-            let items: Vec<StyleItem> = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS style file: {e}"))?;
+            let items = crate::project::style_file_items(&text)?;
             for notice in crate::project::picture_notices([], items.iter().map(|i| (i.name.as_str(), &i.renderer))) {
                 s.notify_text(notice, false);
             }
@@ -594,6 +593,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What they name is held within this before anything they name is read: a map file's before
     // its maps are added, a project's as it is read.
     let reach = s.file_reach(p);
+    // In a window, their saved database layers open off the frame once they are in, as a
+    // project's do (`connections::resolve_project`).
+    let defer_databases = super::project::defer_point_clouds(s);
     let (maps, named): (Vec<Map>, _) = match serde_json::from_str::<Map>(&text) {
         Ok(mut m) => {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
@@ -622,7 +624,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
-        Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach) {
+        Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach, defer_databases) {
             Ok((mut project, named)) => {
                 // Only its first maps are imported: the levels read elsewhere in it go unsaid.
                 project.styles.iter_mut().for_each(|s| s.levels_unread = 0);
@@ -694,8 +696,14 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // Repair what was read (rasters reopen, cameras clamp); the sources that read S3 wait for
     // the saved connection that is to read them.
     let when = if s.project.maps.len().saturating_sub(first_map) == 1 { "while importing the map" } else { "while importing the maps" };
-    for notice in s.project.normalize_after(when) {
+    for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
+        // The command's own authority: nothing is replaced. With none, a still that never
+        // stops, as no authority restricts nothing.
+        s.deferred_databases = Some(rustgis_data::source::remote::current_still().unwrap_or_else(|| std::sync::Arc::new(|| true)));
     }
     super::connections::restore_active(s);
     super::connections::resolve_project(s);
@@ -2050,7 +2058,7 @@ fn item_output_within(
             if s.project.styles.is_empty() {
                 return Err("the project has no styles; make one with New Style".into());
             }
-            ("styles".to_string(), out.json(&s.project.styles)?)
+            ("styles".to_string(), crate::project::style_file_within(&s.project.styles, out)?)
         }
         "ramps" => {
             if s.project.ramps.is_empty() {

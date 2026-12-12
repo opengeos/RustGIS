@@ -1778,7 +1778,8 @@ impl Layer {
     }
 
     /// Prepares a bounded Mercator display copy without filling the exact projection cache.
-    /// Callers needing labels, selection or other exact positions must use `thinned_in` instead.
+    /// Callers needing selection or other exact positions must use `thinned_in` instead; labels may
+    /// use this copy when they project each feature's exact geometry as they place it.
     /// `whole_layer_eligible` applies the complete source's LOD decision to each streamed chunk.
     /// Returns false for unsupported projections, small layers, weak savings or a full budget.
     /// Every failure clears the active display; recent reusable levels may remain cached.
@@ -2100,6 +2101,95 @@ impl Layer {
         self.geometry_rev
     }
 
+    /// Whether features are selected that no row read holds, parked by their ids for the next read
+    /// of a layer read in place.
+    fn parks_selection(&self) -> bool {
+        self.source.as_ref().is_some_and(|src| !src.saved_selection.is_empty())
+    }
+
+    /// Empties the rows a layer read in place read for the view, as an Undo step holds it: its
+    /// source keeps its settings and opening but no window, and nothing is selected. Does nothing
+    /// to a layer not read in place.
+    pub fn empty_read_rows(&mut self) {
+        let Some(src) = &mut self.source else { return };
+        src.reset();
+        src.hold_read_notes();
+        self.dataset.features = Vec::new().into();
+        self.selection = Vec::new();
+        self.touch_geometry();
+    }
+
+    /// After Undo or Redo puts this layer, read in place, back in place of `live` (the same layer
+    /// as it was until then): takes the rows `live` read for the view, its source's view and what
+    /// drawing made of the rows, when its source reads what `live`'s does
+    /// ([`source::SourceLayer::reads_as`]), with no replacement of its data between the two
+    /// ([`Layer::touch_replacement`]), the same fields and coordinate system, no features
+    /// selected and no failed read on either side. A layer with a selection is read again, as before Undo kept rows:
+    /// what it selects after Undo is left to the read. `live` is left emptied
+    /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
+    /// otherwise the view is read again. A different definition query, projection or datum grid
+    /// is taken from here as when it is changed, by reading again where that needs it.
+    pub fn take_read_rows(&mut self, live: &mut Layer) -> bool {
+        let reads_as = match (&self.source, &live.source) {
+            (Some(restored), Some(read)) => restored.reads_as(read),
+            _ => false,
+        };
+        // The fields' names and types: what the rows' values are read as (an alias isn't).
+        let (fields, live_fields) = (&self.dataset.fields, &live.dataset.fields);
+        let same_schema =
+            fields.len() == live_fields.len() && fields.iter().zip(live_fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
+        let selects = |l: &Layer| !l.selection.is_empty() || l.parks_selection();
+        // A failed read keeps a window over its view with no rows, not read again until the view
+        // moves: the restored layer reads again instead.
+        let failed = |l: &Layer| l.source.as_ref().is_some_and(|src| src.error.is_some());
+        // A replacement of its data between the two (`replace_source`) makes the rows another's.
+        if !reads_as
+            || self.replacement_rev != live.replacement_rev
+            || !same_schema
+            || self.dataset.crs != live.dataset.crs
+            || self.dataset.geometry_type != live.dataset.geometry_type
+            || selects(self)
+            || selects(live)
+            || failed(self)
+            || failed(live)
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.source, &mut live.source);
+        std::mem::swap(&mut self.dataset.features, &mut live.dataset.features);
+        std::mem::swap(&mut self.dataset.held_in, &mut live.dataset.held_in);
+        std::mem::swap(&mut self.dataset.windowed, &mut live.dataset.windowed);
+        // What drawing made of the rows, keyed by them and by their revision, which go together.
+        self.geometry_rev = live.geometry_rev;
+        std::mem::swap(&mut self.projected, &mut live.projected);
+        std::mem::swap(&mut self.projected_own, &mut live.projected_own);
+        std::mem::swap(&mut self.display, &mut live.display);
+        std::mem::swap(&mut self.display_rejected, &mut live.display_rejected);
+        std::mem::swap(&mut self.display_shapes, &mut live.display_shapes);
+        std::mem::swap(&mut self.display_levels, &mut live.display_levels);
+        std::mem::swap(&mut self.projected_extents, &mut live.projected_extents);
+        std::mem::swap(&mut self.projected_vertices, &mut live.projected_vertices);
+        std::mem::swap(&mut self.thinned, &mut live.thinned);
+        std::mem::swap(&mut self.projected_rev, &mut live.projected_rev);
+        std::mem::swap(&mut self.projected_shapes, &mut live.projected_shapes);
+        std::mem::swap(&mut self.projected_for, &mut live.projected_for);
+        std::mem::swap(&mut self.projected_crs, &mut live.projected_crs);
+        std::mem::swap(&mut self.lonlat, &mut live.lonlat);
+        std::mem::swap(&mut self.unplaced, &mut live.unplaced);
+        std::mem::swap(&mut self.flat_unplaced, &mut live.flat_unplaced);
+        std::mem::swap(&mut self.extent_cache, &mut live.extent_cache);
+        std::mem::swap(&mut self.row_boxes, &mut live.row_boxes);
+        std::mem::swap(&mut self.drawn, &mut live.drawn);
+        std::mem::swap(&mut self.view_memory, &mut live.view_memory);
+        std::mem::swap(&mut self.geometry_kinds, &mut live.geometry_kinds);
+        // `live` holds this layer's source and rows now, emptied as an Undo step's layer: rows and
+        // a window the restored layer held (an earlier step's, which couldn't take the rows then)
+        // go too.
+        live.empty_read_rows();
+        live.clear_cache();
+        true
+    }
+
     /// Marks geometry as changed.
     pub fn touch_geometry(&mut self) {
         self.geometry_rev = self.geometry_rev.wrapping_add(1);
@@ -2326,14 +2416,67 @@ impl Layer {
     }
 
     /// Extent in longitude/latitude of the features the definition query lets through (the whole
-    /// extent without a query, for rasters and for streamed layers, whose rows are only those read).
+    /// extent without a query and for rasters). For a layer read in place, whose rows are only
+    /// those read, the extent measured for its query ([`Layer::shown_measure`]), else its whole
+    /// extent ([`Layer::shown_unmeasured`] says why).
     pub fn shown_extent(&self) -> Extent {
-        let query = self.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty());
-        if !query || self.raster.is_some() || self.source.is_some() {
-            return self.extent();
+        let Some(query) = self.shown_query() else { return self.extent() };
+        if let Some(source) = &self.source {
+            return match source.measured_shown(query, &self.dataset.fields) {
+                Some(source::Measured::Extent(e)) => e,
+                _ => self.extent(),
+            };
         }
         let shown = self.visible_rows();
         self.rows_extent(shown.iter().enumerate().filter_map(|(r, v)| v.then_some(r)))
+    }
+
+    /// Its definition query, where it narrows what the layer shows: not blank, on a vector layer.
+    fn shown_query(&self) -> Option<&str> {
+        self.definition_query.as_deref().filter(|q| !q.trim().is_empty() && self.raster.is_none())
+    }
+
+    /// For a layer read in place with a definition query, the measure of its features' extent
+    /// that [`Layer::shown_extent`] needs, to run on another thread and keep with
+    /// [`Layer::keep_shown`]: `None` when it needs none (measured already, nothing read in place,
+    /// no query) or its source isn't open.
+    pub fn shown_measure(&self) -> Option<source::ShownMeasure> {
+        self.source.as_ref()?.shown_measure(self.shown_query()?, &self.dataset.fields)
+    }
+
+    /// Keeps what `m`, from [`Layer::shown_measure`], measured, when it measures the layer's
+    /// current query and source: whether it did.
+    pub fn keep_shown(&mut self, m: &source::ShownMeasure, measured: source::Measured) -> bool {
+        let Some(query) = self.shown_query().map(str::to_string) else { return false };
+        let fields = &self.dataset.fields;
+        self.source.as_mut().is_some_and(|source| source.keep_shown(m, measured, &query, fields))
+    }
+
+    /// Forgets what was measured, when `m`, which failed, measures the layer's current query and
+    /// source: whether it did.
+    pub fn forget_shown(&mut self, m: &source::ShownMeasure) -> bool {
+        let Some(query) = self.shown_query().map(str::to_string) else { return false };
+        let fields = &self.dataset.fields;
+        self.source.as_mut().is_some_and(|source| source.forget_shown(m, &query, fields))
+    }
+
+    /// Why [`Layer::shown_extent`] gives the whole extent of a layer read in place, not that of
+    /// the features its definition query shows: not measured (its source not open), or
+    /// measured and refused. `None` when it gives theirs, or has no query.
+    pub fn shown_unmeasured(&self) -> Option<String> {
+        let query = self.shown_query()?;
+        match self.source.as_ref()?.measured_shown(query, &self.dataset.fields) {
+            Some(source::Measured::Extent(_) | source::Measured::Whole) => None,
+            Some(source::Measured::Refused(why)) => Some(why),
+            None => {
+                let source = self.source.as_ref()?;
+                Some(match source.shown_refusal(query, &self.dataset.fields) {
+                    Some(why) => why.into(),
+                    None if source.is_open() => "it wasn't measured".into(),
+                    None => "its source isn't open".into(),
+                })
+            }
+        }
     }
 
     /// Extent in longitude/latitude of its selected features.
@@ -4988,6 +5131,7 @@ mod tests {
     }
 
     use super::*;
+    use rustgis_data::source::Applied;
     use rustgis_data::{Field, FieldType, Value};
     use rustgis_geom::lonlat_to_merc;
 
@@ -6019,6 +6163,146 @@ mod tests {
         assert_eq!(held.feature_count(), Some(1));
         held.definition_query = Some("n > 5".into());
         assert_eq!(held.feature_count(), Some(1), "a definition query doesn't change the size");
+    }
+
+    /// A source that applies the definition query as it reads (a database), and can't be walked:
+    /// its narrowed copy holds the rows of `whole` the query keeps. The flag says how much of the
+    /// query it applies (`None`: none).
+    struct Applies(Box<dyn rustgis_data::source::FeatureSource>, Option<Applied>);
+    impl rustgis_data::source::FeatureSource for Applies {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
+            self.0.read(req)
+        }
+        fn measured_extent(&self) -> Option<rustgis_data::Result<Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
+        fn narrowed(&self, query: &rustgis_data::query::Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+            let applied = self.1?;
+            let mut ds = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
+            ds.features = self.0.read(&rustgis_data::source::Request::all()).ok()?.features.into();
+            let mut kept = Dataset::new("weeks", GeometryType::Point, fields.to_vec());
+            for r in (0..ds.features.len()).filter(|&r| rustgis_data::query::eval(query, &ds, r)) {
+                let f = ds.features.row(r)?;
+                kept.push(f.geometry().cloned(), vec![f.value(0).clone()]);
+            }
+            let bytes = rustgis_data::source::fgb::write(&kept).ok()?;
+            let source = Applies(rustgis_data::source::open_bytes("kept.fgb", bytes, None).ok()?, self.1);
+            Some(rustgis_data::source::Narrowed { source: Box::new(source), applied })
+        }
+    }
+
+    /// A view of a layer whose source applies its definition query is a sample of the matches,
+    /// counted as such, and another query reads the view again.
+    #[test]
+    fn a_source_that_applies_the_query_reads_its_matches_again_for_another_query() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+        let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes, None, Box::new(Applies(handle, Some(Applied::Exactly))));
+        src.limit = 50;
+        let mut l = Layer::new_streamed(1, src);
+        let view = Extent::new(-1.0, -1.0, 5.0, 1.0);
+        let weeks = |l: &Layer| -> Vec<Value> {
+            l.visible_rows()
+                .iter()
+                .zip(l.dataset.features.iter())
+                .filter(|(v, _)| **v)
+                .filter_map(|(_, f)| f.attrs.first().cloned())
+                .collect()
+        };
+        for week in [1, 2] {
+            l.definition_query = Some(format!("week = {week}"));
+            l.sync_source(&view, true);
+            let shown = weeks(&l);
+            assert_eq!(shown.len(), 50, "week {week}");
+            assert!(shown.iter().all(|w| *w == Value::Int(week)), "week {week}: {shown:?}");
+            let src = l.source.as_ref().unwrap();
+            assert_eq!((src.sampled(), src.sampled_matches()), (Some((50, 100)), true));
+        }
+    }
+
+    /// What `layer.definitionQuery` says of a crowded view follows how much of the query its source
+    /// applies: all of it (a view a sample of the matches), every term but rechecked, part, or none
+    /// (the query filters a sample of every row). Each can leave matches out of a view.
+    #[test]
+    fn a_crowded_views_query_notice_follows_what_its_source_applies() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        for applies in [Some(Applied::Exactly), Some(Applied::Rechecked), Some(Applied::Part), None] {
+            let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+            let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
+            src.limit = 50;
+            assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
+        }
+    }
+
+    /// #4301: a layer read in place gives the extent of the features its definition query shows
+    /// once a database that applies the query measured it, for that query and that opening of its
+    /// source only. A file isn't measured: it gives its whole extent, and says why.
+    #[test]
+    fn a_layer_read_in_place_keeps_its_querys_measured_extent() {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in 0..400 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let open = |applied| {
+            let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
+            Layer::new_streamed(1, source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applied))))
+        };
+        let mut l = open(Some(Applied::Exactly));
+        let whole = l.extent();
+        assert!(l.shown_measure().is_none(), "no query, nothing to measure");
+        l.definition_query = Some("week = 1".into());
+        assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
+        let m = l.shown_measure().unwrap();
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        assert_eq!(l.shown_extent(), Extent::new(1.0 * 0.01, 0.0, 397.0 * 0.01, 0.0));
+        // A database, whose rows can change, is asked each time.
+        assert!(l.shown_measure().is_some() && l.shown_unmeasured().is_none());
+        // Another query: the whole extent until measured.
+        l.definition_query = Some("week = 2".into());
+        assert_eq!(l.shown_extent(), whole);
+        let week2 = l.shown_measure().unwrap();
+        // A measure of a query the layer no longer has isn't kept.
+        l.definition_query = Some("week = 3".into());
+        assert!(!l.keep_shown(&week2, week2.run().unwrap()));
+        // What another opening of the source measured isn't kept.
+        let mut other = open(Some(Applied::Exactly));
+        other.definition_query = l.definition_query.clone();
+        let m = other.shown_measure().unwrap();
+        assert!(!l.keep_shown(&m, m.run().unwrap()));
+        assert_eq!(l.shown_extent(), whole);
+        // A failed measure of another query leaves the current one; one of it forgets the last.
+        let m = l.shown_measure().unwrap();
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        assert!(!l.forget_shown(&week2));
+        assert!(l.shown_unmeasured().is_none());
+        assert!(l.forget_shown(&m));
+        assert_eq!(l.shown_unmeasured().as_deref(), Some("it wasn't measured"));
+        // Saved edits reset the source: measured again.
+        assert!(l.keep_shown(&m, m.run().unwrap()));
+        l.source.as_mut().unwrap().reset();
+        assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some("it wasn't measured")));
+        // A database applying part of the query, and a file, aren't measured, and say why.
+        for (applied, why) in [
+            (Some(Applied::Part), "the database applies only part of the query"),
+            (None, "only a database that applies the whole query measures the features it shows"),
+        ] {
+            let mut l = open(applied);
+            l.definition_query = Some("week = 1".into());
+            assert!(l.shown_measure().is_none(), "{applied:?}");
+            assert_eq!((l.shown_extent(), l.shown_unmeasured().as_deref()), (whole, Some(why)));
+        }
     }
 
     /// #1456: a view holding more features than it reads keeps its limit of the definition
