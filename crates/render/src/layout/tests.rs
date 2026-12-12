@@ -1694,6 +1694,27 @@ fn the_tokens_offered_are_the_ones_expanded() {
     assert_eq!(expand("{page} of {pages}, {pageName} · {layout}", &layout, &info, None), "2 of 5, North · Atlas");
 }
 
+/// A layout prints the date and time on the computer's clock, in its time zone, year first or day
+/// first (#4214).
+#[test]
+fn a_layout_prints_the_computers_date_and_time() {
+    use rustgis_map::graphics::{civil, day_first_date, local_now};
+    let mut layout = Layout::new("Atlas", 100.0, 100.0);
+    let info = PageInfo { page: 1, pages: 1, page_name: String::new() };
+    // The clock read on either side, so a minute that turns over meanwhile still matches.
+    let year_first = || {
+        let (date, time) = civil(local_now());
+        format!("{date} {time}")
+    };
+    let before = year_first();
+    let got = expand("{date} {time}", &layout, &info, None);
+    assert!(got == before || got == year_first(), "{got}, the clock {before}");
+    layout.day_first_date = true;
+    let before = day_first_date(local_now());
+    let got = expand("{date}", &layout, &info, None);
+    assert!(got == before || got == day_first_date(local_now()), "{got}, the clock {before}");
+}
+
 /// A WMS or WMTS layer's legend is its service's picture under its name, as the Layers pane
 /// shows it, narrowed to fit across and sized for; left out by name, hidden, or with none at
 /// the frame's scale, it isn't listed.
