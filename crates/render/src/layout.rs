@@ -1043,11 +1043,27 @@ fn draw_page(
                     outside_plans.iter().for_each(|p| p.paint_outside(&mut pm, (x0, y0), push, halos));
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo, svg } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
-                let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
-                north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
+                // The user's own SVG replaces the whole box, the `N` too; one that can't be drawn
+                // (the command refuses it, a saved file may hold it) leaves the arrow.
+                if let Some(img) = svg.as_ref().and_then(|t| crate::picture::north_svg(t, *fill, *outline).ok()) {
+                    // Drawn from a picture, not vectors: a PDF or SVG records it as one, and a page
+                    // that enlarges it draws it soft. Said in one notice of each kind, naming the arrows.
+                    let enlarged = !pm.is_recording() && north::north_svg_scale(r, &img) > 1.0;
+                    // Said only of an arrow that can reach the page: one wholly off it draws nothing.
+                    if (pm.is_recording() || enlarged) && north::may_show((e.x, e.y, e.w, e.h), (layout.width, layout.height)) {
+                        crate::approximations::north_svg_picture(
+                            format!("\"{}\" ({}) in layout '{}'", notice_cut(&e.name), e.id, notice_cut(&layout.name)),
+                            enlarged,
+                        );
+                    }
+                    draw_north_svg(&mut pm, r, &img, bearing);
+                } else {
+                    let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
+                    north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
+                }
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)

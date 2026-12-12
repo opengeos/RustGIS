@@ -5675,7 +5675,16 @@ fn imagery_groups(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Imagery Tools", |ui| {
         col(ui, |ui| {
-            small(ui, app, "stretch", "Indices", "NDVI, NDWI, SAVI, NBR, NDBI, EVI.", "ui.pane.workflows", wf("indices"), false);
+            small(
+                ui,
+                app,
+                "stretch",
+                "Indices",
+                "NDVI, NDWI, SAVI, NBR, NDBI, EVI, CIgreen, GEMI.",
+                "ui.pane.workflows",
+                wf("indices"),
+                false,
+            );
             small(ui, app, "edit", "Pixel Editor", "Set the pixels inside a polygon.", "ui.pane.workflows", wf("pixels"), false);
         });
     });

@@ -183,6 +183,9 @@ mod layout_chart_notices;
 #[path = "tests/info_chart.rs"]
 mod info_chart;
 
+#[path = "tests/chlorophyll_and_gemi_indices.rs"]
+mod chlorophyll_and_gemi_indices;
+
 #[path = "tests/layer_credit.rs"]
 mod layer_credit;
 #[path = "tests/layout_credits.rs"]
@@ -5541,6 +5544,159 @@ fn every_drawing_of_the_map_says_a_layer_drawn_without_its_cast_shadows() {
         assert!(texts.iter().any(|t| t.starts_with(&path) && t.contains("still being worked out")), "{name}: {texts:?}");
     }
     drop(hold);
+}
+
+/// A GeoTIFF of `bands` bands, 20 × 15 pixels, written by RustGIS into `dir`, at `gt` in `crs`.
+fn info_tiff(
+    dir: &std::path::Path,
+    name: &str,
+    bands: usize,
+    gt: rustgis_data::raster::GeoTransform,
+    crs: rustgis_data::raster::Crs,
+) -> String {
+    use rustgis_data::raster::{ColorHint, Raster, geotiff};
+    let data = (0..bands).map(|b| (0..300).map(|i| ((i * 37 + b * 11) % 251) as f32).collect()).collect();
+    let hint = if bands == 3 { ColorHint::Rgb { alpha: false } } else { ColorHint::Gray };
+    let r = Raster::new(name, 20, 15, data, gt, crs, None, hint, "UInt8").unwrap();
+    let path = dir.join(format!("{name}.tif"));
+    std::fs::write(&path, geotiff::write(&r, 0).unwrap()).unwrap();
+    path.display().to_string()
+}
+
+/// #4229: `raster.info` says the bounds the stretch draws between and its settings, the extent
+/// and cell size in the raster's own system, and how its file is stored.
+#[test]
+fn raster_info_reports_the_stretch_the_extent_in_its_system_and_the_file() {
+    use crate::map::raster::Normalizer;
+    use rustgis_data::raster::{Crs, GeoTransform};
+    let dir = std::env::temp_dir().join(format!("rustgis-raster-info-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Project::default());
+    // UTM, with a cell size the file holds as noisy as GDAL writes one.
+    let gt = GeoTransform {
+        origin_x: 500_000.0,
+        origin_y: 4_100_000.0,
+        pixel_width: 0.200_000_000_000_001_07,
+        pixel_height: -0.199_999_999_999_995_74,
+    };
+    let utm = info_tiff(&dir, "utm", 3, gt, Crs::from_epsg(32633).unwrap());
+    s.run("layer.addData", &json!({"path": utm})).unwrap();
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "percentClip", "low": 2, "high": 3})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["stretch"], "Percent Clip", "the existing keys stay: {info}");
+    assert_eq!(info["stretchSettings"], json!({"type": "percentClip", "low": 2.0, "high": 3.0, "dra": false}), "{info}");
+    // The bounds are the ones the map draws between, band by band.
+    let rl = s.map().layer_by_name("utm").unwrap().raster.as_ref().unwrap();
+    let r = rl.data.as_ref().unwrap();
+    let bands = info["drawnBounds"]["bands"].as_array().unwrap();
+    assert_eq!(info["drawnBounds"]["from"], "layer", "{info}");
+    assert_eq!(bands.len(), 3, "{info}");
+    for (i, (b, channel)) in bands.iter().zip(["red", "green", "blue"]).enumerate() {
+        let n = Normalizer::drawn(&rl.style, r, i, &r.bands[i].stats);
+        assert_eq!((b["band"].as_u64(), b["channel"].as_str()), (Some(i as u64 + 1), Some(channel)), "{info}");
+        assert_eq!((b["min"].as_f64(), b["max"].as_f64()), (Some(n.lo), Some(n.hi)), "{info}");
+        assert!(n.lo < n.hi && n.lo >= r.bands[i].stats.min && n.hi <= r.bands[i].stats.max, "{info}");
+    }
+    // In metres, from the transform and the size, beside the longitude/latitude extent.
+    let e = &info["extentInCrs"];
+    assert_eq!(e["unit"], "metres", "{info}");
+    assert!((e["xmin"].as_f64().unwrap() - 500_000.0).abs() < 1e-9 && (e["xmax"].as_f64().unwrap() - 500_004.0).abs() < 1e-6, "{e}");
+    assert!((e["ymax"].as_f64().unwrap() - 4_100_000.0).abs() < 1e-9 && (e["ymin"].as_f64().unwrap() - 4_099_997.0).abs() < 1e-6, "{e}");
+    assert!(info["extent"]["west"].as_f64().is_some_and(|w| w < 20.0), "the degrees extent stays: {info}");
+    assert_eq!((info["cellSizeUnit"].as_str(), info["cellSizeText"].as_str()), (Some("metres"), Some("0.2 × 0.2 m")), "{info}");
+    assert_eq!(info["cellSize"][0], json!(0.200_000_000_000_001_07), "the stored value stays: {info}");
+    // Standard deviation, and Custom's bounds, as set.
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "standardDeviation", "n": 1.5})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["stretchSettings"], json!({"type": "standardDeviation", "n": 1.5, "dra": false}), "{info}");
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "custom", "min": 10, "max": 200})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["stretchSettings"], json!({"type": "custom", "min": 10.0, "max": 200.0, "dra": false}), "{info}");
+    let first = &info["drawnBounds"]["bands"][0];
+    assert_eq!((first["min"].as_f64(), first["max"].as_f64()), (Some(10.0), Some(200.0)), "{info}");
+    // DRA follows the view, known only as the map draws: said, without numbers. Fixed bounds stay.
+    s.run("raster.dra", &json!({"layer": "utm", "on": true})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["drawnBounds"]["from"], "layer", "custom bounds ignore the view: {info}");
+    assert_eq!(info["stretchSettings"]["dra"], true, "{info}");
+    s.run("raster.stretch", &json!({"layer": "utm", "type": "percentClip", "low": 1, "high": 1})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "utm"})).unwrap();
+    assert_eq!(info["drawnBounds"]["from"], "view", "{info}");
+    assert!(info["drawnBounds"]["bands"].is_null() && info["drawnBounds"]["note"].is_string(), "{info}");
+    // A band through a ramp is one entry.
+    let grey = info_tiff(&dir, "grey", 1, gt, Crs::from_epsg(32633).unwrap());
+    s.run("layer.addData", &json!({"path": grey})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "grey"})).unwrap();
+    assert_eq!(info["drawnBounds"]["bands"].as_array().map(Vec::len), Some(1), "{info}");
+    assert_eq!(info["drawnBounds"]["bands"][0]["channel"], "gray", "{info}");
+    assert_eq!(info["stretchSettings"]["type"], "percentClip", "the default stretch is reported too: {info}");
+    // Classes draw no stretch.
+    s.run("raster.symbology", &json!({"layer": "grey", "type": "classify", "method": "equalInterval", "classes": 3})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "grey"})).unwrap();
+    assert_eq!(info["drawnBounds"], json!({"from": "layer", "bands": []}), "{info}");
+
+    // Degrees.
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.5, pixel_height: -0.5 };
+    let geo = info_tiff(&dir, "geo", 1, gt, Crs::LonLat);
+    s.run("layer.addData", &json!({"path": geo})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "geo"})).unwrap();
+    assert_eq!(info["extentInCrs"], json!({"xmin": 10.0, "ymin": 42.5, "xmax": 20.0, "ymax": 50.0, "unit": "degrees"}), "{info}");
+    assert_eq!((info["cellSizeUnit"].as_str(), info["cellSizeText"].as_str()), (Some("degrees"), Some("0.5 × 0.5°")), "{info}");
+
+    // A file RustGIS wrote: Deflate, no overviews, and no `.ovr` beside it.
+    assert_eq!(
+        info["file"],
+        json!({"format": "GeoTIFF", "compression": "Deflate", "overviews": {"internal": 0, "external": null}}),
+        "{info}"
+    );
+    // An external overview file is named, with its levels, and not read.
+    let ovr = format!("{geo}.ovr");
+    std::fs::write(&ovr, std::fs::read(&geo).unwrap()).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "geo"})).unwrap();
+    assert_eq!(info["file"]["overviews"]["external"], json!({"path": "geo.tif.ovr", "levels": 1, "read": false}), "{info}");
+    // Outside the user's own commands the file isn't read, and that is said; nothing of it is named.
+    let narrow = crate::policy::Narrow::Item { kind: "task", name: "item".into() };
+    let item = s.narrowed(narrow, |s| s.run("raster.info", &json!({"layer": "geo"}))).unwrap().unwrap();
+    assert!(item["file"]["compression"].is_null() && item["file"]["overviews"].is_null(), "{item}");
+    assert!(item["file"]["note"].as_str().is_some_and(|n| n.contains("app's own commands")), "{item}");
+    assert!(!item.to_string().contains("geo.tif"), "{item}");
+    // A cloud-optimised GeoTIFF has its overviews inside: one large enough to have some.
+    let big = {
+        use rustgis_data::raster::{ColorHint, Raster, geotiff};
+        let data = vec![(0..600 * 600).map(|i| (i % 251) as f32).collect()];
+        let gt = GeoTransform { origin_x: 10.0, origin_y: 50.0, pixel_width: 0.001, pixel_height: -0.001 };
+        let r = Raster::new("big", 600, 600, data, gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let path = dir.join("big.tif");
+        std::fs::write(&path, geotiff::write(&r, 0).unwrap()).unwrap();
+        path.display().to_string()
+    };
+    s.run("layer.addData", &json!({"path": big})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "big"})).unwrap();
+    assert_eq!(info["file"]["overviews"]["internal"], 0, "a plain GeoTIFF has none: {info}");
+    let cog = dir.join("cog.tif").display().to_string();
+    s.run("share.exportRaster", &json!({"layer": "big", "path": cog, "cog": true})).unwrap();
+    s.run("layer.addData", &json!({"path": cog})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "cog"})).unwrap();
+    assert_eq!(info["file"]["format"], "GeoTIFF", "{info}");
+    assert_eq!(info["file"]["overviews"]["internal"], 1, "600 pixels make one 300-pixel level: {info}");
+    assert!(info["file"]["overviews"].get("note").is_none(), "every image was looked at: {info}");
+    // Another format: its name alone.
+    let asc = dir.join("grid.asc");
+    std::fs::write(&asc, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 2\n3 4\n").unwrap();
+    s.run("layer.addData", &json!({"path": asc.display().to_string()})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "grid"})).unwrap();
+    assert_eq!(info["file"], json!({"format": "ASCII Grid", "compression": null, "overviews": null}), "{info}");
+    // A file's bytes (a browser upload) read the same.
+    s.run("layer.addDataBytes", &json!({"fileName": "up.tif", "data": utm_tiff_b64()})).unwrap();
+    let info = s.run("raster.info", &json!({"layer": "up"})).unwrap();
+    assert_eq!(info["file"]["compression"], "Deflate", "{info}");
+    // A computed layer has no file.
+    s.run("raster.process", &json!({"layer": "utm", "operation": "resample", "factor": 2, "name": "half"})).unwrap();
+    let computed = "half";
+    let info = s.run("raster.info", &json!({"layer": computed})).unwrap();
+    assert!(info["file"].is_null(), "{computed}: {info}");
+    assert!(info["extentInCrs"].is_object(), "{info}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -14722,6 +14878,37 @@ fn a_session_programs_last_request_is_its_own_step_before_the_next_command() {
     assert_eq!(s.undo_label(), Some("Test eng-sess-late"));
     assert!(s.notices_since(0).iter().all(|n| !n.text.contains("Test eng-sess-late")), "a clean exit says nothing");
     rustgis_plugins::unload("eng-sess-late");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file to write that the session program's last request loads, as between commands, is refused
+/// when the command runs: the check looks at the project once those requests are answered (#3382).
+#[test]
+fn a_command_save_path_is_checked_after_a_session_programs_requests() {
+    let _turn = session_plugins_turn();
+    let mut s = world();
+    let dir = std::env::temp_dir().join(format!("rustgis-test-eng-session-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = rustgis_plugins::testing::child_run("tests::plugin_process_child");
+    let mut m: Value =
+        serde_json::from_str(&rustgis_plugins::testing::session_manifest("eng-sess-save", &["edit", "files"], &run)).unwrap();
+    // `h` answers hello, and takes a file to write.
+    for c in m["commands"].as_array_mut().unwrap().iter_mut().filter(|c| c["id"] == "h") {
+        c["form"] = json!([{"name": "out", "label": "Out", "kind": "file", "mode": "save"}]);
+    }
+    std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+    rustgis_plugins::load(rustgis_plugins::Package::from_dir(&dir).unwrap(), "test").unwrap();
+    let path = dir.join("late.csv");
+    std::fs::write(&path, "x,y,name\n3,4,Late\n").unwrap();
+    s.run("plugin:eng-sess-save/y", &json!({"op": "layer.addData", "params": {"name": "Late", "path": path, "x": "x", "y": "y"}})).unwrap();
+    wait_for_exit("eng-sess-save");
+    // Not loaded yet: the next command answers the request first, then looks at its file.
+    assert!(s.map().layer_by_name("Late").is_none());
+    let e = s.run("plugin:eng-sess-save/h", &json!({"out": path})).unwrap_err();
+    assert!(e.contains("source of layer 'Late'"), "{e}");
+    // A file nothing reads is still written to.
+    assert_eq!(s.run("plugin:eng-sess-save/h", &json!({"out": dir.join("new.txt")})).unwrap(), json!({"hello": "world"}));
+    rustgis_plugins::unload("eng-sess-save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
