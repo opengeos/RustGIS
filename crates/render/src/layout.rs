@@ -181,9 +181,14 @@ pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInf
     render_page(&part, maps, dpi, info, true, Some(region)).map(|(pm, _)| pm)
 }
 
+/// The grids a map frame draws: the first [`rustgis_map::layout::MAX_GRIDS`] of its list.
+fn drawn_grids(e: &rustgis_map::layout::Element) -> impl Iterator<Item = &Grid> {
+    e.kind.grid_list().take(rustgis_map::layout::MAX_GRIDS)
+}
+
 /// Whether element `e` is a map frame whose grid writes its labels outside it (#3847).
 fn has_outside_labels(e: &rustgis_map::layout::Element) -> bool {
-    e.kind.grid_list().take(rustgis_map::layout::MAX_GRIDS).any(Grid::labels_outside)
+    drawn_grids(e).any(Grid::labels_outside)
 }
 
 /// How far past a map frame's box, in millimetres, its border and grid labels may reach.
@@ -192,7 +197,7 @@ fn frame_reach(e: &rustgis_map::layout::Element) -> f64 {
         // Outside, as far as 16 ems of its labels' size, wider than any label a real coordinate
         // system gives (#3847).
         ElementKind::MapFrame { border_width, .. } if has_outside_labels(e) => {
-            let outside = e.kind.grid_list().take(rustgis_map::layout::MAX_GRIDS).filter(|g| g.labels_outside());
+            let outside = drawn_grids(e).filter(|g| g.labels_outside());
             let size = outside.map(|g| g.label_size).fold(0.0, f64::max);
             10.0 + (size * 16.0 + border_width.max(0.0)) / PT_PER_MM
         }
@@ -863,7 +868,7 @@ fn draw_page(
                 let view = View { width: fw, height: fh, pixels_per_point: fppp, camera: cam, sky: false };
                 // The grid is drawn with the frame's map, before its attribution, which keeps
                 // clear of the grid's labels.
-                let grids: Vec<Grid> = e.kind.grid_list().take(rustgis_map::layout::MAX_GRIDS).cloned().collect();
+                let grids: Vec<Grid> = drawn_grids(e).cloned().collect();
                 let sections: Vec<_> =
                     sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
                 let over = FrameOver { grids: &grids, comma: layout.decimal_comma, sections: &sections, fills: &fills, shape: Some(shape) };
