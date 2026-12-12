@@ -63,6 +63,10 @@ const MAX_NODES: u32 = 5_000_000;
 pub const MAX_LAYERS: usize = 1000;
 /// The most notes a report keeps.
 const MAX_NOTES: usize = 5000;
+/// The most notes past [`MAX_NOTES`] a report remembers, so they can be withdrawn
+/// ([`Report::forget`]): 32 bytes each in a table of 2^18 slots, under 9 MB. One past those stays
+/// counted in its closing note, which then says more than there are, never fewer.
+const MAX_PAST: usize = 200_000;
 
 /// RustGIS's scale takes a screen pixel to be 0.28 mm (OGC); QGIS works out its scale at the
 /// screen's 96 dots to the inch. The same view is a larger scale in QGIS by this much, so QGIS's
@@ -86,9 +90,8 @@ pub struct Report {
     #[serde(skip)]
     closing: HashMap<(NoteKind, Option<LossCode>), usize>,
     /// The notes counted past the cap, by identity, so only one of them is taken back out of its
-    /// closing note ([`Report::forget`]). Every one is kept, as hashes of its layer and text
-    /// ([`PastKey`]) rather than the text itself, so a hostile project's many notes cost a few
-    /// words each.
+    /// closing note ([`Report::forget`]). Kept as hashes of their layer and text ([`PastKey`])
+    /// rather than the text itself, at most [`MAX_PAST`] of them.
     #[serde(skip)]
     past: HashMap<PastKey, usize>,
     /// Raster image and SVG markers' images by their path (`imageFile`, `name`) and the colours
@@ -183,9 +186,8 @@ impl Report {
     /// notes in them can still be withdrawn as `layer`'s.
     pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
         let layer_hash = text_hash(layer);
-        for (&(kind, loss, _, text), &n) in &other.past {
-            let at = self.past.entry((kind, loss, layer_hash, text)).or_default();
-            *at = at.saturating_add(n);
+        for (&(kind, loss, _, text_hash), &n) in &other.past {
+            self.remember_past((kind, loss, layer_hash, text_hash), n);
         }
         for (i, n) in other.notes.iter().enumerate() {
             if other.closing.get(&(n.kind, n.loss)) == Some(&i) {
@@ -209,9 +211,17 @@ impl Report {
             self.notes.push(Note { layer, kind, text, count: 1, loss });
         } else {
             let (layer, kind, loss, text) = key;
-            let past = self.past.entry(past_key(&layer, kind, loss, &text)).or_default();
-            *past = past.saturating_add(1);
+            self.remember_past(past_key(&layer, kind, loss, &text), 1);
             self.count_past_cap(kind, loss, 1);
+        }
+    }
+
+    /// Remembers `n` more of the note `key` counted past the cap, unless [`MAX_PAST`] others are
+    /// remembered already.
+    fn remember_past(&mut self, key: PastKey, n: usize) {
+        if self.past.len() < MAX_PAST || self.past.contains_key(&key) {
+            let at = self.past.entry(key).or_default();
+            *at = at.saturating_add(n);
         }
     }
 
