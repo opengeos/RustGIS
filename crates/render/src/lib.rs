@@ -1862,7 +1862,7 @@ fn path_length(path: &tiny_skia::Path) -> f32 {
 }
 
 /// `path`'s polylines shifted `d` pixels to the right of their direction (screen y down).
-fn offset_path(path: &tiny_skia::Path, d: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn offset_path(path: &tiny_skia::Path, d: f32) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     let mut run: Vec<(f32, f32)> = Vec::new();
     let mut flush = |run: &mut Vec<(f32, f32)>| {
