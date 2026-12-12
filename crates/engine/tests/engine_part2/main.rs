@@ -3189,6 +3189,18 @@ fn layout_element_shadows_from_commands() {
     assert_eq!(shadow(&s, rect), kept);
     // layout.addElement doesn't take one yet, and says so rather than dropping it.
     assert!(s.run("layout.addElement", &json!({"kind": "rectangle", "shadow": {}})).is_err());
+    // Read from a file on a kind that doesn't cast one, it goes, and that is said; a clean file
+    // says nothing.
+    let mut file = serde_json::to_value(&s.project.layouts[li]).unwrap();
+    let quiet = s.notices.len();
+    s.run("layout.import", &json!({"text": file.to_string()})).unwrap();
+    assert_eq!(s.notices.len(), quiet, "{:?}", s.notices);
+    let on_line = file["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(line)).unwrap();
+    on_line["shadow"] = json!({});
+    s.run("layout.import", &json!({"text": file.to_string()})).unwrap();
+    let said = s.notices.iter().filter(|n| n.text.contains("a shadow on an element that casts none")).count();
+    assert_eq!(said, 1, "{:?}", s.notices);
+    assert!(s.project.layouts.last().unwrap().elements.iter().all(|e| e.kind.casts_shadow() || e.shadow.is_none()));
 }
 
 /// An element's background (#2257) from commands: given when added, its keys changed one at a time

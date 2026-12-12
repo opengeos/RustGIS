@@ -11314,3 +11314,58 @@ fn a_huge_rectangles_shadow_is_worked_out_round_the_page_only() {
         _ => panic!("no shadow"),
     }
 }
+
+/// A turned rectangle's thick outline casts its shadow out to the tips of its mitred corners
+/// (#3458).
+#[test]
+fn a_turned_rectangles_mitred_corners_cast_their_shadow() {
+    use rustgis_map::layout::Shadow;
+    let black = Rgba::rgb(0, 0, 0);
+    let mut l = Layout::new("L", 100.0, 50.0);
+    let id = l.add(
+        "Turned",
+        (40.0, 15.0, 20.0, 20.0),
+        ElementKind::Rectangle { fill: black, outline: black, width: 40.0, radius: 0.0, dash: None },
+    );
+    let e = l.element_mut(id).unwrap();
+    e.rotation = 45.0;
+    e.shadow = Some(Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: black, opacity: 1.0 });
+    let k = 300.0 / 25.4;
+    let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (50.0 * k) as u32).unwrap();
+    let crate::shadow::Cast::Shadow { pixmap, x, y } = element_shadow(&l.elements[0], k, (page, k)) else { panic!("no shadow") };
+    // The right corner is half the diagonal right of the centre (50, 25) mm; the outline's half
+    // width, 20 points, reaches √2 times that past it at the miter's tip. Most of the way out there
+    // the outline still covers the axis, and so does its shadow.
+    let ppp = k / PT_PER_MM;
+    let corner = 50.0 * k + 10.0 * std::f64::consts::SQRT_2 * k;
+    let tip = 20.0 * ppp * std::f64::consts::SQRT_2;
+    let at = (corner + 0.85 * tip).round() as i32 - x;
+    let row = (25.0 * k).round() as i32 - y;
+    // (`pixel` reads on into the next row past a row's end: off the picture is no shadow.)
+    let on = |c: i32, r: i32| u32::try_from(c).ok().zip(u32::try_from(r).ok()).filter(|(c, r)| *c < pixmap.width() && *r < pixmap.height());
+    let alpha = on(at, row).and_then(|(c, r)| pixmap.pixel(c, r)).map_or(0, |p| p.alpha());
+    assert!(alpha > 200, "the shadow at {at}, {row} of a {} × {} picture: {alpha}", pixmap.width(), pixmap.height());
+}
+
+/// Without the memory to cast a rectangle's shadow, the page is drawn without it and that is said,
+/// naming the element; with it, nothing is said (#3458).
+#[test]
+fn a_rectangle_drawn_without_its_shadow_says_so() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let shadowed = shadowed_page(Some(Shadow::default()));
+    crate::approximations::take();
+    let cast = png(&shadowed);
+    assert!(crate::approximations::take().is_empty(), "a shadow drawn says nothing");
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let left = png(&shadowed);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].0, Some(rustgis_data::loss::LossCode::DroppedEffect));
+    let e = &shadowed.elements[0];
+    let named = format!("Layout {:?}, {} ({}): its drop shadow isn't drawn", shadowed.name, e.name, e.id);
+    assert!(said[0].1.starts_with(&named), "{:?}", said[0].1);
+    assert!(left.data() == png(&shadowed_page(None)).data(), "drawn as without a shadow");
+    assert!(cast.data() != left.data());
+}

@@ -1410,7 +1410,8 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     // offset moves the shadow and its blur spreads it, so all of it that falls on the page is on it.
     // No further past the page's part than that reach either: what is drawn beyond it casts
     // nothing onto it, so a large element is worked out only round the part of it that shows.
-    let reach = width.max(0.0) * ppp / 2.0 + 4.0 + (s.dx.abs().max(s.dy.abs()) + 2.0 * s.blur) * sk;
+    // The outline's half width reaches √2 times as far out at a square corner, where its miter's tip is.
+    let reach = width.max(0.0) * ppp / 2.0 * std::f64::consts::SQRT_2 + 4.0 + (s.dx.abs().max(s.dy.abs()) + 2.0 * s.blur) * sk;
     let (tx0, ty0) = ((bx0 - reach).max(px0 - reach).floor(), (by0 - reach).max(py0 - reach).floor());
     let (tx1, ty1) = ((bx1 + reach).min(px1 + reach).ceil(), (by1 + reach).min(py1 + reach).ceil());
     // Nothing of it reaches the page's part.
