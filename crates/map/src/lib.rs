@@ -2382,7 +2382,7 @@ impl Layer {
         // page drawn may not be the one read).
         if let Some(source) = self.source.as_ref().filter(|_| std::ptr::eq(dataset, &self.dataset))
             && let Some(text) = self.definition_query.as_deref().filter(|q| !rustgis_data::query::reads_series_page(q))
-            && source.read_exactly(text, &dataset.fields)
+            && source.read_exactly(&dataset.features, text, &dataset.fields)
         {
             return None;
         }
@@ -6274,6 +6274,10 @@ mod tests {
             let visible = l.visible_rows();
             assert_eq!((l.dataset.features.len(), visible.iter().filter(|v| **v).count()), (8, shown), "{applied:?}");
             assert_eq!(l.drawn_rows(1.0).iter().filter(|v| **v).count(), shown, "{applied:?}");
+            // Other rows in their place (a whole-source read, as a web share makes): filtered.
+            let mut copy = l.clone();
+            copy.dataset.features = ds.features.clone();
+            assert_eq!(copy.visible_rows().iter().filter(|v| **v).count(), 2, "{applied:?}: replaced rows");
             // Another query, not yet read: the rows read for the last one are filtered by it.
             l.definition_query = Some("week = 2".into());
             assert_eq!(l.visible_rows().iter().filter(|v| **v).count(), 2, "{applied:?}");
