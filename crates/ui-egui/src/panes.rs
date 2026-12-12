@@ -5295,7 +5295,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             });
             if *method == ClassMethod::Manual {
                 let (by, ramp) = (field.clone(), ramp.name().to_string());
-                manual_breaks(app, ui, field, breaks, *min, 12, move |app, b| {
+                manual_breaks(app, ui, field, breaks, *min, 12, OPEN_ABOVE, move |app, b| {
                     app.run("layer.symbology", json!({"type": "graduated", "field": by, "method": "manual", "breaks": b, "ramp": ramp}))
                 });
             } else {
@@ -6724,9 +6724,10 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
 
 /// Graduated Colors' or a raster Classify's bounds typed by hand: each class's upper bound as a
 /// number, a button to take a bound out, and one to split the widest class in two while there are
-/// fewer than `most` classes. A bound being dragged or typed is held here (by `key`, the field or
-/// band) and applied once by `apply_breaks`, when the drag stops or the field is left, so a drag
-/// is one undo step.
+/// fewer than `most` classes. A last bound at `open_above` or more leaves the last class open, with
+/// no field. A bound being dragged or typed is held here (by `key`, the field or band) and applied
+/// once by `apply_breaks`, when the drag stops or the field is left, so a drag is one undo step.
+#[expect(clippy::too_many_arguments, reason = "Graduated Colors and raster Classify differ in each")]
 fn manual_breaks(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -6734,11 +6735,13 @@ fn manual_breaks(
     breaks: &[f64],
     min: f64,
     most: usize,
+    open_above: f64,
     apply_breaks: impl FnOnce(&mut RustGisApp, Vec<f64>) -> Result<Value, String>,
 ) {
     // On a layer read in place the first class takes every value up to its bound and a last class
     // every value past the bound before it. That last class has no bound to type.
-    let open_top = breaks.last().is_some_and(|v| *v >= OPEN_ABOVE);
+    // A raster's open last class (a QGIS discrete style's "inf") is held at f32's largest value.
+    let open_top = breaks.last().is_some_and(|v| *v >= open_above);
     let mut b = breaks.to_vec();
     let typed = b.len().saturating_sub(usize::from(open_top));
     let lowest = if min <= OPEN_BELOW { b.first().copied().unwrap_or(0.0) } else { min };
@@ -6789,7 +6792,7 @@ fn manual_breaks(
     // An open class has no width to halve.
     let widest = (0..b.len())
         .filter_map(|i| Some((i, lower(i), *b.get(i)?)))
-        .filter(|&(_, lo, hi)| lo > OPEN_BELOW && hi < OPEN_ABOVE)
+        .filter(|&(_, lo, hi)| lo > OPEN_BELOW && hi < open_above)
         .max_by(|x, y| (x.2 - x.1).total_cmp(&(y.2 - y.1)));
     if b.len() < most
         && let Some((i, lo, hi)) = widest
@@ -8756,7 +8759,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             if manual {
                 let lo = d.bands.get(*band).map(|b| b.stats.min).filter(|v| v.is_finite()).unwrap_or(0.0);
                 let key = format!("raster band {band}");
-                manual_breaks(app, ui, &key, breaks, lo, 32, move |app, b| {
+                manual_breaks(app, ui, &key, breaks, lo, 32, f64::from(f32::MAX), move |app, b| {
                     app.run("raster.symbology", json!({"type": "classify", "method": "manual", "breaks": b, "ramp": r}))
                 });
             } else {
@@ -13331,6 +13334,17 @@ pub(crate) mod tests {
             h.run_steps(3);
             assert_eq!(classes(&h), (ClassMethod::Manual, want.to_vec()), "{band}");
         }
+        // A last bound at f32's largest value, as a QGIS discrete style's "inf" is read, leaves the
+        // last class open: no field for it, and Split the widest class halves a class with a width.
+        let open = f64::from(f32::MAX);
+        h.state_mut().run("raster.symbology", json!({"layer": id, "type": "classify", "breaks": [5, open]})).unwrap();
+        h.run_steps(3);
+        assert_eq!(classes(&h), (ClassMethod::Manual, vec![5.0, open]));
+        assert!(h.query_by_label("Class 2 up to").is_none(), "the open class has no bound to type");
+        assert!(h.query_by_label("Class 2 more than 5").is_some(), "the open class is named");
+        h.get_by_label("Split the widest class").click();
+        h.run_steps(3);
+        assert_eq!(classes(&h), (ClassMethod::Manual, vec![3.0, 5.0, open]));
     }
 
     /// A Shaded Relief's style pane sets its generalisation (#3145), in metres: a size smooths the

@@ -9407,7 +9407,6 @@ fn raster_classify_takes_manual_breaks() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["raster-classify-manual"]));
 }
 
-
 #[test]
 fn layer_invert_ramp_says_when_the_layers_own_stack_hides_the_colors() {
     // #1355: classes without a stack of their own are drawn from the layer's `line_strokes` or
