@@ -1679,10 +1679,11 @@ impl SourceLayer {
     }
 
     /// [`SourceLayer::visit_source`] for a legend's counts, which every drawing of the page reads
-    /// again: not a live service's, which a tool or an export may page through whole, and never
-    /// past the refusal of an incompatible schema.
+    /// again: not a live service's or database table's, which a tool or an export may page
+    /// through whole, and never past the refusal of an incompatible schema.
     pub fn count_source(&self) -> Option<Arc<dyn FeatureSource>> {
-        self.visit_source().filter(|h| !self.schema_refused && h.info().format != rustgis_data::source::arcgis::FORMAT)
+        let database = self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some();
+        self.visit_source().filter(|h| !self.schema_refused && !database && h.info().format != rustgis_data::source::arcgis::FORMAT)
     }
 
     /// A source that can provide all features in an extent a chunk at a time.

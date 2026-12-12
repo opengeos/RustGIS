@@ -307,6 +307,32 @@ impl Conn {
             Ok(r)
         })
     }
+
+    /// Runs `f` in a read-only transaction seeing one snapshot of the database (`REPEATABLE
+    /// READ`), for a walk that hands on rows as it reads them. A connection that dropped while
+    /// idle shows when the transaction begins, and only then is `f` run on a new one: once `f`
+    /// ran, running it again would hand on rows twice.
+    fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut lease = self.lease()?;
+        for attempt in 0..2 {
+            let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
+            let e = match client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
+                Ok(mut t) => {
+                    let r = f(&mut t)?;
+                    t.commit().map_err(|e| redacted(&self.config, err(e)))?;
+                    return Ok(r);
+                }
+                Err(e) => e,
+            };
+            if attempt == 1 || !client.is_closed() {
+                return Err(redacted(&self.config, err(e)));
+            }
+            // The closed client isn't given back; the next is taken like any other.
+            drop(lease);
+            lease = self.lease()?;
+        }
+        Err(DataError::Format("not connected".into()))
+    }
 }
 
 /// Connects, with the password taken out of any error: a server or the client may echo what it was given.
@@ -1335,6 +1361,38 @@ impl PostgisSource {
 
     /// A longitude/latitude extent in the table's coordinates; a refused box is an error,
     /// so sampling cannot discard view matches before local filtering.
+    /// The feature row `r` gives, when it is within `req`: `None` for one outside it, and for one
+    /// whose shape can't be read or placed, which is counted in `out.skipped`. Its dates that
+    /// aren't ones are counted in `out` when it is kept.
+    fn kept(&self, r: &postgres::Row, req: &Request, out: &mut Batch) -> Option<Feature> {
+        let mut unread = Vec::new();
+        let Some(mut feature) = self.feature(r, &mut unread) else {
+            out.skipped += 1;
+            return None;
+        };
+        // The index matched the request's box in the table's coordinates, which holds more
+        // than the request when they are projected. Held in its own system, a geometry is
+        // compared in the request's box there when it gives one, else placed in
+        // longitude/latitude to be compared, and kept as the table holds it.
+        if self.held != Crs::LonLat {
+            let placed = feature.geometry.take().and_then(|g| self.reproject.as_ref().and_then(|r| r.place(g, req)));
+            let Some(placed) = placed else {
+                out.skipped += 1;
+                return None;
+            };
+            if !placed.inside {
+                return None;
+            }
+            feature.geometry = Some(placed.geometry);
+        } else if let Some(geometry) = &feature.geometry
+            && !in_request(geometry, req)
+        {
+            return None;
+        }
+        super::add_unread_dates(&mut out.unread_dates, &unread);
+        Some(feature)
+    }
+
     fn lonlat_to_native(&self, e: &Extent) -> Result<Extent> {
         if let Some(r) = &self.reproject {
             return r.database_extent(e);
@@ -1952,37 +2010,81 @@ impl FeatureSource for PostgisSource {
         let step = stride(matched, limit);
         out.matched = matched;
         for r in &rows {
-            // Dates that aren't ones are counted in the rows kept.
-            let mut unread = Vec::new();
-            let Some(mut feature) = self.feature(r, &mut unread) else {
-                out.skipped += 1;
-                continue;
-            };
-            // The index matched the request's box in the table's coordinates, which holds more
-            // than the request when they are projected. Held in its own system, a geometry is
-            // compared in the request's box there when it gives one, else placed in
-            // longitude/latitude to be compared, and kept as the table holds it.
-            if self.held != Crs::LonLat {
-                let placed = feature.geometry.take().and_then(|g| self.reproject.as_ref().and_then(|r| r.place(g, req)));
-                let Some(placed) = placed else {
-                    out.skipped += 1;
-                    continue;
-                };
-                if !placed.inside {
-                    continue;
-                }
-                feature.geometry = Some(placed.geometry);
-            } else if let Some(geometry) = &feature.geometry
-                && !in_request(geometry, req)
-            {
-                continue;
+            if let Some(feature) = self.kept(r, req, &mut out) {
+                out.features.push(feature);
             }
-            super::add_unread_dates(&mut out.unread_dates, &unread);
-            out.features.push(feature);
         }
         out.complete = step <= 1 && (rows.len() as u64) >= out.matched;
         Ok(out)
     }
+
+    /// Load whole, tools and exports walk the table rather than read it at once.
+    fn visits_chunks(&self) -> bool {
+        true
+    }
+
+    /// A view keeps its sample: its walk would go on after the view moved on.
+    fn walks_views(&self) -> bool {
+        false
+    }
+
+    /// Every row a complete read gives (in `extent`, when given), in one statement and so one
+    /// snapshot, fetched [`FETCH_FIRST`] rows first and then as many as about half of `bytes`
+    /// holds, and handed on as chunks fill. A table without a key is numbered in that statement,
+    /// as a complete read numbers it. Checks Cancel before each fetch; a fetch is a step without
+    /// a check, which the statement timeout bounds. Counts the rows fetched.
+    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        let req = Request { extent, limit: usize::MAX, own: None };
+        let native = extent.map(|e| self.lonlat_to_native(&e)).transpose()?;
+        let (filter, params) = self.condition(native);
+        let params = refs(&params);
+        let cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
+        let sql = format!("SELECT {} FROM {} WHERE {filter}", cols.join(", "), self.table.sql_from());
+        let mut out = Batch { complete: true, ..Batch::default() };
+        let pg = |e| redacted(&self.conn.config, err(e));
+        self.conn.walk(|t| {
+            let portal = t.bind(sql.as_str(), &params).map_err(pg)?;
+            let mut fetch = FETCH_FIRST;
+            loop {
+                crate::progress::check()?;
+                let rows = t.query_portal(&portal, fetch).map_err(pg)?;
+                let (mut kept, mut held) = (0usize, 0usize);
+                for r in &rows {
+                    if let Some(feature) = self.kept(r, &req, &mut out) {
+                        kept += 1;
+                        held = held.saturating_add(super::chunk_memory::feature_bytes(&feature).saturating_add(size_of::<Feature>()));
+                        chunks.push(feature)?;
+                    }
+                }
+                out.matched = out.matched.saturating_add(rows.len() as u64);
+                crate::progress::step(rows.len())?;
+                if rows.len() < usize::try_from(fetch).unwrap_or(0) {
+                    break;
+                }
+                fetch = next_fetch(bytes, held, kept);
+            }
+            chunks.flush()
+        })?;
+        Ok(out)
+    }
+}
+
+/// The rows a walk ([`PostgisSource::visit_chunks`]) fetches first, before it knows their size.
+const FETCH_FIRST: i32 = 256;
+
+/// The most rows a walk fetches at once, however small they are.
+const FETCH_MOST: i32 = 16_384;
+
+/// The rows a walk fetches next: as many as about half of `bytes` holds, at the size of the
+/// `kept` features the last fetch gave (`held` bytes), the rows fetched being held beside the
+/// chunk being filled; [`FETCH_FIRST`] when it kept none.
+fn next_fetch(bytes: usize, held: usize, kept: usize) -> i32 {
+    if kept == 0 {
+        return FETCH_FIRST;
+    }
+    let each = (held / kept).max(1);
+    i32::try_from((bytes / 2) / each).unwrap_or(FETCH_MOST).clamp(1, FETCH_MOST)
 }
 
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
@@ -2191,6 +2293,74 @@ mod tests {
     /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
     /// fewer, for each kind of term sent: nulls, NaN, letters that fold past ASCII, LIKE's
     /// wildcards and a backslash. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
+    /// A walk fetches what about half its budget holds, at the size the last fetch's features
+    /// were, between one row and [`FETCH_MOST`]; [`FETCH_FIRST`] when it kept none to measure.
+    #[test]
+    fn a_walk_sizes_its_fetches_to_its_budget() {
+        assert_eq!(next_fetch(1 << 20, 0, 0), FETCH_FIRST);
+        assert_eq!(next_fetch(1 << 20, 256 * 1024, 256), 512);
+        assert_eq!(next_fetch(1 << 30, 256, 256), FETCH_MOST);
+        assert_eq!(next_fetch(100, 1 << 20, 1), 1);
+    }
+
+    /// A walk of a table or a view without a key hands on every row a complete read gives, with
+    /// the same ids, in chunks within its budget; by area, those in the area; and loads the
+    /// table whole.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_walks_a_table_in_chunks() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("rustgis_walk_{}", std::process::id());
+        let setup = format!(
+            "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}; \
+             CREATE TABLE {name} (id integer PRIMARY KEY, label text, geom geometry(Point, 4326)); \
+             INSERT INTO {name} SELECT i, repeat('x', i % 50), ST_SetSRID(ST_MakePoint(i % 100, i / 100), 4326) \
+             FROM generate_series(1, 5000) i; \
+             CREATE VIEW {name}_v AS SELECT label, geom FROM {name};"
+        );
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                // A failed drop leaves a table behind, which the next run drops first.
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP VIEW IF EXISTS {0}_v; DROP TABLE IF EXISTS {0}", self.1)));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        for relation in [name.clone(), format!("{name}_v")] {
+            let table = find_table(&conn, &relation).unwrap_or_else(|e| panic!("{e}"));
+            let src = PostgisSource::open(conn.clone(), table, None, None).unwrap_or_else(|e| panic!("{e}"));
+            let mut whole: Vec<u64> = src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.iter().map(|f| f.id).collect();
+            whole.sort_unstable();
+            assert_eq!(whole.len(), 5000, "{relation}");
+            let (mut ids, mut chunks) = (Vec::new(), 0);
+            let batch = src
+                .visit_chunks(None, 64 * 1024, &mut |chunk| {
+                    chunks += 1;
+                    ids.extend(chunk.iter().map(|f| f.id));
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(chunks > 1, "{relation}: {chunks} chunks");
+            assert_eq!((batch.matched, batch.skipped, batch.complete), (5000, 0, true), "{relation}");
+            ids.sort_unstable();
+            assert_eq!(ids, whole, "{relation}");
+            // Rows 1–2,499 lie below y = 25.
+            let mut below = 0;
+            src.visit_chunks(Some(Extent::new(-0.5, -0.5, 99.5, 24.5)), 64 * 1024, &mut |chunk| {
+                below += chunk.len();
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(below, 2499, "{relation}");
+            let (ds, _) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(ds.features.len(), 5000, "{relation}");
+        }
+    }
+
     #[test]
     #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
     fn postgis_live_definition_query() {
