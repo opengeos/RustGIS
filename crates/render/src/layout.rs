@@ -1390,6 +1390,10 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     let ElementKind::Rectangle { fill, outline, width, radius, dash } = &e.kind else { return Cast::Nothing };
     let ppp = sk / PT_PER_MM;
     let s = shadow.drawn();
+    // Unseen, it casts nothing, however large its picture would be.
+    if s.opacity <= 0.0 || s.color.0[3] == 0 {
+        return Cast::Nothing;
+    }
     // The element's box and the page's part, in `sk` pixels from the page's corner.
     let (ex, ey, ew, eh) = (e.x * sk, e.y * sk, (e.w * sk).max(1.0), (e.h * sk).max(1.0));
     let to_sk = sk / k;
@@ -1420,6 +1424,11 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     }
     let (tw, th) = (tx1 - tx0, ty1 - ty0);
     if !(tw.is_finite() && th.is_finite() && tw <= f64::from(u32::MAX) && th <= f64::from(u32::MAX)) {
+        return Cast::NoMemory;
+    }
+    // The picture, and the grid about as large worked out from it, must fit what memory allows:
+    // checked before the picture is made.
+    if (tw as usize).saturating_mul(th as usize) > crate::shadow::picture_limit() {
         return Cast::NoMemory;
     }
     let Some(picture) = crate::shadow::try_pixmap(tw as u32, th as u32) else { return Cast::NoMemory };

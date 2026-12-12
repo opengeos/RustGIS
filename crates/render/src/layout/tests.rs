@@ -11347,38 +11347,84 @@ fn a_turned_rectangles_mitred_corners_cast_their_shadow() {
     assert!(alpha > 200, "the shadow at {at}, {row} of a {} × {} picture: {alpha}", pixmap.width(), pixmap.height());
 }
 
-/// Without the memory to cast rectangles' shadows, the page is drawn without them and that is
-/// said once, counting and naming the elements; with it, nothing is said (#3458).
-#[test]
-fn a_rectangle_drawn_without_its_shadow_says_so() {
-    use rustgis_map::layout::Shadow;
-    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
-    // Two rectangles on the page, one under the other.
-    let two = |shadow: Option<Shadow>| {
-        let mut l = shadowed_page(shadow);
-        l.elements[0].h = 12.0;
-        let mut second = l.elements[0].clone();
-        second.id = l.elements.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-        second.name = "Banner".to_string();
-        second.y += 18.0;
-        l.elements.push(second);
-        l
-    };
-    let shadowed = two(Some(Shadow::default()));
-    crate::approximations::take();
-    let cast = png(&shadowed);
-    assert!(crate::approximations::take().is_empty(), "a shadow drawn says nothing");
-    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
-    let left = png(&shadowed);
-    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+/// Two rectangles on [`shadowed_page`], one under the other, each with `shadow`.
+fn two_cards(shadow: Option<rustgis_map::layout::Shadow>) -> Layout {
+    let mut l = shadowed_page(shadow);
+    l.elements[0].h = 12.0;
+    let mut second = l.elements[0].clone();
+    second.id = l.elements.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    second.name = "Banner".to_string();
+    second.y += 18.0;
+    l.elements.push(second);
+    l
+}
+
+/// What a render of [`two_cards`] said when their shadows were left out: one dropped effect,
+/// counting and naming both.
+fn says_both_shadows_left_out(l: &Layout) {
     let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0].0, Some(rustgis_data::loss::LossCode::DroppedEffect));
     assert!(said[0].1.starts_with("the drop shadows of 2 layout element(s) aren't drawn"), "{:?}", said[0].1);
-    for e in &shadowed.elements {
-        let named = format!("layout {:?}, {} ({})", shadowed.name, e.name, e.id);
+    for e in &l.elements {
+        let named = format!("layout {:?}, {} ({})", l.name, e.name, e.id);
         assert!(said[0].1.contains(&named), "{named} in {:?}", said[0].1);
     }
-    assert!(left.data() == png(&two(None)).data(), "drawn as without a shadow");
+}
+
+/// Without the memory to cast rectangles' shadows, the page is drawn without them and that is
+/// said once, counting and naming the elements, in a PNG and in an SVG; with it, nothing is said
+/// (#3458).
+#[test]
+fn a_rectangle_drawn_without_its_shadow_says_so() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let svg = |l: &Layout| crate::svg::layout_svg(l, &mut [], 96.0, &PageInfo::default()).map(|(s, _)| s);
+    let shadowed = two_cards(Some(Shadow::default()));
+    crate::approximations::take();
+    let cast = png(&shadowed);
+    assert!(crate::approximations::take().is_empty(), "a shadow drawn says nothing");
+    let cast_svg = svg(&shadowed).unwrap();
+    assert!(crate::approximations::take().is_empty(), "a shadow written says nothing");
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let left = png(&shadowed);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    says_both_shadows_left_out(&shadowed);
+    assert!(left.data() == png(&two_cards(None)).data(), "drawn as without a shadow");
     assert!(cast.data() != left.data());
+    // The SVG says it as the PNG does, and holds no picture of a shadow.
+    crate::shadow::GRID_LIMIT.with(|l| l.set(Some(1)));
+    let left_svg = svg(&shadowed);
+    crate::shadow::GRID_LIMIT.with(|l| l.set(None));
+    let left_svg = left_svg.unwrap();
+    says_both_shadows_left_out(&shadowed);
+    assert_eq!(cast_svg.matches("<image").count(), 2, "a picture for each shadow written");
+    assert_eq!(left_svg.matches("<image").count(), 0, "{left_svg}");
+}
+
+/// A shadow whose picture to cast from would be past what memory allows, with a grid about as large
+/// worked out from it, is left out before the picture is made, and that is said (#3458).
+#[test]
+fn a_shadow_whose_picture_is_past_memory_is_left_out_before_it_is_made() {
+    use rustgis_map::layout::Shadow;
+    let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let shadowed = two_cards(Some(Shadow::default()));
+    crate::approximations::take();
+    crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+    let left = png(&shadowed);
+    crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+    says_both_shadows_left_out(&shadowed);
+    assert!(left.data() == png(&two_cards(None)).data(), "drawn as without a shadow");
+    // Within it, drawn.
+    let cast = png(&shadowed);
+    assert!(crate::approximations::take().is_empty());
+    assert!(cast.data() != left.data());
+    // An unseen shadow, at no opacity or in a clear colour, is no loss past it either.
+    for unseen in [Shadow { opacity: 0.0, ..Shadow::default() }, Shadow { color: Rgba::new(0, 0, 0, 0), ..Shadow::default() }] {
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(Some(1)));
+        let drawn = png(&two_cards(Some(unseen)));
+        crate::shadow::PICTURE_LIMIT.with(|l| l.set(None));
+        assert!(crate::approximations::take().is_empty(), "{unseen:?}");
+        assert!(drawn.data() == png(&two_cards(None)).data(), "{unseen:?}");
+    }
 }
