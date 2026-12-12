@@ -2092,13 +2092,17 @@ const FETCH_MOST: i32 = 16_384;
 
 /// The rows a walk fetches next: as many as about half of `bytes` holds, at the size the server
 /// sent the last fetch's `rows` in (`fetched` bytes), kept or not, the rows fetched being held
-/// beside the chunk being filled; [`FETCH_FIRST`] after a fetch of none.
+/// beside the chunk being filled; [`FETCH_FIRST`] after a fetch of none. It is at most twice the
+/// last fetch's rows, so rows larger than those before are seen in a fetch at most twice as long
+/// before the next is sized from them. A fetch can't be bounded in bytes before it is read: the
+/// server sends whole rows.
 fn next_fetch(bytes: usize, fetched: usize, rows: usize) -> i32 {
     if rows == 0 {
         return FETCH_FIRST;
     }
     let each = (fetched / rows).max(1);
-    i32::try_from((bytes / 2) / each).unwrap_or(FETCH_MOST).clamp(1, FETCH_MOST)
+    let most = i32::try_from(rows.saturating_mul(2)).unwrap_or(FETCH_MOST).min(FETCH_MOST);
+    i32::try_from((bytes / 2) / each).unwrap_or(FETCH_MOST).clamp(1, most)
 }
 
 /// The bytes the server sent a row's values in.
@@ -2328,12 +2332,17 @@ mod tests {
     }
 
     /// A walk fetches what about half its budget holds, at the size the server sent the last
-    /// fetch's rows in, between one row and [`FETCH_MOST`]; [`FETCH_FIRST`] after a fetch of none.
+    /// fetch's rows in, between one row and twice the last fetch's rows or [`FETCH_MOST`];
+    /// [`FETCH_FIRST`] after a fetch of none.
     #[test]
     fn a_walk_sizes_its_fetches_to_its_budget() {
         assert_eq!(next_fetch(1 << 20, 0, 0), FETCH_FIRST);
         assert_eq!(next_fetch(1 << 20, 256 * 1024, 256), 512);
-        assert_eq!(next_fetch(1 << 30, 256, 256), FETCH_MOST);
+        assert_eq!(next_fetch(1 << 30, 256, 256), 512);
+        assert_eq!(next_fetch(1 << 30, 16_384, 16_384), FETCH_MOST);
+        // Small rows first grow the fetches by doubling, so larger rows after them are seen in
+        // a fetch at most twice as long: a first row of 100 bytes, then two rows.
+        assert_eq!(next_fetch(64 << 10, 100, 1), 2);
         // Rows of large boundaries, 4 MB each, past half the budget: one at a time.
         assert_eq!(next_fetch(1 << 20, 16 * (4 << 20), 16), 1);
         // A fetch that kept none (every row outside the box) still sizes from its rows.
