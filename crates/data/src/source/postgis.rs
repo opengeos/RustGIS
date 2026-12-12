@@ -490,6 +490,12 @@ fn live() -> &'static Mutex<Vec<Live>> {
     L.get_or_init(Default::default)
 }
 
+/// How many clients a server's reads share: the most of its tables read at once that don't wait
+/// for one.
+pub fn read_clients() -> usize {
+    Pool::<PgClient>::read_size()
+}
+
 /// Connects to a database (`dsn`: a libpq connection string or `postgresql://` address, as
 /// [`super::duckdb::Database::Postgres`] holds it, without its password), or shares a connection
 /// already open to it.

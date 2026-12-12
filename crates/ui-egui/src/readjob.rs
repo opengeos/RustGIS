@@ -1211,6 +1211,21 @@ mod tests {
         assert!(app.reads.job.is_none());
     }
 
+    /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
+    /// on the frame; other databases are added where the command runs.
+    #[test]
+    fn a_postgis_database_is_added_off_the_frame() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        // Nothing listens on port 1: the read fails, after the command has returned.
+        app.run("layer.addDatabase", json!({"database": "postgresql://u@127.0.0.1:1/gis"})).unwrap();
+        assert!(app.reads.job.is_some(), "read on a thread of its own");
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty());
+        assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
+        assert!(app.reads.job.is_none());
+    }
+
     #[test]
     fn a_read_without_a_name_is_called_by_its_own_command() {
         assert_eq!(called("model.run", "Flood"), "Flood");

@@ -4735,6 +4735,13 @@ fn database_key(p: &Value) -> String {
 /// at after connecting, after listing and between tables; connecting (its timeout, 10 seconds
 /// unless the connection says) and listing (one statement, within the statement timeout) are
 /// single steps without a check.
+/// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
+/// connected to and its tables probed there ([`add_database_ahead`]), others where it runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reads_database_ahead(p: &Value) -> bool {
+    matches!(database_param(p), Some(rustgis_data::source::duckdb::Database::Postgres(_)))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     use rustgis_data::source::duckdb::Database;
@@ -5267,12 +5274,6 @@ struct Probed {
     families: rustgis_data::Result<Vec<(rustgis_data::source::Family, rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>)>>,
 }
 
-/// How many tables of a PostGIS database are probed at once: as many as its pool of clients
-/// holds. A MySQL or SQL Server connection runs one statement at a time, so its tables are
-/// probed one after another.
-#[cfg(not(target_arch = "wasm32"))]
-const PROBES_AT_ONCE: usize = 4;
-
 /// Probes `tables` on a few threads at once, in their order. Cancel stops it between tables; a
 /// probe already asked of the server runs until the server answers or its statement times out.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5317,7 +5318,9 @@ fn probe_live(live: &LiveDb, tables: Vec<LiveTable>, crs: Option<&str>) -> rustg
     let mut done = Ok(());
     std::thread::scope(|scope| {
         // A thread the system refuses costs speed: this one probes too.
-        let at_once = if matches!(live, LiveDb::Postgis(_)) { PROBES_AT_ONCE } else { 1 };
+        // As many PostGIS tables at once as the server's pool of clients holds. A MySQL or SQL
+        // Server connection runs one statement at a time, so its tables go one after another.
+        let at_once = if matches!(live, LiveDb::Postgis(_)) { rustgis_data::source::postgis::read_clients() } else { 1 };
         let helpers: Vec<_> = (1..at_once.min(rustgis_data::threads::for_items(n)))
             .filter_map(|_| std::thread::Builder::new().name("rustgis-database-probe".into()).spawn_scoped(scope, helper).ok())
             .collect();
