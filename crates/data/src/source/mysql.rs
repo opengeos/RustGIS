@@ -195,6 +195,17 @@ impl Server {
         }
     }
 
+    /// A `SELECT` the server lets run however long it takes, its session's timeout lifted for it
+    /// alone: MariaDB's none, MySQL's longest (its hint of none keeps the session's).
+    fn untimed(self, select: &str) -> String {
+        if self.mariadb {
+            format!("SET STATEMENT max_statement_time = 0 FOR {select}")
+        } else {
+            let rest = select.strip_prefix("SELECT ").unwrap_or(select);
+            format!("SELECT /*+ MAX_EXECUTION_TIME({}) */ {rest}", u32::MAX)
+        }
+    }
+
     /// Whether an error is a statement timing out.
     fn timed_out(e: &mysql::Error) -> bool {
         // MySQL's ER_QUERY_TIMEOUT, MariaDB's ER_STATEMENT_TIMEOUT.
@@ -302,6 +313,60 @@ impl Conn {
             }
         }
         Err(DataError::Format("not connected".into()))
+    }
+}
+
+impl Conn {
+    /// Runs `f` once on the client, for a walk that hands on rows as it reads them and so can't
+    /// run again: a connection that dropped while idle is found by a ping first and opened again.
+    /// It holds the connection's one client throughout, so reads of the server's other layers
+    /// wait for it. A client that fails is let go, the next statement connecting again.
+    fn walk<T>(&self, f: impl FnOnce(&mut mysql::Conn) -> Result<T>) -> Result<T> {
+        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_mut().is_some_and(|c| c.ping().is_err()) {
+            *guard = None;
+        }
+        if guard.is_none() {
+            let ((client, _), plain) = open_client(&self.reconnect_cfg(), self.password.as_deref())?;
+            if plain && !self.is_plain() {
+                return Err(DataError::Format(
+                    "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
+                ));
+            }
+            *guard = Some(client);
+        }
+        let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+        let r = f(client).map_err(|e| e.redact_secret(self.password.as_deref().unwrap_or("")));
+        if r.is_err() {
+            *guard = None;
+        }
+        r
+    }
+
+    /// Stops the statement connection `id` is running (`KILL QUERY`, which a connection's own
+    /// user may run), from a connection of its own, opened for it and closed after, on a thread
+    /// of its own: the walk meanwhile lets go of its result, which reads to its end until the
+    /// statement stops. A kill that fails leaves that result to read to its end.
+    fn kill_query(&self, id: u32) {
+        let (cfg, password) = (self.reconnect_cfg(), self.password.clone());
+        let kill = move || {
+            if let Ok(((mut c, _), _)) = open_client(&cfg, password.as_deref()) {
+                let _ = c.query_drop(format!("KILL QUERY {id}"));
+            }
+        };
+        let kill = std::sync::Arc::new(std::sync::Mutex::new(Some(kill)));
+        let theirs = kill.clone();
+        let run = move || {
+            if let Some(k) = theirs.lock().ok().and_then(|mut k| k.take()) {
+                k();
+            }
+        };
+        // Without a thread, the kill runs here, before the result is let go.
+        if std::thread::Builder::new().name("rustgis-mysql-kill".into()).spawn(run).is_err()
+            && let Some(k) = kill.lock().ok().and_then(|mut k| k.take())
+        {
+            k();
+        }
     }
 }
 
@@ -1114,22 +1179,48 @@ impl MysqlSource {
         let step = stride(matched, limit);
         out.matched = matched;
         for r in &rows {
-            // Dates that aren't ones are counted in the rows kept.
-            let mut unread = Vec::new();
-            let Some((f, lonlat)) = self.row_feature(r, &mut unread) else {
-                out.skipped += 1;
-                continue;
-            };
-            // The index matched the request's box in the table's coordinates, which holds more
-            // than the request when they are projected: placed in longitude/latitude to compare.
-            if !Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
-                continue;
+            if let Some(f) = self.kept(r, req, &mut out) {
+                out.features.push(f);
             }
-            super::add_unread_dates(&mut out.unread_dates, &unread);
-            out.features.push(f);
         }
         out.complete = step <= 1 && (rows.len() as u64) >= out.matched;
         Ok(out)
+    }
+
+    /// The feature row `r` gives, when it is within `req`: `None` for one outside it, and for one
+    /// RustGIS can't read, which is counted in `out.skipped`. Its dates that aren't ones are
+    /// counted in `out` when it is kept.
+    fn kept(&self, r: &mysql::Row, req: &Request, out: &mut Batch) -> Option<Feature> {
+        let mut unread = Vec::new();
+        let Some((f, lonlat)) = self.row_feature(r, &mut unread) else {
+            out.skipped += 1;
+            return None;
+        };
+        // The index matched the request's box in the table's coordinates, which holds more
+        // than the request when they are projected: placed in longitude/latitude to compare.
+        if !Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
+            return None;
+        }
+        super::add_unread_dates(&mut out.unread_dates, &unread);
+        Some(f)
+    }
+
+    /// The statement a walk reads: every row matching `filter`, numbered as a complete read
+    /// numbers them for a table without a key, the session's timeout lifted for it alone.
+    fn walk_sql(&self, filter: &str) -> String {
+        let from = self.table.sql_from();
+        let cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
+        let sql = if self.numbered {
+            format!(
+                "SELECT {} FROM (SELECT {}, ROW_NUMBER() OVER ({}) AS `rustgis rn` FROM {from} t WHERE {filter}) s",
+                cols.join(", "),
+                self.numbered_cols,
+                self.order,
+            )
+        } else {
+            format!("SELECT {} FROM {from} WHERE {filter}", cols.join(", "))
+        };
+        self.conn.server.untimed(&sql)
     }
 }
 
@@ -1159,6 +1250,64 @@ impl FeatureSource for MysqlSource {
 
     fn read(&self, req: &Request) -> Result<Batch> {
         self.read_within(req, None)
+    }
+
+    /// Load whole, tools and exports walk the table rather than read it at once.
+    fn visits_chunks(&self) -> bool {
+        true
+    }
+
+    /// A view keeps its sample: its walk would go on after the view moved on.
+    fn walks_views(&self) -> bool {
+        false
+    }
+
+    /// Every row a complete read gives (in `extent`, when given) in one statement, streamed from
+    /// the server a row at a time and handed on as chunks fill, with the ids a complete read
+    /// gives (a table without a key is numbered in that statement). The session's statement
+    /// timeout is lifted for it. Counts rows and checks Cancel as each arrives; on Cancel, or a
+    /// visit that fails, the statement is stopped on the server ([`Conn::kill_query`]) before its
+    /// result is let go. It holds the connection's one client throughout ([`Conn::walk`]). A
+    /// server that waits for RustGIS longer than its `net_write_timeout` (a visit that stalls),
+    /// or that sends nothing for the client's read timeout (150 seconds, as a large table
+    /// without a key or a view is numbered before its first row), ends the walk with an error,
+    /// never with rows left out.
+    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        let req = Request { extent, limit: usize::MAX, own: None };
+        let mut out = Batch { complete: true, ..Batch::default() };
+        // A geographic table has nothing past ±180°/±90°.
+        if self.reproject.is_lonlat()
+            && let Some(e) = extent
+            && !e.intersects(&Extent::new(-180.0, -90.0, 180.0, 90.0))
+        {
+            return Ok(out);
+        }
+        let window = native_window(&req, self.info.extent, &self.reproject)?;
+        let sql = self.walk_sql(&self.filter(window.as_deref()));
+        self.conn.walk(|c| {
+            let id = c.connection_id();
+            let mut result = c.query_iter(sql.as_str()).map_err(err)?;
+            if let Some(set) = result.iter() {
+                // The rows left are read to their end as `set` is let go, so the statement is
+                // stopped before then.
+                for row in set {
+                    let visited = row.map_err(err).and_then(|row| {
+                        out.matched += 1;
+                        if let Some(f) = self.kept(&row, &req, &mut out) {
+                            chunks.push(f)?;
+                        }
+                        crate::progress::step(1)
+                    });
+                    if let Err(e) = visited {
+                        self.conn.kill_query(id);
+                        return Err(e);
+                    }
+                }
+            }
+            chunks.flush()
+        })?;
+        Ok(out)
     }
 }
 
@@ -1429,6 +1578,110 @@ mod tests {
         let point = box_text(&Extent::new(5.0, 5.0, 5.0, 5.0), false).unwrap_or_default();
         assert!(point.starts_with("POLYGON((5 5, 5.000000001 5,"), "{point}");
         assert_eq!(box_text(&Extent::new(0.0, 0.0, f64::INFINITY, 1.0), false), None);
+    }
+
+    /// A walk hands on every row a complete read gives, with the same ids, for a table with a key
+    /// and a view without one, in chunks; by area, those in the area; and loads the table whole.
+    /// Cancelled partway through a large result, it stops the statement on the server rather
+    /// than reading the rest, and the connection reads on. `RUSTGIS_TEST_MYSQL` must allow
+    /// creating a table.
+    #[test]
+    #[ignore = "needs a live MySQL or MariaDB database with table creation rights in RUSTGIS_TEST_MYSQL"]
+    fn mysql_live_walks_a_table_in_chunks() {
+        let Ok(given) = std::env::var("RUSTGIS_TEST_MYSQL") else { return };
+        let super::super::duckdb::Database::Mysql(address) = super::super::duckdb::Database::parse(&given) else {
+            panic!("not a connection")
+        };
+        // The address as given, with its password, for the tables made here.
+        let opts = mysql::Opts::from_url(&given).unwrap_or_else(|e| panic!("{e}"));
+        let mut writer = mysql::Conn::new(opts).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("rustgis_walk_{}", std::process::id());
+        let digits = (0..10).map(|d| format!("SELECT {d} AS d")).collect::<Vec<_>>().join(" UNION ALL ");
+        let digits = format!("({digits})");
+        for sql in [
+            format!("DROP VIEW IF EXISTS {name}_v"),
+            format!("DROP TABLE IF EXISTS {name}, {name}_big"),
+            // No SRID: read as longitude/latitude, x first, on either server (latitudes 0–49.5).
+            format!("CREATE TABLE {name} (id INT PRIMARY KEY, label VARCHAR(60), geom POINT NOT NULL)"),
+            format!(
+                "INSERT INTO {name} SELECT i, REPEAT('x', i % 50), POINT(FLOOR(i / 100), (i % 100) / 2) FROM \
+                 (SELECT a.d * 1000 + b.d * 100 + c.d * 10 + e.d + 1 AS i FROM {digits} a, {digits} b, {digits} c, {digits} e) n \
+                 WHERE i <= 5000"
+            ),
+            format!("CREATE VIEW {name}_v AS SELECT label, geom FROM {name}"),
+            // Two million rows with a key, sent as they are read, for a walk cancelled partway.
+            format!("CREATE TABLE {name}_big (id INT PRIMARY KEY, label VARCHAR(60), geom POINT NOT NULL)"),
+            format!("INSERT INTO {name}_big SELECT (b.id - 1) * 5000 + a.id, a.label, a.geom FROM {name} a JOIN {name} b ON b.id <= 400"),
+        ] {
+            writer.query_drop(sql).unwrap_or_else(|e| panic!("{e}"));
+        }
+        struct Dropped(mysql::Conn, String);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                // A failed drop leaves the tables behind, which the next run drops first.
+                let _ = self.0.query_drop(format!("DROP VIEW IF EXISTS {}_v", self.1));
+                let _ = self.0.query_drop(format!("DROP TABLE IF EXISTS {0}, {0}_big", self.1));
+            }
+        }
+        let _dropped = Dropped(writer, name.clone());
+        let conn = connect(&address, true).unwrap_or_else(|e| panic!("{e}"));
+        let open = |relation: &str| {
+            let table = find_table(&conn, relation).unwrap_or_else(|e| panic!("{e}"));
+            MysqlSource::open(conn.clone(), table, None, None).unwrap_or_else(|e| panic!("{e}"))
+        };
+        for relation in [name.clone(), format!("{name}_v")] {
+            let src = open(&relation);
+            let whole = src.read(&Request { extent: None, limit: 250_000, own: None }).unwrap_or_else(|e| panic!("{e}"));
+            assert!(whole.complete, "{relation}");
+            let mut expected: Vec<u64> = whole.features.iter().map(|f| f.id).collect();
+            expected.sort_unstable();
+            assert_eq!(expected.len(), 5000, "{relation}");
+            let (mut ids, mut chunks) = (Vec::new(), 0);
+            let batch = src
+                .visit_chunks(None, 64 * 1024, &mut |chunk| {
+                    chunks += 1;
+                    ids.extend(chunk.iter().map(|f| f.id));
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(chunks > 1, "{relation}: {chunks} chunks");
+            assert_eq!((batch.matched, batch.skipped, batch.complete), (5000, 0, true), "{relation}");
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{relation}");
+            // Rows 1–2,499 lie west of x = 25.
+            let mut west = 0;
+            src.visit_chunks(Some(Extent::new(-0.5, -0.5, 24.5, 50.0)), 64 * 1024, &mut |chunk| {
+                west += chunk.len();
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(west, 2499, "{relation}");
+            let (ds, _) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(ds.features.len(), 5000, "{relation}");
+        }
+        // The large table walked whole, then cancelled after its first rows: the statement is
+        // stopped on the server, so the cancelled walk ends long before a whole one would.
+        let big = open(&format!("{name}_big"));
+        let started = std::time::Instant::now();
+        let mut rows = 0;
+        big.visit_chunks(None, 1 << 20, &mut |chunk| {
+            rows += chunk.len();
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        let whole = started.elapsed();
+        assert_eq!(rows, 2_000_000);
+        let probe = Arc::new(crate::progress::tests::Counted { after: Some(1000), ..Default::default() });
+        let started = std::time::Instant::now();
+        let cancelled = {
+            let _progress = crate::progress::install(Some(probe));
+            big.visit_chunks(None, 1 << 20, &mut |_| Ok(()))
+        };
+        let stopped = started.elapsed();
+        assert!(matches!(cancelled, Err(DataError::Cancelled)), "{cancelled:?}");
+        assert!(stopped * 4 < whole, "cancelled in {stopped:?}, whole in {whole:?}");
+        // The connection reads on.
+        assert_eq!(open(&name).read(&Request { extent: None, limit: 250_000, own: None }).map(|b| b.features.len()).ok(), Some(5000));
     }
 
     /// Reads every table of a live database: `RUSTGIS_TEST_MYSQL="mysql://user:password@host/db"
