@@ -8031,13 +8031,12 @@ mod tests {
         let none = egui::Modifiers::NONE;
         let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, escape: bool| {
             // A press while a frame still settles on the worker for an older revision is dropped,
-            // as it is for a user, so a slow runner waits for the map to finish drawing first.
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while h.state().map.drawing() {
-                assert!(std::time::Instant::now() < end, "the map never finished drawing");
-                std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: a settling frame drops a label grab
+            // as it is for a user, so a slow runner waits for that frame to land first.
+            if h.state().map.tilt_settle.busy() {
+                h.state_mut().map.tilt_settle.wait_for_result().expect("settling frame");
                 h.step();
             }
+            assert!(!h.state().map.tilt_settle.busy(), "no frame settles at the grab");
             let at = grab(h);
             selection_pointer(h, at, None, none);
             selection_pointer(h, at, Some(true), none);
