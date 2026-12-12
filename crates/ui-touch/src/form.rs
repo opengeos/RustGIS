@@ -122,10 +122,46 @@ pub(crate) fn contingent(layer: &Layer, field: &str, values: &BTreeMap<String, S
     left
 }
 
-/// Today's date, in UTC: the phone's own time zone isn't asked for.
+/// Today's date on the phone's clock, in its own time zone (#4333): the day its calendar shows,
+/// a day either side of UTC's for part of each day away from UTC. In the browser, the browser's.
 pub(crate) fn today() -> Option<Date> {
-    let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).ok()?.as_secs();
-    Date::from_days(i64::try_from(secs / 86_400).ok()?)
+    day_on(rustgis_ui_egui::rustgis_engine::map::graphics::local_now())
+}
+
+/// The day of `wall`, seconds since 1970 as a clock reads them.
+fn day_on(wall: u64) -> Option<Date> {
+    Date::from_days(i64::try_from(wall / 86_400).ok()?)
+}
+
+/// Today, for a field of type `ty` holding `text`, as the calendar's **Today** and its ring take
+/// it: the phone's date ([`today`]), except beside a date and time written with a zone (a `Z`
+/// time, as **Now** writes). **Today** keeps such a field's time (see [`with_day`]), in its zone,
+/// so it takes the date that puts that time on the phone's date: on the 10th at 22:00 at
+/// UTC−03:00, 01:00 UTC takes the 11th (22:00 on the 10th there), and 15:00 UTC the 10th. A time
+/// in the hour a daylight-saving change skips is on no such date; it takes the one next to it.
+pub(crate) fn today_for(text: &str, ty: FieldType) -> Option<Date> {
+    let utc = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).ok()?.as_secs();
+    day_for(text, ty, utc, rustgis_ui_egui::rustgis_engine::map::graphics::local_now())
+}
+
+/// [`today_for`] at the moment `utc`, which the phone's clock reads as `local` (both seconds since
+/// 1970).
+fn day_for(text: &str, ty: FieldType, utc: u64, local: u64) -> Option<Date> {
+    let today = day_on(local)?;
+    let Some((time, offset)) = DateTime::parse(text.trim())
+        .filter(|_| ty == FieldType::DateTime)
+        .and_then(|t| Some((t.micros().div_euclid(1_000_000), i64::from(t.offset()?) * 60)))
+    else {
+        // A date, or a time without a zone: the phone's date is the date it is written with.
+        return Some(today);
+    };
+    // The time of day the text keeps, in its zone, and the phone's offset from UTC (seconds), to
+    // the minute zones keep: the clock read twice can be a second apart.
+    let kept = (time + offset).rem_euclid(86_400);
+    let phone = (i64::try_from(local).ok()? - i64::try_from(utc).ok()? + 30).div_euclid(60) * 60;
+    // On a date D, the kept time is the moment D + kept − offset, which the phone reads on day
+    // D + (kept − offset + phone) / 86 400 (rounded down): D is today less those days.
+    Date::from_days(i64::from(today.days()) - (kept - offset + phone).div_euclid(86_400))
 }
 
 /// This moment, in UTC (`…Z`), to the second, as a date and time field takes it.
@@ -174,6 +210,8 @@ pub(crate) fn calendar(ui: &mut Ui, t: &Tokens, month: &mut Month, text: &mut St
     // A finger's height; the width is what seven columns leave (about 42 points on a narrow phone).
     let height = super::TARGET;
     let mut picked = false;
+    // Today, for the Today button and the ring around its day: one day for both.
+    let now = today_for(text, ty);
     ui.horizontal(|ui| {
         if ui.add(egui::Button::new(RichText::new("‹").size(20.0)).min_size(Vec2::new(super::TARGET, height))).clicked() {
             *month = step(*month, -1);
@@ -184,7 +222,7 @@ pub(crate) fn calendar(ui: &mut Ui, t: &Tokens, month: &mut Month, text: &mut St
         if ui.add(egui::Button::new(RichText::new("›").size(20.0)).min_size(Vec2::new(super::TARGET, height))).clicked() {
             *month = step(*month, 1);
         }
-        if let Some(day) = today()
+        if let Some(day) = now
             && ui.add(egui::Button::new(RichText::new(tl!("Today")).size(13.0)).min_size(Vec2::new(super::TARGET, height))).clicked()
         {
             *text = with_day(text, day, ty);
@@ -203,7 +241,6 @@ pub(crate) fn calendar(ui: &mut Ui, t: &Tokens, month: &mut Month, text: &mut St
     // 1970-01-01 was a Thursday: Monday is 0.
     let lead = (i64::from(first.days()) + 3).rem_euclid(7);
     let chosen = day_of(text);
-    let now = today();
     let mut day = 1 - lead;
     for _ in 0..6 {
         ui.horizontal(|ui| {
@@ -341,6 +378,98 @@ mod tests {
     }
 
     #[test]
+    fn today_is_the_day_on_the_phones_clock() {
+        // #4333: a moment, as clocks away from UTC read it, is a day either side of UTC's day.
+        use rustgis_ui_egui::rustgis_engine::map::graphics::{local_now, wall_clock};
+        let at = |y, m, d, hour: u64| u64::try_from(Date::from_ymd(y, m, d).unwrap().days()).unwrap() * 86_400 + hour * 3600;
+        let (h, day) = (3600, |y, m, d| Date::from_ymd(y, m, d));
+        // 01:00 UTC on the 11th is still the 10th at UTC−03:00 (22:00); 20:30 UTC on the 9th is
+        // already the 10th in Tokyo (05:30).
+        assert_eq!(day_on(wall_clock(at(2026, 12, 11, 1), 0)), day(2026, 12, 11));
+        assert_eq!(day_on(wall_clock(at(2026, 12, 11, 1), -3 * h)), day(2026, 12, 10));
+        assert_eq!(day_on(wall_clock(at(2026, 12, 9, 20) + 1800, 9 * h)), day(2026, 12, 10));
+        // The first and last second of a day are that day.
+        assert_eq!(day_on(at(2026, 12, 10, 0)), day(2026, 12, 10));
+        assert_eq!(day_on(at(2026, 12, 11, 0) - 1), day(2026, 12, 10));
+        // Today, for the Today button, the ring and the month the calendar opens on, is the
+        // computer's clock's day: between the clock read before and after.
+        let before = day_on(local_now());
+        let now = today();
+        let after = day_on(local_now());
+        assert!(now.is_some() && (now == before || now == after), "{now:?}, the clock {before:?} to {after:?}");
+    }
+
+    #[test]
+    fn today_beside_a_time_with_a_zone_puts_that_time_on_the_phones_date() {
+        // #4333's review: Today keeps a date and time's time, in its zone, so it takes the date
+        // that puts that time on the phone's date. At UTC−03:00 at 22:00 on the 10th (01:00 UTC on
+        // the 11th), the 10th's 01:00 UTC is still the 9th there; its 15:00 UTC is noon on the 10th.
+        use rustgis_ui_egui::rustgis_engine::map::graphics::wall_clock;
+        let (date, datetime) = (FieldType::Date, FieldType::DateTime);
+        let utc = u64::try_from(Date::from_ymd(2026, 12, 11).unwrap().days()).unwrap() * 86_400 + 3600;
+        let local = wall_clock(utc, -3 * 3600);
+        let day = |d| Date::from_ymd(2026, 12, d);
+        // What Now wrote a moment ago keeps its moment.
+        let now = "2026-12-11T01:00:00Z";
+        assert_eq!(day_for(now, datetime, utc, local), day(11));
+        assert_eq!(with_day(now, day_for(now, datetime, utc, local).unwrap(), datetime), now);
+        assert_eq!(day_for("2026-06-01T15:00:00Z", datetime, utc, local), day(10));
+        // In other zones: 10:00 at +09:00 is 22:00 the day before at UTC−03:00; 10:00 at −05:00 is
+        // noon that day; 23:00 at −05:00 is 01:00 the day after.
+        assert_eq!(day_for("2026-01-01T10:00:00+09:00", datetime, utc, local), day(11));
+        assert_eq!(day_for("2026-01-01T10:00:00-05:00", datetime, utc, local), day(10));
+        assert_eq!(day_for("2026-01-01T23:00:00-05:00", datetime, utc, local), day(9));
+        // The clock read twice a second apart, on a phone at UTC: the last second of today stays
+        // today.
+        let midnight = u64::try_from(Date::from_ymd(2026, 12, 11).unwrap().days()).unwrap() * 86_400;
+        assert_eq!(day_for("2026-01-01T23:59:59Z", datetime, midnight - 30, midnight - 29), day(10));
+        assert_eq!(day_for("2026-01-01T23:59:59Z", datetime, midnight - 29, midnight - 30), day(10));
+        // A date field, an empty or unreadable one, and a time without a zone: the phone's date.
+        for (text, ty) in [(now, date), ("", datetime), ("soon", datetime), ("2025-01-01T08:30:00", datetime)] {
+            assert_eq!(day_for(text, ty, utc, local), day(10), "{text} {ty:?}");
+        }
+        // Any time, in any zone, on a phone in any zone: what Today writes is a moment of the
+        // phone's date.
+        for phone in [-12 * 3600, -3 * 3600, 0, 5 * 3600 + 45 * 60, 14 * 3600] {
+            let local = wall_clock(utc, phone);
+            let today = day_on(local).unwrap();
+            for zone in [-12 * 60, -5 * 60, 0, 5 * 60 + 30, 9 * 60, 14 * 60] {
+                for hour in 0..48 {
+                    let at = (i64::try_from(utc).unwrap() + hour * 1800) * 1_000_000;
+                    let text = DateTime::with_offset(at, zone).unwrap().to_string();
+                    let set = DateTime::parse(&with_day(&text, day_for(&text, datetime, utc, local).unwrap(), datetime)).unwrap();
+                    let wall = u64::try_from(set.micros() / 1_000_000).unwrap().saturating_add_signed(i64::from(phone));
+                    assert_eq!(day_on(wall), Some(today), "{text} on a phone {phone} s east");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_today_button_keeps_a_times_moment() {
+        // #4333's review, through the calendar: a date and time holding this moment in an offset
+        // whose date isn't the computer's keeps its text when Today is tapped. The computer's
+        // date would move it by a day. Of +14:00 and −12:00, one has another date at any hour.
+        use egui_kittest::kittest::Queryable;
+        use rustgis_ui_egui::rustgis_engine::map::graphics::{local_now, wall_clock};
+        let utc = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs();
+        let offset =
+            [14 * 60, -12 * 60].into_iter().find(|&o: &i16| day_on(wall_clock(utc, i32::from(o) * 60)) != day_on(local_now())).unwrap();
+        let text = DateTime::with_offset(i64::try_from(utc).unwrap() * 1_000_000, offset).unwrap().to_string();
+        let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(411., 600.)).build_ui_state(
+            |ui, state: &mut (Month, String)| {
+                let t = Tokens::get(ui.ctx());
+                calendar(ui, &t, &mut state.0, &mut state.1, FieldType::DateTime);
+            },
+            ((2026, 1), text.clone()),
+        );
+        h.run_steps(2);
+        h.get_by_label("Today").click();
+        h.run_steps(2);
+        assert_eq!(h.state().1, text);
+    }
+
+    #[test]
     fn a_day_tapped_sets_the_date_and_keeps_a_date_times_time() {
         let day = Date::from_ymd(2026, 3, 5).unwrap();
         assert_eq!(with_day("", day, FieldType::Date), "2026-03-05");
@@ -355,7 +484,6 @@ mod tests {
         assert_eq!(step((2026, 12), 1), (2027, 1));
         assert_eq!(step((1, 1), -1), (1, 1));
         assert_eq!(step((9999, 12), 1), (9999, 12));
-        assert!(today().is_some());
         assert!(now().is_some_and(|t| t.ends_with('Z') && DateTime::parse(&t).is_some()));
     }
 }
