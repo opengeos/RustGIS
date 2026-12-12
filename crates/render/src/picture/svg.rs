@@ -133,16 +133,16 @@ fn parse(text: &str) -> Result<roxmltree::Document<'_>, Refusal> {
     Ok(doc)
 }
 
-/// Whether `text` has a `param(fill)` and a `param(outline)` that [`with_params`] sets: as an
-/// attribute's value or an entry of a `style` attribute, as it reads them, not in a title, a
-/// comment or a style sheet. `(true, true)` for text that doesn't parse, which draws no differently.
-pub(super) fn takes_colours(text: &str) -> (bool, bool) {
-    let Ok(doc) = parse(text) else { return (true, true) };
+/// Which `param(…)` of the colours [`with_params`] sets `text` has: as an attribute's value or an
+/// entry of a `style` attribute, as it reads them, not in a title, a comment or a style sheet.
+/// All of them for text that doesn't parse, which draws no differently.
+pub(super) fn takes_colours(text: &str) -> super::NorthSvgParams {
+    let Ok(doc) = parse(text) else { return super::NorthSvgParams::ALL };
     let name = |value: &str| {
         let value = value.trim_start().to_ascii_lowercase();
         value.strip_prefix("param(")?.split_once(')').map(|(name, _)| name.to_string())
     };
-    let (mut fill, mut outline) = (false, false);
+    let mut found = super::NorthSvgParams::default();
     for a in doc.descendants().flat_map(|n| n.attributes()) {
         let values: Vec<&str> = if a.name() == "style" {
             a.value().split(';').filter_map(|e| e.split_once(':')).map(|(_, v)| v).collect()
@@ -151,13 +151,15 @@ pub(super) fn takes_colours(text: &str) -> (bool, bool) {
         };
         for value in values {
             match name(value).as_deref() {
-                Some("fill") => fill = true,
-                Some("outline") => outline = true,
+                Some("fill") => found.fill = true,
+                Some("fill-opacity") => found.fill_opacity = true,
+                Some("outline") => found.outline = true,
+                Some("outline-opacity") => found.outline_opacity = true,
                 _ => {}
             }
         }
     }
-    (fill, outline)
+    found
 }
 
 /// SVG text `text` with the values it leaves to its marker layer set from `colours`, or `None` if

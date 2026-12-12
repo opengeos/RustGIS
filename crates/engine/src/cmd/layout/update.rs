@@ -49,23 +49,47 @@ fn too_long() -> String {
 /// SVG draws the whole arrow, the `N` too; and `fill` or `outline`, which reach the SVG only
 /// through its `param(fill)` and `param(outline)`, when it has none for them.
 pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: usize, id: u32, p: &Value, title: &str) {
-    let Some(ElementKind::NorthArrow { svg: Some(text), .. }) = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind)
+    let Some(ElementKind::NorthArrow { svg: Some(text), fill, outline, .. }) =
+        s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind)
     else {
         return;
     };
     // Only read when a colour is given: the SVG may be 256 KiB.
-    let (sets_fill, sets_outline) =
-        if gives(p, "fill") || gives(p, "outline") { rustgis_render::north_svg_takes_colours(text) } else { (true, true) };
-    let bare: Vec<&str> =
-        [("fill", sets_fill), ("outline", sets_outline)].into_iter().filter(|(k, sets)| !sets && gives(p, k)).map(|(k, _)| k).collect();
+    let takes = if gives(p, "fill") || gives(p, "outline") {
+        rustgis_render::north_svg_takes_colours(text)
+    } else {
+        rustgis_render::NorthSvgParams::ALL
+    };
+    // Each colour given: neither its colour nor its opacity reaches the SVG, only its opacity does,
+    // or only its colour does and the colour given isn't opaque.
+    let mut bare: Vec<&str> = Vec::new();
+    let mut partly: Vec<String> = Vec::new();
+    for (key, colour, alpha, a) in
+        [("fill", takes.fill, takes.fill_opacity, fill.a()), ("outline", takes.outline, takes.outline_opacity, outline.a())]
+    {
+        if !gives(p, key) {
+            continue;
+        }
+        match (colour, alpha) {
+            (false, false) => bare.push(key),
+            (false, true) => partly.push(format!("{key}'s colour isn't applied, only its opacity: the SVG has no param({key}) to set")),
+            (true, false) if a < 255 => partly.push(format!("{key}'s opacity isn't applied: the SVG has no param({key}-opacity) to set")),
+            _ => {}
+        }
+    }
     let given: Vec<&str> = ["style", "font", "fallback"].into_iter().chain(HALO_KEYS).filter(|k| gives(p, k)).collect();
     let verb = |n: usize| if n == 1 { "isn't" } else { "aren't" };
     if !given.is_empty() {
         s.notify(format!("{title}: {} {} drawn: the SVG draws the arrow, the N too", given.join(", "), verb(given.len())), false);
     }
     if !bare.is_empty() {
-        let missing = bare.iter().map(|k| format!("param({k})")).collect::<Vec<_>>().join(" or ");
+        let mut missing: Vec<String> = bare.iter().flat_map(|k| [format!("param({k})"), format!("param({k}-opacity)")]).collect();
+        let last = missing.pop().unwrap_or_default();
+        let missing = if missing.is_empty() { last } else { format!("{} or {last}", missing.join(", ")) };
         s.notify(format!("{title}: {} {} applied: the SVG has no {missing} to set", bare.join(", "), verb(bare.len())), false);
+    }
+    for part in partly {
+        s.notify(format!("{title}: {part}"), false);
     }
 }
 

@@ -706,9 +706,24 @@ thread_local! {
     static NORTH_SVG: RefCell<NorthKept> = const { RefCell::new(Vec::new()) };
 }
 
-/// Whether an arrow's SVG `text` has a `param(fill…)` and a `param(outline…)` for its colours to
-/// set ([`north_svg`]): the colours reach an SVG only through them.
-pub fn north_svg_takes_colours(text: &str) -> (bool, bool) {
+/// Which of an arrow's colours its SVG takes ([`north_svg_takes_colours`]): a colour reaches an SVG
+/// only through its `param(fill)` and `param(outline)`, and the colour's opacity only through
+/// `param(fill-opacity)` and `param(outline-opacity)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NorthSvgParams {
+    pub fill: bool,
+    pub fill_opacity: bool,
+    pub outline: bool,
+    pub outline_opacity: bool,
+}
+
+impl NorthSvgParams {
+    /// Every one, as an SVG that can't be read is taken to have them (it draws no differently).
+    pub const ALL: Self = Self { fill: true, fill_opacity: true, outline: true, outline_opacity: true };
+}
+
+/// What an arrow's SVG `text` takes of its colours ([`north_svg`]), read as it reads them.
+pub fn north_svg_takes_colours(text: &str) -> NorthSvgParams {
     svg::takes_colours(text)
 }
 

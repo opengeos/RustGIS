@@ -1046,7 +1046,8 @@ fn draw_page(
                     // Drawn from a picture, not vectors: a PDF or SVG records it as one, and a page
                     // that enlarges it draws it soft. Said once for each arrow.
                     let enlarged = !pm.is_recording() && north::north_svg_scale(r, &img) > 1.0;
-                    if pm.is_recording() || enlarged {
+                    // Said only of an arrow that can reach the page: one wholly off it draws nothing.
+                    if (pm.is_recording() || enlarged) && north::may_show((e.x, e.y, e.w, e.h), (layout.width, layout.height)) {
                         let how = if enlarged {
                             format!(
                                 "{} pixels on its longer side, which this page enlarges: it is softer than the built-in arrow",

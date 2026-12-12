@@ -96,7 +96,12 @@ pub fn pictures_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<PictureGap> {
     // Where the page draws each picture: an anchored one is where its frame shows its place, and
     // not on the page where it doesn't (#3925).
     let layout = &*super::anchored_page(layout, maps);
-    let gaps = layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).filter_map(|e| {
+    // An arrow is turned by its frame's bearing too, which the element's box doesn't show.
+    let shows = |e: &rustgis_map::layout::Element| match e.kind {
+        ElementKind::NorthArrow { .. } => super::north::may_show((e.x, e.y, e.w, e.h), (layout.width, layout.height)),
+        _ => on_page(layout, e),
+    };
+    let gaps = layout.elements.iter().filter(|e| e.visible && shows(e)).filter_map(|e| {
         if let ElementKind::NorthArrow { svg: Some(text), fill, outline, .. } = &e.kind {
             let Err(why) = crate::picture::north_svg(text, *fill, *outline) else { return None };
             let reason = match why {

@@ -558,7 +558,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   every export say so, naming the arrow, as the loss
   [`dropped.north-svg`](loss-codes.md#dropped.north-svg); `"svg":null` takes it away. A colour
   (`"fill"`, `"outline"`) reaches the SVG only through its `param(fill)` and `param(outline)`, and
-  a command that gives one the SVG has no parameter for says so. PDF and SVG exports carry it as an
+  its opacity only through `param(fill-opacity)` and `param(outline-opacity)`; a command that gives
+  a colour the SVG takes in none or in part says which part isn't applied. PDF and SVG exports carry it as an
   image, said as the loss [`approximated.north-svg`](loss-codes.md#approximated.north-svg), drawn at
   256 to 700 pixels on its longer side whatever the export's resolution, so a large arrow in a
   high-resolution print is softer than the built-in vector one; a page that enlarges the picture,

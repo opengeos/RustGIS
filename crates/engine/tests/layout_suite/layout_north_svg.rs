@@ -302,7 +302,12 @@ fn keys_an_svg_arrow_does_not_draw_are_said() {
     s.run("layout.update", &json!({"element": id, "svg": r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#, "fill": "#336699", "outline": "#112233"})).unwrap();
     let said = param_notes(&s, mark);
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("fill, outline aren't applied: the SVG has no param(fill) or param(outline)"), "{said:?}");
+    assert!(
+        said[0].contains(
+            "fill, outline aren't applied: the SVG has no param(fill), param(fill-opacity), param(outline) or param(outline-opacity) to set"
+        ),
+        "{said:?}"
+    );
     s.run("layout.update", &json!({"element": id, "svg": SQUARE})).unwrap();
     // The same keys, with the SVG taken away in the same call: the arrow is drawn from them.
     assert!(update(&mut s, json!({"svg": null, "style": "star"})).is_empty());
@@ -373,4 +378,86 @@ fn a_png_that_enlarges_the_arrows_svg_says_so_and_one_that_doesnt_does_not() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0].1, Some(LossCode::ApproximatedNorthSvg));
     assert!(said[0].0.contains("\"North Arrow\" (") && said[0].0.contains("softer than the built-in arrow"), "{said:?}");
+}
+
+/// An arrow with no ink on the page says nothing of its SVG in any export, and one whose box is
+/// off the page but is turned onto it by its frame's bearing is said (#4308).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_an_arrow_that_can_reach_the_page_is_said() {
+    use rustgis_data::loss::LossCode;
+    let dir = scratch("reach");
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    let width = s.project.layouts[0].width;
+    let coded = |s: &mut Session, file: &str, code: LossCode| -> usize {
+        let mark = s.notice_mark();
+        let path = dir.join(file).display().to_string();
+        s.run("layout.export", &json!({"path": path, "dpi": 300})).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(code)).count()
+    };
+    // Wholly off the page: it draws no pixel, so there is nothing to say.
+    s.run("layout.update", &json!({"element": id, "x": width + 400.0, "y": 500, "w": 100, "h": 100})).unwrap();
+    for file in ["off.png", "off.pdf", "off.svg"] {
+        assert_eq!(coded(&mut s, file, LossCode::ApproximatedNorthSvg), 0, "{file}");
+    }
+    // A saved SVG that can't be drawn, its box just past the page's edge, the frame turned by 90°:
+    // the built-in arrow that takes its place is turned onto the page.
+    let frame =
+        s.project.layouts[0].elements.iter().find(|e| matches!(e.kind, rustgis_map::layout::ElementKind::MapFrame { .. })).unwrap().id;
+    s.run("layout.update", &json!({"element": frame, "bearing": 90})).unwrap();
+    s.run("layout.update", &json!({"element": id, "x": width + 2.0, "y": 25, "w": 10, "h": 40})).unwrap();
+    let kind = &mut s.project.layouts[0].elements.iter_mut().find(|e| u64::from(e.id) == id).unwrap().kind;
+    let rustgis_map::layout::ElementKind::NorthArrow { svg, .. } = kind else { panic!("a north arrow") };
+    *svg = Some("not an image".into());
+    assert_eq!(coded(&mut s, "near.png", LossCode::DroppedNorthSvg), 1);
+    // Still far from the page: not said.
+    s.run("layout.update", &json!({"element": id, "x": width + 400.0})).unwrap();
+    assert_eq!(coded(&mut s, "far.png", LossCode::DroppedNorthSvg), 0);
+}
+
+/// Opacity is a colour too: an SVG with `param(fill-opacity)` but no `param(fill)` takes the
+/// colour's opacity and not its colour, and says which (#4308).
+#[test]
+fn a_colour_an_svg_takes_only_in_part_says_which_part() {
+    let svg = |inner: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">{inner}</svg>"#);
+    let notes = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark)
+            .iter()
+            .map(|n| n.text.clone())
+            .filter(|t| t.contains("isn't applied") || t.contains("aren't applied"))
+            .collect()
+    };
+    let (mut s, id) = arrowed(json!({"svg": svg(r#"<rect width="9" height="9" fill-opacity="param(fill-opacity) 1"/>"#)})).unwrap();
+    // Only its opacity reaches the SVG: the colour is told it isn't.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fill": "#ff000080"})).unwrap();
+    let said = notes(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("fill's colour isn't applied, only its opacity: the SVG has no param(fill)"), "{said:?}");
+    // The same for the outline, with its own parameter.
+    let (mut s, id) = arrowed(json!({"svg": svg(r#"<rect width="9" height="9" stroke-opacity="param(outline-opacity) 1"/>"#)})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "outline": "#112233"})).unwrap();
+    let said = notes(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("outline's colour isn't applied, only its opacity: the SVG has no param(outline)"), "{said:?}");
+    // Its colour taken but not its opacity: a colour that isn't opaque says so; an opaque one says nothing.
+    let (mut s, id) = arrowed(json!({"svg": svg(r#"<rect width="9" height="9" fill="param(fill) #00f"/>"#)})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fill": "#336699"})).unwrap();
+    assert!(notes(&s, mark).is_empty());
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fill": "#33669980"})).unwrap();
+    let said = notes(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("fill's opacity isn't applied: the SVG has no param(fill-opacity)"), "{said:?}");
+    // Neither of the two: as before, the key isn't applied at all.
+    let (mut s, id) = arrowed(json!({"svg": svg(r#"<rect width="9" height="9"/>"#)})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fill": "#336699"})).unwrap();
+    let said = notes(&s, mark);
+    assert!(
+        said.len() == 1 && said[0].contains("fill isn't applied: the SVG has no param(fill) or param(fill-opacity) to set"),
+        "{said:?}"
+    );
 }

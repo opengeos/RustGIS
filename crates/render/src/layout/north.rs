@@ -78,6 +78,15 @@ pub(super) fn north_arrow(
     text::styled_at(pm, "N", left, ny, px, outline, face, 0.0);
 }
 
+/// Whether a north arrow in the box `(x, y, w, h)` can leave ink on a page of `(width, height)`
+/// (all in millimetres), however it is turned about the middle of its box: by its own rotation or
+/// its frame's bearing. The circle round its box is the reach of every turn, so an arrow near the
+/// page's edge that its frame turns onto it is not left out.
+pub(super) fn may_show((x, y, w, h): (f64, f64, f64, f64), (width, height): (f64, f64)) -> bool {
+    let (cx, cy, reach) = (x + w / 2.0, y + h / 2.0, w.hypot(h) / 2.0);
+    cx + reach > 0.0 && cx - reach < width && cy + reach > 0.0 && cy - reach < height
+}
+
 /// How many times `img` is scaled to fit in `r`: past 1 it is enlarged, softer than the arrow
 /// the SVG describes.
 pub(super) fn north_svg_scale(r: Rect, img: &tiny_skia::Pixmap) -> f32 {
@@ -171,17 +180,38 @@ mod svg_tests {
     /// are attribute values or `style` entries, not through `param(fill-opacity)`, a title, a
     /// comment or a style sheet, which are never set.
     #[test]
-    fn an_svgs_colours_are_taken_only_by_its_own_fill_and_outline_parameters() {
+    fn an_svgs_colours_are_taken_only_by_its_own_parameters() {
+        use crate::NorthSvgParams as P;
         let svg = |inner: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">{inner}</svg>"#);
         let takes = |inner: &str| crate::picture::north_svg_takes_colours(&svg(inner));
-        assert_eq!(takes(r#"<rect width="9" height="9" fill="param(fill) #00f" stroke="param(outline) #000"/>"#), (true, true));
-        assert_eq!(takes(r#"<rect width="9" height="9" style="fill:param(outline) #00f"/>"#), (false, true));
+        let none = P::default();
         assert_eq!(
-            takes(r#"<rect width="9" height="9" fill-opacity="param(fill-opacity) 1" stroke-width="param(outline-width) 1"/>"#),
-            (false, false)
+            takes(r#"<rect width="9" height="9" fill="param(fill) #00f" stroke="param(outline) #000"/>"#),
+            P { fill: true, outline: true, ..none }
         );
-        assert_eq!(takes(r#"<title>param(fill)</title><!-- param(outline) --><rect width="9" height="9"/>"#), (false, false));
-        assert_eq!(takes(r#"<style>rect { fill: param(fill) }</style><rect width="9" height="9"/>"#), (false, false));
+        assert_eq!(takes(r#"<rect width="9" height="9" style="fill:param(outline) #00f"/>"#), P { outline: true, ..none });
+        // The opacities are their own parameters, and the outline's width is none of the four.
+        assert_eq!(
+            takes(
+                r#"<rect width="9" height="9" fill-opacity="param(fill-opacity) 1" stroke-opacity="param(outline-opacity) 1" stroke-width="param(outline-width) 1"/>"#
+            ),
+            P { fill_opacity: true, outline_opacity: true, ..none }
+        );
+        assert_eq!(takes(r#"<title>param(fill)</title><!-- param(outline) --><rect width="9" height="9"/>"#), none);
+        assert_eq!(takes(r#"<style>rect { fill: param(fill) }</style><rect width="9" height="9"/>"#), none);
+        // Text that isn't an SVG draws no differently: it is taken to have them all.
+        assert_eq!(crate::picture::north_svg_takes_colours("not an image"), P::ALL);
+    }
+
+    /// An arrow's box that no turn of it can bring onto the page is left out, and one near the page's edge is not.
+    #[test]
+    fn an_arrow_may_show_when_some_turn_of_it_reaches_the_page() {
+        let page = (100.0, 80.0);
+        assert!(may_show((10.0, 10.0, 20.0, 20.0), page));
+        assert!(!may_show((500.0, 500.0, 100.0, 100.0), page));
+        // Its box ends 2 mm past the page; turned a quarter, the 40 mm side reaches back onto it.
+        assert!(may_show((102.0, 25.0, 10.0, 40.0), page));
+        assert!(!may_show((-300.0, 10.0, 10.0, 40.0), page));
     }
 
     /// A text past the byte cap is refused before it is parsed or kept: a frame drawn again costs it nothing.
