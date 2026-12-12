@@ -99,6 +99,21 @@ pub fn measures(s: &Session, command: &str, p: &Value) -> bool {
     COMMANDS.contains(&command) && !needed(s, command, p).is_empty()
 }
 
+/// The layer a Zoom Frame with `p` zooms to (`"to": "layer"`), found in its frame's map, which
+/// need not be the active one: its id, its name, and whether another layer of that map shares the
+/// name (case aside). The desktop pins a queued zoom's layer by this id and records its step by
+/// this name.
+pub fn frame_zoom_layer(s: &Session, p: &Value) -> Option<(u32, String, bool)> {
+    if super::ps(p, "to") != Some("layer") {
+        return None;
+    }
+    let (map, ids) = super::layout::frame_zoom_layers(s, p)?;
+    let m = s.project.maps.get(map)?;
+    let name = m.layer(*ids.first()?)?.name.clone();
+    let shared = m.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(&name)).count() > 1;
+    Some((*ids.first()?, name, shared))
+}
+
 /// The read made ahead for `command` with `p`: `None` when none of its layers needs measuring.
 pub(crate) fn ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::ReadWork> {
     let needed = needed(s, command, p);

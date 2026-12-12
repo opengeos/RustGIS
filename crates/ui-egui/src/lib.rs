@@ -4582,6 +4582,10 @@ impl RustGisApp {
             // A read on a thread bound to its layer's id (`readjob`): the step names the layer, as
             // every step does, so it replays on that layer by name. One given no layer names the
             // layer it acts on, as a command run here does.
+            // A Zoom Frame's layer is in its frame's map, which need not be the active one.
+            AppDispatch::Read(_) if id == "layout.frameZoom" => {
+                rustgis_engine::cmd::shown::frame_zoom_layer(&self.session, &params).map(|(_, name, shared)| (name, shared))
+            }
             AppDispatch::Read(_) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
             _ => self.layer_acted_on(id, &params),
         };

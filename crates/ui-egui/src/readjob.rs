@@ -259,6 +259,14 @@ fn run_presented(
             params.insert("layer".into(), json!(id));
         }
     }
+    // A Zoom Frame to a layer: bound to it by its id in the frame's map, so it lands on that layer
+    // and its recorded step names it, though layers are renamed before it lands.
+    if command == "layout.frameZoom"
+        && let Some((id, _, _)) = rustgis_engine::cmd::shown::frame_zoom_layer(&app.session, &p)
+        && let Some(params) = p.as_object_mut()
+    {
+        params.insert("layer".into(), json!(id));
+    }
     let surface_target = rustgis_engine::cmd::surface::reads_in_place(&app.session, command, &p)
         && rustgis_engine::cmd::surface::target_id(&app.session, command, &p)?.is_some();
     let layer = (surface_target
@@ -2419,11 +2427,16 @@ mod tests {
         app.session.run("layer.rename", &json!({"layer": 1, "name": "P"})).unwrap();
         app.session.run("layer.rename", &json!({"layer": 2, "name": "Q"})).unwrap();
         app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        app.ws.recording = Some(Vec::new());
         app.run("layout.frameZoom", json!({"to": "layer", "layer": "P"})).unwrap();
         app.session.run("layer.rename", &json!({"layer": 1, "name": "R"})).unwrap();
         app.session.run("layer.rename", &json!({"layer": 2, "name": "P"})).unwrap();
         landed(&mut app, 60);
         assert!((center(&app, 0).x - 10.0).abs() < 1e-6, "layer 1's matches, not layer 2's: {:?}", center(&app, 0));
+        // Its recorded step names the layer it zoomed to, by that layer's name now.
+        let steps = app.ws.recording.clone().unwrap();
+        let step = steps.iter().find(|s| s.command == "layout.frameZoom").expect("recorded");
+        assert_eq!(step.params["layer"], "R", "{:?}", step.params);
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it
