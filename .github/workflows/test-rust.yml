@@ -131,7 +131,8 @@ jobs:
 
   # Linux: builds the tests, and either runs them here or archives them for `linux-shard`. A job's
   # outputs are only ready when it ends, so when the shards run them, everything after the upload
-  # here delays them: keep that quick (about 30 s besides the release build).
+  # here delays them: keep that quick (about 30 s). The release build is its own job,
+  # `linux-release`, beside them.
   linux:
     name: Test (ubuntu-latest)
     if: contains(fromJSON(inputs.os), 'ubuntu-latest')
@@ -231,10 +232,7 @@ jobs:
       - name: Layering check
         if: inputs.packages != 'none'
         run: cargo xtask layers
-      - name: Build release apps
-        if: inputs.release-build
-        run: cargo build --release --locked -p rustgis -p rustgis-cli
-      # Last, so a disagreement here doesn't skip the doctests, layering check or release build.
+      # Last, so a disagreement here doesn't skip the doctests or layering check.
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         if: github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
       - name: Compare generated polygon overlays with GEOS
@@ -306,7 +304,9 @@ jobs:
   linux-shard:
     name: Test (ubuntu-latest, ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: linux
-    if: needs.linux.outputs.shards != '[]' && needs.linux.outputs.shards != ''
+    # On the archive, not on `linux` passing: a later check failing there (doctests, layering,
+    # memory) still lets the tests run and report. Without an archive, `shards` is empty.
+    if: ${{ !cancelled() && needs.linux.outputs.shards != '[]' && needs.linux.outputs.shards != '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -375,3 +375,20 @@ jobs:
           name: flaky-programs-shard${{ matrix.shard }}
           path: flaky-programs-shard${{ matrix.shard }}.txt
           retention-days: 1
+
+  # The release apps (nightly and `ci:full`), beside the Linux tests rather than ahead of the shards.
+  linux-release:
+    name: Release build (ubuntu-latest)
+    if: inputs.release-build && contains(fromJSON(inputs.os), 'ubuntu-latest')
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Build release apps
+        run: cargo build --release --locked -p rustgis -p rustgis-cli

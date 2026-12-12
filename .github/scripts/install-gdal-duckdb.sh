@@ -20,5 +20,11 @@ tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb" duckdb
 echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
 # DuckDB Spatial, which every query loads, installed now so a download that fails says so here.
 "$RUNNER_TEMP/duckdb/duckdb" -c "INSTALL spatial; LOAD spatial;"
-ogrinfo --version
+# A stale package index (the update above failing) could give an older GDAL: refuse one below 3.8.
+gdal_version=$(ogrinfo --version | sed -E 's/^GDAL ([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')
+echo "GDAL $gdal_version"
+if [ "$(printf '%s\n' 3.8 "$gdal_version" | sort -V | head -n1)" != 3.8 ]; then
+  echo "::error::GDAL $gdal_version is older than the 3.8 RustGIS needs."
+  exit 1
+fi
 "$RUNNER_TEMP/duckdb/duckdb" --version
