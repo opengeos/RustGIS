@@ -193,6 +193,80 @@ fn grouped_bars_count_every_row_and_gather_those_past_the_limit() {
     assert!(grouped_bars(&ds, None, "nowhere", "people", StatKind::Sum, 3).is_none());
 }
 
+/// A layer of `n` rows: a text `id` and a number `num` unique per row, `few` of three values, and a
+/// `people` to sum.
+fn many_values(n: usize) -> rustgis_data::Dataset {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let fields = vec![
+        Field::new("id", FieldType::Text),
+        Field::new("num", FieldType::Integer),
+        Field::new("few", FieldType::Text),
+        Field::new("people", FieldType::Double),
+    ];
+    let mut ds = Dataset::new("t", rustgis_data::GeometryType::None, fields);
+    for i in 0..n {
+        ds.push(None, vec![Value::Text(format!("id-{i}")), Value::Int(i as i64), Value::Text(format!("v{}", i % 3)), Value::Float(1.0)]);
+    }
+    ds
+}
+
+/// A grouped chart (#4191) tallies the distinct values of its group field, and of its stack field and
+/// their pairs, within what memory gives it: past that it reads no bars and says so, whatever the
+/// number of rows, so a field with a value per row is refused rather than held.
+#[test]
+fn a_grouped_chart_with_more_values_than_its_memory_holds_is_refused_not_cut() {
+    let ds = many_values(2000);
+    let small = Some(100 * chart::PER_GROUP);
+    let by = |group: &str| chart(serde_json::json!({"field": "people", "group": group, "statistic": "count"}));
+    // A text and a number of its own on every row.
+    for group in ["id", "num"] {
+        let d = by(group).chart_data_within(&ds, None, None, small).unwrap();
+        assert!(d.too_many_values && d.bars.is_empty(), "{group}: {d:?}");
+        let d = by(group).chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+        assert!(!d.too_many_values, "{group}");
+        assert_eq!(d.bars.len(), CHART_BARS, "{group}");
+    }
+    // The limit counts values, not rows: three values of 2,000 rows fit the same small limit.
+    let d = by("few").chart_data_within(&ds, None, None, small).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len()), (false, 3));
+    // Rows the query keeps are the ones tallied.
+    let kept: Vec<bool> = (0..2000).map(|i| i < 50).collect();
+    assert!(!by("id").chart_data_within(&ds, Some(&kept), None, small).unwrap().too_many_values);
+    // A stack field with a value per row: one group, a pair per row.
+    let stacked = chart(serde_json::json!({"field": "people", "group": "few", "statistic": "count", "stack": "id"}));
+    assert!(stacked.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+    assert!(!stacked.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap().too_many_values);
+    // The limit is never below its floor, so a layer of ordinary size is never refused.
+    assert!(tally_limit() >= TALLY_FLOOR);
+    assert_eq!(std::mem::size_of::<stats::Tally>(), 48);
+}
+
+/// Numbers that are written alike but differ in their bits are one group, as ever, and each one
+/// is still a key the tally holds (#4191): 2,000 of them past a small cap are refused, grouped or
+/// stacked, though the groups and the names stay at one.
+#[test]
+fn a_chart_charges_the_keys_of_values_that_read_alike() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let mut ds =
+        Dataset::new("t", rustgis_data::GeometryType::None, vec![Field::new("d", FieldType::Double), Field::new("s", FieldType::Text)]);
+    for i in 0..2000 {
+        ds.push(None, vec![Value::Float(1.0 + i as f64 * (-44.0_f64).exp2()), Value::Text("x".into())]);
+    }
+    let first = ds.value(0, 0).to_string();
+    assert!((1..2000).all(|i| ds.value(i, 0).to_string() == first), "the values must read alike");
+    let small = Some(100 * chart::PER_GROUP);
+    let grouped = chart(serde_json::json!({"field": "d", "group": "d", "statistic": "count"}));
+    // As many bits as keys: the one group they make is unchanged under a roomy cap.
+    let d = grouped.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len(), d.bars.first().map(|b| b.0)), (false, 1, Some(2000.0)));
+    assert!(grouped.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+    // The same as a stack field.
+    let stacked = chart(serde_json::json!({"field": "d", "group": "s", "statistic": "count", "stack": "d"}));
+    let d = stacked.chart_data_within(&ds, None, None, Some(1 << 30)).unwrap();
+    assert_eq!((d.too_many_values, d.bars.len()), (false, 1));
+    assert!(stacked.chart_data_within(&ds, None, None, small).unwrap().too_many_values);
+}
+
 /// A layer's colours as its map frame draws them (#2487 part 3): each feature by its own
 /// geometry (a line in a point layer by its stroke), one without by the layer's, and a colour
 /// that depends on `@map_scale` at the frame's scale.
@@ -884,10 +958,12 @@ fn elements_add_hit_and_remove_with_surrounds() {
             scale: 1e8,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: Vec::new(),
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,
@@ -1396,10 +1472,12 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 scale: 25_000.0,
                 shape: FrameShape::Rectangle,
                 grid: Some(Grid { crs: crs.map(Into::into), kind, ..g.clone() }),
+                grids: Vec::new(),
                 sections: Vec::new(),
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                extent_fill: None,
                 more_extents: Vec::new(),
                 extent_numbers: false,
                 border_color: FRAME_BORDER_COLOR,
@@ -2255,10 +2333,12 @@ fn a_profile_keeps_to_its_frames_side() {
             scale: 1e6,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
             sections: vec![Section::new("A".into(), SectionLine::Horizontal(Coord::new(0.0, 0.0)))],
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,
@@ -2896,4 +2976,68 @@ fn legend_hidden_classes_save_only_when_set_and_load_into_range() {
     }
     let (saved, _, cut) = load(&json!({"a": many}));
     assert_eq!((saved["a"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
+}
+
+/// A shadow read from a file is kept as it is when it is in range on a rectangle; one out of range
+/// is brought into it, and one on a kind that doesn't cast one yet goes, each counted (#3458).
+#[test]
+fn a_shadow_read_out_of_range_or_on_another_kind_is_repaired_and_counted() {
+    let page = |shadow: &str| {
+        format!(
+            r#"{{"name":"x","width":297,"height":210,"elements":[
+                {{"id":1,"name":"r","x":0,"y":0,"w":50,"h":20,"kind":{{"Rectangle":{{"fill":[0,0,0,255],"outline":[0,0,0,255],"width":0}}}},"shadow":{shadow}}},
+                {{"id":2,"name":"t","x":0,"y":30,"w":50,"h":10,"kind":{{"Text":{{"text":"T","size":12,"color":[0,0,0,255]}}}},"shadow":{shadow}}}]}}"#
+        )
+    };
+    let mut l: Layout = serde_json::from_str(&page(r#"{"dx":26,"blur":40,"opacity":0.5}"#)).unwrap();
+    assert_eq!(l.clamp().elements_adjusted, 2);
+    assert_eq!(l.elements[0].shadow, Some(Shadow { dx: 25.0, blur: 12.0, opacity: 0.5, ..Shadow::default() }));
+    assert_eq!(l.elements[1].shadow, None);
+    assert!(l.clamp().is_empty(), "a repaired layout needs nothing more");
+    let mut kept: Layout = serde_json::from_str(&page("{}")).unwrap();
+    assert_eq!(kept.clamp().elements_adjusted, 1, "only the text's goes");
+    assert_eq!(kept.elements[0].shadow, Some(Shadow::default()));
+    let mut clean: Layout = serde_json::from_str(&page("null")).unwrap();
+    assert!(clean.clamp().is_empty());
+}
+
+/// A grid's damaged halo is said once, as a halo, not as an adjusted element too; a file's `grids`
+/// without a `grid` are read as the frame's grids, the first one first (#4019).
+#[test]
+fn a_frames_grids_are_repaired_on_load() {
+    let frame = |kind: &str| -> Layout {
+        serde_json::from_str(&format!(
+            r#"{{"name":"L","width":100,"height":80,"elements":[{{"id":1,"name":"Frame","x":0,"y":0,"w":50,"h":40,"kind":{{"MapFrame":{{"map":"M","center":{{"x":0,"y":0}},"scale":1000000,{kind}}}}}}}]}}"#
+        ))
+        .unwrap()
+    };
+    for kind in [r#""grid":{"color":[0,0,0,255],"halo":5}"#, r#""grid":{"color":[0,0,0,255]},"grids":[{"color":[0,0,0,255],"halo":5}]"#] {
+        let repairs = frame(kind).clamp();
+        assert_eq!((repairs.elements_adjusted, repairs.halos_unread), (0, 1), "{kind}");
+    }
+    // Two damaged halos in one frame are one element, as the notice counts elements.
+    let two = r#""grid":{"color":[0,0,0,255],"halo":5},"grids":[{"color":[0,0,0,255],"halo":5}]"#;
+    assert_eq!(frame(two).clamp().halos_unread, 1);
+    let mut l = frame(r#""grids":[{"color":[0,0,0,255],"step":7},{"color":[0,0,0,255],"step":3}]"#);
+    l.clamp();
+    let ElementKind::MapFrame { grid, grids, .. } = &l.elements[0].kind else { panic!("a frame") };
+    assert_eq!((grid.as_ref().map(|g| g.step), grids.len()), (Some(7.0), 1));
+}
+
+/// A file's grids past the fourth are kept but not drawn: said as a cut, as a section or an extent
+/// indicator past its limit is (#4019).
+#[test]
+fn a_frames_grids_past_the_limit_are_counted_as_cut() {
+    let cut = |count: usize| {
+        let grids = vec![r#"{"color":[0,0,0,255]}"#; count].join(",");
+        let mut l: Layout = serde_json::from_str(&format!(
+            r#"{{"name":"L","width":100,"height":80,"elements":[{{"id":1,"name":"Frame","x":0,"y":0,"w":50,"h":40,"kind":{{"MapFrame":{{"map":"M","center":{{"x":0,"y":0}},"scale":1000000,"grids":[{grids}]}}}}}}]}}"#
+        ))
+        .unwrap();
+        let repairs = l.clamp();
+        let held = l.elements[0].kind.grid_list().count();
+        (repairs.elements_cut, held)
+    };
+    assert_eq!(cut(4), (0, 4));
+    assert_eq!(cut(5), (1, 5));
 }

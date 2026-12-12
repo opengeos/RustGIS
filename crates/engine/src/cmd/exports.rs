@@ -32,7 +32,8 @@ pub struct Wrote {
     pub(crate) notes: rustgis_data::loss::Notes,
     /// Drawing diagnostics available before the session finalizer, with their original severity.
     pub(crate) diagnostics: Vec<(rustgis_data::diagnostics::Severity, String)>,
-    /// Source failures to report if delivery cannot update their live layers.
+    /// What `then` says, in English, for the diagnostic of a refused completion: source failures,
+    /// and the places and layers the drawing couldn't give.
     pub(crate) refused_notes: Vec<String>,
     /// A physical write completed, even if authority to deliver its result is later refused.
     /// With `download` it is the download's name, and nothing is written yet.
@@ -142,6 +143,11 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
         "share.webTool",
         "share.webScene",
         "share.linkChart",
+        "project.exportLog",
+        "raster.georeference",
+        "raster.project",
+        "raster.rasterize",
+        "raster.mosaic",
     ];
     let key = match tool {
         Some(spec) if super::gp::writes_files(spec) => "output",
@@ -150,9 +156,10 @@ pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis
         None if AT_PATH.contains(&id) => "path",
         None => return None,
     };
-    // Bound as its writer writes it: `path` as given, `output` and `coverage` trimmed.
+    // Bound as its writer writes it: `path` as given (a mosaic's trimmed), `output` and `coverage`
+    // trimmed.
     let given = params.get(key)?.as_str()?;
-    let path = if key == "path" { given } else { given.trim() };
+    let path = if key == "path" && id != "raster.mosaic" { given } else { given.trim() };
     (!given.trim().is_empty()).then_some((key, path))
 }
 
@@ -728,7 +735,7 @@ pub(super) fn said(s: &mut Session, wrote: Wrote) -> CmdResult {
 /// then that it was written to `path`, or why not. A cancelled one says only that it was cancelled.
 pub(crate) fn drawn(
     maps: &[rustgis_map::Map],
-    mut notices: Vec<(rustgis_data::diagnostics::Severity, String)>,
+    notices: Vec<(rustgis_data::diagnostics::Severity, String)>,
     written: Result<Value, String>,
     path: String,
 ) -> Result<Wrote, String> {
@@ -740,39 +747,23 @@ pub(crate) fn drawn(
     let (mut unplaced, mut partly, mut undrawn) = (0usize, Vec::new(), Vec::new());
     for m in maps {
         for l in &m.layers {
-            let named = format!("map '{}', layer '{}'", m.name, l.name);
+            use crate::notice_text::NoticeText;
+            let named = [("map", m.name.clone().into()), ("layer", l.name.clone().into())];
             // Only the layers this export drew: a hidden one, or a map the layout doesn't
             // show, keeps a count from an earlier drawing.
             match l.unplaced_drawn() {
                 Some(Ok(n)) if *n > 0 => {
                     unplaced += n;
-                    partly.push(format!("{named} ({n})"));
+                    let [map, layer] = named;
+                    partly
+                        .push(NoticeText::format("map '{map}', layer '{layer}' ({count})", [map, layer, ("count", n.to_string().into())]));
                 }
-                Some(Err(e)) => undrawn.push(format!("{named}: {e}")),
+                Some(Err(e)) => {
+                    let [map, layer] = named;
+                    undrawn.push(NoticeText::format("map '{map}', layer '{layer}': {error}", [map, layer, ("error", e.clone().into())]));
+                }
                 _ => {}
             }
-        }
-    }
-    if written.is_ok() {
-        let warn = rustgis_data::diagnostics::Severity::Warning;
-        if unplaced > 0 {
-            notices.push((
-                warn,
-                format!(
-                    "{path}: {unplaced} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({})",
-                    crate::listed(&partly)
-                ),
-            ));
-        }
-        if !undrawn.is_empty() {
-            notices.push((
-                warn,
-                format!(
-                    "{path}: {} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {}",
-                    undrawn.len(),
-                    crate::listed(&undrawn)
-                ),
-            ));
         }
     }
     // Each by its live layer, with the source it failed on: one the user removed, or opened
@@ -785,8 +776,23 @@ pub(crate) fn drawn(
             Some((l.instance_id(), l.name.clone(), src.error.clone()?, src.clone()))
         })
         .collect();
-    // Every output needs its own counted notice, independent of screen suppression.
     use crate::notice_text::NoticeText;
+    let mut lost = Vec::new();
+    if written.is_ok() {
+        if unplaced > 0 {
+            lost.push(NoticeText::format(
+                "{path}: {features} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({layers})",
+                [("path", path.clone().into()), ("features", unplaced.to_string().into()), ("layers", crate::listed_text(partly))],
+            ));
+        }
+        if !undrawn.is_empty() {
+            lost.push(NoticeText::format(
+                "{path}: {count} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {layers}",
+                [("path", path.clone().into()), ("count", undrawn.len().to_string().into()), ("layers", crate::listed_text(undrawn))],
+            ));
+        }
+    }
+    // Every output needs its own counted notice, independent of screen suppression.
     let mut source_errors = Vec::new();
     let mut linked = 0;
     for (_, name, error, source) in &failed {
@@ -804,7 +810,7 @@ pub(crate) fn drawn(
     }
     let source_notice = NoticeText::source_errors(failed.len(), source_errors, linked)
         .map(|message| NoticeText::format("{path}: {message}", [("path", path.clone().into()), ("message", message)]));
-    let refused_notes = source_notice.iter().map(NoticeText::english).collect();
+    let refused_notes = lost.iter().chain(&source_notice).map(NoticeText::english).collect();
     let written_path = written.is_ok().then(|| path.clone());
     let answer = written.as_ref().map_or(Value::Null, Value::clone);
     let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
@@ -821,6 +827,9 @@ pub(crate) fn drawn(
             }
         }
         let mark = s.notice_mark();
+        for text in lost {
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text);
+        }
         if let Some(message) = source_notice {
             s.notify_text(message, true);
         }

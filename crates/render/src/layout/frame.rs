@@ -17,13 +17,20 @@ pub fn frame_map(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp
     }
 }
 
+/// An extent indicator's fill on a frame (#4019): its ring, whether that was read on a globe, and
+/// the colour.
+pub(super) type ExtentFill<'a> = (&'a [Option<Coord>], bool, Rgba);
+
 /// What a page draws over a map frame's map, under its attribution.
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrameOver<'a> {
-    /// The grid, and whether the layout writes a decimal comma.
-    pub(super) grid: Option<(&'a Grid, bool)>,
+    /// The grids, in drawing order, and whether the layout writes a decimal comma.
+    pub(super) grids: &'a [Grid],
+    pub(super) comma: bool,
     /// The section lines drawn, each with its ends ([`section_ends`]).
     pub(super) sections: &'a [(&'a Section, SectionEnds)],
+    /// Its extent indicators' fills, over the grid and sections.
+    pub(super) fills: &'a [ExtentFill<'a>],
     /// The frame's shape, which the attribution stays inside; none for its whole box.
     pub(super) shape: Option<&'a FrameShape>,
 }
@@ -57,8 +64,8 @@ pub(super) fn frame_canvas(
         }
     }
     *pending |= img.tiles_pending || img.data_pending || shadows;
-    let grid = over.grid.map(|(g, comma)| (&*map, view, g, comma));
-    let (canvas, cut_here) = finish_frame(img, map, view.pixels_per_point, grid, over.sections, over.shape);
+    let grids = (!over.grids.is_empty()).then_some((&*map, view, over.grids, over.comma));
+    let (canvas, cut_here) = finish_frame(img, map, view.pixels_per_point, grids, over.sections, Some((view, over.fills)), over.shape);
     *cut |= cut_here;
     Ok(Some(canvas))
 }
@@ -73,40 +80,60 @@ pub fn frame_map_preview(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: 
 /// Map preview during a layout pan, using the same expression context as its page.
 pub fn frame_map_preview_with(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp: f64, env: &Env) -> Option<Pixmap> {
     let view = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
-    crate::render_offscreen_with(map, &view, env).map(|img| finish_frame(img, map, ppp, None, &[], None).0.into_pixmap())
+    crate::render_offscreen_with(map, &view, env).map(|img| finish_frame(img, map, ppp, None, &[], None, None).0.into_pixmap())
 }
 
 /// A rendered frame map with its labels, its `grid` (drawn on `map` in `view`, with a decimal
-/// comma or not), its section lines and its attribution drawn on it: on its recording when it was
-/// recorded, else on its pixels. The attribution keeps clear of the grid's labels and the sections'
+/// comma or not), its section lines, its extent indicators' `fills` and its attribution drawn on
+/// it: on its recording when it was recorded, else on its pixels. The attribution keeps clear of the grid's labels and the sections'
 /// names. Also whether the attribution doesn't fit in the frame, so that its ends are cut off.
 pub(super) fn finish_frame(
     img: crate::Rendered,
     map: &Map,
     ppp: f64,
-    grid: Option<(&Map, &View, &Grid, bool)>,
+    grids: Option<(&Map, &View, &[Grid], bool)>,
     sections: &[(&Section, SectionEnds)],
+    fills: Option<(&View, &[ExtentFill])>,
     shape: Option<&FrameShape>,
 ) -> (Canvas, bool) {
     let crate::Rendered { pixmap, recorded, mut labels, mut unplaced, mut label_layers, attribution, .. } = img;
     let mut pm = recorded.unwrap_or_else(|| Canvas::from_pixmap(pixmap));
-    // The grid's labels are worked out before the map's are drawn: a map label that would fall
+    // The grids' labels are worked out before the map's are drawn: a map label that would fall
     // under one is left out, as any label without room is (#3359).
     let size = (pm.width() as f32, pm.height() as f32);
-    let plan = grid.and_then(|(map, view, g, comma)| plan_grid(size, map, view, g, comma));
-    let mut kept_clear = plan.as_ref().map(GridPlan::boxes).unwrap_or_default();
-    let covered = plan.as_ref().map(|p| p.covered(&kept_clear)).unwrap_or_default();
+    let mut taken = Taken::default();
+    let plans: Vec<GridPlan> = grids
+        .into_iter()
+        .flat_map(|(map, view, list, comma)| list.iter().map(move |g| (map, view, g, comma)))
+        .filter_map(|(map, view, g, comma)| plan_grid(size, map, view, g, comma, &mut taken))
+        .collect();
+    let mut kept_clear = Vec::new();
+    let mut covered = Vec::new();
+    for plan in &plans {
+        let boxes = plan.boxes();
+        covered.extend(plan.covered(&boxes));
+        kept_clear.extend(boxes);
+    }
     crate::leave_out_labels_over(&mut labels, &mut unplaced, &mut label_layers, &covered);
     crate::draw_labels(&mut pm, (&unplaced, &labels, &label_layers), map, ppp as f32);
     // The grid is a layer of its own (#1815).
-    pm.layer(grid.is_some().then_some("Grid"));
-    if let Some(plan) = &plan {
-        plan.paint(&mut pm);
+    pm.layer(grids.is_some().then_some("Grid"));
+    // Every grid's lines before any one's labels, so a later grid's lines cross none of them.
+    plans.iter().for_each(|p| p.paint_lines(&mut pm));
+    // (A grid's own halo goes before every grid's letters, not only its own.)
+    for halos in [true, false] {
+        plans.iter().for_each(|p| p.paint_text(&mut pm, halos));
     }
     // So are the section lines (#2863).
     pm.layer((!sections.is_empty()).then_some("Section lines"));
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
     pm.layer(None);
+    // Before the attribution, so an opaque fill hides no credit.
+    if let Some((view, fills)) = fills {
+        for &(ring, from_globe, fill) in fills {
+            fill_outline(&mut pm, map, view, ring, from_globe, fill);
+        }
+    }
     let (w, h) = (pm.width() as f32 / ppp as f32, pm.height() as f32 / ppp as f32);
     let credits = crate::attribution_text(&attribution);
     let tw = credits.as_ref().map(|(_, tw, _)| *tw);
@@ -635,23 +662,27 @@ pub(super) fn ring_on_flat(map: &Map, mid: Option<Coord>, ring: &[Option<Coord>]
     use rustgis_data::Geometry;
     let RingTurn { shift, around_pole, .. } = ring_turn(mid, ring, from_globe);
     let shifted = ring.iter().map(|c| c.map(|c| Coord::new(c.x + shift, c.y)));
-    let flat = map.flat();
-    let edge = match &flat {
-        rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
-        rustgis_map::projection::Flat::Mercator => None,
-    };
-    if edge.is_none() && !around_pole {
-        return shifted.collect();
-    }
+    let Some(cut) = edge_cut(map, around_pole) else { return shifted.collect() };
     let shifted: Vec<Option<Coord>> = shifted.collect();
     let runs = shifted.split(Option::is_none).map(|r| r.iter().flatten().copied().collect()).collect();
-    let (lon0, margin) = edge.map_or((0.0, None), |e| (e.lon - 180.0, Some(e)));
-    let margin = |lat: f64| margin.map_or(0.0, |e| e.stray_at(lat));
     // A line cut is a line: the `else` is never taken.
-    let Geometry::Line(pieces) = rustgis_map::antimeridian::cut_with_margin(&Geometry::Line(runs), lon0, &margin) else {
+    let Geometry::Line(pieces) = cut(&Geometry::Line(runs)) else {
         return shifted;
     };
     pieces.into_iter().flat_map(|p| p.into_iter().map(Some).chain([None])).collect()
+}
+
+/// How a flat map cuts a ring's shape at its edge, as it cuts features (#209): `None` where it
+/// takes it whole, on Web Mercator unless the ring runs round a pole.
+fn edge_cut(map: &Map, around_pole: bool) -> Option<impl Fn(&rustgis_data::Geometry) -> rustgis_data::Geometry> {
+    let edge = match &map.flat() {
+        rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
+        rustgis_map::projection::Flat::Mercator => None,
+    };
+    (edge.is_some() || around_pole).then_some(move |g: &rustgis_data::Geometry| {
+        let (lon0, margin) = edge.map_or((0.0, None), |e| (e.lon - 180.0, Some(e)));
+        rustgis_map::antimeridian::cut_with_margin(g, lon0, &|lat| margin.map_or(0.0, |e| e.stray_at(lat)))
+    })
 }
 
 /// How [`ring_on_flat`] takes a ring: the turn of longitude it moves it by to sit by the map's
@@ -672,6 +703,36 @@ fn ring_turn(mid: Option<Coord>, ring: &[Option<Coord>], from_globe: bool) -> Ri
         _ => 0.0,
     };
     RingTurn { shift, around_pole, middle }
+}
+
+/// Moves a complete extent ring onto the turn containing `mid`, and closes a ring round a pole
+/// over that pole. Extent rings read from globe frames are clockwise and keep their longitudes
+/// continuous, so their direction selects the pole unambiguously.
+fn close_extent_ring(mut closed: Vec<Coord>, mid: Option<Coord>, ring: &[Option<Coord>], from_globe: bool) -> (Vec<Coord>, bool) {
+    let RingTurn { shift, around_pole, .. } = ring_turn(mid, ring, from_globe);
+    closed.iter_mut().for_each(|c| c.x += shift);
+    if around_pole && let (Some(&a), Some(&z)) = (closed.first(), closed.last()) {
+        let pole = if z.x < a.x { 90.0 } else { -90.0 };
+        closed.extend([Coord::new(z.x, pole), Coord::new(a.x, pole), a]);
+    }
+    (closed, around_pole)
+}
+
+/// Whether `ring` contains `centre` on any longitude turn that lies within the ring's span.
+fn extent_ring_contains_centre(ring: &[Coord], centre: Coord) -> bool {
+    let (west, east) = ring.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(west, east), c| (west.min(c.x), east.max(c.x)));
+    if !west.is_finite() || !east.is_finite() || !centre.x.is_finite() || !centre.y.is_finite() {
+        return false;
+    }
+    // A frame's ring spans at most a few turns; a wider span is no frame and gets no fill.
+    let (first, last) = (((west - centre.x) / 360.0).ceil(), ((east - centre.x) / 360.0).floor());
+    if !first.is_finite() || !last.is_finite() || last < first || last - first > 4.0 {
+        return false;
+    }
+    (0..=(last - first) as u8).any(|k| {
+        let shifted = Coord::new(centre.x + (first + f64::from(k)) * 360.0, centre.y);
+        west <= shifted.x && shifted.x <= east && rustgis_data::geometry::ring_contains(ring, shifted)
+    })
 }
 
 /// Strokes the ring `ring` (longitude, latitude) on a frame's map `width` points wide: another
@@ -739,6 +800,87 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
     }
     if let Some(p) = pb.finish() {
         pm.stroke_path(&p, &paint(color, 1.0), &Stroke { width: width * ppp, ..Stroke::default() }, Transform::identity(), None);
+    }
+}
+
+/// Fills what the ring `ring` encloses on a frame's map (#4019), as an extent indicator's fill
+/// under its outline ([`outline_lonlat`]): a clear fill draws nothing. Cut as the map cuts a
+/// polygon: along the limb on a globe, and on a world projection at its edge, each side filled to
+/// it. On a globe, a complete ring wholly behind the limb that encloses the overview's centre
+/// fills the whole visible backdrop disc.
+// shortcut: a ring with a gap (a source edge with no place on the Earth) is outlined, not filled,
+// and one past a projection's domain or behind a tilted view's eye is closed straight across. A
+// wholly hidden ring's containment uses its longitude/latitude samples and planar edges, not great
+// circles: a frame ring has 16 samples a side, so a long edge between samples is treated as
+// straight in longitude/latitude.
+pub(super) fn fill_outline(pm: &mut Canvas, map: &Map, view: &View, ring: &[Option<Coord>], from_globe: bool, fill: Rgba) {
+    use rustgis_data::Geometry;
+    if fill.a() == 0 {
+        return;
+    }
+    let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(&view.camera, view.width, view.height));
+    let Some(closed) = ring.iter().copied().collect::<Option<Vec<Coord>>>() else { return };
+    let ppp = view.pixels_per_point;
+    let mut pb = PathBuilder::new();
+    let mut add = |points: &mut dyn Iterator<Item = (f64, f64)>| {
+        for (n, (x, y)) in points.enumerate() {
+            let (x, y) = ((x * ppp) as f32, (y * ppp) as f32);
+            if n == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+        }
+        pb.close();
+    };
+    if let Some(g) = globe {
+        let vectors = crate::globe_ring_vectors(&g, &closed);
+        if !vectors.is_empty() {
+            add(&mut vectors.into_iter().map(|v| g.project(v)));
+        } else {
+            // `globe_ring_vectors` also returns nothing for a short ring. Only replace a complete
+            // frame boundary whose same densified great-circle vectors are all behind the limb.
+            let densified = crate::Ctx::globe_vectors(&g, &closed);
+            if densified.len() < 3 || !densified.iter().all(|v| v[2] <= g.horizon()) {
+                return;
+            }
+            // The camera target is the overview's geographic centre. Unlike inverting a screen
+            // point, it remains defined when a tilted globe moves the disc centre away from the
+            // target or makes that screen point miss the Earth.
+            let centre = map.to_lonlat(view.camera.center);
+            let (contained, _) = close_extent_ring(closed, centre, ring, from_globe);
+            if !centre.is_some_and(|c| extent_ring_contains_centre(&contained, c)) {
+                return;
+            }
+            // Match the globe backdrop's disc primitive and tilt stretch exactly. This avoids a
+            // second polygonal approximation whose chords could leave clear pixels at a large
+            // limb.
+            let (cx, cy) = g.center();
+            let (cx, cy, radius) = ((cx * ppp) as f32, (cy * ppp) as f32, (g.disc_radius() * ppp) as f32);
+            if let Some(path) = PathBuilder::from_circle(cx, cy, radius) {
+                pm.fill_path(&path, &paint(fill, 1.0), FillRule::Winding, crate::stretch_about(cy, crate::disc_stretch(&g)), None);
+            }
+            return;
+        }
+    } else {
+        let (closed, around_pole) = close_extent_ring(closed, map.to_lonlat(view.camera.center), ring, from_globe);
+        let mut polygon = Geometry::Polygon(vec![vec![closed]]);
+        if let Some(cut) = edge_cut(map, around_pole) {
+            polygon = cut(&polygon);
+        }
+        let Geometry::Polygon(pieces) = polygon else { return };
+        for piece in pieces.iter().filter_map(|p| p.first()) {
+            // In steps of a degree, as the side cut along the map's edge is two points on a curve.
+            let dense = piece.windows(2).flat_map(|w| {
+                let (a, z) = (w[0], w[1]);
+                let n = (a.x - z.x).abs().max((a.y - z.y).abs()).ceil().clamp(1.0, 360.0) as u32;
+                (0..n).map(move |i| {
+                    let t = f64::from(i) / f64::from(n);
+                    Coord::new(a.x + (z.x - a.x) * t, a.y + (z.y - a.y) * t)
+                })
+            });
+            let on_map = dense.filter_map(|c| map.to_map(c));
+            add(&mut on_map.filter_map(|m| view.camera.try_to_screen(m, view.width, view.height)));
+        }
+    }
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(fill, 1.0), FillRule::Winding, Transform::identity(), None);
     }
 }
 
@@ -843,4 +985,24 @@ pub(super) fn place_lonlat(map: &Map, view: &View, c: Coord, ring: &[Option<Coor
     }?;
     let ppp = view.pixels_per_point as f32;
     Some((x as f32 * ppp, y as f32 * ppp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hostile longitudes far from the centre end the turn search at once, without a fill.
+    #[test]
+    fn a_ring_at_hostile_longitudes_encloses_no_centre() {
+        let square = |x: f64| {
+            vec![Coord::new(x, -1.0), Coord::new(x + 1.0, -1.0), Coord::new(x + 1.0, 1.0), Coord::new(x, 1.0), Coord::new(x, -1.0)]
+        };
+        assert!(!extent_ring_contains_centre(&square(1e300), Coord::new(0.0, 0.0)));
+        assert!(!extent_ring_contains_centre(&square(-1e308), Coord::new(0.0, 0.0)));
+        assert!(!extent_ring_contains_centre(
+            &[Coord::new(-1e308, 0.0), Coord::new(1e308, 0.0), Coord::new(0.0, 1.0)],
+            Coord::new(0.0, 0.5)
+        ));
+        assert!(extent_ring_contains_centre(&square(359.5), Coord::new(0.0, 0.0)));
+    }
 }

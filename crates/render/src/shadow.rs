@@ -231,7 +231,6 @@ pub(crate) enum Cast {
 }
 
 /// [`cast_within`] on a grid of at most [`grid_limit`] cells.
-#[cfg(test)]
 pub(crate) fn cast(drawn: &Pixmap, s: impl Into<Spec>, ppp: f32, pad: Pad) -> Cast {
     cast_within(drawn, s, ppp, pad, grid_limit())
 }
@@ -456,6 +455,17 @@ fn grid_limit() -> usize {
     rustgis_data::memory::planned(GRID_FLOOR, usize::MAX, 8)
 }
 
+/// The pixels a picture drawn to cast a shadow from may hold (a layout element's, #3458), as the
+/// memory left allows ([`rustgis_data::memory::planned`]): 4 bytes each, and 8 more for a cell of
+/// the grid about as large that [`cast`] works out from it, so that the picture and its grid fit.
+pub(crate) fn picture_limit() -> usize {
+    #[cfg(test)]
+    if let Some(n) = PICTURE_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    rustgis_data::memory::planned(GRID_FLOOR, usize::MAX, 12)
+}
+
 /// The pixels a pad may add round a picture when the memory isn't known (64 MB).
 const PAD_FLOOR: usize = 1 << 24;
 
@@ -477,6 +487,8 @@ thread_local! {
     pub(crate) static PAD_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The pixels a picture reserved without aborting may hold ([`try_pixmap`]), set for a test.
     pub(crate) static PIXMAP_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The pixels a picture a shadow is cast from may hold ([`picture_limit`]), set for a test.
+    pub(crate) static PICTURE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// A transparent `w` × `h` picture, reserved without aborting; `None` when it can't be.
@@ -1045,7 +1057,7 @@ mod tests {
         };
         let rightward = DropShadow { dx: 20.0, dy: 0.0, blur: 0.0, opacity: 1.0, ..DropShadow::default() };
         let (mut map, view) = square_at(-55.0, Some(rightward));
-        map.layers[0].fill_layers = vec![FillLayer { color: None, pattern: burst }];
+        map.layers[0].fill_layers = vec![FillLayer { level: None, color: None, pattern: burst }];
         let pixels = crate::render_pixmap(&mut map, &view).unwrap();
         map.layers[0].shadow = None;
         let plain = crate::render_pixmap(&mut map, &view).unwrap();
@@ -1055,7 +1067,7 @@ mod tests {
         let conical: FillPattern = serde_json::from_str(r#"{"kind": "gradient", "shape": "conical"}"#).unwrap();
         let inward = DropShadow { dx: -20.0, ..rightward };
         let (mut map, view) = square_past_the_edge(5.0, Some(inward));
-        map.layers[0].fill_layers = vec![FillLayer { color: None, pattern: conical }];
+        map.layers[0].fill_layers = vec![FillLayer { level: None, color: None, pattern: conical }];
         // No outline, which a recording keeps as a path past the edge.
         let unlined = rustgis_map::Symbol { stroke_width: 0.0, ..map.layers[0].symbol(0) };
         map.layers[0].renderer = rustgis_map::Renderer::Single(unlined);
@@ -1127,7 +1139,7 @@ mod tests {
         use rustgis_map::fills::{FillLayer, FillPattern};
         let conical: FillPattern = serde_json::from_str(r#"{"kind": "gradient", "shape": "conical"}"#).unwrap();
         let (mut map, view) = square_past_the_edge(-20.0, None);
-        map.layers[0].fill_layers = vec![FillLayer { color: None, pattern: conical }];
+        map.layers[0].fill_layers = vec![FillLayer { level: None, color: None, pattern: conical }];
         let plain = picture_sizes(&crate::render_drawing(&mut map, &view).unwrap().finish().2);
         map.layers[0].shadow = Some(inward);
         PAD_LIMIT.with(|l| l.set(Some(100)));

@@ -1641,3 +1641,92 @@ fn open_guard_refuses_a_shared_web_scene_swapped_after_the_users_approval() {
 fn open_guard_refuses_a_shared_link_chart_swapped_after_the_users_approval() {
     saved_item_refused("a_shared_link_chart", "share.linkChart", "chart.html", json!({}));
 }
+
+#[test]
+fn open_guard_refuses_an_exported_session_log_swapped_after_the_users_approval() {
+    saved_item_refused("an_exported_session_log", "project.exportLog", "log.csv", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_session_log_exported_at_full_access_swapped_after_the_users_approval() {
+    let test = "a_session_log_exported_at_full_access";
+    let scope = assistant(AssistantAccess::Full);
+    if let Some((swap, out, landed)) = approved_write(with_items, test, scope, "project.exportLog", "log.csv", |out| json!({"path": out})) {
+        export_refused(&swap, &out, landed, YOURSELF);
+    }
+}
+
+#[test]
+fn open_guard_refuses_a_mosaic_swapped_after_the_users_approval() {
+    saved_item_refused("a_mosaic", "raster.mosaic", "m.tif", json!({"inputs": ["Dem", "Dem"]}));
+}
+
+#[test]
+fn open_guard_refuses_a_mosaic_at_a_padded_path_swapped_after_the_users_approval() {
+    let params = |out: &Path| json!({"inputs": ["Dem", "Dem"], "path": format!(" {} ", out.display())});
+    approved_write_refused(with_items, "a_mosaic_at_a_padded_path", "raster.mosaic", "m.tif", params);
+}
+
+#[test]
+fn open_guard_refuses_a_projected_raster_swapped_after_the_users_approval() {
+    saved_item_refused("a_projected_raster", "raster.project", "p.tif", json!({"layer": "Dem", "crs": "EPSG:3857"}));
+}
+
+#[test]
+fn open_guard_refuses_a_rasterized_layer_swapped_after_the_users_approval() {
+    saved_item_refused("a_rasterized_layer", "raster.rasterize", "r.tif", json!({"layer": "training", "cellSize": 0.01}));
+}
+
+#[test]
+fn open_guard_refuses_a_georeferenced_raster_swapped_after_the_users_approval() {
+    let params = json!({"layer": "Dem", "transform": "similarity", "points": [[0, 0, 0, 1], [1, 1, 1, 0]]});
+    saved_item_refused("a_georeferenced_raster", "raster.georeference", "g.tif", params);
+}
+
+/// A QGIS style beside a file, read under the run's guard once the file's folder is swapped for a
+/// link into the plugin folder, is refused, and that refusal is what stops Add Data.
+#[test]
+fn open_guard_refuses_a_style_beside_a_file_swapped_after_admission() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_style_beside_a_file_swapped_after_admission") {
+        return;
+    }
+    let swap = Swap::fresh("style-beside", "roads.geojson", GEOJSON.as_bytes());
+    for dir in [&swap.folder, &swap.protected] {
+        std::fs::write(dir.join("roads.qml"), "<qgis/>").unwrap();
+    }
+    let roots = vec![swap.protected.canonicalize().unwrap()];
+    let guard = rustgis_data::open_guard::Guard::new(roots, std::slice::from_ref(&swap.file), YOURSELF);
+    let path = swap.file.display().to_string();
+    let read = || crate::cmd::qgis::read_style_beside(&path).map(|beside| crate::cmd::qgis::style_refused(&beside));
+    assert_eq!(rustgis_data::open_guard::with_guard(Some(guard.clone()), read), Some(Ok(())));
+    swap.swap();
+    let style = swap.folder.join("roads.qml");
+    let refusal = format!(
+        "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {YOURSELF}",
+        style.display()
+    );
+    assert_eq!(rustgis_data::open_guard::with_guard(Some(guard), read), Some(Err(refusal)));
+}
+
+/// A QGIS style linked into the plugin folder after the user approved adding the file beside it
+/// stops the add, saying why: the file isn't added without it.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("style-linked", "roads.geojson", GEOJSON.as_bytes());
+    let style = swap.protected.join("roads.qml");
+    std::fs::write(&style, "<qgis/>").unwrap();
+    let scope = assistant(AssistantAccess::Full);
+    let call = Call::command("layer.addData", json!({"path": swap.file}));
+    let before = s.map().layers.len();
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("adding a file with its style doesn't ask") };
+    let linked = swap.folder.join("roads.qml");
+    std::os::unix::fs::symlink(&style, &linked).unwrap();
+    let error = s.run_permitted(scope, approved.allow(), &call).unwrap_err();
+    assert!(error.contains(&format!("{} is in, or links into", linked.display())), "{error}");
+    assert_eq!(s.map().layers.len(), before);
+}
