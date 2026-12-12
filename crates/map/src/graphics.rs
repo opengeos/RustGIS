@@ -281,13 +281,57 @@ pub fn wall_clock(utc: u64, offset: i32) -> u64 {
     utc.saturating_add_signed(i64::from(offset))
 }
 
-/// The computer's offset from UTC at `utc`, in seconds east, daylight saving included.
+/// The computer's offset from UTC at `utc`, in seconds east, daylight saving included. chrono's
+/// lookup of a moment always answers here: on Unix a zone it can't read is UTC, and the browser
+/// always gives one.
+#[cfg(not(windows))]
 fn local_offset(utc: u64) -> i32 {
     use chrono::{Offset, TimeZone};
     i64::try_from(utc)
         .ok()
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
         .map_or(0, |t| chrono::Local.offset_from_utc_datetime(&t.naive_utc()).fix().local_minus_utc())
+}
+
+/// The computer's offset from UTC at `utc`, in seconds east, daylight saving included. On Windows
+/// chrono's lookup of a moment panics when the system can't give the zone's rules for that year,
+/// so the offset is found from its lookup of wall times, which answers "none" then.
+#[cfg(windows)]
+fn local_offset(utc: u64) -> i32 {
+    use chrono::TimeZone;
+    zone_offset(utc, |wall| chrono::Local.offset_from_local_datetime(wall))
+}
+
+/// The offset of a zone at `utc` (seconds since 1970), in seconds east, from `zone`, its lookup
+/// of a wall time: the offset `o` whose wall times `utc + o` and a second later the zone reads
+/// back with `o`. The second later is for the moment of a change: chrono counts both edges of
+/// the skipped or repeated wall times as either side's, so both offsets read back there, and only
+/// the new one a second later. The offsets tried are the zone's at the wall times `utc` and a day
+/// either side, so both sides of a change are among them. A zone that answers none of them (its
+/// rules can't be read) gives UTC's, 0, said once in the log.
+#[cfg(any(windows, test))]
+fn zone_offset(utc: u64, zone: impl Fn(&chrono::NaiveDateTime) -> chrono::MappedLocalTime<chrono::FixedOffset>) -> i32 {
+    use chrono::LocalResult::{Ambiguous, Single};
+    let offsets = |wall: Option<chrono::NaiveDateTime>| match wall.map(|w| zone(&w)) {
+        Some(Single(o)) => vec![o.local_minus_utc()],
+        Some(Ambiguous(a, b)) => vec![a.local_minus_utc(), b.local_minus_utc()],
+        _ => Vec::new(),
+    };
+    let found = i64::try_from(utc).ok().and_then(|s| chrono::DateTime::from_timestamp(s, 0)).and_then(|t| {
+        let (t, day) = (t.naive_utc(), chrono::TimeDelta::days(1));
+        let reads_back = |o: i32| {
+            [0, 1].into_iter().all(|s| {
+                let wall = t.checked_add_signed(chrono::TimeDelta::seconds(i64::from(o) + s));
+                offsets(wall).contains(&o)
+            })
+        };
+        [Some(t), t.checked_sub_signed(day), t.checked_add_signed(day)].into_iter().flat_map(&offsets).find(|&o| reads_back(o))
+    });
+    found.unwrap_or_else(|| {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| log::warn!("the computer's time zone can't be read: {{date}} and {{time}} print UTC"));
+        0
+    })
 }
 
 /// Expands dynamic text tokens.
@@ -437,6 +481,69 @@ mod tests {
         let now = TokenValues::of(&crate::Map::new("m"), 1.0).now;
         let after = clock();
         assert!((before..=after).contains(&now), "{now}, the clock {before} to {after}");
+    }
+
+    #[test]
+    fn a_zones_offset_is_found_from_its_wall_times() {
+        // #4334's review: on Windows chrono's lookup of a moment panics when the zone's rules can't
+        // be read, so the offset is found from its lookup of wall times. A zone `base` seconds
+        // east, then each `(moment, offset)` change, read as chrono reads one on Windows
+        // (`lookup_with_dst_transitions`): both edges of a change's skipped or repeated wall times
+        // count as either side's.
+        use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime};
+        let zone = |base: i32, changes: Vec<(i64, i32)>| {
+            move |wall: &NaiveDateTime| {
+                let (w, fix) = (wall.and_utc().timestamp(), |o| FixedOffset::east_opt(o).unwrap());
+                let mut before = base;
+                for &(change, after) in &changes {
+                    let earliest = change + i64::from(before.min(after));
+                    let latest = change + i64::from(before.max(after));
+                    if w < earliest {
+                        return MappedLocalTime::Single(fix(before));
+                    }
+                    if w <= latest {
+                        return match () {
+                            _ if after < before => MappedLocalTime::Ambiguous(fix(before), fix(after)),
+                            _ if w == earliest => MappedLocalTime::Single(fix(before)),
+                            _ if w == latest => MappedLocalTime::Single(fix(after)),
+                            _ => MappedLocalTime::None,
+                        };
+                    }
+                    before = after;
+                }
+                MappedLocalTime::Single(fix(before))
+            }
+        };
+        let utc = |m: u32, d: u32, h: u32, min: u32| {
+            let t = NaiveDate::from_ymd_opt(2026, m, d).and_then(|d| d.and_hms_opt(h, min, 0)).unwrap();
+            u64::try_from(t.and_utc().timestamp()).unwrap()
+        };
+        let (h, m): (i32, i32) = (3600, 60);
+        // New York: −5 h, −4 h from 2026-03-08 07:00 UTC (2 am becomes 3 am), −5 h again from
+        // 2026-11-01 06:00 UTC (2 am becomes 1 am, which comes twice).
+        let changes = vec![(utc(3, 8, 7, 0) as i64, -4 * h), (utc(11, 1, 6, 0) as i64, -5 * h)];
+        let new_york = zone(-5 * h, changes);
+        assert_eq!(zone_offset(utc(3, 8, 7, 0) - 1, &new_york), -5 * h);
+        assert_eq!(zone_offset(utc(3, 8, 7, 0), &new_york), -4 * h);
+        assert_eq!(zone_offset(utc(7, 1, 12, 0), &new_york), -4 * h);
+        // 1:30 am twice: first in daylight time, then an hour later in standard time.
+        assert_eq!(zone_offset(utc(11, 1, 5, 30), &new_york), -4 * h);
+        assert_eq!(zone_offset(utc(11, 1, 6, 30), &new_york), -5 * h);
+        // 02:30 UTC read as a wall time falls in the hour New York skips: found a day either side.
+        assert_eq!(zone_offset(utc(3, 8, 2, 30), &new_york), -5 * h);
+        // Berlin, east of UTC: +1 h, +2 h from 2026-03-29 01:00 UTC, +1 h again from 2026-10-25
+        // 01:00 UTC. At the second of each change both offsets read back; the new one is right.
+        let changes = vec![(utc(3, 29, 1, 0) as i64, 2 * h), (utc(10, 25, 1, 0) as i64, h)];
+        let berlin = zone(h, changes);
+        assert_eq!(zone_offset(utc(3, 29, 1, 0) - 1, &berlin), h);
+        assert_eq!(zone_offset(utc(3, 29, 1, 0), &berlin), 2 * h);
+        assert_eq!(zone_offset(utc(10, 25, 1, 0) - 1, &berlin), 2 * h);
+        assert_eq!(zone_offset(utc(10, 25, 1, 0), &berlin), h);
+        // A zone east of UTC, by hours and minutes.
+        let kathmandu = zone(5 * h + 45 * m, Vec::new());
+        assert_eq!(zone_offset(utc(12, 10, 13, 36), &kathmandu), 5 * h + 45 * m);
+        // A zone that can't be read: UTC, with no panic.
+        assert_eq!(zone_offset(utc(12, 10, 13, 36), |_: &NaiveDateTime| MappedLocalTime::None), 0);
     }
 
     #[test]

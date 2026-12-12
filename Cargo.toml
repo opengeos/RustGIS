@@ -40,6 +40,9 @@ schemars = "1.2"
 log = "0.4"
 # std::time that also works in the browser (std panics on wasm32-unknown-unknown).
 web-time = "1"
+# The computer's time zone, for the clock `{date}` and `{time}` print (#4214); `wasmbind` reads
+# the browser's.
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 
 # geo / formats / rendering
 geo = "0.33"
