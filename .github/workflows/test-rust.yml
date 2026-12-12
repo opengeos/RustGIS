@@ -4,6 +4,12 @@ name: Rust tests
 # (a JSON list), for CI and CI on label, and the release build of the apps as well for the nightly
 # run.
 #
+# On Linux, the critical path of the merge queue, one job builds the tests and the shards run them
+# on several runners: `linux` archives the test binaries (`cargo nextest archive`) and runs the
+# checks that need the build, then `linux-shard` downloads the archive and runs one slice of the
+# tests each. The runners have four cores and the tests keep them busy, so slices cut the time the
+# tests take, not the build. macOS and Windows build and test in one job (`test`).
+#
 # The tests run under cargo-nextest, which runs a test that fails again, up to twice (the `ci`
 # profile in .config/nextest.toml). A test that passes on a retry is flaky: it is listed in the
 # job summary, and on a push to main ci.yml opens an issue for it. The retries are a stopgap for
@@ -37,17 +43,15 @@ permissions:
   contents: read
 
 jobs:
+  # macOS and Windows: build and test in one job each.
   test:
     name: Test (${{ matrix.os }})
+    if: join(fromJSON(inputs.os), ' ') != 'ubuntu-latest'
     runs-on: ${{ matrix.os }}
     # RUSTFLAGS replaces the `rustflags` in .cargo/config.toml, so Windows repeats the static C
-    # runtime the release builds link. Linux uses clang + mold for much faster linking of the
-    # large UI/engine test binaries.
+    # runtime the release builds link.
     env:
-      RUSTFLAGS: >-
-        ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static'
-        || (matrix.os == 'ubuntu-latest' && '-D warnings -C linker=clang -C link-arg=-fuse-ld=mold'
-        || '-D warnings') }}
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
       # Omit debug info in CI test builds (as lint, wasm, and schema already do): speeds up
       # codegen and linking of the 48 test binaries and shrinks the cross-platform Rust caches.
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -55,13 +59,13 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.os) }}
+        # Linux has its own jobs below.
+        exclude:
+          - os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install mold linker
-        if: matrix.os == 'ubuntu-latest' && inputs.packages != 'none'
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: inputs.packages != 'none'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -136,11 +140,87 @@ jobs:
       - name: Build release apps
         if: inputs.release-build
         run: cargo build --release --locked -p rustgis -p rustgis-cli
+
+  # Linux: builds the tests once and archives them for `linux-shard`, then runs what needs the
+  # build itself. A job's outputs are ready only when it ends, so everything here delays the
+  # shards: keep it to what is quick (about 30 s besides the build).
+  linux:
+    name: Build tests (ubuntu-latest)
+    if: contains(fromJSON(inputs.os), 'ubuntu-latest')
+    runs-on: ubuntu-latest
+    # clang + mold link the large UI/engine test binaries much faster.
+    env:
+      RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=mold
+      CARGO_PROFILE_DEV_DEBUG: 0
+    outputs:
+      shards: ${{ steps.build.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install mold linker
+        if: inputs.packages != 'none'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: inputs.packages != 'none'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: inputs.packages != 'none'
+        with:
+          # As in `test` above. The shards restore no cache and save none.
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.release-build }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        if: inputs.packages != 'none'
+        with:
+          tool: cargo-nextest@0.9.151
+      # The archive holds the test binaries, the programs the integration tests run and the build
+      # scripts' output; the shards check out the same commit at the same path, so the paths
+      # compiled into the tests hold there too. One shard per 4,000 tests, up to four: the whole
+      # workspace (about 15,500) gets four, a change to a leaf package one. None when the packages
+      # have no tests (`--no-tests=warn` in a single run before).
+      - name: Build the tests
+        id: build
+        if: inputs.packages != 'none'
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          TESTS_PER_SHARD: 4000
+          MAX_SHARDS: 4
+        run: |
+          set -euo pipefail
+          cargo nextest archive $PACKAGES --locked --archive-file "$RUNNER_TEMP/tests.tar.zst"
+          count="$(cargo nextest list $PACKAGES --locked --message-format json \
+            | jq '[."rust-suites"[].testcases[] | select(."filter-match".status == "matches")] | length')"
+          shards=$(( (count + TESTS_PER_SHARD - 1) / TESTS_PER_SHARD ))
+          [ "$shards" -le "$MAX_SHARDS" ] || shards=$MAX_SHARDS
+          echo "shards=$(jq -cn --argjson n "$shards" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+          size="$(du -h "$RUNNER_TEMP/tests.tar.zst" | cut -f1)"
+          echo "$count tests in $shards shards; archive $size." | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$count" -gt 0 ] || echo "::warning::No tests to run for $PACKAGES."
+      # Already compressed by zstd, so stored as it is.
+      - name: Keep the tests for the shards
+        if: inputs.packages != 'none' && steps.build.outputs.shards != '[]'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rust-tests-linux
+          path: ${{ runner.temp }}/tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+      # See `test` above.
+      - name: Doctests
+        if: inputs.packages == '--workspace'
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: cargo test --doc $PACKAGES --locked
+      - name: Layering check
+        if: inputs.packages != 'none'
+        run: cargo xtask layers
+      - name: Build release apps
+        if: inputs.release-build
+        run: cargo build --release --locked -p rustgis -p rustgis-cli
       # Last, so a disagreement here doesn't skip the doctests, layering check or release build.
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
+        if: github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
       - name: Compare generated polygon overlays with GEOS
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
+        if: github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
         id: overlay
         env:
           PACKAGES: ${{ inputs.packages }}
@@ -159,12 +239,11 @@ jobs:
       # The command line's peak memory per workflow, as a multiple of loading alone, against
       # xtask/memory-limits.txt (xtask/src/memory.rs). On Linux (GNU time), when the tests cover
       # rustgis-cli (as they do whenever a package it uses changes) or xtask itself (such as
-      # changes to memory-limits.txt or memory.rs). Reuses the rustgis-cli binary nextest built
-      # when the tests cover it. Otherwise (such as an xtask-only run) it builds rustgis-cli again,
-      # since a cached binary may be stale.
+      # changes to memory-limits.txt or memory.rs). Reuses the rustgis-cli binary built with the
+      # tests when they cover it. Otherwise (such as an xtask-only run) it builds rustgis-cli
+      # again, since a cached binary may be stale.
       - name: Peak memory
-        if: matrix.os == 'ubuntu-latest' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-cli ') || contains(format('{0} ', inputs.packages), '-p xtask '))
-        shell: bash
+        if: inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-cli ') || contains(format('{0} ', inputs.packages), '-p xtask ')
         env:
           PACKAGES: ${{ inputs.packages }}
         run: |
@@ -173,13 +252,78 @@ jobs:
             cargo build --locked -p rustgis-cli
           fi
           cargo xtask memory --cli target/debug/rustgis-cli
-      # Last in the job so Doctests, overlay comparison, and Peak memory all run without GDAL or
-      # DuckDB on PATH (matching a user without them). Installing them here reuses the exact test
-      # binaries already compiled on disk (0 s recompile, 0 extra runners). Pull requests and the
-      # merge queue run the targeted GDAL/DuckDB filter (~30 s); pushes to main and manual runs run
-      # the full unfiltered rustgis-data + rustgis-engine suite so a misnamed test is still caught.
+
+  # One slice of the tests `linux` built (`--partition slice`: round-robin over every test, so the
+  # numbered parts of a long test land on different shards), then the same slice of the GDAL and
+  # DuckDB tests. Needs no Rust toolchain or cache: nextest runs the archived binaries.
+  linux-shard:
+    name: Test (ubuntu-latest, ${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: linux
+    if: needs.linux.outputs.shards != '[]' && needs.linux.outputs.shards != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.linux.outputs.shards) }}
+    env:
+      SLICE: slice:${{ matrix.shard }}/${{ strategy.job-total }}
+      SHARD: ${{ matrix.shard }}
+    steps:
+      # The tests read fixtures from the checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-nextest@0.9.151
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rust-tests-linux
+          path: ${{ runner.temp }}
+      # Into target/ where `linux` built them, so that paths compiled into the tests
+      # (`env!("CARGO_BIN_EXE_…")`) hold; both runs below use it.
+      - name: Unpack the tests
+        run: |
+          set -euo pipefail
+          tar --zstd -xf "$RUNNER_TEMP/tests.tar.zst" -C "$GITHUB_WORKSPACE"
+          rm "$RUNNER_TEMP/tests.tar.zst"
+      - name: Tests
+        run: |
+          cargo nextest run --profile ci --no-tests=warn --partition "$SLICE" \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --workspace-remap "$GITHUB_WORKSPACE"
+      - name: Flaky tests
+        id: flaky
+        if: ${{ !cancelled() }}
+        run: |
+          .github/scripts/flaky-tests.sh target/nextest/ci/junit.xml > "flaky-ubuntu-latest-shard$SHARD.txt"
+          if [ -s "flaky-ubuntu-latest-shard$SHARD.txt" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Tests that passed only on a retry on ubuntu-latest: see the job summary."
+            {
+              echo "### Flaky tests (ubuntu-latest, $SLICE)"
+              echo
+              echo "These failed and then passed on a retry, so the run did not fail. Each is a bug to fix."
+              echo
+              sed 's/^/- `/; s/$/`/' "flaky-ubuntu-latest-shard$SHARD.txt"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # ci.yml's `flaky` job reads these on a push to main, and names the runner without the
+      # `-shard<n>`.
+      - name: Keep the flaky tests' names
+        if: ${{ !cancelled() && steps.flaky.outputs.found == 'true' && github.event_name == 'push' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: flaky-ubuntu-latest-shard${{ matrix.shard }}
+          path: flaky-ubuntu-latest-shard${{ matrix.shard }}.txt
+          retention-days: 1
+      # After the tests above, so they run without GDAL or DuckDB on PATH (matching a user without
+      # them). Pull requests and the merge queue run the targeted GDAL/DuckDB filter; pushes to main
+      # and manual runs run the full unfiltered rustgis-data + rustgis-engine suite so a misnamed
+      # test is still caught.
       - name: Install GDAL and DuckDB
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
+        if: github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
         env:
           # GDAL comes from the runner's packages (RustGIS needs 3.8 or later; the install step prints
           # the version). DuckDB's command line program is pinned by checksum.
@@ -201,10 +345,8 @@ jobs:
           "$RUNNER_TEMP/duckdb/duckdb" --version
       - name: GDAL and DuckDB
         id: gdal_duckdb
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
-        shell: bash
+        if: github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
         env:
-          PACKAGES: ${{ inputs.packages }}
           EVENT: ${{ github.event_name }}
           RUSTGIS_REQUIRE_GDAL: "1"
           RUSTGIS_REQUIRE_DUCKDB: "1"
@@ -216,28 +358,30 @@ jobs:
           else
             filter='package(rustgis-data) | package(rustgis-engine)'
           fi
-          cargo nextest run $PACKAGES --locked --profile ci --no-tests=warn -E "$filter"
+          cargo nextest run --profile ci --no-tests=warn --partition "$SLICE" -E "$filter" \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --workspace-remap "$GITHUB_WORKSPACE"
       - name: Flaky tests (GDAL and DuckDB)
         id: flaky_programs
         if: ${{ !cancelled() && steps.gdal_duckdb.outcome != 'skipped' }}
-        shell: bash
         run: |
-          .github/scripts/flaky-tests.sh target/nextest/ci/junit.xml > flaky-programs.txt
-          if [ -s flaky-programs.txt ]; then
+          .github/scripts/flaky-tests.sh target/nextest/ci/junit.xml > "flaky-programs-shard$SHARD.txt"
+          if [ -s "flaky-programs-shard$SHARD.txt" ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
             echo "::warning::Tests that passed only on a retry with GDAL and DuckDB: see the job summary."
             {
-              echo "### Flaky tests (GDAL and DuckDB)"
+              echo "### Flaky tests (GDAL and DuckDB, $SLICE)"
               echo
               echo "These failed and then passed on a retry, so the run did not fail. Each is a bug to fix."
               echo
-              sed 's/^/- `/; s/$/`/' flaky-programs.txt
+              sed 's/^/- `/; s/$/`/' "flaky-programs-shard$SHARD.txt"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Keep the GDAL and DuckDB flaky tests' names
         if: ${{ !cancelled() && steps.flaky_programs.outputs.found == 'true' && github.event_name == 'push' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: flaky-programs
-          path: flaky-programs.txt
+          name: flaky-programs-shard${{ matrix.shard }}
+          path: flaky-programs-shard${{ matrix.shard }}.txt
           retention-days: 1
