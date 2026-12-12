@@ -955,6 +955,30 @@ fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
     read_style(&qml, "polygons", &mut report).unwrap();
     assert!(texts(&report).iter().any(|t| t.contains("besides the layer's own")), "{:?}", texts(&report));
 
+    // A renderer's effect saved on its own (no stack, no `enabled` attribute) is read; its blur from
+    // before blurs had a unit is pixels, which QGIS reads as millimetres times 0.2645 (#4358
+    // review).
+    let lone = r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blur_level" value="10"/></Option></effect>"#;
+    let qml = format!(
+        r#"<qgis version="2.18.0"><renderer-v2 type="singleSymbol">{lone}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", "")
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    let sh = s.shadow.flatten().expect("the lone shadow");
+    assert!((sh.blur - 1.5 * 2.645 * 96.0 / 25.4).abs() < 1e-3, "{sh:?}");
+    // A graduated renderer by an expression keeps its first range's symbol: a shadow of a range
+    // left out isn't the layer's.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="graduatedSymbol" attr="value * 2"><ranges><range lower="0" upper="1" symbol="0" render="true"/><range lower="1" upper="2" symbol="1" render="true"/></ranges>
+        <symbols><symbol type="fill" name="0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/></layer></symbol>
+        <symbol type="fill" name="1" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/>{shadow}</layer></symbol></symbols></renderer-v2></qgis>"#
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(matches!(s.renderer, Some(Renderer::Single(_))), "{:?}", s.renderer);
+    assert_eq!((s.shadow, s.glow), (Some(None), Some(None)));
+
     // A symbol of its own, as an annotation's or a layout item's: its shadow is said, a plain one
     // says nothing.
     for (fx, said) in [(shadow.as_str(), true), ("", false)] {

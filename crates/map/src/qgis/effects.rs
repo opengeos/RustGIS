@@ -107,6 +107,15 @@ fn size(p: &[(String, String)], (k, unit_key): (&str, &str), or: f64, reference:
     in_points(v, unit, reference, layer, report)
 }
 
+/// An effect's blur radius (`blur_level`) in points. One saved before blurs had a unit (no
+/// `blur_unit`) is in pixels at 96 dpi, which QGIS reads as millimetres, times 0.2645.
+fn blur(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
+    let legacy =
+        prop(p, "blur_unit").is_none() && prop(p, "blur_level").and_then(|v| v.trim().parse::<f64>().ok()).is_some_and(f64::is_finite);
+    let v = size(p, ("blur_level", "blur_unit"), 2.645, reference, layer, report);
+    if legacy { v * 0.2645 } else { v }
+}
+
 /// An effect's opacity, 0 to 1: `opacity`, or QGIS 2's `transparency`.
 fn opacity(p: &[(String, String)]) -> f64 {
     let num = |k: &str| prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
@@ -131,7 +140,7 @@ fn shadow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &
     let shadow = DropShadow {
         dx: d * sin,
         dy: -d * cos,
-        blur: BLUR_SCALE * size(p, ("blur_level", "blur_unit"), 2.645, reference, layer, report),
+        blur: BLUR_SCALE * blur(p, reference, layer, report),
         color: prop(p, "color").and_then(color).unwrap_or(crate::Rgba::rgb(0, 0, 0)),
         opacity: opacity(p),
     };
@@ -152,7 +161,7 @@ fn glow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mu
     blending(p, "0", "outer glows'", layer, report);
     let glow = OuterGlow {
         spread: SPREAD_SCALE * size(p, ("spread", "spread_unit"), 2.0, reference, layer, report),
-        blur: BLUR_SCALE * size(p, ("blur_level", "blur_unit"), 2.645, reference, layer, report),
+        blur: BLUR_SCALE * blur(p, reference, layer, report),
         color: colour.and_then(color).unwrap_or(crate::Rgba::rgb(255, 255, 255)),
         opacity: opacity(p),
     };

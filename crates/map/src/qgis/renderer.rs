@@ -144,7 +144,12 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
         "heatmapRenderer" => heatmap(r, layer, style, report),
         other => report.skipped(layer, format!("its {other} renderer")),
     }
-    let effects = effects.try_borrow_mut().map(|mut all| std::mem::take(&mut *all)).unwrap_or_default();
+    // Those of the symbols the renderer keeps, where it set them; else every symbol's read.
+    let read_all = effects.try_borrow_mut().map(|mut all| std::mem::take(&mut *all)).unwrap_or_default();
+    let effects = match style.kept_effects.take() {
+        Some(kept) => kept.into_iter().map(|(shadow, glow)| super::effects::Effects { shadow, glow }).collect(),
+        None => read_all,
+    };
     symbol_effects(&effects, layer, style, report);
     // A renderer read here (not by the one inside a wrapper) says whether its markers turn.
     let wrapper = matches!(kind, "pointCluster" | "pointDisplacement" | "invertedPolygonRenderer" | "mergedFeatureRenderer");
@@ -1154,6 +1159,7 @@ fn graduated(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: 
             style.fill_layers = Some(c.fills.clone());
             style.renderer = Some(Renderer::Single(c.symbol));
             style.outlines.extend(c.outline_level);
+            style.kept_effects = Some(c.effects.iter().map(|f| (f.shadow, f.glow)).collect());
         }
         return;
     };
