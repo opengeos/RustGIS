@@ -9193,6 +9193,18 @@ fn publication_layouts_fit_their_pages() {
     let after = s.project.layouts[li].element(b).cloned().unwrap();
     assert_eq!((after.x, after.w), (boxed.x, boxed.w), "the box stays");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said");
+    // One of another kind is told by its name, as before.
+    s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "{scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 1_500_000.0})).unwrap();
+    let own = s.run("layout.addElement", &json!({"layout": li, "kind": "rectangle"})).unwrap()["element"].clone();
+    s.run("layout.update", &json!({"layout": li, "element": own, "name": "North Arrow", "x": x, "y": boxed.y, "w": 5.0, "h": 5.0}))
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "Escala aproximada da folha {scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 30_000_000.0})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said by name");
+    s.run("layout.removeElement", &json!({"layout": li, "element": own})).unwrap();
     // A text longer than the widest box, its box widened by hand for it: the width is kept.
     s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
     let long = "Escala aproximada da folha impressa em papel de formato A4 {scale}";
