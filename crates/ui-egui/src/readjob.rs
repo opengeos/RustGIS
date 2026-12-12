@@ -2377,7 +2377,7 @@ mod tests {
         let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&ds).unwrap());
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
-        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes, None, Box::new(Database(file)));
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes.clone(), None, Box::new(Database(file)));
         app.session.map_mut().layers.push(rustgis_engine::map::Layer::new_streamed(1, source));
         app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 3"})).unwrap();
         for name in ["A", "B"] {
@@ -2410,6 +2410,20 @@ mod tests {
         landed(&mut app, 60);
         assert_eq!(center(&app, 0), before, "the layout left takes no zoom");
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("was removed")), "{:?}", app.session.notices_since(mark));
+        // A layer given by name: two layers renamed before it lands so that the other has its
+        // name, and the frame still zooms to the layer it was asked for.
+        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes, None, Box::new(Database(file)));
+        app.session.map_mut().layers.push(rustgis_engine::map::Layer::new_streamed(2, source));
+        app.session.run("layer.definitionQuery", &json!({"layer": 2, "where": "site = 0"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 1, "name": "P"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 2, "name": "Q"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": "P"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 1, "name": "R"})).unwrap();
+        app.session.run("layer.rename", &json!({"layer": 2, "name": "P"})).unwrap();
+        landed(&mut app, 60);
+        assert!((center(&app, 0).x - 10.0).abs() < 1e-6, "layer 1's matches, not layer 2's: {:?}", center(&app, 0));
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it
