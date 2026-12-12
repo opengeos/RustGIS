@@ -550,8 +550,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   [`dropped.north-svg`](loss-codes.md#dropped.north-svg); `"svg":null` takes it away. A colour
   (`"fill"`, `"outline"`) reaches the SVG only through its `param(fill)` and `param(outline)`, and
   a command that gives one the SVG has no parameter for says so. PDF and SVG exports carry it as an
-  image, drawn at 256 to 700 pixels on its longer side whatever the export's resolution, so a large arrow in a high-resolution
-  print is softer than the built-in vector one.
+  image, said as the loss [`approximated.north-svg`](loss-codes.md#approximated.north-svg), drawn at
+  256 to 700 pixels on its longer side whatever the export's resolution, so a large arrow in a
+  high-resolution print is softer than the built-in vector one.
   A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
