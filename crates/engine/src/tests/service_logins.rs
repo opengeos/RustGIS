@@ -1527,7 +1527,7 @@ fn junk_login_parameters_never_panic() {
         "service.add",
     ] {
         for p in &junk {
-            let _ = run_seeing_panics(&mut s, "a session with a CSW connection", cmd, p, &mut panics);
+            let _ = run_seeing_panics(&mut s, cmd, p, &mut panics, || format!("with {p}"));
         }
     }
     assert_no_panics(&panics);
@@ -2960,7 +2960,7 @@ fn query_login_parameters_never_panic() {
     let mut panics = Panics::new();
     for cmd in ["connection.new", "connection.edit", "connection.login", "connection.logout", "connection.test", "map.addTiles"] {
         for p in &junk {
-            let _ = run_seeing_panics(&mut s, "a session with a CSW connection", cmd, p, &mut panics);
+            let _ = run_seeing_panics(&mut s, cmd, p, &mut panics, || format!("with {p}"));
         }
     }
     assert_no_panics(&panics);

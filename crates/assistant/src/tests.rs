@@ -929,15 +929,18 @@ fn hostile_arguments_never_panic() {
         json!({"query": "∑≈ç√ 🙂 a b c d e f g h i j k l m n o p", "limit": 100000}),
         json!({"tool": "buffer", "params": {"input": "Cities", "distance": "far"}}),
     ];
-    // A panic the session caught names its incident in the result or the error: listed, all of them.
+    // A panic the session caught names its incident in the result, the error or a notice: listed, all of them.
     let mut panics = Vec::new();
     for def in tools::defs() {
         for args in &junk {
             let c = ToolCall { id: "x".into(), name: def.name.into(), args: args.clone() };
             let _ = tools::gate(&s, &c);
             let _ = tools::summary(&c);
+            let mark = s.notice_mark();
             let r = run_tool_call(&mut s, &c);
-            if let Some(i) = rustgis_engine::data::incident::named(r.as_ref().unwrap_or_else(|e| e)) {
+            let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
+            let answer = std::iter::once(r.as_deref().unwrap_or_else(|e| e));
+            for i in answer.chain(notices).filter_map(rustgis_engine::data::incident::named) {
                 panics.push(format!("{} with {args}: {} at {:?}", def.name, i.message, i.location));
             }
             if let Ok(r) = r {
@@ -2233,9 +2236,11 @@ fn mcp_hostile_messages_never_panic() {
         for m in methods {
             for p in &junk {
                 let msg = json!({"jsonrpc": "2.0", "id": "a", "method": m, "params": p}).to_string();
+                let mark = s.notice_mark();
                 let answer = server.handle(&mut s, &msg);
                 assert!(answer.is_some(), "{m} {p}");
-                if let Some(i) = answer.as_deref().and_then(rustgis_engine::data::incident::named) {
+                let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
+                for i in answer.as_deref().into_iter().chain(notices).filter_map(rustgis_engine::data::incident::named) {
                     panics.push(format!("{m} with {p}: {} at {:?}", i.message, i.location));
                 }
             }

@@ -5116,7 +5116,7 @@ fn hostile_group_params_never_panic() {
         "layer.moveUp",
         "layer.moveDown",
     ];
-    // A panic `Session::run` caught is an error that names its incident: listed, all of them.
+    // A panic `Session::run` caught is an error or notice that names its incident: listed, all of them.
     let mut panics = Vec::new();
     for id in ids {
         for p in &junk {
@@ -5124,9 +5124,10 @@ fn hostile_group_params_never_panic() {
             s.run("group.add", &json!({"name": "A", "layers": ["Rivers", "Lakes"]})).unwrap();
             s.run("group.add", &json!({"name": "B"})).unwrap();
             s.run("group.add", &json!({"name": "C", "parent": "A", "layers": ["Lakes"]})).unwrap();
-            if let Err(e) = s.run(id, p)
-                && let Some(i) = rustgis_data::incident::named(&e)
-            {
+            let mark = s.notice_mark();
+            let error = s.run(id, p).err();
+            let notices = s.notices_since(mark).iter().map(|n| n.text.as_str());
+            for i in error.as_deref().into_iter().chain(notices).filter_map(rustgis_data::incident::named) {
                 panics.push(format!("{id} with {p}: {} at {:?}", i.message, i.location));
             }
             // The groups stay whole: each group's layers, its subgroups' too, sit together in
