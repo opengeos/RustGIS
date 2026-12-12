@@ -78,11 +78,17 @@ pub(super) fn north_arrow(
     text::styled_at(pm, "N", left, ny, px, outline, face, 0.0);
 }
 
+/// How many times `img` is scaled to fit in `r`: past 1 it is enlarged, softer than the arrow
+/// the SVG describes.
+pub(super) fn north_svg_scale(r: Rect, img: &tiny_skia::Pixmap) -> f32 {
+    (r.width() / img.width() as f32).min(r.height() / img.height() as f32)
+}
+
 /// A north arrow drawn from the user's own SVG `img` (#4308): fitted in `r`, turned about the
 /// middle of `r` so north lies `bearing` degrees anticlockwise of up, as [`north_arrow`] turns its arrow.
 pub(super) fn draw_north_svg(pm: &mut Canvas, r: Rect, img: &tiny_skia::Pixmap, bearing: f64) {
     let (iw, ih) = (img.width() as f32, img.height() as f32);
-    let s = (r.width() / iw).min(r.height() / ih);
+    let s = north_svg_scale(r, img);
     let (mx, my) = (r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
     // North lies `bearing` anticlockwise of the page's up, as in `north_arrow`.
     let degrees = if bearing.is_finite() { -bearing as f32 } else { 0.0 };

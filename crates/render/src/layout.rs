@@ -1043,14 +1043,23 @@ fn draw_page(
                 // The user's own SVG replaces the whole box, the `N` too; one that can't be drawn
                 // (the command refuses it, a saved file may hold it) leaves the arrow.
                 if let Some(img) = svg.as_ref().and_then(|t| crate::picture::north_svg(t, *fill, *outline).ok()) {
-                    // A PDF or SVG records the picture, not vectors: said once for each arrow.
-                    if pm.is_recording() {
+                    // Drawn from a picture, not vectors: a PDF or SVG records it as one, and a page
+                    // that enlarges it draws it soft. Said once for each arrow.
+                    let enlarged = !pm.is_recording() && north::north_svg_scale(r, &img) > 1.0;
+                    if pm.is_recording() || enlarged {
+                        let how = if enlarged {
+                            format!(
+                                "{} pixels on its longer side, which this page enlarges: it is softer than the built-in arrow",
+                                img.width().max(img.height())
+                            )
+                        } else {
+                            "256 to 700 pixels on its longer side, not as vectors: a large arrow in a high-resolution print is softer than the built-in one".to_string()
+                        };
                         crate::approximations::note_loss(
-                            format!("\0north svg as a picture {}\0{}", e.id, layout.name),
+                            format!("\0north svg as a picture {}\0{}\0{enlarged}", e.id, layout.name),
                             rustgis_data::loss::LossCode::ApproximatedNorthSvg,
                             format!(
-                                "The export draws the north arrow \"{}\" ({}) in layout '{}' from its SVG as a picture 256 to 700 pixels on \
-                                 its longer side, not as vectors: a large arrow in a high-resolution print is softer than the built-in one",
+                                "The north arrow \"{}\" ({}) in layout '{}' is drawn from its SVG as a picture {how}",
                                 notice_cut(&e.name),
                                 e.id,
                                 notice_cut(&layout.name)

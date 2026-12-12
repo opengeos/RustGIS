@@ -349,3 +349,28 @@ fn a_pdf_or_svg_export_says_it_draws_the_arrows_svg_as_a_picture() {
         assert!(said_of(&mut s, file).is_empty(), "{file}");
     }
 }
+
+/// A PNG draws the arrow's SVG from its picture of 256 to 700 pixels too: said when the page
+/// enlarges it (a big arrow at a high resolution), and only then (#4308).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_png_that_enlarges_the_arrows_svg_says_so_and_one_that_doesnt_does_not() {
+    use rustgis_data::loss::LossCode;
+    let dir = scratch("enlarged");
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    s.run("layout.update", &json!({"element": id, "x": 20, "y": 20, "w": 80, "h": 80})).unwrap();
+    let said_at = |s: &mut Session, dpi: u32| -> Vec<(String, Option<LossCode>)> {
+        let mark = s.notice_mark();
+        let path = dir.join(format!("a{dpi}.png")).display().to_string();
+        s.run("layout.export", &json!({"path": path, "dpi": dpi})).unwrap();
+        let notices = s.notices_since(mark);
+        notices.iter().filter(|n| n.text.contains("enlarges")).map(|n| (n.text.clone(), n.loss())).collect()
+    };
+    // 80 mm at 36 dpi is about 113 pixels: the picture is shrunk, nothing to say.
+    assert!(said_at(&mut s, 36).is_empty());
+    // At 300 dpi it is about 945 pixels, past the 700 the picture has.
+    let said = said_at(&mut s, 300);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].1, Some(LossCode::ApproximatedNorthSvg));
+    assert!(said[0].0.contains("\"North Arrow\" (") && said[0].0.contains("softer than the built-in arrow"), "{said:?}");
+}

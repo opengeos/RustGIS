@@ -561,7 +561,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a command that gives one the SVG has no parameter for says so. PDF and SVG exports carry it as an
   image, said as the loss [`approximated.north-svg`](loss-codes.md#approximated.north-svg), drawn at
   256 to 700 pixels on its longer side whatever the export's resolution, so a large arrow in a
-  high-resolution print is softer than the built-in vector one.
+  high-resolution print is softer than the built-in vector one; a page that enlarges the picture,
+  a PNG too, says so the same way.
   A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each

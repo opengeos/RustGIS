@@ -374,8 +374,8 @@ loss_codes! {
     ApproximatedNorthSvg => (
         "approximated.north-svg",
         Approximated,
-        "A layout north arrow's own SVG was drawn as a picture in a PDF or SVG export, 256 to 700 pixels on its longer side, not as vectors, so a large arrow in a high-resolution print is softer than the built-in vector arrow.",
-        "Where a sharp arrow matters, use the built-in arrow, or export a PNG at the resolution you need.",
+        "A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.",
+        "Where a sharp arrow matters, use the built-in arrow, or make the arrow's box smaller so its picture isn't enlarged.",
     ),
     ApproximatedDatum => (
         "approximated.datum",

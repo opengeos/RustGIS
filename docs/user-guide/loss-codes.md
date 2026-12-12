@@ -602,13 +602,14 @@ PDF text may be drawn with a substitute font, or not drawn, because a font the p
 
 ### `approximated.north-svg` { #approximated.north-svg }
 
-A layout north arrow's own SVG was drawn as a picture in a PDF or SVG export, 256 to 700 pixels on its longer side, not as vectors, so a large arrow in a high-resolution print is softer than the built-in vector arrow.
+A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.
 
 **Where you see it:** a PDF or SVG export of a layout that has a north
-arrow drawn from its own SVG (`svg` on a north arrow). A PNG export is pixels anyway, and the
-built-in arrow is vectors, so neither says it.
+arrow drawn from its own SVG (`svg` on a north arrow), and a PNG export, or the layout view, whose
+page makes that arrow bigger than its picture. A PNG that draws it smaller says nothing, and the
+built-in arrow is vectors, so it never says it.
 
-**What to do:** Where a sharp arrow matters, use the built-in arrow, or export a PNG at the resolution you need.
+**What to do:** Where a sharp arrow matters, use the built-in arrow, or make the arrow's box smaller so its picture isn't enlarged.
 
 ## Assumed
 
