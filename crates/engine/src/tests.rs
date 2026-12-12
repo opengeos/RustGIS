@@ -20236,6 +20236,273 @@ fn raster_resampling_class_names_follow_the_values_and_report_losses() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn raster_export_review_tool_notice_preserves_path_and_band_guidance() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let dir = std::env::temp_dir().join(format!("rustgis-mosaic-band-guidance-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let filename = if cfg!(target_os = "windows") { "mosaic.tif" } else { "give \"band\" for another.tif" };
+    let path = dir.join(filename);
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new(
+        "Multi",
+        2,
+        2,
+        vec![vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]],
+        gt,
+        Crs::LonLat,
+        None,
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    let bytes = geotiff::write(&r, 0).unwrap();
+    let mut s = Session::new(Project::default());
+    crate::cmd::raster::add_raster(&mut s, "Multi", rustgis_map::RasterLayer::from_bytes(r, "multi.tif", bytes)).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.mosaic", &json!({"inputs":["Multi","Multi"],"name":"Mosaic","path":path})).unwrap();
+    assert!(path.is_file());
+    let notes = s.notices_since(mark);
+    let note = &notes.iter().find(|n| n.text.starts_with("Exported ")).unwrap().text;
+    assert!(note.starts_with(&format!("Exported {}", path.display())), "{note}");
+    assert!(note.contains("1 of its 2 bands written"), "{note}");
+    let instruction = "export the resulting layer with share.exportRaster and give \"band\" for another, or \"all\"";
+    assert_eq!(note.matches(instruction).count(), 1, "{note}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A raster clipped, resampled, mosaicked, warped or pixel-edited from one with values rounded when it
+/// was read keeps a mark
+/// of them, with no count (it holds an unknown share), and its export says so; one made from a
+/// clean raster says nothing of rounding (#1614).
+#[test]
+fn rasters_made_from_rounded_ones_keep_the_rounded_note() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-rounded-part-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    const SOME: &str = "some values in it may have been rounded to 32-bit floats";
+    let raster = |s: &Session, name: &str| s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    let mut s = Session::new(Project::default());
+    for (file, values, rounded) in
+        [("ids.asc", "16777217 100000001\n1234567.891 7", true), ("clean.asc", "16777216 12.3\n123.4567 7", false)]
+    {
+        let path = dir.join(file);
+        std::fs::write(&path, format!("ncols 2\nnrows 2\nxllcorner 10\nyllcorner 40\ncellsize 1\n{values}")).unwrap();
+        let id = s.run("layer.addData", &json!({"path": path})).unwrap()["layer"].as_u64().unwrap();
+        let name = s.map().layer(id as u32).unwrap().name.clone();
+        let clip = format!("{name}_part");
+        s.run("raster.process", &json!({"layer": name, "operation": "clip", "extent": [10.2, 41.2, 10.8, 41.8], "name": clip})).unwrap();
+        let clipped = raster(&s, &clip);
+        assert_eq!((clipped.width, clipped.height, clipped.rounded.is_empty()), (1, 1, true), "{file}");
+        assert_eq!(clipped.rounded_some, if rounded { vec![true] } else { vec![] }, "{file}");
+        let (half, joined) = (format!("{name}_half"), format!("{name}_joined"));
+        s.run("raster.process", &json!({"layer": name, "operation": "resample", "factor": 2, "name": half})).unwrap();
+        s.run("raster.mosaic", &json!({"inputs": [clip, name], "name": joined})).unwrap();
+        let warped = format!("{name}_warped");
+        let points = [[0, 0, 10, 42], [2, 0, 12, 42], [0, 2, 10, 40]];
+        let fit = json!({"layer": name, "transform": "affine", "crs": 4326, "pointsCrs": 4326, "points": points, "name": warped});
+        s.run("raster.georeference", &fit).unwrap();
+        let projected = format!("{name}_projected");
+        let projected_file = format!("{name}_projected_file");
+        for (output, file) in [(&projected, false), (&projected_file, true)] {
+            let mut p = json!({"layer":name, "crs":4326, "extent":[10,40,12,42], "cellSize":0.5, "name":output});
+            if file {
+                p["path"] = json!(dir.join(format!("{output}.tif")));
+            }
+            let mark = s.notice_mark();
+            s.run("raster.project", &p).unwrap();
+            assert_eq!(
+                s.notices_since(mark).iter().any(|n| n.text.contains(SOME)),
+                file && rounded,
+                "{output}: {:?}",
+                s.notices_since(mark)
+            );
+        }
+        s.run(
+            "raster.editPixels",
+            &json!({"layer": name, "polygon": [[10.1, 40.1], [10.9, 40.1], [10.9, 40.9], [10.1, 40.9]], "value": 1}),
+        )
+        .unwrap();
+        for layer in
+            [clip.as_str(), half.as_str(), joined.as_str(), warped.as_str(), projected.as_str(), projected_file.as_str(), name.as_str()]
+        {
+            let mark = s.notice_mark();
+            s.run("share.exportRaster", &json!({"layer": layer, "path": dir.join(format!("{layer}.tif"))})).unwrap();
+            let notes = s.notices_since(mark);
+            assert_eq!(notes.iter().any(|n| n.text.contains(SOME)), rounded, "{layer}: {notes:?}");
+            // No count is given: the whole file's would be wrong for a part of it.
+            assert!(!notes.iter().any(|n| n.text.contains("3 values in it")), "{layer}: {notes:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A raster derived from a multiband grey one (resampled, clipped, pixel-edited) keeps every band
+/// in the project: saved and reopened, its bands are as they were.
+#[test]
+fn derived_multiband_rasters_keep_every_band_in_the_project() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-derived-bands-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 42.0, pixel_width: 0.5, pixel_height: -0.5 };
+    let bands = vec![(0..16).map(|i| i as f32).collect(), (0..16).map(|i| 100.0 + i as f32).collect()];
+    let r = Raster::new("two", 4, 4, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let path = dir.join("two.tif");
+    std::fs::write(&path, geotiff::write_all(&r).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    s.run("raster.process", &json!({"layer": "two", "operation": "resample", "factor": 2, "name": "half"})).unwrap();
+    s.run("raster.process", &json!({"layer": "two", "operation": "clip", "extent": [10.0, 40.0, 11.0, 41.0], "name": "part"})).unwrap();
+    s.run("raster.editPixels", &json!({"layer": "two", "polygon": [[10.1, 41.6], [10.4, 41.6], [10.4, 41.9], [10.1, 41.9]], "value": 1}))
+        .unwrap();
+    let bands = |s: &Session, name: &str| {
+        let r = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+        r.bands.iter().map(|b| b.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let before: Vec<_> = ["half", "part", "two"].iter().map(|name| bands(&s, name)).collect();
+    assert!(before.iter().all(|b| b.len() == 2));
+    // Each derived band comes from its own source band: the first's values are under 16, the
+    // second's 100 or more (NaN where a cell has none).
+    for (name, bands) in ["half", "part"].iter().zip(&before) {
+        let values = |b: usize| bands[b].iter().map(|v| f32::from_bits(*v)).filter(|v| v.is_finite()).collect::<Vec<_>>();
+        assert!(!values(1).is_empty() && values(0).iter().all(|v| *v < 16.0) && values(1).iter().all(|v| *v >= 100.0), "{name}");
+        // Clipping and resampling are linear, so each derived cell keeps band 2 = band 1 + 100.
+        let (first, second) = (&bands[0], &bands[1]);
+        assert!(
+            first.iter().zip(second).all(|(a, b)| {
+                let (a, b) = (f32::from_bits(*a), f32::from_bits(*b));
+                (a.is_nan() && b.is_nan()) || (b - a - 100.0).abs() < 1e-3
+            }),
+            "{name}"
+        );
+    }
+    // The edit set its pixel (the top-left one) in both bands and left the next one alone.
+    let pixel = |band: usize, i: usize| before[2][band][i];
+    assert_eq!([pixel(0, 0), pixel(1, 0), pixel(1, 1)], [1.0f32, 1.0, 101.0].map(f32::to_bits));
+    let proj = dir.join("bands.rgis");
+    s.run("project.saveAs", &json!({"path": proj})).unwrap();
+    s.run("project.open", &json!({"path": proj})).unwrap();
+    for (name, before) in ["half", "part", "two"].iter().zip(before) {
+        assert_eq!(bands(&s, name), before, "{name}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Equidistant Cylindrical typed as WKT, on a layer's inputs (Define Projection, a CSV's `crs`,
+/// an export), says which formula it is read with, once; typed by its EPSG code it says nothing.
+#[test]
+fn projection_review_typed_layer_inputs_report_the_formula_choice() {
+    let wkt = include_str!("../../data/src/raster/wkt2_corpus.tsv")
+        .lines()
+        .find(|row| row.starts_with("EPSG:4087\t"))
+        .unwrap()
+        .split('\t')
+        .nth(5)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-typed-eqc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (definition, expected) in [(wkt, 1), ("EPSG:4087", 0)] {
+        for mode in ["define", "csv", "export"] {
+            let mut session = world();
+            let mark = session.notice_mark();
+            match mode {
+                "define" => {
+                    session.run("layer.defineProjection", &json!({"layer":"Cities","crs":definition})).unwrap();
+                }
+                "csv" => {
+                    let path = dir.join("point.csv");
+                    std::fs::write(&path, "e,n\n0,4984944.377977743\n").unwrap();
+                    let result = session.run("layer.addData", &json!({"path":path,"x":"e","y":"n","crs":definition})).unwrap();
+                    let layer = session.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap();
+                    let lonlat = layer.dataset.in_lonlat().unwrap();
+                    assert!((lonlat.features[0].geometry.as_ref().unwrap().label_point().unwrap().y - 45.0).abs() < 1e-9);
+                }
+                _ => {
+                    session
+                        .run(
+                            "share.exportLayer",
+                            &json!({"layer":"Cities","path":dir.join(format!("export-{expected}.shp")),"crs":definition}),
+                        )
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                session.notices_since(mark).iter().filter(|notice| notice.text.contains("EPSG method 1028")).count(),
+                expected,
+                "{mode}: {:?}",
+                session.notices_since(mark)
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A grid typed WKT gives (UTM zone 17N on NAD 27, bound to WGS 84 by the NTv2 grid `conus`, as
+/// PROJ 9.8.1 writes it) isn't applied, which a CSV's `crs`, Define Projection and an export's
+/// `crs` each say; a code (EPSG:32617) says nothing of it (#1678).
+#[test]
+fn a_typed_crs_says_its_grid_isnt_applied() {
+    let bound = r#"BOUNDCRS[SOURCECRS[PROJCRS["unknown",BASEGEOGCRS["unknown",DATUM["North American Datum 1927",ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]],ID["EPSG",6267]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8901]]],CONVERSION["UTM zone 17N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",-81,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]],ID["EPSG",16017]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1,ID["EPSG",9001]]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1,ID["EPSG",9001]]]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["unknown to WGS84",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#;
+    let said =
+        "crs: the definition's NTv2 transformation to WGS 84 (conus) isn't applied, so positions may be off by as much as that shift";
+    let dir = std::env::temp_dir().join(format!("rustgis-typed-grid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("point.csv");
+    std::fs::write(&csv, "e,n\n500000,4800000\n").unwrap();
+    for (definition, expected) in [(bound, 1), ("EPSG:32617", 0)] {
+        let mut s = Session::new(Project::default());
+        // The notice, and every notice of a transformation not applied or missing: only it, or none.
+        let count = |s: &Session, mark| {
+            let notices = s.notices_since(mark);
+            let of = |text: &str| notices.iter().filter(|n| n.text.contains(text)).count();
+            let shifts = notices.iter().filter(|n| n.text.contains("isn't applied") || n.text.contains("has no transformation")).count();
+            (of(said), shifts)
+        };
+        let mark = s.notice_mark();
+        let added = s.run("layer.addData", &json!({"path": csv, "x": "e", "y": "n", "crs": definition})).unwrap();
+        let id = added["layer"].as_u64().unwrap() as u32;
+        // On UTM zone 17N's central meridian, 81°W.
+        let at = s.map().layer(id).unwrap().dataset.in_lonlat().unwrap().features[0].geometry.as_ref().unwrap().label_point().unwrap();
+        assert!((at.x + 81.0).abs() < 1e-3, "{at:?}");
+        assert_eq!(count(&s, mark), (expected, expected), "csv {definition}: {:?}", s.notices_since(mark));
+        let mark = s.notice_mark();
+        s.run("layer.defineProjection", &json!({"layer": id, "crs": definition})).unwrap();
+        assert_eq!(count(&s, mark), (expected, expected), "define {definition}: {:?}", s.notices_since(mark));
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": id, "path": dir.join(format!("out-{expected}.shp")), "crs": definition})).unwrap();
+        assert_eq!(count(&s, mark), (expected, expected), "export {definition}: {:?}", s.notices_since(mark));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn projection_review_layout_grid_reports_the_formula_choice() {
+    let wkt = include_str!("../../data/src/raster/wkt2_corpus.tsv")
+        .lines()
+        .find(|row| row.starts_with("EPSG:4087\t"))
+        .unwrap()
+        .split('\t')
+        .nth(5)
+        .unwrap();
+    for (definition, expected) in [(wkt, 1), ("EPSG:4087", 0)] {
+        let mut session = world();
+        session.run("layout.new", &json!({"template":"map"})).unwrap();
+        let frame = session.project.layouts[0].elements.iter().find(|element| element.kind.code() == "mapFrame").unwrap().id;
+        for (command, params) in [
+            ("layout.addElement", json!({"kind":"grid","type":"measured","crs":definition})),
+            ("layout.update", json!({"element":frame,"grid":{"type":"measured","crs":definition}})),
+        ] {
+            let mark = session.notice_mark();
+            session.run(command, &params).unwrap();
+            assert_eq!(
+                session.notices_since(mark).iter().filter(|notice| notice.text.contains("EPSG method 1028")).count(),
+                expected,
+                "{command}"
+            );
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn projection_review_zarr_parameters_report_the_formula_choice() {
@@ -35720,7 +35987,7 @@ fn a_cog_window_comes_in_as_a_raster() {
     let mark = s.notice_mark();
     s.run("share.exportRaster", &json!({"layer": "Paired", "path": out.display().to_string()})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|n| n.contains("; 1 of its 2 bands written (give \"band\" for another)")), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("; 1 of its 2 bands written (give \"band\" for another, or \"all\")")), "{said:?}");
     // A colour raster of five bands writes its colour ones, whatever `band` is: not pointed to it.
     let mut five = rustgis_data::raster::Raster::new(
         "Five",
@@ -35774,6 +36041,311 @@ fn a_cog_window_comes_in_as_a_raster() {
     let cover = raster(&s, "Cover");
     assert!(matches!(cover.color, ColorHint::Palette(_)));
     assert_eq!(cover.bands[0].class_name(15.0), Some("Pasture"));
+}
+
+/// `share.exportRaster` with `"band": "all"` writes every band of a raster that isn't a colour one
+/// (#4064); without `band` it still writes the first, and a band it can't use is refused.
+#[test]
+fn export_raster_band_all_writes_every_band() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-all-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let make = |name: &str, color: ColorHint| {
+        let bands: Vec<Vec<f32>> =
+            (0..3).map(|b| (0..16).map(|i| if i == 5 { -9999.0 } else { i as f32 * 1.5 + b as f32 * 100.25 }).collect()).collect();
+        let mut r = Raster::new(name, 4, 4, bands, gt, Crs::LonLat, Some(-9999.0), color, "Float32").unwrap();
+        for (b, n) in r.bands.iter_mut().zip(["Red", "Green", "Blue"]) {
+            b.name = n.into();
+        }
+        r
+    };
+    let mut s = Session::new(Project::default());
+    let add = |s: &mut Session, r: Raster| {
+        let name = r.name.clone();
+        let bytes = geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(s, &name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    };
+    add(&mut s, make("Reflectance", ColorHint::Gray));
+    let notes = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<String>>();
+    // "all": three bands, the same values, type, no-data, names, CRS and transform.
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("all.tif"), "band": "all"})).unwrap();
+    assert!(notes(&s, mark).iter().any(|n| n.ends_with("; all 3 bands written")), "{:?}", notes(&s, mark));
+    assert!(notes(&s, mark).iter().all(|n| !n.contains("as NaN")), "{:?}", notes(&s, mark));
+    let (want, got) = (make("Reflectance", ColorHint::Gray), read_path(&dir.join("all.tif")).unwrap());
+    assert_eq!(got.band_count(), 3);
+    assert!(got.bands.iter().zip(&want.bands).all(|(g, w)| g.data == w.data));
+    assert_eq!(got.bands.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Red", "Green", "Blue"]);
+    assert_eq!((got.data_type.as_str(), got.nodata, got.transform, got.crs.label()), ("Float32", Some(-9999.0), gt, want.crs.label()));
+    // Without `band`: band 1 only, with the hint now naming "all".
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("default.tif")})).unwrap();
+    assert!(
+        notes(&s, mark).iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another, or \"all\")")),
+        "{:?}",
+        notes(&s, mark)
+    );
+    let one = read_path(&dir.join("default.tif")).unwrap();
+    assert_eq!((one.band_count(), one.bands[0].data == want.bands[0].data), (1, true));
+    // A number picks one band.
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("two.tif"), "band": 2})).unwrap();
+    let two = read_path(&dir.join("two.tif")).unwrap();
+    assert_eq!((two.band_count(), two.bands[0].data == want.bands[1].data), (1, true));
+    // Anything else is refused, with no file written; so is "all" with a cloud-optimised file.
+    let whole = "band must be a whole number from 1 to 3 or \"all\"";
+    for (bad, want) in [
+        (json!("blue"), whole),
+        (json!(true), whole),
+        (json!([1, 2]), whole),
+        (json!(1.5), whole),
+        (json!(2.9), whole),
+        (json!(0), "band 0: the raster has bands 1–3"),
+        (json!(4), "band 4: the raster has bands 1–3"),
+    ] {
+        let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": bad})).unwrap_err();
+        assert_eq!(e, want, "{bad}");
+    }
+    assert!(!dir.join("bad.tif").exists());
+    let e = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("bad.tif"), "band": "all", "cog": true})).unwrap_err();
+    assert!(e.contains("cloud-optimised"), "{e}");
+    // A colour raster keeps writing its colour bands.
+    add(&mut s, make("Colour", ColorHint::Rgb { alpha: false }));
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Colour", "path": at("colour.tif"), "band": "all"})).unwrap();
+    assert!(notes(&s, mark).iter().all(|n| !n.contains("bands written")), "{:?}", notes(&s, mark));
+    let colour = read_path(&dir.join("colour.tif")).unwrap();
+    assert_eq!((colour.band_count(), &colour.color), (3, &ColorHint::Rgb { alpha: false }));
+    // So does one with five bands: "all" is not read as every band, and with "cog" it is accepted.
+    let five_bands: Vec<Vec<f32>> = (0..5).map(|b| (0..16).map(|i| (i + b) as f32).collect()).collect();
+    let five = Raster::new("Five", 4, 4, five_bands, gt, Crs::LonLat, None, ColorHint::Rgb { alpha: false }, "Byte").unwrap();
+    add(&mut s, five);
+    for (name, cog) in [("five.tif", false), ("five-cog.tif", true)] {
+        let mark = s.notice_mark();
+        s.run("share.exportRaster", &json!({"layer": "Five", "path": at(name), "band": "all", "cog": cog})).unwrap();
+        assert!(notes(&s, mark).iter().any(|n| n.contains("; 3 of its 5 bands written (its colour bands)")), "{:?}", notes(&s, mark));
+        assert!(notes(&s, mark).iter().all(|n| !n.contains("bands written") || !n.contains("all 5")), "{:?}", notes(&s, mark));
+        assert_eq!(read_path(&dir.join(name)).unwrap().band_count(), 3, "{name}");
+    }
+    // A cloud-optimised file of a multiband raster writes one band and does not offer "all", which
+    // it would refuse.
+    let mark = s.notice_mark();
+    s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": at("cog.tif"), "cog": true})).unwrap();
+    let said = notes(&s, mark);
+    assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another)")), "{said:?}");
+    assert!(said.iter().all(|n| !n.contains("or \"all\"")), "{said:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An export of every band says when the file marks no-data as NaN where the layer's is a number
+/// (a UInt16 grey-alpha raster whose opaque alpha scaled to 1 would equal its no-data 1), and says
+/// nothing of it where the no-data is kept; a file of every band past the memory the plan allows
+/// is refused, not buffered whole (#4064).
+#[test]
+fn export_raster_band_all_says_nodata_written_as_nan_and_holds_to_memory() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-all-nan-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let grey_alpha = |name: &str, nodata: Option<f64>| {
+        let grey: Vec<f32> = (0..16).map(|i| 100.0 + i as f32 * 7.0).collect();
+        let alpha = vec![65535.0; 16];
+        Raster::new(name, 4, 4, vec![grey, alpha], gt, Crs::LonLat, nodata, ColorHint::GrayAlpha, "UInt16").unwrap()
+    };
+    let mut s = Session::new(Project::default());
+    for (name, nodata) in [("Hits", Some(1.0)), ("Clear", Some(7.0)), ("Unset", None)] {
+        let r = grey_alpha(name, nodata);
+        let bytes = rustgis_data::raster::geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    }
+    let say = |s: &mut Session, name: &str| {
+        let mark = s.notice_mark();
+        let path = dir.join(format!("{name}.tif")).display().to_string();
+        s.run("share.exportRaster", &json!({"layer": name, "path": path, "band": "all"})).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<String>>()
+    };
+    let said = say(&mut s, "Hits");
+    assert!(said.iter().any(|n| n.contains("; all 2 bands written; no-data 1 written as NaN")), "{said:?}");
+    assert_ne!(read_path(&dir.join("Hits.tif")).unwrap().nodata, Some(1.0));
+    for name in ["Clear", "Unset"] {
+        let said = say(&mut s, name);
+        assert!(said.iter().any(|n| n.contains("; all 2 bands written")), "{name}: {said:?}");
+        assert!(said.iter().all(|n| !n.contains("as NaN")), "{name}: {said:?}");
+    }
+    // The file of every band is held to what memory allows: refused past it, whole within it.
+    let r = grey_alpha("Hits", Some(7.0));
+    let at = dir.join("limited.tif").display().to_string();
+    let e = crate::cmd::raster::every_band_bytes(&r, &at, 10).unwrap_err();
+    assert!(e.starts_with(&at) && e.contains("would take more than the 1 MiB there is memory for"), "{e}");
+    let bytes = crate::cmd::raster::every_band_bytes(&r, &at, 1 << 20).unwrap();
+    assert_eq!(bytes, rustgis_data::raster::geotiff::write_all(&r).unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `"band": "all"` where files are downloaded (the browser): `share.exportRaster` and
+/// `geotiff_bytes` both write every band within the room a download has (#4064), and the note says
+/// so; with too little room both are refused as such, lossy or clean.
+#[test]
+fn export_raster_band_all_downloads_every_band_within_the_room() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let bands: Vec<Vec<f32>> = (0..3).map(|b| (0..16).map(|i| i as f32 * 1.5 + b as f32 * 100.25).collect()).collect();
+    let want = Raster::new("Reflectance", 4, 4, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let expected = geotiff::write_all(&want).unwrap();
+    let session = || {
+        let mut s = Session::new(Project::default());
+        s.queue_gp_files = true;
+        let bytes = geotiff::write_all(&want).unwrap();
+        crate::cmd::raster::add_raster(&mut s, "Reflectance", rustgis_map::RasterLayer::from_bytes(want.clone(), "Reflectance.tif", bytes))
+            .unwrap();
+        s
+    };
+    // Room enough: the browser download holds every band, and says so.
+    let mut s = session();
+    // The note is in the pending answer's messages, and said again once the download is taken.
+    let answer = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "all.tif", "band": "all"})).unwrap();
+    let said: Vec<&str> = answer["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+    assert!(said.iter().any(|n| n.ends_with("; all 3 bands written")), "{answer}");
+    let files = s.take_gp_files();
+    assert_eq!(files.len(), 1, "{:?}", files.iter().map(|f| &f.1).collect::<Vec<_>>());
+    assert_eq!(files[0].2.as_slice(), expected.as_slice());
+    // Without `band`: band 1 only, as the file path does.
+    let answer = s.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "one.tif"})).unwrap();
+    let said: Vec<&str> = answer["messages"].as_array().unwrap().iter().filter_map(|m| m.as_str()).collect();
+    assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another, or \"all\")")), "{answer}");
+    // `geotiff_bytes` writes the same bytes, with the same note.
+    let mut s = session();
+    let mark = s.notice_mark();
+    let (name, bytes) = crate::cmd::raster::geotiff_bytes(&mut s, &json!({"layer": "Reflectance", "band": "all"})).unwrap();
+    assert_eq!((name.as_str(), bytes.as_slice()), ("Reflectance", expected.as_slice()));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.ends_with("; all 3 bands written")), "{said:?}");
+    // Too little room: stopped as the file passes it, by both.
+    let mut small = session();
+    small.download_cap = Some(10);
+    let e = small.run("share.exportRaster", &json!({"layer": "Reflectance", "path": "all.tif", "band": "all"})).unwrap_err();
+    assert!(e.contains("all.tif: stopped once the file passed the"), "{e}");
+    assert!(small.take_gp_files().is_empty());
+    let e = crate::cmd::raster::geotiff_bytes(&mut small, &json!({"layer": "Reflectance", "band": "all"})).unwrap_err();
+    assert!(e.contains("Reflectance.tif: stopped once the file passed the"), "{e}");
+}
+
+/// Text and numeric dBase losses are counted only in rows the exported file holds.
+#[test]
+fn shapefile_value_losses_reach_export_notices() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+    let dir = std::env::temp_dir().join(format!("rustgis-shp-value-notices-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ds = Dataset::new(
+        "Values",
+        GeometryType::Point,
+        vec![Field::new("description", FieldType::Text), Field::new("id", FieldType::Integer), Field::new("number", FieldType::Double)],
+    );
+    ds.push(
+        Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))),
+        vec![Attr::Text("é".repeat(150)), Attr::Int(9_007_199_254_740_993), Attr::Float(1.5e30)],
+    );
+    ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(3.0, 4.0))), vec![Attr::Text("fits".into()), Attr::Int(1), Attr::Float(1e-30)]);
+    ds.push(None, vec![Attr::Text("x".repeat(300)), Attr::Int(i64::MAX), Attr::Float(1e-30)]);
+    let mut s = Session::new(Project::default());
+    let id = s.map_mut().add_dataset(ds.clone());
+    s.project.add_table(ds);
+    for command in ["share.exportLayer", "share.exportTable"] {
+        for ext in ["shp", "zip"] {
+            let path = dir.join(format!("{command}.{ext}"));
+            let mark = s.notice_mark();
+            let params =
+                if command == "share.exportLayer" { json!({"layer":id,"path":path}) } else { json!({"table":"Values","path":path}) };
+            s.run(command, &params).unwrap();
+            let (back, _) = rustgis_data::io::read_path(&path).unwrap();
+            assert_eq!(back.features.len(), 2);
+            let field = |name: &str| back.fields.iter().position(|f| f.name == name).unwrap();
+            assert_eq!(back.features[0].attrs[field("descriptio")], Attr::Text("é".repeat(127)));
+            assert_eq!(back.features[0].attrs[field("id")], Attr::Null);
+            assert_eq!(back.features[0].attrs[field("number")], Attr::Null);
+            assert_eq!(back.features[1].attrs[field("number")], Attr::Null);
+            let notices: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            assert!(
+                notices.iter().any(|n| n.contains("1 text value") && n.contains("254 bytes") && n.contains("description")),
+                "{command}: {notices:?}"
+            );
+            assert!(
+                notices.iter().any(|n| n.contains("3 values") && n.contains("id") && n.contains("number") && n.contains("left empty")),
+                "{command}: {notices:?}"
+            );
+            assert!(notices.iter().any(|n| n.contains("1 features left out of the Shapefile")), "{command}: {notices:?}");
+        }
+    }
+    // A clean table gives neither loss notice; other formats keep the lossy attributes.
+    let mut clean = s.project.tables[0].dataset.clone();
+    clean.name = "Fits".into();
+    clean.features.truncate_rows(1);
+    clean.features.edit_rows(|rows| {
+        rows[0].attrs = vec![Attr::Text("fits".into()), Attr::Int(1), Attr::Float(1.25)];
+    });
+    s.project.add_table(clean);
+    for (table, ext) in [("Fits", "shp"), ("Fits", "zip"), ("Values", "geojson")] {
+        let mark = s.notice_mark();
+        s.run("share.exportTable", &json!({"table":table,"path":dir.join(format!("{table}.{ext}"))})).unwrap();
+        assert!(
+            !s.notices_since(mark).iter().any(|n| n.text.contains("254 bytes") || n.text.contains("left empty")),
+            "{:?}",
+            s.notices_since(mark)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A GeoParquet export writes a value its column's type can't hold as null and says how many,
+/// in which fields; a clean export says nothing of it.
+#[test]
+fn geoparquet_export_says_which_values_it_wrote_as_null() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+    let dir = std::env::temp_dir().join(format!("rustgis-parquet-unfit-notices-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fields = vec![Field::new("id", FieldType::Integer), Field::new("open", FieldType::Boolean), Field::new("name", FieldType::Text)];
+    let mut ds = Dataset::new("Values", GeometryType::Point, fields);
+    let at = |x: f64| Some(Geometry::Point(rustgis_geom::Coord::new(x, 2.0)));
+    ds.push(at(1.0), vec![Attr::Float(1.5), Attr::Text("yes".into()), Attr::Text("a".into())]);
+    ds.push(at(2.0), vec![Attr::Text("two".into()), Attr::Bool(true), Attr::Int(2)]);
+    ds.push(at(3.0), vec![Attr::Int(3), Attr::Null, Attr::Null]);
+    let mut clean = ds.clone();
+    clean.name = "Fits".into();
+    clean.features.truncate_rows(1);
+    clean.features.edit_rows(|rows| {
+        rows[0].attrs = vec![Attr::Int(1), Attr::Bool(false), Attr::Text("a".into())];
+    });
+    let mut s = Session::new(Project::default());
+    let lossy_id = s.map_mut().add_dataset(ds.clone());
+    let clean_id = s.map_mut().add_dataset(clean.clone());
+    s.project.add_table(ds);
+    s.project.add_table(clean);
+    for command in ["share.exportLayer", "share.exportTable"] {
+        for (layer, table, lossy) in [(lossy_id, "Values", true), (clean_id, "Fits", false)] {
+            let path = dir.join(format!("{command}-{table}.parquet"));
+            let mark = s.notice_mark();
+            let params =
+                if command == "share.exportLayer" { json!({"layer":layer,"path":path}) } else { json!({"table":table,"path":path}) };
+            s.run(command, &params).unwrap();
+            let notices: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let said = notices.iter().any(|n| n.contains("written as null"));
+            if lossy {
+                assert!(
+                    notices.iter().any(|n| n.contains("3 values") && n.contains("'id', 'open'") && n.contains("written as null")),
+                    "{command}: {notices:?}"
+                );
+                let (back, _) = rustgis_data::io::read_path(&path).unwrap();
+                assert_eq!(back.features[0].attrs[0], Attr::Null);
+                assert_eq!(back.features[1].attrs[2], Attr::Text("2".into()));
+            } else {
+                assert!(!said, "{command}: {notices:?}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Exporting to a GeoPackage says which field names it changed to be unique ignoring case, as
