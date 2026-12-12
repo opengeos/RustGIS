@@ -83,11 +83,14 @@ pub struct PictureGap {
     /// The name of the file it was read from, when it keeps one; never its folders.
     pub file: Option<String>,
     pub why: PictureLoss,
+    /// What is wrong with a north arrow's SVG, after "its image" ([`crate::MarkerRefusal::what`]).
+    pub reason: Option<String>,
 }
 
 /// The visible pictures of `layout` whose image doesn't draw ([`picture_draws`]), drawn as a grey
-/// box, and the north arrows whose SVG doesn't, drawn as the built-in arrow, in the order of its elements. A hidden picture draws nothing and isn't listed, nor is one
-/// with none of its box on the page ([`on_page`], the test legend pictures are checked by):
+/// box, and the north arrows whose SVG doesn't, drawn as the built-in arrow, in the order of its
+/// elements. A hidden picture draws nothing and isn't listed, nor is one with none of its box on
+/// the page ([`on_page`], the test legend pictures are checked by):
 /// the page shows none of its grey box.
 pub fn pictures_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<PictureGap> {
     // Where the page draws each picture: an anchored one is where its frame shows its place, and
@@ -95,8 +98,19 @@ pub fn pictures_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<PictureGap> {
     let layout = &*super::anchored_page(layout, maps);
     let gaps = layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).filter_map(|e| {
         if let ElementKind::NorthArrow { svg: Some(text), fill, outline, .. } = &e.kind {
-            let draws = crate::picture::north_svg(text, *fill, *outline).is_ok();
-            return (!draws).then(|| PictureGap { id: e.id, name: e.name.clone(), layout: None, file: None, why: PictureLoss::NorthSvg });
+            let Err(why) = crate::picture::north_svg(text, *fill, *outline) else { return None };
+            let reason = match why {
+                crate::MarkerRefusal::TooManyBytes => format!("is over {} KiB", crate::NORTH_SVG_BYTES >> 10),
+                why => why.what().to_string(),
+            };
+            return Some(PictureGap {
+                id: e.id,
+                name: e.name.clone(),
+                layout: None,
+                file: None,
+                why: PictureLoss::NorthSvg,
+                reason: Some(reason),
+            });
         }
         let ElementKind::Picture { image, .. } = &e.kind else { return None };
         if picture_draws(image) {
@@ -104,7 +118,7 @@ pub fn pictures_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<PictureGap> {
         }
         let why = if image.trim().is_empty() { PictureLoss::NoImage } else { PictureLoss::Undrawable };
         let file = e.kind.picture_source().and_then(picture_file_name).map(String::from);
-        Some(PictureGap { id: e.id, name: e.name.clone(), layout: None, file, why })
+        Some(PictureGap { id: e.id, name: e.name.clone(), layout: None, file, why, reason: None })
     });
     gaps.collect()
 }
@@ -150,9 +164,10 @@ pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<Note> {
                     Some(layout) => format!("{} in layout '{}'", notice_cut(&g.name), notice_cut(layout)),
                     None => notice_cut(&g.name),
                 };
-                match &g.file {
-                    Some(file) => format!("{name} ({}, {})", g.id, notice_cut(file)),
-                    None => format!("{name} ({})", g.id),
+                match (&g.file, &g.reason) {
+                    (_, Some(reason)) => format!("{name} ({}, its image {reason})", g.id),
+                    (Some(file), None) => format!("{name} ({}, {})", g.id, notice_cut(file)),
+                    (None, None) => format!("{name} ({})", g.id),
                 }
             });
             let mut named = named.collect::<Vec<_>>().join("; ");
@@ -169,14 +184,9 @@ pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<Note> {
                     ),
                     WAY_BACK,
                 ),
-                PictureLoss::NorthSvg => (
-                    format!(
-                        "{n} north arrow(s) have an SVG that can't be drawn (not an SVG image, or over {} KiB) and are drawn as the \
-                         built-in arrow",
-                        crate::NORTH_SVG_BYTES >> 10
-                    ),
-                    WAY_BACK_SVG,
-                ),
+                PictureLoss::NorthSvg => {
+                    (format!("{n} north arrow(s) have an SVG that can't be drawn and are drawn as the built-in arrow"), WAY_BACK_SVG)
+                }
             };
             let code = if why == PictureLoss::NorthSvg { LossCode::DroppedNorthSvg } else { LossCode::DroppedPicture };
             Some(Note::loss(code, format!("{what}: {named}; {way}")))
@@ -354,9 +364,10 @@ mod tests {
                 layout: None,
                 file: Some("north.png".to_string()),
                 why: PictureLoss::NoImage,
+                reason: None,
             })
             .collect();
-        gaps.push(PictureGap { id: 13, name: "Inset".to_string(), layout: None, file: None, why: PictureLoss::Undrawable });
+        gaps.push(PictureGap { id: 13, name: "Inset".to_string(), layout: None, file: None, why: PictureLoss::Undrawable, reason: None });
         let said = said_text(&gaps);
         assert_eq!(said.len(), 2, "{said:?}");
         let head = "12 layout picture(s) have no image and are drawn as a grey box: Logo 1 (1, north.png); ";
@@ -378,7 +389,8 @@ mod tests {
     fn a_north_arrow_whose_svg_cant_be_drawn_is_listed() {
         let good = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0 L10 5 L0 5 Z"/></svg>"#;
         let mut l = Layout::new("Arrows", 100.0, 80.0);
-        let arrows: [Option<&str>; 5] = [None, Some(good), Some("not an image"), Some("<svg"), Some("again not svg")];
+        let filtered = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><filter id="f"><feGaussianBlur stdDeviation="3"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"#;
+        let arrows: [Option<&str>; 5] = [None, Some(good), Some("not an image"), Some(filtered), Some("again not svg")];
         for svg in arrows {
             let mut kind = ElementKind::north_arrow(1);
             if let ElementKind::NorthArrow { svg: slot, .. } = &mut kind {
@@ -395,7 +407,13 @@ mod tests {
         let said = said_text(&gaps);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("2 north arrow(s) have an SVG that can't be drawn"), "{}", said[0]);
-        assert!(said[0].contains("are drawn as the built-in arrow: North Arrow (3); North Arrow (4); "), "{}", said[0]);
+        // Each arrow says why its own SVG isn't drawn, not one reason for all.
+        assert!(
+            said[0].contains("are drawn as the built-in arrow: North Arrow (3, its image isn't a PNG, JPEG or SVG RustGIS reads); "),
+            "{}",
+            said[0]
+        );
+        assert!(said[0].contains("North Arrow (4, its image is an SVG with filters, text, images,"), "{}", said[0]);
         assert!(said[0].contains("layout.update and \"svg\""), "{}", said[0]);
         assert_eq!(pictures_notices(&gaps)[0].loss, Some(LossCode::DroppedNorthSvg));
         // Clean side: nothing is said when every SVG draws or none is set.
@@ -414,6 +432,7 @@ mod tests {
             layout: layout.map(String::from),
             file: Some("north.png".to_string()),
             why: PictureLoss::NoImage,
+            reason: None,
         };
         let alone = said_text(&[gap(None)]);
         let cut = format!(": {}… (4, north.png);", "n".repeat(100));

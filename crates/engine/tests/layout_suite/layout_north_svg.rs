@@ -276,8 +276,26 @@ fn keys_an_svg_arrow_does_not_draw_are_said() {
     // One key reads as one: "style isn't drawn".
     let said = update(&mut s, json!({"style": "compass"}));
     assert!(said.len() == 1 && said[0].contains("style isn't drawn:"), "{said:?}");
-    // The colours are drawn into the SVG: nothing to say.
-    assert!(update(&mut s, json!({"fill": "#336699", "outline": "#112233"})).is_empty());
+    // The colours reach the SVG only where it has `param(fill)` or `param(outline)`: SQUARE has
+    // the first, so `fill` is drawn and says nothing, and `outline` is told it isn't.
+    let param_notes = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("has no param(")).collect()
+    };
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fill": "#336699"})).unwrap();
+    assert!(param_notes(&s, mark).is_empty());
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "outline": "#112233"})).unwrap();
+    let said = param_notes(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("Element Properties: outline isn't applied: the SVG has no param(outline)"), "{said:?}");
+    // An SVG with neither names both.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "svg": r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#, "fill": "#336699", "outline": "#112233"})).unwrap();
+    let said = param_notes(&s, mark);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("fill, outline aren't applied: the SVG has no param(fill) or param(outline)"), "{said:?}");
+    s.run("layout.update", &json!({"element": id, "svg": SQUARE})).unwrap();
     // The same keys, with the SVG taken away in the same call: the arrow is drawn from them.
     assert!(update(&mut s, json!({"svg": null, "style": "star"})).is_empty());
     // An arrow with none says nothing for them.

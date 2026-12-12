@@ -706,6 +706,13 @@ thread_local! {
     static NORTH_SVG: RefCell<NorthKept> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether an arrow's SVG `text` has a `param(fill…)` and a `param(outline…)` for its colours to
+/// set ([`north_svg`]): the colours reach an SVG only through them.
+pub fn north_svg_takes_colours(text: &str) -> (bool, bool) {
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("param(fill"), lower.contains("param(outline"))
+}
+
 /// A north arrow's SVG `text` drawn as a marker's image is (#4308): its `param(fill)` and
 /// `param(outline)` set from `fill` and `outline`, read within the same caps ([`north_drawn`]) and
 /// kept for the next frame by where `text` is, so a frame hashes nothing: the element and its
@@ -731,7 +738,8 @@ pub fn north_svg(text: &Arc<str>, fill: rustgis_map::Rgba, outline: rustgis_map:
     if let Some(found) = hit {
         return found;
     }
-    // shortcut: the outline's width is the marker default (0.8 pt of 24), not a setting, until a user asks.
+    // shortcut: `param(outline-width)` is always the marker default (0.8 pt of a 24 pt box), as no setting
+    // of the arrow gives it; add one when a user asks.
     let colours = SvgColours { fill, outline, outline_width: 0.8, size: 24.0 };
     let found = north_drawn(text, &colours).map(Arc::new);
     NORTH_SVG.with(|kept| {

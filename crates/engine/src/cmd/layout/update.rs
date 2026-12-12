@@ -45,17 +45,25 @@ fn too_long() -> String {
 }
 
 /// What a north arrow that has an SVG after `p` is told of the keys `p` gives that it takes and
-/// doesn't draw (#4308): the SVG draws the whole arrow, the `N` too, so the colours apply (they
-/// are set in the SVG) and these do not. Said as `title`, naming the keys given.
+/// doesn't draw (#4308), said as `title`: `style`, `font`, `fallback` and the halo keys, since the
+/// SVG draws the whole arrow, the `N` too; and `fill` or `outline`, which reach the SVG only
+/// through its `param(fill)` and `param(outline)`, when it has none for them.
 pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: usize, id: u32, p: &Value, title: &str) {
-    let svg = s.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| e.kind.north_arrow_uses_svg());
+    let Some(ElementKind::NorthArrow { svg: Some(text), .. }) = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind)
+    else {
+        return;
+    };
+    let (sets_fill, sets_outline) = rustgis_render::north_svg_takes_colours(text);
+    let bare: Vec<&str> =
+        [("fill", sets_fill), ("outline", sets_outline)].into_iter().filter(|(k, sets)| !sets && gives(p, k)).map(|(k, _)| k).collect();
     let given: Vec<&str> = ["style", "font", "fallback"].into_iter().chain(HALO_KEYS).filter(|k| gives(p, k)).collect();
-    if svg && !given.is_empty() {
-        let list = given.join(", ");
-        s.notify(
-            format!("{title}: {list} {} drawn: the SVG draws the arrow, the N too", if given.len() == 1 { "isn't" } else { "aren't" }),
-            false,
-        );
+    let verb = |n: usize| if n == 1 { "isn't" } else { "aren't" };
+    if !given.is_empty() {
+        s.notify(format!("{title}: {} {} drawn: the SVG draws the arrow, the N too", given.join(", "), verb(given.len())), false);
+    }
+    if !bare.is_empty() {
+        let missing = bare.iter().map(|k| format!("param({k})")).collect::<Vec<_>>().join(" or ");
+        s.notify(format!("{title}: {} {} applied: the SVG has no {missing} to set", bare.join(", "), verb(bare.len())), false);
     }
 }
 

@@ -1434,7 +1434,7 @@ mod tests {
             session.run("layout.update", &json!({"element": id, "x": x})).unwrap();
         }
         let total = session.undo_memory.held(&session.project, &session.undo, &session.redo);
-        assert!(total - open < svg.len() as u64, "the text held once: {open} then {total}");
+        assert!(total.saturating_sub(open) < svg.len() as u64, "the text held once: {open} then {total}");
     }
 
     #[test]
