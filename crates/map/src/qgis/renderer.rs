@@ -26,8 +26,9 @@ pub(super) fn reference_scale(r: Node) -> Option<f64> {
 /// scale and symbol levels.
 pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     read_depth(r, layer, style, report, 0);
-    // A renderer read sets the layer's shadow and glow, to none where QGIS draws no effect.
-    if style.renderer.is_some() && style.shadow.is_none() {
+    // A renderer read (a heat map's too) sets the layer's shadow and glow, to none where QGIS
+    // draws no effect.
+    if (style.renderer.is_some() || style.heat.is_some()) && style.shadow.is_none() {
         (style.shadow, style.glow) = (Some(None), Some(None));
     }
     // Classes switched off are kept only where they matter: in a point cluster or displacement

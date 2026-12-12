@@ -445,7 +445,8 @@ Each layer keeps its look:
   renderer's are left out, each noted. A glow coloured by a ramp takes its first colour, a shadow
   or glow over the symbols is drawn under them, one drawn without them (no Source in its stack)
   is drawn with them, and a blending mode other than QGIS's default is drawn as RustGIS blends, each noted. Inner
-  shadows and glows, blurs, colour effects and transforms are left out, noted.
+  shadows and glows, blurs, colour effects, transforms, stacks inside a stack and effects of
+  other kinds are left out, noted.
 - **Layer settings**: opacity, blending, visibility range, filter (subset string), and the
   reference scale.
 - **Diagrams**: pie charts as pie [diagrams](cartography.md#diagrams), their slices in QGIS's order and

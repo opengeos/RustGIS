@@ -295,7 +295,8 @@ pub struct Style {
     /// only where it lies flat ([`Style::left_flat`]). Import metadata only.
     pub extrusion_flat_notes: Vec<String>,
     /// Its drop shadow and glow, from QGIS's draw effects (the renderer's, else a symbol layer's),
-    /// both set when a renderer is read: `Some(None)` takes one the layer had off.
+    /// both set when a renderer (a heat map's too) is read: `Some(None)` takes one the layer had
+    /// off.
     pub shadow: Option<Option<crate::effects::DropShadow>>,
     pub glow: Option<Option<crate::effects::OuterGlow>>,
     /// Its points drawn as a heat map (QGIS's heat map renderer), applied to a point layer.

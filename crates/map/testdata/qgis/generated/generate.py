@@ -218,7 +218,6 @@ for eff in sorted(QgsApplication.paintEffectRegistry().effects()):
     attempt(f"effect {eff}", one)
 
 
-
 # Effects as QGIS's Draw Effects dialog makes them, the source drawn after: a drop shadow on the
 # renderer (the whole layer's), an outer glow on the symbol layer, each set off its defaults.
 def effects_with_source():

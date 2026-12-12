@@ -159,12 +159,12 @@ fn glow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mu
     glow.drawn()
 }
 
-/// Notes an offset, a spread or a blur past what RustGIS draws, drawn at its limit.
+/// Notes an offset, a spread or a blur outside what RustGIS draws, drawn at its nearest.
 fn held(past: bool, layer: &str, report: &mut Report) {
     if past {
         report.approximated(
             layer,
-            "shadows and glows larger than RustGIS draws (offsets past 100 points, spreads and blurs past 50), drawn at its limits",
+            "shadows and glows outside what RustGIS draws (offsets up to 100 points either way, spreads and blurs from 0 to 50), drawn at its nearest",
         );
     }
 }

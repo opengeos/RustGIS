@@ -802,7 +802,6 @@ fn what_rustgis_has_no_place_for_is_noted() {
     assert_eq!(p.layers.iter().find(|l| l.name == "A").and_then(|l| l.style.time.as_deref()), Some("day"));
 }
 
-/// A raster style file with `renderer` as its renderer and `pipe` after it in the pipe.
 /// A corpus style, read for a layer named "polygons".
 fn corpus_style(file: &str) -> (Style, Report) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml").join(file);
@@ -894,8 +893,16 @@ fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
     assert!(l.shadow.is_some() && l.glow.is_none());
     corpus_style("effect-drawSource.qml").0.apply(&mut l);
     assert_eq!((l.shadow, l.glow), (None, None));
+    // A heat map style, which sets no renderer of RustGIS's, takes them off too.
+    let mut p = points_in(rustgis_data::raster::Crs::Epsg(2056));
+    p.shadow = Some(crate::effects::DropShadow::default());
+    let (heat, _) = corpus_style("renderer-heatmapRenderer.qml");
+    assert!(heat.heat.is_some() && heat.renderer.is_none(), "{heat:?}");
+    heat.apply(&mut p);
+    assert_eq!((p.shadow, p.glow), (None, None));
 }
 
+/// A raster style file with `renderer` as its renderer and `pipe` after it in the pipe.
 fn raster_qml(renderer: &str, pipe: &str) -> String {
     format!(
         r#"<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'><qgis version="4.2.3" layerType="Raster"><pipe>{renderer}{pipe}</pipe><blendMode>0</blendMode></qgis>"#
