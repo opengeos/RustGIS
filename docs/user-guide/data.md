@@ -142,8 +142,18 @@ the table's name beside it (`input_name`). The **XY Table To Point** tool
 ([Geoprocessing](analysis.md), and a table's right-click menu) makes points of a table already in
 the project, from two fields of coordinates and their coordinate system. The points keep the table's
 numbers, held in that system, which exports use by default; a row whose numbers have no place in
-longitude/latitude gets no point. In a text field a single comma is the decimal separator
-(`1,234` is 1.234); thousands separators are not read.
+longitude/latitude gets no point. In a coordinate field of text, XY Table To Point reads a single
+comma as the decimal separator (`1,234` is 1.234) and never reads thousands separators; that is
+separate from how a delimited-text file's columns are read, below.
+
+**Numbers written with thousands separators.** A delimited-text column whose values are all
+plain numbers or grouped numbers (`"12,345"`, `"1,234,567.5"`, or `"1.234.567,5"` with `.` as the
+group mark) is read as a numeric field when the whole column fits one convention and at least one
+value only that convention allows (two or more groups, or both marks). A notice says so:
+`'affected': read as numbers, ',' taken as thousands separator (3 values)`. A column of
+single groups only (`1,234` and `5,678`: 1234 or 1.234) stays text, and so does a column that mixes
+grouped numbers with other text; the notice says why. Columns with no grouped-looking value are
+read as before, without a notice.
 
 **Use a polygon's published interior point.** To place TIGER interior points, run **XY Table
 To Point** with the polygon layer as **Input Table**. Set **X Field** to `INTPTLON` and **Y Field**
@@ -514,6 +524,21 @@ their ids between views: the table's integer primary key, else the row's place i
 rows of a view or a partitioned table without a key are numbered as read, so theirs can change
 between views).
 
+A definition query ([expression](expressions.md)) on a layer read a view at a time is sent to the server with
+each view, for the part of it that means exactly the same there: comparisons of whole-number,
+decimal and text fields with a value, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `IS NULL` and `LIKE`
+(text compared ignoring case, as the expression does, for values in ASCII). Only the rows
+matching what the server takes cross the network, and a sample of a crowded view is a sample of
+those. When it takes all of the query, they are the matches; the layer still checks a `LIKE`
+again, as the expression can answer a very long one differently. The rest of a query (functions,
+arithmetic, dates, `<` and `>` on text, text outside ASCII) is applied to the rows each view reads.
+A crowded view can leave matches out either way, and `layer.definitionQuery` says so.
+
+**Zoom To Layer** on a filtered table asks the server for the extent of the rows the query keeps
+(`ST_Extent`), within the same 10-second limit as the table's other probes. A query the server
+applies only in part, or a server that doesn't answer in time, zooms to the whole table and says
+why.
+
 `date` columns are read as dates, and `timestamp` and `timestamptz` columns as date-times:
 a `timestamp` stays the wall-clock time it holds, and a `timestamptz` is the instant, shown in UTC
 whatever the server's or database's time zone. Values a date field can't hold (`infinity`, a
@@ -724,6 +749,11 @@ becomes a layer per type, points on top. Features keep their ids between views f
 integer primary key; a table without one has its rows numbered as read, so theirs can change
 between views.
 
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE` with a backslash.
+Doubles and decimals are compared as the numbers RustGIS reads; a condition on a `FLOAT`,
+`BIGINT UNSIGNED`, `YEAR`, `BIT`, `DATE`, `DATETIME` or `TIMESTAMP` column, or a `TINYINT(1)` flag, stays with the layer.
+
 Passwords are never written to the project and last for the session unless you opt in with
 **Remember on this computer** for a named desktop connection. The same exact-address reconnect,
 chooser and Forget rules in [Named connections](#named-connections) apply. `MYSQL_PWD` can serve when you explicitly
@@ -766,6 +796,8 @@ more rows match than a view draws; small tables are loaded whole. Curves are lin
 coordinates converted to longitude/latitude. Only rows with the first non-null geometry's SRID
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE`, a list of more than 10 texts, a float too small to be normal, more than 2,000 values, and a `BIT`, `DATE`, `DATETIME`, `DATETIME2`, `SMALLDATETIME` or `DATETIMEOFFSET` column, which the layer applies.
 
 `date` columns are read as dates, and `datetime`, `datetime2` and `smalldatetime` columns as
 date-times without a zone. A `datetimeoffset` keeps its offset. RustGIS keeps times to the
@@ -1640,9 +1672,14 @@ and how much memory is free. If total memory is unknown, Automatic uses 4 GiB on
 1 GiB in the web app.
 
 Use **Settings › Performance › Whole-Read Memory** to set a custom cap in MiB for subsequent
-reads. The desktop planner can still use less than the cap. When it can't determine total memory, the
-cap can lower the 4 GiB fallback. The web app allows caps up to
-1,024 MiB to leave space for the rest of the app. The preference is kept with the app's settings.
+reads. On the desktop a custom cap can go past Automatic's quarter: it is given up to
+three-quarters of the computer's memory, less what RustGIS already holds, and no more than is
+free less a margin, so the last quarter stays for drawing and the window. A cap of 256 MiB or
+less is always given in full, and a larger one never gets less than 256 MiB. When the cap is
+more than RustGIS can give, it says so when you set it, and a read it refuses names the smaller
+budget. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
+caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
+app's settings.
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
 The Python setting applies to the whole process. Use `mib=None` to restore Automatic, or
@@ -1712,8 +1749,18 @@ Add a GeoTIFF or an ASCII grid with **Add Data**, by dropping it on the window, 
 by picking it. Local ASCII grids can be up to 1 GiB; ASCII-grid uploads are limited to 256 MiB in the web app.
 A TIFF or PNG without coordinates opens as a scan to place with **Georeference**; see
 [Supported Data Formats](data-formats.md). An ASCII grid takes its coordinate system from a `.prj`
-file next to it (as a Shapefile does); otherwise, and always for uploads, it must be in
-longitude/latitude degrees, and is read as WGS 84 with a notice. On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
+file next to it (as a Shapefile does), or from the `crs` parameter of `layer.addData`,
+`layer.addDataBytes` or `layer.addUrl`. An explicit `crs` takes precedence over a `.prj` and is
+kept when the project reopens. Without either, coordinates must fit longitude/latitude degrees
+and are read as WGS 84 with a notice; coordinates outside those degrees are refused. ASCII-grid URLs can
+omit a file extension: the header identifies the format. For example:
+
+```bash
+rustgis-cli run --cmd 'layer.addUrl={"url":"https://example.org/coverage","crs":"EPSG:2180"}'
+```
+
+Desktop file, upload and download reads use the background read queue and can be cancelled.
+On the desktop, a GDAL `.aux.xml` file next to a raster (`dem.tif.aux.xml`
 or `dem.aux.xml`) names its bands from their descriptions, gives the no-data value when the file
 has none, and supplies the band statistics when only an overview of the raster is read. Its
 category names (GDAL's `SetCategoryNames`, one per value) label the classes in the legend of a
@@ -1776,6 +1823,13 @@ table can't hold (GDAL drops it too). Either file is classic TIFF when it would 
 uncompressed and BigTIFF when it might not.
 Exported to a file, a cloud-optimised one is written tile by tile, never held whole in memory (the
 browser builds it in memory to download it).
+Which band a plain GeoTIFF holds is the command's `band` (the first by default); `"all"` writes
+every band of a multiband raster that isn't a colour one (a browser download of it is held to the download room):
+
+```
+rustgis-cli run --data Reflectance.tif --cmd 'share.exportRaster={"layer":"Reflectance","path":"reflectance_all.tif","band":"all"}'
+```
+
 GeoTIFFs may be regular or cloud-optimised: grey, RGB(A), palette (coloured by the file's colour
 table, as land cover such as the NLCD is) or multiband, of any pixel type, tiled or striped, and
 compressed with Deflate, LZW, PackBits, JPEG, Zstandard or LERC (alone, or wrapped in Deflate or
@@ -1813,10 +1867,25 @@ In the browser, ETag is visible only if the server exposes it with
 `Access-Control-Expose-Headers`; a hidden header is treated as absent. Use a versioned or
 immutable object address when the server cannot expose a validator.
 
-On the desktop, a tiled GeoTIFF on this computer too large to hold, with overviews, is read in
-place too: the map draws the part in view at the level it needs. Commands that make a raster from
-it read the file again as they run. **Clip** by an extent reads only the part under the extent,
-at the file's full resolution when that part fits. **Indices**, **Raster Functions** (band math,
+On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
+from the part in view while the overview loads in the background. Cancel in the status bar stops
+the overview read. The map can still draw source tiles within its cache budget.
+
+In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
+`"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
+Add Data dialog, the Assistant, MCP clients attached to the app and plugins. The command line,
+Python and standalone MCP wait and return the completed size. Identify reports a pending
+overview when it can locate the point in the raster. Run Identify again once the overview is
+ready to get the full-resolution values. After Cancel or an overview read failure, use
+**Reload Data** on a linked local raster—or add the remote address again for a remote COG—before
+running Identify or a spectral query on that layer. Reloading a linked local raster waits for its
+overview to finish before drawing the layer again.
+
+Commands that make a raster from a GeoTIFF read in place require the layer's overview to be ready
+before they reread the file as they run: wait for a pending overview to finish, or after Cancel or
+an overview read failure reload a linked local raster (or add a remote COG address again) first.
+**Clip** by an extent reads only the part under the extent, at the file's full resolution
+when that part fits. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each
 block with the cells around it), the **Function Editor** with those steps, and **Classification
 Tools** (each class's mean summed from the rows of the file under the training polygons, as
@@ -2377,6 +2446,11 @@ RustGIS saves pieces of a project as files you can share and reuse:
 | Task (guided command steps) | `.rgistask` | Analyze › Task, Publish › Save As › Task Item | Analyze › Task › Import Task |
 | Bookmarks (as longitude, latitude and scale) | `.rgisbookmarks` | Home › Navigate › Bookmarks › Export Bookmarks | Home › Navigate › Bookmarks › Import Bookmarks |
 | Layout | `.rgislayout` | Publish › Save Layout File | Home › New Layout › Import Layout |
+
+A style file whose styles use something an older RustGIS would apply them without (picture or
+SVG markers, classes kept in order or switched off, fill levels, label settings such as guide
+lines, weights or stacking) says so in the file: an older release refuses it instead of applying
+the styles without what they use. Other style files are written as before.
 
 Packages are zip files. Project and map packages can newly embed a combined 512 MiB of linked
 raster files on the desktop (128 MiB in the web app); a raster that doesn't fit stays linked.

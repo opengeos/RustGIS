@@ -193,7 +193,9 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
         return false;
     };
     match resample {
-        true => !holds(resample_samples(full, super::imagery::resample_factor(params), bands)) && streams(bands),
+        // A factor the run refuses is planned as writing, so the check asks (or refuses) rather than
+        // not; the run then refuses the factor, naming it, before any work.
+        true => super::imagery::resample_factor(params).map_or(true, |k| !holds(resample_samples(full, k, bands)) && streams(bands)),
         false => written(full),
     }
 }
@@ -324,7 +326,10 @@ impl Reading {
         let wide_held = matches!(held.data_type.as_str(), "Float64" | "Int64" | "UInt64");
         let wide_stored = || {
             !held.applied_scales.is_empty()
-                && *self.stored_wide.get_or_init(|| rustgis_data::raster::stored_sample_bits(Path::new(&self.path)).is_none_or(|b| b >= 64))
+                && *self.stored_wide.get_or_init(|| {
+                    let bits = self.input.open_guard().with(|| rustgis_data::raster::stored_sample_bits(Path::new(&self.path)));
+                    bits.is_none_or(|b| b >= 64)
+                })
         };
         let wide: u64 = if wide_held || wide_stored() { 2 } else { 1 };
         let samples = u64::from(cols).saturating_mul(u64::from(rows)).saturating_mul(held.band_count().max(1) as u64).saturating_mul(wide);
@@ -334,7 +339,7 @@ impl Reading {
     /// The columns and rows of its file's tiles (a strip's: the image's width), which a block
     /// read decodes whole; `None` when they can't be read.
     pub(crate) fn chunk(&self) -> Option<(u32, u32)> {
-        rustgis_data::raster::chunk_size(Path::new(&self.path))
+        self.input.open_guard().with(|| rustgis_data::raster::chunk_size(Path::new(&self.path)))
     }
 
     /// The input layer's name.
@@ -690,7 +695,8 @@ impl Source<'_> {
     /// with where it lies on the full grid, and its count in [`rustgis_data::memory::held`].
     fn block(&self, cols: (u32, u32), rows: (u32, u32)) -> Result<super::gp::TiledPart, String> {
         let part = Part::pixels(cols, rows, self.full).ok_or_else(|| format!("{}: a block of no pixels", self.layer))?;
-        let (read, count, lost) = super::gp::read_tiled_part(self.layer, self.path, part, 1, self.input.held())?.ok_or_else(|| {
+        let (read, count, lost) = super::gp::read_tiled_part(self.layer, self.path, part, 1, self.input.held(), self.input.open_guard())?
+            .ok_or_else(|| {
             format!("{}: its file can't be read in blocks: it isn't the file the layer was read from any more (Reload Data)", self.layer)
         })?;
         let r = &read.raster;

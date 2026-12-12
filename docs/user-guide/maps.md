@@ -70,6 +70,15 @@ addresses, styles and MBTiles archives) have no **Zoom To Layer** action unless 
 place the map's projection doesn't reach (wholly past Web Mercator's 85°, say) doesn't move the
 view to it, and says so.
 
+On a layer with a definition query, **Zoom To Layer**, **Full Extent** and a layout's **Zoom Frame**
+show the features the query keeps. For a layer read in place, that extent is measured first by
+the server, for a PostGIS table whose whole query it applies (one request, within the 10-second
+probe limit; **Cancel** is checked before and after it, not during it). A file read in place isn't
+read through to find them, and nor is another database, a query the server applies only in part,
+or a query using `@row_number`: they show the whole layer and say so. A layer found in **Command
+Search** isn't measured: it zooms to the extent the last of those zooms measured, else to the whole
+layer, and says so.
+
 **Rotating and tilting the map.** Drag with the right mouse button, or hold ++ctrl++ and drag
 with the Pan tool, to turn the map about the centre of the view (to the right turns it clockwise)
 and to tilt it (up tilts it further), as in MapLibre; or hold ++shift++ and press ++arrow-left++ or ++arrow-right++ to turn it, ++arrow-up++ or ++arrow-down++
@@ -116,7 +125,11 @@ no terrain is on, or `{"tiles": "https://…/{z}/{x}/{y}.png", "encoding": "terr
 (0 to 20, default 1) to stretch the heights; `{"exaggeration": 2}` alone changes only that, and
 `{"off": true}` flattens the map again. Terrain is saved with the project and shows in exported
 maps; a flat (untilted) view, the globe and other projections stay flat, extruded layers are
-not lifted onto the relief yet, and identify and selection still pick on the flat ground.
+not lifted onto the relief yet, and identify and selection still pick on the flat ground. Over elevation tiles, a
+view says how many of its tiles it could not read (a server that fails or has none there) and had no
+coarser tile to stand in for. Ground with no known height is drawn at 0 m; a lake with a level of its own keeps
+that level. The count is of the tiles read for the view's grid, so it can include
+tiles a block diagram cuts away, but not tiles read only for a lake's shore or a block's base.
 
 A **block diagram** cuts the relief to a box, as geomorphology and soil science figures do:
 `map.terrain` with `"block": {}` draws only the ground inside the DEM layer's extent (for a DEM
@@ -748,8 +761,10 @@ off is an edit to undo, and a project keeps which are off.
 Tiles load in the background and the map fills in as they arrive, with coarser tiles standing in
 meanwhile; exports and `rustgis-cli` wait for them. On the globe and in other projections the
 tiles are reprojected. From scripts: `map.addTiles`, `map.removeTiles`, `map.setTiles`,
-`map.zoomToTiles` and `map.tiles`. `map.addTiles` accepts optional `"bounds": [west, south, east,
-north]` in longitude/latitude; `service.add` retains the bounds advertised by map and tile services.
+`map.zoomToTiles` and `map.tiles`. When no tile in view of a web layer loads and tiles fail with
+a server or network error, `map.tiles` reports it in `fetchError` without stopping the layer from
+drawing or retrying, and clears `fetchError` once tiles load again. `map.addTiles` accepts optional
+`"bounds": [west, south, east, north]` in longitude/latitude; `service.add` retains the bounds advertised by map and tile services.
 Explicit bounds must form a finite, ordered geographic rectangle; an invalid value rejects the
 command without adding or replacing a layer. Invalid or malformed bounds in a saved project
 are instead discarded, leaving the project and tile layer usable without that coverage metadata.
@@ -836,10 +851,11 @@ project switches its countries when the new borders arrive; others keep the laye
 ## Projections
 
 The flat map is drawn in Web Mercator by default. **View › Projection** switches it to another
-projection. The coordinate system button in the status bar opens the **Coordinate System**
-dialog, as does **Coordinate System…** on the right-click menu of the map's entry at the top of
+projection. The coordinate system button in the status bar opens the **Coordinate Systems**
+window (see [Finding a coordinate system](#finding-a-coordinate-system)), as does **Coordinate
+System…** on the right-click menu of the map's entry at the top of
 the Layers pane (also on the menus of the map's tab and of its entry in the Browser, for the map
-in view). The dialog also takes a projected EPSG code (such as `3035`, `32633` for UTM zone
+in view). The window also takes a projected EPSG code (such as `3035`, `32633` for UTM zone
 33N or `2056` for Switzerland) or an ESRI code, the one `.prj` files and ArcGIS name (such as
 `ESRI:102033` for South America Albers Equal Area Conic, or `ESRI:54030` for World Robinson). A
 code whose projection method RustGIS can't compute is refused with the reason, rather than drawn
@@ -891,7 +907,7 @@ two-point oblique Mercators (`ESRI:53025`, `ESRI:54025`) are refused as unknown 
 | VN-2000 / TM-3 (Vietnam), VN-2000 / UTM zones 48N and 49N | Vietnam, transverse Mercator |
 
 The world and polar presets take a central meridian, and the two conics also their standard
-parallels: pick the preset in the **Coordinate System** dialog and set **Central meridian** (and
+parallels: pick the preset in the **Coordinate Systems** window and set **Central meridian** (and
 **First** and **Second standard parallel**) beside it. A Pacific-centred Robinson is
 `map.projection {"type": "robinson", "lon_0": 150}`, and an Albers for South America
 `{"type": "albers", "lon_0": -55, "lat_1": -5, "lat_2": -35}`. Without `type`, the values go to the
@@ -904,7 +920,7 @@ keep their standard definitions. A conic's area of use runs 35° beyond its para
 either side of its meridian.
 
 For Vietnam, **VN-2000 / TM-3** takes a central meridian (105°E by default), with province
-shortcut buttons in the Coordinate System dialog. A province alias such as `vn2000:hanoi`
+shortcut buttons in the Coordinate Systems window. A province alias such as `vn2000:hanoi`
 sets its meridian; scripts can use
 `map.projection={"type":"vn2000tm3","lon_0":105.75}`. The UTM presets use fixed zones:
 `vn2000Utm48` (`EPSG:3405`) and `vn2000Utm49` (`EPSG:3406`). These systems include the
@@ -931,7 +947,7 @@ World, Sphere and Africa Sinusoidal (`ESRI:54008`, `53008`, `102011`) can be the
 
 ### Finding a coordinate system
 
-The coordinate system boxes of the Coordinate System dialog, Project Properties, Define Projection,
+The coordinate system boxes of Project Properties, Define Projection,
 the Shapefile, DXF and CSV imports, the measured grid, **Settings › Start-up › Projection** and the analysis
 environment search as you type. A box finds a system by its code (`3035`, `EPSG:3035`,
 `esri:102033`), by words of its name (`lv95`, `utm 32n wgs`), by its projection method (`albers`,
@@ -948,9 +964,10 @@ full, such as `2263` or `EPSG:2263`, takes it and confirms the dialog at once. I
 start-up menus a system taken applies at once; in the analysis environment, **Set Coordinate
 System** applies it.
 
-The globe button beside a box in a dialog or in the analysis environment opens the **Coordinate
-Systems** window, titled with what it sets (such as *Coordinate system of the project*). It searches
-the catalog by name, code, method or place, and lists every system when the search is empty.
+The globe button beside a box in a dialog, in the analysis environment or in the graticule and
+start-up menus opens the **Coordinate Systems** window, titled with what it sets (such as
+*Coordinate system of the project*). It searches the catalog by name, code, method or place, and
+lists every system when the search is empty.
 The list can be narrowed by type (geographic or projected), by registry (EPSG or ESRI) and by
 whether the system's area of use covers the center of the map; that last choice is off when the map
 has no center in longitude and latitude (such as a map of another planet). Each time the window
@@ -965,10 +982,13 @@ an area too small to see is marked with a ring. **Flat** shows the world as long
 instead, with an area that crosses the 180° meridian drawn as two rectangles. **Use** puts the
 system in the box (it does not apply the dialog; press Apply or OK as usual). A box that takes only
 projected systems lists no geographic ones and offers no geographic filter, and **Use** is off for a
-system it can't take. The window lists the catalog only: the map's own projections (such as Robinson
-or Equal Earth) stay in the Coordinate System dialog's box. The window closes with the dialog it
-serves. The boxes inside the graticule and
-start-up menus have no globe button yet.
+system it can't take. The window of a box lists the catalog only; the map's own projections (such as
+Robinson or Equal Earth) are in the window that **Coordinate System** opens, below. The window closes
+with the dialog it serves; a menu's box has no dialog, so its window stays until you use it or
+close it. From a menu's box the menu closes and the window's **Use** sets the system at once (the
+measured grid's, or the projection the map opens in), as the menu's own **Use** does, and the window
+then closes; if the system is refused, a message says why and the window stays open to choose
+another.
 
 **View** lays the systems out as one list (**List**), or in groups to browse: **By type** puts
 geographic systems in one group and projected ones in a group for each projection method, and **By
@@ -989,10 +1009,28 @@ from under the pointer (with **Favourites only** on, taking a star off drops the
 recent** forgets the recently used systems in every box (favourites stay).
 
 Enter in an empty box leaves it empty (no system, or the map's own for the measured grid) unless ↑
-or ↓ chose a row. A box for the map, the measured grid or the analysis environment lists projected
-systems only. Text the list doesn't hold, such as WKT or a PROJ string, is used as typed. A system
-is remembered once it is applied or its import starts; **Clear** beside **Recently used** in the
-Coordinate System dialog forgets them all.
+or ↓ chose a row. The start-up projection's box, the measured grid's and the analysis environment's
+list projected systems only. Text the list doesn't hold, such as WKT or a PROJ string, is used as
+typed. A system is remembered once it is applied or its import starts; **Clear recent** in the
+Coordinate Systems window forgets them all.
+
+The **Coordinate Systems** window that **Coordinate System** opens (it replaces the old dialog) sets
+the map's own system. It opens on the system the map is drawn in, marked **In use** on its card, and
+lists projected systems only; a few of them (the ESRI two-point oblique Mercators, for one) are ones
+a map can't be drawn in, and stay listed so they can be found, with **Apply** off and the reason on
+hover. Above the list, **Map projections** has Web Mercator, the globe and the presets (Robinson,
+Equal Earth, VN-2000…) whose name has the words typed; they are hidden while the registry or
+**Favourites only** is narrowed, or the center filter is on, since none is an EPSG or ESRI system (a
+definition typed is still offered). A preset shows its parameters (central meridian, a conic's
+standard parallels, VN-2000's provinces) in place of a card. A definition typed (`albers +lat_1=30
++lat_2=40`, or a province such as `vn2000:hanoi`) that a map can be drawn in is offered as **Use as
+typed**, and one it can't be drawn in says why under the search box. **Use the project's** and **Use
+the first layer's** pick those systems, and are off, with the reason on hover, where there is none
+or the map can't be drawn in it. **Apply** draws the map in the system chosen and zooms to the full
+extent; it is off for the system in use and, with the reason on hover, for one a map can't be drawn
+in. **Cancel** closes the window. Enter in the search box applies a code typed in full (`3035`,
+`EPSG:3035`) or a definition, as long as the card still shows it (after another system is
+picked, Enter does nothing and **Apply** draws the card's); words only search.
 
 ### The project's coordinate system
 
@@ -1030,7 +1068,7 @@ change to the project. The setting and the option are saved with the project;
 an older RustGIS refuses a project that has them (it needs `project-crs`) rather than saving it
 again without them.
 
-In the **Coordinate System** dialog, **Use the project's** and **Use the first layer's** pick the
+In the **Coordinate Systems** window, **Use the project's** and **Use the first layer's** pick the
 project's system or that of the map's first layer with one, and Apply draws the map in it.
 
 ## Globe

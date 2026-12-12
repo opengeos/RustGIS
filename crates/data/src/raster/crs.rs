@@ -576,7 +576,7 @@ impl Crs {
             Ok(c) if known => Crs::from_epsg(c)
                 .or_else(|| (t.bytes().all(|b| b.is_ascii_digit()) && bare_number_is_esri(c)).then(|| esri_crs(c)).flatten())
                 .ok_or_else(|| format!("unknown coordinate system EPSG:{c}")),
-            _ => Err(format!("'{t}': give a coordinate system as EPSG:<code>, WKT, or +proj string")),
+            _ => Err(format!("'{t}': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string")),
         }
     }
 
@@ -726,6 +726,37 @@ impl Crs {
         proj4.is_some_and(|d| {
             d.split_whitespace().filter_map(|t| t.strip_prefix("+proj=")).map(|m| m.trim_matches('"')).any(|m| WORLD.contains(&m))
         })
+    }
+
+    /// How long a map unit is on the ground at `lat` degrees, in a Mercator system (Web Mercator,
+    /// World Mercator (EPSG:3395, ESRI:54004), or any custom one whose PROJ method is `merc` or
+    /// `webmerc`), as the sphere gives it:
+    /// cos(lat) over the scale on the equator, or over cos(`+lat_ts`) when the definition has one
+    /// (about right on an ellipsoid, within half a percent). `None` for any other system, or a
+    /// latitude that is no place.
+    pub fn mercator_ground_scale(self, lat: f64) -> Option<f64> {
+        let cos = lat.to_radians().cos();
+        if !lat.is_finite() || lat.abs() >= 90.0 || cos <= 0.0 {
+            return None;
+        }
+        let proj4 = match self {
+            Crs::LonLat => return None,
+            Crs::WebMercator => return Some(cos),
+            Crs::Epsg(c) => epsg_proj4(c).map(str::to_string)?,
+            Crs::Custom(_) => self.custom_def()?.proj4.clone(),
+        };
+        let token = |key: &str| proj4.split_whitespace().find_map(|t| t.strip_prefix(key));
+        let value = |key: &str| token(key).and_then(|v| v.parse::<f64>().ok());
+        let at_origin = match token("+proj=").map(|m| m.trim_matches('"')) {
+            // terrio-crs takes `webmerc` as the sphere at scale 1, whatever `+lat_ts` or `+k_0` say.
+            Some("webmerc") => 1.0,
+            Some("merc") => match token("+lat_ts=").and_then(angle_degrees) {
+                Some(ts) if ts.abs() < 90.0 => ts.to_radians().cos(),
+                _ => value("+k_0=").or_else(|| value("+k=")).unwrap_or(1.0),
+            },
+            _ => return None,
+        };
+        (at_origin.is_finite() && at_origin > 0.0).then_some(cos / at_origin)
     }
 
     /// Whether its coordinates are geocentric (X, Y and Z from the Earth's centre), not a map's.
@@ -2869,6 +2900,15 @@ impl Transformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal that names the form to give doesn't use `<code>`, which the redactor reads as the
+    /// start of a body and cuts the notice at (#4220).
+    #[test]
+    fn a_refused_system_says_how_to_give_one_whole() {
+        let said = Crs::parse("Mercator").unwrap_err();
+        assert_eq!(said, "'Mercator': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string");
+        assert_eq!(crate::diagnostics::redact(&said), said);
+    }
 
     /// The length of a system's unit, as PROJ 9.9.0 gives its axes' `LENGTHUNIT`
     /// (`projinfo -o WKT2_2019 EPSG:2227`: "US survey foot",0.304800609601219; EPSG:3361: "foot",

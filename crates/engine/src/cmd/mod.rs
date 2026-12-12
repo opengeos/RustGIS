@@ -23,6 +23,7 @@ pub mod extensions;
 pub mod field;
 pub(crate) mod field_changes;
 pub mod geocode;
+pub mod geolens;
 pub mod geolibre;
 pub mod given_paths;
 pub mod gp;
@@ -34,6 +35,7 @@ pub mod history;
 pub mod imagery;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod in_blocks;
+mod info_chart;
 pub mod items;
 pub mod labels;
 pub mod layer;
@@ -61,6 +63,7 @@ pub mod service;
 pub mod service_added;
 pub mod share;
 pub mod sharing;
+pub mod shown;
 mod similar;
 pub mod sources;
 pub mod sql;
@@ -139,6 +142,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(plugins::commands());
     v.extend(extensions::commands());
     v.extend(sharing::commands());
+    v.extend(geolens::commands());
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
@@ -568,6 +572,27 @@ pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     }
 }
 
+/// A feature (vector) layer is active, or the command is given a standalone table as its `layer` (it
+/// refuses it, saying why: [`table_given_as_layer`]).
+pub(crate) fn need_feature_layer_or_table(s: &Session) -> Option<&'static str> {
+    if s.condition_table.is_some() { None } else { need_feature_layer(s) }
+}
+
+/// The standalone table, as its position among the project's tables, that `p["layer"]` names where
+/// no layer has that name or id. `None` when it names a layer, or nothing at all.
+pub(crate) fn table_given_as_layer(s: &Session, p: &Value) -> Option<usize> {
+    let Some(Value::String(name)) = p.get("layer") else { return None };
+    if given_layer(s.map(), p, "layer").is_some_and(|l| l.is_ok()) {
+        return None;
+    }
+    crate::project::find_table(&s.project.tables, name)
+}
+
+/// The map has layers, or the project has a standalone table (Select By Attributes takes either).
+pub(crate) fn need_layers_or_tables(s: &Session) -> Option<&'static str> {
+    if s.map().layers.is_empty() && s.project.tables.is_empty() { Some("the map has no layers or tables") } else { None }
+}
+
 pub(crate) fn need_layers(s: &Session) -> Option<&'static str> {
     if s.map().layers.is_empty() { Some("the map has no layers") } else { None }
 }
@@ -590,6 +615,15 @@ pub(crate) fn map_is_empty(s: &Session) -> bool {
 
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
     if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+}
+
+/// Something is selected: features of a layer, or rows of a standalone table.
+pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
+        Some("nothing is selected")
+    } else {
+        None
+    }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.

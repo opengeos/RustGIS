@@ -2971,6 +2971,17 @@ pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     Some(StyleBeside { file, stem, read })
 }
 
+/// The refusal of a style beside a file that the run's guard refused to open
+/// ([`rustgis_data::open_guard::check`]): it stops Add Data, saying why, rather than adding the
+/// file without its style (#4005). `Ok` for a style read, or one that can't be read otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn style_refused(beside: &StyleBeside) -> Result<(), String> {
+    if beside.read.is_ok() {
+        return Ok(());
+    }
+    rustgis_data::open_guard::check(std::path::Path::new(&beside.file)).map_err(|e| rustgis_data::io_text(&e))
+}
+
 /// Applies a style read beside a file ([`read_style_beside`]) to each of `layers`, the layers Add
 /// Data made from that file, as Import QGIS Style applies it to one, and says so; one that can't
 /// be read is said instead, leaving the layers as they were added. Gives what goes in Add Data's
@@ -3444,7 +3455,7 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
         } else {
             // Pixels still on their way (a remote raster) can't be checked: the style is applied,
             // and a band it reads that the file hasn't is drawn from the file's last band.
-            if style.raster.is_some() && l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
+            if style.raster.is_some() && l.raster.as_ref().is_some_and(|r| r.drawing_grid().is_none()) {
                 report.approximated(
                     name,
                     "its raster colouring, applied before the raster's bands could be checked (a band the file hasn't is drawn from its last)",

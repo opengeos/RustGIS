@@ -942,6 +942,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         scale: 1.0,
         shape: Default::default(),
         grid,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of: None,
         extent_color: INDICATOR_COLOR,
@@ -950,6 +951,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         border_width,
         bearing,
         pitch: 0.0,
+        extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
     };
@@ -1330,7 +1332,7 @@ pub fn picture_named(file: &str) -> String {
 fn fill_of(item: Node, fade: &impl Fn(Rgba) -> Rgba, notes: &mut Report) -> (Rgba, Rgba, f64, Option<crate::symbology::Dash>) {
     match item.children().find(|c| c.has_tag_name("symbol")) {
         Some(s) => {
-            let c = symbol::read(s, None, false, "", notes);
+            let c = symbol::read(s, None, false, false, "", notes);
             let dash = c.strokes.first().and_then(|st| st.dash);
             (fade(c.symbol.fill), fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
         }
@@ -1379,7 +1381,7 @@ fn line_item(
     let (color, width, dash) = if kind == POLYLINE {
         match item.children().find(|c| c.has_tag_name("symbol")) {
             Some(s) => {
-                let c = symbol::read(s, None, false, "", &mut tally.notes);
+                let c = symbol::read(s, None, false, false, "", &mut tally.notes);
                 let dash = c.strokes.first().and_then(|st| st.dash);
                 (fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
             }

@@ -80,6 +80,9 @@ impl Reads {
                 && matches!(a.then.as_ref(), Some(Completion::ImageGrid(id)) if *id == request)
         });
     }
+    pub(crate) fn cancel_info_chart(&mut self, request: u64) {
+        self.cancel_where(|a| matches!(a.then, Some(Completion::InfoChart(id)) if id == request));
+    }
     fn cancel_where(&mut self, belongs: impl Fn(&Asked) -> bool) {
         if let Some(job) = &mut self.job
             && belongs(&job.asked)
@@ -122,6 +125,9 @@ struct Asked {
     then: Option<Completion>,
     /// A direct relay archive call owns its real completion, rather than a Native callback.
     relay: Option<rustgis_assistant::relay::Relay>,
+    /// Bounds automatic background retries when an image overview lands during shape fitting.
+    #[cfg(not(target_arch = "wasm32"))]
+    retried_overview: bool,
 }
 
 /// What a caller does once the command lands (Model Designer shows its run).
@@ -134,6 +140,7 @@ enum Completion {
     ShapeConversion(Option<u64>),
     WorkflowSimilar(u64),
     ImageGrid(u64),
+    InfoChart(u64),
 }
 impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
@@ -144,6 +151,7 @@ impl Completion {
             }
             Self::ShapeConversion(request) => crate::shapeconvert::landed(app, request, result),
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
+            Self::InfoChart(request) => crate::infocharts::landed(app, request, result),
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
         }
     }
@@ -198,6 +206,10 @@ pub(crate) fn run_shape_conversion(app: &mut RustGisApp, p: Value) -> Result<Val
 /// Gives the final ranking to the pane request that asked for it, rather than its queue receipt.
 pub(crate) fn run_workflow_similar(app: &mut RustGisApp, p: Value, request: u64) -> Result<Value, String> {
     run_presented(app, "data.similar", p, Some(Completion::WorkflowSimilar(request)), None, None)
+}
+
+pub(crate) fn run_info_chart(app: &mut RustGisApp, p: Value, request: Option<u64>) -> Result<Value, String> {
+    run_presented(app, "info.chart", p, request.map(Completion::InfoChart), None, None)
 }
 
 /// Original grid lookup shares the read queue and carries its request through every outcome.
@@ -258,6 +270,7 @@ fn run_presented(
                 | "labels.convert"
                 | "source.syncState"
                 | "table.statistics"
+                | "info.chart"
                 | "data.similar"
                 | "raster.imageGrid"
                 | "raster.spectral"
@@ -348,6 +361,8 @@ fn run_presented(
         origin,
         then,
         relay: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        retried_overview: false,
     };
     if busy(app) {
         app.reads.waiting.push_back(asked);
@@ -371,7 +386,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
     };
     let params = params.clone();
     let archive = matches!(command, "map.reloadTiles" | "map.repairTiles").then(|| reads::archive_target(&app.session, &params)).flatten();
-    let layer = matches!(command, "table.statistics" | "data.similar" | "layer.sizeBy")
+    let layer = matches!(command, "table.statistics" | "info.chart" | "data.similar" | "layer.sizeBy")
         .then(|| app.session.layer_id(&params).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
         .flatten();
     let what =
@@ -389,6 +404,8 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         origin: None,
         then: None,
         relay: Some(relay),
+        #[cfg(not(target_arch = "wasm32"))]
+        retried_overview: false,
     };
     if busy(app) {
         app.reads.waiting.push_back(asked);
@@ -432,7 +449,7 @@ fn finish_relay(app: &mut RustGisApp, relay: &rustgis_assistant::relay::Relay, r
     let state = app.session.state();
     relay.finish_archive_read(&mut app.session, result);
     if app.session.state() != state {
-        app.map.cancel_label_drag();
+        app.map.cancel_edit_drags();
     }
 }
 
@@ -467,8 +484,12 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "model.run") => tl_raw!("Run Model"),
         (true, "topology.validate") => tl_raw!("Error Inspector"),
         (true, "table.statistics") => tl_raw!("Column Statistics"),
+        (true, "info.chart") => tl_raw!("Chart a Layer"),
         (true, "data.similar") => tl_raw!("Find Similar"),
         (true, "layer.sizeBy") => tl_raw!("Size by Field"),
+        (true, "layer.zoomTo") => tl_raw!("Zoom To Layer"),
+        (true, "map.zoomFull") => tl_raw!("Full Extent"),
+        (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
         (true, "select.byRadius") => tl_raw!("Select by Radius"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
@@ -489,8 +510,8 @@ fn file_name(path: &str) -> &str {
     std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path)
 }
 
-/// Whether a read is under way or waiting.
-fn busy(app: &RustGisApp) -> bool {
+/// Whether a read is under way or waiting: a file or layer read, a model or a script run.
+pub(crate) fn busy(app: &RustGisApp) -> bool {
     app.reads.job.is_some() || !app.reads.waiting.is_empty() || !app.reads.cancelled.is_empty()
 }
 
@@ -738,6 +759,20 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
             not_run_asked(app, &asked, error.clone());
             return Err(error);
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let read = if app.reads_off_frame && !asked.retried_overview {
+        match read.retry_shape_conversion(&mut app.session) {
+            Ok(ahead) => {
+                let mut asked = asked;
+                asked.ahead = Some(ahead);
+                asked.retried_overview = true;
+                return start(app, asked, p);
+            }
+            Err(read) => *read,
+        }
+    } else {
+        read
     };
     if let Some(relay) = &asked.relay {
         relay.begin_archive_landing(&mut app.session);
@@ -1179,6 +1214,32 @@ mod tests {
         assert!(app.reads.job.is_none());
     }
 
+    /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
+    /// on the frame; other databases are added where the command runs.
+    #[test]
+    fn a_postgis_database_is_added_off_the_frame() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        // Nothing listens on port 1: the read fails, after the command has returned.
+        app.run("layer.addDatabase", json!({"database": "postgresql://u@127.0.0.1:1/gis"})).unwrap();
+        assert!(app.reads.job.is_some(), "read on a thread of its own");
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty());
+        assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
+        assert!(app.reads.job.is_none());
+        // A read whose thread can't start isn't made on the frame instead: refused, to retry,
+        // without connecting (nothing listens there, so connecting would say so).
+        // The password in its address isn't remembered either.
+        app.reads.fail_spawn = true;
+        let address = "postgresql://u:refused-secret@127.0.0.1:1/refused";
+        let e = app.run("layer.addDatabase", json!({"database": address})).unwrap_err();
+        assert!(e.contains("worker could not start") && app.reads.job.is_none(), "{e}");
+        assert!(app.session.map().layers.is_empty());
+        use rustgis_engine::data::source::duckdb::{Database, has_explicit_password};
+        let Database::Postgres(public) = Database::parse_secret(address).0 else { panic!("a PostgreSQL address") };
+        assert!(!has_explicit_password(&public));
+    }
+
     #[test]
     fn a_read_without_a_name_is_called_by_its_own_command() {
         assert_eq!(called("model.run", "Flood"), "Flood");
@@ -1397,6 +1458,85 @@ mod tests {
         assert!(!showing(h.state()));
         assert!(h.state().session.notices.iter().any(|n| n.error && n.text.contains("worker could not start")));
         assert!(h.query_by_label("Convert Now").is_some(), "the form remains available for retry");
+    }
+
+    /// When a shape preview read finishes with OVERVIEW_PENDING after the image overview has
+    /// landed, the desktop queue retries the fit on a background worker rather than on the UI
+    /// thread, and delivers the fitted proposal.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shape_conversion_retries_on_worker_when_image_overview_lands() {
+        use rustgis_engine::{
+            Project, Session,
+            box_edit::Frame,
+            circle_edit::CircleSpec,
+            data::{
+                Dataset, GeometryType,
+                raster::{ColorHint, Crs, FileRevision, GeoTransform, Raster, geotiff},
+            },
+        };
+        let original = Raster::new(
+            "original",
+            8,
+            6,
+            vec![vec![1.; 48]],
+            GeoTransform { origin_x: 500000., origin_y: 5700000., pixel_width: 2., pixel_height: -3. },
+            Crs::from_epsg(32630).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-readjob-shape-retry-{}.tif", std::process::id()));
+        std::fs::write(&path, geotiff::write(&original, 0).unwrap()).unwrap();
+        let frame = Frame::from_grid(&geotiff::read_image_grid(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap()).unwrap();
+        let c = CircleSpec { frame, center: [4., 3.], radius: 1., tolerance: 0.01 };
+        let mut session = Session::new(Project::default());
+        let id = session.map_mut().add_dataset(Dataset::new("Polygons", GeometryType::Polygon, vec![]));
+        session.active_layer = Some(id);
+        session.run("edit.enable", &json!({"on":true})).unwrap();
+        session
+            .run("edit.addFeature", &json!({"geometry": rustgis_engine::data::io::geometry_to_geojson(&c.geometry().unwrap())}))
+            .unwrap();
+        let mut finish = None;
+        let layer = rustgis_engine::map::RasterLayer::opening_tiled(path.display().to_string(), original.clone(), false, |done| {
+            finish = Some(done)
+        });
+        let image = session.map_mut().add_raster("Image".to_string(), layer);
+        let mut app = RustGisApp::new(session);
+        app.reads_off_frame = true;
+        let delivered = crate::Slot::<Landed>::default();
+        let p = json!({"layer": id, "row": 0, "kind": "circle", "image": image, "request": 7});
+        run_with_reply(&mut app, "edit.previewShapeConversion", p, delivered.clone()).unwrap();
+        // Wait for the first background read (which sees OVERVIEW_PENDING) to finish its worker.
+        let started = std::time::Instant::now();
+        while app.reads.job.as_ref().is_some_and(|j| j.slot.lock().unwrap().is_none()) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "first preview worker timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: wait for first worker slot before landing overview
+        }
+        // Land the overview before the first read lands on the UI thread.
+        let mut landed_raster = original;
+        landed_raster.set_embedded_source_revision(FileRevision::of(&path).unwrap());
+        finish.take().unwrap()(Ok((landed_raster, false)));
+        app.session.notice_landed_rasters();
+        // Landing the first read must re-queue on a worker instead of fitting inline on the frame.
+        assert!(land(&mut app), "landing should start the background retry worker");
+        assert!(delivered.lock().unwrap().is_none(), "must not deliver synchronously on the frame");
+        assert!(app.reads.job.is_some(), "retry must run on a background worker");
+        let retry_started = std::time::Instant::now();
+        while delivered.lock().unwrap().is_none() {
+            assert!(retry_started.elapsed() < std::time::Duration::from_secs(10), "retry worker timed out");
+            land(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: wait for background retry worker completion
+        }
+        std::fs::remove_file(&path).unwrap();
+        let outcome = delivered.lock().unwrap().take().unwrap();
+        let answer = match outcome {
+            Landed::Ran(Ok(answer)) => answer,
+            Landed::Ran(Err(e)) => panic!("expected fitted shape, got Err({e})"),
+            Landed::NotRun(e) => panic!("expected fitted shape, got NotRun({e})"),
+        };
+        assert!(answer.get("shape").is_some(), "{answer}");
     }
 
     #[test]
@@ -2140,6 +2280,136 @@ mod tests {
         let steps = app.ws.recording.clone().unwrap();
         let step = steps.iter().find(|s| s.command == "layer.sizeBy").expect("recorded");
         assert_eq!(step.params["layer"], json!("towns"));
+    }
+
+    /// A database read in place: it applies a definition query exactly as it reads, and measures
+    /// the extent of the rows it keeps.
+    struct Database(Box<dyn rustgis_engine::data::source::FeatureSource>);
+    impl rustgis_engine::data::source::FeatureSource for Database {
+        fn info(&self) -> &rustgis_engine::data::source::SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &rustgis_engine::data::source::Request) -> rustgis_engine::data::Result<rustgis_engine::data::source::Batch> {
+            self.0.read(req)
+        }
+        fn measured_extent(&self) -> Option<rustgis_engine::data::Result<rustgis_engine::geom::Extent>> {
+            Some(Ok(self.0.info().extent))
+        }
+        fn narrowed(
+            &self,
+            query: &rustgis_engine::data::query::Expr,
+            fields: &[rustgis_engine::data::Field],
+        ) -> Option<rustgis_engine::data::source::Narrowed> {
+            use rustgis_engine::data::{Dataset, source};
+            let mut all = Dataset::new("db", self.0.info().geometry_type, fields.to_vec());
+            all.features = self.0.read(&source::Request::all()).ok()?.features.into();
+            let mut kept = Dataset::new("db", self.0.info().geometry_type, fields.to_vec());
+            for r in (0..all.features.len()).filter(|&r| rustgis_engine::data::query::eval(query, &all, r)) {
+                let f = all.features.row(r)?;
+                kept.push(f.geometry().cloned(), (0..fields.len()).map(|i| f.value(i).clone()).collect());
+            }
+            let kept = source::open_bytes("kept.fgb", source::fgb::write(&kept).ok()?, None).ok()?;
+            Some(source::Narrowed { source: Box::new(Database(kept)), applied: source::Applied::Exactly })
+        }
+    }
+
+    /// Zoom To Layer on a database read in place with a definition query asks it for the extent
+    /// of the features the query shows on the read thread, not on the frame, and zooms to them once
+    /// it lands (#4301). With no thread to run on, it is refused rather than asked on the frame.
+    #[test]
+    fn zooming_to_a_filtered_layer_read_in_place_measures_it_off_the_frame() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        for i in 0..5 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&ds).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let add = |app: &mut RustGisApp, id: u32| {
+            let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+            let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes.clone(), None, Box::new(Database(file)));
+            let mut layer = rustgis_engine::map::Layer::new_streamed(id, source);
+            layer.name = format!("sites {id}");
+            app.session.map_mut().layers.push(layer);
+            id
+        };
+        let id = add(&mut app, 1);
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3"})).unwrap();
+        app.reads_off_frame = true;
+        let shown = |app: &RustGisApp| app.session.map().layer(id).unwrap().shown_extent();
+        let whole = app.session.map().layer(id).unwrap().extent();
+        app.run("layer.zoomTo", json!({"layer": id})).unwrap();
+        assert_eq!(shown(&app), whole, "measured on the frame");
+        landed(&mut app, 60);
+        assert_eq!(shown(&app), rustgis_engine::geom::Extent::new(30.0, 5.0, 30.0, 5.0));
+        assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        // As the ribbon asks, without params: Zoom To Layer lands on the layer selected when it was
+        // asked, though another is selected by then, and Full Extent measures too.
+        let other = add(&mut app, 2);
+        app.session.run("layer.definitionQuery", &json!({"layer": other, "where": "site = 1"})).unwrap();
+        app.session.run("layer.select", &json!({"layer": id})).unwrap();
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 3 OR site = 9"})).unwrap();
+        app.run("layer.zoomTo", Value::Null).unwrap();
+        app.session.run("layer.select", &json!({"layer": other})).unwrap();
+        landed(&mut app, 60);
+        assert!((app.session.map().center_lonlat().x - 30.0).abs() < 1e-6, "{:?}", app.session.map().center_lonlat());
+        app.run("map.zoomFull", Value::Null).unwrap();
+        landed(&mut app, 60);
+        let shown = app.session.map().layer(other).unwrap().shown_extent();
+        assert_eq!(shown, rustgis_engine::geom::Extent::new(10.0, 5.0, 10.0, 5.0));
+        // No thread: refused, not asked on the frame.
+        app.session.run("layer.definitionQuery", &json!({"layer": id, "where": "site = 2"})).unwrap();
+        app.reads.fail_spawn = true;
+        assert!(app.run("layer.zoomTo", json!({"layer": id})).is_err());
+        assert_eq!(app.session.map().layer(id).unwrap().shown_extent(), whole);
+        app.reads.fail_spawn = false;
+    }
+
+    /// Zoom Frame measured off the frame zooms the frame of the layout it was asked for, though
+    /// another layout is opened before it lands.
+    #[test]
+    fn a_zoom_frame_measured_off_the_frame_lands_on_the_layout_it_was_asked_for() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        for i in 0..5 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 10.0, 5.0))), vec![V::Int(i64::from(i))]);
+        }
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&ds).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let source = rustgis_engine::map::source::SourceLayer::from_bytes("sites.fgb", bytes, None, Box::new(Database(file)));
+        app.session.map_mut().layers.push(rustgis_engine::map::Layer::new_streamed(1, source));
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 3"})).unwrap();
+        for name in ["A", "B"] {
+            app.session.run("layout.new", &json!({"name": name, "page": "a4", "template": "map"})).unwrap();
+        }
+        app.session.run("layout.activate", &json!({"layout": "A"})).unwrap();
+        let center = |app: &RustGisApp, i: usize| {
+            let l = &app.session.project.layouts[i];
+            match l.first_frame().and_then(|f| l.element(f)).map(|e| &e.kind) {
+                Some(rustgis_engine::map::layout::ElementKind::MapFrame { center, .. }) => *center,
+                _ => panic!("no frame"),
+            }
+        };
+        let before = center(&app, 1);
+        app.reads_off_frame = true;
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": 1})).unwrap();
+        // Another opened, and the two renamed so that the other has its name.
+        app.session.run("layout.activate", &json!({"layout": "B"})).unwrap();
+        app.session.run("layout.rename", &json!({"layout": "A", "newName": "C"})).unwrap();
+        app.session.run("layout.rename", &json!({"layout": "B", "newName": "A"})).unwrap();
+        landed(&mut app, 60);
+        assert!((center(&app, 0).x - 30.0).abs() < 1e-6, "{:?}", center(&app, 0));
+        assert_eq!(center(&app, 1), before, "the other layout's frame is left");
+        // Its layout removed before it lands: refused, and the other layout's frame left.
+        app.session.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1"})).unwrap();
+        app.session.run("layout.activate", &json!({"layout": "C"})).unwrap();
+        app.run("layout.frameZoom", json!({"to": "layer", "layer": 1})).unwrap();
+        app.session.run("layout.remove", &json!({"layout": "C"})).unwrap();
+        let mark = app.session.notice_mark();
+        landed(&mut app, 60);
+        assert_eq!(center(&app, 0), before, "the layout left takes no zoom");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("was removed")), "{:?}", app.session.notices_since(mark));
     }
 
     /// Import QGIS Project runs on a copy of the session on a thread of its own (#2476): the map it

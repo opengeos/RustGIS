@@ -2008,7 +2008,7 @@ impl Raster {
 
 /// Reads a raster file by path: a picture with a world file beside it placed by it (#2075).
 pub fn read_path(path: &Path) -> Result<Raster> {
-    read_path_placing(path, true)
+    read_path_placing(path, true, None)
 }
 
 /// [`read_path_with`] without the world file beside a picture, or a PDF page's own coordinates:
@@ -2033,7 +2033,7 @@ pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::P
 }
 
 /// [`read_path`], applying a picture's world file when `world` is true.
-fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
+fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
     // A Zarr store is a folder: its first variable.
     #[cfg(not(target_arch = "wasm32"))]
     if zarr::is_store(path) {
@@ -2057,11 +2057,11 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     #[cfg(not(target_arch = "wasm32"))]
     let snapshot = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Snapshot::capture(path)).transpose().map_err(DataError::Format)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let other_pam = snapshot.is_none().then(|| pam::read(path)).flatten();
+    let other_pam = snapshot.is_none().then(|| pam::read(path)).transpose().map_err(DataError::Format)?.flatten();
     #[cfg(not(target_arch = "wasm32"))]
     let pam = snapshot.as_ref().and_then(pam::Snapshot::metadata).or(other_pam.as_ref());
     #[cfg(target_arch = "wasm32")]
-    let sidecar = pam::read(path);
+    let sidecar = pam::read(path).map_err(DataError::Format)?;
     #[cfg(target_arch = "wasm32")]
     let pam = sidecar.as_ref();
     let sidecar_nodata = pam.and_then(pam::Pam::nodata);
@@ -2079,7 +2079,7 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
                 return Err(DataError::Format("the ASCII grid is too large to open".into()));
             }
             let text = crate::provenance::read_to_string(path)?;
-            read_ascii(path, &text, &name, sidecar_nodata)?
+            read_ascii(path, &text, &name, sidecar_nodata, crs)?
         }
         // Read message by message, never whole.
         "grb" | "grib" | "grb2" | "grib2" => {
@@ -2122,7 +2122,7 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
         // The second read gives all the first did: the first goes before it, so two aren't held.
         drop(r);
         r = if ext == "asc" {
-            read_ascii(path, &crate::provenance::read_to_string(path)?, &name, nd)?
+            read_ascii(path, &crate::provenance::read_to_string(path)?, &name, nd, crs)?
         } else {
             grib::read_with_nodata(std::io::BufReader::new(crate::provenance::open(path)?), &name, nd)?
         };
@@ -2144,7 +2144,7 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
         r.set_pam_snapshot(snapshot);
     }
     if world && matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
-        r = apply_world_file(path, r);
+        r = apply_world_file(path, r)?;
     }
     // A picture its world file placed lost nothing by leaving its GPS position unused.
     if r.georeferenced {
@@ -2168,7 +2168,7 @@ pub fn read_displayed_tiff(path: &Path, displayed: &Raster) -> Result<Raster> {
     }
     raster.set_pam_snapshot(snapshot.clone());
     raster.source = Some(path.display().to_string());
-    Ok(apply_world_file(path, raster))
+    apply_world_file(path, raster)
 }
 
 /// Part of a raster file's image: its left, top, right and bottom edges as fractions of the
@@ -2317,30 +2317,36 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
 /// the coordinate system of the `.prj` beside it. Whatever goes wrong (no `.prj`, one that can't
 /// be used, a world file that can't be read, or one that places it nowhere it can be drawn), the
 /// picture still opens as the scan it was, and a notice says why. A GeoTIFF keeps its own tags,
-/// and says so when the world file places it differently.
-pub fn apply_world_file(path: &Path, mut r: Raster) -> Raster {
-    let Some((found, read)) = world::beside(path) else { return r };
+/// and says so when the world file places it differently. A world file the run's guard refuses,
+/// or a `.prj` it refuses that placing the picture consults, is the error instead: the read
+/// stops, saying why ([`crate::open_guard::check`]).
+pub fn apply_world_file(path: &Path, mut r: Raster) -> Result<Raster> {
+    let Some((found, read)) = world::beside(path) else { return Ok(r) };
     let name = found.file_name().map_or_else(|| found.display().to_string(), |n| n.to_string_lossy().into_owned());
     let unplaced = "it opens without coordinates";
     let wf = match read {
         Ok(wf) => wf,
         Err(e) => {
+            // One the run's guard refuses stops the read, saying why (#4005).
+            crate::open_guard::check(&found)?;
             let then = if r.georeferenced { "the GeoTIFF's own coordinates are used" } else { unplaced };
             r.lost.push(format!("the world file {name} can't be read ({e}): {then}"));
-            return r;
+            return Ok(r);
         }
     };
     if r.georeferenced {
         if !world_file_agrees(&r, &wf) {
             r.lost.push(format!("the world file {name} places it differently from the GeoTIFF's own tags, which are used"));
         }
-        return r;
+        return Ok(r);
     }
     let (crs, note) = match sidecar_crs(path) {
         Ok(found) => found,
+        // A `.prj` the run's guard refuses stops the read too.
+        Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
         Err(e) => {
             r.lost.push(format!("the world file {name} isn't used ({e}): {unplaced}"));
-            return r;
+            return Ok(r);
         }
     };
     let Some(crs) = crs else {
@@ -2348,17 +2354,17 @@ pub fn apply_world_file(path: &Path, mut r: Raster) -> Raster {
         r.lost.push(format!(
             "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; put a .prj next to it and add it again"
         ));
-        return r;
+        return Ok(r);
     };
     match r.placed_by_world_file(&wf, crs) {
         Ok(mut r) => {
             r.lost.extend(note.map(|n| n.prefixed("the .prj file")));
-            r
+            Ok(r)
         }
         Err((r, why)) => {
             let mut r = *r;
             r.lost.push(format!("the world file {name} isn't used ({why}): {unplaced}"));
-            r
+            Ok(r)
         }
     }
 }
@@ -2380,8 +2386,8 @@ fn world_file_agrees(r: &Raster, wf: &world::WorldFile) -> bool {
 }
 
 /// Reads a raster file, with the GDAL choices a raster GDAL reads may have been added with: its
-/// subdataset (a NetCDF variable) and the coordinate system it doesn't say. Other files ignore
-/// them.
+/// subdataset (a NetCDF variable) and the coordinate system it doesn't say. For an ASCII grid,
+/// `crs` takes precedence over its `.prj`. Other files ignore these choices.
 pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Result<Raster> {
     read_path_with_placing(path, subdataset, crs, true)
 }
@@ -2404,7 +2410,7 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
     let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
-    let mut r = read_path_placing(path, world)?;
+    let mut r = read_path_placing(path, world, crs)?;
     r.lost.extend(ignored);
     Ok(r)
 }
@@ -2786,6 +2792,59 @@ pub fn read_shared_page(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, page: O
     read_bytes_page(file_name, &bytes, page, place)
 }
 
+/// An ASCII grid's file name, without opening it; accepted by both file and byte readers.
+pub fn is_ascii_name(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("asc"))
+}
+
+/// [`read_shared_page`], using the caller's coordinate system for an ASCII grid. The original
+/// bytes stay shared, including when an embedded grid is reopened with its saved CRS.
+pub fn read_shared_page_with_crs(
+    file_name: &str,
+    bytes: std::sync::Arc<Vec<u8>>,
+    page: Option<&str>,
+    place: bool,
+    crs: Option<&str>,
+) -> Result<Raster> {
+    if is_ascii_name(file_name) {
+        return read_ascii_bytes(file_name, &bytes, crs);
+    }
+    read_shared_page(file_name, bytes, page, place)
+}
+
+/// Reads ASCII-grid bytes without a sidecar, using the caller's CRS when supplied.
+pub fn read_ascii_bytes(file_name: &str, bytes: &[u8], crs: Option<&str>) -> Result<Raster> {
+    if bytes.len() as u64 > MAX_ASCII_BYTES {
+        return Err(DataError::Format("the ASCII grid is too large to open".into()));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| DataError::Format("not a text file".into()))?;
+    let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
+    let given = crs.map(str::trim).filter(|c| !c.is_empty()).map(ascii_crs).transpose()?;
+    let mut r = ascii::read(text, name, given.as_ref().map(|(crs, _)| *crs))?;
+    if let Some((_, note)) = given {
+        r.lost.extend(note);
+    }
+    Ok(r)
+}
+
+/// An ASCII grid's explicit coordinate system (EPSG code, PROJ text or WKT) and what reading it
+/// approximated, said as the `crs` parameter's.
+fn ascii_crs(text: &str) -> Result<(Crs, Option<crate::loss::Note>)> {
+    let (crs, note) = if text.contains('[') {
+        let (crs, note) = wkt::read_wkt(text).map_err(DataError::Format)?;
+        let note = if crs.is_planetary() { wkt::file_crs_note(text, crs) } else { note };
+        (crs, note)
+    } else {
+        let crs = Crs::parse(text).map_err(DataError::Format)?;
+        // A PROJ definition naming an ellipsoid and no shift to WGS 84 is said, as a WKT's datum is.
+        let note = wkt::typed_crs_note(text, crs).or_else(|| {
+            crs.lacks_datum_shift().then(|| crate::loss::Note::loss(crate::loss::LossCode::ApproximatedDatum, zarr::NO_DATUM_SHIFT))
+        });
+        (crs, note)
+    };
+    Ok((crs, note.map(|n| n.prefixed("crs"))))
+}
+
 /// Reads a raster from a file's name and bytes (a browser upload); a PDF's first page.
 pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
     if is_pdf_name(file_name) {
@@ -2805,10 +2864,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
         }
         "tif" | "tiff" => geotiff::read(std::io::Cursor::new(bytes), &name),
         "png" | "jpg" | "jpeg" => read_scan(&name, std::io::Cursor::new(bytes)),
-        "asc" => {
-            let text = std::str::from_utf8(bytes).map_err(|_| DataError::Format("not a text file".into()))?;
-            ascii::read(text, &name, None)
-        }
+        "asc" => read_ascii_bytes(file_name, bytes, None),
         "grb" | "grib" | "grb2" | "grib2" => grib::read_bytes(bytes, &name),
         // An upload keeps its file name, which places an SRTM tile.
         "hgt" => hgt::read(file_name, bytes),
@@ -2818,16 +2874,40 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
     }
 }
 
-/// An ASCII grid at `path` (its `text`), in the coordinate system of the `.prj` next to it.
-fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>) -> Result<Raster> {
-    let (crs, note) = sidecar_crs(path)?;
-    let note = note.map(|n| n.prefixed("the .prj file"));
+/// An ASCII grid at `path`, with an explicit CRS in preference to the `.prj` next to it.
+pub(crate) fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
+    let mut set_aside = None;
+    let (crs, note) = match given.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(system) => {
+            let (crs, note) = ascii_crs(system)?;
+            // A readable `.prj` naming another system is set aside for the one given: said.
+            set_aside = match sidecar_crs(path) {
+                // One the run's guard refuses stops the read, a system given or not (#4005).
+                Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
+                Ok((Some(prj), _)) if prj != crs => {
+                    Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), crs.label()))
+                }
+                // A `.prj` there that can't be read, or names a system RustGIS doesn't know.
+                Ok((None, Some(_))) | Err(_) => {
+                    Some(format!("the .prj file isn't read: the coordinate system given ({}) is used", crs.label()))
+                }
+                _ => None,
+            }
+            .map(crate::loss::Note::plain);
+            (Some(crs), note)
+        }
+        None => {
+            let (crs, note) = sidecar_crs(path)?;
+            (crs, note.map(|n| n.prefixed("the .prj file")))
+        }
+    };
     // An unreadable definition explains the assumption itself; a missing definition says it is
     // missing. A readable system keeps its other notes, without repeating the planetary body.
     let mut r = ascii::read_with_nodata(text, name, crs, nodata, note.as_ref().map(crate::loss::Note::as_str).filter(|_| crs.is_none()))?;
     if crs.is_some() {
         r.lost.extend(note);
     }
+    r.lost.extend(set_aside);
     Ok(r)
 }
 
@@ -2837,7 +2917,7 @@ fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>) -> Resul
 /// longitude/latitude.
 fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Option<crate::loss::Note>)> {
     let found = prj_path(path);
-    let Some(prj) = found.as_deref().and_then(read_prj_file) else {
+    let Some(prj) = found.as_deref().map(read_prj_file).transpose()?.flatten() else {
         // One that is there but can't be read as text (not UTF-8, too large to be one) is said too.
         return Ok((None, found.is_some().then(|| crate::loss::Note::plain("it can't be read as text"))));
     };
@@ -2905,17 +2985,28 @@ fn prj_path(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// The text of the `.prj` next to a file (`None` when there's none, or it's too large to be one).
-pub fn read_prj(path: &Path) -> Option<String> {
-    read_prj_file(&prj_path(path)?)
+/// One the run's guard refuses is the error ([`crate::open_guard::check`]), whatever its size.
+pub fn read_prj(path: &Path) -> Result<Option<String>> {
+    prj_path(path).map_or(Ok(None), |prj| Ok(read_prj_file(&prj)?))
 }
 
 /// The text of the `.prj` at `prj` (`None` when it isn't a file, or it's too large to be one).
-pub(crate) fn read_prj_file(prj: &Path) -> Option<String> {
-    let meta = std::fs::metadata(prj).ok()?;
-    if !meta.is_file() || meta.len() > 1 << 20 {
-        return None;
+/// One the run's guard refuses is that error ([`crate::open_guard::check`]), not none, whatever its
+/// size.
+pub(crate) fn read_prj_file(prj: &Path) -> std::io::Result<Option<String>> {
+    let Ok(meta) = std::fs::metadata(prj) else { return Ok(None) };
+    if !meta.is_file() {
+        return Ok(None);
     }
-    crate::provenance::read_to_string(prj).ok()
+    crate::open_guard::check(prj)?;
+    if meta.len() > 1 << 20 {
+        return Ok(None);
+    }
+    match crate::provenance::read_to_string(prj) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if crate::open_guard::refusal(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Longitude/latitude bounds of a `width` × `height` grid placed by `transform` in `transformer`'s
@@ -3385,7 +3476,7 @@ pub(crate) mod tests {
         let sparse = cog::Sparse::default().with(0, bytes.clone());
         let partial = r#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>"#;
         std::fs::write(&xml, partial).unwrap();
-        let pam = pam::read(&path).unwrap();
+        let pam = pam::read(&path).unwrap().unwrap();
         let error = cog::layout_with_pam(&sparse, Some(&pam)).err().unwrap().to_string();
         assert!(error.contains("different no-data settings across bands"), "{error}");
         let held = read_path(&path).unwrap();
@@ -3399,7 +3490,7 @@ pub(crate) mod tests {
                        <PAMRasterBand band="2"><NoDataValue>0</NoDataValue></PAMRasterBand>
                        <PAMRasterBand band="3"><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>"#;
         std::fs::write(&xml, both).unwrap();
-        let pam = pam::read(&path).unwrap();
+        let pam = pam::read(&path).unwrap().unwrap();
         let Ok(cog::Parse::Done(layout)) = cog::layout_with_pam(&sparse, Some(&pam)) else { panic!("shared no-data must be admitted") };
         let held = read_path(&path).unwrap();
         assert_eq!(held.nodata, Some(0.));

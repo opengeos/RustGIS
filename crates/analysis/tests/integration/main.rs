@@ -1,9 +1,13 @@
 //! Consolidated integration tests (one binary per crate to cut link time in CI).
 
 mod check_geometry;
+mod contour;
+mod flowpath;
 mod geometry_conversions;
 mod join_field;
+mod kept_systems;
 mod merge;
+mod overlay_systems;
 mod polar;
 mod repair_geometry;
 mod spatial_join_merge;

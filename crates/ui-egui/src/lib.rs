@@ -120,6 +120,7 @@ mod annotation;
 mod annotation_classes;
 mod boxedit;
 mod circleedit;
+mod infocharts;
 mod panewindow;
 #[cfg(not(target_arch = "wasm32"))]
 mod relayshot;
@@ -148,6 +149,8 @@ mod spectralui;
 mod splitwindow;
 mod sqlbox;
 mod sqlpane;
+#[cfg(not(target_arch = "wasm32"))]
+mod stacformula;
 mod stacui;
 mod table;
 mod textform;
@@ -609,7 +612,7 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
     }
 }
 
-/// Reads a downloaded PDF's page or GRIB file ([`read_download_shared_page`]), or a Parquet file's
+/// Reads a downloaded PDF's page, ASCII grid or GRIB file ([`read_download_shared_page`]), or a Parquet file's
 /// rows as `layer.addDownload` with `p` reads them ([`read_download_rows`]), on the calling thread, with
 /// `left` as its Cancel: the reader's progress checks look at it there, between messages and
 /// before each band is laid out, so a GRIB file's read stops once the message or band under way
@@ -629,11 +632,13 @@ fn read_download(
 ) -> Result<rustgis_engine::cmd::raster::DownloadRead, String> {
     use rustgis_engine::cmd::raster;
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
+    // An ASCII grid's CRS must be text, as an import's is: a number or an object is refused, not read as none.
+    let crs = raster::ascii_crs(p, name)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if raster::reads_rows(name) {
             return raster::read_download_rows(name, bytes.clone(), p);
         }
-        raster::read_download_shared_page(name, bytes.clone(), page, place, layers)
+        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, crs)
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
 }
@@ -1799,6 +1804,7 @@ impl RustGisApp {
         // The map first: it stops the frames being drawn, which would keep more.
         self.map.release_memory();
         self.session.release_memory();
+        self.layout.release_memory();
         if !std::mem::replace(&mut self.said_low_memory, true) {
             self.session.warn(tl!(
                 "The device is low on memory: RustGIS dropped the map tiles and drawings it kept to draw faster. They are made or downloaded again when needed."
@@ -1979,6 +1985,14 @@ pub struct RustGisApp {
     relay_arrived: relayshot::Arrived,
     /// The frame's context, retained for native relay wakes and browser surface-read completion.
     frame_ctx: Option<egui::Context>,
+    /// Live Symbology class-colour picker drag preview (#314, #889), held on the app so external
+    /// commands (MCP relay, plugins, file bridge, `run`) never capture an uncommitted preview in
+    /// undo history and map switches clean up the preview in its originating map.
+    pub(crate) class_color_drag: Option<panes::ClassColorDrag>,
+    /// The Labeling pane's and ribbon's label colour drag, held like `class_color_drag` (#4241).
+    pub(crate) label_color_drag: Option<labelpane::ColorDrag>,
+    /// The ribbon's label size drag, held like `class_color_drag` (#4241).
+    pub(crate) label_size_drag: Option<ribbon::LabelSizeDrag>,
     /// Set when `ui.mcpRelay` started the relay before the first frame, where there is no context
     /// to give its wake callback yet: `logic` installs the wake as soon as a context exists.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2328,6 +2342,9 @@ impl RustGisApp {
             #[cfg(not(target_arch = "wasm32"))]
             connect: Default::default(),
             frame_ctx: None,
+            class_color_drag: None,
+            label_color_drag: None,
+            label_size_drag: None,
             #[cfg(not(target_arch = "wasm32"))]
             relay_wake_pending: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3557,6 +3574,11 @@ impl RustGisApp {
         }
     }
 
+    /// Whether a layout page is being drawn on its own thread.
+    pub fn page_drawing(&self) -> bool {
+        self.layout.page_drawing()
+    }
+
     /// The sample "World Atlas" project.
     pub fn with_sample() -> Self {
         // Tests don't depend on the machine's time zone and locale.
@@ -4235,6 +4257,9 @@ impl RustGisApp {
     /// Clears UI state bound to the previous project after either ordinary or peer replacement.
     fn reset_replaced_project(&mut self) {
         self.ui.web_file = None;
+        self.class_color_drag = None;
+        self.label_color_drag = None;
+        self.label_size_drag = None;
         // A deletion asked for in the old project never reaches a namesake in the new one.
         self.map.deleting = None;
         self.map.cancel_sketch();
@@ -4315,7 +4340,11 @@ impl RustGisApp {
     }
 
     /// Runs a command by id: `ui.*` here, everything else in the engine.
-    pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
+    pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params))
+    }
+
+    fn run_inner(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // Names and values made from interface text are data from here on.
         i18n::unmark_params(&mut params);
         // Opened again while it is in a window of its own, the table's window comes forward.
@@ -4365,9 +4394,17 @@ impl RustGisApp {
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
+            // A PostGIS database is connected to and its tables probed off the frame.
+            if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
+                return readjob::run(self, "layer.addDatabase", params);
+            }
             // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
                 return readjob::run(self, "layer.addDataBytes", params);
+            }
+            // An ASCII grid's text is read off the frame too, as its bytes are.
+            if id == "layer.addDataText" && rustgis_engine::cmd::raster::reads_text_ahead(&params) {
+                return readjob::run(self, "layer.addDataText", params);
             }
             let archive = match id {
                 "map.reloadTiles" => Some("map.reloadTiles"),
@@ -4404,11 +4441,22 @@ impl RustGisApp {
             if id == "table.statistics" {
                 return readjob::run_then(self, "table.statistics", params, Some(table::statistics_landed));
             }
+            // A chart of a layer goes over every row too: the Infographics pane shows the landed answer.
+            if id == "info.chart" {
+                return readjob::run_info_chart(self, params, infocharts::asking(self));
+            }
             if id == "data.similar" {
                 return readjob::run(self, "data.similar", params);
             }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
+            }
+            // Zooming to a layer read in place measures the features its definition query shows
+            // (#4301): the database asked, on a thread of its own.
+            if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
+                && rustgis_engine::cmd::shown::measures(&self.session, command, &params)
+            {
+                return readjob::run(self, command, params);
             }
             // Selecting by radius measures every drawn feature: on a thread of its own (#3241).
             if id == "select.byRadius" {
@@ -4510,7 +4558,13 @@ impl RustGisApp {
     }
 
     /// Keeps direct, prepared and resolved-service dispatch within the same UI lifecycle.
-    fn run_with_prepared(&mut self, id: &str, mut params: Value, dispatch: AppDispatch) -> Result<Value, String> {
+    fn run_with_prepared(&mut self, id: &str, params: Value, dispatch: AppDispatch) -> Result<Value, String> {
+        panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| {
+            app.run_with_prepared_inner(id, params, dispatch)
+        })
+    }
+
+    fn run_with_prepared_inner(&mut self, id: &str, mut params: Value, dispatch: AppDispatch) -> Result<Value, String> {
         if id == "edit.addPoint"
             && let AppDispatch::Read(read) = &dispatch
             && read.creates_point_layer()
@@ -4646,6 +4700,10 @@ impl RustGisApp {
         layoutview::follow_project(self);
         if r.is_ok() && matches!(id, "edit.undo" | "edit.redo") {
             crate::vertexedit::choose(self, None);
+            // What is held while history is undone (a shape, a text, a label) is no longer what was
+            // grabbed. (An undo run by a relay, a plugin or a script ends it where those run.)
+            self.map.cancel_graphic_drags();
+            self.map.cancel_label_drag();
             if let Some(before) = steps_before
                 && task_steps(self).is_none_or(|now| now != before)
             {
@@ -7304,7 +7362,7 @@ impl RustGisApp {
             };
             // The request receipt is correlation only; its admitted claim stays outside JSON.
             let mut q = json!({"url": url});
-            for k in ["name", "layer", "crs", "connection", "from"] {
+            for k in ["name", "layer", "connection", "from"] {
                 if let Some(v) = p.get(k).filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
                     q[k] = v.clone();
                 }
@@ -7316,8 +7374,11 @@ impl RustGisApp {
             }
             // How the bytes are read, as `layer.addData` takes it (a command asking by
             // address, such as a plugin's: the dialog gives none of these).
-            // "fields": a Parquet table's columns read (#3539); "scaled": a raster's values as stored.
-            for k in ["x", "y", "wkt", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "scaled"] {
+            // "fields": a Parquet table's columns read (#3539); "columns": a GeoParquet's nested
+            // columns (#3889); "scaled": a raster's values as stored.
+            for k in
+                ["x", "y", "wkt", "crs", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "columns", "scaled"]
+            {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
                 }
@@ -7567,7 +7628,7 @@ impl RustGisApp {
             match r {
                 Ok(bytes) => {
                     let landed = serviceui::Landed { id, url, params: p, origin };
-                    // A PDF's page is drawn, and a GRIB file read, on a thread first, so a large one
+                    // A PDF's page is drawn, and a GRIB or ASCII file read, on a thread first, so a large one
                     // doesn't hold the window.
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(page) = rustgis_engine::cmd::raster::download_page(&landed.url, &landed.params, &bytes) {
@@ -7579,7 +7640,7 @@ impl RustGisApp {
                 Err(e) => self.landed_failed(id, &url, &p, e),
             }
         }
-        // PDF pages drawn (and GRIB files read) on threads, added with their downloads' bytes.
+        // PDF pages drawn (and GRIB/ASCII files read) on threads, added with their downloads' bytes.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut drawn = Vec::new();
@@ -8497,9 +8558,9 @@ impl RustGisApp {
                 relay.set_screen(relayshot::map_shown(self, ctx));
                 // Only a request that changed the project ends a label move: a read-only one leaves it.
                 let state = self.session.state();
-                relay.poll(&mut self.session);
+                panes::without_drag_previews(self, true, |app| relay.poll(&mut app.session));
                 if self.session.state() != state {
-                    self.map.cancel_label_drag();
+                    self.map.cancel_edit_drags();
                 }
                 if let Some(ahead) = relay.take_archive_read() {
                     readjob::admitted(self, ahead, relay);
@@ -8513,8 +8574,8 @@ impl RustGisApp {
                 self.plugin_wake_set = true;
             }
             let state = self.session.state();
-            if self.session.poll_plugin_sessions() > 0 && self.session.state() != state {
-                self.map.cancel_label_drag();
+            if panes::without_drag_previews(self, true, |app| app.session.poll_plugin_sessions()) > 0 && self.session.state() != state {
+                self.map.cancel_edit_drags();
             }
             // A program that exits without a last line (something it left running holds its output
             // open) wakes nothing: while one runs, the app looks at least once a second.
@@ -8527,10 +8588,12 @@ impl RustGisApp {
                     let ctx = ctx.clone();
                     bridge.set_wake(Box::new(move || ctx.request_repaint()));
                 }
-                // A script may replace the features a label move is for: it ends the move.
-                let ran = bridge.poll(&mut self.session);
-                if ran.is_some() {
-                    self.map.cancel_label_drag();
+                // A script may replace the features a label move or a shape drag is for: one that changed
+                // the project ends them; one that only read leaves them alone.
+                let state = self.session.state();
+                let ran = panes::without_drag_previews(self, true, |app| bridge.poll(&mut app.session));
+                if ran.is_some() && self.session.state() != state {
+                    self.map.cancel_edit_drags();
                 }
                 match ran {
                     Some(o) if o.success => self.session.notify(tl!("File bridge: the script ran").to_string(), false),
@@ -8581,8 +8644,16 @@ impl RustGisApp {
         pluginstart::run_again(self, ctx);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
         self.session.read_in_place_again();
+        // Started just now, or by a command since the last frame.
+        if std::mem::take(&mut self.session.in_place_retried) {
+            // A page drawn from a copy of the maps doesn't have the new read.
+            self.layout.redraw();
+        }
         // Rasters read in place whose pixels landed since (the browser) say what they lost.
         self.session.notice_landed_rasters();
+        // A project's database layers opened off the frame say how they opened once landed.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.notice_landed_databases();
         // A frame may not come until the user moves: look again while commands wait.
         if self.session.plugin_retries_waiting() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -8646,7 +8717,7 @@ impl RustGisApp {
         geolibreui::poll(self, ctx);
         pluginsui::poll(self, ctx);
         extensionsui::persist(self);
-        assistant::poll(self, ctx);
+        panes::without_drag_previews(self, true, |app| assistant::poll(app, ctx));
         // A project the MCP relay, the assistant or a plugin opened or saved this frame (they run
         // on the session directly) becomes Last Project now, not a frame later the app may not
         // reach.
@@ -9054,6 +9125,9 @@ impl RustGisApp {
         // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
+        // The Custom formula dialog of a STAC card: its own window, open while its listing is.
+        #[cfg(not(target_arch = "wasm32"))]
+        stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
@@ -9071,6 +9145,7 @@ impl RustGisApp {
         // Text typed into a layout element's field the Format pane no longer shows: after the
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);
+        layoutview::release(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);
@@ -10585,6 +10660,21 @@ mod record_tests {
         assert_eq!(kept, encodings);
     }
 
+    /// Invalid explicit overrides must reach the format reader, which refuses them instead of
+    /// silently assuming degrees for an ASCII grid whose coordinates fit longitude/latitude.
+    #[test]
+    fn ascii_grid_ui_download_preserves_crs_overrides_for_validation() {
+        let _turn = crate::fetching::turn();
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher(|_, _| {});
+        let mut app = RustGisApp::with_sample();
+        let overrides = [json!(32630), json!(false), json!({}), json!([]), json!("EPSG:32630"), json!("not-a-crs")];
+        for crs in &overrides {
+            app.run("ui.addUrl", json!({"url": "https://crs.invalid/grid.asc", "crs": crs})).unwrap();
+        }
+        let kept: Vec<_> = app.ui.downloads.iter().map(|d| d.params["crs"].clone()).collect();
+        assert_eq!(kept, overrides);
+    }
+
     /// A window read off the frame is a step all the same: the command that reads it, with its box,
     /// not the download that can't be added again (#1330).
     #[test]
@@ -11024,9 +11114,12 @@ mod record_tests {
         assert!(app.session.map().layer_by_name("Cancelled sheet").is_none());
         // A page drawn already when Cancel comes isn't added either.
         app.run("ui.addUrl", json!({"url": "https://cancel.invalid/late.pdf", "name": "Late sheet"})).unwrap();
+        // Held again while the page is looked at, so its thread can't draw it and have this same poll take it.
+        let reading = crate::WINDOW_TURN.lock().unwrap_or_else(|e| e.into_inner());
         held.lock().unwrap().pop().unwrap()(Ok(late));
         app.poll_data_downloads();
-        assert_eq!(app.ui.page_reads.len(), 1);
+        assert_eq!(app.ui.page_reads.len(), 1, "drawn off the frame");
+        drop(reading);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.ui.page_reads.first().is_some_and(|(_, slot, _)| slot.lock().unwrap().is_none()) {
             assert!(std::time::Instant::now() < deadline, "the page wasn't drawn");

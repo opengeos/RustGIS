@@ -152,6 +152,8 @@ const MAX_OUTPUT_NAME: usize = 200;
 /// The Raster Calculator's tool id: its inputs are bound to the names its expression quotes
 /// ([`calculator_order`]).
 const CALCULATOR: &str = "raster_calculator";
+/// GeoLibre's Define Projection for vector layers, which RustGIS refuses ([`prepare_with`]).
+const ASSIGN_PROJECTION_VECTOR: &str = "assign_projection_vector";
 /// How the Raster Calculator's inputs meet its expression, added to the `inputs` field's help.
 const CALCULATOR_INPUTS_HELP: &str = "Each name quoted in the expression is the name of one of these layers (or a file's path, file name or name without extension), and is read from that input whatever the order here. With only files listed and no quoted name matching any of them, the k-th quoted name is the k-th file.";
 
@@ -245,21 +247,24 @@ fn field_kind(name: &str) -> Option<ParamKind> {
     }
 }
 
-/// What the runner's guess makes of a parameter it has no type for, corrected (#4063).
+/// What the runner's guess makes of a parameter it has no type for, corrected (#4063, #4244).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Misread {
     /// A choice of these values, guessed an output file.
     Choice(&'static [&'static str]),
-    /// A checkbox, guessed an input raster.
+    /// A checkbox, guessed an input raster or an output file.
     Bool,
-    /// One raster layer, guessed text.
+    /// A number, guessed an output file.
+    Number,
+    /// One raster layer, guessed text or an output file.
     Raster,
 }
 
-/// The runner (GeoLibre 1.8.x) guesses the type of a parameter its tool doesn't declare from the
-/// name and description, and gets these wrong (#4063): a name starting with `output` makes an
-/// output file, the word "raster" in a description makes an input raster, and `composite`'s
-/// description has neither word, so it stays text. Each is corrected only while the manifest
+/// The runner guesses the type of a parameter its tool doesn't declare from the name and
+/// description (whitebox-wasm's `infer_param_schema`), and gets these wrong. In 1.8.1's manifests
+/// (#4063), `output_mode` is an output file, `maintain_dimensions` an input raster (its description
+/// says "raster") and `composite` text. In 1.8.3's (#4244), the parameters below are output files:
+/// most are named `destination`, `out_…` or `output_…`. Each is corrected only while the manifest
 /// still gives that guess (`role` and `data` are its `io_role` and `data_kind`), so a runner that
 /// declares another type wins.
 fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Option<Misread> {
@@ -267,8 +272,44 @@ fn misread(id: &str, name: &str, role: Option<&str>, data: Option<&str>) -> Opti
         ("panchromatic_sharpening", "output_mode", Some("output"), _) => Some(Misread::Choice(&["packed", "bands"])),
         ("panchromatic_sharpening", "composite", None, Some("string")) => Some(Misread::Raster),
         ("clip_raster_to_polygon", "maintain_dimensions", Some("input"), Some("raster")) => Some(Misread::Bool),
+        // Parameters #4244 found among the output-role ones of 1.8.3's manifests.
+        ("network_service_area", "output_mode", Some("output"), _) => Some(Misread::Choice(&["nodes", "edges", "polygons"])),
+        ("cost_pathway", "destination", Some("output"), _) => Some(Misread::Raster),
+        ("rescale_value_range", "out_min" | "out_max", Some("output"), _) => Some(Misread::Number),
+        ("find_lowest_or_highest_points", "out_type", Some("output"), _) => Some(Misread::Choice(&["lowest", "highest", "both"])),
+        ("land_surface_temperature_single_channel" | "land_surface_temperature_split_window", "output_units", Some("output"), _) => {
+            Some(Misread::Choice(&["celsius", "kelvin"]))
+        }
+        ("orthorectification", "output_epsg" | "output_resolution", Some("output"), _) => Some(Misread::Number),
+        ("new_raster_from_base_raster" | "new_raster_from_base_vector", "out_val", Some("output"), _) => Some(Misread::Number),
+        ("lidar_elevation_slice", "out_class_value", Some("output"), _) => Some(Misread::Number),
+        ("split_lidar", "min_pts", Some("output"), _) => Some(Misread::Number),
+        // A legacy flag the tool no longer acts on, offered so no file path is passed for it.
+        ("lidar_kappa", "output_class_accuracy", Some("output"), _) => Some(Misread::Bool),
         _ => None,
     }
+}
+
+/// RustGIS's own summary for a tool whose runner summary says it does what it doesn't: the tool's
+/// id, the words the runner's says it with, and RustGIS's, taken only while the runner's still
+/// says them. Runner 1.8.3's Mosaic says it applies "weighted blending" where its inputs overlap,
+/// but it keeps one input's cells there (the first in the list, as measured with that runner),
+/// with no value between them, so the seam is a hard edge (#4239).
+const OWN_SUMMARIES: [(&str, &str, &str); 1] = [(
+    "mosaic",
+    "weighted blending",
+    "Joins rasters into one without blending: where they overlap, each cell takes one input's value, so the seam is a hard edge. For a blended seam, use Mosaic With Feathering.",
+)];
+
+/// The summary to show for tool `id`, whose runner gives `summary` ([`OWN_SUMMARIES`]).
+fn own_summary<'a>(id: &str, summary: &'a str) -> &'a str {
+    OWN_SUMMARIES.iter().find(|(tool, says, _)| *tool == id && summary.contains(says)).map_or(summary, |(.., own)| own)
+}
+
+/// Whether `summary` is one of RustGIS's own ([`OWN_SUMMARIES`]): a language pack's text is for
+/// the runner's, so it isn't given for it.
+pub(crate) fn is_own_summary(summary: &str) -> bool {
+    OWN_SUMMARIES.iter().any(|(.., own)| *own == summary)
 }
 
 /// Builds the form and staging metadata together, including legacy Composite Bands inputs.
@@ -276,7 +317,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
     let id = m.get("id")?.as_str()?;
     let name = m.get("display_name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(id);
     let category = m.get("category").and_then(Value::as_str).unwrap_or("Other").to_string();
-    let summary = m.get("summary").and_then(Value::as_str).unwrap_or("");
+    let summary = own_summary(id, m.get("summary").and_then(Value::as_str).unwrap_or(""));
     let defaults = m.get("defaults");
     let mut params = Vec::new();
     let mut meta = Vec::new();
@@ -296,6 +337,7 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
         let data = match misread {
             Some(Misread::Raster) => Data::Raster,
             Some(Misread::Bool) => Data::Bool,
+            Some(Misread::Number) => Data::Number,
             Some(Misread::Choice(_)) => Data::Other,
             None if composite_inputs => Data::Raster,
             None => Data::of(p.get("data_kind").and_then(Value::as_str).unwrap_or("")),
@@ -446,6 +488,77 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
     Crs::from_epsg(if c.y >= 0.0 { 32600 + zone } else { 32700 + zone }).unwrap_or(Crs::LonLat)
 }
 
+/// What a run says of the system the map's vector layers were staged in by [`working_crs`] with no
+/// raster input, `crs` (converted to by `tf`) for data of extent `e` (longitude/latitude): the UTM
+/// zone, and, when the data reach far enough from its central meridian that lengths there come out
+/// more than [`STAGING_SCALE_WARN`] too large, by how much at most (#4195). A tool measuring on the
+/// plane measures in the zone, so a feature far from its meridian is measured too large, by the
+/// zone's scale there; RustGIS can't tell which tools do. Longitude/latitude is said for data too
+/// wide for one zone; nothing for no data. The warning is a loss
+/// ([`LossCode::ApproximatedStagingScale`]); the rest are plain notes.
+fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<Note> {
+    if e.is_empty() {
+        return None;
+    }
+    let code = crs.epsg();
+    let zone = match code {
+        32601..=32660 => (code - 32600, 'N'),
+        32701..=32760 => (code - 32700, 'S'),
+        // The other system working_crs gives with no raster input.
+        _ => {
+            return Some(Note::plain(
+                "the map's vector layers are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees",
+            ));
+        }
+    };
+    let said =
+        format!("the map's vector layers are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre", zone.0, zone.1);
+    // The zone's scale is largest at the place of the data farthest from the meridian and nearest
+    // the equator. It is measured there with the conversion the inputs are staged with: a step
+    // along the parallel, as staged, over its length on the WGS 84 ellipsoid.
+    let meridian = f64::from(zone.0) * 6.0 - 183.0;
+    let lon = if (e.min_x - meridian).abs() >= (e.max_x - meridian).abs() { e.min_x } else { e.max_x };
+    let lat = if e.min_y <= 0.0 && e.max_y >= 0.0 {
+        0.0
+    } else if e.min_y.abs() < e.max_y.abs() {
+        e.min_y
+    } else {
+        e.max_y
+    };
+    let step = 1e-5;
+    let (Some(a), Some(b)) = (tf.from_lonlat(Coord::new(lon - step, lat)), tf.from_lonlat(Coord::new(lon + step, lat))) else {
+        // A place the conversion refuses, such as a latitude past 90° in a file that isn't
+        // longitude/latitude: the scale there is unknown, and said to be.
+        return Some(Note::plain(format!(
+            "{said}; the zone's scale where the data reach farthest from its central meridian couldn't be measured, so a tool that measures on the plane may measure them too large"
+        )));
+    };
+    let (semi_major, ecc2) = (6_378_137.0, 0.006_694_379_990_14);
+    let along = semi_major / (1.0 - ecc2 * lat.to_radians().sin().powi(2)).sqrt() * lat.to_radians().cos() * (2.0 * step).to_radians();
+    let k = (b.x - a.x).hypot(b.y - a.y) / along;
+    if k - 1.0 <= STAGING_SCALE_WARN {
+        return Some(Note::plain(said));
+    }
+    // Rounded up, as the most they come out too large.
+    let percent = |f: f64| (f * 1000.0).ceil() / 10.0;
+    let east = if meridian < 0.0 { 'W' } else { 'E' };
+    Some(Note::loss(
+        LossCode::ApproximatedStagingScale,
+        format!(
+            "{said}; the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large",
+            (lon - meridian).abs(),
+            meridian.abs(),
+            percent(k - 1.0),
+            percent(k * k - 1.0)
+        ),
+    ))
+}
+
+/// How much too large, as a fraction, lengths measured in a UTM zone may come out before a run
+/// says so ([`staging_note`]): areas about twice that. Reached about 6° from the meridian at the
+/// equator, farther at higher latitudes (6.4° at 22°, 8.4° at 45°).
+const STAGING_SCALE_WARN: f64 = 0.005;
+
 /// A vector layer (its selection, if any) as GeoJSON in `crs`, and how many features' geometry
 /// couldn't be converted (they're written without geometry).
 fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer) -> Result<(Vec<u8>, usize), String> {
@@ -454,14 +567,17 @@ fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer) -> Res
         out.features = rows.iter().filter_map(|&r| ds.features.row(r).map(|f| f.to_feature())).collect();
     }
     let lost = if crs != Crs::LonLat { convert_features(&mut out, |c| tf.from_lonlat(c)) } else { 0 };
-    let mut json = rustgis_data::io::to_geojson(&out);
-    if crs != Crs::LonLat
-        && let Some(o) = json.as_object_mut()
-    {
-        // The legacy GeoJSON 2008 `crs` member, which the suite's reader honours.
-        o.insert("crs".into(), json!({"type": "name", "properties": {"name": format!("urn:ogc:def:crs:EPSG::{}", crs.epsg())}}));
+    // Written as it is walked, its properties in the layer's order, which a `Json` made of it would
+    // sort (#4196); a nested write, so the tool's own progress isn't counted on.
+    let mut bytes = Vec::new();
+    rustgis_data::progress::without_counting(|| rustgis_data::io::write_geojson(&out, &mut bytes)).map_err(|e| e.to_string())?;
+    if crs != Crs::LonLat {
+        // The legacy GeoJSON 2008 `crs` member, which the suite's reader honours: first, after the
+        // `{` the collection opens with.
+        let member = format!(r#""crs":{{"type":"name","properties":{{"name":"urn:ogc:def:crs:EPSG::{}"}}}},"#, crs.epsg());
+        bytes.splice(1..1, member.into_bytes());
     }
-    Ok((serde_json::to_vec(&json).map_err(|e| e.to_string())?, lost))
+    Ok((bytes, lost))
 }
 
 /// A file a tool argument refers to.
@@ -498,6 +614,10 @@ pub struct Job {
     crs: Crs,
     /// Problems found while staging that don't stop the run; a loss keeps its code to [`finish`].
     notes: Vec<Note>,
+    /// The system the map's vector layers were staged in ([`staging_note`]), said first. It says
+    /// how the run was set up, not what it gave, so a run that gives nothing else still says it
+    /// finished without output.
+    staging: Option<Note>,
 }
 
 impl Job {
@@ -549,13 +669,44 @@ pub fn arg_text(v: &Value) -> String {
     }
 }
 
+/// Whether [`stage`] writes layer `ds`, given as `data`, as a table (CSV, in longitude/latitude)
+/// rather than as features in the working system.
+fn as_table(ds: &Dataset, data: Data) -> bool {
+    data == Data::Table || (ds.features.rows().all(|f| f.geometry().is_none()) && data != Data::Vector)
+}
+
 /// Stages one input (a layer by name, or a file path) for `job`.
 fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &mut Job) -> Result<FileRef, String> {
+    // A raster layer holds no features, so an input that takes features, text or a value (vector
+    // data, a table, a point cloud, a text file, JSON, a number or true/false) refuses it: it would
+    // be staged as an image, or as an empty table when its pixels aren't read (#4242). Raster,
+    // any-file and unnamed-kind inputs take it.
+    let takes = match data {
+        Data::Vector => Some("vector data"),
+        Data::Table => Some("a table"),
+        Data::Lidar => Some("a point cloud"),
+        Data::Text => Some("a text file"),
+        Data::Json => Some("JSON"),
+        Data::Number => Some("a number"),
+        Data::Bool => Some("true or false"),
+        Data::Raster | Data::File | Data::Other => None,
+    };
+    if let Some(takes) = takes.filter(|_| inputs.is_raster(value)) {
+        return Err(format!("'{value}' is a raster layer, and this input takes {takes}"));
+    }
     if let Some(r) = inputs.raster(value) {
         // Every tool places what it makes on the ground; a scan's place is only where it was laid.
         r.raster.require_coordinates().map_err(|e| format!("{value}: {e}"))?;
         if let Some(p) = r.path.filter(|p| on_disk(p)) {
             return Ok(FileRef::Path(p.to_string()));
+        }
+        // A preview grid holds only header metadata, never real pixels: refuse a vanished source
+        // instead of writing out its 1×1 NaN placeholder as a TIFF.
+        if r.header_only {
+            return Err(match r.path {
+                Some(p) => format!("{value}: its file {p} is no longer there: Reload Data or Repair Data Source first"),
+                None => format!("{value}: its file is unavailable: Reload Data or Repair Data Source first"),
+            });
         }
         // The parts of a large GeoTIFF the web app read are RustGIS's own: written out below instead.
         if let Some((file_name, bytes)) = r.embedded.filter(|(_, b)| !rustgis_data::raster::cog::Sparse::is_container(b)) {
@@ -566,8 +717,15 @@ fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &m
         let bytes = rustgis_data::raster::geotiff::write(r.raster, 0).map_err(|e| format!("{value}: {e}"))?;
         return Ok(job.stage(value, "tif", bytes));
     }
+    // A raster given no pixels (still being read, or its read failed: `Inputs` can't tell which):
+    // staged as its layer, it would reach the tool as an empty table.
+    if inputs.is_raster(value) {
+        return Err(format!(
+            "{value}: its pixels aren't loaded (still being read, or the read failed): wait, or Reload Data or Repair Data Source first"
+        ));
+    }
     if let Some(ds) = inputs.dataset(value) {
-        if data == Data::Table || (ds.features.rows().all(|f| f.geometry().is_none()) && data != Data::Vector) {
+        if as_table(ds, data) {
             let text = rustgis_data::io::to_csv(ds).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
@@ -679,12 +837,37 @@ fn on_disk(p: &str) -> bool {
     !cfg!(target_arch = "wasm32") && Path::new(p).exists()
 }
 
-/// The extension an output is written with.
-fn output_ext(p: &MetaParam, meta: &Meta) -> &'static str {
+/// Table outputs that tool `id` writes as a vector file, refusing a `.csv` path ("Unknown or
+/// unsupported vector format", runner 1.8.3, #4247). They are written as GeoJSON and read back as
+/// any GeoJSON output is: a table when no row has a geometry. The tools are the ones #4247 ran on
+/// runner 1.8.3; the parameter names are from their sources in opengeos/geolibre-rust
+/// (`crates/geolibre-tools/src/<tool>.rs`, each written with `write_or_store_layer`). A new runner
+/// version may rename or add one: no test here can check these against a real manifest.
+fn table_as_geojson(id: &str, name: &str) -> bool {
+    matches!(
+        (id, name),
+        ("observer_points" | "spatially_constrained_multivariate_clustering", "output_table")
+            | ("simplify_by_circular_arcs", "output_arcs")
+            | (
+                "summary_statistics"
+                    | "pivot_table"
+                    | "summarize_categorical_raster"
+                    | "dendrogram"
+                    | "dissolve_route_events"
+                    | "forest_based_forecast"
+                    | "compute_accuracy_for_object_detection",
+                "output"
+            )
+    )
+}
+
+/// The extension an output of tool `id` is written with.
+fn output_ext(id: &str, p: &MetaParam, meta: &Meta) -> &'static str {
     let has_raster_input = meta.params.iter().any(|q| q.role == Role::Input && q.data == Data::Raster);
     match p.data {
         Data::Raster => "tif",
         Data::Vector => "geojson",
+        Data::Table if table_as_geojson(id, &p.name) => "geojson",
         Data::Table => "csv",
         Data::Lidar => "las",
         Data::Text => "txt",
@@ -768,26 +951,72 @@ pub fn prepare(spec: &ToolSpec, inputs: &dyn Inputs, params: &Value) -> Result<J
     prepare_with(spec, &meta, inputs, params)
 }
 
+/// The value `params` gives the input `name`, unless it gives none.
+fn value_of<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+    params.get(name).filter(|v| !v.is_null() && v.as_str() != Some(""))
+}
+
+/// The names `params` gives the inputs of a tool, in order: each a layer's, or a file's path,
+/// which [`prepare`] stages.
+fn input_names<'a>(meta: &Meta, params: &'a Value) -> Result<Vec<&'a str>, String> {
+    let mut names = Vec::new();
+    for p in meta.params.iter().filter(|p| p.role == Role::Input) {
+        names.extend(value_of(params, &p.name).map(rustgis_analysis::layer_list).transpose()?.unwrap_or_default());
+    }
+    Ok(names)
+}
+
+/// The names [`prepare`] would stage for `spec` (a GeoLibre tool) from `params`, read as it reads
+/// them: a layer's name stages that layer's file by its path. An error where it would refuse them,
+/// and for a tool whose metadata isn't of the load `spec` came from (as [`ResolvedTool::capture`]),
+/// which could list other inputs.
+pub fn staged_names<'a>(spec: &ToolSpec, params: &'a Value) -> Result<Vec<&'a str>, String> {
+    let id = spec.id.strip_prefix(PREFIX).ok_or("not a GeoLibre tool")?;
+    let meta = META.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(id)).cloned()).ok_or("the GeoLibre metadata is unavailable")?;
+    if !std::ptr::eq(meta.schema, spec.params) {
+        return Err("the GeoLibre metadata and analysis schema belong to different loads".into());
+    }
+    input_names(&meta, params)
+}
+
 /// Validates input name lists before choosing a CRS or staging files, preserving their order.
 fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
     let id = spec.id.strip_prefix(PREFIX).ok_or("not a GeoLibre tool")?;
-    let value_of = |name: &str| params.get(name).filter(|v| !v.is_null() && v.as_str() != Some(""));
+    // It labels the numbers it is given with another system, and a map layer's are never its own:
+    // an external tool is given its layers in longitude/latitude, and they are staged in a working
+    // system (a UTM zone). So it would move the layer, not label it (#4193). Refused before
+    // anything is staged; the built-in Define Projection labels the layer's own numbers. A file
+    // named by its path is passed as it is, so its own numbers are labelled, as before.
+    if id == ASSIGN_PROJECTION_VECTOR && input_names(meta, params)?.into_iter().any(|n| inputs.dataset(n).is_some()) {
+        return Err(format!(
+            "{}: RustGIS stages the layer in a working system, not in its own coordinates, so this tool would label the wrong numbers and move the layer; use Define Projection (`layer.defineProjection` with \"layer\" and \"crs\"), which keeps the layer's own numbers and gives them the system",
+            spec.name
+        ));
+    }
+    let value_of = |name: &str| value_of(params, name);
     let names = rustgis_analysis::layer_list;
 
-    // Rasters set the coordinate system; otherwise the vector data's UTM zone.
+    // Rasters set the coordinate system; otherwise the UTM zone of the layers staged as features.
+    // A layer written as a table keeps longitude/latitude, so it takes no part.
     let mut raster_crs = Vec::new();
     let mut vector_extents = Vec::new();
     for p in meta.params.iter().filter(|p| p.role == Role::Input) {
         for n in value_of(&p.name).map(names).transpose()?.unwrap_or_default() {
             if let Some(r) = inputs.raster(n) {
                 raster_crs.push(r.raster.crs);
-            } else if let Some(ds) = inputs.dataset(n) {
+            } else if let Some(ds) = inputs.dataset(n).filter(|ds| !as_table(ds, p.data)) {
                 vector_extents.push(ds.lonlat_extent());
             }
         }
     }
     let crs = working_crs(&raster_crs, &vector_extents);
     let tf = crs.transformer()?;
+    let staging = if raster_crs.is_empty() {
+        let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+        staging_note(crs, &e, &tf).map(|n| n.prefixed(spec.name))
+    } else {
+        None
+    };
     let mut job = Job {
         tool: id.to_string(),
         name: spec.name.to_string(),
@@ -796,6 +1025,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         outputs: Vec::new(),
         crs,
         notes: Vec::new(),
+        staging,
     };
 
     let n_outputs = meta.params.iter().filter(|p| p.role == Role::Output).count();
@@ -821,7 +1051,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 }
             }
             Role::Output => {
-                let file = format!("{}.{}", safe(&p.name), output_ext(p, meta));
+                let file = format!("{}.{}", safe(&p.name), output_ext(id, p, meta));
                 job.args.push((p.name.clone(), Arg::Files(vec![FileRef::Work(file.clone())])));
                 // Each output's own name after the one given, kept whole within the limit.
                 let suffix = if n_outputs > 1 { format!(" {}", label_of(&p.name).to_lowercase()) } else { String::new() };
@@ -918,6 +1148,97 @@ fn json_not_tiff(bytes: &[u8]) -> Option<&[u8]> {
     let json = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
     (json.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')).then_some(json)
 }
+
+/// Where a JSON document is, for [`non_finite_at`]: in a string (and just after its `\`), and the
+/// byte before.
+#[derive(Default)]
+struct JsonScan {
+    in_string: bool,
+    escaped: bool,
+    before: u8,
+}
+
+/// The length of the bare `NaN`, `-NaN`, `inf`, `-inf`, `Infinity` or `-Infinity` value that
+/// `rest` starts with, stepping `scan` over it (or over its first byte when there is none). Only
+/// whole words outside strings count: a name or text that says `NaN` stays.
+fn non_finite_at(scan: &mut JsonScan, rest: &[u8]) -> Option<usize> {
+    const WORDS: [&[u8]; 6] = [b"-Infinity", b"Infinity", b"-inf", b"inf", b"-NaN", b"NaN"];
+    let part = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
+    let &b = rest.first()?;
+    let mut word = None;
+    if scan.in_string {
+        if scan.escaped {
+            scan.escaped = false;
+        } else if b == b'\\' {
+            scan.escaped = true;
+        } else if b == b'"' {
+            scan.in_string = false;
+        }
+    } else if b == b'"' {
+        scan.in_string = true;
+    } else if !part(scan.before) {
+        word = WORDS.iter().find(|w| rest.starts_with(w) && !rest.get(w.len()).copied().is_some_and(part)).map(|w| w.len());
+    }
+    scan.before = rest.get(word.unwrap_or(1) - 1).copied().unwrap_or(b);
+    word
+}
+
+/// Rewrites `json` in place with each bare non-finite value ([`non_finite_at`]) as `null`, and says
+/// how many there were: 0, leaving it as it was, when there is none (or no room for the byte `null`
+/// adds to each `NaN` and `inf`). No second copy of the file is kept: the buffer grows by those
+/// bytes (which may move it once, as any growing buffer), the file is moved along by them, then
+/// written back from the start. Each pass is a step of the progress, its bytes counted once a MiB
+/// ([`CANCEL_EVERY`]), when Cancel is looked at too: stopped while counting, the file is left as it
+/// was; while writing it back, it is left half-written, not to be read.
+fn non_finite_as_null(json: &mut Vec<u8>) -> rustgis_data::Result<usize> {
+    let (mut count, mut grow, mut i, mut counted) = (0, 0, 0, 0);
+    let mut scan = JsonScan::default();
+    rustgis_data::progress::begin(json.len());
+    while let Some(rest) = json.get(i..).filter(|r| !r.is_empty()) {
+        if i == 0 || i >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(i - counted)?;
+            counted = i;
+        }
+        let n = non_finite_at(&mut scan, rest);
+        count += usize::from(n.is_some());
+        grow += usize::from(n == Some(3));
+        i += n.unwrap_or(1);
+    }
+    // Exactly: room to spare would be another copy's worth for a file that fills its buffer.
+    if count == 0 || json.try_reserve_exact(grow).is_err() {
+        return Ok(0);
+    }
+    let len = json.len();
+    json.resize(len + grow, 0);
+    json.copy_within(..len, grow);
+    // What is written back never passes what is still to be read: each word adds at most one of
+    // the `grow` bytes the file was moved along by. The text between words is written back a run
+    // at a time, from `kept`.
+    let (mut read, mut kept, mut written, mut counted) = (grow, grow, 0, grow);
+    let mut scan = JsonScan::default();
+    rustgis_data::progress::begin(len);
+    while let Some(rest) = json.get(read..).filter(|r| !r.is_empty()) {
+        if read == grow || read >= counted + CANCEL_EVERY {
+            rustgis_data::progress::step(read - counted)?;
+            counted = read;
+        }
+        let Some(n) = non_finite_at(&mut scan, rest) else {
+            read += 1;
+            continue;
+        };
+        json.copy_within(kept..read, written);
+        written += read - kept;
+        let Some(word) = json.get_mut(written..written + 4) else { return Ok(0) };
+        word.copy_from_slice(b"null");
+        (read, kept, written) = (read + n, read + n, written + 4);
+    }
+    json.copy_within(kept..read, written);
+    json.truncate(written + read - kept);
+    Ok(count)
+}
+
+/// How many bytes of a file [`non_finite_as_null`] goes over between its looks at Cancel.
+const CANCEL_EVERY: usize = 1 << 20;
 
 /// A JSON object (after white space; [`json_not_tiff`] has left out a byte-order mark) whose own
 /// `type` ([`own_type`]) is one of GeoJSON's (a feature collection, a feature or a geometry),
@@ -1047,11 +1368,52 @@ fn json_string(json: &[u8], start: usize, decode: bool) -> (Option<String>, usiz
     (decode.then(|| String::from_utf8_lossy(&out).into_owned()), json.len())
 }
 
+/// The EPSG code a run asked its vector output to be in: Reproject Vector's `epsg` (#4164).
+fn asked_epsg(job: &Job) -> Option<u64> {
+    if job.tool != "reproject_vector" {
+        return None;
+    }
+    job.args.iter().find_map(|(k, a)| match a {
+        Arg::Value(v) if k == "epsg" => v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())),
+        _ => None,
+    })
+}
+
+/// Holds a vector output read back in longitude/latitude in the system its run asked for
+/// ([`asked_epsg`]), so its exports and `.prj` default to that system, as a layer read from a file
+/// in it does (#4164). The runner does reproject to it, but writes the GeoJSON RustGIS asks for in
+/// longitude/latitude, as RFC 7946 has it, so the file no longer says it. Positions are converted
+/// back from longitude/latitude by RustGIS. Where RustGIS doesn't know the code, or a place can't
+/// be held in it, the layer stays in longitude/latitude, and that is a loss.
+fn hold_as_asked(ds: &mut Dataset, layer_name: &str, job: &Job, losses: &mut Vec<LossMessage>) {
+    let Some(code) = asked_epsg(job) else { return };
+    // An output that says its system is held in it as read; one with no geometry is a table.
+    if ds.coord_crs() != Crs::LonLat || ds.features.rows().all(|f| f.geometry().is_none()) {
+        return;
+    }
+    // The number read as the coordinate system boxes read one: EPSG's, else ESRI's (102003).
+    let (asked, why) = match Crs::parse(&code.to_string()) {
+        Ok(Crs::LonLat) => return,
+        Ok(crs) => match ds.hold_as(crs, Some(crs)) {
+            Ok(()) => return,
+            Err(e) => (crs.label(), format!("it can't be held there ({})", e.strip_prefix(&format!("{layer_name}: ")).unwrap_or(&e))),
+        },
+        Err(_) => (format!("EPSG:{code}"), "RustGIS doesn't know that system".to_string()),
+    };
+    losses.push(LossMessage {
+        code: LossCode::DroppedCrsName,
+        text: format!(
+            "{layer_name}: kept in WGS 84 longitude/latitude, not {asked} as asked: the runner writes its output in longitude/latitude, and {why}; `share.exportLayer` with \"crs\" writes it in another system"
+        ),
+    });
+}
+
 /// Reads one output file back as a layer, table or message. `dir` is the native working folder,
-/// for formats read with their sidecar files (shapefiles).
+/// for formats read with their sidecar files (shapefiles). GeoJSON with values JSON can't hold is
+/// rewritten in place ([`non_finite_as_null`]).
 fn load(
     file_name: &str,
-    bytes: &[u8],
+    file: &mut Vec<u8>,
     layer_name: &str,
     job: &Job,
     dir: Option<&Path>,
@@ -1059,6 +1421,7 @@ fn load(
     losses: &mut Vec<LossMessage>,
 ) -> Option<OutputLayer> {
     let mut ext = Path::new(file_name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let bytes: &[u8] = file;
     // A tool whose manifest calls its vector output a raster writes GeoJSON into the `.tif` it is
     // given (Longest Flowpath, #2762): read by what it holds, GeoJSON as `.json` and another JSON
     // document (a report) as text. A JSON object is taken without its byte-order mark, which the
@@ -1086,6 +1449,8 @@ fn load(
         None if matches!(ext.as_str(), "json" | "geojson") => (file_name, bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)),
         None => (file_name, bytes),
     };
+    // Where the bytes read start in the file: after a byte-order mark, if it has one.
+    let mark = file.len() - bytes.len();
     match ext.as_str() {
         "tif" | "tiff" | "asc" => match rustgis_data::raster::read_bytes(file_name, bytes) {
             Ok(grey) => {
@@ -1104,10 +1469,36 @@ fn load(
                 Some(rest) if file_name != original => format!("{original}{rest}"),
                 _ => text,
             };
-            let read = match (ext.as_str(), dir) {
+            let mut read = match (ext.as_str(), dir) {
                 ("shp", Some(d)) => rustgis_data::io::read_path(&d.join(file_name)),
                 _ => rustgis_data::io::read_bytes(file_name, bytes),
             };
+            // The runner writes a value that isn't a finite number (from a NaN or infinite cell) as
+            // a bare `NaN`, `inf` or `-inf`, which isn't JSON, so the whole GeoJSON failed to read
+            // (#4252). It is read again with them as `null`, rewritten in the buffer it was read
+            // from, and that is said with the count. Not a file the reader refused as too large,
+            // nor a read stopped by Cancel.
+            let mut non_finite = 0;
+            if (ext == "geojson" || layer)
+                && matches!(&read, Err(rustgis_data::DataError::Format(e)) if rustgis_data::io::file_size_error_args(e).is_none())
+            {
+                match non_finite_as_null(file) {
+                    Ok(n) => non_finite = n,
+                    Err(e) => read = Err(e),
+                }
+                // Read again, it is what it now reads as, but for a reader's error that isn't the
+                // file's size: the first one says where the file was broken as the tool wrote it. A
+                // file refused as too large is said (each `null` is a byte longer than `NaN` or
+                // `inf`, which can take a file past the limit), as is a Cancel. Read after a
+                // byte-order mark, which the reader refuses, as the first time; the mark stays in the
+                // file.
+                if non_finite > 0 {
+                    match rustgis_data::io::read_bytes(file_name, file.get(mark..).unwrap_or_default()) {
+                        Err(rustgis_data::DataError::Format(e)) if rustgis_data::io::file_size_error_args(&e).is_none() => {}
+                        again => read = again,
+                    }
+                }
+            }
             match read {
                 Ok((mut ds, report)) => {
                     ds.name = layer_name.to_string();
@@ -1119,6 +1510,24 @@ fn load(
                             Some(code) => losses.push(LossMessage { code, text: note.text }),
                             None => messages.push(note.text),
                         }
+                    }
+                    if non_finite > 0 {
+                        let what = if non_finite == 1 { "value" } else { "values" };
+                        losses.push(LossMessage {
+                            code: LossCode::DroppedValue,
+                            text: format!(
+                                "{layer_name}: {non_finite} {what} the tool wrote as NaN or infinite, which JSON can't hold, replaced by null so the file could be read"
+                            ),
+                        });
+                    }
+                    // A vector output with no features isn't a table, though none of its rows has a
+                    // geometry (#4091). It isn't added as a layer either: no reader gives an empty
+                    // file a geometry type, so the layer's would be a guess. Said, as having none
+                    // that could be read when the reader left out the ones it had (said above).
+                    if ds.features.is_empty() && ext != "csv" {
+                        let none = if report.skipped > 0 { "no features that could be read" } else { "no features" };
+                        messages.push(format!("{}: the output '{layer_name}' has {none}, so no layer is added", job.name));
+                        return None;
                     }
                     // An output that says its system (a .prj, a GeoJSON `crs`) is held in it as
                     // read; one in the working system that doesn't is relabelled to it.
@@ -1150,7 +1559,11 @@ fn load(
                                 // In the words every reader uses, with Define Projection's
                                 // advice when none of them has a place.
                                 if let Some(note) = rustgis_data::io::kept_unplaced_note("features", lost, placed == 0, job.crs) {
-                                    messages.push(format!("{layer_name}: {note}"));
+                                    let note = note.prefixed(layer_name);
+                                    match note.loss {
+                                        Some(code) => losses.push(LossMessage { code, text: note.text }),
+                                        None => messages.push(note.text),
+                                    }
                                 }
                             }
                             // Not held in a system it can't be converted from: kept as read, and said.
@@ -1161,11 +1574,12 @@ fn load(
                             )),
                         }
                     }
+                    hold_as_asked(&mut ds, layer_name, job, losses);
                     Some(if ds.features.rows().all(|f| f.geometry().is_none()) { OutputLayer::Table(ds) } else { OutputLayer::Vector(ds) })
                 }
                 // A JSON report rather than GeoJSON: show it. GeoJSON that can't be read says why.
                 Err(_) if ext == "json" && !layer => {
-                    text_message(bytes, layer_name, false, messages);
+                    text_message(file, layer_name, false, messages);
                     None
                 }
                 Err(e) => {
@@ -1283,8 +1697,9 @@ fn text_message(bytes: &[u8], layer_name: &str, html: bool, messages: &mut Vec<S
 
 /// Turns a finished run into layers and messages. `files` are the new files in the working
 /// folder (by file name), `lines` what the runner printed (its last line, if JSON, holds the
-/// tool's structured results), `dir` the native working folder if there is one.
-pub fn finish(job: &Job, files: &[(String, Vec<u8>)], lines: &[String], dir: Option<&Path>) -> ToolResult {
+/// tool's structured results), `dir` the native working folder if there is one. A file's bytes
+/// may be rewritten in their buffer as they are read ([`load`]).
+pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir: Option<&Path>) -> ToolResult {
     let mut lines: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     let outputs = match lines.last().map(|l| serde_json::from_str::<Value>(l)) {
         Some(Ok(Value::Object(m))) => {
@@ -1295,7 +1710,7 @@ pub fn finish(job: &Job, files: &[(String, Vec<u8>)], lines: &[String], dir: Opt
     };
     let mut messages = Vec::new();
     let mut losses = Vec::new();
-    for note in job.notes.iter().cloned() {
+    for note in job.staging.iter().chain(&job.notes).cloned() {
         match note.loss {
             Some(code) => losses.push(LossMessage { code, text: note.text }),
             None => messages.push(note.text),
@@ -1307,13 +1722,13 @@ pub fn finish(job: &Job, files: &[(String, Vec<u8>)], lines: &[String], dir: Opt
     for (file, name) in &job.outputs {
         // A tool may pick its own extension (a shapefile for a vector output).
         let stem = Path::new(file).file_stem();
-        let found = files.iter().find(|(f, _)| f == file).or_else(|| {
-            files.iter().find(|(f, _)| {
+        let found = files.iter().position(|(f, _)| f == file).or_else(|| {
+            files.iter().position(|(f, _)| {
                 let p = Path::new(f);
                 p.file_stem() == stem && p.extension().is_some_and(|e| e != "dbf" && e != "shx" && e != "prj")
             })
         });
-        if let Some((f, bytes)) = found
+        if let Some((f, bytes)) = found.and_then(|i| files.get_mut(i))
             && let Some(l) = load(f, bytes, name, job, dir, &mut messages, &mut losses)
         {
             layers.push(l);
@@ -1334,7 +1749,8 @@ pub fn finish(job: &Job, files: &[(String, Vec<u8>)], lines: &[String], dir: Opt
         let text: String = text.chars().take(2000).collect();
         messages.push(format!("{}: {text}", label_of(k)));
     }
-    if layers.is_empty() && messages.is_empty() && losses.is_empty() {
+    // The staging note alone says how the run was set up, not what it gave.
+    if layers.is_empty() && messages.len() + losses.len() == usize::from(job.staging.is_some()) {
         messages.push(format!("{} finished without output", job.name));
     }
     ToolResult { losses, output: Output::Layers(layers), messages }

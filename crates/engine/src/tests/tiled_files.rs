@@ -406,9 +406,8 @@ fn cog_window_applies_the_local_sidecar() {
 }
 
 /// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
-/// reads the file, a plugin's reads the overview the layer holds and says so, and a suite tool
-/// (which stages the file by its path) neither reads nor says anything. A layer held whole is
-/// read as it is, with nothing said.
+/// reads the file, and a plugin's reads the overview the layer holds and says so. A layer held
+/// whole is read as it is, with nothing said. A suite tool's: below.
 #[test]
 fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
     use crate::cmd::gp::{Tiled, tiled_inputs};
@@ -435,17 +434,49 @@ fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
             "read as the layer holds it, as plugin tools don't read a raster read in place from its file: checks at the 512 × 512 overview of the 1024 × 1024 raster it holds"
         ]
     );
-    assert_eq!(read(&s, Tiled::ByPath), (None, Vec::new()));
-    // A suite tool would stage the held overview of a file no longer there: refused.
-    let moved = d.join("moved.tif");
-    std::fs::rename(&path, &moved).unwrap();
-    let e = tiled_inputs(s.map(), Some(spec), &params, Tiled::ByPath, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()).unwrap_err();
-    assert!(e.starts_with("checks: its file") && e.contains("is no longer there"), "{e}");
-    std::fs::rename(&moved, &path).unwrap();
     // Held whole: nothing read again, nothing said.
     let mut whole = Session::new(Project::default());
     whole.run("layer.addData", &json!({"path": path})).unwrap();
     assert_eq!(read(&whole, Tiled::Overview), (None, Vec::new()));
+}
+
+/// A suite tool (`geolibre`), which stages a raster layer read in place by its file's path,
+/// neither reads it nor says anything; it would stage the held overview of a file no longer
+/// there, so that is refused.
+#[cfg(feature = "geolibre")]
+#[test]
+fn a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there() {
+    use crate::cmd::gp::{Tiled, tiled_inputs};
+    // The suite's tools are global: loaded in a process of its own.
+    if isolate_process_test("tests::tiled_files::a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there") {
+        return;
+    }
+    let d = dir("suite");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    crate::cmd::gp::external_load_manifests(
+        &json!([{"id": "staging", "display_name": "Staging", "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster"},
+            {"name": "output", "io_role": "output", "data_kind": "raster"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    let spec = rustgis_analysis::tool("geolibre:staging").unwrap();
+    let staged = |s: &Session, messages: &mut Vec<String>| {
+        tiled_inputs(s.map(), Some(spec), &json!({"raster": "checks"}), Tiled::ByPath, messages, &mut Vec::new(), &mut Vec::new())
+    };
+    let mut said = Vec::new();
+    assert!(staged(&s, &mut said).unwrap().is_empty() && said.is_empty(), "{said:?}");
+    let moved = d.join("moved.tif");
+    std::fs::rename(&path, &moved).unwrap();
+    let e = staged(&s, &mut Vec::new()).unwrap_err();
+    assert!(e.starts_with("checks: its file") && e.contains("is no longer there"), "{e}");
+    std::fs::rename(&moved, &path).unwrap();
 }
 
 /// A batch reads a raster file read in place once for its items (kept only while it runs), and
@@ -1302,6 +1333,42 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
     s.run("raster.functionChain", &p).unwrap();
     assert_eq!(reads(), before + 1, "read as before");
     assert!(!d.join("Fallback.rgis.data").exists());
+}
+
+/// A resample of a file too large to hold whose factor the run refuses (#4238) is planned as one
+/// that writes its result, as a factor of 2 is: the Assistant is asked for files rather than not.
+/// The run then refuses the factor, naming it, and leaves no layer and no file. A factor of 64,
+/// whose result is held, asks for nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resample_factor_the_run_refuses_is_planned_as_writing() {
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("resample-refused");
+    let path = thousandths(&d);
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(300_000));
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+    let p = |factor: Value| json!({"layer": "checks", "operation": "resample", "factor": factor, "name": "out"});
+    let review = |s: &Session, factor: Value| s.review(&scope, &crate::policy::Call::command("raster.process", p(factor)));
+    assert!(matches!(review(&s, json!(2)), crate::policy::Outcome::NeedsApproval(_)), "factor 2: its result is written");
+    assert!(matches!(review(&s, json!(64)), crate::policy::Outcome::Allowed), "factor 64: its result is held");
+    for factor in [json!(1.25), json!(1), json!(100), json!("abc")] {
+        assert!(matches!(review(&s, factor.clone()), crate::policy::Outcome::NeedsApproval(_)), "factor {factor}: asked");
+        let e = s.run("raster.process", &p(factor.clone())).unwrap_err();
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
+        assert!(s.map().layer_by_name("out").is_none(), "factor {factor}: no layer");
+    }
+    assert!(!d.join("Survey.rgis.data").exists(), "no file written");
 }
 
 /// A resample's pixel covering no pixel with a value takes the result's no-data value, the

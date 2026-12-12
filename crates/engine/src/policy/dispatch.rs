@@ -138,7 +138,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -154,6 +154,7 @@ impl Session {
                 | "map.reloadTiles"
                 | "map.repairTiles"
                 | "table.statistics"
+                | "info.chart"
                 | "data.similar"
                 | "topology.validate"
                 | "edit.previewShapeConversion"
@@ -161,7 +162,7 @@ impl Session {
                 | "layer.sizeBy"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -193,7 +194,14 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let original_params = params;
-        let mut params = params.as_object().cloned().ok_or("read parameters must be an object")?;
+        // A zoom without params (the ribbon's Full Extent and Zoom To Layer give none) reads as `{}`;
+        // other reads still need an object.
+        let zoom = crate::cmd::shown::COMMANDS.contains(&command);
+        let mut params = if zoom && params.is_null() {
+            Default::default()
+        } else {
+            params.as_object().cloned().ok_or("read parameters must be an object")?
+        };
         // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
         // pins the resolved target; landing rechecks that these selectors still name it.
         let keeps_approved_selector = (matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral")
@@ -207,6 +215,7 @@ impl Session {
                 | "labels.convert"
                 | "source.syncState"
                 | "table.statistics"
+                | "info.chart"
                 | "data.similar"
                 | "raster.imageGrid"
                 | "raster.spectral"
@@ -221,6 +230,17 @@ impl Session {
         if pins_layer || pins_surface_target || converts_layer_field {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
+        }
+        // Zoom To Layer lands on the layers selected as it was asked, not those selected by then,
+        // and Zoom Frame on the layout and frame open then, not another opened meanwhile.
+        if command == "layer.zoomTo" && !keeps_approved_selector {
+            let ids = crate::cmd::layer::layer_ids(&*self, &Value::Object(params.clone()))?;
+            params.insert("layer".into(), json!(ids));
+        }
+        if command == "layout.frameZoom" && !keeps_approved_selector {
+            // The layout itself is kept by its identity with what is measured (`cmd::shown`).
+            let (_, frame) = crate::cmd::layout::frame_zoom_target(self, &Value::Object(params.clone()))?;
+            params.insert("element".into(), json!(frame));
         }
         // A QGIS project's import runs on a copy that borrows the logins its services need: they
         // are opened here, before its approval and its read record the accounts they are checked
@@ -355,7 +375,12 @@ impl Session {
     /// Preserves ordinary command conditions for the admitted read's layer or table selector.
     fn check_read_command(&mut self, op: &Authorized<CommandOp>) -> Result<(), String> {
         let CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered read command".into()) };
-        let named = self.layer_id(params).ok();
+        // The first of a list of layers (Zoom To Layer's, pinned as it was asked), as ordinary
+        // dispatch checks it.
+        let named = match params.get("layer") {
+            Some(Value::Array(list)) => list.first().and_then(|v| self.layer_id(&json!({"layer": v})).ok()),
+            _ => self.layer_id(params).ok(),
+        };
         let active = self.active_layer;
         if named.is_some() {
             self.active_layer = named;
@@ -1287,9 +1312,10 @@ impl Session {
         self.policy.epoch.store(self.opened, std::sync::atomic::Ordering::SeqCst);
     }
     /// Carries the complete admitted predicate, including enclosing scopes and reach marks,
-    /// into the assigned point cloud opens of the project this command is about to install.
+    /// into the opens off the frame of the project this command is about to install (its assigned
+    /// point clouds and its saved database layers).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn replacement_point_cloud_still(&self) -> rustgis_data::source::remote::Still {
+    pub(crate) fn replacement_still(&self) -> rustgis_data::source::remote::Still {
         use rustgis_data::source::remote;
 
         let mut still = super::scope::replacement_still(
@@ -1580,8 +1606,13 @@ impl Session {
         self.policy.nodes.push(c.node.clone());
         let owned = c.clone();
         let still = Arc::new(move || owned.check().is_ok()) as crate::render::rustgis_tiles::cache::Still;
+        // What its admission let through is checked again as it is opened or written, as when it
+        // started (`with_node`, #4005).
+        let guard = c.node.open_guard.0.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_still(still, || self.in_scope(c.scope.clone(), f))
+            rustgis_data::open_guard::with_guard(guard, || {
+                crate::render::rustgis_tiles::cache::with_still(still, || self.in_scope(c.scope.clone(), f))
+            })
         }));
         self.policy.nodes.truncate(n);
         match r {

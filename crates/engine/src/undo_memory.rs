@@ -169,6 +169,9 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
     let mut add = |cost| bytes = bytes.saturating_add(cost);
     add(vec_bytes(&project.maps));
     add(vec_bytes(&project.tables));
+    for table in &project.tables {
+        add(vec_bytes(&table.selection));
+    }
     add(vec_bytes(&project.gp_history));
     add(vec_bytes(&project.layouts));
     add(vec_bytes(&project.folders));
@@ -184,6 +187,7 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
     add(vec_bytes(&project.notebooks));
     add(vec_bytes(&project.dl_models));
     add(vec_bytes(&project.shared));
+    add(vec_bytes(&project.removed_shared_keys));
     add(vec_bytes(&project.data_stores));
     add(vec_bytes(&project.read_notices));
     add(vec_bytes(&project.first_layer.pending));
@@ -250,6 +254,17 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
         for text in [&item.kind, &item.name, &item.source, &item.path] {
             add(block(text.capacity()));
         }
+        if let Some(remote) = &item.remote {
+            for text in [&remote.server, &remote.connection, &remote.dataset_key, &remote.project, &remote.map]
+                .into_iter()
+                .chain(&remote.dataset_id)
+            {
+                add(block(text.capacity()));
+            }
+        }
+    }
+    for key in &project.removed_shared_keys {
+        add(block(key.capacity()));
     }
     for store in &project.data_stores {
         add(block(store.name.capacity()));
@@ -1023,7 +1038,9 @@ mod tests {
             ramp
         };
         let mut missing = Vec::new();
-        for family in ["folders", "ramps", "workspaces", "jobs", "reports", "shared", "stores", "tasks", "models", "styles", "graduated"] {
+        for family in
+            ["folders", "ramps", "workspaces", "jobs", "reports", "shared", "removed", "stores", "tasks", "models", "styles", "graduated"]
+        {
             let mut project = crate::Project::default();
             let before = super::owned_buffer_bytes(&project);
             let (copies, extra) = match family {
@@ -1094,8 +1111,13 @@ mod tests {
                         updated: 0.0,
                         bytes: 0,
                         this_session: false,
+                        remote: None,
                     });
                     (4, 0)
+                }
+                "removed" => {
+                    project.removed_shared_keys.push(text());
+                    (1, 0)
                 }
                 "stores" => {
                     project.data_stores.push(DataStore { name: text(), path: text(), this_session: false });
@@ -1174,7 +1196,14 @@ mod tests {
                             other_off: false,
                         }
                     };
-                    project.styles.push(StyleItem { name: text(), geometry: GeometryType::Point, renderer, labels, transparency: 0.0 });
+                    project.styles.push(StyleItem {
+                        name: text(),
+                        geometry: GeometryType::Point,
+                        renderer,
+                        labels,
+                        transparency: 0.0,
+                        levels_unread: 0,
+                    });
                     (if family == "graduated" { 32 } else { 38 }, 256 * size_of::<(f64, Rgba)>())
                 }
             };

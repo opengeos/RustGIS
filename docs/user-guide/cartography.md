@@ -151,6 +151,11 @@ draws a circle, so the point still shows. By command:
 layer.marker={"layer":"Peaks","char":"▲","font":"DejaVu Sans","size":12}
 ```
 
+By command, a marker symbol's `size` is 1 to 80 points; a size outside that is set to the nearer
+end, and a notice says so. A layer sized by a field or an expression (Size by) still draws each
+point at the size those give (the expression's over the field's), and a point that neither gives
+a number is drawn at the symbol's size.
+
 A marker can also be an **image**: a PNG, JPEG or SVG file picked with **Image…** at the end of
 **Shape** (choose it again for another image), or given by command as base64 (at most
 2 MiB of base64 text, an image of about 1.5 MiB). A PNG or JPEG may have at most 2048 × 2048
@@ -297,18 +302,21 @@ For raster renderers and band stretches, see [Rasters](data.md#rasters).
 
 ### Edit a class
 
-With Unique Values or Graduated Colors, each class in the Symbology pane's list has a colour button
-and a legend label. Pick a colour and opacity to give that class its own. Type a label to show in the Layers
-pane and in layout legends instead of the value or range (for example `High income` for
-`1. High income: OECD`); clear it to show the value again. `<all other values>` can be edited the
-same way. The list shows up to 1,000 classes. A style imported with more says below the list how many
-it leaves out: the list's limit doesn't change how they're drawn, and `layer.classStyle` edits them,
-a Unique Values class by its `value` (a value listed twice is drawn, and edited, as its first class)
-and a Graduated Colors class by its `index`. Applying the symbology again on the same field keeps
-the colours, outlines and labels you set by hand on the classes that are still there (the others
-take the scheme's colours again); picking another colour scheme recolours every class but keeps the
-labels. A Graduated Colors class keeps its colour and label while its range stays the same. By
-command:
+With Unique Values or Graduated Colors — and on rasters drawn with Unique Values, Colormap or
+Classify — each class in the Symbology pane's list has a colour button and a legend label. Pick a
+colour and opacity to give that class its own. Type a label to show in the Layers pane and in
+layout legends instead of the value or range (for example `High income` for
+`1. High income: OECD`, or `Low` for raster value `2`); clear it to show the value again. On
+vector layers `<all other values>` can be edited the same way. The list shows up to 1,000 classes
+(256 on rasters). A style imported with more says below the list how many it leaves out: the list's
+limit doesn't change how they're drawn, and `layer.classStyle` edits them, a Unique Values or
+raster Colormap class by its `value` (exact pixel value or palette index; a vector value listed
+twice is drawn, and edited, as its first class) and a Graduated Colors or raster Classify class by
+its `index`. Applying the symbology again on the same field or band keeps the colours, outlines and
+labels you set by hand on the classes that are still there (the others take the scheme's colours
+again); picking another colour scheme recolours every class but keeps the labels. A Graduated
+Colors or raster Classify class keeps its label while its breaks stay the same, and keeps its colour
+while its breaks and colour scheme stay the same. By command:
 
 ```text
 layer.classStyle={"layer":"Countries","value":"1. High income: OECD","color":"#2E6B4F","label":"High income"}
@@ -316,6 +324,8 @@ layer.classStyle={"layer":"Countries","index":0,"label":"Under 1 million"}
 layer.classStyle={"layer":"Countries","index":0,"color":"#2E6B4FFF"}
 layer.classStyle={"layer":"Countries","other":true,"label":"No data"}
 layer.classStyle={"layer":"Countries","field":"income_grp","value":"New category","create":true}
+layer.classStyle={"layer":"Hazard","value":"2","color":"#FFAA00","label":"Low"}
+layer.classStyle={"layer":"Elevation","index":0,"color":"#2B83BA","label":"Lowland"}
 edit.setValue={"layer":"Annotations","row":0,"field":"class","value":"truck","classStyle":true}
 ```
 
@@ -457,6 +467,14 @@ layer.lineStrokes={"layer":"Roads","value":"Motorway","strokes":[{"color":"#5A3A
 layer.strokeLevels={"layer":"Roads","on":true}
 ```
 
+A point layer with marks draws them in levels too: **Draw marks in levels** draws every point's
+marks of one level before any of the next, so a halo at level 0 stays under every point's core
+where points overlap, as QGIS's symbol levels draw them. A point with no marks of its own draws
+its marker at level 0. As for lines, a layer read in place from its file draws its levels a batch
+of features at a time, and points drawn apart by **Displacement** draw their marks a point at a
+time (both noted, as `approximated.levels`). A frame holds as many features waiting for their
+levels as the memory left allows; past that, the rest draw a feature at a time, noted the same.
+
 A stroke can draw markers or hash marks along the line instead of a line, as railways, boundaries
 and directions of flow are drawn: its **Draw** menu picks **Line**, **Markers** or **Hash marks**.
 Markers take a **Shape** (a character of a font too, as for points) and a **Size**; hash marks a
@@ -527,6 +545,21 @@ A gradient's `from` and `to` are places in the feature's box (`[across, down]`, 
 globe, patterns keep to the screen rather than the map as it turns). A layout legend draws
 them in the polygon's swatch, and the Layers and Symbology panes in its patch.
 
+Polygons draw in levels too: **Draw fills in levels** draws every feature's fills of one level
+before any of the next, so a fill at a higher level lies over every neighbour's lower ones, as
+QGIS's symbol levels draw them. A fill's level is its place in the stack (the bottom one 0) unless
+it is given one in its **Level** row. The outline is drawn with each feature's top fill, over it,
+unless **Outline level** gives it a level of its own: at level 1 over fills at 0, every polygon's
+outline lies over every neighbour's fill, so shared edges and overlapping polygons keep their
+outlines whole. A polygon with no stacked fills draws its fill at level 0. As for lines and
+points, a frame holds as many features waiting for their levels as the memory left allows. By
+command (`"level"` on a fill; `"outlineLevel"`, `null` for with the fills):
+
+```text
+layer.fillLayers={"layer":"Parcels","fills":[{"color":"#F2EBD9","level":0},{"color":"#8A6E4B","pattern":"hatch","angle":45,"level":2}]}
+layer.strokeLevels={"layer":"Parcels","on":true,"outlineLevel":1}
+```
+
 **Hatch only flagged polygons.** Use an overlay to hatch unreliable estimates while keeping
 the choropleth's colours visible.
 
@@ -540,6 +573,29 @@ the choropleth's colours visible.
    shows its hatch lines, as does its patch in the Layers pane.
 
 The new layer contains a copy of the selected features. Recreate it if the flag values change.
+
+### Sizes and units
+
+RustGIS measures sizes in two kinds of point, and both are shown as "pt":
+
+- **Symbol sizes and line widths** (marker sizes, Proportional Symbols' smallest and largest
+  sizes, outline, line and stroke widths and offsets, dash lengths, and the widths of layout
+  lines, rectangles, ellipses and grids) are in points of 1/96 inch, a screen pixel at 100 %:
+  a 72 pt circle marker is 72 pixels across in a map exported at 96 dpi, which is 0.75 inch, and
+  1 pt is 0.75 of a typographic point. Other shapes differ from the circle: a square is 0.9 of
+  its size across, a diamond 0.9 wide and 1.15 tall, a triangle as wide and 0.93 tall, and a star
+  about 1.14 wide and 1.09 tall.
+- **Text sizes** (labels, layout text, legend and chart text) are typographic points, 1/72 inch,
+  as in other programs: a 72 pt label's em is one inch.
+
+So a size from ArcGIS Pro, QGIS or a style guide, where every point is 1/72 inch, is typed as is
+for text and multiplied by 4/3 for a symbol or a line: a 3 pt marker is 4 here, a 0.75 pt line
+is 1. Styles imported from QGIS are converted already. The symbols of an ArcGIS map or feature
+service layer are not converted yet, a known gap, so for now they draw at 3/4 of the size the
+service gives them. The help of the main symbol commands (`layer.marker`, `layer.outline`,
+`layer.symbology`, `layer.sizeBy` and `layout.addElement`) names these sizes as points of 1/96
+inch, `layer.lineStrokes` does so for its widths and offsets, and `layout.update` for the widths
+of rectangles, ellipses and lines; other entries say only "points", or give no unit.
 
 ### Reference scale
 
@@ -832,11 +888,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and
-  italic take the family's own bold and italic faces where it has them. The family is saved by
-  its name, so a project keeps it on a computer that lacks it, drawing its labels in the label
-  font there (the pane shows it as not installed), and in the browser, which reads no installed
-  fonts (`labels.style={"layer": "Rivers", "font": "Liberation Serif"}`; `labels.fonts` lists the
-  installed families, `{"font": ""}` goes back to the label font).
+  italic take the family's own bold and italic faces where it has them, of normal width where the
+  family also has narrow or wide ones (`Arial` draws Arial, `Arial Narrow` the narrow faces). The
+  family is saved by its name, so a project keeps it on a computer that lacks it, drawing its
+  labels in the label font there (the pane shows it as not installed), and in the browser, which
+  reads no installed fonts (`labels.style={"layer": "Rivers", "font": "Liberation Serif"}`;
+  `labels.fonts` lists the installed families, `{"font": ""}` goes back to the label font).
 - **SQL**: label only the features that match a SQL clause (the language of definition
   queries), such as `pop_max > 5000000`. In the Labeling pane, Class › **SQL** › **New
   expression**: write the clause (the field and operator buttons, and the **Functions** and
@@ -1000,6 +1057,16 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Convert** (Labeling › Map Labeling, or Layers › right-click › **Convert To Annotation**) turns a
   layer's labels into an annotation layer: one point per label, carrying its
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
+  Each point is where the map places the label in the current view (its other places and
+  callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
+  there), and the conversion says the scale. A label the
+  view doesn't place stays at its feature's label point; a label moved by hand stays where it was
+  put. A tilted view can't be converted from unless labels are paused. With labels locked, they
+  are locked again where the map places them next, the annotation's with them, so its labels show.
+  While labels are paused, and with more features and vertices in the map's vector layers than the
+  free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
+  one not moved by hand is at its feature's label point, with its class's offset and guide,
+  and the conversion says so.
   The annotation layer is held in the labelled layer's system; for a layer in
   longitude/latitude, Web Mercator or another system in degrees, in the project's coordinate
   system when it has one (not a geocentric one). In a projected system a label's point is found in its own coordinates, where a map in that system draws it; a moved label that
@@ -1352,9 +1419,10 @@ is placed: it says "Text", is selected, and opens in the **Format** pane (beside
 right-hand panes) with its text selected, so you type over
 it. Shift+Enter starts a new line, and Enter ends the text. Dynamic Text is a menu of values that
 update as the map changes (map name, scale, date, time, coordinate system, number of layers, map
-centre): pick one, then click the map, and the text starts with its token (`{map}`, `{scale}`,
-`{date}`, `{time}`, `{crs}`, `{layers}` or `{center}`); the pane's **Insert Dynamic Text** menu adds
-more. Picture: drag a rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
+centre; the date and time are the computer's, in its time zone): pick one, then click the map,
+and the text starts with its token (`{map}`, `{scale}`, `{date}`, `{time}`, `{crs}`, `{layers}`
+or `{center}`); the pane's **Insert Dynamic Text** menu adds more. Picture: drag a
+rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
 to Explore after each graphic unless Keep Tool is on. Each graphic keeps its own fill, outline,
 width, text size, bold, italic, alignment and letter spacing in the layer's attributes, so you can
 edit them in the attribute table or with `graphics.style`. To change a text later, click anywhere
@@ -1379,7 +1447,30 @@ distance changes nothing. A move that would put a part of the graphic where the 
 would leave it past 540° of longitude, what a graphic is kept within (where a whole turn is the
 same place, the graphic is first brought back by whole turns). On a world drawn once a move is also
 refused when it would leave a place on the edge of that world, or for a graphic that lies in more
-than one copy of it; a graphic that starts on the edge can still be moved inward. A graphics layer
-that isn't **Selectable** keeps its texts from being picked, moved or edited. Closing the
+than one copy of it; a graphic that starts on the edge can still be moved inward.
+
+Select a graphic of any shape but a text, with nothing else selected on the map, and with the
+Explore or Select tool drag it by the shape to move it: a preview shows where it will land, and it
+is one undo step. It is grabbed inside it (a closed shape) or on its outline, within 6 px (10 px for
+a point), whatever size it is drawn at; a line or a point is grabbed only on itself. A drag that
+starts anywhere else does what it does with that tool (it pans the map with Explore and draws a
+selection box with Select), and so does a drag with Shift or Ctrl held. A selected shape that fills
+the view takes every left-button drag that starts on it: pan then with the middle button. A touch
+never starts the drag, so on a phone a one-finger drag does what it did (it pans with Explore and
+draws a selection box with Select); neither does one while a plugin waits for a box. A move the map
+can't show (see above, or a drop where the map shows no place) is said in the status bar and leaves
+the shape. A shape on a hidden layer, or in a row the map doesn't draw (a filter, the time, the view
+clipping distance), isn't grabbed, and one held while it stops being drawn or selectable is let go;
+so is one held while the selection, the tool, the map or the project changes, or the window loses
+focus, or Esc is pressed, or the place held turns behind the globe (said in the status bar). On a
+projection that draws the world once, a shape across its edge isn't grabbed. On the globe the
+preview slides the shape across the screen; it lands where the move puts it, which can differ in
+size and outline. There a shape is grabbed and previewed by its places joined by straight edges,
+where the map bends a long edge along the globe; a line or a shape with a place behind the globe is
+grabbed on the stretches of it that the map shows (no edge is made across what is hidden), and one
+of them with such a place isn't grabbed inside. A picture is grabbed where the map draws it: the
+upright rectangle between two opposite corners of its extent, as the map draws it on a turned map,
+on the globe or in another projection, whatever it lands as. A graphics layer that isn't **Selectable**
+keeps its texts and shapes from being picked, moved or edited. Closing the
 pane keeps the text selected; double-clicking it or right-clicking it › **Edit Text…** opens the
 pane again. Text sizes go from 2 to 400 points, on the map as on a layout page.

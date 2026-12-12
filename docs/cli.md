@@ -44,8 +44,10 @@ cores), as [`gp.threads`](user-guide/analysis.md#analysis-workflows) sets it. Wi
 open app's own setting holds, so `--threads` is refused there. Without it, a run takes
 the computer's cores, up to 16.
 
-`--read-budget-mib N` caps the memory for complete chunked feature reads. The memory planner
-may choose a smaller budget. Without the option, it chooses the budget automatically.
+`--read-budget-mib N` caps the memory for complete chunked feature reads. The cap is given up to
+three-quarters of the computer's memory less what RustGIS holds, and no more than is free; a
+larger cap is lowered to that, with a note on standard error. Without the option, it chooses the
+budget automatically.
 `mcp --attach` uses the open app's setting and refuses this option.
 See [Large files](user-guide/data.md#large-files).
 
@@ -106,6 +108,19 @@ If saving fails, the session login still works and a warning says it was not rem
 `connection.logout` retains the saved login but blocks automatic reuse for the rest of the
 session until an explicit `connection.login`. See [Web-service logins](user-guide/data.md#web-service-logins)
 for exact-origin matching and HTTP confirmation.
+
+A GeoLens publish uses a saved connection with its remembered API key, and saves the project
+that keeps the dataset's key ([Publishing to GeoLens](user-guide/sharing.md#publishing-to-geolens)).
+The save after Analyze keeps the key even when Publish then fails and the run stops, so the next
+run publishes to the same dataset:
+
+```sh
+rustgis-cli run --use-saved-secrets --project parcels.rgis \
+  --cmd 'share.analyzeGeoLens={"layer":"parcels","connection":"GeoLens"}' \
+  --cmd 'project.save' \
+  --cmd 'share.publishGeoLens={"layer":"parcels","connection":"GeoLens"}' \
+  --save parcels.rgis
+```
 
 An ArcGIS token is pasted with `connection.login {"id":"c1","token":"…"}`. A token made from a user
 name and password (`connection.generateToken`) lands only when `connection.tokenStatus` asks, so it

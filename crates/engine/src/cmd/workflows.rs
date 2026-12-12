@@ -44,7 +44,7 @@ pub fn commands() -> Vec<C> {
             r#"{"threads"?: the most threads one piece of work uses, 1–1024, for the whole process and not saved with the project (null: the default, the cores up to 16); without it, the setting is only said}"#,
         ),
         C::new("gp.readBudget", "Whole-Read Memory", "Settings › Performance", read_budget).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(
-            r#"{"mib"?: whole-read cap in MiB for the process (null: Automatic); without it, reports the setting and current budget in bytes}"#,
+            r#"{"mib"?: whole-read cap in MiB for the process (null: Automatic, a quarter of the memory up to 4 GiB), given up to three-quarters of the memory less what RustGIS holds and no more than is free (a cap of 256 MiB or less in full), with a notice when less; without it, reports the setting and current budget in bytes}"#,
         ),
         C::new("gp.gallery", "Tool Gallery", "Analyze › Portal", gallery).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"kind": "ready"|"feature"|"raster"}"#),
         C::new("model.new", "Model Designer", "Analyze › Geoprocessing", new_model).roles(&[crate::ParamRole { key: "steps", role: crate::Role::ModelSteps }, crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files)).params(
@@ -164,6 +164,8 @@ pub(crate) struct Input {
     layer_name: String,
     /// The local file, for a raster read in place.
     file: Option<String>,
+    /// The open guard the layer kept, which its file is read under (#4005).
+    open_guard: rustgis_data::open_guard::Kept,
 }
 
 impl Input {
@@ -172,9 +174,9 @@ impl Input {
         let context = input.input_context();
         let rl = context.map().layer_by_name(name).and_then(|l| Some((l, l.raster.as_ref()?)));
         let (l, rl) = rl.ok_or_else(|| format!("no raster layer '{name}'"))?;
-        let held = rl.data.clone().ok_or_else(|| format!("no raster layer '{name}'"))?;
+        let held = super::raster::pixels_of(Some(rl), &l.name, || format!("no raster layer '{name}'"))?;
         let file = rl.path.clone().filter(|_| rl.tiled);
-        Ok(Input { held, layer_name: l.name.clone(), file })
+        Ok(Input { held, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
     }
 
     /// The raster the layer holds: for one read in place from a file, its overview, with the
@@ -187,6 +189,12 @@ impl Input {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn file(&self) -> Option<(&str, &str)> {
         self.file.as_deref().map(|path| (self.layer_name.as_str(), path))
+    }
+
+    /// The open guard the layer kept, which its file is read under (#4005).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_guard(&self) -> &rustgis_data::open_guard::Kept {
+        &self.open_guard
     }
 
     /// The raster the work reads: within a run ([`reading_files`]), a layer read in place from a
@@ -215,7 +223,7 @@ impl Input {
                     k
                 }
                 None => {
-                    let (raster, count, lost) = super::gp::read_tiled(name, path, &self.held)?;
+                    let (raster, count, lost) = super::gp::read_tiled(name, path, &self.held, &self.open_guard)?;
                     let note = super::gp::ReadNote::of(name, &raster).losses(lost);
                     RUN_READS.with(|r| {
                         if let Some(read) = r.borrow_mut().as_mut() {
@@ -229,7 +237,7 @@ impl Input {
         }
         // The browser has no files to read by path: none is read in place from one there.
         #[cfg(target_arch = "wasm32")]
-        let _ = &self.file;
+        let _ = (&self.file, &self.open_guard);
         Ok(Read {
             raster: self.held.clone(),
             _count: None,
@@ -250,7 +258,7 @@ impl Input {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((name, path)) = self.file()
             && RUN_READS.with(|r| r.borrow().is_some())
-            && let Some((read, count, lost)) = super::gp::read_tiled_part(name, path, part, share, &self.held)?
+            && let Some((read, count, lost)) = super::gp::read_tiled_part(name, path, part, share, &self.held, &self.open_guard)?
         {
             let rustgis_data::raster::PartRead { raster, at, grid, bounds, full } = read;
             let note = super::gp::ReadNote::of_part(name, &raster, (grid.1, grid.2), full).losses(lost);
@@ -419,9 +427,13 @@ pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, Stri
     }
 }
 
+/// The 1-based `band` as a 0-based index, the first when it isn't given. One that isn't a whole
+/// number from 1 to the raster's bands (2.5, -1, a bool) is refused, not read as band 1 (#4221).
 fn band_of(p: &Value, r: &Raster) -> Result<usize, String> {
-    let b = p.get("band").and_then(Value::as_u64).unwrap_or(1) as usize;
-    if b == 0 || b > r.band_count() { Err(format!("{} has bands 1 to {}", r.name, r.band_count())) } else { Ok(b - 1) }
+    if r.band_count() == 0 {
+        return Err(format!("{} has no bands", r.name));
+    }
+    Ok(super::raster::band(p, "band", r).map_err(|e| format!("{}: {e}", r.name))?.unwrap_or(0))
 }
 
 fn point(p: &Value, k: &str) -> Result<Coord, String> {
@@ -599,6 +611,9 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
 #[derive(Default)]
 struct Remaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
+    /// Each terrain step on a Mercator raster ([`mercator_cell_scale`]), with how many steps were
+    /// the same; one notice says them all.
+    cell_scale: Vec<(CellScale, usize)>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
@@ -636,8 +651,98 @@ impl Remaps {
                 notes.push(format!("{name}, terrain step {}: {limit}{} output cells used clamped boundary neighbours; {limit}{} output cells used the centre height for invalid neighbours{margin}", stage + 1, edges.clamped, edges.filled));
             }
         }
-        notices(notes)
+        let cell_scale = cell_scale_note(&self.cell_scale);
+        Box::new(move |s, _| {
+            for note in notes {
+                s.notify(note, false);
+            }
+            if let Some(note) = cell_scale {
+                s.notify_loss(rustgis_data::loss::LossCode::ApproximatedCellScale, note.into());
+            }
+        })
     }
+}
+
+/// One terrain step on a Mercator raster whose cells are not as long on the ground as stored.
+#[derive(Clone, PartialEq)]
+struct CellScale {
+    raster: String,
+    crs: String,
+    function: String,
+    /// How long a cell is on the ground, over how long it is stored.
+    scale: f64,
+    /// The latitude it was measured at, as text (`38.5° N`).
+    place: String,
+    /// The Z factor the step ran with.
+    zf: f64,
+}
+
+/// What slope, percent slope or hillshade of `r`, a Mercator raster, meets in its cells: they are
+/// as long on the ground as stored times the scale at its centre's latitude (that of `ground`, the
+/// whole raster's extent in longitude/latitude, for a block of a larger one), shorter (slopes come
+/// out too low) or longer (too steep). `None` for another system, or where the difference is under
+/// half a percent (a scale within 0.995 to 1.005). Aspect isn't affected (both axes stretch alike),
+/// so it says nothing.
+fn mercator_cell_scale(r: &Raster, function: &str, zf: f64, ground: Option<&rustgis_geom::Extent>) -> Option<CellScale> {
+    let lat = match ground {
+        Some(g) => g.center().y,
+        None => r.extent().center().y,
+    };
+    let scale = r.crs.mercator_ground_scale(lat).filter(|k| *k > 0.0 && (*k < 0.995 || *k > 1.005))?;
+    let place = format!("{:.1}° {}", lat.abs(), if lat < 0.0 { "S" } else { "N" });
+    Some(CellScale { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), scale, place, zf })
+}
+
+/// The zFactor terrain functions take; a value past it is clamped.
+const ZFACTOR_RANGE: (f64, f64) = (0.0001, 100_000.0);
+
+/// A Z factor with at least three significant figures (`1.28`, `0.580`, `0.00100`), so a small
+/// one isn't rounded away.
+fn zfactor_text(zf: f64) -> String {
+    let decimals = if zf.is_finite() && zf > 0.0 && zf < 100.0 { (2.0 - zf.log10().floor()).clamp(2.0, 12.0) as usize } else { 2 };
+    format!("{zf:.decimals$}")
+}
+
+/// The one notice for every step in `steps`, with how many: each raster and function, the factor,
+/// and the Z factor that fits where it applies (a `zFactor` of 1 only; another one may already
+/// make up for it).
+fn cell_scale_note(steps: &[(CellScale, usize)]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let total: usize = steps.iter().map(|(_, n)| *n).sum();
+    let items: Vec<String> = steps
+        .iter()
+        .map(|(c, _)| {
+            let (what, flat, steep) =
+                if c.function == "hillshade" { ("hillshade", "shaded too flat", "shaded too steep") } else { ("slope", "too low", "too steep") };
+            let (place, scale) = (&c.place, c.scale);
+            let effect = if scale < 1.0 { flat } else { steep };
+            let head = format!("{} ({what}): {} cells are about {scale:.2} times as long on the ground here ({place})", c.raster, c.crs);
+            let fit = 1.0 / scale;
+            if (c.zf - 1.0).abs() >= 1e-9 {
+                // Another zFactor may convert units as well, so the direction of what is left isn't known.
+                format!(
+                    "{head}, so the result is off unless the zFactor of {} in use already makes up for it; project the DEM to a local system first",
+                    c.zf
+                )
+            } else if (ZFACTOR_RANGE.0..=ZFACTOR_RANGE.1).contains(&fit) {
+                format!(
+                    "{head}, so the result comes out {effect}; project the DEM to a local system first, or set zFactor {} (right only near {place})",
+                    zfactor_text(fit)
+                )
+            } else {
+                // The zFactor that fits is past what the parameter takes, so only projecting helps.
+                format!("{head}, so the result comes out {effect}; project the DEM to a local system first")
+            }
+        })
+        .collect();
+    Some(format!(
+        "{} terrain step{} took a Mercator elevation model's cells as stored, not as long as they are on the ground: {}",
+        total,
+        if total == 1 { "" } else { "s" },
+        items.join("; ")
+    ))
 }
 
 /// Says `notes` when the result is added.
@@ -1006,10 +1111,14 @@ fn threads(_: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// The cap for complete chunked feature reads, for the process and independent of the project.
-fn read_budget(_: &mut Session, p: &Value) -> CmdResult {
+/// A cap set that the memory can't give in full is said when it is set; asking gives the budget.
+fn read_budget(s: &mut Session, p: &Value) -> CmdResult {
     use rustgis_data::source::read_budget;
     if let Some(value) = p.get("mib") {
         write_process_setting("gp.readBudget", value, None)?;
+        if let Some(note) = read_budget::lowered_note() {
+            s.notify(note, false);
+        }
     }
     Ok(json!({"mib": read_budget::setting(), "bytes": read_budget::bytes()}))
 }
@@ -1765,7 +1874,7 @@ fn apply_function(
     core: Option<([usize; 4], bool)>,
 ) -> Result<Vec<f32>, String> {
     let band = band_of(p, r)?;
-    let zf = f(p, "zFactor").unwrap_or(1.0).clamp(0.0001, 100_000.0);
+    let zf = f(p, "zFactor").unwrap_or(1.0).clamp(ZFACTOR_RANGE.0, ZFACTOR_RANGE.1);
     let function = ps(p, "function").ok_or("function is required")?;
     // Whether this input holds cells outside its block's own (margins its neighbours read too,
     // for this step or a later one): a count over all of it is then at most so many.
@@ -1794,11 +1903,20 @@ fn apply_function(
         }
         edges.at_most = at_most;
         remaps.terrain.push((format!("{} ({function})", r.name), edges));
+        if function != "aspect"
+            && let Some(note) = mercator_cell_scale(r, function, zf, ground)
+        {
+            // Every step counts, also one the same as an earlier step of the chain.
+            match remaps.cell_scale.iter_mut().find(|(c, _)| *c == note) {
+                Some((_, n)) => *n = n.saturating_add(1),
+                None => remaps.cell_scale.push((note, 1)),
+            }
+        }
         return Ok(pixels);
     }
     match function {
         "ndvi" => {
-            let (nir, red) = (p.get("nir").and_then(Value::as_u64).unwrap_or(4), p.get("red").and_then(Value::as_u64).unwrap_or(3));
+            let (nir, red) = (super::raster::band_number(p, "nir", 4)?, super::raster::band_number(p, "red", 3)?);
             let (cells, past) = rasterops::band_math_reported(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))?;
             remaps.past_f32.push((r.name.clone(), past, at_most));
             Ok(cells)
@@ -1989,6 +2107,9 @@ pub(crate) fn also(mut m: Made, then: Then) -> Made {
 #[derive(Default)]
 struct BlockRemaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
+    /// Their Mercator steps ([`Remaps::cell_scale`]), the same in every block: the most steps
+    /// any block ran of each, not the sum.
+    cell_scale: Vec<(CellScale, usize)>,
     /// The ranges that match nothing, as every block so far found them; `None` before the first.
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
@@ -2001,6 +2122,12 @@ struct BlockRemaps {
 impl BlockRemaps {
     /// Adds what one block's remaps met.
     fn add(&mut self, r: Remaps) {
+        for (note, n) in r.cell_scale {
+            match self.cell_scale.iter_mut().find(|(c, _)| *c == note) {
+                Some((_, total)) => *total = (*total).max(n),
+                None => self.cell_scale.push((note, n)),
+            }
+        }
         for (i, (name, edges)) in r.terrain.into_iter().enumerate() {
             if let Some((_, total)) = self.terrain.get_mut(i) {
                 total.clamped = total.clamped.saturating_add(edges.clamped);
@@ -2036,7 +2163,13 @@ impl BlockRemaps {
 
     /// What every block's remaps met together.
     fn met(self) -> Remaps {
-        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten(), past_f32: self.past_f32 }
+        Remaps {
+            terrain: self.terrain,
+            cell_scale: self.cell_scale,
+            empty: self.empty.unwrap_or_default(),
+            emptied: self.emptied.flatten(),
+            past_f32: self.past_f32,
+        }
     }
 }
 
@@ -2312,13 +2445,45 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
 /// in place from a file is read from the overview it holds.
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
-    let dem = raster_of(s, super::imagery::raster_name(s.map(), p)?)?.held;
+    let input = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
+    let (dem, dem_name) = (input.held, input.layer_name);
     let name = out_name(p, "Line of Sight".into())?;
     let (a, b2) = (point(p, "from")?, point(p, "to")?);
     let band = band_of(p, &dem)?;
     let (seen, prof) =
         rasterops::line_of_sight(&dem, band, a, b2, f(p, "observerHeight").unwrap_or(1.7), f(p, "targetHeight").unwrap_or(0.0), 400)
             .ok_or("the observer is outside the raster or on no-data")?;
+    // The ground is read at least once a cell, up to the profile's cap: a line more cells long on
+    // the grid, as its points run, says how far apart they are, and so does one whose points the
+    // cap leaves more than a cell apart where the grid's scale changes along it (Web Mercator
+    // toward a pole), since a ridge between two of them can be missed (#4248). A hundredth of a cell
+    // over is the scale's own drift along a line read at the cap (across a UTM zone, about a
+    // thousandth), not a cell stepped over.
+    let pts: Vec<_> = prof.iter().map(|p| p.1).collect();
+    let cap = rasterops::MAX_PROFILE_SAMPLES;
+    // Part of a line with no place in the raster's system (a transverse Mercator one 90° from its
+    // meridian on the equator) has no ground there, so it counts as hidden, and the points along
+    // it can't be measured on the grid: said too.
+    let said = rasterops::cells_on_path(&dem, &pts).map_or_else(|| Some(format!(
+        "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
+        prof.len()
+    )), |(cells, widest)| {
+        if cells >= cap as u64 {
+            let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
+            Some(format!(
+                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it: they are {apart:.0} m apart, so a ridge narrower than that can be missed"
+            ))
+        } else {
+            (widest > 1.01).then(|| {
+                format!(
+                    "{dem_name}: Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
+                )
+            })
+        }
+    });
+    if let Some(said) = said {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, said.into());
+    }
     // Visible and hidden stretches as separate lines.
     let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("visible", FieldType::Boolean)]);
     let mut run: Vec<Coord> = Vec::new();
@@ -2470,6 +2635,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
                 None => e,
             }
         };
+        // In degrees, points degrees can't hold are refused (#4136), saying what else was left out.
+        rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name).map_err(&left_out)?;
         let m = made(rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?, None)?;
         if no_point == 0 && no_value == 0 && beyond_note.is_none() && crs_note.is_none() && cell_note.is_none() {
             return Ok(m);
@@ -2547,7 +2714,7 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     hold_as(s, &mut ds, system)?;
     let nid = super::layer::add_dataset(s, ds);
     if let Some(notice) = query_notice {
-        s.notify_text(notice, false);
+        s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
     }
     if r.skipped_segments > 0 {
         s.say(rustgis_data::loss::Note::loss(
@@ -2634,7 +2801,7 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     if let Some(notice) = crate::notice_text::NoticeText::unreadable_queries(query_error_count, query_errors) {
-        s.notify_text(notice, false);
+        s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
     }
     Ok(json!({"radiusKm": radius / 1000.0, "layers": out}))
 }
@@ -2726,7 +2893,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
         hold_as(s, &mut ds, system)?;
     }
     if let Some(notice) = query_notice {
-        s.notify_text(notice, false);
+        s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
     }
     // One notice for the polygons left without points, whichever the reason (the two are apart:
     // an unplaced polygon has no geometry left to measure).

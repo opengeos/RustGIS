@@ -409,7 +409,7 @@ fn pattern_fills_carry_over_as_stacked_fills() {
         <Option name="size" value="0.2"/><Option name="size_unit" value="MM"/><Option name="outline_style" value="no"/></Option></layer></symbol></layer>"#;
     let (fills, renderer, report) = read(&format!("{}{dots}", simple("solid")));
     assert_eq!(fills.len(), 2, "{fills:?}");
-    assert_eq!(fills[0], FillLayer { color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }, "bottom first");
+    assert_eq!(fills[0], FillLayer { level: None, color: Some(Rgba::rgb(255, 0, 0)), pattern: FillPattern::Solid }, "bottom first");
     let mm = |v: f32| v * 96.0 / 25.4;
     let FillPattern::Dots { size, spacing, displacement, outline, .. } = fills[1].pattern else { panic!("{fills:?}") };
     assert_eq!(fills[1].color, Some(Rgba::rgb(0, 0, 255)));
@@ -847,17 +847,77 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
     assert_eq!((ramp.pick(0, 3), ramp.pick(2, 3)), (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 0, 255)));
     assert_eq!((r.mask.min, r.mask.max), (Some(400.0), Some(600.0)));
 
-    // Exact and paletted: a colour per value, sorted.
+    // Exact and paletted: a colour per value, sorted; class labels are kept (#889).
     for renderer in [
         r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="EXACT">
-            <item value="7" color="#00ff00"/><item value="3" color="#ff0000"/></colorrampshader></rastershader></rasterrenderer>"##,
-        r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="7" color="#00ff00" alpha="255"/><paletteEntry value="3" color="#ff0000" alpha="255"/></colorPalette></rasterrenderer>"##,
+            <item value="7" color="#00ff00" label="Forest"/><item value="3" color="#ff0000" label="Water"/></colorrampshader></rastershader></rasterrenderer>"##,
+        r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="7" color="#00ff00" alpha="255" label="Forest"/><paletteEntry value="3" color="#ff0000" alpha="255" label="Water"/></colorPalette></rasterrenderer>"##,
     ] {
-        let (s, _) = read(renderer, "");
+        let (s, report) = read(renderer, "");
         let r = s.raster.unwrap();
         let RasterRenderer::UniqueValues { band: 0, values, .. } = &r.renderer else { panic!("{:?}", r.renderer) };
         assert_eq!(values, &[(3.0, Rgba::rgb(255, 0, 0)), (7.0, Rgba::rgb(0, 255, 0))]);
+        assert_eq!(r.renderer.class_label_for_value(3.0), Some("Water"));
+        assert_eq!(r.renderer.class_label_for_value(7.0), Some("Forest"));
+        assert!(report.notes.is_empty(), "clean labels give no notice: {:?}", report.notes);
     }
+
+    // Interpolated ramps drop custom labels with a notice, while default numeric labels give none;
+    // discrete, exact and paletted labels past MAX_LABEL are cut and reported with ChangedCut.
+    let (s, report) = read(
+        r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="INTERPOLATED">
+            <item value="0" color="#000000" label="Sea level"/><item value="100" color="#ffffff" label="Peak"/></colorrampshader></rastershader></rasterrenderer>"##,
+        "",
+    );
+    assert!(matches!(s.raster.unwrap().renderer, RasterRenderer::Stretch { .. }));
+    assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+    assert_eq!(report.notes[0].kind, NoteKind::Skipped);
+    assert!(report.notes[0].text.contains("2 interpolated colour ramp label"), "{:?}", report.notes);
+
+    let long = "a".repeat(crate::symbology::MAX_LABEL + 25);
+    let ok_len = "b".repeat(crate::symbology::MAX_LABEL);
+    for (name, xml) in [
+        (
+            "EXACT",
+            format!(
+                r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="EXACT">
+                <item value="1" color="#ff0000" label="{long}"/><item value="2" color="#00ff00" label="{ok_len}"/></colorrampshader></rastershader></rasterrenderer>"##
+            ),
+        ),
+        (
+            "DISCRETE",
+            format!(
+                r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="DISCRETE">
+                <item value="10" color="#ff0000" label="{long}"/><item value="20" color="#00ff00" label="{ok_len}"/></colorrampshader></rastershader></rasterrenderer>"##
+            ),
+        ),
+        (
+            "paletted",
+            format!(
+                r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="1" color="#ff0000" alpha="255" label="{long}"/><paletteEntry value="2" color="#00ff00" alpha="255" label="{ok_len}"/></colorPalette></rasterrenderer>"##
+            ),
+        ),
+    ] {
+        let (s, report) = read(&xml, "");
+        let r = s.raster.unwrap();
+        let kept = match &r.renderer {
+            RasterRenderer::UniqueValues { .. } => r.renderer.class_label_for_value(1.0).unwrap(),
+            RasterRenderer::Classify { .. } => r.renderer.class_label_for_index(0).unwrap(),
+            other => panic!("{name}: unexpected {other:?}"),
+        };
+        assert_eq!(kept.chars().count(), crate::symbology::MAX_LABEL, "{name}");
+        assert_eq!(report.notes.len(), 1, "{name}: {:?}", report.notes);
+        assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::ChangedCut), "{name}: {:?}", report.notes);
+        assert!(report.notes[0].text.contains("1 raster class label(s) cut"), "{name}: {:?}", report.notes);
+    }
+    let (_, clean_discrete) = read(
+        &format!(
+            r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="DISCRETE">
+            <item value="10" color="#ff0000" label="{ok_len}"/></colorrampshader></rastershader></rasterrenderer>"##
+        ),
+        "",
+    );
+    assert!(clean_discrete.notes.is_empty(), "labels within MAX_LABEL give no notice: {:?}", clean_discrete.notes);
 
     // Grey: black to white, stretched to its enhancement's bounds; a value made transparent and
     // a user no-data value hide those values.
@@ -936,6 +996,147 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
         let (s, report) = read(bad, "");
         assert!(s.raster.is_none() && report.notes.iter().any(|n| n.text.contains("couldn't read")), "{bad}: {report:?}");
     }
+}
+
+/// `singlebandcolordata` (web tiles and pre-coloured RGBA rasters) leaves the layer in RustGIS's
+/// default look with no note, while still reading opacity and noting pipe/renderer adjustments
+/// RustGIS doesn't apply there; unknown renderers stay noted as skipped.
+#[test]
+fn singlebandcolordata_is_not_a_loss_and_notes_unapplied_pipe_settings() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    for file in ["provider-xyz.qgs", "provider-wms.qgs", "provider-arcgismapserver.qgs"] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let mut report = Report::default();
+        let p = read_project(&text, "/p/qgs", &mut report).unwrap();
+        assert_eq!(p.layers.len(), 1, "{file}");
+        assert!(p.layers[0].style.raster.is_none(), "{file}");
+        assert_eq!(p.layers[0].style.transparency, None, "{file}: opacity 1 stays default opaque");
+        assert!(
+            !report.notes.iter().any(|n| n.text.contains("singlebandcolordata") || n.text.contains("raster colouring")),
+            "{file}: {:?}",
+            report.notes
+        );
+        assert!(report.notes.is_empty(), "{file}: {:?}", report.notes);
+    }
+    // Opacity on `singlebandcolordata` still carries over with no note.
+    let xyz = std::fs::read_to_string(root.join("provider-xyz.qgs")).unwrap();
+    let mut report = Report::default();
+    let p = read_project(
+        &xyz.replace(r#"opacity="1" type="singlebandcolordata""#, r#"opacity="0.4" type="singlebandcolordata""#),
+        "/p/qgs",
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(p.layers[0].style.transparency, Some(60.0));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    let tile_qgs = |renderer: &str, pipe: &str, extra: &str| {
+        format!(
+            r#"<qgis version="3.42.0"><projectlayers><maplayer type="raster">
+              <id>osm</id><layername>OSM</layername><provider>wms</provider>
+              <datasource>type=xyz&amp;url=https://tile.openstreetmap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png&amp;zmax=19&amp;zmin=0</datasource>
+              <pipe>{renderer}{pipe}</pipe>{extra}</maplayer></projectlayers></qgis>"#
+        )
+    };
+    let read_tile = |renderer: &str, pipe: &str, extra: &str| {
+        let mut report = Report::default();
+        let p = read_project(&tile_qgs(renderer, pipe, extra), "", &mut report).unwrap();
+        (p.layers.into_iter().next().unwrap(), report)
+    };
+
+    // Clean tile layer with opacity and neutral pipe settings: no notes.
+    let (l, report) = read_tile(
+        r#"<rasterrenderer type="singlebandcolordata" opacity="0.75" alphaBand="-1" band="1"/>"#,
+        r#"<brightnesscontrast brightness="0" contrast="0" gamma="1"/>
+           <huesaturation saturation="0" grayscaleMode="0" colorizeOn="0" invertColors="0"/>
+           <provider><resampling enabled="false" zoomedInResamplingMethod="nearestNeighbour"/></provider>"#,
+        "",
+    );
+    assert!(l.style.raster.is_none());
+    assert_eq!(l.style.transparency, Some(25.0));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // Pipe and renderer adjustments RustGIS doesn't draw on `singlebandcolordata` are still noted.
+    for (renderer, pipe, extra, expected) in [
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<brightnesscontrast brightness="51" contrast="0" gamma="1"/>"#,
+            "",
+            "brightness, contrast and gamma",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<brightnesscontrast brightness="0" contrast="-15" gamma="1"/>"#,
+            "",
+            "brightness, contrast and gamma",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<brightnesscontrast brightness="0" contrast="0" gamma="1.5"/>"#,
+            "",
+            "brightness, contrast and gamma",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<huesaturation saturation="-30" grayscaleMode="0" colorizeOn="0" invertColors="0"/>"#,
+            "",
+            "hue and saturation",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<provider><resampling enabled="true" zoomedInResamplingMethod="bilinear"/></provider>"#,
+            "",
+            "resampling",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<provider><resampling enabled="true" zoomedInResamplingMethod="nearestNeighbour" zoomedOutResamplingMethod="bilinear"/></provider>"#,
+            "",
+            "resampling",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            r#"<rasterresampler zoomedOutResampler="bilinear"/>"#,
+            "",
+            "resampling",
+        ),
+        (r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="2" band="1"/>"#, "", "", "a raster band as its transparency"),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"><rasterTransparency><singleValuePixelList>
+              <pixelListEntry min="0" max="0" percentTransparent="100"/></singleValuePixelList></rasterTransparency></rasterrenderer>"#,
+            "",
+            "",
+            "transparent pixel values",
+        ),
+        (
+            r#"<rasterrenderer type="singlebandcolordata" opacity="1" alphaBand="-1" band="1"/>"#,
+            "",
+            r#"<noData><noDataList bandNo="1" useSrcNoData="0"><noDataRange min="0" max="0"/></noDataList></noData>"#,
+            "values set as no data",
+        ),
+    ] {
+        let (l, report) = read_tile(renderer, pipe, extra);
+        assert!(l.style.raster.is_none());
+        assert!(
+            report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains(expected)),
+            "{expected}: {:?}",
+            report.notes
+        );
+        assert!(
+            !report.notes.iter().any(|n| n.text.contains("singlebandcolordata") || n.text.contains("raster colouring")),
+            "{expected}: {:?}",
+            report.notes
+        );
+    }
+
+    // An unknown renderer name still reports as skipped (left out).
+    let (l, report) = read_tile(r#"<rasterrenderer type="madeup" opacity="1" alphaBand="-1" band="1"/>"#, "", "");
+    assert!(l.style.raster.is_none());
+    assert!(
+        report.notes.iter().any(|n| n.kind == NoteKind::Skipped && n.text == "its raster colouring (madeup renderer)"),
+        "{:?}",
+        report.notes
+    );
 }
 
 /// QGIS's annotation items come in as graphics, in z order, with their look; what RustGIS draws
@@ -3649,6 +3850,18 @@ fn a_virtual_layer_on_another_layer_takes_its_filter_too() {
     let v3 = p3.layers.iter().find(|l| l.id == "v").unwrap();
     assert!(matches!(&v3.source, Source::File { subset: None, .. }) && v3.definition_query.is_none(), "{:?}", v3.source);
     assert!(report.notes.iter().any(|n| n.layer == "v" && n.text.contains("too long to read")), "{:?}", report.notes);
+    // The bound counts characters: a filter of fewer characters than that, though more bytes, still
+    // has its table name taken off.
+    let wide = "中".repeat(rustgis_data::query::MAX_LEN / 2);
+    let qgs = format!(
+        "<qgis><projectlayers>{}{}</projectlayers></qgis>",
+        layer("v", "virtual", &format!("?layer_ref=base:b&amp;query=SELECT%20*%20FROM%20b%20WHERE%20b.kind%20=%20'{wide}'")),
+        layer("base", "ogr", "./a.gpkg|layername=a"),
+    );
+    let mut report = Report::default();
+    let p5 = read_project(&qgs, "/d", &mut report).unwrap();
+    let Source::File { subset, .. } = &p5.layers.iter().find(|l| l.id == "v").unwrap().source else { panic!() };
+    assert_eq!(subset.as_deref(), Some(format!("kind = '{wide}'").as_str()));
     // A base layer's filter past any RustGIS reads is left behind, not copied: the virtual
     // layer's own filter is kept, and each layer that selects from it says so.
     let base_long = format!("./a.gpkg|layername=a|subset=value &gt; {}", "9".repeat(rustgis_data::query::MAX_LEN));
@@ -3724,7 +3937,8 @@ fn text_matched_ignoring_case_is_noted_where_qgis_tells_case_apart() {
         ("./a.shp", r#"&quot;kind&quot; &gt; 'M'"#, false),
         ("./a.shp", r#"&quot;kind&quot; &gt; 'É'"#, true),
         ("./a.gpkg", r#"&quot;kind&quot; = '12' AND &quot;pop&quot; &gt; 5"#, false),
-        ("./a.gpkg", r#"&quot;kind&quot; = 'é'"#, false),
+        ("./a.gpkg", r#"&quot;kind&quot; = 'é'"#, true),
+        ("./a.shp", r#"&quot;kind&quot; = 'é'"#, true),
     ] {
         let project = format!(
             r#"<qgis><projectlayers><maplayer type="vector"><id>a</id><datasource>{file}|layername=a|subset={subset}</datasource><layername>A</layername><provider>ogr</provider></maplayer></projectlayers></qgis>"#
@@ -4841,4 +5055,381 @@ fn grouping_symbols_set_by_expressions_are_noted() {
         "{t:?}"
     );
     assert!(t.iter().any(|t| t.contains("its cluster symbol's size in metres")), "{t:?}");
+}
+
+/// Symbol levels on a point layer: each marker layer's pass is its mark's level; a lone marker
+/// at a pass above 0 stays a mark, so its level is kept; a polygon layer's stacked fills, which
+/// RustGIS draws feature by feature still, are noted.
+#[test]
+fn symbol_levels_carry_over_to_marks_and_fills_are_noted() {
+    let marker = |pass: u8, colour: &str, size: f32| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1" pass="{pass}"><Option type="Map"><Option name="name" value="circle"/><Option name="color" value="{colour}"/><Option name="size" value="{size}"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let qml_levels = |kind: &str, layers: &str, on: u8| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol" symbollevels="{on}"><symbols><symbol type="{kind}" name="0" alpha="1">{layers}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let qml = |kind: &str, layers: &str| qml_levels(kind, layers, 1);
+    let mut report = Report::default();
+    let layers = format!("{}{}", marker(0, "0,0,0,255", 6.0), marker(1, "255,0,0,255", 2.0));
+    let s = read_style(&qml("marker", &layers), "Towns", &mut report).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!((s.stroke_levels, levels), (Some(true), vec![Some(0), Some(1)]));
+    assert!(!report.notes.iter().any(|n| n.text.contains("levels")), "{:?}", report.notes);
+    // More marker layers than a layer holds strokes: the first MAX_STROKES kept, the rest said.
+    // The one past the limit, red and larger (9 mm, 34 points against 7.6), sets nothing of the
+    // symbol either.
+    let many: String = (0..=crate::symbology::MAX_STROKES)
+        .map(|i| if i < crate::symbology::MAX_STROKES { marker(i as u8, "0,0,0,255", 2.0) } else { marker(i as u8, "255,0,0,255", 9.0) })
+        .collect();
+    let mut report = Report::default();
+    let s = read_style(&qml("marker", &many), "Towns", &mut report).unwrap();
+    {
+        let seventy: String = (0..70).map(|i| marker((i % 200) as u8, "0,0,0,255", 2.0)).collect();
+        let mut report = Report::default();
+        read_style(&qml("marker", &seventy), "Towns", &mut report).unwrap();
+        assert!(report.notes.iter().any(|n| n.text.contains("marker symbol layers past the first 16 (54 left out)")), "{:?}", report.notes);
+    }
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!((sym.fill, sym.size < 10.0), (Rgba::new(0, 0, 0, 255), true), "{sym:?}");
+    // Nor do its data-defined settings: its angle from a field turns none of the kept marks,
+    // where the same angle on a kept layer turns them.
+    let angled = |pass: u8| {
+        marker(pass, "255,0,0,255", 9.0).replace(
+            "</Option></layer>",
+            r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="angle"><Option value="true" type="bool" name="active"/><Option value="&quot;rot&quot;" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#,
+        )
+    };
+    let below = |n: usize| (0..n).map(|i| marker(i as u8, "0,0,0,255", 2.0)).collect::<String>();
+    let turned = |s: &Style| matches!(s.marker_rotation, Some(Some(_))) || s.symbol_by.as_ref().is_some_and(|b| b.angle.is_some());
+    let max = crate::symbology::MAX_STROKES;
+    let t = read_style(&qml("marker", &format!("{}{}", below(max), angled(16))), "Towns", &mut Report::default()).unwrap();
+    assert!(!turned(&t), "{:?} {:?}", t.marker_rotation, t.symbol_by);
+    let t = read_style(&qml("marker", &format!("{}{}", below(max - 1), angled(15))), "Towns", &mut Report::default()).unwrap();
+    assert!(turned(&t), "{:?} {:?}", t.marker_rotation, t.symbol_by);
+    let kept: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    // The bottom ones, as QGIS draws them first.
+    assert_eq!(kept, (0..crate::symbology::MAX_STROKES as u8).map(Some).collect::<Vec<_>>());
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("marker symbol layers past the first 16 (1 left out)")
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+        "{:?}",
+        report.notes
+    );
+    // Markers with no pass: all at pass 0, as QGIS reads them, so they draw a feature at a time.
+    let unpassed = layers.replace(" pass=\"0\"", "").replace(" pass=\"1\"", "");
+    let s = read_style(&qml("marker", &unpassed), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(0)]);
+    // A lone marker at pass 2 whose colour an expression sets: the symbol, with its colour, at
+    // level 0, said.
+    let by_colour = marker(2, "0,0,255,255", 3.0).replace(
+        "</Option></layer>",
+        r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="fillColor"><Option value="true" type="bool" name="active"/><Option value="'red'" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#,
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml("marker", &by_colour), "Towns", &mut report).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("drawn as the plain marker, at level 0") && n.loss.is_some()),
+        "{:?}",
+        report.notes
+    );
+    // A pass past the last level: the last.
+    let high = layers.replace(" pass=\"1\"", " pass=\"300\"");
+    let s = read_style(&qml("marker", &high), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(255)]);
+    let mut report = Report::default();
+    read_style(&qml("marker", &high), "Towns", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("past 255") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)));
+    let mut report = Report::default();
+    read_style(&qml("marker", &layers), "Towns", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("past 255")), "{:?}", report.notes);
+    // A line stroke's level past 255 is said the same way, and drawn at 255.
+    let stroke_at = |pass: u32| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1" pass="{pass}"><Option type="Map"><Option name="line_color" value="0,0,0,255"/><Option name="line_width" value="1"/></Option></layer>"#
+        )
+    };
+    let line_qml = |levels: u8| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol" symbollevels="{levels}"><symbols><symbol type="line" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+            stroke_at(0),
+            stroke_at(300)
+        )
+    };
+    let mut report = Report::default();
+    let s = read_style(&line_qml(1), "Roads", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("past 255") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)));
+    let levels: Vec<_> = s.line_strokes.unwrap_or_default().iter().map(|k| k.level).collect();
+    assert_eq!(levels, vec![Some(0), Some(255)]);
+    let mut report = Report::default();
+    let s = read_style(&line_qml(0), "Roads", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("past 255")), "{:?}", report.notes);
+    // Without levels, none is kept for it, as before.
+    let levels: Vec<_> = s.line_strokes.unwrap_or_default().iter().map(|k| k.level).collect();
+    assert_eq!(levels, vec![Some(0), None]);
+    // A lone marker at pass 2: a mark at level 2, not the plain symbol (at level 0).
+    let s = read_style(&qml("marker", &marker(2, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
+    let levels: Vec<Option<u8>> = s.line_strokes.unwrap_or_default().iter().map(|m| m.level).collect();
+    assert_eq!(levels, vec![Some(2)]);
+    // At pass 0, the plain symbol as before; at pass 2 with symbol levels off too, as QGIS
+    // takes no pass then.
+    let s = read_style(&qml("marker", &marker(0, "0,0,255,255", 3.0)), "Towns", &mut Report::default()).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    let s = read_style(&qml_levels("marker", &marker(2, "0,0,255,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    // A polygon's stacked fills in levels: each at its pass, unnoted; without levels, at none.
+    let hatch = r#"<layer class="SimpleFill" enabled="1" pass="1"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#;
+    let hatch = format!("{hatch}{}", hatch.replace("horizontal", "vertical").replace("pass=\"1\"", "pass=\"2\""));
+    let fill_levels = |s: &crate::qgis::Style| s.fill_layers.clone().unwrap_or_default().iter().map(|f| f.level).collect::<Vec<_>>();
+    let mut report = Report::default();
+    let s = read_style(&qml("fill", &hatch), "Fields", &mut report).unwrap();
+    assert_eq!(fill_levels(&s), vec![Some(1), Some(2)]);
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(None));
+    let s = read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(fill_levels(&s), vec![None, None]);
+    // A fill and an outline at a pass of its own over it: the outline's level, the fill alone the
+    // symbol's; an outline at its fill's pass draws with it.
+    let fill_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let line_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1" pass="{pass}"><Option type="Map"><Option name="line_color" value="0,0,0,255"/><Option name="line_width" value="0.5"/></Option></layer>"#
+        )
+    };
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(0), line_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![]));
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(0), line_at(0))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(None));
+    // Two fills each with the same outline: the upper one's pass is the outline's, over both.
+    let outlined_at = |pass: u8| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1" pass="{pass}"><Option type="Map"><Option name="color" value="0,128,0,255"/><Option name="outline_color" value="0,0,0,255"/><Option name="outline_width" value="0.26"/></Option></layer>"#
+        )
+    };
+    let s = read_style(&qml("fill", &format!("{}{}", outlined_at(0), outlined_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(None), vec![Some(0), Some(1)]));
+    // A lone fill at a pass of its own stays a fill at it, under an outline at a lower one.
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), line_at(1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!((s.fill_outline_level, fill_levels(&s)), (Some(Some(1)), vec![Some(2)]));
+    // Classes whose outlines are at different levels: all at the highest, said; a class switched
+    // off draws none, and isn't counted.
+    let categorized = |second_on: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="{second_on}" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol><symbol type="fill" name="1" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+            fill_at(0),
+            line_at(1),
+            fill_at(0),
+            line_at(0)
+        )
+    };
+    let noted = |r: &Report| {
+        r.notes.iter().any(|n| {
+            n.text.contains("polygon outlines at different symbol levels")
+                && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels)
+        })
+    };
+    let mut report = Report::default();
+    let s = read_style(&categorized("true"), "Fields", &mut report).unwrap();
+    assert!(noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    let mut report = Report::default();
+    let s = read_style(&categorized("false"), "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // A class with its outline at its own top fill's pass (5) beside one at a level of its own
+    // (3, over a fill at 0): all at the highest, 5, not the other class's 3.
+    let two = |a: String, b: String| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories><category value="a" symbol="0" render="true" label="a"/><category value="b" symbol="1" render="true" label="b"/></categories><symbols><symbol type="fill" name="0" alpha="1">{a}</symbol><symbol type="fill" name="1" alpha="1">{b}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let mut report = Report::default();
+    let s =
+        read_style(&two(format!("{}{}", fill_at(5), line_at(5)), format!("{}{}", fill_at(0), line_at(3))), "Fields", &mut report).unwrap();
+    assert!(noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(5)));
+    // Categories past the classes kept aren't read: one there with its outline at a level of its
+    // own sets none.
+    let kept: String = (0..super::renderer::MAX_CLASSES).map(|i| format!(r#"<category value="v{i}" symbol="0" render="true"/>"#)).collect();
+    let capped = format!(
+        r#"<qgis version="4.2.3"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="1"><categories>{kept}<category value="past" symbol="1" render="true"/></categories><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol><symbol type="fill" name="1" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        fill_at(0),
+        line_at(0),
+        fill_at(0),
+        line_at(7)
+    );
+    let mut report = Report::default();
+    let s = read_style(&capped, "Fields", &mut report).unwrap();
+    assert!(!noted(&report), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(None));
+    // Outlines at two levels in one symbol (5, then 1): drawn once, at the last one's, said.
+    let mut report = Report::default();
+    let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), line_at(1))), "Fields", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("in one symbol") && n.loss.is_some()), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // A hidden outline after a shown one draws nothing over it: the shown one stays, unsaid.
+    let mut report = Report::default();
+    let hidden_at = |pass: u8| line_at(pass).replace("0,0,0,255", "0,0,0,0");
+    let s = read_style(&qml("fill", &format!("{}{}{}", fill_at(2), line_at(5), hidden_at(1))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("in one symbol")), "{:?}", report.notes);
+    assert_eq!(s.fill_outline_level, Some(Some(5)));
+    // A casing and a core at one pass, or without levels: the core alone drawn, said; the same
+    // outline twice says nothing.
+    let core = |pass: u8| line_at(pass).replace("0,0,0,255", "255,0,0,255");
+    for qml in
+        [qml("fill", &format!("{}{}{}", fill_at(0), line_at(0), core(0))), qml_levels("fill", &format!("{}{}", line_at(0), core(0)), 0)]
+    {
+        let mut report = Report::default();
+        read_style(&qml, "Fields", &mut report).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.text.contains("drawn as the last one") && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+            "{:?}",
+            report.notes
+        );
+    }
+    let mut report = Report::default();
+    read_style(&qml("fill", &format!("{}{}{}", fill_at(0), line_at(0), line_at(0))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("drawn as the last one")), "{:?}", report.notes);
+    // Outlines that don't show, at two levels: nothing said.
+    let clear = |pass: u8| outlined_at(pass).replace(r#""outline_color" value="0,0,0,255""#, r#""outline_color" value="0,0,0,0""#);
+    let mut report = Report::default();
+    read_style(&qml("fill", &format!("{}{}", clear(0), clear(1))), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.text.contains("in one symbol")), "{:?}", report.notes);
+    // Set by an expression: a lone fill kept at its level takes the symbol's colour; a hidden
+    // outline an expression colours keeps its level, under the fill.
+    let by = |name: &str, layer: String| {
+        layer.replace(
+            "</Option></layer>",
+            &format!(
+                r#"</Option><data_defined_properties><Option type="Map"><Option value="" type="QString" name="name"/><Option type="Map" name="properties"><Option type="Map" name="{name}"><Option value="true" type="bool" name="active"/><Option value="'red'" type="QString" name="expression"/><Option value="3" type="int" name="type"/></Option></Option><Option value="collection" type="QString" name="type"/></Option></data_defined_properties></layer>"#
+            ),
+        )
+    };
+    let s = read_style(&qml("fill", &by("fillColor", fill_at(2))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_layers.clone().unwrap_or_default().iter().map(|f| (f.level, f.color)).collect::<Vec<_>>(), [(Some(2), None)]);
+    let hidden = line_at(1).replace("0,0,0,255", "0,0,0,0");
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), hidden)), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(None));
+    let s = read_style(&qml("fill", &format!("{}{}", fill_at(2), by("outlineColor", hidden))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(s.fill_outline_level, Some(Some(1)));
+    // Fills with no pass are at 0, as QGIS reads them: drawn together, not one over the other.
+    let s =
+        read_style(&qml("fill", &hatch.replace(" pass=\"1\"", "").replace(" pass=\"2\"", "")), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(fill_levels(&s), vec![Some(0), Some(0)]);
+    // Symbol levels switched off, said so: a style applied to a layer in levels turns them off.
+    let s = read_style(&qml_levels("marker", &marker(0, "0,0,0,255", 3.0), 0), "Towns", &mut Report::default()).unwrap();
+    assert_eq!(s.stroke_levels, Some(false));
+    // Without symbol levels: nothing said.
+    let mut report = Report::default();
+    read_style(&qml_levels("fill", &hatch, 0), "Fields", &mut report).unwrap();
+    assert!(!report.notes.iter().any(|n| n.loss.is_some()), "{:?}", report.notes);
+}
+
+/// A line symbol with more strokes, or a fill symbol with more fills, than a layer holds keeps
+/// the bottom ones and says the rest with `dropped.symbol-layers`; one at the limit says nothing.
+#[test]
+fn symbol_layers_past_a_layers_limit_are_said_with_their_code() {
+    let qml = |kind: &str, layers: &str| {
+        format!(
+            r#"<qgis version="4.2.3"><renderer-v2 type="singleSymbol"><symbols><symbol type="{kind}" name="0" alpha="1">{layers}</symbol></symbols></renderer-v2></qgis>"#
+        )
+    };
+    let coded = |r: &Report| {
+        r.notes.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)).map(|n| n.count).sum::<usize>()
+    };
+    let line = |i: usize| {
+        format!(
+            r#"<layer class="SimpleLine" enabled="1"><prop k="line_color" v="{},0,0,255"/><prop k="line_width" v="{}"/></layer>"#,
+            i % 250,
+            1 + i % 20
+        )
+    };
+    let lines = |n: usize| (0..n).map(line).collect::<String>();
+    let mut report = Report::default();
+    let s = read_style(&qml("line", &lines(crate::symbology::MAX_STROKES + 1)), "Roads", &mut report).unwrap();
+    assert_eq!(s.line_strokes.unwrap_or_default().len(), crate::symbology::MAX_STROKES);
+    assert_eq!(coded(&report), 1, "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("line", &lines(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
+    assert_eq!(coded(&report), 0, "{:?}", report.notes);
+    // Every layer counts, past the 64 a symbol reads too.
+    let mut report = Report::default();
+    read_style(&qml("line", &lines(70)), "Roads", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("line symbol layers past the first 64 (6 left out)")), "{:?}", report.notes);
+    // A marker line's own symbol: its layers past 16 said too.
+    let sub = |i: usize| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" value="circle"/><Option name="color" value="{i},0,0,255"/></Option></layer>"#
+        )
+    };
+    let marker_line = |n: usize| {
+        format!(
+            r#"<layer class="MarkerLine" enabled="1"><Option type="Map"><Option name="interval" value="3"/></Option><symbol type="marker" name="@0@0" alpha="1">{}</symbol></layer>"#,
+            (0..n).map(sub).collect::<String>()
+        )
+    };
+    let past = |r: &Report| {
+        r.notes.iter().any(|n| {
+            n.text.contains("marker line symbol layers past the first 16 (1 left out)")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)
+        })
+    };
+    let mut report = Report::default();
+    read_style(&qml("line", &marker_line(crate::symbology::MAX_STROKES + 1)), "Roads", &mut report).unwrap();
+    assert!(past(&report), "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("line", &marker_line(crate::symbology::MAX_STROKES)), "Roads", &mut report).unwrap();
+    assert!(!past(&report), "{:?}", report.notes);
+    let fill = |i: usize| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" value="0,{i},0,255"/><Option name="style" value="horizontal"/><Option name="outline_style" value="no"/></Option></layer>"#
+        )
+    };
+    let fills = |n: usize| (0..n).map(fill).collect::<String>();
+    let mut report = Report::default();
+    let s = read_style(&qml("fill", &fills(crate::fills::MAX_FILLS + 1)), "Fields", &mut report).unwrap();
+    // The one left out sets nothing of the symbol's colour: it is that of the eight kept.
+    let look = |s: &Style| match &s.renderer {
+        Some(Renderer::Single(sym)) => (sym.fill, sym.stroke, sym.stroke_width),
+        other => panic!("{other:?}"),
+    };
+    let eight = read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(look(&s), look(&eight));
+    // An outline past them still counts: outlines aren't fills.
+    let outline = r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="style" value="no"/><Option name="outline_color" value="0,0,255,255"/><Option name="outline_width" value="0.5"/></Option></layer>"#;
+    let outlined =
+        read_style(&qml("fill", &format!("{}{outline}", fills(crate::fills::MAX_FILLS + 1))), "Fields", &mut Report::default()).unwrap();
+    assert_eq!(look(&outlined).0, look(&eight).0);
+    assert_eq!(look(&outlined).1, Rgba::new(0, 0, 255, 255));
+    assert_eq!(s.fill_layers.unwrap_or_default().len(), crate::fills::MAX_FILLS);
+    assert_eq!(coded(&report), 1, "{:?}", report.notes);
+    let mut report = Report::default();
+    read_style(&qml("fill", &fills(crate::fills::MAX_FILLS)), "Fields", &mut report).unwrap();
+    assert_eq!(coded(&report), 0, "{:?}", report.notes);
+}
+
+/// The redactor reads `<name>` as the start of a body, so a refusal names the root without brackets (#4220).
+#[test]
+fn a_file_that_is_not_qgis_says_its_root_whole() {
+    let mut report = Report::default();
+    let project = read_project("<Metadata/>", "", &mut report).err().unwrap_or_default();
+    assert_eq!(project, "not a QGIS project (.qgs): its root element isn't qgis");
+    let style = read_style("<Metadata/>", "L", &mut report).err().unwrap_or_default();
+    assert_eq!(style, "not a QGIS layer style (.qml): its root element isn't qgis");
+    for said in [&project, &style] {
+        assert_eq!(&rustgis_data::diagnostics::redact(said), said);
+    }
 }

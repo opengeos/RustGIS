@@ -586,6 +586,10 @@ impl Default for LineStroke {
     }
 }
 
+/// The smallest and largest point marker (`layer.marker`'s `size`), in points. A size outside is
+/// drawn at the nearer end; the command says so, as the ArcGIS style importer does.
+pub const MIN_MARKER_SIZE: f32 = 1.0;
+pub const MAX_MARKER_SIZE: f32 = 80.0;
 /// The largest marker or hash mark along a line, in points.
 pub const MAX_LINE_MARKER_SIZE: f32 = 100.0;
 /// The shortest and longest interval between markers along a line, in points.
@@ -1103,7 +1107,7 @@ pub fn validate_class_name(name: &str) -> Result<(), &'static str> {
         return Err("Class names may contain at most 256 characters.");
     }
     if rustgis_data::Value::is_null_marker(name) {
-        return Err("<Null> is reserved for missing values. Choose another class name.");
+        return Err("The bracketed form of Null is reserved for missing values. Choose another class name.");
     }
     Ok(())
 }
@@ -2743,6 +2747,15 @@ impl Renderer {
         }
     }
 
+    /// Whether any class's own stacked fills are ones `f` holds true for.
+    pub fn any_class_fills(&self, f: impl Fn(&[crate::fills::FillLayer]) -> bool) -> bool {
+        match self {
+            Renderer::Single(_) | Renderer::Proportional { .. } => false,
+            Renderer::Unique { class_fills, other_fills, .. } => class_fills.values().chain([other_fills]).any(|fl| f(fl)),
+            Renderer::Graduated { class_fills, .. } => class_fills.values().any(|fl| f(fl)),
+        }
+    }
+
     /// Whether any symbol is a character of a font ([`Marker::Char`]) or an image
     /// ([`Marker::Picture`]): markers the GPU has no template for.
     pub fn has_char_or_picture_markers(&self) -> bool {
@@ -4271,6 +4284,18 @@ mod tests {
     use super::*;
     use rustgis_data::{Field, Value};
 
+    /// The redactor reads `<Null>` as a body's start and cuts the notice there (#4220), so the
+    /// refusal names the marker without brackets.
+    #[test]
+    fn the_null_class_name_refusal_is_said_whole() {
+        let said = validate_class_name("<Null>").unwrap_err();
+        assert_eq!(said, "The bracketed form of Null is reserved for missing values. Choose another class name.");
+        assert_eq!(rustgis_data::diagnostics::redact(said), said);
+        // Plain Null is an ordinary name; only the bracketed marker is reserved.
+        assert_eq!(validate_class_name("Null"), Ok(()));
+        assert_eq!(validate_class_name("Forest"), Ok(()));
+    }
+
     /// The widest stroke a renderer draws is that of any of its symbols, the one for no class
     /// among them.
     #[test]
@@ -4725,6 +4750,7 @@ mod tests {
         assert!(strokes_have_pictures(&[LineStroke::default(), LineStroke { markers: Some(mark), ..LineStroke::default() }], |_| true));
         assert!(!strokes_have_pictures(&[LineStroke::default()], |_| true));
         let dots = |marker| crate::fills::FillLayer {
+            level: None,
             color: None,
             pattern: crate::fills::FillPattern::Dots {
                 marker,

@@ -8,6 +8,8 @@
 //! Sources are hostile input: malformed rows are skipped and counted, never a panic.
 
 pub mod arcgis;
+#[cfg(not(target_arch = "wasm32"))]
+mod client_pool;
 pub mod credentials;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod duckdb;
@@ -31,6 +33,8 @@ pub mod myconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mysql;
 pub mod parquet;
+#[cfg(not(target_arch = "wasm32"))]
+mod pg_where;
 pub mod pgconn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod postgis;
@@ -591,8 +595,41 @@ pub enum DrawRows<'a> {
     Ids(&'a [u64]),
 }
 
+/// A source that reads only the rows a definition query keeps ([`FeatureSource::narrowed`]).
+pub struct Narrowed {
+    pub source: Box<dyn FeatureSource>,
+    /// How much of the query it applies.
+    pub applied: Applied,
+}
+
+/// How much of a definition query a [`Narrowed`] source applies as it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// All of it, exactly: each row it reads matches, and its counts ([`Batch::matched`]) count
+    /// matches.
+    Exactly,
+    /// Every term, but one (a `LIKE`) where the expression may answer otherwise: its counts are
+    /// of the rows it matches, and the layer checks each row it reads again.
+    Rechecked,
+    /// Some of the query's AND-terms: the rows it reads still need the whole query.
+    Part,
+}
+
 /// A vector data source read in place.
 pub trait FeatureSource: Send + Sync {
+    /// This source reading only the rows `query` keeps, where it can apply (part of) it as it
+    /// reads, as a database does in its own query: `query` is a definition query parsed against
+    /// `fields`, the layer's. `None` when it can apply none of it. Reads nothing.
+    fn narrowed(&self, _query: &crate::query::Expr, _fields: &[Field]) -> Option<Narrowed> {
+        None
+    }
+    /// The extent in longitude/latitude of every feature this source reads, measured by the
+    /// source itself in one request (a database, over the rows it keeps): for a source
+    /// [`FeatureSource::narrowed`] to a definition query, the extent of its matches. Empty when
+    /// none is located. `None` where the source doesn't measure it so.
+    fn measured_extent(&self) -> Option<Result<Extent>> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -835,6 +872,11 @@ pub trait FeatureSource: Send + Sync {
     /// that can (a Parquet table, #3539): `false` for one that reads them all.
     fn keep_fields(&mut self, _names: &[String]) -> Result<bool> {
         Ok(false)
+    }
+    /// Reads the nested columns `paths` names as fields too, for a source that can (a GeoParquet,
+    /// #3889), saying in its notes the ones it can't: `false` for one that has none to read.
+    fn read_columns(&mut self, _paths: &[String]) -> bool {
+        false
     }
 }
 
@@ -1321,9 +1363,15 @@ pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) ->
 /// only be walked by extent, and sources that must be measured after a read at once.
 fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Result<(Dataset, ReadReport)> {
     let (batch, held) = if src.visits_chunks() || (limit.is_some() && src.visits_extent_chunks()) {
+        // Held until the read ends, so a read starting meanwhile plans for what is left.
+        let (reserved, text);
         let (budget, refusal) = match limit {
             Some((budget, refusal)) => (budget, Some(refusal)),
-            None => (read_budget::bytes(), None),
+            None => {
+                reserved = read_budget::reserve();
+                text = whole_read_refusal(src.info(), reserved.bytes(), reserved.cap());
+                (reserved.bytes(), Some(text.as_str()))
+            }
         };
         let (batch, held) = read_chunks(src, budget, refusal)?;
         (batch, Some(held))
@@ -1333,8 +1381,9 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
         if src.visits_extent_chunks() {
             check_read_at_once_count(src.info())?;
             let builder = crate::columns::ReadBuilder::new(&src.info().fields);
-            let budget = usize::try_from(read_budget::bytes()).unwrap_or(usize::MAX);
-            let too_large = || whole_read_budget_error(src.info(), budget as u64, None);
+            let reserved = read_budget::reserve();
+            let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
+            let too_large = || DataError::Format(whole_read_refusal(src.info(), budget as u64, reserved.cap()));
             if let Some(result) = read_whole_rows(src, builder, budget, too_large) {
                 let (batch, held) = result?;
                 check_read_at_once_summary(src.info(), &batch, held.len())?;
@@ -1450,7 +1499,7 @@ fn materialize_batch(src: &dyn FeatureSource, batch: Batch, held: Option<crate::
     // file read whole says them; a source that said them when it was opened isn't counted again.
     if !src.says_unplaced_at_open() {
         let notes = ds.kept_unplaced_notes().map_err(DataError::of_conversion)?;
-        report.messages.extend(notes.into_iter().map(|n| format!("{}: {n}", info.name)));
+        report.messages.extend(notes.into_iter().map(|n| n.prefixed(&info.name)));
     }
     Ok((ds, report))
 }
@@ -1538,19 +1587,24 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
 }
 
 fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>) -> DataError {
-    DataError::Format(match refusal {
-        Some(refusal) => refusal.to_string(),
-        None => {
-            let change = if cfg!(target_arch = "wasm32") {
-                "Settings › Performance › Whole-Read Memory"
-            } else {
-                "Settings › Performance › Whole-Read Memory, CLI --read-budget-mib, or Python Session(read_budget_mib=…)"
-            };
-            let mib = 1 << 20;
-            let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
-            format!("{}: the whole-read budget is {limit}. Clip or filter it first, or change the cap in {change}.", info.name)
-        }
-    })
+    DataError::Format(refusal.map_or_else(|| whole_read_refusal(info, budget, None), str::to_string))
+}
+
+/// What refusing a whole read past `budget` says: where the cap is changed, and, when the cap set
+/// as the read started (`cap`) was more, that the budget is less.
+fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> String {
+    let change = if cfg!(target_arch = "wasm32") {
+        "Settings › Performance › Whole-Read Memory"
+    } else {
+        "Settings › Performance › Whole-Read Memory, CLI --read-budget-mib, or Python Session(read_budget_mib=…)"
+    };
+    let mib = 1 << 20;
+    let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
+    // A set cap the memory couldn't give in full says so, or the cap would seem ignored.
+    let lowered = cap
+        .filter(|&cap| budget < cap)
+        .map_or_else(String::new, |cap| format!(", less than the {} MiB cap: the most the memory allowed", cap >> 20));
+    format!("{}: the whole-read budget is {limit}{lowered}. Clip or filter it first, or change the cap in {change}.", info.name)
 }
 
 fn read_whole_rows(
@@ -1608,7 +1662,7 @@ fn ext(path: &Path) -> String {
 pub(crate) fn given_epsg(given: &str) -> Result<(u16, Option<crate::loss::Note>)> {
     match Crs::parse(given) {
         Ok(c) if c.epsg() > 0 => Ok((c.epsg(), crate::raster::wkt::unapplied_note(given, c).map(|note| note.prefixed("crs")))),
-        _ => Err(DataError::Format(format!("'{given}': give the coordinate system as EPSG:<code>"))),
+        _ => Err(DataError::Format(format!("'{given}': give the coordinate system as an EPSG code (EPSG:4326)"))),
     }
 }
 
@@ -2189,6 +2243,11 @@ pub(crate) struct Fitted {
 /// into rustls, and with two providers built in rustls picks neither by itself (the MySQL
 /// client's `ClientConfig::builder()` would panic).
 #[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; moving every \
+              client to aws-lc-rs is a separate change"
+)]
 pub(crate) fn tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

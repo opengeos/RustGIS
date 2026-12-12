@@ -534,6 +534,8 @@ struct StatsAhead {
     dataset: Dataset,
     target: Target,
     done: Result<Done, String>,
+    /// Keeps the rows counted in Undo's memory budget while the count holds them (#4191).
+    _retained: crate::undo_memory::ReadRows,
 }
 
 impl StatsAhead {
@@ -549,9 +551,10 @@ impl StatsAhead {
 pub(crate) fn stats_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     let target = resolve(s, p).ok()?;
     let dataset = s.map().layer(target.id)?.dataset.clone();
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
     Some(super::reads::ahead("Column Statistics", ahead_key(target.id), move || {
         let done = gather(&dataset, &target);
-        StatsAhead { dataset, target, done }
+        StatsAhead { dataset, target, done, _retained: retained }
     }))
 }
 
@@ -582,7 +585,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
         use crate::notice_text::NoticeText;
         let detail = NoticeText::format("{layer}: {error}", [("layer", target.layer.into()), ("error", error.into())]);
         if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
-            s.notify_text(notice, false);
+            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
         }
     }
     for n in done.notices {

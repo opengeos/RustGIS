@@ -135,9 +135,13 @@ fn in_project(test: &str, folder: &str) -> (Session, Swap) {
 
 /// [`in_project`], its file `name` written as `bytes`.
 fn in_project_with(test: &str, folder: &str, name: &str, bytes: &[u8]) -> (Session, Swap) {
+    saved_with(world(), test, folder, name, bytes)
+}
+
+/// [`in_project_with`] for session `s`.
+fn saved_with(mut s: Session, test: &str, folder: &str, name: &str, bytes: &[u8]) -> (Session, Swap) {
     let root = std::env::temp_dir().join(format!("rustgis-open-guard-{}-{test}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let mut s = world();
     let folder = folder.split('/').fold(root.clone(), |path, part| path.join(part));
     let swap = Swap::new(&root, &folder, name, bytes);
     std::fs::create_dir_all(root.join("project")).unwrap();
@@ -313,6 +317,177 @@ fn open_guard_leaves_an_approved_protected_file() {
     let Outcome::NeedsApproval(approved) = s.review(&scope, &swap.add()) else { panic!("a protected file asks at Full access") };
     s.run_permitted(scope, approved.allow(), &swap.add()).unwrap();
     assert_eq!(s.map().layers.len() - before, 1);
+}
+
+/// The refusal a run gives as it writes `path`, with the caller's way out.
+fn refusal_at(path: &Path, yourself: &str) -> String {
+    format!(
+        "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {yourself}",
+        path.display()
+    )
+}
+
+/// Exports the Cities layer to `out` at `scope` as the app does on a thread of its own: admitted,
+/// then its folder swapped, then written and landed. The landing's result.
+fn export_swapped(s: &mut Session, scope: Option<Scope>, swap: &Swap, out: &Path) -> CmdResult {
+    let p = json!({"layer": "Cities", "path": out});
+    let start = |s: &mut Session| crate::cmd::exports::export_start(s, "share.exportLayer", &p);
+    let run = match scope {
+        Some(scope) => s.with_scope(scope, start).unwrap(),
+        None => start(s),
+    }
+    .unwrap();
+    swap.swap();
+    let started = run.started();
+    let done = run.run(&Control::new());
+    crate::cmd::exports::export_land(s, started, done)
+}
+
+/// The export was refused in exactly these words, and wrote nothing into the plugin folder.
+fn export_refused(swap: &Swap, out: &Path, landed: CmdResult, yourself: &str) {
+    let error = landed.unwrap_err();
+    assert!(error.contains(&refusal_at(out, yourself)), "{error}");
+    assert!(!swap.protected.join(out.file_name().unwrap()).exists(), "written into the plugin folder");
+}
+
+/// [`export_swapped`] at `scope` to `out.geojson` in a fresh swap's folder, refused.
+fn export_refused_at(test: &str, scope: Scope, yourself: &str) {
+    let mut s = world();
+    let swap = Swap::fresh(test, "roads.geojson", GEOJSON.as_bytes());
+    let out = swap.folder.join("out.geojson");
+    export_refused(&swap, &out, export_swapped(&mut s, Some(scope), &swap, &out), yourself);
+}
+
+/// [`export_refused_at`] for a saved project's folder.
+fn export_refused_in_project(test: &str, scope: Scope, yourself: &str) {
+    let (mut s, swap) = in_project(test, "project/data");
+    let out = swap.folder.join("out.geojson");
+    export_refused(&swap, &out, export_swapped(&mut s, Some(scope), &swap, &out), yourself);
+}
+
+/// A standalone server at `--access full`: an export's destination swapped after admission.
+#[test]
+fn open_guard_refuses_an_export_swapped_for_a_standalone_server_at_full_access() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_for_a_standalone_server_at_full_access") {
+        return;
+    }
+    export_refused_at("export-mcp-full", standalone(AgentAccess::Level(AssistantAccess::Full)), STANDALONE);
+}
+
+/// A standalone server at `--access project-folder`, exporting into the saved project's folder.
+#[test]
+fn open_guard_refuses_an_export_swapped_for_a_standalone_server_at_project_folder_access() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_for_a_standalone_server_at_project_folder_access") {
+        return;
+    }
+    export_refused_in_project("export-mcp-folder", standalone(AgentAccess::Level(AssistantAccess::ProjectFolder)), STANDALONE);
+}
+
+/// A standalone server started with `--yes`.
+#[test]
+fn open_guard_refuses_an_export_swapped_for_a_standalone_server_with_yes() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_for_a_standalone_server_with_yes") {
+        return;
+    }
+    export_refused_at("export-mcp-yes", standalone(AgentAccess::CliYes), STANDALONE);
+}
+
+/// The built-in assistant at Full access.
+#[test]
+fn open_guard_refuses_an_export_swapped_for_the_assistant_at_full_access() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_for_the_assistant_at_full_access") {
+        return;
+    }
+    export_refused_at("export-assistant-full", assistant(AssistantAccess::Full), YOURSELF);
+}
+
+/// The assistant at Project folder access, exporting into the saved project's folder.
+#[test]
+fn open_guard_refuses_an_export_swapped_for_the_assistant_at_project_folder_access() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_for_the_assistant_at_project_folder_access") {
+        return;
+    }
+    export_refused_in_project("export-assistant-folder", assistant(AssistantAccess::ProjectFolder), YOURSELF);
+}
+
+/// An agent connected through the relay at Full access.
+#[test]
+fn open_guard_refuses_an_export_swapped_for_a_connected_agent_at_full_access() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_for_a_connected_agent_at_full_access") {
+        return;
+    }
+    let scope = Scope::agent(AgentAccess::Level(AssistantAccess::Full), true, "relay", Some("relay".into()), Arc::new(Live));
+    export_refused_at("export-relay-full", scope, YOURSELF);
+}
+
+/// An agent connected through the relay at Project folder access, into the project's folder.
+#[test]
+fn open_guard_refuses_an_export_swapped_for_a_connected_agent_at_project_folder_access() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_for_a_connected_agent_at_project_folder_access") {
+        return;
+    }
+    let scope = Scope::agent(AgentAccess::Level(AssistantAccess::ProjectFolder), true, "relay", Some("relay".into()), Arc::new(Live));
+    export_refused_in_project("export-relay-folder", scope, YOURSELF);
+}
+
+/// The assistant at Project folder access, exporting outside the folder, which the user approved:
+/// the folder swapped between the approval and the run is refused as the file is written, where
+/// the approved run writes it (`run_permitted`), under the run's guard.
+#[test]
+fn open_guard_refuses_an_export_swapped_after_the_users_approval() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_an_export_swapped_after_the_users_approval") {
+        return;
+    }
+    let (mut s, swap) = in_project("export-approved", "outside");
+    let out = swap.folder.join("out.geojson");
+    let call = Call::command("share.exportLayer", json!({"layer": "Cities", "path": out}));
+    let (landed, _) = approve_then_swap(&mut s, assistant(AssistantAccess::ProjectFolder), &swap, &call);
+    export_refused(&swap, &out, landed, YOURSELF);
+}
+
+/// Save As, which names its file (`file_given`), at Project folder access outside the folder: the
+/// approved save into a folder swapped after the approval is refused as it is written.
+#[test]
+fn open_guard_refuses_a_project_saved_as_into_a_folder_swapped_after_the_users_approval() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_project_saved_as_into_a_folder_swapped_after_the_users_approval") {
+        return;
+    }
+    let (mut s, swap) = in_project("saveas-approved", "outside");
+    let out = swap.folder.join("copy.rgis");
+    let call = Call::command("project.saveAs", json!({"path": out}));
+    let (landed, _) = approve_then_swap(&mut s, assistant(AssistantAccess::ProjectFolder), &swap, &call);
+    export_refused(&swap, &out, landed, YOURSELF);
+}
+
+/// A guarded export still writes a destination nothing swapped.
+#[test]
+fn open_guard_writes_an_export_left_in_place_at_full_access() {
+    if isolate_process_test("tests::open_guard::open_guard_writes_an_export_left_in_place_at_full_access") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("export-in-place", "roads.geojson", GEOJSON.as_bytes());
+    let out = swap.folder.join("out.geojson");
+    let p = json!({"layer": "Cities", "path": out});
+    let run =
+        s.with_scope(assistant(AssistantAccess::Full), |s| crate::cmd::exports::export_start(s, "share.exportLayer", &p)).unwrap().unwrap();
+    let started = run.started();
+    let done = run.run(&Control::new());
+    crate::cmd::exports::export_land(&mut s, started, done).unwrap();
+    assert!(out.is_file());
+}
+
+/// Unchanged: the user's own export follows the link, as it always has.
+#[test]
+fn open_guard_leaves_the_users_own_export_through_a_link() {
+    if isolate_process_test("tests::open_guard::open_guard_leaves_the_users_own_export_through_a_link") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("export-user", "roads.geojson", GEOJSON.as_bytes());
+    let out = swap.folder.join("out.geojson");
+    export_swapped(&mut s, None, &swap, &out).unwrap();
+    assert!(swap.protected.join("out.geojson").is_file());
 }
 
 /// Makes the file pass for the plugin folder's copy, as one swapped for it would be: the same size
@@ -664,4 +839,894 @@ fn open_guard_refuses_a_tiled_raster_swapped_after_the_users_approval_for_a_conn
     }
     let scope = Scope::agent(AgentAccess::Level(AssistantAccess::ProjectFolder), true, "relay", Some("relay".into()), Arc::new(Live));
     tiled_approved("tiled-approved-relay", scope);
+}
+
+/// A later command that names a tiled layer the assistant added at Full access, not its file,
+/// after the layer's folder was swapped: its read of the file runs under the guard the layer kept,
+/// not the run's, which binds no file. `test` names the test's folders.
+fn later(test: &str) -> (Session, Swap, super::tiled_files::HeldWhole) {
+    let mut s = world();
+    let swap = tiled(test);
+    let held = super::tiled_files::HeldWhole::at(1_000_000);
+    s.run("layer.addDataText", &json!({"fileName": "zone.geojson", "text": ZONE, "name": "zone"})).unwrap();
+    tiled_added_then_swapped(&mut s, &swap);
+    (s, swap, held)
+}
+
+/// A polygon over part of the tiled file.
+const ZONE: &str = r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": 1},
+    "geometry": {"type": "Polygon", "coordinates": [[[10.40, 45.40], [10.42, 45.40], [10.42, 45.42], [10.40, 45.42], [10.40, 45.40]]]}}]}"#;
+
+/// Whether `said` is the refusal of `swap`'s file: in the admission's words, or on Unix, where the
+/// swap changes the file's inode, the version check's.
+fn refused_now(swap: &Swap, said: &str) -> bool {
+    said.contains(&swap.refusal(YOURSELF)) || cfg!(unix) && said.contains("changed")
+}
+
+/// The assistant's later run of `command` on the layer, its error. The commands that read pixels
+/// of a layer read in place, other than a tool's run and Process, ask first when an agent runs
+/// them, as RustGIS can't list the files they read: `by_user` runs those as the user, or an agent
+/// the user approved, does, under the guard the layer kept all the same.
+fn later_error(s: &mut Session, command: &str, p: Value, by_user: bool) -> String {
+    let ran = if by_user { s.run(command, &p) } else { s.run_scoped(assistant(AssistantAccess::Full), &Call::command(command, p)) };
+    match ran {
+        Ok(v) => format!("ran: {v}"),
+        Err(e) => e,
+    }
+}
+
+/// Identify.
+#[test]
+fn open_guard_refuses_a_tiled_raster_identified_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_identified_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-identify");
+    let found = s.run("identify", &json!({"lon": 10.41, "lat": 45.41})).unwrap();
+    let checks = found["results"].as_array().into_iter().flatten().find(|r| r["layer"] == "checks").cloned().unwrap_or(found.clone());
+    assert_eq!(checks["pixelState"], "failed", "{found}");
+    assert!(refused_now(&swap, checks["pixelError"].as_str().unwrap_or("")), "{found}");
+}
+
+/// A spectral profile at a point.
+#[test]
+fn open_guard_refuses_a_tiled_raster_profiled_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_profiled_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-spectral");
+    let error = later_error(&mut s, "raster.spectral", json!({"layer": "checks", "lon": 10.41, "lat": 45.41}), true);
+    assert!(refused_now(&swap, &error), "{error}");
+}
+
+/// A spectral profile over a zone.
+#[test]
+fn open_guard_refuses_a_tiled_raster_zone_profiled_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_zone_profiled_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-zone");
+    let error = later_error(&mut s, "raster.spectral", json!({"layer": "checks", "zone": "zone"}), true);
+    assert!(refused_now(&swap, &error), "{error}");
+}
+
+/// Heights from the layer as an elevation surface, for a point added.
+#[test]
+fn open_guard_refuses_a_tiled_raster_used_as_a_surface_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_used_as_a_surface_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-surface");
+    s.run("layer.template", &json!({"template": "points", "name": "Target"})).unwrap();
+    s.run("edit.elevation", &json!({"mode": "surface", "surface": "checks"})).unwrap();
+    let error = later_error(&mut s, "edit.addPoint", json!({"layer": "Target", "x": 10.41, "y": 45.41}), true);
+    assert!(refused_now(&swap, &error), "{error}");
+}
+
+/// A tool that reads the whole file.
+#[test]
+fn open_guard_refuses_a_tiled_raster_read_by_a_tool_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_read_by_a_tool_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-tool");
+    let p = json!({"tool": "zonalStats", "params": {"raster": "checks", "polygons": "zone", "output": "stats"}});
+    let error = later_error(&mut s, "gp.run", p, false);
+    assert!(refused_now(&swap, &error) && s.map().layer_by_name("stats").is_none(), "{error}");
+}
+
+/// A command that reads only its part of the file.
+#[test]
+fn open_guard_refuses_a_tiled_raster_clipped_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_clipped_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-clip");
+    let p = json!({"layer": "checks", "operation": "clip", "extent": [10.4, 45.4, 10.42, 45.42], "name": "clip"});
+    let error = later_error(&mut s, "raster.process", p, false);
+    assert!(refused_now(&swap, &error) && s.map().layer_by_name("clip").is_none(), "{error}");
+}
+
+/// A command that reads the whole file in its run (`workflows::Input::read`).
+#[test]
+fn open_guard_refuses_a_tiled_raster_read_whole_by_a_command_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_read_whole_by_a_command_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-whole");
+    let p = json!({"layer": "checks", "index": "ndvi", "red": 1, "nir": 2, "name": "index"});
+    let error = later_error(&mut s, "raster.index", p, true);
+    assert!(refused_now(&swap, &error) && s.map().layer_by_name("index").is_none(), "{error}");
+}
+
+/// A command that reads the file a block at a time.
+#[test]
+fn open_guard_refuses_a_tiled_raster_read_in_blocks_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_read_in_blocks_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-blocks");
+    crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(Some(1_000_000)));
+    let p = json!({"layer": "checks", "index": "ndvi", "red": 1, "nir": 2, "name": "index"});
+    let error = later_error(&mut s, "raster.index", p, true);
+    crate::cmd::in_blocks::BLOCKS_PAST.with(|c| c.set(None));
+    assert!(refused_now(&swap, &error) && s.map().layer_by_name("index").is_none(), "{error}");
+}
+
+/// Original Image Grid, which reads the file's own grid (`image_grid::read`).
+#[test]
+fn open_guard_refuses_a_tiled_raster_image_grid_read_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_image_grid_read_after_it_was_swapped") {
+        return;
+    }
+    let (s, swap, _held) = later("later-grid");
+    let error = crate::image_grid::read(s.map().layer_by_name("checks").unwrap().raster.as_ref().unwrap()).err().unwrap_or_default();
+    assert!(refused_now(&swap, &error), "{error}");
+}
+
+/// Raster to PMTiles, which draws the file as the map does.
+#[test]
+fn open_guard_refuses_a_tiled_raster_exported_to_pmtiles_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_exported_to_pmtiles_after_it_was_swapped") {
+        return;
+    }
+    let (mut s, swap, _held) = later("later-pmtiles");
+    // A file the run does make (as on `main`) lands in the test's own folder, in its own process.
+    std::env::set_current_dir(&swap.root).unwrap();
+    let error = later_error(
+        &mut s,
+        "gp.run",
+        json!({"tool": "rasterToPmtiles", "params": {"input": "checks", "minZoom": 10, "maxZoom": 10}}),
+        true,
+    );
+    assert!(s.take_gp_files().is_empty(), "{error}");
+    // A refused tile keeps no words: the archive isn't written for a tile that couldn't be read.
+    assert!(error.contains("couldn't be read") || refused_now(&swap, &error), "{error}");
+}
+
+/// A package, which embeds a raster's file: the file is left linked by its path.
+#[test]
+fn open_guard_leaves_a_tiled_raster_swapped_after_admission_out_of_a_package() {
+    if isolate_process_test("tests::open_guard::open_guard_leaves_a_tiled_raster_swapped_after_admission_out_of_a_package") {
+        return;
+    }
+    let (s, _swap, _held) = later("later-package");
+    let layer = s.map().layer_by_name("checks").unwrap().clone();
+    let embedded = crate::cmd::items::embed_layer(layer, &mut crate::cmd::items::MAX_EMBED.clone());
+    let rl = embedded.raster.unwrap();
+    assert!(rl.embedded.is_none() && rl.path.is_some(), "left linked by its path");
+}
+
+/// A suite tool (`geolibre`) with a raster input, an input of several files it takes as text, and
+/// a text option: what its staging (`gp::tiled_inputs`) makes of `p`.
+#[cfg(feature = "geolibre")]
+fn suite_staged(s: &Session, p: Value) -> Result<usize, String> {
+    crate::cmd::gp::external_load_manifests(
+        &json!([{"id": "staging", "display_name": "Staging", "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster"},
+            {"name": "files", "io_role": "input", "data_kind": "file", "schema": {"cardinality": "many"}},
+            {"name": "expression", "data_kind": "string"},
+            {"name": "output", "io_role": "output", "data_kind": "raster"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    let spec = rustgis_analysis::tool("geolibre:staging").unwrap();
+    let tiled = crate::cmd::gp::Tiled::ByPath;
+    crate::cmd::gp::tiled_inputs(s.map(), Some(spec), &p, tiled, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()).map(|r| r.len())
+}
+
+/// A suite tool, which opens the file in a process of its own: checked before it's staged, in each
+/// way the suite reads a layer's name (`rustgis_analysis::layer_list`): one of several separated by
+/// `;`, padded, or in an array, for a raster input or one of several files it takes as text.
+#[cfg(feature = "geolibre")]
+#[test]
+fn open_guard_refuses_a_tiled_raster_staged_for_a_suite_tool_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_tiled_raster_staged_for_a_suite_tool_after_it_was_swapped") {
+        return;
+    }
+    let (s, swap, _held) = later("later-suite");
+    let staged: Vec<_> = [
+        json!({"raster": "checks"}),
+        json!({"raster": "zone; checks"}),
+        json!({"raster": [" checks "]}),
+        json!({"files": "zone;checks"}),
+        json!({"files": [" checks "]}),
+    ]
+    .into_iter()
+    .map(|p| (suite_staged(&s, p.clone()), p))
+    .filter(|(staged, _)| !staged.as_ref().is_err_and(|e| e.contains(&swap.refusal(YOURSELF))))
+    .collect();
+    assert!(staged.is_empty(), "{staged:?}");
+}
+
+/// A suite tool whose tools were loaded again since it was found is refused: the names its staging
+/// checks are those of the load it came from, which the suite's metadata no longer is.
+#[cfg(feature = "geolibre")]
+#[test]
+fn open_guard_refuses_a_suite_tool_from_an_earlier_load() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_suite_tool_from_an_earlier_load") {
+        return;
+    }
+    let (s, _swap, _held) = later("later-suite-reload");
+    suite_staged(&s, json!({"expression": "checks"})).unwrap();
+    let earlier = rustgis_analysis::tool("geolibre:staging").unwrap();
+    suite_staged(&s, json!({"expression": "checks"})).unwrap();
+    let tiled = crate::cmd::gp::Tiled::ByPath;
+    let staged = crate::cmd::gp::tiled_inputs(s.map(), Some(earlier), &json!({}), tiled, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
+    assert!(staged.as_ref().is_err_and(|e| e.contains("different loads")), "{:?}", staged.map(|r| r.len()));
+}
+
+/// A suite tool's text option, and its output's name, name no layer it stages: one equal to the
+/// swapped layer's name is no refusal.
+#[cfg(feature = "geolibre")]
+#[test]
+fn open_guard_leaves_a_suite_tools_text_option_named_after_a_swapped_raster() {
+    if isolate_process_test("tests::open_guard::open_guard_leaves_a_suite_tools_text_option_named_after_a_swapped_raster") {
+        return;
+    }
+    let (s, _swap, _held) = later("later-suite-option");
+    let refused: Vec<_> = [json!({"expression": "checks"}), json!({"expression": "zone;checks"}), json!({"output": "checks"})]
+        .into_iter()
+        .map(|p| (suite_staged(&s, p.clone()), p))
+        .filter(|(staged, _)| staged.is_err())
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// The same file, added by `run` (the assistant at Full access, or the user) at the size held
+/// whole, then its folder swapped. Held whole, it is read again only by its path: when packaged,
+/// and when a suite tool stages it.
+fn whole_added_then_swapped(test: &str, run: impl FnOnce(&mut Session, &Swap) -> Value) -> (Session, Swap) {
+    let mut s = world();
+    let swap = tiled(test);
+    let added = run(&mut s, &swap);
+    let id = added["layer"].as_u64().unwrap() as u32;
+    assert!(s.map().layer(id).and_then(|l| l.raster.as_ref()).is_some_and(|rl| !rl.tiled && rl.path.is_some()), "held whole");
+    swap.swap();
+    (s, swap)
+}
+
+/// What a package and a suite tool's staging make of the layer `checks`: whether its file was
+/// embedded, and the staging's error.
+fn packaged_and_staged(s: &Session) -> (bool, Option<String>) {
+    let layer = s.map().layer_by_name("checks").unwrap().clone();
+    let embedded = crate::cmd::items::embed_layer(layer, &mut crate::cmd::items::MAX_EMBED.clone()).raster.unwrap().embedded.is_some();
+    #[cfg(feature = "geolibre")]
+    let staged = suite_staged(s, json!({"raster": "checks"})).err();
+    // Without the suite, nothing is staged.
+    #[cfg(not(feature = "geolibre"))]
+    let staged = None;
+    (embedded, staged)
+}
+
+/// A raster the assistant added held whole, its file swapped after: a package leaves it linked by
+/// its path, and a suite tool's staging refuses it, as a tiled one.
+#[test]
+fn open_guard_refuses_a_raster_held_whole_packaged_or_staged_after_it_was_swapped() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_raster_held_whole_packaged_or_staged_after_it_was_swapped") {
+        return;
+    }
+    let (s, swap) = whole_added_then_swapped("whole-agent", |s, swap| s.run_scoped(assistant(AssistantAccess::Full), &swap.add()).unwrap());
+    let (embedded, staged) = packaged_and_staged(&s);
+    assert!(!embedded, "left linked by its path");
+    assert!(cfg!(not(feature = "geolibre")) || staged.as_deref().is_some_and(|e| e.contains(&swap.refusal(YOURSELF))), "{staged:?}");
+}
+
+/// Unchanged: the user's own raster held whole, swapped the same way, is packaged and staged.
+#[test]
+fn open_guard_leaves_the_users_own_raster_held_whole_packaged_and_staged_through_a_link() {
+    if isolate_process_test("tests::open_guard::open_guard_leaves_the_users_own_raster_held_whole_packaged_and_staged_through_a_link") {
+        return;
+    }
+    let (s, _swap) =
+        whole_added_then_swapped("whole-user", |s, swap| s.run("layer.addData", &json!({"path": swap.file, "qgisStyle": false})).unwrap());
+    let (embedded, staged) = packaged_and_staged(&s);
+    assert!(embedded && staged.is_none(), "{staged:?}");
+}
+
+/// Unchanged: the user's own tiled file, swapped the same way, is read by each of these.
+#[test]
+fn open_guard_leaves_the_users_own_tiled_raster_read_by_later_commands_through_a_link() {
+    if isolate_process_test("tests::open_guard::open_guard_leaves_the_users_own_tiled_raster_read_by_later_commands_through_a_link") {
+        return;
+    }
+    let mut s = world();
+    let swap = tiled("later-user");
+    let _held = super::tiled_files::HeldWhole::at(1_000_000);
+    s.run("layer.addDataText", &json!({"fileName": "zone.geojson", "text": ZONE, "name": "zone"})).unwrap();
+    s.run("layer.addData", &json!({"path": swap.file, "qgisStyle": false})).unwrap();
+    swap.swap();
+    // On Unix the swap changes the file's inode, which the version check refuses, as on `main`;
+    // any other error fails the test there too.
+    let ran = |s: &mut Session, command: &str, p: Value| -> Result<Value, String> {
+        match s.run(command, &p) {
+            Err(e) if cfg!(unix) && e.contains("changed") => Ok(json!(e)),
+            r => r,
+        }
+    };
+    ran(&mut s, "raster.spectral", json!({"layer": "checks", "lon": 10.41, "lat": 45.41})).unwrap();
+    ran(&mut s, "raster.spectral", json!({"layer": "checks", "zone": "zone"})).unwrap();
+    ran(&mut s, "gp.run", json!({"tool": "zonalStats", "params": {"raster": "checks", "polygons": "zone", "output": "stats"}})).unwrap();
+    ran(&mut s, "raster.process", json!({"layer": "checks", "operation": "clip", "extent": [10.4, 45.4, 10.42, 45.42], "name": "clip"}))
+        .unwrap();
+    #[cfg(feature = "geolibre")]
+    suite_staged(&s, json!({"raster": "checks"})).unwrap();
+    let layer = s.map().layer_by_name("checks").unwrap().clone();
+    let embedded = crate::cmd::items::embed_layer(layer, &mut crate::cmd::items::MAX_EMBED.clone());
+    assert!(embedded.raster.unwrap().embedded.is_some(), "embedded");
+}
+
+/// The session `made` makes saved in a project folder; command `id` writing `name` in a folder outside it, approved
+/// at Project folder access (it asks there, and at Full access, as it can't list every file it
+/// reads), then the folder swapped before it runs: refused as the file is written (#4005), and
+/// nothing written into the plugin folder.
+fn approved_write_refused(made: impl FnOnce() -> Session, test: &str, id: &str, name: &str, params: impl FnOnce(&Path) -> Value) {
+    if let Some((swap, out, landed)) = approved_write(made, test, assistant(AssistantAccess::ProjectFolder), id, name, params) {
+        export_refused(&swap, &out, landed, YOURSELF);
+    }
+}
+
+/// [`approved_write_refused`]'s run for `scope`: its swap, file and landing (`None` in the
+/// process that only starts the test's own).
+fn approved_write(
+    made: impl FnOnce() -> Session,
+    test: &str,
+    scope: Scope,
+    id: &str,
+    name: &str,
+    params: impl FnOnce(&Path) -> Value,
+) -> Option<(Swap, PathBuf, CmdResult)> {
+    if isolate_process_test(&format!("tests::open_guard::open_guard_refuses_{test}_swapped_after_the_users_approval")) {
+        return None;
+    }
+    let (mut s, swap) = saved_with(made(), test, "outside", "roads.geojson", GEOJSON.as_bytes());
+    let out = swap.folder.join(name);
+    let call = Call::command(id, params(&out));
+    let (landed, _) = approve_then_swap(&mut s, scope, &swap, &call);
+    Some((swap, out, landed))
+}
+
+/// A session with the sample project and a tiny raster.
+fn with_scene() -> Session {
+    isolate_plugins();
+    super::with_raster()
+}
+
+#[test]
+fn open_guard_refuses_a_raster_export_swapped_after_the_users_approval() {
+    approved_write_refused(with_scene, "a_raster_export", "share.exportRaster", "out.tif", |out| json!({"layer": "scene", "path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_map_export_with_a_raster_swapped_after_the_users_approval() {
+    approved_write_refused(
+        with_scene,
+        "a_map_export_with_a_raster",
+        "share.exportMap",
+        "map.png",
+        |out| json!({"path": out, "width": 64, "height": 48}),
+    );
+}
+
+#[test]
+fn open_guard_refuses_a_shapefile_export_swapped_after_the_users_approval() {
+    approved_write_refused(world, "a_shapefile_export", "share.exportLayer", "cities.shp", |out| json!({"layer": "Cities", "path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_shapefile_table_export_swapped_after_the_users_approval() {
+    let made = || {
+        let mut s = world();
+        s.run("layer.addDataText", &json!({"fileName": "counts.csv", "text": "k,v\na,1\n"})).unwrap();
+        s
+    };
+    approved_write_refused(
+        made,
+        "a_shapefile_table_export",
+        "share.exportTable",
+        "counts.shp",
+        |out| json!({"table": "counts", "path": out}),
+    );
+}
+
+#[test]
+fn open_guard_refuses_a_layout_export_swapped_after_the_users_approval() {
+    let made = || {
+        let mut s = world();
+        s.run("layout.new", &json!({"page": "a5", "template": "map"})).unwrap();
+        s
+    };
+    approved_write_refused(made, "a_layout_export", "layout.export", "page.png", |out| json!({"layout": 0, "path": out, "dpi": 36}));
+}
+
+/// The layout is still made: a coverage image it can't write is a warning.
+#[test]
+fn open_guard_refuses_a_publication_coverage_swapped_after_the_users_approval() {
+    let ran = approved_write(
+        with_scene,
+        "a_publication_coverage",
+        assistant(AssistantAccess::ProjectFolder),
+        "layout.publication",
+        "coverage.png",
+        |out| json!({"coverage": out}),
+    );
+    if let Some((swap, out, landed)) = ran {
+        let warnings = landed.unwrap()["warnings"].to_string();
+        assert!(warnings.contains(&refusal_at(&out, YOURSELF).replace('\\', "\\\\")), "{warnings}");
+        assert!(!swap.protected.join("coverage.png").exists(), "written into the plugin folder");
+    }
+}
+
+#[test]
+fn open_guard_refuses_a_report_export_swapped_after_the_users_approval() {
+    let made = || {
+        let mut s = world();
+        s.run("report.new", &json!({"layer": "Countries", "name": "Relief", "fields": ["name"], "where": "name LIKE 'F%'"})).unwrap();
+        s
+    };
+    approved_write_refused(
+        made,
+        "a_report_export",
+        "report.export",
+        "report.pdf",
+        |out| json!({"report": "Relief", "path": out, "dpi": 36}),
+    );
+}
+
+#[test]
+fn open_guard_refuses_a_presentation_export_swapped_after_the_users_approval() {
+    let made = || {
+        let mut s = world();
+        s.run("presentation.new", &json!({"name": "Deck"})).unwrap();
+        s.run("presentation.mapPage", &json!({"title": "Map", "at": 0})).unwrap();
+        s
+    };
+    approved_write_refused(made, "a_presentation_export", "presentation.export", "deck.pdf", |out| json!({"path": out, "dpi": 36}));
+}
+
+#[test]
+fn open_guard_refuses_a_project_template_swapped_after_the_users_approval() {
+    approved_write_refused(world, "a_project_template", "project.saveTemplate", "atlas.rgistemplate", |out| json!({"path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_project_package_swapped_after_the_users_approval() {
+    approved_write_refused(world, "a_project_package", "project.package", "atlas.rgispkg", |out| json!({"path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_saved_map_swapped_after_the_users_approval() {
+    approved_write_refused(world, "a_saved_map", "map.save", "world.rgismap", |out| json!({"path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_map_package_swapped_after_the_users_approval() {
+    approved_write_refused(world, "a_map_package", "map.package", "world.rgismpk", |out| json!({"path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_results_package_swapped_after_the_users_approval() {
+    let made = || {
+        let mut s = world();
+        s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": 100}})).unwrap();
+        s
+    };
+    approved_write_refused(made, "a_results_package", "gp.package", "results.rgisgpk", |out| json!({"path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_saved_layer_swapped_after_the_users_approval() {
+    approved_write_refused(world, "a_saved_layer", "layer.save", "cities.rgislyr", |out| json!({"layer": "Cities", "path": out}));
+}
+
+#[test]
+fn open_guard_refuses_a_field_package_swapped_after_the_users_approval() {
+    approved_write_refused(world, "a_field_package", "offline.package", "site.rgisfield", |out| json!({"path": out, "name": "Site"}));
+}
+
+#[test]
+fn open_guard_refuses_a_conversion_swapped_after_the_users_approval() {
+    approved_write_refused(
+        world,
+        "a_conversion",
+        "data.convert",
+        "cities.geojson",
+        |out| json!({"layer": "Cities", "format": "geojson", "path": out}),
+    );
+}
+
+#[test]
+fn open_guard_refuses_an_orbit_swapped_after_the_users_approval() {
+    approved_write_refused(
+        world,
+        "an_orbit",
+        "map.exportOrbit",
+        "orbit.zip",
+        |out| json!({"path": out, "frames": 2, "width": 64, "height": 64}),
+    );
+}
+
+#[test]
+fn open_guard_refuses_a_block_model_swapped_after_the_users_approval() {
+    approved_write_refused(
+        || super::block_model::blocked().0,
+        "a_block_model",
+        "map.exportBlock",
+        "block.glb",
+        |out| json!({"path": out, "texture": 256}),
+    );
+}
+
+#[test]
+fn open_guard_refuses_a_time_export_swapped_after_the_users_approval() {
+    let made = || {
+        let mut s = world();
+        let events = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"when":"2020-01-01"},"geometry":{"type":"Point","coordinates":[0,0]}},{"type":"Feature","properties":{"when":"2021-01-01"},"geometry":{"type":"Point","coordinates":[1,1]}}]}"#;
+        s.run("layer.addDataText", &json!({"fileName": "events.geojson", "text": events})).unwrap();
+        s.run("time.bind", &json!({"layer": "events", "field": "when"})).unwrap();
+        s
+    };
+    approved_write_refused(made, "a_time_export", "time.export", "steps.zip", |out| json!({"path": out, "width": 64, "height": 64}));
+}
+
+#[test]
+fn open_guard_refuses_a_3d_export_swapped_after_the_users_approval() {
+    approved_write_refused(
+        world,
+        "a_3d_export",
+        "share.export3d",
+        "countries.obj",
+        |out| json!({"layer": "Countries", "path": out, "heightField": "pop_est", "zScale": 0.00001}),
+    );
+}
+
+/// At Full access, where a tool that writes a file asks.
+#[test]
+fn open_guard_refuses_a_tool_output_file_swapped_after_the_users_approval() {
+    let ran = approved_write(
+        world,
+        "a_tool_output_file",
+        assistant(AssistantAccess::Full),
+        "gp.run",
+        "cities.pmtiles",
+        |out| json!({"tool": "vectorToPmtiles", "params": {"input": "Cities", "minZoom": 0, "maxZoom": 0, "output": out}}),
+    );
+    if let Some((swap, out, landed)) = ran {
+        export_refused(&swap, &out, landed, YOURSELF);
+    }
+}
+
+/// The other callers that ask for an export's approval: Export Raster to `out.tif` for `scope`,
+/// approved, then swapped. `test` names the test.
+fn raster_export_refused(test: &str, scope: Scope) {
+    let ran = approved_write(with_scene, test, scope, "share.exportRaster", "out.tif", |out| json!({"layer": "scene", "path": out}));
+    if let Some((swap, out, landed)) = ran {
+        export_refused(&swap, &out, landed, YOURSELF);
+    }
+}
+
+#[test]
+fn open_guard_refuses_a_raster_export_for_the_assistant_at_full_access_swapped_after_the_users_approval() {
+    raster_export_refused("a_raster_export_for_the_assistant_at_full_access", assistant(AssistantAccess::Full));
+}
+
+#[test]
+fn open_guard_refuses_a_raster_export_for_a_connected_agent_at_full_access_swapped_after_the_users_approval() {
+    let scope = Scope::agent(AgentAccess::Level(AssistantAccess::Full), true, "relay", Some("relay".into()), Arc::new(Live));
+    raster_export_refused("a_raster_export_for_a_connected_agent_at_full_access", scope);
+}
+
+#[test]
+fn open_guard_refuses_a_raster_export_for_a_connected_agent_at_project_folder_access_swapped_after_the_users_approval() {
+    let scope = Scope::agent(AgentAccess::Level(AssistantAccess::ProjectFolder), true, "relay", Some("relay".into()), Arc::new(Live));
+    raster_export_refused("a_raster_export_for_a_connected_agent_at_project_folder_access", scope);
+}
+
+/// Changed words: what a caller that can't ask is told of an export that can't list every file it
+/// reads, its destination `out.tif` in the plugin folder (`test` names its folders): its refusal
+/// names the destination as a protected file, where it said only that the files can't all be
+/// listed. It is refused, as before, and nothing is written. (A caller that asks is shown "this
+/// operation needs approval at Full access" either way.)
+fn said_of_a_protected_destination(test: &str, scope: Scope) {
+    let mut s = with_scene();
+    let swap = Swap::fresh(test, "roads.geojson", GEOJSON.as_bytes());
+    let out = swap.protected.join("out.tif");
+    let call = Call::command("share.exportRaster", json!({"layer": "scene", "path": out}));
+    let said = s.run_scoped(scope, &call).unwrap_err();
+    assert!(said.contains(&refusal_at(&out, STANDALONE)), "{said}");
+    assert!(!out.exists());
+}
+
+/// A standalone server at Full access.
+#[test]
+fn open_guard_names_a_protected_destination_for_a_standalone_server_at_full_access() {
+    if isolate_process_test("tests::open_guard::open_guard_names_a_protected_destination_for_a_standalone_server_at_full_access") {
+        return;
+    }
+    said_of_a_protected_destination("named-mcp-full", standalone(AgentAccess::Level(AssistantAccess::Full)));
+}
+
+/// A standalone server with `--yes`.
+#[test]
+fn open_guard_names_a_protected_destination_for_a_standalone_server_with_yes() {
+    if isolate_process_test("tests::open_guard::open_guard_names_a_protected_destination_for_a_standalone_server_with_yes") {
+        return;
+    }
+    said_of_a_protected_destination("named-mcp-yes", standalone(AgentAccess::CliYes));
+}
+
+/// Changed words: an export that can't list every file it reads, its destination behind a link
+/// whose folder is gone, can't be checked: a standalone server at Full access is refused, as
+/// before, saying it couldn't resolve the destination, where it said only that the files can't
+/// all be listed. Nothing is written.
+#[test]
+fn open_guard_says_an_unresolved_destination_for_a_standalone_server_at_full_access() {
+    if isolate_process_test("tests::open_guard::open_guard_says_an_unresolved_destination_for_a_standalone_server_at_full_access") {
+        return;
+    }
+    let mut s = with_scene();
+    let swap = Swap::fresh("unresolved-destination", "roads.geojson", GEOJSON.as_bytes());
+    let (gone, link) = (swap.root.join("gone"), swap.root.join("link"));
+    std::fs::create_dir_all(&gone).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&gone, &link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(&link).arg(&gone).output().unwrap().status.success());
+    std::fs::remove_dir(&gone).unwrap();
+    let out = link.join("out.tif");
+    let call = Call::command("share.exportRaster", json!({"layer": "scene", "path": out}));
+    let said = s.run_scoped(standalone(AgentAccess::Level(AssistantAccess::Full)), &call).unwrap_err();
+    assert!(said.contains(&rustgis_data::open_guard::unresolved(&out, false, STANDALONE)), "{said}");
+    assert!(!gone.exists());
+}
+
+/// The project items, models, rasters and relationships the commands below save or share (as
+/// the browser's file tests make them), with an animation of two keyframes.
+fn with_items() -> Session {
+    isolate_plugins();
+    let files = super::write_notices::Files::new();
+    let mut s = super::browser_exports::items(&files, false);
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
+    s
+}
+
+/// A command that saves or shares a file at `path` (`name` in a folder outside the project's),
+/// approved at Project folder access, then swapped: `params` are its others. `test` names it.
+fn saved_item_refused(test: &str, id: &str, name: &str, params: Value) {
+    approved_write_refused(with_items, test, id, name, |out| {
+        let mut params = params;
+        params["path"] = json!(out);
+        params
+    });
+}
+
+#[test]
+fn open_guard_refuses_a_saved_layout_swapped_after_the_users_approval() {
+    saved_item_refused("a_saved_layout", "layout.save", "l.rgislayout", json!({"layout": "Page"}));
+}
+
+#[test]
+fn open_guard_refuses_a_saved_report_swapped_after_the_users_approval() {
+    saved_item_refused("a_saved_report", "report.save", "r.rgisreport", json!({"report": "List"}));
+}
+
+#[test]
+fn open_guard_refuses_a_report_template_swapped_after_the_users_approval() {
+    saved_item_refused("a_report_template", "report.saveTemplate", "r.rgisrpttemplate", json!({"report": "List"}));
+}
+
+#[test]
+fn open_guard_refuses_a_saved_presentation_swapped_after_the_users_approval() {
+    saved_item_refused("a_saved_presentation", "presentation.save", "s.rgispres", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_saved_notebook_swapped_after_the_users_approval() {
+    saved_item_refused("a_saved_notebook", "notebook.save", "n.rgisnb", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_saved_style_items_swapped_after_the_users_approval() {
+    saved_item_refused("saved_style_items", "style.save", "s.rgisstyle", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_saved_color_ramps_swapped_after_the_users_approval() {
+    saved_item_refused("saved_color_ramps", "ramp.save", "r.rgisramp", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_saved_task_swapped_after_the_users_approval() {
+    saved_item_refused("a_saved_task", "task.save", "k.rgistask", json!({"task": "Steps"}));
+}
+
+#[test]
+fn open_guard_refuses_saved_bookmarks_swapped_after_the_users_approval() {
+    saved_item_refused("saved_bookmarks", "bookmark.save", "b.rgisbookmarks", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_saved_curve_swapped_after_the_users_approval() {
+    saved_item_refused("a_saved_curve", "raster.saveCurve", "c.acv", json!({"layer": "scene"}));
+}
+
+#[test]
+fn open_guard_refuses_a_new_project_template_swapped_after_the_users_approval() {
+    saved_item_refused("a_new_project_template", "project.newTemplate", "n.rgistemplate", json!({"name": "Mine"}));
+}
+
+#[test]
+fn open_guard_refuses_a_deep_learning_package_swapped_after_the_users_approval() {
+    saved_item_refused("a_deep_learning_package", "dl.package", "c.rgisdlpk", json!({"model": "cover"}));
+}
+
+#[test]
+fn open_guard_refuses_hosted_imagery_swapped_after_the_users_approval() {
+    saved_item_refused("hosted_imagery", "imagery.hostedImagery", "tiles.zip", json!({"layer": "scene", "maxZoom": 8}));
+}
+
+#[test]
+fn open_guard_refuses_an_exported_mesh_swapped_after_the_users_approval() {
+    saved_item_refused("an_exported_mesh", "imagery.mesh", "dem.obj", json!({"layer": "Dem"}));
+}
+
+#[test]
+fn open_guard_refuses_an_exported_model_swapped_after_the_users_approval() {
+    saved_item_refused("an_exported_model", "model.export", "ring.model.json", json!({"name": "Ring"}));
+}
+
+#[test]
+fn open_guard_refuses_an_exported_animation_swapped_after_the_users_approval() {
+    saved_item_refused("an_exported_animation", "animation.export", "a.zip", json!({"fps": 5, "width": 64, "height": 64}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_web_map_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_web_map", "share.webMap", "map.html", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_web_layer_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_web_layer", "share.webLayer", "layer.zip", json!({"layer": "Places"}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_web_style_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_web_style", "share.webStyle", "style.json", json!({"layer": "Places"}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_locator_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_locator", "share.locator", "find.rgisloc", json!({"layer": "Places"}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_geodata_service_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_geodata_service", "share.geodataService", "data.zip", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_web_tool_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_web_tool", "share.webTool", "tool.rgistool", json!({"model": "Ring"}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_web_scene_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_web_scene", "share.webScene", "scene.gltf", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_shared_link_chart_swapped_after_the_users_approval() {
+    saved_item_refused("a_shared_link_chart", "share.linkChart", "chart.html", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_an_exported_session_log_swapped_after_the_users_approval() {
+    saved_item_refused("an_exported_session_log", "project.exportLog", "log.csv", json!({}));
+}
+
+#[test]
+fn open_guard_refuses_a_session_log_exported_at_full_access_swapped_after_the_users_approval() {
+    let test = "a_session_log_exported_at_full_access";
+    let scope = assistant(AssistantAccess::Full);
+    if let Some((swap, out, landed)) = approved_write(with_items, test, scope, "project.exportLog", "log.csv", |out| json!({"path": out})) {
+        export_refused(&swap, &out, landed, YOURSELF);
+    }
+}
+
+#[test]
+fn open_guard_refuses_a_mosaic_swapped_after_the_users_approval() {
+    saved_item_refused("a_mosaic", "raster.mosaic", "m.tif", json!({"inputs": ["Dem", "Dem"]}));
+}
+
+#[test]
+fn open_guard_refuses_a_mosaic_at_a_padded_path_swapped_after_the_users_approval() {
+    let params = |out: &Path| json!({"inputs": ["Dem", "Dem"], "path": format!(" {} ", out.display())});
+    approved_write_refused(with_items, "a_mosaic_at_a_padded_path", "raster.mosaic", "m.tif", params);
+}
+
+#[test]
+fn open_guard_refuses_a_projected_raster_swapped_after_the_users_approval() {
+    saved_item_refused("a_projected_raster", "raster.project", "p.tif", json!({"layer": "Dem", "crs": "EPSG:3857"}));
+}
+
+#[test]
+fn open_guard_refuses_a_rasterized_layer_swapped_after_the_users_approval() {
+    saved_item_refused("a_rasterized_layer", "raster.rasterize", "r.tif", json!({"layer": "training", "cellSize": 0.01}));
+}
+
+#[test]
+fn open_guard_refuses_a_georeferenced_raster_swapped_after_the_users_approval() {
+    let params = json!({"layer": "Dem", "transform": "similarity", "points": [[0, 0, 0, 1], [1, 1, 1, 0]]});
+    saved_item_refused("a_georeferenced_raster", "raster.georeference", "g.tif", params);
+}
+
+/// A QGIS style beside a file, read under the run's guard once the file's folder is swapped for a
+/// link into the plugin folder, is refused, and that refusal is what stops Add Data.
+#[test]
+fn open_guard_refuses_a_style_beside_a_file_swapped_after_admission() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_style_beside_a_file_swapped_after_admission") {
+        return;
+    }
+    let swap = Swap::fresh("style-beside", "roads.geojson", GEOJSON.as_bytes());
+    for dir in [&swap.folder, &swap.protected] {
+        std::fs::write(dir.join("roads.qml"), "<qgis/>").unwrap();
+    }
+    let roots = vec![swap.protected.canonicalize().unwrap()];
+    let guard = rustgis_data::open_guard::Guard::new(roots, std::slice::from_ref(&swap.file), YOURSELF);
+    let path = swap.file.display().to_string();
+    let read = || crate::cmd::qgis::read_style_beside(&path).map(|beside| crate::cmd::qgis::style_refused(&beside));
+    assert_eq!(rustgis_data::open_guard::with_guard(Some(guard.clone()), read), Some(Ok(())));
+    swap.swap();
+    let style = swap.folder.join("roads.qml");
+    let refusal = format!(
+        "{} is in, or links into, RustGIS's own settings, data or plugin folders; use a file outside them, or {YOURSELF}",
+        style.display()
+    );
+    assert_eq!(rustgis_data::open_guard::with_guard(Some(guard), read), Some(Err(refusal)));
+}
+
+/// A QGIS style linked into the plugin folder after the user approved adding the file beside it
+/// stops the add, saying why: the file isn't added without it.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("style-linked", "roads.geojson", GEOJSON.as_bytes());
+    let style = swap.protected.join("roads.qml");
+    std::fs::write(&style, "<qgis/>").unwrap();
+    let scope = assistant(AssistantAccess::Full);
+    let call = Call::command("layer.addData", json!({"path": swap.file}));
+    let before = s.map().layers.len();
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("adding a file with its style doesn't ask") };
+    let linked = swap.folder.join("roads.qml");
+    std::os::unix::fs::symlink(&style, &linked).unwrap();
+    let error = s.run_permitted(scope, approved.allow(), &call).unwrap_err();
+    assert!(error.contains(&format!("{} is in, or links into", linked.display())), "{error}");
+    assert_eq!(s.map().layers.len(), before);
 }
