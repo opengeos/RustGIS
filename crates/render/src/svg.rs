@@ -436,7 +436,7 @@ fn shadow(s: &mut String, layout: &Layout, e: &rustgis_map::layout::Element, dpi
         crate::shadow::Cast::Nothing => {}
         crate::shadow::Cast::NoMemory => {
             let name = if e.name.trim().is_empty() { e.kind.code() } else { &e.name };
-            crate::approximations::shadow_left_out(&format!("Layout {:?}, {name} ({})", layout.name, e.id), "drop shadow");
+            crate::approximations::element_shadow_left_out(format!("layout {:?}, {name} ({})", layout.name, e.id));
         }
     }
     Some(())

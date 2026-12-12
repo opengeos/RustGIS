@@ -11347,13 +11347,24 @@ fn a_turned_rectangles_mitred_corners_cast_their_shadow() {
     assert!(alpha > 200, "the shadow at {at}, {row} of a {} × {} picture: {alpha}", pixmap.width(), pixmap.height());
 }
 
-/// Without the memory to cast a rectangle's shadow, the page is drawn without it and that is said,
-/// naming the element; with it, nothing is said (#3458).
+/// Without the memory to cast rectangles' shadows, the page is drawn without them and that is
+/// said once, counting and naming the elements; with it, nothing is said (#3458).
 #[test]
 fn a_rectangle_drawn_without_its_shadow_says_so() {
     use rustgis_map::layout::Shadow;
     let png = |l: &Layout| render(l, &mut [], 96.0, &PageInfo::default()).unwrap();
-    let shadowed = shadowed_page(Some(Shadow::default()));
+    // Two rectangles on the page, one under the other.
+    let two = |shadow: Option<Shadow>| {
+        let mut l = shadowed_page(shadow);
+        l.elements[0].h = 12.0;
+        let mut second = l.elements[0].clone();
+        second.id = l.elements.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        second.name = "Banner".to_string();
+        second.y += 18.0;
+        l.elements.push(second);
+        l
+    };
+    let shadowed = two(Some(Shadow::default()));
     crate::approximations::take();
     let cast = png(&shadowed);
     assert!(crate::approximations::take().is_empty(), "a shadow drawn says nothing");
@@ -11363,9 +11374,11 @@ fn a_rectangle_drawn_without_its_shadow_says_so() {
     let said: Vec<_> = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0].0, Some(rustgis_data::loss::LossCode::DroppedEffect));
-    let e = &shadowed.elements[0];
-    let named = format!("Layout {:?}, {} ({}): its drop shadow isn't drawn", shadowed.name, e.name, e.id);
-    assert!(said[0].1.starts_with(&named), "{:?}", said[0].1);
-    assert!(left.data() == png(&shadowed_page(None)).data(), "drawn as without a shadow");
+    assert!(said[0].1.starts_with("the drop shadows of 2 layout element(s) aren't drawn"), "{:?}", said[0].1);
+    for e in &shadowed.elements {
+        let named = format!("layout {:?}, {} ({})", shadowed.name, e.name, e.id);
+        assert!(said[0].1.contains(&named), "{named} in {:?}", said[0].1);
+    }
+    assert!(left.data() == png(&two(None)).data(), "drawn as without a shadow");
     assert!(cast.data() != left.data());
 }
