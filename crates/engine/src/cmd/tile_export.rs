@@ -126,7 +126,9 @@ pub(crate) fn export_work(s: &Session, p: &Value, i: usize) -> Result<Work, Stri
     if zoom.is_none() && shown.is_none() {
         return Err("the map's centre is no place on Earth: give a zoom".into());
     }
-    Ok(Box::new(move || write(&t, &path, area, zoom, shown, cog)))
+    // Its tiles read under the open guard the layer kept, as when it is drawn (#4005).
+    let guard = t.open_guard.clone();
+    Ok(Box::new(move || guard.with(|| write(&t, &path, area, zoom, shown, cog))))
 }
 
 /// A `bbox` of `[west, south, east, north]` in degrees.

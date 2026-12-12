@@ -121,6 +121,13 @@ pub struct TileLayer {
     /// The credit the provider asks for, shown in the corner of the map.
     #[serde(default)]
     pub attribution: String,
+    /// The open guard of the run that added it, which its archive's later reads (its tiles and
+    /// metadata, as the map is drawn) run under: an agent's admitted run's, none for the user's
+    /// own (#4005). Never saved: a project opened is the user's. Nor does it make two layers
+    /// differ: two alike are equal whichever run added them, since every
+    /// [`Kept`](rustgis_data::open_guard::Kept) equals every other.
+    #[serde(skip)]
+    pub open_guard: rustgis_data::open_guard::Kept,
     #[serde(default = "yes")]
     pub visible: bool,
     /// 0 = invisible, 1 = opaque.
@@ -423,6 +430,7 @@ impl TileLayer {
             tile_size: tile_size(),
             tms: false,
             attribution: String::new(),
+            open_guard: rustgis_data::open_guard::Kept::now(),
             visible: true,
             opacity: 1.0,
             overlay: false,
@@ -758,6 +766,7 @@ impl TileLayer {
             tile_size: _,
             tms: _,
             attribution: _,
+            open_guard: _,
             visible: _,
             opacity: _,
             overlay: _,
