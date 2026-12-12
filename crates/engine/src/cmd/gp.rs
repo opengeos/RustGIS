@@ -4622,10 +4622,11 @@ pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> 
     Ok(())
 }
 
-/// `path` in lower case, to compare names as a volume that ignores case does.
+/// `path` with its case folded, to compare names as a volume that ignores case does: upper case
+/// first, so every case of a letter meets (`Σ`, `σ` and the final `ς` alike), then lower.
 #[cfg(not(target_arch = "wasm32"))]
 fn fold_case(path: &std::path::Path) -> String {
-    path.to_string_lossy().to_lowercase()
+    path.to_string_lossy().to_uppercase().to_lowercase()
 }
 
 /// Whether `a` and `b` are one file under two paths (a hard link), by the system's file identity.
@@ -5812,6 +5813,10 @@ mod file_tests {
         let error = refuse_bad_saves(&s, [upper.as_path(), lower.as_path()].into_iter(), &[]).unwrap_err();
         assert!(error.contains("differ only in letter case"), "{error}");
         assert!(refuse_bad_saves(&s, [upper.as_path(), other.as_path()].into_iter(), &[]).is_ok());
+        // Every case of a letter, the Greek final sigma too.
+        let (sigma, final_sigma) = (root.join("Σ.gpkg"), root.join("ς.gpkg"));
+        let error = refuse_bad_saves(&s, [sigma.as_path(), final_sigma.as_path()].into_iter(), &[]).unwrap_err();
+        assert!(error.contains("differ only in letter case"), "{error}");
         #[cfg(unix)]
         {
             let read = root.join("input.csv");
