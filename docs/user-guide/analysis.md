@@ -2390,7 +2390,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   in the app, or through the Assistant or MCP, for an asynchronous full-resolution answer.
   After GeoLibre's spectral profile.
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
-  EVI) and the **Pixel Editor** (set the pixels inside a polygon).
+  EVI, CIgreen and GEMI) and the **Pixel Editor** (set the pixels inside a polygon). `raster.index`
+  takes `"index"`: `"ndvi"`, `"ndwi"`, `"savi"`, `"nbr"`, `"ndbi"`, `"evi"`, `"ci"` or `"gemi"`.
+  CIgreen (`"ci"`, Gitelson et al.) is near infrared over green, less one: it isn't bounded to
+  -1…1, and a cell where green is 0 or below has no value. GEMI (`"gemi"`, Pinty and Verstraete
+  1992) reads near infrared and red as **reflectance from 0 to 1**, so apply the scale and offset
+  first (`stac.addIndex` does); a cell where red is 1 or above, or where near infrared plus red
+  is -0.5, has no value. Each of these says how
+  many cells it left without a value.
 - **Mosaic Rasters** (`raster.mosaic`) merges tiles of one grid, such as the 1 km tiles of a state
   elevation model, into one raster in their own coordinate system and cell size, optionally
   written to a GeoTIFF: `{"inputs": ["dgm_1.tif", "dgm_2.tif", …], "path": "dem.tif"}`. Inputs

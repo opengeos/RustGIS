@@ -299,6 +299,18 @@ loss_codes! {
         "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
         "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
     ),
+    DroppedPicture => (
+        "dropped.picture",
+        Dropped,
+        "A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.",
+        "Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane, and on the command line; in the browser, give it an image), or give it an image that is not damaged or too large.",
+    ),
+    DroppedNorthSvg => (
+        "dropped.north-svg",
+        Dropped,
+        "A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.",
+        "Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,
@@ -370,6 +382,12 @@ loss_codes! {
         Changed,
         "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
         "Export in a coordinate system that holds the positions, such as WGS 84."
+    ),
+    ApproximatedNorthSvg => (
+        "approximated.north-svg",
+        Approximated,
+        "A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.",
+        "Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.",
     ),
     ApproximatedDatum => (
         "approximated.datum",

@@ -372,6 +372,25 @@ layer as it treats the other layer of that name.
 **What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
 hidden classes on the legend again.
 
+### `dropped.picture` { #dropped.picture }
+
+A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.
+
+**Where you see it:** the layout view, and every export of a layout or a report, name the pictures
+drawn as a grey box, with their layout's name in a report and their file's name when they keep one.
+
+**What to do:** Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane, and on the command line; in the browser, give it an image), or give it an image that is not damaged or too large.
+
+### `dropped.north-svg` { #dropped.north-svg }
+
+A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.
+
+**Where you see it:** the layout view, and every export of a layout or a report, name the north
+arrows drawn as the built-in arrow. `layout.update` refuses such an SVG when it is given, so this
+is a saved layout that holds one: a file written by another version, or edited by hand.
+
+**What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -615,6 +634,17 @@ A web style draws part of a layer's symbology differently from the map, such as 
 PDF text may be drawn with a substitute font, or not drawn, because a font the page chooses can't be read or isn't in the file.
 
 **What to do:** Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it.
+
+### `approximated.north-svg` { #approximated.north-svg }
+
+A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.
+
+**Where you see it:** a PDF or SVG export of a layout that has a north
+arrow drawn from its own SVG (`svg` on a north arrow), and a PNG export, or the layout view, whose
+page makes that arrow bigger than its picture. A PNG that draws it smaller says nothing, and the
+built-in arrow is vectors, so it never says it.
+
+**What to do:** Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.
 
 ## Assumed
 

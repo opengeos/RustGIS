@@ -1802,6 +1802,24 @@ exporting it (`layer.addData`, `share.exportRaster`) give the full size as `over
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
 (the desktop app, the browser) answers `"reading": true`, sized by its header when that is in, and
 with `null` for its size and bands until then.
+`raster.info` (Data › Raster Information) also says what is drawn and how the file is stored,
+beside its earlier keys: `stretchSettings` (the stretch's parameters, such as a percent clip's `low`
+and `high`, a standard deviation's `n` or a custom stretch's `min` and `max`, and `dra`);
+`drawnBounds` (the `min` and `max` each drawn band is stretched between, as `"from": "layer"`; with
+DRA on they follow the pixels in view, known only as the map draws, so it says `"from": "view"` with
+`"bands": null`, unless the stretch's bounds are fixed; a layer drawn by classes, a colour table or
+relief has no bands); `extentInCrs` (the extent in the raster's own system, with its `unit`),
+`cellSizeUnit` and `cellSizeText` (the cell size to 12 significant digits, such as `0.2 × 0.2 m`);
+and `file` (`format`, `GeoTIFF` for a TIFF holding GeoTIFF keys and `TIFF` for one placed by a
+world file; `compression`; and `overviews` with the number held `internal`, the images marked as
+reduced-resolution, and an `external` `.ovr` beside the file, named with its levels when its header
+reads and `"read": false`, as its pixels aren't used; a `note` says when a count may be off, as
+past 64 images or at one that couldn't be read, or when the GeoTIFF keys couldn't be read). A GeoTIFF's compression and overviews are read from the header of a file on
+this computer, and only for the app's own commands: for the Assistant, MCP and plugins, as for a web
+address (its query left out) or a layer read in place, `file` gives the format alone with a `note`
+saying why, as it does when the header can't be read. A computed layer's `file` is `null` until the
+project is saved and opened again; after that it is held in the project as a GeoTIFF and reported
+as one.
 `share.exportRaster` writes an untiled GeoTIFF, in strips of rows, with an 8-bit grey band (a
 hillshade, say) as bytes and another single band as 32-bit floats (so is an RGBA raster with a NaN
 colour that isn't see-through); with `"cog": true` it writes a cloud-optimised one: 512-pixel
