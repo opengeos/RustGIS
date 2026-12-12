@@ -120,6 +120,8 @@ mod browser_exports;
 mod held_layers;
 #[path = "tests/map_system_places.rs"]
 mod map_system_places;
+#[path = "tests/mercator_terrain.rs"]
+mod mercator_terrain;
 #[path = "tests/project_crs.rs"]
 mod project_crs;
 

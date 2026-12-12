@@ -611,6 +611,8 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
 #[derive(Default)]
 struct Remaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
+    /// Each terrain step on a Mercator raster ([`mercator_cell_scale`]), once; one notice says them all.
+    cell_scale: Vec<CellScale>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
@@ -648,8 +650,82 @@ impl Remaps {
                 notes.push(format!("{name}, terrain step {}: {limit}{} output cells used clamped boundary neighbours; {limit}{} output cells used the centre height for invalid neighbours{margin}", stage + 1, edges.clamped, edges.filled));
             }
         }
-        notices(notes)
+        let cell_scale = cell_scale_note(&self.cell_scale);
+        Box::new(move |s, _| {
+            for note in notes {
+                s.notify(note, false);
+            }
+            if let Some(note) = cell_scale {
+                s.notify_loss(rustgis_data::loss::LossCode::ApproximatedCellScale, note.into());
+            }
+        })
     }
+}
+
+/// One terrain step on a Mercator raster whose cells are not as long on the ground as stored.
+#[derive(Clone, PartialEq)]
+struct CellScale {
+    raster: String,
+    crs: String,
+    function: String,
+    /// How long a cell is on the ground, over how long it is stored.
+    scale: f64,
+    /// The latitude it was measured at, as text (`38.5° N`).
+    place: String,
+    /// The Z factor the step ran with.
+    zf: f64,
+}
+
+/// What slope, percent slope or hillshade of `r`, a Mercator raster, meets in its cells: they are
+/// as long on the ground as stored times the scale at its centre's latitude (that of `ground`, the
+/// whole raster's extent in longitude/latitude, for a block of a larger one), shorter (slopes come
+/// out too low) or longer (too steep). `None` for another system, or where the difference is under
+/// half a percent (a scale within 0.995 to 1.005). Aspect isn't affected (both axes stretch alike),
+/// so it says nothing.
+fn mercator_cell_scale(r: &Raster, function: &str, zf: f64, ground: Option<&rustgis_geom::Extent>) -> Option<CellScale> {
+    let lat = match ground {
+        Some(g) => g.center().y,
+        None => r.extent().center().y,
+    };
+    let scale = r.crs.mercator_ground_scale(lat).filter(|k| *k > 0.0 && (*k < 0.995 || *k > 1.005))?;
+    let place = format!("{:.1}° {}", lat.abs(), if lat < 0.0 { "S" } else { "N" });
+    Some(CellScale { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), scale, place, zf })
+}
+
+/// The one notice for every step in `steps`, with how many: each raster and function, the factor,
+/// and the Z factor that fits where it applies (a `zFactor` of 1 only; another one may already
+/// make up for it).
+fn cell_scale_note(steps: &[CellScale]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = steps
+        .iter()
+        .map(|c| {
+            let (what, flat, steep) =
+                if c.function == "hillshade" { ("hillshade", "shaded too flat", "shaded too steep") } else { ("slope", "too low", "too steep") };
+            let (place, scale) = (&c.place, c.scale);
+            let (effect, state) = if scale < 1.0 { (flat, "too flat") } else { (steep, "too steep") };
+            let head = format!("{} ({what}): {} cells are about {scale:.2} times as long on the ground here ({place})", c.raster, c.crs);
+            if (c.zf - 1.0).abs() < 1e-9 {
+                format!(
+                    "{head}, so the result comes out {effect}; project the DEM to a local system first, or set zFactor {:.2} (right only near {place})",
+                    1.0 / scale
+                )
+            } else {
+                format!(
+                    "{head}, so the result is {state} unless the zFactor of {} in use already makes up for it; project the DEM to a local system first",
+                    c.zf
+                )
+            }
+        })
+        .collect();
+    Some(format!(
+        "{} terrain step{} took a Mercator elevation model's cells as stored, not as long as they are on the ground: {}",
+        items.len(),
+        if items.len() == 1 { "" } else { "s" },
+        items.join("; ")
+    ))
 }
 
 /// Says `notes` when the result is added.
@@ -1810,6 +1886,12 @@ fn apply_function(
         }
         edges.at_most = at_most;
         remaps.terrain.push((format!("{} ({function})", r.name), edges));
+        if function != "aspect"
+            && let Some(note) = mercator_cell_scale(r, function, zf, ground)
+            && !remaps.cell_scale.contains(&note)
+        {
+            remaps.cell_scale.push(note);
+        }
         return Ok(pixels);
     }
     match function {
@@ -2005,6 +2087,8 @@ pub(crate) fn also(mut m: Made, then: Then) -> Made {
 #[derive(Default)]
 struct BlockRemaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
+    /// Their Mercator steps ([`Remaps::cell_scale`]), the same in every block, once.
+    cell_scale: Vec<CellScale>,
     /// The ranges that match nothing, as every block so far found them; `None` before the first.
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
@@ -2017,6 +2101,11 @@ struct BlockRemaps {
 impl BlockRemaps {
     /// Adds what one block's remaps met.
     fn add(&mut self, r: Remaps) {
+        for note in r.cell_scale {
+            if !self.cell_scale.contains(&note) {
+                self.cell_scale.push(note);
+            }
+        }
         for (i, (name, edges)) in r.terrain.into_iter().enumerate() {
             if let Some((_, total)) = self.terrain.get_mut(i) {
                 total.clamped = total.clamped.saturating_add(edges.clamped);
@@ -2052,7 +2141,13 @@ impl BlockRemaps {
 
     /// What every block's remaps met together.
     fn met(self) -> Remaps {
-        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten(), past_f32: self.past_f32 }
+        Remaps {
+            terrain: self.terrain,
+            cell_scale: self.cell_scale,
+            empty: self.empty.unwrap_or_default(),
+            emptied: self.emptied.flatten(),
+            past_f32: self.past_f32,
+        }
     }
 }
 

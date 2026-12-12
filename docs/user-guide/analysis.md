@@ -1909,6 +1909,18 @@ raster, at the latitude of its centre (longitude spacing × 111,320 × cos(latit
 spacing × 110,574), so elevations must be in metres. `zFactor` multiplies the elevations first:
 `0.3048` turns feet into metres.
 
+A DEM in a Mercator system (Web Mercator, EPSG:3857, World Mercator, EPSG:3395 or ESRI:54004, or
+another projection of that method) has cells shorter on the ground than stored, by about the cosine
+of the latitude, so slope, percent slope and hillshade come out too low. (A custom definition with a
+`+lat_ts` farther from the equator than the DEM, or a `+k_0` below 1, makes them longer instead, and
+slopes come out too steep.) One notice
+([`approximated.cell-scale`](loss-codes.md#approximated.cell-scale)) lists each raster and function
+with the factor at the DEM's centre latitude and says to project the DEM to a local system (a UTM
+zone) first, or to set `zFactor` to its inverse, which is right only near that latitude (with a
+`zFactor` already set, it says the factor in use may already make up for it, and only says to
+project). Aspect isn't affected, and a DEM within about 5.7° of the equator, where the difference is
+under half a percent, gets no notice.
+
 A remap range, in Raster Functions, the Function Editor and the Suitability Modeler, takes values
 from its low end up to, but not including, its high end: `[21, 22, 1]` maps class 21 to 1, and
 `[21, 21, 1]` matches nothing. The first range that matches a cell wins. One notice lists the
