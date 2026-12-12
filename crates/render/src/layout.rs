@@ -10,8 +10,8 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
     ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_INK, GRID_LABEL_PT, Grid, GridKind,
     INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
-    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign,
-    TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextFill, TextHalo,
+    TextOutline, TextVAlign, TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -1195,6 +1195,8 @@ fn draw_page(
                 line_spacing,
                 case,
                 halo,
+                outline,
+                fill,
             } => {
                 let first = layout.first_frame().and_then(frame);
                 let style =
@@ -1202,14 +1204,17 @@ fn draw_page(
                 // Its tokens filled in, then its case, then its wrap ([`drawn_text`]).
                 let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
                 let s = drawn_text(s, *case, *wrap, e.w, *size, style);
+                let look = TextLook { halo: *halo, outline: *outline, fill: *fill };
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, *size as f32, *color, *halo, style, ppp);
+                    text_block(&mut pm, r, &s, *size as f32, *color, look, style, ppp);
                 } else if let Some(area) = text_area(r, &s, *size as f32, style, ppp) {
-                    // Room for its halo, which may reach farther than the margin round its letters.
-                    let reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32) * 1.33 * ppp as f32);
+                    // Room for its halo and its outline, which may reach farther than the margin
+                    // round its letters.
+                    let halo_reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
+                    let reach = halo_reach.max(look.outline_width() / 2.0) * 1.33 * ppp as f32;
                     let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, *size as f32, *color, *halo, style, ppp * k)
+                        text_block(c, r, &s, *size as f32, *color, look, style, ppp * k)
                     });
                 }
             }

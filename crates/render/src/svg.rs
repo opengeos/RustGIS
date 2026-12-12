@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use rustgis_data::capped::Limit;
 use rustgis_map::Map;
-use rustgis_map::layout::{ElementKind, FontFamily, Layout, LineHead, PT_PER_MM, TextAlign, frame_camera};
+use rustgis_map::layout::{ElementKind, FontFamily, Layout, LineHead, PT_PER_MM, TextAlign, TextFill, frame_camera};
 
 use crate::layout::{MAX_PIXELS, PageInfo, expand, page_geometry, record_element, render_element};
 
@@ -145,6 +145,8 @@ fn elements(
                 line_spacing,
                 case,
                 halo,
+                outline,
+                fill,
             } => {
                 let first = layout.first_frame().and_then(|id| layout.element(id)).and_then(|f| match &f.kind {
                     ElementKind::MapFrame { map, center, scale, bearing, pitch, .. } => {
@@ -228,7 +230,19 @@ fn elements(
                     element(&mut s, &stroked);
                     s.push_str("</g>\n");
                 }
-                element(&mut s, &paint("fill", *color));
+                // Its outline (#3459): the text's own stroke, over its fill or alone, as a PDF writes
+                // it, its width in points as the size is.
+                let mut painted =
+                    if fill.kept() == TextFill::Solid || outline.is_none() { paint("fill", *color) } else { r#" fill="none""#.to_string() };
+                if let Some(o) = outline.map(|o| o.in_range()) {
+                    let _ = write!(
+                        painted,
+                        r#"{} stroke-width="{}" stroke-linejoin="round""#,
+                        paint("stroke", o.color),
+                        num(o.width * 1.33 / PT_PER_MM)
+                    );
+                }
+                element(&mut s, &painted);
             }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 let rx = radius.clamp(0.0, w.min(h) / 2.0);

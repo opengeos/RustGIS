@@ -22,6 +22,7 @@ mod multi_grid;
 mod scale_bar_labels;
 mod statistic_passes;
 mod text_halo;
+mod text_outline;
 
 thread_local! {
     /// How often [`LegendRow::symbol_side`] measured a row on this thread, and

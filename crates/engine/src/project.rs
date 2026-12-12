@@ -128,6 +128,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-scale-bar-halo",
     "layout-north-arrow-halo",
     "layout-text-halo",
+    "layout-text-outline",
     "layout-legend-halo",
     "layout-scale-bar-division-value",
     "layout-element-rotation",
@@ -3241,7 +3242,7 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(
