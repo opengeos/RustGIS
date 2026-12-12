@@ -1071,11 +1071,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   still spreads behind letters without a fill, so their inside shows the halo's colour, not the
   map: turn the halo off to see through them. From a
   command, `"outline": {"color": "#1B1815", "width": 0.6}` (either key kept when left out, `null`
-  for none) and `"fill": "solid"` or `"none"`. PDF keeps the outline as the text's own stroke, so it
-  stays text that can be searched and copied, and SVG as the `<text>`'s stroke; in a PDF set in
-  outlines, it is a path drawn over the letters, and letters without a fill are only that path. A
-  see-through outline over filled letters is a path drawn over them in either PDF, so it shows the
-  fill under it as the picture does; the letters stay text. A
+  for none) and `"fill": "solid"` or `"none"`. In a PDF, an outline over filled letters is a path
+  drawn over them, as the picture draws it, and the letters stay text that can be searched and copied; letters without a fill keep the outline as
+  the text's own stroke, so they stay text too. In a PDF set in outlines, letters without a fill are
+  only that path. SVG keeps the outline as the `<text>`'s stroke. A
   project with an outlined or unfilled text needs this release or a later one to open.
   **Vertical alignment** puts a text's block of lines at the **Top** of its box (the default, as
   texts always were), in its **Middle**, or at its **Bottom**, its last line on the box's lower

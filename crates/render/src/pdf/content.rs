@@ -275,15 +275,15 @@ impl Writer<'_, '_> {
             }
             return;
         }
-        // An outline (#3459): in an embedded face, the text's own stroke (rendering mode 2, or 1
-        // without its fill), so it stays text; in outlines, its glyphs' outlines stroked over the
-        // text, or alone without its fill. A translucent outline over a fill is stroked apart over
-        // the text in an embedded face too: mode 2 paints the fill and the stroke as one knockout
-        // group, so the stroke's inner half would show the page through it, not the fill as a
-        // PNG composites it.
+        // An outline (#3459): over filled letters, their glyphs' outlines stroked as a path over the
+        // text, which stays text, as a PNG strokes the whole line after filling it. (Mode 2 would
+        // fill and stroke each glyph in turn, so a letter's fill could cover the outline of the one
+        // before, and paints the two as a knockout group, so a translucent outline's inner half
+        // would show the page, not the fill.) Without a fill, in an embedded face, the text's own
+        // stroke (mode 1), so it stays text; in outlines, the path alone.
         let outline = run.drawn_outline();
         if let Some(o) = outline
-            && (!self.fonts.is_real(run.font) || (o.fill && o.color.alpha() < 1.0))
+            && (!self.fonts.is_real(run.font) || o.fill)
         {
             let Some(path) = run.outline() else { return };
             if o.fill {
@@ -304,8 +304,8 @@ impl Writer<'_, '_> {
         }
         match outline {
             Some(o) => {
-                // Each paint at its own alpha: the fill's (none without it) and the outline's.
-                self.alphas(out, st, if o.fill { run.color.alpha() } else { 1.0 }, o.color.alpha());
+                // Letters without a fill: only the outline's alpha.
+                self.alphas(out, st, 1.0, o.color.alpha());
                 let t = run.transform;
                 let scale = (t.sx * t.sy - t.kx * t.ky).abs().sqrt();
                 set_color(out, &mut st.stroke, o.color, "RG");
@@ -332,7 +332,7 @@ impl Writer<'_, '_> {
         // (A halo's copy is never outlined: it is drawn apart, under the text.)
         let mode: Option<&[u8]> = match (halo, outline) {
             (Some(_), _) => Some(b"2 Tr\n"),
-            (None, Some(o)) => Some(if o.fill { b"2 Tr\n" } else { b"1 Tr\n" }),
+            (None, Some(_)) => Some(b"1 Tr\n"),
             (None, None) => None,
         };
         if let Some(mode) = mode {

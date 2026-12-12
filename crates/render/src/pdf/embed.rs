@@ -406,9 +406,9 @@ mod tests {
         assert!(artifact.starts_with("BT\n") && !artifact.contains(" Tr\n"), "{artifact}");
     }
 
-    /// An outline (#3459) is the text's own stroke: in an embedded face, rendering mode 2 over its
-    /// fill or 1 without it, in the outline's colour and alpha, as wide as the run's scale makes
-    /// it, and not an artifact; in outlines, a path stroked over the letters, or alone.
+    /// An outline (#3459) without a fill is the text's own stroke in an embedded face (rendering
+    /// mode 1), in the outline's colour and alpha, as wide as the run's scale makes it, and not an
+    /// artifact; over a fill, or in outlines, a path stroked over the letters, or alone.
     #[test]
     fn an_outline_is_the_texts_own_stroke() {
         let font = face(|_| ());
@@ -429,28 +429,25 @@ mod tests {
         };
         let streams =
             |pdf: &[u8]| objects(pdf).into_iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).collect::<Vec<_>>().join("\n");
-        for (fill, a, mode) in [(true, 255, "2 Tr\n"), (false, 128, "1 Tr\n")] {
-            let (pdf, outlined) = write_with(&[page(fill, a)], "Outline", Options { text: Text::Fonts, ..Options::default() });
-            assert!(outlined.is_empty());
-            let content = streams(&pdf);
-            let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
-            assert!(text.starts_with(mode) && text.ends_with("] TJ\n0 Tr\n"), "{text}");
-            // Red, rounded, its 1.5 pixels doubled by the run's scale; the text itself, once.
-            assert!(
-                content.contains("1 0 0 RG") && content.contains("3 w") && content.contains("1 J") && content.contains("1 j"),
-                "{content}"
-            );
-            assert!(!content.contains("/Artifact") && content.matches("BT\n").count() == 1, "{content}");
-            if a == 128 {
-                let whole = String::from_utf8_lossy(&pdf);
-                assert!(whole.contains("/ca 1 /CA 0.501961"), "the outline's alpha alone: {whole}");
-            }
+        // Without a fill: the text's own stroke, mode 1.
+        let (pdf, outlined) = write_with(&[page(false, 128)], "Outline", Options { text: Text::Fonts, ..Options::default() });
+        assert!(outlined.is_empty());
+        let content = streams(&pdf);
+        let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
+        assert!(text.starts_with("1 Tr\n") && text.ends_with("] TJ\n0 Tr\n"), "{text}");
+        // Red, rounded, its 1.5 pixels doubled by the run's scale; the text itself, once.
+        assert!(content.contains("1 0 0 RG") && content.contains("3 w") && content.contains("1 J") && content.contains("1 j"), "{content}");
+        assert!(!content.contains("/Artifact") && content.matches("BT\n").count() == 1, "{content}");
+        let whole = String::from_utf8_lossy(&pdf);
+        assert!(whole.contains("/ca 1 /CA 0.501961"), "the outline's alpha alone: {whole}");
+        // Over a fill, opaque or not: the letters filled as text, once, and the outline a path
+        // stroked over the whole run, as a PNG draws it (mode 2 would stroke each glyph before
+        // filling the next, and knock the fill out under a translucent outline).
+        for a in [255, 128] {
+            let over = streams(&write_with(&[page(true, a)], "Outline", Options { text: Text::Fonts, ..Options::default() }).0);
+            assert!(!over.contains(" Tr\n") && over.matches("BT\n").count() == 1 && over.contains("\nS\n"), "{over}");
+            assert!(!over.contains("/Artifact"), "{over}");
         }
-        // A translucent outline over a fill: the letters filled as text, once, and the outline a
-        // path stroked over them, as a PNG composites it (mode 2 would knock the fill out under it).
-        let over = streams(&write_with(&[page(true, 128)], "Outline", Options { text: Text::Fonts, ..Options::default() }).0);
-        assert!(!over.contains(" Tr\n") && over.matches("BT\n").count() == 1 && over.contains("\nS\n"), "{over}");
-        assert!(!over.contains("/Artifact"), "{over}");
         // In outlines: a stroked path, over the letters set as text, or alone.
         let filled = streams(&write_with(&[page(true, 128)], "Outline", Options { text: Text::Outlines, ..Options::default() }).0);
         assert!(!filled.contains(" Tr\n") && filled.matches("BT\n").count() == 1 && filled.contains("\nS\n"), "{filled}");
