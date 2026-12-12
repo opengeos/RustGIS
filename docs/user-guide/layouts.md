@@ -667,10 +667,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layers change it follows them. A legend that can't fit even at 4 points or in the most columns
     its box takes says so, naming what it tried; one that fits says nothing.
   - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
-    not bold, at the rows' text size and in the legend's ink; without a title it is the first
+    not bold, at 17/18 of `"textSize"` (8.5 points at the default 9, the class labels' usual size;
+    `"labelSizeFactor"` doesn't change it) and in the legend's ink; without a title it is the first
     line. The rows start under it, so a box holds one row less, which the fit and its warnings
-    count; a fit shrinks the rows, not the subtitle. A line wider than the box
-    runs past it. `""` takes it away.
+    count; a fit shrinks the rows, not the subtitle. A line wider than the box runs past it. `""` takes it away.
   - **Sizes** (`"sizes"`, picked in the Format pane or set with a command): how the legend draws the rows that show a point
     layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
     after its classes. `"rows"`, the default, gives each its own row. `"nested"` draws a layer's
@@ -720,10 +720,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     opened by an older RustGIS.
   - **Their sizes** (`"titleSizeFactor"`, `"layerNameSizeFactor"` and `"labelSizeFactor"`, 0.5 to 3;
     the percent in those rows, 50 to 300, or set with a command): how many times its usual size
-    each of the three is drawn at, on top of the legend's `"textSize"`, which a **Fit** still picks
-    for all of them together. A larger level's rows, and the room its title takes, grow with it; a
-    smaller one's keep their height. `null`, or 1, gives a level its usual size. A project with a
-    size set can't be opened by an older RustGIS.
+    each of the three is drawn at, on top of the legend's `"textSize"`. Usually the title is 4/3
+    of `"textSize"`, layer names are at it, and class labels are 17/18 of it, so a
+    `"labelSizeFactor"` of 18/17 (about 1.06) draws class labels at the text size itself. A
+    **Fit** still picks `"textSize"` for all of them together. A larger level's rows, and the room
+    its title takes, grow with it; a smaller one's keep their height. `null`, or 1, gives a level
+    its usual size. A project with a size set can't be opened by an older RustGIS.
   - **Font** (`"font"` and `"fallback"`, sans-serif by default; **Font** and **Fallback** in the
     Format pane): the family of all its texts, the title, subtitle, layer names, class labels and
     counts, chosen as a text's is (`"font":"serif"`, or a family's name, kept and drawn in its
@@ -789,7 +791,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     changes later, the legend lists that class again. A project or layout file with such a legend lists it in its
     `requires`.
   - **Text size** (`"textSize"`, 4 to 100 points, 9 by default; a size outside that range is
-    refused): the size of its layers' names and classes' labels. Its title, rows, indents and the
+    refused): the size of its layers' names. Its class labels and subtitle are drawn at 17/18 of
+    it (8.5 points at the default 9). Its title, rows, indents and the
     gap between columns follow in proportion, and so do a web layer's legend pictures and the length
     and height of line and polygon swatches, whose lines keep the width the map draws them at (a
     swatch's line or outline that reaches past its row is cut at the row's top and bottom, so it
@@ -1206,7 +1209,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   in a last **Other bar**, its statistic over their features (their sum when not grouped), last
   whatever the order. A negative value is drawn the other way from a line at zero. Features
   with no number in the field are left out, and the chart says how many; a count counts them,
-  since it reads no number. From a command:
+  since it reads no number. A group or stack field with more distinct values than this computer can
+  tally (an id of its own on every feature, on a large layer) is not charted: the chart draws as a
+  placeholder and says to group by a field with fewer values, or filter first. From a command:
   `layout.update={"element":6,"group":"region","statistic":"mean","order":"category","bars":8,"other":true}`,
   and `"group":""` for a bar per feature again; `layout.addElement` takes them too.
 - **Chart look**: **Orientation** draws bars running across (the default) or **Vertical**

@@ -858,7 +858,14 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       tools' outputs are refused.
 - **Thumbnails** for the project and for each map, from the view or an image.
 - **Animation**: add keyframes (views), play them, and export the moves as a zip of PNG frames
-  on desktop.
+  on desktop. Each frame is 640 × 400 pixels; `animation.export`'s `width` (64 to 1920) and
+  `height` (64 to 1080) each change one side, the other keeping its default. A frame shows the map
+  view at its current size, at each keyframe's centre and scale, fitted into the frame as an
+  exported map is: a frame of another shape shows more ground on both sides of one axis, and a
+  frame smaller than the view is drawn at a smaller scale, which layer and label scale ranges
+  follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
+  view already zoomed out near the farthest shows only the middle of the view, cut on one side
+  or both, which the export says, and a frame larger than a view at the closest zoom shows more ground round it.
 - **Time Slider** (View › Time) shows data through time, in a timeline docked under the map.
 
     <figure markdown="span">
@@ -905,11 +912,12 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   **Chart this layer…** on a layer's card makes a bar chart of that layer: a bar per value of a
   field, counting its features or taking the sum, mean, minimum or maximum of a numeric field,
   over the **Whole layer** or only the features **In view**. A chart shows up to ten bars, the
-  largest first; with more values than that, the tenth is one **Other** bar for the rest. A chart
-  belongs to its map: it stays in the pane's Charts section while that map moves, hides while
-  another map is shown, and goes when its own close button removes it or another project opens;
-  **Edit chart** changes one. They aren't saved with the project (`info.chart` reads one
-  chart's bars).
+  largest first; with more values than that, the tenth is one **Other** bar for the rest. A field
+  with more distinct values than this computer can tally is refused: group by a field with fewer
+  values, or filter first. A chart belongs to its map: it stays in the pane's Charts section while
+  that map moves, hides while another map is shown, and goes when its own close button removes it
+  or another project opens; **Edit chart** changes one. They aren't saved with the project
+  (`info.chart` reads one chart's bars).
 - **Offline**: Download Map takes the data in view into an offline area; open it to edit, then
   Sync sends changed, new and deleted features back and refreshes it. A feature changed in the
   map since the last sync and also edited or deleted offline takes the offline version, with a
