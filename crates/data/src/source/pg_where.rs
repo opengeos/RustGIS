@@ -121,7 +121,7 @@ pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>]) -> Option<(Wher
     let mut any = false;
     for t in terms {
         let mut term = Where::default();
-        if !cond(t, columns, &mut term) {
+        if !cond(t, columns, &mut term) || w.params.len() + term.params.len() > MAX_PARAMS {
             all = false;
             continue;
         }
@@ -229,6 +229,10 @@ fn symbol(op: Op) -> &'static str {
     }
 }
 
+/// The most values a condition binds: a statement takes at most 65,535 parameters, and a read
+/// binds its box's four besides. A term that would take it past this is applied by the layer.
+const MAX_PARAMS: usize = 10_000;
+
 /// The largest whole number a float holds exactly along with every smaller one: 2^53.
 const EXACT_FLOAT_INT: i64 = 1 << 53;
 
@@ -302,7 +306,9 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
             if i > 0 {
                 w.push(" OR ");
             }
-            compare(Some(c), Op::Eq, v, w);
+            if !compare(Some(c), Op::Eq, v, w) {
+                return false;
+            }
         }
         w.push(if negate { "))" } else { ")" });
         return true;
@@ -442,6 +448,14 @@ mod tests {
         ] {
             assert_eq!(sql(text), None, "{text}");
         }
+        // A list past the parameters a statement can bind stays local, the terms before it sent.
+        // Built directly: the parser's length limit refuses one this long as text.
+        let list = |n: usize| Expr::In { field: 0, values: (0..n as i64).map(Value::Int).collect(), negate: false };
+        let sent = |e: &Expr| translate(e, &cols()).map(|(w, all)| (w.sql(5), w.params, all));
+        assert_eq!(sent(&list(MAX_PARAMS + 1)), None);
+        let first = crate::query::parse("week = 1", &ds()).unwrap();
+        assert_eq!(sent(&Expr::And(vec![first, list(MAX_PARAMS + 1)])), Some(("(\"week\" = $5::int8)".into(), vec![Param::Int(1)], false)));
+        assert_eq!(sent(&list(MAX_PARAMS)).map(|(_, p, all)| (p.len(), all)), Some((MAX_PARAMS, true)));
         // The terms that translate are sent; the rest of the query stays to be applied.
         assert_eq!(sql("week = 49 AND upper(site) = 'A'"), Some(("(\"week\" = $5::int8)".into(), vec![Param::Int(49)], false)));
         assert_eq!(

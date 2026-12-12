@@ -2136,21 +2136,22 @@ impl SourceLayer {
         self.handle.is_some()
     }
 
-    /// When `query` (on a layer of `fields`) can filter only a sample of a view, the source's
-    /// feature count (`None` when it doesn't say), the most a view reads, and whether the source
-    /// applies part of the query as it reads. That is when the view isn't walked with it (GeoJSON
-    /// or LiDAR read in place, a file by its web address, a database that can't apply all of it,
-    /// or a query using a row number), and the source holds more features than a view reads,
-    /// doesn't say how many, or the view read now is already a sample (of more bytes than a view
-    /// holds). `None` until open.
-    pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize, bool)> {
+    /// When a crowded view with `query` (on a layer of `fields`) can leave matches out, the
+    /// source's feature count (`None` when it doesn't say), the most a view reads, and how much of
+    /// the query the source applies as it reads ([`FeatureSource::narrowed`]: `Some(true)` all of
+    /// it, so a view is a sample of the matches; `Some(false)` part; `None` none). That is when the
+    /// view isn't walked with it (GeoJSON or LiDAR read in place, a file by its web address, a
+    /// database, or a query using a row number), and the source holds more features than a view
+    /// reads, doesn't say how many, or the view read now is already a sample (of more bytes than a
+    /// view holds). `None` until open.
+    pub fn query_sample(&self, query: &str, fields: &[rustgis_data::Field]) -> Option<(Option<u64>, usize, Option<bool>)> {
         let h = self.handle.as_ref()?;
         let most = self.view_limit();
         let count = h.info().count;
         let query = Query { text: query.to_string(), fields: fields.to_vec(), env: Default::default() };
         let crowded = count.is_none_or(|c| c > most as u64) || self.sampled().is_some();
         let narrows = window::narrows(h.as_ref(), &query);
-        (window::walked(h.as_ref(), &query).is_none() && narrows != Some(true) && crowded).then_some((count, most, narrows.is_some()))
+        (window::walked(h.as_ref(), &query).is_none() && crowded).then_some((count, most, narrows))
     }
 
     pub fn info(&self) -> Option<&SourceInfo> {

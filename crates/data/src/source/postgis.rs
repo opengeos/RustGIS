@@ -1994,8 +1994,8 @@ mod tests {
                 let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}", self.1)));
             }
         }
-        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
         let _dropped = Dropped(&writer, &name);
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
         let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
         let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
         let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));

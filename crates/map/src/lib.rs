@@ -6081,8 +6081,8 @@ mod tests {
     }
 
     /// What `layer.definitionQuery` says of a crowded view follows how much of the query its source
-    /// applies: nothing when all of it (a sample of the matches), that it applies part when some,
-    /// and that the query filters a sample of every row when none.
+    /// applies: all of it (a view a sample of the matches), part, or none (the query filters a
+    /// sample of every row). Each can leave matches out of a view.
     #[test]
     fn a_crowded_views_query_notice_follows_what_its_source_applies() {
         let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
@@ -6090,11 +6090,11 @@ mod tests {
             ds.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.0))), vec![Value::Int(i64::from(i % 4))]);
         }
         let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
-        for (applies, said) in [(Some(true), None), (Some(false), Some((Some(400), 50, true))), (None, Some((Some(400), 50, false)))] {
+        for applies in [Some(true), Some(false), None] {
             let handle = rustgis_data::source::open_shared("weeks.fgb", bytes.clone(), None).unwrap();
             let mut src = source::SourceLayer::from_bytes("weeks.fgb", bytes.clone(), None, Box::new(Applies(handle, applies)));
             src.limit = 50;
-            assert_eq!(src.query_sample("week = 1", &ds.fields), said, "{applies:?}");
+            assert_eq!(src.query_sample("week = 1", &ds.fields), Some((Some(400), 50, applies)), "{applies:?}");
         }
     }
 
