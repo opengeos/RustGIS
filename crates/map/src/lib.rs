@@ -2373,17 +2373,17 @@ impl Layer {
 
     /// Applies the definition query in the supplied drawing context.
     pub fn query_rows_with(&self, dataset: &Dataset, env: &rustgis_data::query::Env) -> Option<Vec<bool>> {
-        let query = rustgis_data::rows::Query::compile(self.definition_query.as_deref(), dataset).ok()?;
-        if !query.is_filtered() {
-            return None;
-        }
         // The view of a source that applied the whole query exactly holds only its matches: not
-        // evaluated again on each row, as that runs on the frame (a series page's query is, as the
-        // page drawn may not be the one read).
+        // evaluated again on each row, nor compiled again on each frame (a series page's query is,
+        // as the page drawn may not be the one read).
         if let Some(source) = self.source.as_ref().filter(|_| std::ptr::eq(dataset, &self.dataset))
             && let Some(text) = self.definition_query.as_deref().filter(|q| !rustgis_data::query::reads_series_page(q))
             && source.read_exactly(&dataset.features, text, &dataset.fields)
         {
+            return None;
+        }
+        let query = rustgis_data::rows::Query::compile(self.definition_query.as_deref(), dataset).ok()?;
+        if !query.is_filtered() {
             return None;
         }
         // A different dataset passed in by a whole-layer consumer has its own dense order.
