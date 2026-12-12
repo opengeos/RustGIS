@@ -1110,7 +1110,7 @@ fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let (mut m, _) = town();
     let v = view();
     let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
-    // Past the limit set below as far as 20,000 lines were past ten times it.
+    // 2,000 lines against a limit of 5,000 (set below): the proportion 20,000 lines had to 50,000.
     for i in 0..2_000 {
         let (x0, y0) = ((i % 200) as f32 * 4.0 - 50.0, (i / 200) as f32 * 6.0 - 50.0);
         let part: Vec<Coord> = (0..50).map(|k| at(&v, (x0 + k as f32 * 20.0, y0 + (k % 3) as f32 * 5.0))).collect();

@@ -40323,8 +40323,8 @@ fn a_model_trained_within_the_work_limit_says_so() {
     let r = s.run("dl.train", &small).unwrap();
     assert!(r.get("limited").is_none(), "{r}");
     assert_eq!(limited(&s, mark, "small"), 0);
-    // The largest network for every epoch passes the work limit: fewer epochs, said. (A lower
-    // limit than the real one, which takes seconds of work to reach.)
+    // The largest network for every epoch passes the work limit: fewer samples and epochs, said.
+    // (A lower limit than the real one, which takes seconds of work to reach.)
     let limit = rustgis_analysis::neural::WorkLimit::at(2e7);
     let big = json!({"layer": "scene", "training": "training", "classField": "class", "bands": [1, 2], "epochs": 500,
         "hidden": [256, 256, 256, 256], "model": "big"});
@@ -40344,6 +40344,19 @@ fn a_model_trained_within_the_work_limit_says_so() {
         .unwrap();
     assert!(r["limited"].as_str().is_some(), "{r}");
     assert_eq!(limited(&s, mark, "big2"), 1);
+    drop(limit);
+    // Every sample fits and only epochs are cut: said too. A small network's epoch takes 3 × its
+    // 42 weights and biases a sample, so 1,000 a sample is a few epochs of the 500 asked.
+    let total: usize =
+        said.split(" of ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{said}"));
+    let limit = rustgis_analysis::neural::WorkLimit::at(total as f64 * 1_000.0);
+    let mark = s.notice_mark();
+    let r = s
+        .run("dl.train", &json!({"layer": "scene", "training": "training", "classField": "class", "bands": [1, 2], "epochs": 500, "hidden": [8], "model": "few"}))
+        .unwrap();
+    let few = r["limited"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(few.contains(&format!("on {total} of {total} training samples")) && few.contains("of 500 epochs"), "{few}");
+    assert_eq!(limited(&s, mark, "few"), 1);
     drop(limit);
     // More epochs than a training runs are refused, not cut without a word.
     for epochs in [json!(0), json!(501), json!(5000), json!(2.5), json!("2.5"), json!("500 epochs")] {

@@ -13393,9 +13393,9 @@ mod tests {
     /// cross, the vertex sits inside both circles by up to their chord's sag (0.5% with `geo`'s
     /// 0.2 rad steps), as anywhere between a planar buffer's vertices.
     fn all_at(polys: &[Vec<Vec<Coord>>], line: &[Coord], km: f64) {
-        // A cap closed along a pole has corners on the pole, which aren't on the buffer's edge.
-        // Sampled every 500 m along it.
+        // Sampled every 500 m along the line.
         let samples = samples_every(line, 500.0);
+        // A cap closed along a pole has corners on the pole, which aren't on the buffer's edge.
         for c in polys.iter().flatten().flatten().filter(|c| c.y.abs() < 90.0) {
             let d = km_to_every(*c, &samples);
             assert!(d < km * 1.002 && d > km * 0.994, "{c:?} is {d:.2} km away, not {km} km");
