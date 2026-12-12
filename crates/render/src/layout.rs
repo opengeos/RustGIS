@@ -1054,7 +1054,11 @@ fn draw_page(
                                 img.width().max(img.height())
                             )
                         } else {
-                            "256 to 700 pixels on its longer side, not as vectors: a large arrow in a high-resolution print is softer than the built-in one".to_string()
+                            format!(
+                                "{} to {} pixels on its longer side, not as vectors: a large arrow in a high-resolution print is softer than the built-in one",
+                                crate::picture::SVG_SIDE as u32,
+                                crate::picture::MARKER_SIDE
+                            )
                         };
                         crate::approximations::note_loss(
                             format!("\0north svg as a picture {}\0{}\0{enlarged}", e.id, layout.name),

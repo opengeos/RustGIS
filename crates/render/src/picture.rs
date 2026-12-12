@@ -29,7 +29,7 @@ const CACHE: usize = 32;
 const CACHE_BYTES: usize = 256 << 20;
 /// Picture markers are drawn from at most this many pixels per side: an 80 pt marker printed at
 /// 600 dpi.
-const MARKER_SIDE: u32 = 700;
+pub(crate) const MARKER_SIDE: u32 = 700;
 /// The most pixels a picture marker's image may declare (2048 × 2048, by area, so a long strip
 /// passes): past it, it isn't decoded and is drawn as a circle. What a marker costs to check and
 /// draw is its pixels (decoding and scaling one takes some 19 ns a pixel), not its bytes: a PNG of
@@ -65,7 +65,7 @@ const MARKER_CHARGE: u64 = 64 * 64;
 /// An SVG is drawn with at least this many pixels on its longer side (more where it says so, up
 /// to [`MARKER_SIDE`]): it scales without loss, and an icon saying 16 px would blur at a 40 pt
 /// marker.
-const SVG_SIDE: f32 = 256.0;
+pub(crate) const SVG_SIDE: f32 = 256.0;
 /// What reading an SVG is charged a byte, in [`svg::work`]'s units, before it is read (measured:
 /// some 34 ns a byte), so SVGs read and refused still spend the run's budget.
 const SVG_READ: u64 = 3;

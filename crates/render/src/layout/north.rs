@@ -203,6 +203,14 @@ mod svg_tests {
         assert_eq!(crate::picture::north_svg_takes_colours("not an image"), P::ALL);
     }
 
+    /// The sizes the loss text and the guide give for an arrow's SVG picture are the ones it is drawn at.
+    #[test]
+    fn the_loss_text_names_the_sizes_the_picture_is_drawn_at() {
+        let range = format!("{} to {} pixels", crate::picture::SVG_SIDE as u32, crate::picture::MARKER_SIDE);
+        let meaning = rustgis_data::loss::LossCode::ApproximatedNorthSvg.spec().meaning;
+        assert!(meaning.contains(&range), "{meaning}");
+    }
+
     /// An arrow's box that no turn of it can bring onto the page is left out, and one near the page's edge is not.
     #[test]
     fn an_arrow_may_show_when_some_turn_of_it_reaches_the_page() {
