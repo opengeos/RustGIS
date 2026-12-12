@@ -142,8 +142,8 @@ fn cmp_names(a: &str, b: &str) -> std::cmp::Ordering {
 /// normal (a family that has Arial and Arial Narrow draws Arial, #4211), the nearest weight to
 /// 400, or 700 for bold, among those of the right slope, else among the upright ones.
 pub fn pick(family: &Family, bold: bool, italic: bool) -> Option<(&InstalledFace, bool)> {
-    // The width first, as CSS matches font-stretch before style and weight: the nearest to normal,
-    // and at a tie the narrower.
+    // The width first, as CSS settles font-stretch before style and weight. Here the width nearest
+    // to normal wins, and at a tie the narrower; CSS would try every narrower width first.
     let width = family.faces.iter().map(|f| f.width).min_by_key(|w| (w.abs_diff(NORMAL_WIDTH), *w > NORMAL_WIDTH))?;
     let target: i32 = if bold { 700 } else { 400 };
     let best = |slope: bool| {
@@ -300,9 +300,9 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, seen: &mut HashSet<Pat
 }
 
 /// What indexing reads of a face: its family names (the typographic one first), weight, slope,
-/// width class, and whether it is a serif: its `OS/2` `sFamilyClass` is one of the serif classes (oldstyle,
-/// transitional, modern, Clarendon, slab or freeform serifs), or, unclassed, its name says
-/// "Serif" without "Sans".
+/// width class, and whether it is a serif: its `OS/2` `sFamilyClass` is one of the serif classes
+/// (oldstyle, transitional, modern, Clarendon, slab or freeform serifs), or, unclassed, its name
+/// says "Serif" without "Sans".
 #[derive(Debug, PartialEq, Eq)]
 struct FaceInfo {
     names: Vec<String>,
@@ -492,7 +492,8 @@ mod tests {
         for i in 0..usize::from(u16_at(&font, name + 2).unwrap()) {
             let rec = name + 6 + i * 12;
             if u16_at(&font, rec + 6) == Some(1) {
-                let units = (legacy * 2) as u16;
+                // UTF-16 on the Unicode and Windows platforms, one byte a character on the Mac.
+                let units = if u16_at(&font, rec) == Some(1) { legacy } else { legacy * 2 } as u16;
                 font[rec + 8..rec + 10].copy_from_slice(&units.to_be_bytes());
             }
         }
