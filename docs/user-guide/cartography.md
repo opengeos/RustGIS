@@ -1391,7 +1391,8 @@ it. Shift+Enter starts a new line, and Enter ends the text. Dynamic Text is a me
 update as the map changes (map name, scale, date, time, coordinate system, number of layers, map
 centre; the date and time are the computer's, in its time zone): pick one, then click the map,
 and the text starts with its token (`{map}`, `{scale}`, `{date}`, `{time}`, `{crs}`, `{layers}`
-or `{center}`); the pane's **Insert Dynamic Text** menu adds more. Picture: drag a rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
+or `{center}`); the pane's **Insert Dynamic Text** menu adds more. Picture: drag a
+rectangle, then pick a PNG or JPEG image to stretch over it. Tools return
 to Explore after each graphic unless Keep Tool is on. Each graphic keeps its own fill, outline,
 width, text size, bold, italic, alignment and letter spacing in the layer's attributes, so you can
 edit them in the attribute table or with `graphics.style`. To change a text later, click anywhere
