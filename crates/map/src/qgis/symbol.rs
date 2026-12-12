@@ -76,6 +76,16 @@ pub(super) fn turns_by_field(sym: Node) -> bool {
 /// they are in map units. `turned`: the layer's markers turn by a field, so a marker symbol that
 /// doesn't is drawn as a mark that keeps still. `levels`: the renderer draws in symbol levels, so
 /// a marker layer's pass is its mark's level (QGIS ignores passes otherwise).
+/// [`read`] for a symbol that isn't a layer's (an annotation's, a layout item's): the shadows and
+/// glows of its layers' draw effects, which RustGIS draws only for a layer, are noted.
+pub(super) fn read_alone(sym: Node, layer: &str, report: &mut Report) -> Converted {
+    let c = read(sym, None, false, false, layer, report);
+    if !c.effects.is_empty() {
+        report.skipped(layer, "drop shadows and outer glows of annotations' and layout items' symbols");
+    }
+    c
+}
+
 pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
     // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
     // line's) is see-through.

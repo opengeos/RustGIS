@@ -855,7 +855,7 @@ fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
     assert!(texts(&report).iter().any(|t| t == "draw effects RustGIS hasn't: inner glows"), "{:?}", texts(&report));
 
     // The renderer's own, drawn with its source as QGIS's dialog makes it, is the layer's as it
-    // is; a symbol layer's besides it is left out, said.
+    // is; a symbol layer's glow, which the renderer hasn't, is the layer's glow.
     let stack = |inner: &str| {
         format!(
             r#"<effect enabled="1" type="effectStack">{inner}<effect type="drawSource"><Option type="Map"><Option name="enabled" value="1"/></Option></effect></effect>"#
@@ -874,10 +874,10 @@ fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
     let sh = s.shadow.flatten().unwrap();
     assert!(near(sh.dx, 4.0 * 96.0 / 72.0) && near(sh.dy, 0.0) && sh.blur == 0.0 && sh.opacity == 0.25, "{sh:?}");
     assert_eq!(sh.color, Rgba::rgb(10, 20, 30));
-    assert_eq!(s.glow, Some(None), "the symbol layer's glow is left out");
+    assert!(s.glow.flatten().is_some(), "the symbol layer's glow, the renderer having none");
     let t = texts(&report);
-    assert!(t.iter().any(|t| t.contains("besides the layer's own")), "{t:?}");
-    assert!(!t.iter().any(|t| t.contains("no Source") || t.contains("under the whole layer")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("under the whole layer")) && !t.iter().any(|t| t.contains("besides the layer's own")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("no Source")), "{t:?}");
     // A glow coloured by a ramp takes its first colour, said.
     let mut report = Report::default();
     let s = read_style(&qml(&stack(glow), ""), "polygons", &mut report).unwrap();
@@ -900,6 +900,63 @@ fn drop_shadows_and_outer_glows_carry_over_as_the_layers() {
     assert!(heat.heat.is_some() && heat.renderer.is_none(), "{heat:?}");
     heat.apply(&mut p);
     assert_eq!((p.shadow, p.glow), (None, None));
+}
+
+/// A shadow and a glow are each the outermost one QGIS gives: a glow alone on a wrapper renderer
+/// or on the renderer leaves the shadow inside it, or a symbol layer's, the layer's (#4358
+/// review). An annotation's or a layout item's symbol says its shadow is left out.
+#[test]
+fn a_shadow_and_a_glow_are_each_taken_where_qgis_gives_one() {
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let on = r#"<Option type="Map"><Option name="enabled" value="1"/></Option>"#;
+    let stack = |inner: &str| format!(r#"<effect enabled="1" type="effectStack">{inner}<effect type="drawSource">{on}</effect></effect>"#);
+    let shadow = stack(&format!(r#"<effect type="dropShadow">{on}</effect>"#));
+    let glow = stack(&format!(r#"<effect type="outerGlow">{on}</effect>"#));
+    let symbol = |kind: &str, class: &str, fx: &str| {
+        format!(
+            r#"<symbols><symbol type="{kind}" name="0" alpha="1"><layer class="{class}" enabled="1"><Option type="Map"><Option name="color" value="1,2,3,255"/></Option>{fx}</layer></symbol></symbols>"#
+        )
+    };
+    // A point cluster renderer with a glow, round a single symbol with a shadow.
+    let inner = format!(r#"<renderer-v2 type="singleSymbol">{shadow}{}</renderer-v2>"#, symbol("marker", "SimpleMarker", ""));
+    let qml = format!(r#"<qgis version="4.4.0"><renderer-v2 type="pointCluster" tolerance="3">{glow}{inner}</renderer-v2></qgis>"#);
+    let mut report = Report::default();
+    let s = read_style(&qml, "points", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_some() && s.glow.flatten().is_some(), "{:?} {:?}", s.shadow, s.glow);
+    assert!(!texts(&report).iter().any(|t| t.contains("left out") && t.contains("glow")), "{:?}", texts(&report));
+    // The renderer's glow and a symbol layer's shadow: both, the shadow under the whole layer.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{glow}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", &shadow)
+    );
+    let mut report = Report::default();
+    let s = read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(s.shadow.flatten().is_some() && s.glow.flatten().is_some(), "{:?} {:?}", s.shadow, s.glow);
+    let t = texts(&report);
+    assert!(
+        t.iter().any(|t| t.contains("drawn under the whole layer")) && !t.iter().any(|t| t.contains("besides the layer's own")),
+        "{t:?}"
+    );
+    // The same shadow on both: the symbol layer's is left out, said.
+    let qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol">{shadow}{}</renderer-v2></qgis>"#,
+        symbol("fill", "SimpleFill", &shadow)
+    );
+    let mut report = Report::default();
+    read_style(&qml, "polygons", &mut report).unwrap();
+    assert!(texts(&report).iter().any(|t| t.contains("besides the layer's own")), "{:?}", texts(&report));
+
+    // A symbol of its own, as an annotation's or a layout item's: its shadow is said, a plain one
+    // says nothing.
+    for (fx, said) in [(shadow.as_str(), true), ("", false)] {
+        let xml = format!(
+            r#"<symbol type="fill" name="0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"/>{fx}</layer></symbol>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let mut report = Report::default();
+        symbol::read_alone(doc.root_element(), "Notes", &mut report);
+        assert_eq!(texts(&report).iter().any(|t| t.contains("drop shadows and outer glows of annotations")), said, "{:?}", texts(&report));
+    }
 }
 
 /// A raster style file with `renderer` as its renderer and `pipe` after it in the pipe.

@@ -28,8 +28,9 @@ pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report)
     read_depth(r, layer, style, report, 0);
     // A renderer read (a heat map's too) sets the layer's shadow and glow, to none where QGIS
     // draws no effect.
-    if (style.renderer.is_some() || style.heat.is_some()) && style.shadow.is_none() {
-        (style.shadow, style.glow) = (Some(None), Some(None));
+    if style.renderer.is_some() || style.heat.is_some() {
+        style.shadow.get_or_insert(None);
+        style.glow.get_or_insert(None);
     }
     // Classes switched off are kept only where they matter: in a point cluster or displacement
     // renderer, which leaves them out of its groups. Elsewhere a switched-off class draws
@@ -71,9 +72,10 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     }
     // The renderer's own effect is the layer's, drawn under all of it as QGIS draws it; a wrapper's
     // wins over the one inside it, read after.
-    let own = super::effects::read(r, reference, layer, report);
-    if let Some(fx) = own.filter(|_| style.shadow.is_none()) {
-        (style.shadow, style.glow) = (Some(fx.shadow), Some(fx.glow));
+    if let Some(fx) = super::effects::read(r, reference, layer, report)
+        && take_effects(style, fx)
+    {
+        report.approximated(layer, "a shadow or glow of the renderer inside another renderer that has its own, left out");
     }
     // The symbols the renderer names, by name.
     let symbols: BTreeMap<String, Node> = child(r, "symbols")
@@ -142,7 +144,8 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
         "heatmapRenderer" => heatmap(r, layer, style, report),
         other => report.skipped(layer, format!("its {other} renderer")),
     }
-    symbol_effects(&effects.take(), layer, style, report);
+    let effects = effects.try_borrow_mut().map(|mut all| std::mem::take(&mut *all)).unwrap_or_default();
+    symbol_effects(&effects, layer, style, report);
     // A renderer read here (not by the one inside a wrapper) says whether its markers turn.
     let wrapper = matches!(kind, "pointCluster" | "pointDisplacement" | "invertedPolygonRenderer" | "mergedFeatureRenderer");
     if style.renderer.is_some() && !wrapper {
@@ -183,17 +186,40 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     }
 }
 
+/// Gives `style` the shadow and the glow of `fx` it has none of yet (each set only while reading
+/// effects, so an outer renderer's wins); whether `fx` had one it already has.
+fn take_effects(style: &mut Style, fx: super::effects::Effects) -> bool {
+    let mut lost = false;
+    if let Some(sh) = fx.shadow {
+        match style.shadow {
+            Some(Some(_)) => lost = true,
+            _ => style.shadow = Some(Some(sh)),
+        }
+    }
+    if let Some(g) = fx.glow {
+        match style.glow {
+            Some(Some(_)) => lost = true,
+            _ => style.glow = Some(Some(g)),
+        }
+    }
+    lost
+}
+
 /// Its symbol layers' shadows and glows (`all`) as the layer's, where the renderer gave it none: the
-/// first, drawn under the whole layer rather than under each feature's symbol layer in turn, as
-/// QGIS draws it. Different ones, or ones besides the renderer's, are noted.
+/// first of each, drawn under the whole layer rather than under each feature's symbol layer in
+/// turn, as QGIS draws it. Different ones, or ones besides the renderer's, are noted.
 fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Style, report: &mut Report) {
     let Some(first) = all.first() else { return };
-    if style.shadow.is_some() {
+    let shadow = all.iter().find_map(|f| f.shadow);
+    let glow = all.iter().find_map(|f| f.glow);
+    let had = (style.shadow.flatten().is_some(), style.glow.flatten().is_some());
+    if take_effects(style, super::effects::Effects { shadow, glow }) {
         report.approximated(layer, "its symbol layers' shadows and glows besides the layer's own, left out");
-        return;
     }
-    (style.shadow, style.glow) = (Some(first.shadow), Some(first.glow));
-    report.approximated(layer, "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn");
+    if (shadow.is_some() && !had.0) || (glow.is_some() && !had.1) {
+        report
+            .approximated(layer, "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn");
+    }
     if all.iter().any(|f| f != first) {
         report.approximated(layer, "different shadows and glows in its symbol layers or classes, all drawn as the first");
     }

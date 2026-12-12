@@ -88,8 +88,9 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
     (!out.is_empty()).then_some(out)
 }
 
-/// How much wider QGIS's blur of a radius is than RustGIS's (three box passes about a third of
-/// it wide): QGIS 4.4.0's drop shadow and outer glow, measured across their edges against
+/// What QGIS's blur radius is multiplied by to give RustGIS's: RustGIS blurs a radius with three
+/// box passes, each a third of it to either side, which reaches less far than QGIS's blur of the
+/// same radius. Measured across the edges of QGIS 4.4.0's drop shadow and outer glow against
 /// RustGIS's.
 const BLUR_SCALE: f64 = 1.5;
 
@@ -102,7 +103,7 @@ const SPREAD_SCALE: f64 = 0.5;
 /// `blur_unit`, `spread_unit`; millimetres when it has none), in points.
 fn size(p: &[(String, String)], (k, unit_key): (&str, &str), or: f64, reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
     let v = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(or);
-    let unit = prop(p, unit_key).or(Some("MM"));
+    let unit = prop(p, unit_key);
     in_points(v, unit, reference, layer, report)
 }
 
