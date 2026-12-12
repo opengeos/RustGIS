@@ -588,9 +588,9 @@ for text and multiplied by 4/3 for a symbol or a line: a 3 pt marker is 4 here, 
 is 1. Styles imported from QGIS are converted already. The symbols of an ArcGIS map or feature
 service layer are not converted yet, a known gap, so for now they draw at 3/4 of the size the
 service gives them. The help of the main symbol commands (`layer.marker`, `layer.outline`,
-`layer.lineStrokes`, `layer.symbology`, `layer.sizeBy`, `layout.addElement` and
-`layout.update`) names these sizes as points of 1/96 inch; other entries say only "points", or
-give no unit.
+`layer.symbology`, `layer.sizeBy` and `layout.addElement`) names these sizes as points of 1/96
+inch, `layer.lineStrokes` does so for its widths and offsets, and `layout.update` for the widths
+of rectangles, ellipses and lines; other entries say only "points", or give no unit.
 
 ### Reference scale
 

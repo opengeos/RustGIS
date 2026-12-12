@@ -4706,8 +4706,9 @@ fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
     std::fs::create_dir_all(&dir).unwrap();
     let png = dir.join("map.png");
     s.run("share.exportMap", &json!({"path": png.display().to_string(), "width": 300, "height": 200, "dpi": 96})).unwrap();
-    let img = crate::render::decode_png(&std::fs::read(&png).unwrap()).unwrap();
+    let bytes = std::fs::read(&png);
     std::fs::remove_dir_all(&dir).ok();
+    let img = crate::render::decode_png(&bytes.unwrap()).unwrap();
     let dark = |x: u32, y: u32| img.pixel(x, y).is_some_and(|p| p.red() < 128);
     let widest = (0..img.height()).map(|y| (0..img.width()).filter(|&x| dark(x, y)).count()).max().unwrap_or(0);
     let tallest = (0..img.width()).map(|x| (0..img.height()).filter(|&y| dark(x, y)).count()).max().unwrap_or(0);
@@ -4720,7 +4721,6 @@ fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
     for (cmd, key) in [
         ("layer.marker", "size"),
         ("layer.outline", "width"),
-        ("layer.lineStrokes", "strokes"),
         ("layer.symbology", "minSize"),
         ("layer.symbology", "maxSize"),
         ("layer.sizeBy", "minSize"),
@@ -4729,6 +4729,11 @@ fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
     ] {
         let text = entry(cmd, key);
         assert!(text.contains("1/96 inch"), "{cmd} {key}: {text:?}");
+    }
+    // Inside layer.lineStrokes' strokes, its widths and offsets name it.
+    let strokes = entry("layer.lineStrokes", "strokes");
+    for named in [r#""width"?: points|null (1/96 inch;"#, r#""offset"?: points (1/96 inch;"#] {
+        assert!(strokes.contains(named), "{named} in {strokes:?}");
     }
 }
 
