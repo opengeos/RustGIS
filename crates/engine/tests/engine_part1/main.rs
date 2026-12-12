@@ -6184,6 +6184,28 @@ fn labels_take_other_positions_round_points() {
     assert!(s.map().label_lock.is_none(), "turned on: locked again");
 }
 
+/// Labels converted to annotation while they're locked (#4265): the lock taken before holds none
+/// of the annotation's labels, so it would draw none. The labels are locked again where they're
+/// placed next, the annotation's with them, and Lock stays on.
+#[test]
+fn converting_locked_labels_locks_the_annotations_labels_too() {
+    use rustgis_engine::render::View;
+    let mut s = world();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    s.run("labels.enable", &json!({"layer": cities, "on": true})).unwrap();
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    let held = |s: &Session, layer: u32| s.map().label_lock.as_ref().map(|lock| lock.iter().filter(|(k, _)| k.0 == layer).count());
+    assert!(held(&s, cities).is_some_and(|n| n > 0), "the cities' labels are locked");
+    let r = s.run("labels.convert", &json!({"layer": cities})).unwrap();
+    let annotation = r["layer"].as_u64().unwrap() as u32;
+    assert!(s.map().label_display.locked, "Lock stays on");
+    rustgis_engine::render::render(s.map_mut(), &v).unwrap();
+    assert!(held(&s, annotation).is_some_and(|n| n > 0), "the annotation's labels are locked: {:?}", held(&s, annotation));
+    assert_eq!(held(&s, cities), Some(0), "the cities' own labels are off");
+}
+
 /// A polygon label class tries its pole of inaccessibility when told to (#3268): at any position
 /// but curved, and without a guide. A refusal changes nothing, it undoes, the project keeps it, and
 /// turning it on or off locks the labels again.

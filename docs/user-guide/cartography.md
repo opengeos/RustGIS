@@ -1056,7 +1056,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   callouts included, and its angle in `ANGLE`; one curved along a guide line is drawn straight
   there), and the conversion says the scale. A label the
   view doesn't place stays at its feature's label point; a label moved by hand stays where it was
-  put. A tilted view can't be converted from unless labels are paused.
+  put. A tilted view can't be converted from unless labels are paused. With labels locked, they
+  are locked again where the map places them next, the annotation's with them, so its labels show.
   While labels are paused, and with more features and vertices in the map's vector layers than the
   free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
   one not moved by hand is at its feature's label point, with its class's offset and guide,
