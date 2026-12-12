@@ -458,10 +458,10 @@ fn until_not(h: &mut View, first: Option<web_time::Instant>) {
 }
 
 #[test]
-fn a_drawing_the_page_changed_under_is_stopped_and_nothing_of_it_is_shown() {
+fn a_drawing_the_page_was_zoomed_under_is_stopped_and_nothing_of_it_is_shown() {
     let (mut h, release, seen) = view_held(app());
     let first = started(&h);
-    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    h.state_mut().layout.zoom = 2.0;
     h.step();
     assert_eq!(started(&h), first, "no second drawing starts beside it");
     release.send(()).unwrap();
@@ -508,14 +508,15 @@ fn a_series_index_that_is_blocked_during_a_drawing_stops_it_and_clears_the_page(
 fn a_bug_in_a_stopped_drawing_is_still_said() {
     let mut app = app();
     app.layout.worker.panic = true;
-    let (mut h, release, _) = view_held(app);
+    let (mut h, release, seen) = view_held(app);
     let first = started(&h);
     h.state_mut().layout.worker.panic = false;
-    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    h.state_mut().layout.zoom = 2.0;
     h.step();
     release.send(()).unwrap();
     until_not(&mut h, first);
     settle(&mut h);
+    assert!(seen.load(Ordering::Relaxed), "the drawing was stopped");
     assert_eq!(said(&h, "failed unexpectedly"), 1);
     assert!(current(&h));
 }
@@ -535,4 +536,18 @@ fn leaving_the_layout_stops_the_drawing_under_way() {
         super::release(h.state_mut(), &ctx);
     }
     assert!(seen.load(Ordering::Relaxed), "the drawing was stopped");
+}
+
+#[test]
+fn a_revision_that_moves_alone_does_not_stop_the_drawing() {
+    // A time step or an edit every so often must not leave a slow page undrawn.
+    let (mut h, release, seen) = view_held(app());
+    let first = started(&h);
+    h.state_mut().run("layout.addElement", json!({"kind": "rectangle"})).unwrap();
+    h.step();
+    release.send(()).unwrap();
+    until_not(&mut h, first);
+    assert!(!seen.load(Ordering::Relaxed), "the drawing was not stopped");
+    settle(&mut h);
+    assert!(current(&h) && h.state().layout.texture.is_some());
 }

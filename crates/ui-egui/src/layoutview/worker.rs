@@ -354,13 +354,20 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     app.layout.worker.copy = copy.filter(|c| !flight.again && !flight.trimmed && !c.reads_in_place() && app.session.page_maps_current(c));
 }
 
+/// What a page is drawn as, without the revision: its layout, size and resolution.
+fn drawn_as(key: PageKey) -> (usize, [usize; 2], i64, i64, i64) {
+    (key.1, key.2, key.3, key.4, key.5)
+}
+
 /// Stops the drawing under way when the page it draws is no longer the one wanted: `wanted` is the
 /// layout shown ([`Layout::instance_id`]) and the key its page is now drawn for, none when no page
 /// is to be drawn (a map series whose index is blocked). A drawing of another project is out of
-/// date too. It ends at its next look at the flag; none starts before, as one drawing runs at a time.
+/// date too. A revision that moved alone (a time step, an edit) doesn't stop it: it lands as the
+/// picture before ([`land`]), so a page that changes faster than it draws still advances. It ends
+/// at its next look at the flag; none starts before, as one drawing runs at a time.
 pub(super) fn stop_stale(app: &mut RustGisApp, wanted: Option<(u64, PageKey)>) {
     if let Some(f) = &app.layout.worker.flight
-        && (f.opened != app.session.opened || wanted != Some((f.pictured, f.key)))
+        && (f.opened != app.session.opened || wanted.is_none_or(|(id, key)| (id, drawn_as(key)) != (f.pictured, drawn_as(f.key))))
     {
         f.stop.store(true, Ordering::Relaxed);
     }
