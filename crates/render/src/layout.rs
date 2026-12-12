@@ -825,6 +825,8 @@ fn draw_page(
         // Its soft shadow (#3458) just under it and its background, over what is lower, on the
         // whole page only: an element drawn alone is an SVG's picture of it, whose shadow the SVG
         // writes as a picture of its own.
+        // A shape strokes its outline for its shadow and again for itself: one line, said once.
+        let _one_line = (element.is_none() && e.shadow.is_some() && e.kind.casts_shadow()).then(crate::approximations::OneLine::start);
         if element.is_none() {
             draw_shadow(&mut pm, layout, e, k, bounds);
         }

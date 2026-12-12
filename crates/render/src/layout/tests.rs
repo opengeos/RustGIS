@@ -4206,6 +4206,35 @@ fn a_layout_dash_drawn_solid_is_said() {
     assert!(dashes(&said).is_empty(), "{said:?}");
 }
 
+/// A shadowed rectangle or ellipse strokes its outline twice, for its shadow and for itself: a
+/// dash pattern drawn solid in both is still one line in the notice, and two shapes are two
+/// (#3458).
+#[test]
+fn a_shadowed_shapes_dash_drawn_solid_is_one_line() {
+    let dash = rustgis_map::symbology::Dash::new(&[0.1, 0.1]);
+    let (fill, outline) = (Rgba::new(0, 0, 0, 0), Rgba::rgb(0, 0, 0));
+    let rect = ElementKind::Rectangle { fill, outline, width: 2.0, radius: 0.0, dash };
+    let oval = ElementKind::Ellipse { fill, outline, width: 2.0, dash };
+    let solid = |page: &Layout| {
+        let (_, said) = crate::shadows_said(|| render(page, &mut [], 96.0, &PageInfo::default()).unwrap());
+        said.notices.into_iter().filter(|n| n.contains("dashed line(s) drawn solid")).collect::<Vec<_>>()
+    };
+    let shadowed = |kinds: &[ElementKind]| {
+        let mut l = Layout::new("L", 100.0, 50.0);
+        for kind in kinds {
+            let id = l.add("Shape", (10.0, 10.0, 80.0, 30.0), kind.clone());
+            l.element_mut(id).unwrap().shadow = Some(rustgis_map::layout::Shadow::default());
+        }
+        l
+    };
+    for kind in [&rect, &oval] {
+        let said = solid(&shadowed(std::slice::from_ref(kind)));
+        assert!(said.len() == 1 && said[0].contains(": 1 dashed line(s)"), "{kind:?}: {said:?}");
+    }
+    let said = solid(&shadowed(&[rect, oval]));
+    assert!(said.len() == 1 && said[0].contains(": 2 dashed line(s)"), "{said:?}");
+}
+
 /// A dashed box round a turned text, on one page (#1763): the picture has the box's gaps and
 /// the text running down the page inside it; the recorded page (the PDF's) keeps the dashes as
 /// pieces and the text as glyphs; the SVG writes the dash array and the turn.
