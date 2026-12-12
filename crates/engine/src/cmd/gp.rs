@@ -1637,7 +1637,7 @@ pub(in crate::cmd) fn refuse_bad_saves<'p>(
             // A new file has no identity to compare yet: where the volume ignores case (the
             // macOS and Windows defaults), names that differ only in case are one file (#4368).
             let folded = fold_case(&path);
-            if written.iter().any(|earlier| fold_case(earlier) == folded) {
+            if folded.is_some() && written.iter().any(|earlier| fold_case(earlier) == folded) {
                 return Err("two parameters name files to write that differ only in letter case, which macOS and Windows take as one file; choose a different output file".into());
             }
             written.push(path);
@@ -4622,11 +4622,24 @@ pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> 
     Ok(())
 }
 
-/// `path` with its case folded, to compare names as a volume that ignores case does: upper case
-/// first, so every case of a letter meets (`Σ`, `σ` and the final `ς` alike), then lower.
+/// `path` with its case folded, to compare names as a volume that ignores case does: each letter
+/// to its upper case then that to its lower, one letter for one, as Windows' case table maps them,
+/// so every case of a letter meets (`Σ`, `σ` and the final `ς`; `ẞ` and `ß`) and nothing grows
+/// into two (`ß` stays, `ﬁ` isn't `fi`). `None` for a path that isn't Unicode: only its exact
+/// bytes name it.
 #[cfg(not(target_arch = "wasm32"))]
-fn fold_case(path: &std::path::Path) -> String {
-    path.to_string_lossy().to_uppercase().to_lowercase()
+fn fold_case(path: &std::path::Path) -> Option<String> {
+    fn one(mut cases: impl Iterator<Item = char>, c: char) -> char {
+        match (cases.next(), cases.next()) {
+            (Some(single), None) => single,
+            _ => c,
+        }
+    }
+    let folded = path.to_str()?.chars().map(|c| {
+        let upper = one(c.to_uppercase(), c);
+        one(upper.to_lowercase(), upper)
+    });
+    Some(folded.collect())
 }
 
 /// Whether `a` and `b` are one file under two paths (a hard link), by the system's file identity.
@@ -5817,6 +5830,21 @@ mod file_tests {
         let (sigma, final_sigma) = (root.join("Σ.gpkg"), root.join("ς.gpkg"));
         let error = refuse_bad_saves(&s, [sigma.as_path(), final_sigma.as_path()].into_iter(), &[]).unwrap_err();
         assert!(error.contains("differ only in letter case"), "{error}");
+        let (capital_sharp, sharp) = (root.join("ẞ.gpkg"), root.join("ß.gpkg"));
+        let error = refuse_bad_saves(&s, [capital_sharp.as_path(), sharp.as_path()].into_iter(), &[]).unwrap_err();
+        assert!(error.contains("differ only in letter case"), "{error}");
+        // A letter whose case is two letters isn't them: `ﬁ` is not `fi`, nor `ß` `ss`.
+        for (a, b) in [("ﬁle.gpkg", "file.gpkg"), ("ß.gpkg", "ss.gpkg")] {
+            let (a, b) = (root.join(a), root.join(b));
+            assert!(refuse_bad_saves(&s, [a.as_path(), b.as_path()].into_iter(), &[]).is_ok(), "{a:?} {b:?}");
+        }
+        // Names that aren't Unicode are told apart by their bytes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let (a, b) = (root.join(std::ffi::OsStr::from_bytes(b"\x80.gpkg")), root.join(std::ffi::OsStr::from_bytes(b"\x81.gpkg")));
+            assert!(refuse_bad_saves(&s, [a.as_path(), b.as_path()].into_iter(), &[]).is_ok());
+        }
         #[cfg(unix)]
         {
             let read = root.join("input.csv");
