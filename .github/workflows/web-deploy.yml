@@ -9,6 +9,25 @@ name: Deploy web.rustgis.app
 on:
   push:
     branches: [main]
+    paths:
+      - apps/rustgis-web/**
+      - crates/geom/**
+      - crates/data/**
+      - crates/map/**
+      - crates/analysis/**
+      - crates/tiles/**
+      - crates/keychain/**
+      - crates/render/**
+      - crates/plugins/**
+      - crates/geolibre/**
+      - crates/engine/**
+      - crates/assistant/**
+      - crates/ui-egui/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain*
+      - xtask/**
+      - .github/workflows/web-deploy.yml
   workflow_dispatch:
     inputs:
       ref:

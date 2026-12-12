@@ -7,37 +7,29 @@
 #
 # with the tags
 #
-#   latest, edge, sha-<commit>    every update to main
+#   latest, edge, sha-<commit>    nightly from main (when main has new commits) and manual runs
 #   <version>, <major>.<minor>    every published release (a pre-release gets only its version)
 #
-# A pull request that changes an image, or a manual run on another branch, builds and smoke-tests
-# both without publishing. The web app is WebAssembly, so its build stage runs once, on the
-# runner's platform, for both platforms; the command line is native code, so each platform is
-# built on a runner of its own and the two are then published under one multi-platform tag.
+# A pull request that changes the Docker packaging files, or a manual run on another branch, builds
+# and smoke-tests without publishing (amd64 only on pull requests; nightly and releases build both
+# amd64 and arm64). The web app is WebAssembly, so its build stage runs once, on the runner's
+# platform, for both platforms; the command line is native code, so each platform is built on a
+# runner of its own and the two are then published under one multi-platform tag.
 name: Docker images
 
 on:
-  push:
-    branches: [main]
+  schedule:
+    - cron: "15 6 * * *"
   release:
     types: [published]
-  # The images' own files and what changes how they build: the dependencies, the build tasks and
-  # the two apps. A change to the crates' code is built natively and for wasm by
-  # ci.yml already; a new build dependency of theirs arrives through Cargo.lock.
+  # Only the Docker packaging files trigger PR image builds; crates and apps are built and tested
+  # natively and for wasm by ci.yml, and main's edge/latest images are built nightly.
   pull_request:
     paths:
       - Dockerfile
       - .dockerignore
       - packaging/docker/**
       - .github/workflows/docker.yml
-      - Cargo.toml
-      - Cargo.lock
-      - .cargo/**
-      - xtask/**
-      - apps/rustgis-web/**
-      - apps/rustgis-cli/**
-      - LICENSE
-      - THIRD-PARTY-LICENSES.txt
   workflow_dispatch:
 
 permissions:
@@ -68,9 +60,37 @@ env:
     type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
 jobs:
+  changed:
+    name: New commits
+    if: github.repository == 'opengeos/RustGIS'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          last=""
+          if [ "$EVENT" = schedule ]; then
+            last="$(gh run list -R "$GITHUB_REPOSITORY" --workflow docker.yml --event schedule --status success \
+              --limit 1 --json headSha --jq '.[0].headSha // ""' || true)"
+          fi
+          if [ -n "$last" ] && [ "$last" = "$GITHUB_SHA" ]; then
+            echo "No commits since the last successful scheduled Docker build ($last)."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   web:
     name: Web app image
-    if: github.repository == 'opengeos/RustGIS'
+    needs: changed
+    if: github.repository == 'opengeos/RustGIS' && needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -158,7 +178,8 @@ jobs:
 
   cli:
     name: Command line image (${{ matrix.arch }})
-    if: github.repository == 'opengeos/RustGIS'
+    needs: changed
+    if: github.repository == 'opengeos/RustGIS' && needs.changed.outputs.run == 'true' && (github.event_name != 'pull_request' || matrix.arch == 'amd64')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:

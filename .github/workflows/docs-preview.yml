@@ -18,21 +18,27 @@ name: docs-preview
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, closed, labeled]
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - "docs/**"
+      - "overrides/**"
+      - "zensical.toml"
+      - "requirements_docs.txt"
+      - "README.md"
+      - "ROADMAP.md"
+      - "CONTRIBUTING.md"
+      - ".github/workflows/docs-preview.yml"
 
 permissions:
   contents: read
 
-# Another label's run does nothing, and gets its own group so it doesn't cancel a build.
 concurrency:
-  group: docs-preview-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'preview' && format('-{0}', github.run_id) || '' }}
+  group: docs-preview-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   build:
-    if: >-
-      github.event.action != 'closed' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'preview')
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     permissions:
       contents: read
