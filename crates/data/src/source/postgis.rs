@@ -11,7 +11,7 @@
 //! What a server sends is hostile input: geometry is decoded by [`wkb`], reads are bounded by
 //! `LIMIT`, and statements time out.
 
-use super::client_pool::Pool;
+use super::client_pool::{Lease, Pool};
 use super::edits::{Conflict, Edits, Saved};
 use super::{Batch, Family, FeatureSource, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
 use crate::raster::Crs;
@@ -244,41 +244,42 @@ impl Conn {
     /// restart, an idle timeout) shows only when it is used, so `f` runs once more on a new one.
     /// `f` runs on one client of the pool, taken for it alone.
     fn with<T>(&self, mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let mut lease = self.clients.take(|| self.reconnect_client())?;
-        let guard = &mut lease.client;
+        let mut lease = self.lease()?;
         for attempt in 0..2 {
-            if self.unusable(guard.as_ref()) {
-                *guard = None;
-                *guard = Some(self.reconnect_client()?);
-            }
-            let client = &mut guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
+            let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
             let r = f(client);
-            if !client.is_closed() {
+            if !client.is_closed() || attempt == 1 || r.is_ok() {
                 return r.map_err(|e| redacted(&self.config, err(e)));
             }
-            *guard = None;
-            if attempt == 1 || r.is_ok() {
-                return r.map_err(|e| redacted(&self.config, err(e)));
-            }
+            // The closed client isn't given back; the next is taken like any other.
+            drop(lease);
+            lease = self.lease()?;
         }
         Err(DataError::Format("not connected".into()))
+    }
+
+    /// Takes a client that can be used from the pool: one closed, or unencrypted on a connection
+    /// since encrypted, is let go and another taken, so a refused connect waits for a busy client
+    /// as any other read does. It ends: the clients let go are the idle ones there were, and a new
+    /// one is stale only when another made the connection encrypted, which happens once.
+    fn lease(&self) -> Result<Lease<'_, PgClient>> {
+        loop {
+            let mut lease = self.clients.take(|| self.reconnect_client())?;
+            if !self.unusable(lease.client.as_ref()) {
+                return Ok(lease);
+            }
+            lease.client = None;
+        }
     }
 
     /// Runs `f` once, without the reconnect of [`Conn::with`]: a write that failed when the connection
     /// dropped may have been committed, so it must not run again on a new one.
     fn once<T>(&self, f: impl FnOnce(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let mut lease = self.clients.take(|| self.reconnect_client())?;
-        let guard = &mut lease.client;
-        if self.unusable(guard.as_ref()) {
-            *guard = None;
-            *guard = Some(self.reconnect_client()?);
-        }
-        let client = &mut guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
+        let mut lease = self.lease()?;
+        let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
         let r = f(client);
+        // A closed client isn't given back.
         let dropped = client.is_closed();
-        if dropped {
-            *guard = None;
-        }
         match r {
             Ok(v) => Ok(v),
             Err(_) if dropped => {

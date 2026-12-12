@@ -115,11 +115,14 @@ impl<C: Client> Pool<C> {
                     }
                 }
             }
-            slots = match self.freed.wait_timeout(slots, WAIT_STEP) {
+            let waited = match self.freed.wait_timeout(slots, WAIT_STEP) {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+            // Cancel is looked at without the pool's lock held.
+            drop(waited);
             crate::progress::check()?;
+            slots = self.lock();
         }
     }
 }
