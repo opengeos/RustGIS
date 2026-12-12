@@ -361,6 +361,25 @@ layer as it treats the other layer of that name.
 **What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
 hidden classes on the legend again.
 
+### `dropped.picture` { #dropped.picture }
+
+A layout picture was drawn as a grey box because it has no image, or its image can't be drawn: it is damaged, or too large to decode.
+
+**Where you see it:** the layout view, and every export of a layout or a report, name the pictures
+drawn as a grey box, with their layout's name in a report and their file's name when they keep one.
+
+**What to do:** Read the picture from its file again with layout.update and path (in the app, Choose File in the Format pane), or give it an image that is not damaged or too large.
+
+### `dropped.north-svg` { #dropped.north-svg }
+
+A layout north arrow's own SVG could not be drawn, so the built-in arrow was drawn in its place: the text is not an SVG image, is over 256 KiB, or is one the reader refuses.
+
+**Where you see it:** the layout view, and every export of a layout or a report, name the north
+arrows drawn as the built-in arrow. `layout.update` refuses such an SVG when it is given, so this
+is a saved layout that holds one: a file written by another version, or edited by hand.
+
+**What to do:** Give the north arrow another SVG with layout.update and svg or path, or take it away with svg set to null to keep the built-in arrow.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.

@@ -81,11 +81,11 @@ pub(crate) fn say_frame_shadows(app: &mut RustGisApp, said: &rustgis_engine::ren
 /// Says `notices`, what is said of the pictures a page draws as a grey box (see
 /// [`rustgis_engine::render::layout::pictures_not_drawn`]), each kind once, again only when what
 /// is said of them changes, and forgets it once none is left.
-pub(crate) fn say_pictures(app: &mut RustGisApp, notices: Vec<String>) {
-    let note = Some(notices.join("\n")).filter(|n| !n.is_empty());
+pub(crate) fn say_pictures(app: &mut RustGisApp, notices: Vec<rustgis_engine::data::loss::Note>) {
+    let note = Some(notices.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n")).filter(|n| !n.is_empty());
     if note != app.layout.picture_warning {
         for notice in notices {
-            app.session.warn(notice);
+            app.session.say_warning(notice);
         }
         app.layout.picture_warning = note;
     }

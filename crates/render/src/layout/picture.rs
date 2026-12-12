@@ -2,6 +2,7 @@
 //! one, and the notices that say so.
 
 use super::*;
+use rustgis_data::loss::{LossCode, Note};
 use rustgis_map::layout::{picture_file_name, picture_source_kept};
 
 /// The most pixels a side a layout picture's image may declare and still be drawn.
@@ -134,8 +135,9 @@ const WAY_BACK_SVG: &str = if cfg!(target_arch = "wasm32") {
 
 /// What is said of `gaps`: one notice for each [`PictureLoss`] among them, in its order, with the
 /// pictures counted and the first ten named, each with its layout's name and its file's name
-/// when it has them.
-pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<String> {
+/// when it has them. Each is a loss, coded [`LossCode::DroppedPicture`] or, for a north arrow's
+/// SVG, [`LossCode::DroppedNorthSvg`].
+pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<Note> {
     [PictureLoss::NoImage, PictureLoss::Undrawable, PictureLoss::NorthSvg]
         .into_iter()
         .filter_map(|why| {
@@ -176,7 +178,8 @@ pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<String> {
                     WAY_BACK_SVG,
                 ),
             };
-            Some(format!("{what}: {named}; {way}"))
+            let code = if why == PictureLoss::NorthSvg { LossCode::DroppedNorthSvg } else { LossCode::DroppedPicture };
+            Some(Note::loss(code, format!("{what}: {named}; {way}")))
         })
         .collect()
 }
@@ -184,6 +187,10 @@ pub fn pictures_notices(gaps: &[PictureGap]) -> Vec<String> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    fn said_text(gaps: &[PictureGap]) -> Vec<String> {
+        pictures_notices(gaps).into_iter().map(|n| n.text).collect()
+    }
 
     /// A 100 x 80 mm page with one picture, of `image` and from file `source`, in (10, 10, 60, 20).
     fn one_picture_page(image: &str, source: Option<&str>) -> Layout {
@@ -350,7 +357,7 @@ mod tests {
             })
             .collect();
         gaps.push(PictureGap { id: 13, name: "Inset".to_string(), layout: None, file: None, why: PictureLoss::Undrawable });
-        let said = pictures_notices(&gaps);
+        let said = said_text(&gaps);
         assert_eq!(said.len(), 2, "{said:?}");
         let head = "12 layout picture(s) have no image and are drawn as a grey box: Logo 1 (1, north.png); ";
         assert!(said[0].starts_with(head), "{}", said[0]);
@@ -360,7 +367,9 @@ mod tests {
         let undrawable = "1 layout picture(s) have an image that can't be drawn (damaged, or too large: over 20000 pixels a side or over 512 MB once decoded)";
         assert!(said[1].starts_with(undrawable), "{}", said[1]);
         assert!(said[1].contains("drawn as a grey box: Inset (13); read one"), "{}", said[1]);
-        assert!(pictures_notices(&[]).is_empty());
+        let codes: Vec<_> = pictures_notices(&gaps).iter().map(|n| n.loss).collect();
+        assert_eq!(codes, [Some(LossCode::DroppedPicture), Some(LossCode::DroppedPicture)]);
+        assert!(said_text(&[]).is_empty());
     }
 
     /// A north arrow whose saved SVG doesn't draw is listed, and said to be drawn as the built-in
@@ -383,14 +392,15 @@ mod tests {
         let gaps = pictures_not_drawn(&l, &[]);
         let listed: Vec<(u32, PictureLoss)> = gaps.iter().map(|g| (g.id, g.why)).collect();
         assert_eq!(listed, [(3, PictureLoss::NorthSvg), (4, PictureLoss::NorthSvg)]);
-        let said = pictures_notices(&gaps);
+        let said = said_text(&gaps);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("2 north arrow(s) have an SVG that can't be drawn"), "{}", said[0]);
         assert!(said[0].contains("are drawn as the built-in arrow: North Arrow (3); North Arrow (4); "), "{}", said[0]);
         assert!(said[0].contains("layout.update and \"svg\""), "{}", said[0]);
+        assert_eq!(pictures_notices(&gaps)[0].loss, Some(LossCode::DroppedNorthSvg));
         // Clean side: nothing is said when every SVG draws or none is set.
         l.elements.retain(|e| e.id <= 2);
-        assert!(pictures_notices(&pictures_not_drawn(&l, &[])).is_empty());
+        assert!(said_text(&pictures_not_drawn(&l, &[])).is_empty());
     }
 
     /// A long name is cut to 100 characters and "…"; in a report, the name and its layout's are
@@ -405,12 +415,12 @@ mod tests {
             file: Some("north.png".to_string()),
             why: PictureLoss::NoImage,
         };
-        let alone = pictures_notices(&[gap(None)]);
+        let alone = said_text(&[gap(None)]);
         let cut = format!(": {}… (4, north.png);", "n".repeat(100));
         assert!(alone[0].contains(&cut), "{}", alone[0]);
-        let in_report = pictures_notices(&[gap(Some("L"))]);
+        let in_report = said_text(&[gap(Some("L"))]);
         assert!(in_report[0].contains(&format!("{}… in layout 'L' (4, north.png);", "n".repeat(100))), "{}", in_report[0]);
-        let long_layout = pictures_notices(&[PictureGap { layout: Some("l".repeat(150)), ..gap(None) }]);
+        let long_layout = said_text(&[PictureGap { layout: Some("l".repeat(150)), ..gap(None) }]);
         assert!(long_layout[0].contains(&format!(" in layout '{}…' (4, north.png);", "l".repeat(100))), "{}", long_layout[0]);
     }
 

@@ -225,7 +225,11 @@ fn a_saved_svg_that_cant_be_drawn_is_said_by_every_export() {
         let mark = s.notice_mark();
         let path = dir.join(file).display().to_string();
         s.run("layout.export", &json!({"path": path, "dpi": 36})).unwrap();
-        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("north arrow(s)")).collect()
+        let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedNorthSvg)).count();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("north arrow(s)")).collect();
+        // Said as a loss, so --strict, Python and MCP see it: the coded notices are the ones said.
+        assert_eq!(coded, said.len(), "{said:?}");
+        said
     };
     // Clean side: it draws.
     for file in ["a.png", "a.pdf", "a.svg"] {

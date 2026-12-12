@@ -45,8 +45,9 @@ pub(in crate::cmd::layout) const PICTURE_FORGOTTEN: &str = "the picture's file i
 /// Says each of [`rustgis_render::layout::pictures_notices`] of `gaps`, the pictures an export
 /// draws as a grey box, with `prefix` before it.
 pub(in crate::cmd) fn say_pictures_not_drawn(s: &mut Session, gaps: &[rustgis_render::layout::PictureGap], prefix: &str) {
-    for note in rustgis_render::layout::pictures_notices(gaps) {
-        s.warn(format!("{prefix}{note}"));
+    for mut note in rustgis_render::layout::pictures_notices(gaps) {
+        note.text = format!("{prefix}{}", note.text);
+        s.say_warning(note);
     }
 }
 

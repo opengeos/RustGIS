@@ -95,7 +95,7 @@ pub struct ViewPage {
     /// The section lines its frames don't draw.
     pub section_note: Option<String>,
     /// The pictures drawn as a grey box, when asked for.
-    pub pictures: Option<Vec<String>>,
+    pub pictures: Option<Vec<rustgis_data::loss::Note>>,
     /// The profiles it doesn't draw, or draws from fewer samples than cells or with gaps.
     pub profiles: Vec<String>,
 }
