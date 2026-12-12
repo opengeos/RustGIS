@@ -84,6 +84,10 @@ pub enum ElementKind {
         /// keep their bytes.
         #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
         halo: TextHalo,
+        /// The user's own SVG (its text) drawn in place of the arrow and the `N`, turned with the
+        /// map (#4308); left out when there is none, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        svg: Option<std::sync::Arc<str>>,
     },
     ScaleBar {
         frame: u32,
@@ -776,6 +780,7 @@ impl ElementKind {
             font: FontFamily::Sans,
             font_name: None,
             halo: TextHalo::default(),
+            svg: None,
         }
     }
 
@@ -988,7 +993,8 @@ impl ElementKind {
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
     /// scale bar's `unitLabel` (its unit's abbreviation) and `divisionValue` (the fit, #3741), a
     /// text's, north arrow's, scale bar's or legend's `haloColor` (automatic) and `haloWidth`, a
-    /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), and a profile's
+    /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg` (its
+    /// own drawing, the built-in arrow back), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own), and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
@@ -1005,6 +1011,7 @@ impl ElementKind {
             ) && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Text { .. }) && matches!(key, "outline" | "fill"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
+            || (matches!(self, ElementKind::NorthArrow { .. }) && key == "svg")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
             || (matches!(self, ElementKind::Legend { .. })
                 && matches!(
@@ -1195,6 +1202,12 @@ impl ElementKind {
     /// without and save it again without.
     pub fn north_arrow_uses_halo(&self) -> bool {
         matches!(self, ElementKind::NorthArrow { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a north arrow drawn from an SVG (#4308): an older reader would draw the
+    /// arrow and save it again without the SVG.
+    pub fn north_arrow_uses_svg(&self) -> bool {
+        matches!(self, ElementKind::NorthArrow { svg: Some(_), .. })
     }
 
     /// Whether this is a scale bar with its halo on (#3633): an older reader would draw it

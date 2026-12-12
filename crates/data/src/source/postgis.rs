@@ -924,6 +924,8 @@ pub struct PostgisSource {
     /// The part of the layer's definition query every read adds to its condition
     /// ([`FeatureSource::narrowed`]).
     pushed: Option<Arc<Where>>,
+    /// Whether its ids are the rows' numbers as read: a view or partitioned table without a key.
+    numbered: bool,
     /// Ends the names a read gives its own columns, so they name none of the table's
     /// ([`internal_tag`]).
     tag: String,
@@ -1075,6 +1077,7 @@ impl PostgisSource {
         // Ids stable between reads: the key, else the row's place in the table (`ctid`, which an
         // `UPDATE`, `VACUUM FULL` or `CLUSTER` changes); a view has neither, and a partitioned table's `ctid`s repeat across its partitions, so their
         // rows are numbered as read.
+        let numbered = pk.is_none() && !matches!(relkind.as_str(), "r" | "m");
         let id = match (&pk, relkind.as_str()) {
             (Some(k), _) => format!("{}::int8", ident(k)),
             (None, "r" | "m") => "(((ctid::text::point)[0])::int8 * 65536 + ((ctid::text::point)[1])::int8)".to_string(),
@@ -1118,6 +1121,7 @@ impl PostgisSource {
             lonlat_wkb,
             columns,
             pushed: None,
+            numbered,
             tag,
             raw,
         };
@@ -1876,6 +1880,10 @@ impl FeatureSource for PostgisSource {
         &self.info
     }
 
+    fn numbers_rows(&self) -> bool {
+        self.numbered
+    }
+
     /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
     /// condition.
     fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
@@ -1995,11 +2003,13 @@ mod tests {
     const SCRATCH: &str = "rustgis_scratch_";
 
     /// Drops the role a test made to read `table`, when there is one: its grant on the schema
-    /// first, which would keep it (dropping the table takes the table's grants).
+    /// first, which would keep it (dropping the table takes the table's grants), and the test
+    /// login's membership, which `SET ROLE` needs (dropping the role would take it too).
     fn drop_reader(table: &str) -> String {
         format!(
             "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{table}_reader') THEN \
-             REVOKE ALL ON SCHEMA public FROM {table}_reader; DROP ROLE {table}_reader; END IF; END $$;"
+             REVOKE ALL ON SCHEMA public FROM {table}_reader; REVOKE {table}_reader FROM CURRENT_USER; DROP ROLE {table}_reader; \
+             END IF; END $$;"
         )
     }
 
@@ -2073,6 +2083,7 @@ mod tests {
             lonlat_wkb: String::new(),
             columns: Vec::new(),
             pushed: None,
+            numbered: false,
             tag: String::new(),
             raw: Vec::new(),
         }
@@ -2124,7 +2135,7 @@ mod tests {
             "DROP TABLE IF EXISTS {name}; \
              CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326), \"rustgis id\" text, \"rustgis rn\" integer, hidden bytea); \
              INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326), 'row ' || i, -i FROM generate_series(1, 50) i; \
-             {} CREATE ROLE {name}_reader NOLOGIN; GRANT USAGE ON SCHEMA public TO {name}_reader; \
+             {} CREATE ROLE {name}_reader NOLOGIN; GRANT {name}_reader TO CURRENT_USER; GRANT USAGE ON SCHEMA public TO {name}_reader; \
              GRANT SELECT (id, geom, \"rustgis id\", \"rustgis rn\") ON {name} TO {name}_reader;",
             drop_reader(&name)
         );
