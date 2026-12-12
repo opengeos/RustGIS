@@ -303,6 +303,9 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     let Some(flight) = app.layout.worker.flight.take() else { return };
     // The flag too: the frame may have stopped it after the thread looked, before this took its reply.
     if done.stopped || flight.stop.load(Ordering::Relaxed) {
+        // The systems it asked for are still noted: a transformer it built may be kept, and the
+        // next drawing not ask for it again.
+        app.session.crs_used_elsewhere.extend(done.crs_used);
         // Out of date: its page isn't shown, what it noted doesn't land and its copy is let go,
         // so the next drawing starts from the layers as they are. Nor is a failure of it that isn't
         // a bug said: a real one is repeated by the next drawing, of the same layers, which says it,

@@ -564,7 +564,7 @@ fn a_revision_that_moves_alone_does_not_stop_the_drawing() {
 
 /// A page that failed to draw lands on a page already shown, as a drawing whose flight flag is
 /// `flagged` and whose thread read `stopped` after drawing.
-fn landed_failure(flagged: bool, stopped: bool) -> View {
+fn landed_failure(flagged: bool, stopped: bool, crs_used: Vec<(String, String)>) -> View {
     let mut h = view(app());
     settle(&mut h);
     let li = h.state().session.active_layout.unwrap();
@@ -585,7 +585,7 @@ fn landed_failure(flagged: bool, stopped: bool) -> View {
     h.state_mut().layout.worker.flight = Some(flight);
     let failed = rustgis_engine::cmd::layout::ViewFailed { error: "a failure".into(), text_losses: Vec::new(), text_note: None };
     let copy = Some(h.state().session.page_maps());
-    tx.send(super::Done { drawn: Err(failed), copy, crs_used: Vec::new(), stopped }).unwrap();
+    tx.send(super::Done { drawn: Err(failed), copy, crs_used, stopped }).unwrap();
     let ctx = h.ctx.clone();
     super::land(h.state_mut(), &ctx, Some(id));
     h
@@ -594,21 +594,29 @@ fn landed_failure(flagged: bool, stopped: bool) -> View {
 #[test]
 fn a_drawing_stopped_after_it_ended_is_discarded() {
     // The thread read its flag clear and replied; the frame stopped it before taking the reply.
-    let h = landed_failure(true, false);
+    let h = landed_failure(true, false, Vec::new());
     assert!(h.state().layout.page_error.is_none(), "nothing of a stopped drawing is shown");
     assert_eq!(said(&h, "couldn't be drawn"), 0);
 }
 
 #[test]
 fn a_drawing_the_thread_found_stopped_is_discarded() {
-    let h = landed_failure(false, true);
+    let h = landed_failure(false, true, Vec::new());
     assert!(h.state().layout.page_error.is_none(), "nothing of a stopped drawing is shown");
     assert_eq!(said(&h, "couldn't be drawn"), 0);
 }
 
 #[test]
 fn a_drawing_not_stopped_lands_its_failure() {
-    let h = landed_failure(false, false);
+    let h = landed_failure(false, false, Vec::new());
     assert!(h.state().layout.page_error.is_some());
     assert_eq!(said(&h, "couldn't be drawn"), 1);
+}
+
+#[test]
+fn the_systems_a_stopped_drawing_asked_for_are_still_noted() {
+    // Its transformers may be kept, so the next drawing needn't ask for them again.
+    let used = vec![("+proj=merc".to_string(), "EPSG:3857".to_string())];
+    let h = landed_failure(true, true, used.clone());
+    assert!(h.state().session.crs_used_elsewhere.contains(&used[0]));
 }
