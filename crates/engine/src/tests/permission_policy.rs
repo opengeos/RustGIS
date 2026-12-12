@@ -2846,6 +2846,22 @@ fn permission_policy_full_access_refuses_a_north_arrow_svg_in_the_settings() {
     std::fs::remove_dir_all(protected).ok();
 }
 
+/// A scoped run (the Assistant, a plugin) that stops at a north arrow's blank `path` names an SVG
+/// file, as the command's own refusal does, not a picture's PNG or JPEG.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_names_an_svg_when_a_north_arrow_path_is_refused() {
+    let mut s = world();
+    s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+    s.run("layout.addFrame", &json!({})).unwrap();
+    let full = outside_agent(AssistantAccess::Full);
+    let arrow = s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"northArrow"}))).unwrap();
+    let error = s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"northArrow","path":" "}))).unwrap_err();
+    assert!(error.contains("an SVG file") && !error.contains("PNG"), "{error}");
+    let error = s.run_scoped(full, &Call::command("layout.update", json!({"element":arrow["element"],"path":" "}))).unwrap_err();
+    assert!(error.contains("an SVG file") && !error.contains("PNG"), "{error}");
+}
+
 /// A local GeoTIFF and a new project file run at Full access, in the review the assistant's and the
 /// relay's cards come from as in the run; what still asks is refused with its step, the file that
 /// held it back and the way out (#3985).

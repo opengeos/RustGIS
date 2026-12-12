@@ -710,8 +710,11 @@ pub fn north_svg(text: &str, fill: rustgis_map::Rgba, outline: rustgis_map::Rgba
     })();
     NORTH_SVG.with(|kept| {
         let mut kept = kept.borrow_mut();
-        if kept.len() >= NORTH_SVG_KEPT {
-            kept.clear();
+        // One goes, not all: a ninth colour must not make the other eight be read again each frame.
+        if kept.len() >= NORTH_SVG_KEPT
+            && let Some(old) = kept.keys().next().copied()
+        {
+            kept.remove(&old);
         }
         kept.insert(key, found.clone());
     });

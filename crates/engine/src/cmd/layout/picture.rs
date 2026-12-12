@@ -70,6 +70,13 @@ pub(crate) fn picture_path_param(p: &Value) -> Result<Option<&str>, String> {
     picture_path_param_in(p, cfg!(target_arch = "wasm32"))
 }
 
+/// [`picture_path_param`] for a north arrow's SVG file: its refusals, said for an SVG.
+pub(crate) fn north_path_param(p: &Value) -> Result<Option<&str>, String> {
+    picture_path_param(p).map_err(|e| {
+        e.replace("a PNG or JPEG file", "an SVG file").replace("a picture's path", "a north arrow's path").replace("its image", "its svg")
+    })
+}
+
 /// [`picture_path_param`] in the browser (`web`) or elsewhere.
 fn picture_path_param_in(p: &Value, web: bool) -> Result<Option<&str>, String> {
     match p.get("path") {

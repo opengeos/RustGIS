@@ -47,10 +47,7 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
 fn north_svg_given(p: &Value, now: Option<&str>, fill: Rgba, outline: Rgba) -> Result<Option<String>, String> {
     // Null or blank gives none: beside a `path` it gives the path, alone it takes the SVG away.
     let svg = p.get("svg").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
-    // The picture wording of a path's refusals, said for an SVG.
-    let path = picture_path_param(p).map_err(|e| {
-        e.replace("a PNG or JPEG file", "an SVG file").replace("a picture's path", "a north arrow's path").replace("its image", "its svg")
-    })?;
+    let path = north_path_param(p)?;
     let text = match (svg, path) {
         (Some(_), Some(_)) => return Err("give a north arrow an svg or a path, not both".into()),
         (Some(Value::String(t)), None) => t.clone(),

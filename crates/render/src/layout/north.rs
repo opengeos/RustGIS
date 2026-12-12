@@ -126,6 +126,17 @@ mod svg_tests {
         assert!(crate::picture::check(&marker).is_ok());
     }
 
+    /// A ninth colour lets one drawn SVG go, not all eight: a layout with more arrows than the cache
+    /// holds must not read every one of them again each frame.
+    #[test]
+    fn a_ninth_colour_lets_one_kept_svg_go() {
+        for i in 0..9_u8 {
+            let c = Rgba::rgb(i, 0, 7);
+            crate::picture::north_svg(SQUARE, c, c).unwrap();
+        }
+        assert_eq!(crate::picture::north_svg_kept(), 8);
+    }
+
     /// What a project replaced lets go ([`crate::picture::forget_decoded`]) leaves no kept SVG.
     #[test]
     fn the_kept_svgs_are_let_go_with_the_decoded_pictures() {
