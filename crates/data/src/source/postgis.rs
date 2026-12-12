@@ -890,6 +890,7 @@ fn field_cast(ty: &str) -> Option<(FieldType, &'static str)> {
 /// it is read as. Integer and floating-point columns compare as they are (the server compares
 /// across their widths exactly), so an integer column's index serves; `numeric` and `oid` as their
 /// cast.
+///
 /// Text only on a server whose text is UTF-8 (`utf8`), for the letters it is lowered by.
 fn compared(name: &str, ty: &str, ft: FieldType, utf8: bool) -> Option<pg_where::Column> {
     let (sql, kind) = match (ft, ty) {
@@ -1986,14 +1987,21 @@ mod tests {
              (7, 1, 7, 2.5, 3, NULL, 'CD', 'SRID=4326;POINT(7 7)'), \
              (8, 2, 8, 'Infinity', '-Infinity', 'ſouth', 'abc', 'SRID=4326;POINT(8 8)');"
         );
+        // Dropped however the test ends.
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}", self.1)));
+            }
+        }
         writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let _dropped = Dropped(&writer, &name);
         let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
         let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
         let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));
         let mut ds = crate::Dataset::new(name.clone(), src.info().geometry_type, src.info().fields.clone());
         let whole = src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}"));
         ds.features = whole.features.into();
-        let mut checked = Vec::new();
         for text in [
             "week = 49",
             "week <> 49",
@@ -2024,6 +2032,8 @@ mod tests {
             "site LIKE 'south'",
             "site NOT LIKE '%n%'",
             "site IN ('NORTH', 'south')",
+            "area IN (1e308)",
+            "depth NOT IN (-1e308, 3)",
             "code LIKE 'c_d'",
             "code LIKE 'x\\y'",
             "code = ''",
@@ -2032,7 +2042,8 @@ mod tests {
         ] {
             let expr = crate::query::parse(text, &ds).unwrap_or_else(|e| panic!("{text}: {e}"));
             let (narrowed, all) = src.narrowed_by(&expr, &ds.fields).unwrap_or_else(|| panic!("{text}: not sent"));
-            assert!(all, "{text}: not all sent");
+            // A LIKE isn't counted as exact (the expression may give up on one).
+            assert_eq!(all, !text.contains("LIKE"), "{text}");
             let read = narrowed.read(&Request::all()).unwrap_or_else(|e| panic!("{text}: {e}"));
             let mut server: Vec<u64> = read.features.iter().map(|f| f.id).collect();
             server.sort_unstable();
@@ -2042,15 +2053,12 @@ mod tests {
                 .collect();
             assert_eq!(server, local, "{text}");
             assert_eq!(read.matched, local.len() as u64, "{text}");
-            checked.push((text, local.len()));
         }
         // A part sent: the server keeps the rows of the terms it can compare.
         let expr = crate::query::parse("week = 49 AND upper(site) = 'NORTH'", &ds).unwrap();
         let (narrowed, all) = src.narrowed_by(&expr, &ds.fields).unwrap();
         assert!(!all);
         assert_eq!(narrowed.read(&Request::all()).unwrap().matched, 3);
-        writer.with(|c| c.batch_execute(&format!("DROP TABLE {name}"))).unwrap_or_else(|e| panic!("{e}"));
-        println!("{checked:?}");
     }
 
     #[test]

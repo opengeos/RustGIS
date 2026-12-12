@@ -12,10 +12,10 @@
 //! collation. NaN and the infinities in a float column take the answers the expression gives them.
 //! Values the user gave are bound parameters, never spliced into the statement.
 //!
-//! One difference is left: the expression gives up on a `LIKE` past its step limit
+//! A `LIKE` is sent but doesn't count as exact: the expression gives up on one past its step limit
 //! ([`crate::query::MAX_LIKE_STEPS`]), calling it unknown, where the server decides it. That needs
 //! a long text and a pattern of many `%`s, and can only let a row through, which the layer's own
-//! filter then drops.
+//! filter then drops; but the server's count of rows is then not quite of the layer's matches.
 
 use crate::Value;
 use crate::query::{Expr, Op};
@@ -58,6 +58,8 @@ enum Part {
 pub(crate) struct Where {
     parts: Vec<Part>,
     pub params: Vec<Param>,
+    /// It holds a `LIKE`, which the expression may give up on where the server doesn't.
+    like: bool,
 }
 
 impl Where {
@@ -102,12 +104,13 @@ impl Where {
             }
         }
         self.params.extend(other.params);
+        self.like |= other.like;
     }
 }
 
 /// The condition for `expr` (parsed against fields whose columns are `columns`, `None` for one the
 /// server can't compare): every top-level AND-term that translates exactly, and whether that is
-/// all of `expr`. `None` when no term does.
+/// all of `expr`, exactly (not with a `LIKE`). `None` when no term does.
 pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>]) -> Option<(Where, bool)> {
     let terms: Vec<&Expr> = match expr {
         Expr::And(terms) => terms.iter().collect(),
@@ -128,6 +131,7 @@ pub(crate) fn translate(expr: &Expr, columns: &[Option<Column>]) -> Option<(Wher
         w.append(term);
         any = true;
     }
+    let all = all && !w.like;
     any.then_some((w, all))
 }
 
@@ -179,6 +183,7 @@ fn cond(e: &Expr, cols: &[Option<Column>], w: &mut Where) -> bool {
             w.push(&format!("({} {}LIKE ", lowered(&c.sql), if *negate { "NOT " } else { "" }));
             w.param(Param::Text(String::from_utf8_lossy(p).into_owned()));
             w.push(" ESCAPE '')");
+            w.like = true;
             true
         }
         Expr::Between { e, lo, hi, negate } => {
@@ -289,6 +294,19 @@ fn in_list(c: Option<&Column>, values: &[Value], negate: bool, w: &mut Where) ->
     // where 1 isn't x), so they are left out; a list of only nulls isn't sent.
     let params: Option<Vec<Param>> = values.iter().filter(|v| !v.is_null()).map(|v| literal(c.kind, v)).collect();
     let Some(params) = params.filter(|p| !p.is_empty()) else { return false };
+    if c.kind == Kind::Float {
+        // Each value compared as `=` compares it, with the expression's answers for NaN and the
+        // infinities (an infinity equals 1e308 there, both written "inf").
+        w.push(if negate { "(NOT (" } else { "(" });
+        for (i, v) in values.iter().filter(|v| !v.is_null()).enumerate() {
+            if i > 0 {
+                w.push(" OR ");
+            }
+            compare(Some(c), Op::Eq, v, w);
+        }
+        w.push(if negate { "))" } else { ")" });
+        return true;
+    }
     let lhs = if c.kind == Kind::Text { lowered(&c.sql) } else { c.sql.clone() };
     w.push(&format!("({lhs} {}IN (", if negate { "NOT " } else { "" }));
     for (i, p) in params.into_iter().enumerate() {
@@ -372,6 +390,12 @@ mod tests {
             Some(("(\"week\" NOT IN ($5::int8, $6::int8))".into(), vec![Param::Int(1), Param::Int(3)], true))
         );
         assert_eq!(sql("area IS NULL"), Some(("(\"area\"::float8 IS NULL)".into(), vec![], true)));
+        // A float column's list: each value as `=` compares it, so an infinity equals 1e308 as the
+        // expression has it.
+        let (text, params, all) = sql("area NOT IN (1e308, NULL, 2)").unwrap();
+        assert_eq!((params, all), (vec![Param::Float(1e308), Param::Float(2.0)], true));
+        assert!(text.starts_with("(NOT ((CASE") && text.contains(" END) OR (CASE") && text.ends_with("$6::float8 END)))"), "{text}");
+        assert!(text.contains("'Infinity'::float8 THEN TRUE WHEN"), "{text}");
     }
 
     #[test]
@@ -390,10 +414,12 @@ mod tests {
             Some((format!("({LOW} = $5::text)"), vec![Param::Text(quoted.to_ascii_lowercase())], true))
         );
         assert_eq!(sql("site = 'North'").unwrap().1, vec![Param::Text("north".into())]);
+        // Sent, but not counted as all of the query: the expression may give up on a LIKE.
         assert_eq!(
             sql("site NOT LIKE 'N\\_%'"),
-            Some((format!("({LOW} NOT LIKE $5::text ESCAPE '')"), vec![Param::Text("n\\_%".into())], true))
+            Some((format!("({LOW} NOT LIKE $5::text ESCAPE '')"), vec![Param::Text("n\\_%".into())], false))
         );
+        assert!(!sql("week = 1 AND (site LIKE 'a%' OR week = 2)").unwrap().2);
         assert_eq!(sql("site IN ('A', 'b')").unwrap().1, vec![Param::Text("a".into()), Param::Text("b".into())]);
     }
 
