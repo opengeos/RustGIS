@@ -2026,13 +2026,13 @@ dependencies = [
 
 [[package]]
 name = "flatgeobuf"
-version = "6.1.0"
+version = "7.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8a890820d268483f3c53ebaa5fa74e7c3481300c18b81986e7611125a5b2762"
+checksum = "95a5ebb9672757a8901f1cd75f12e60ee306cbbc5a865daf0a2461dba51a92ba"
 dependencies = [
  "byteorder",
  "fallible-streaming-iterator",
- "flatbuffers 24.12.23",
+ "flatbuffers 25.12.19",
  "geo-traits",
  "geozero",
  "log",
