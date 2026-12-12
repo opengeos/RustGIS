@@ -668,8 +668,8 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
     let mut first_error = None;
     for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         let Some(src) = layer.source.as_mut().filter(|src| match mode {
-            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open(),
             // One still opening off the frame isn't counted: it says how it opened as it lands.
+            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open() && !src.is_pending(),
             ReopenMode::Login { all_unopened } => {
                 !src.is_pending() && (src.login || src.reconnect_required() || all_unopened && !src.is_open())
             }

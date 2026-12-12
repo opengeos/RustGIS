@@ -1181,6 +1181,9 @@ pub struct DatabaseLogins {
     /// as set by a login or the project's resolution: what is set again when the driver's
     /// passwords were cleared around reading a project's text.
     activations: BTreeMap<String, String>,
+    /// How many times a password was put in use for each database address (driver key)
+    /// ([`DatabaseLogins::activation`]).
+    activated: BTreeMap<String, u64>,
     requests: Vec<LoginRequest>,
 }
 
@@ -1395,6 +1398,14 @@ impl DatabaseLogins {
     /// Notes that `id`'s password is the one in use for a database address.
     pub fn note_activation(&mut self, key: &str, id: &str) {
         self.activations.insert(key.to_string(), id.to_string());
+        *self.activated.entry(key.to_string()).or_default() += 1;
+    }
+
+    /// Which putting in use of a password for a database address (driver key) is the latest: a
+    /// refusal of an earlier one doesn't reject the password given since.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn activation(&self, key: &str) -> u64 {
+        self.activated.get(key).copied().unwrap_or(0)
     }
 
     /// Notes that no connection's password is in use for a database address.

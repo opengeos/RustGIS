@@ -74,18 +74,27 @@ pub(crate) struct OpeningDatabase {
     /// The saved connection logged in with first, its password saved or for this session, said
     /// and asked again for as [`super::reopen`] does.
     login: Option<(Connection, bool, bool)>,
-    /// Its layers opening, by map (its index) and layer id: ids are a map's own.
-    layers: Vec<(usize, u32)>,
+    /// Which putting in use of a password for the database these opened with
+    /// ([`crate::connections::DatabaseLogins::activation`]): a login given since wasn't tried on
+    /// them, and a refusal doesn't reject it.
+    activation: u64,
+    /// Its layers' opens ([`rustgis_map::source::SourceLayer::deferred_open`]), which tell the
+    /// layers apart wherever they moved (a map removed or moved, a layer moved to another).
+    opens: Vec<u64>,
 }
 
-/// The layers of the project that `o` is opening: by map and id, and still reading its database.
+/// The layers of the project that `o` is opening, each open's once (a layer copied while it
+/// opened shares its open).
 #[cfg(not(target_arch = "wasm32"))]
 fn opening_layers<'a>(maps: &'a mut [rustgis_map::Map], o: &'a OpeningDatabase) -> impl Iterator<Item = &'a mut rustgis_map::Layer> + 'a {
-    maps.iter_mut().enumerate().flat_map(move |(m, map)| {
-        map.layers.iter_mut().filter(move |l| {
-            o.layers.contains(&(m, l.id))
-                && l.source.as_ref().and_then(layer_database).and_then(|(_, db)| database_key(&crate::sources::redact(db))).as_ref()
-                    == Some(&o.key)
+    let mut seen = Vec::new();
+    maps.iter_mut().flat_map(|map| map.layers.iter_mut()).filter(move |l| {
+        let open = l.source.as_ref().and_then(|src| src.deferred_open()).filter(|open| o.opens.contains(open));
+        open.is_some_and(|open| {
+            !seen.contains(&open) && {
+                seen.push(open);
+                true
+            }
         })
     })
 }
@@ -94,31 +103,36 @@ fn opening_layers<'a>(maps: &'a mut [rustgis_map::Map], o: &'a OpeningDatabase) 
 /// ([`rustgis_map::source::open_together`]), under the authority of the command that opened it.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_deferred(s: &mut Session, still: rustgis_data::source::remote::Still) {
-    type Group = (Vec<(usize, u32)>, Vec<rustgis_map::source::LocalOpen>);
+    type Group = (Vec<u64>, Vec<rustgis_map::source::LocalOpen>);
     let mut groups = std::collections::BTreeMap::<(&'static str, String), Group>::new();
     rustgis_data::source::remote::with_captured_still(Some(still), || {
-        for (m, l) in s.project.maps.iter_mut().enumerate().flat_map(|(m, map)| map.layers.iter_mut().map(move |l| (m, l))) {
+        for l in s.project.maps.iter_mut().flat_map(|map| map.layers.iter_mut()) {
             if !crate::cmd::project::database_needs_open(l) {
                 continue;
             }
             let Some(src) = l.source.as_mut() else { continue };
             let Some(key) = layer_database(src).and_then(|(_, db)| database_key(&crate::sources::redact(db))) else { continue };
-            if let Some(open) = src.defer_database_open() {
+            if let Some(open) = src.defer_database_open()
+                && let Some(id) = src.deferred_open()
+            {
                 let group = groups.entry(key).or_default();
-                group.0.push((m, l.id));
+                group.0.push(id);
                 group.1.push(open);
             }
         }
     });
-    for (key, (layers, opens)) in groups {
-        rustgis_map::source::open_together(opens);
-        match s.opening_databases.iter_mut().find(|o| o.key == key) {
-            Some(o) => o.layers = layers,
-            None => s.opening_databases.push(OpeningDatabase { key, login: None, layers }),
+    for (key, (opens, started)) in groups {
+        rustgis_map::source::open_together(started);
+        match s.opening_databases.iter_mut().find(|o| o.key == key && o.opens.is_empty()) {
+            Some(o) => o.opens = opens,
+            None => {
+                let activation = s.database_logins.activation(&key.1);
+                s.opening_databases.push(OpeningDatabase { key, login: None, activation, opens });
+            }
         }
     }
     // A login with no layer left to open is said as a reopen of none would be.
-    let (idle, opening): (Vec<_>, Vec<_>) = std::mem::take(&mut s.opening_databases).into_iter().partition(|o| o.layers.is_empty());
+    let (idle, opening): (Vec<_>, Vec<_>) = std::mem::take(&mut s.opening_databases).into_iter().partition(|o| o.opens.is_empty());
     s.opening_databases = opening;
     for o in idle {
         if let Some((c, saved, session)) = o.login {
@@ -134,10 +148,10 @@ fn open_deferred(s: &mut Session, still: rustgis_data::source::remote::Still) {
 pub(crate) fn notice_landed(s: &mut Session) {
     let mut i = 0;
     while let Some(o) = s.opening_databases.get(i) {
-        let waiting = s.project.maps.iter().enumerate().any(|(m, map)| {
-            map.layers
-                .iter()
-                .any(|l| o.layers.contains(&(m, l.id)) && l.source.as_ref().is_some_and(|src| src.opening_progress().is_some()))
+        let waiting = s.project.maps.iter().flat_map(|map| &map.layers).any(|l| {
+            l.source
+                .as_ref()
+                .is_some_and(|src| src.deferred_open().is_some_and(|open| o.opens.contains(&open)) && src.opening_progress().is_some())
         });
         if waiting {
             i += 1;
@@ -162,6 +176,13 @@ pub(crate) fn notice_landed(s: &mut Session) {
                 }
             }
         }
+        if result.refused && s.database_logins.activation(&o.key.1) != o.activation {
+            // A login given while they opened wasn't tried on them (`connection.login` passes
+            // over layers still opening): it is now, and the password they were refused stays
+            // unrejected, as it may not be the one in use.
+            resolve_keys(s, std::slice::from_ref(&o.key));
+            continue;
+        }
         match o.login {
             Some((c, saved, session)) => {
                 let refused = result.refused;
@@ -173,6 +194,12 @@ pub(crate) fn notice_landed(s: &mut Session) {
             // Its login was asked for as the project opened (`resolve`); a login given since
             // opens them again (`connection.login`), never here on the frame.
             None if result.refused => super::note_waiting_for(s, Some(&o.key)),
+            // No saved connection reads it: what couldn't be opened is said, as a layer's own
+            // error says only on hover.
+            None if result.failed > 0 => s.notify(
+                format!("{} layer(s) reading a database couldn't be opened: {}", result.failed, first_error.as_deref().unwrap_or("")),
+                true,
+            ),
             None => {}
         }
     }
@@ -242,10 +269,12 @@ fn resolve(s: &mut Session, only: Option<&[(&'static str, String)]>, defer: bool
             Ok(Some((pw, saved))) => {
                 super::activate(s, &c, pw.expose());
                 if defer {
+                    let activation = s.database_logins.activation(&key);
                     s.opening_databases.push(OpeningDatabase {
                         key: (kind, key.clone()),
                         login: Some((c.clone(), saved, !saved)),
-                        layers: Vec::new(),
+                        activation,
+                        opens: Vec::new(),
                     });
                 } else {
                     super::reopen(s, &c, saved, !saved, super::ReopenMode::Automatic);

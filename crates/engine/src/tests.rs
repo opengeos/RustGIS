@@ -44932,12 +44932,7 @@ fn a_window_opens_database_layers_off_the_frame() {
         let source = layer.source.as_ref().unwrap();
         assert!(source.error.is_none() && !source.is_open(), "{}: {:?}", layer.name, source.error);
     }
-    let start = std::time::Instant::now();
-    while !t.opening_databases.is_empty() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(30), "the layers never landed");
-        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the opens run on their own thread; nothing signals their landing
-        t.notice_landed_databases();
-    }
+    land_databases(&mut t);
     for layer in t.map().layers.iter().take(2) {
         let source = layer.source.as_ref().unwrap();
         assert!(source.error.as_deref().unwrap().contains("password missing"), "{:?}", source.error);
@@ -44948,7 +44943,195 @@ fn a_window_opens_database_layers_off_the_frame() {
     let third = t.map().layers[2].source.as_ref().unwrap();
     assert!(third.error.is_some() && !third.login);
     assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s)") && n.text.contains("Production GIS")));
+    // The database no saved connection reads says what it couldn't open.
+    assert!(t.notices.iter().any(|n| n.text.contains("1 layer(s) reading a database couldn't be opened")), "{:?}", t.notices);
     assert_eq!(t.run("connection.list", &Value::Null).unwrap()["connections"][0]["waiting"], 2);
+}
+
+/// A stand-in PostgreSQL server that asks for a password and refuses every one, holding its
+/// first `held` connections until `release` is set; `passwords` are those it was sent.
+#[cfg(not(target_arch = "wasm32"))]
+struct HeldPostgres {
+    port: u16,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    passwords: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HeldPostgres {
+    fn start(held: usize) -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let passwords = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (released, sent) = (release.clone(), passwords.clone());
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().take(16).enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                let (released, sent) = (released.clone(), sent.clone());
+                std::thread::spawn(move || {
+                    while i < held && !released.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: held until the test lets it go
+                    }
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    let mut length = [0; 4];
+                    if stream.read_exact(&mut length).is_err() {
+                        return;
+                    }
+                    let n = u32::from_be_bytes(length);
+                    if !(4..=65536).contains(&n) {
+                        return;
+                    }
+                    let mut startup = vec![0; (n - 4) as usize];
+                    if stream.read_exact(&mut startup).is_err() || stream.write_all(b"R\0\0\0\x08\0\0\0\x03").is_err() {
+                        return;
+                    }
+                    // A password sent, refused as wrong.
+                    let mut head = [0; 5];
+                    if stream.read_exact(&mut head).is_err() || head[0] != b'p' {
+                        return;
+                    }
+                    let n = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+                    let mut password = vec![0; (n.clamp(4, 4096) - 4) as usize];
+                    if stream.read_exact(&mut password).is_err() {
+                        return;
+                    }
+                    sent.lock().unwrap().push(String::from_utf8_lossy(&password).trim_end_matches('\0').to_string());
+                    let fields = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed\0\0";
+                    let mut refusal = vec![b'E'];
+                    refusal.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                    refusal.extend_from_slice(fields);
+                    let _ = stream.write_all(&refusal);
+                });
+            }
+        });
+        Self { port, release, passwords }
+    }
+
+    fn dsn(&self) -> String {
+        format!("postgres:host=127.0.0.1 port={} dbname=held user=me sslmode=disable", self.port)
+    }
+
+    fn let_go(&self) {
+        self.release.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A project of `layers` of `dsn`'s table, in a map after `before` others with none.
+#[cfg(not(target_arch = "wasm32"))]
+fn database_project(dsn: &str, layers: usize, before: usize) -> String {
+    let mut s = world();
+    for layer in s.map_mut().layers.iter_mut().take(layers) {
+        layer.source = Some(serde_json::from_value(json!({"postgis":{"database":dsn,"table":"roads","family":"Lines"}})).unwrap());
+    }
+    for i in 0..before {
+        s.project.maps.insert(i, rustgis_map::Map::new(format!("Before {i}")));
+    }
+    serde_json::to_string(&s.project).unwrap()
+}
+
+/// Lets the window's database opens land, taking them as each frame does.
+#[cfg(not(target_arch = "wasm32"))]
+fn land_databases(t: &mut Session) {
+    let start = std::time::Instant::now();
+    while !t.opening_databases.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "the layers never landed");
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the opens run on their own thread; nothing signals their landing
+        t.notice_landed_databases();
+    }
+}
+
+/// Layers still opening are told by their open, not where they were: a map removed before
+/// theirs while they open leaves them said as they land.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_layers_opening_are_said_after_their_map_moved() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 1)})).unwrap();
+    t.run("map.remove", &json!({"name":"Before 0"})).unwrap();
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login)));
+    assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s)") && n.text.contains("Production GIS")), "{:?}", t.notices);
+}
+
+/// A connection's layers reopened in place pass over those still opening off the frame: they
+/// aren't said to have opened before they land.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_reopen_passes_over_database_layers_still_opening() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("connection.login", &json!({"id":"Production GIS","password":"first"})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    // Another layer of the database, not opening: what reopens the connection's layers.
+    let mut other = t.map().layers[0].clone();
+    other.id = t.map().layers.iter().map(|l| l.id).max().unwrap() + 1;
+    let mut source: rustgis_map::source::SourceLayer =
+        serde_json::from_value(json!({"postgis":{"database":server.dsn(),"table":"other","family":"Lines"}})).unwrap();
+    source.error = Some("not read yet".into());
+    other.source = Some(source);
+    let key = {
+        let (_, db) = crate::connections::layer_database(other.source.as_ref().unwrap()).unwrap();
+        crate::connections::database_key(&crate::sources::redact(db)).unwrap()
+    };
+    t.map_mut().layers.push(other);
+    t.notices.clear();
+    crate::cmd::connections::resolve_keys(&mut t, &[key]);
+    assert!(!t.notices.iter().any(|n| n.text.contains("opened again")), "{:?}", t.notices);
+    assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.is_pending())));
+    server.let_go();
+    land_databases(&mut t);
+}
+
+/// A login given while the layers opened isn't rejected by the refusal of the one they opened
+/// with: it is tried on them as they land.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refusal_landing_keeps_the_login_given_since() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("connection.login", &json!({"id":"Production GIS","password":"first"})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    t.run("connection.login", &json!({"id":"Production GIS","password":"second"})).unwrap();
+    server.let_go();
+    land_databases(&mut t);
+    let sent = server.passwords.lock().unwrap().clone();
+    assert_eq!(sent.first().map(String::as_str), Some("first"));
+    assert!(sent.iter().any(|p| p == "second"), "{sent:?}");
+}
+
+/// A project replaced within a command that fails comes back with its layers still opening,
+/// said as they land.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_layers_opening_come_back_with_their_project() {
+    let server = HeldPostgres::start(1);
+    let mut t = Session::new(Project::default());
+    t.in_place_wait = false;
+    t.run("connection.new", &json!({"kind":"postgres","name":"Production GIS","address":server.dsn()})).unwrap();
+    t.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    let other = serde_json::to_string(&Project::default()).unwrap();
+    let failed = t.guarded("Replace then fail", true, |s| {
+        s.run("project.openText", &json!({"text":other}))?;
+        Err("failed after".into())
+    });
+    assert!(failed.is_err());
+    assert!(!t.opening_databases.is_empty());
+    t.notices.clear();
+    server.let_go();
+    land_databases(&mut t);
+    assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s)") && n.text.contains("Production GIS")), "{:?}", t.notices);
 }
 
 /// A project of a server's tables opened in a window opens them off the frame, together, as
@@ -44959,7 +45142,13 @@ fn a_window_opens_database_layers_off_the_frame() {
 fn postgis_live_project_reopens_off_the_frame() {
     let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
     // A project keeps no password: each session logs in to its saved connection for this session.
-    let (address, password) = dsn.split_once(" password=").unwrap_or((dsn.as_str(), ""));
+    // Split as a connection's address is, keeping any option after the password.
+    let (rustgis_data::source::duckdb::Database::Postgres(address), password) =
+        rustgis_data::source::duckdb::Database::parse_secret(&format!("postgres:{dsn}"))
+    else {
+        panic!("RUSTGIS_TEST_POSTGIS is not a PostgreSQL address");
+    };
+    let (address, password) = (address.as_str(), password.unwrap_or_default());
     let mut s = world();
     for (layer, table) in s.map_mut().layers.iter_mut().zip(["cities", "wells", "mixed"]) {
         layer.source = Some(serde_json::from_value(json!({"postgis":{"database":address,"table":table,"family":"Points"}})).unwrap());
@@ -44986,11 +45175,6 @@ fn postgis_live_project_reopens_off_the_frame() {
     let mut window = logged_in(false);
     window.run("project.openText", &json!({"text": text})).unwrap();
     assert!(window.map().layers.iter().take(3).all(|l| l.source.as_ref().is_some_and(|s| !s.is_open() && s.is_pending())));
-    let start = std::time::Instant::now();
-    while !window.opening_databases.is_empty() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the layers never landed");
-        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the opens run on their own thread; nothing signals their landing
-        window.notice_landed_databases();
-    }
+    land_databases(&mut window);
     assert_eq!(opened(&here), opened(&window));
 }

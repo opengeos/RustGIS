@@ -264,6 +264,10 @@ pub struct SourceLayer {
     /// The last open failed because the server refused the login (no password given this session, or a wrong one).
     #[serde(skip)]
     pub login: bool,
+    /// Which open off the frame ([`SourceLayer::defer_database_open`]) this source was last given,
+    /// kept by its copies and once it has landed: what tells its layer apart wherever it moved.
+    #[serde(skip)]
+    deferred_open: Option<u64>,
     /// Runtime-only: imported source selection awaits an explicit reconnect or exact peer retention.
     #[serde(skip)]
     reconnect_required: bool,
@@ -852,7 +856,9 @@ impl rustgis_data::progress::Probe for OpeningProgress {
 type LocalWork = Box<dyn FnOnce() -> rustgis_data::Result<Box<dyn FeatureSource>> + Send>;
 
 /// A source's open waiting to run off the frame: its result lands in the source's slot, which
-/// it doesn't keep alive (a source let go stops it at its next check of Cancel).
+/// it doesn't keep alive. Once every copy of the source is let go (a layer removed, a project
+/// replaced for good), its Cancel says so ([`OpeningProgress`]): one not started yet doesn't
+/// start, and one connecting stops once it has connected (connecting has no check of its own).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LocalOpen {
     land: Weak<OpeningState>,
@@ -1154,6 +1160,7 @@ impl SourceLayer {
             schema_refused: _,
             error_said: _,
             login: _,
+            deferred_open: _,
             reconnect_required: _,
             limit: _,
             reads: _,
@@ -2111,6 +2118,7 @@ impl SourceLayer {
         self.reset();
         self.conversion_info = None;
         self.login = false;
+        self.deferred_open = None;
         self.opening = Some(slot);
         open
     }
@@ -2146,7 +2154,16 @@ impl SourceLayer {
         };
         self.conversion_fallback = None;
         self.conversion_notes_unsaid.clear();
-        Some(self.begin_local(work))
+        let open = self.begin_local(work);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.deferred_open = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+        Some(open)
+    }
+
+    /// The open off the frame this source was last given ([`SourceLayer::defer_database_open`]),
+    /// still opening or landed: one number for each, never reused.
+    pub fn deferred_open(&self) -> Option<u64> {
+        self.deferred_open
     }
 
     /// A local source still opening: items read, known total and Cancel state.
@@ -3096,6 +3113,7 @@ impl SourceLayer {
             schema_refused: _,
             error_said: _,
             login: _,
+            deferred_open: _,
             reconnect_required: _,
             limit: _,
             reads: _,
@@ -3919,5 +3937,25 @@ mod tests {
         assert_eq!(c.insert_rows, vec![2, 3]);
         // The hash is the same however often it is taken.
         assert_eq!(super::row_hash(now[1].as_row()), super::row_hash(row(2, "bee").as_row()));
+    }
+
+    /// A deferred open whose source was let go before it ran doesn't start: its Cancel says so.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_deferred_open_whose_source_was_let_go_never_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let mut src = super::SourceLayer::default();
+        let work = {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.store(true, Ordering::Relaxed);
+                Err(rustgis_data::DataError::Format("opened".into()))
+            })
+        };
+        let open = src.begin_local(work);
+        drop(src);
+        assert!(!open.run());
+        assert!(!ran.load(Ordering::Relaxed));
     }
 }
