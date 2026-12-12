@@ -312,6 +312,12 @@ impl Conn {
     /// READ`), for a walk that hands on rows as it reads them. A connection that dropped while
     /// idle shows when the transaction begins, and only then is `f` run on a new one: once `f`
     /// ran, running it again would hand on rows twice.
+    ///
+    /// The walk holds its client from the pool until it ends, as one long read does: on an
+    /// editable connection (a pool of one) another read or an edit waits for it. Its transaction is
+    /// idle between fetches while the visitor runs, so a server's `idle_in_transaction_session_timeout`
+    /// shorter than one chunk's work ends the walk with an error, and its snapshot holds back vacuum
+    /// of the rows it can see until it ends.
     fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut lease = self.lease()?;
         for attempt in 0..2 {
@@ -2078,8 +2084,8 @@ impl FeatureSource for PostgisSource {
 }
 
 /// The rows a walk ([`PostgisSource::visit_chunks`]) fetches first, before it knows their size:
-/// few, as a row of a large boundary can run to megabytes.
-const FETCH_FIRST: i32 = 16;
+/// one, as a row of a large boundary can run to megabytes.
+const FETCH_FIRST: i32 = 1;
 
 /// The most rows a walk fetches at once, however small they are.
 const FETCH_MOST: i32 = 16_384;
