@@ -326,7 +326,9 @@ pub mod sample_data {
         Ok(())
     }
 
-    /// Checks that `text` can stand in for the built-in countries and returns it read. It reads the
+    /// Checks that `text` can stand in for the built-in countries and returns it read: its fields
+    /// the built-in countries', in its own order (#4196; a swap takes the dataset whole, and its
+    /// fields are found by name). It reads the
     /// whole file, once per view and run: a few milliseconds for a simplified one, about 85 ms for
     /// an original one, which the desktop app checks on the download's thread. A file the reader
     /// skips features of is refused: a worldview missing countries isn't usable.
@@ -343,7 +345,11 @@ pub mod sample_data {
         if ds.features.len() < 100 {
             return Err(format!("{} countries, fewer than 100", ds.features.len()));
         }
-        if built_in.is_empty() || names(&ds) != *built_in {
+        let sorted = |mut n: Vec<String>| {
+            n.sort();
+            n
+        };
+        if built_in.is_empty() || sorted(names(&ds)) != sorted(built_in.clone()) {
             return Err("its fields aren't the built-in countries'".into());
         }
         if !ds.features.rows().all(|f| matches!(f.geometry(), Some(Geometry::Polygon(_)))) {
@@ -14290,7 +14296,26 @@ mod tests {
             }
         }
         let v = View::new(Worldview::from_code("vnm").unwrap(), Detail::Original);
-        install(v, dense.to_string()).unwrap();
+        // Its properties written in reverse alphabetical order, whatever order the built-in
+        // countries (or an offline data folder's) give them: the same fields, in its own order.
+        let features: Vec<String> = dense["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let props = f["properties"].as_object().unwrap();
+                let reversed: Vec<String> =
+                    props.iter().rev().map(|(k, v)| format!("{}:{v}", serde_json::Value::from(k.as_str()))).collect();
+                format!(r#"{{"type":"Feature","properties":{{{}}},"geometry":{}}}"#, reversed.join(","), f["geometry"])
+            })
+            .collect();
+        install(v, format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))).unwrap();
+        let names = |v: View| sample_data::dataset(v).unwrap().fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let mut reversed = names(View::DEFAULT);
+        reversed.sort();
+        reversed.reverse();
+        assert_ne!(names(View::DEFAULT), reversed, "the fixture's order must differ from the built-in one");
+        assert_eq!(names(v), reversed);
         let full: usize = world_of(v).iter().map(rustgis_map::lod::vertices).sum();
         assert!(full > OUTLINE_LEVELS_ABOVE, "{full}");
         let built_in: usize = world_of(View::DEFAULT).iter().map(rustgis_map::lod::vertices).sum();

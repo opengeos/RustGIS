@@ -35789,15 +35789,15 @@ fn shapefile_exports_say_which_field_names_they_changed() {
                 changed(&s, mark),
                 [format!(
                     "{out}: 2 field names were changed to fit a Shapefile (10 bytes at most, unique ignoring case): \
-                     'Population_2021' → 'Population', 'population_2020' → 'populati_1'"
+                     'population_2020' → 'population', 'Population_2021' → 'Populati_1'"
                 )],
                 "stream {stream}, .{ext}"
             );
             // The names the notice gives are the file's.
             let back = s.run("layer.addData", &json!({"path": out})).unwrap()["layer"].as_u64().unwrap() as u32;
             let names: Vec<&str> = s.map().layer(back).unwrap().dataset.fields.iter().map(|f| f.name.as_str()).collect();
-            // The reader orders the fields by name, capitals first.
-            assert_eq!(names, ["Population", "id", "populati_1"], "stream {stream}, .{ext}");
+            // In the source file's order (#4196).
+            assert_eq!(names, ["population", "Populati_1", "id"], "stream {stream}, .{ext}");
         }
         // Other formats keep the names and say nothing of them.
         let mark = s.notice_mark();

@@ -4188,9 +4188,11 @@ fn stack_by_stacks_a_charts_bars() {
     assert_eq!(stack(&h), None);
     h.get_by_role_and_label(Role::ComboBox, "Stack by").click();
     h.run_steps(2);
-    h.get_by_label("income_grp").click();
+    // One near the top of the list: the countries' fields come in their file's order (#4196),
+    // and the last is past the list's height.
+    h.get_by_label("region_un").click();
     h.run_steps(3);
-    assert_eq!(stack(&h).as_deref(), Some("income_grp"));
+    assert_eq!(stack(&h).as_deref(), Some("region_un"));
     // Taking a mean lets the stack go, and the row with it.
     h.state_mut().run("layout.update", json!({"layout": li, "element": id, "statistic": "mean"})).unwrap();
     h.run_steps(2);

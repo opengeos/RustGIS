@@ -102,6 +102,9 @@ struct Scan {
     swapped: usize,
     /// The places of features whose heights reading drops.
     zm: Vec<u32>,
+    /// Where the features that name a property first are, read again for the order of their
+    /// keys once the scan is done ([`order_fields`]): a parsed feature holds them sorted (#4196).
+    naming: Vec<Place>,
     /// Features [`paced`](Scan::pace) so far, and the byte the progress was counted to.
     paced: usize,
     paced_to: u64,
@@ -133,6 +136,11 @@ impl Scan {
         // read whole, so features have the same ids both ways.
         // Every feature's properties count in the schema, those with unreadable geometry too.
         if let Some(props) = f.get("properties").and_then(Json::as_object) {
+            if props.keys().any(|k| self.schema.index(k).is_none())
+                && let Ok(len) = u32::try_from(len)
+            {
+                self.naming.push(Place { offset, len });
+            }
             for (k, v) in props {
                 self.schema.see(k, v);
             }
@@ -275,11 +283,13 @@ impl GeoJsonSource {
             Some((1, _)) => GeometryType::Polyline,
             Some(_) => GeometryType::Polygon,
         };
+        let mut fields = scan.schema.fields();
+        order_fields(&mut file, &scan.naming, &mut fields)?;
         let mut info = SourceInfo {
             name: name.to_string(),
             format: "GeoJSON",
             geometry_type,
-            fields: scan.schema.fields(),
+            fields,
             extent,
             count: Some(scan.places.len() as u64),
             crs: reproject.label(),
@@ -596,6 +606,34 @@ impl GeoJsonSource {
     }
 }
 
+/// Puts `fields` in the order the features at `naming` first give their keys, as a file read
+/// whole has them (#4196): each of those features is read again, its keys in its text's order.
+/// One that can't be read again as it was (the file changed, or a read failed) fails the open.
+fn order_fields(file: &mut std::fs::File, naming: &[Place], fields: &mut [crate::Field]) -> Result<()> {
+    if naming.is_empty() {
+        return Ok(());
+    }
+    file.rewind()?;
+    let mut f = BufReader::with_capacity(BUFFER, file);
+    let (mut pos, mut buf) = (0u64, Vec::new());
+    let mut first = std::collections::HashMap::new();
+    for place in naming {
+        crate::progress::check()?;
+        if !load_place(&mut f, &mut pos, &mut buf, place) {
+            return Err(bad("the file couldn't be read again as it was opened. Reopen the layer and try again"));
+        }
+        let text = std::str::from_utf8(place_text(&buf))
+            .map_err(|_| bad("the file couldn't be read again as it was opened. Reopen the layer and try again"))?;
+        for key in crate::io::property_keys(text) {
+            if !first.contains_key(&*key) {
+                first.insert(key.into_owned(), first.len());
+            }
+        }
+    }
+    fields.sort_by_key(|field| first.get(field.name.as_str()).copied().unwrap_or(usize::MAX));
+    Ok(())
+}
+
 /// The feature at `place`, read through `f` (at `pos`, which is kept up to date): `None` when the
 /// file has changed since it was opened.
 fn read_place(f: &mut BufReader<impl Read + Seek>, pos: &mut u64, buf: &mut Vec<u8>, place: &Place) -> Option<Json> {
@@ -810,6 +848,57 @@ impl FeatureSink for InText<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ordering the fields fails when a feature that names them can't be read again, rather than
+    /// leaving them sorted with nothing said (#4196).
+    #[test]
+    fn fields_are_not_left_unordered_when_a_naming_feature_cant_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.geojson");
+        std::fs::write(&path, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut fields = vec![crate::Field::new("b", crate::FieldType::Integer), crate::Field::new("a", crate::FieldType::Integer)];
+        let past_the_end = [Place { offset: 1000, len: 10 }];
+        let error = order_fields(&mut file, &past_the_end, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("couldn't be read again"), "{error}");
+        assert!(order_fields(&mut file, &[], &mut fields).is_ok());
+        // Nor when its text is no longer UTF-8 (the file changed since it was scanned).
+        let bytes = b"{\"properties\":{\"a\":1,\"b\":\"\xff\"}}";
+        std::fs::write(&path, bytes).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let whole = [Place { offset: 0, len: bytes.len() as u32 }];
+        let error = order_fields(&mut file, &whole, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("couldn't be read again"), "{error}");
+    }
+
+    /// A GeoJSON file read in place has its fields in the order its features first give them,
+    /// read into memory or through a buffer (#4196), and each row's values under the right ones.
+    #[test]
+    fn geojson_in_place_fields_come_in_the_files_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fields.geojson");
+        std::fs::write(
+            &path,
+            r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"name":"a","zeta":1,"Beta":2,"alpha":3},"geometry":{"type":"Point","coordinates":[1,2]}},
+            {"type":"Feature","properties":{"omega":1,"name":"b"},"geometry":{"type":"Point","coordinates":["x",4]}},
+            {"type":"Feature","properties":{"Beta":5,"zed":1},"geometry":{"type":"Point","coordinates":[3,4]}}]}"#,
+        )
+        .unwrap();
+        for limit in [0, u64::MAX] {
+            let source = GeoJsonSource::open_with(&path, "fields", limit).unwrap();
+            let names: Vec<_> = source.info().fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["name", "zeta", "Beta", "alpha", "omega", "zed"], "{limit}");
+            let result = source.read(&Request::all()).unwrap();
+            assert_eq!(result.features.len(), 2);
+            assert_eq!(
+                result.features[0].attrs[..4],
+                [crate::Value::Text("a".into()), crate::Value::Int(1), crate::Value::Int(2), crate::Value::Int(3)]
+            );
+            assert_eq!(result.features[1].attrs[2], crate::Value::Int(5));
+            assert_eq!(result.features[1].attrs[5], crate::Value::Int(1));
+        }
+    }
 
     #[test]
     fn geojson_linked_reports_overwritten_features() {
