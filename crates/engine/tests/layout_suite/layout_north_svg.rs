@@ -5,6 +5,28 @@ use super::*;
 const SQUARE: &str =
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="param(fill) #f00"/></svg>"#;
 
+/// A scratch folder for one test, removed when it ends, a failed assertion too.
+struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn scratch(tag: &str) -> Scratch {
+    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    Scratch(dir)
+}
+
 fn arrowed(params: Value) -> Result<(Session, u64), String> {
     let mut s = world();
     map_layout(&mut s);
@@ -75,13 +97,11 @@ fn another_element_takes_no_svg() {
 
 #[test]
 fn a_path_reads_the_file() {
-    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("file");
     let file = dir.join("n.svg");
     std::fs::write(&file, SQUARE).unwrap();
     let (s, id) = arrowed(json!({"path": file.to_str().unwrap()})).unwrap();
     assert_eq!(saved(&s, id)["svg"], json!(SQUARE));
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -105,13 +125,11 @@ fn a_locked_north_arrow_keeps_its_svg_when_told_null() {
 
 #[test]
 fn a_null_svg_beside_a_path_gives_the_path() {
-    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-null-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("null");
     let file = dir.join("n.svg");
     std::fs::write(&file, SQUARE).unwrap();
     let (s, id) = arrowed(json!({"svg": null, "path": file.to_str().unwrap()})).unwrap();
     assert_eq!(saved(&s, id)["svg"], json!(SQUARE));
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A copy of the layout (an undo step, the view's placed copy) shares the arrow's SVG text, not a
@@ -145,13 +163,11 @@ fn an_image_given_to_a_north_arrow_is_refused_not_ignored() {
 
 #[test]
 fn a_blank_svg_beside_a_path_gives_the_path() {
-    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-blank-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("blank");
     let file = dir.join("n.svg");
     std::fs::write(&file, SQUARE).unwrap();
     let (s, id) = arrowed(json!({"svg": "", "path": file.to_str().unwrap()})).unwrap();
     assert_eq!(saved(&s, id)["svg"], json!(SQUARE));
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -162,12 +178,10 @@ fn an_svg_over_the_cap_is_refused() {
     // Over the arrow's own cap, well under a marker's.
     let mid = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><!--{}--></svg>", "x".repeat(300 << 10));
     refused(&mut s, id, json!({"svg": mid}), "over 256 KiB");
-    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-cap-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("cap");
     let file = dir.join("big.svg");
     std::fs::write(&file, &mid).unwrap();
     refused(&mut s, id, json!({"path": file.to_str().unwrap()}), "over 256 KiB");
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -188,8 +202,7 @@ fn an_edit_that_is_not_a_colour_keeps_the_svg() {
 
 #[test]
 fn a_path_on_an_existing_arrow_reads_the_file_and_one_that_is_not_an_svg_leaves_it() {
-    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-update-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("update");
     let (file, bad) = (dir.join("n.svg"), dir.join("bad.svg"));
     std::fs::write(&file, SQUARE).unwrap();
     std::fs::write(&bad, "not an svg").unwrap();
@@ -198,19 +211,16 @@ fn a_path_on_an_existing_arrow_reads_the_file_and_one_that_is_not_an_svg_leaves_
     assert_eq!(saved(&s, id)["svg"], json!(SQUARE));
     refused(&mut s, id, json!({"path": bad.to_str().unwrap()}), "north arrow's image");
     assert_eq!(saved(&s, id)["svg"], json!(SQUARE));
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn an_empty_file_is_refused_and_leaves_the_svg() {
-    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-empty-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("empty");
     let empty = dir.join("empty.svg");
     std::fs::write(&empty, "  \n").unwrap();
     let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
     refused(&mut s, id, json!({"path": empty.to_str().unwrap()}), "SVG file is empty");
     assert!(arrowed(json!({"path": empty.to_str().unwrap()})).is_err());
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A saved SVG that can't be drawn leaves the built-in arrow, and every export says so, once
@@ -218,8 +228,7 @@ fn an_empty_file_is_refused_and_leaves_the_svg() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_saved_svg_that_cant_be_drawn_is_said_by_every_export() {
-    let dir = std::env::temp_dir().join(format!("rustgis-north-svg-said-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("said");
     let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
     let said_of = |s: &mut Session, file: &str| -> Vec<String> {
         let mark = s.notice_mark();
@@ -249,7 +258,6 @@ fn a_saved_svg_that_cant_be_drawn_is_said_by_every_export() {
     // Taking the SVG away, as the notice says, ends it.
     s.run("layout.update", &json!({"element": id, "svg": null})).unwrap();
     assert!(said_of(&mut s, "c.png").is_empty());
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The keys an SVG arrow takes and doesn't draw (#4308): `layout.update` and `layout.addElement`
@@ -311,4 +319,33 @@ fn keys_an_svg_arrow_does_not_draw_are_said() {
     let mark = w.notice_mark();
     w.run("layout.addElement", &json!({"kind": "northArrow", "style": "star"})).unwrap();
     assert!(said_by(&w, mark).is_empty());
+}
+
+/// A PDF or SVG export draws an arrow's SVG as a picture, not vectors, and says so with the arrow's
+/// name (#4308); a PNG, which is pixels anyway, and an arrow with none say nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pdf_or_svg_export_says_it_draws_the_arrows_svg_as_a_picture() {
+    use rustgis_data::loss::LossCode;
+    let dir = scratch("picture");
+    let said_of = |s: &mut Session, file: &str| -> Vec<(String, Option<LossCode>)> {
+        let mark = s.notice_mark();
+        let path = dir.join(file).display().to_string();
+        s.run("layout.export", &json!({"path": path, "dpi": 36})).unwrap();
+        let notices = s.notices_since(mark);
+        notices.iter().filter(|n| n.text.contains("as a picture")).map(|n| (n.text.clone(), n.loss())).collect()
+    };
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    assert!(said_of(&mut s, "a.png").is_empty());
+    for file in ["a.pdf", "a.svg"] {
+        let said = said_of(&mut s, file);
+        assert_eq!(said.len(), 1, "{file}: {said:?}");
+        assert_eq!(said[0].1, Some(LossCode::ApproximatedNorthSvg), "{file}");
+        assert!(said[0].0.contains("\"North Arrow\" (") && said[0].0.contains("256 to 700 pixels"), "{file}: {said:?}");
+    }
+    // Without an SVG the arrow is vectors: nothing to say in any format.
+    s.run("layout.update", &json!({"element": id, "svg": null})).unwrap();
+    for file in ["b.pdf", "b.svg"] {
+        assert!(said_of(&mut s, file).is_empty(), "{file}");
+    }
 }

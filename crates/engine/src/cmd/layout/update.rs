@@ -53,7 +53,9 @@ pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: us
     else {
         return;
     };
-    let (sets_fill, sets_outline) = rustgis_render::north_svg_takes_colours(text);
+    // Only read when a colour is given: the SVG may be 256 KiB.
+    let (sets_fill, sets_outline) =
+        if gives(p, "fill") || gives(p, "outline") { rustgis_render::north_svg_takes_colours(text) } else { (true, true) };
     let bare: Vec<&str> =
         [("fill", sets_fill), ("outline", sets_outline)].into_iter().filter(|(k, sets)| !sets && gives(p, k)).map(|(k, _)| k).collect();
     let given: Vec<&str> = ["style", "font", "fallback"].into_iter().chain(HALO_KEYS).filter(|k| gives(p, k)).collect();

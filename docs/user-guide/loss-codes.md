@@ -592,6 +592,16 @@ PDF text may be drawn with a substitute font, or not drawn, because a font the p
 
 **What to do:** Embed the original fonts in the PDF before importing it, and where an embedded font can't be read, regenerate the PDF with a readable copy of it.
 
+### `approximated.north-svg` { #approximated.north-svg }
+
+A layout north arrow's own SVG was drawn as a picture in a PDF or SVG export, 256 to 700 pixels on its longer side, not as vectors, so a large arrow in a high-resolution print is softer than the built-in vector arrow.
+
+**Where you see it:** a PDF or SVG export of a layout that has a north
+arrow drawn from its own SVG (`svg` on a north arrow). A PNG export is pixels anyway, and the
+built-in arrow is vectors, so neither says it.
+
+**What to do:** Where a sharp arrow matters, use the built-in arrow, or export a PNG at the resolution you need.
+
 ## Assumed
 
 Assumed means RustGIS had to guess something the data did not say, so the result may be wrong if the guess is.

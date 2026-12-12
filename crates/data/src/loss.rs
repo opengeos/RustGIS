@@ -371,6 +371,12 @@ loss_codes! {
         "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
         "Export in a coordinate system that holds the positions, such as WGS 84."
     ),
+    ApproximatedNorthSvg => (
+        "approximated.north-svg",
+        Approximated,
+        "A layout north arrow's own SVG was drawn as a picture in a PDF or SVG export, 256 to 700 pixels on its longer side, not as vectors, so a large arrow in a high-resolution print is softer than the built-in vector arrow.",
+        "Where a sharp arrow matters, use the built-in arrow, or export a PNG at the resolution you need.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
