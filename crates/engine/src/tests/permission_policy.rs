@@ -2828,6 +2828,14 @@ fn permission_policy_full_access_refuses_a_north_arrow_svg_in_the_settings() {
     let arrow = s.run_scoped(full.clone(), &Call::command("layout.addElement", json!({"kind":"northArrow"}))).unwrap();
     let protected = std::env::temp_dir().join(format!("rustgis-north-protected-{}", std::process::id()));
     std::fs::create_dir(&protected).unwrap();
+    // Removed when the test ends, a failed assertion too.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    let _gone = Gone(protected.clone());
     rustgis_plugins::store::set_dir(Some(protected.clone()));
     std::fs::write(
         protected.join("n.svg"),
@@ -2843,7 +2851,6 @@ fn permission_policy_full_access_refuses_a_north_arrow_svg_in_the_settings() {
         .run_scoped(full, &Call::command("layout.update", json!({"element":arrow["element"],"path":protected.join("n.svg")})))
         .unwrap_err();
     assert!(error.contains(said), "{error}");
-    std::fs::remove_dir_all(protected).ok();
 }
 
 /// A scoped run (the Assistant, a plugin) that stops at a north arrow's blank `path` names an SVG

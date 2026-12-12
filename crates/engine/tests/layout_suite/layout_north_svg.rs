@@ -485,3 +485,27 @@ fn a_colour_edit_is_not_refused_for_a_saved_svg_that_cant_be_drawn() {
     // An SVG that draws is still checked with a new colour: this one only has to draw.
     s.run("layout.update", &json!({"element": id, "svg": SQUARE, "fill": "#445566"})).unwrap();
 }
+
+/// A saved SVG that can't be drawn leaves the built-in arrow, which does apply the arrow's style,
+/// font and halo: an update that gives them isn't told the SVG draws the arrow (#4308).
+#[test]
+fn keys_are_not_said_ignored_for_a_saved_svg_that_cant_be_drawn() {
+    let said_by = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark)
+            .iter()
+            .map(|n| n.text.clone())
+            .filter(|t| t.contains("the SVG draws the arrow") || t.contains("has no param("))
+            .collect()
+    };
+    let (mut s, id) = arrowed(json!({"svg": SQUARE})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "style": "star", "outline": "#112233"})).unwrap();
+    assert!(!said_by(&s, mark).is_empty(), "the control: an SVG that draws says it");
+    let kind = &mut s.project.layouts[0].elements.iter_mut().find(|e| u64::from(e.id) == id).unwrap().kind;
+    let rustgis_map::layout::ElementKind::NorthArrow { svg, .. } = kind else { panic!("a north arrow") };
+    *svg = Some("not an image".into());
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "style": "compass", "font": "serif", "outline": "#334455"})).unwrap();
+    let said = said_by(&s, mark);
+    assert!(said.is_empty(), "{said:?}");
+}

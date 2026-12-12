@@ -54,6 +54,11 @@ pub(in crate::cmd::layout) fn say_svg_arrow_keys_ignored(s: &mut Session, li: us
     else {
         return;
     };
+    // An SVG that can't be drawn leaves the built-in arrow, which applies every one of these keys:
+    // the view and every export say what happened to the SVG.
+    if rustgis_render::north_svg(text, *fill, *outline).is_err() {
+        return;
+    }
     // Only read when a colour is given: the SVG may be 256 KiB.
     let takes = if gives(p, "fill") || gives(p, "outline") {
         rustgis_render::north_svg_takes_colours(text)

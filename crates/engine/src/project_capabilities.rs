@@ -2156,7 +2156,8 @@ fn adds_with_svg(params: &Value) -> bool {
 /// A layout command that gives a north arrow an SVG (#4308), read as
 /// [`command_uses_north_arrow_font`] reads its font, and a saved `layout.update` with an `svg`
 /// text too: only a north arrow takes one, and an older reader would apply the rest of its keys and
-/// leave the built-in arrow. A `path` doesn't say what kind of element it changes, so it requires nothing.
+/// leave the built-in arrow. On `layout.update` a `path` doesn't say what kind of element it
+/// changes, so it requires nothing; `layout.addElement` names the kind, so its `path` does.
 fn command_uses_north_arrow_svg(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => adds_with_svg(params),

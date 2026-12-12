@@ -97,7 +97,7 @@ pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_
     Ok(inputs)
 }
 
-/// Binds a picture's or a north arrow's SVG's exact path, or an empty list for an element that reads no files.
+/// Binds the exact path of a picture's image or a north arrow's SVG, or an empty list for an element that reads no files.
 /// `kind` is the element's, when it takes a file: a north arrow's refusals say SVG, a picture's say image.
 fn bind_picture_file(inputs: &mut crate::cmd::Inputs, p: &Value, kind: Option<&str>) -> Result<(), String> {
     let path = match kind {
