@@ -37,6 +37,8 @@ pub(super) struct Converted {
     /// A fill symbol's outline, drawn in levels; `None` for a symbol with no outline, or not a
     /// fill's.
     pub outline_level: Option<Outline>,
+    /// The shadows and glows its layers' draw effects give, each layer's that has any.
+    pub effects: Vec<super::effects::Effects>,
 }
 
 /// A fill symbol's outline in levels: the pass it is drawn at, and its top fill's (level 0 with no
@@ -149,17 +151,14 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
     if marks && by.size.is_some() && sized_layers < layers.len() {
         report.approximated(layer, "the layers of a marker sized by expression, all scaled with its size");
     }
-    for (l, _) in &layers {
-        if has_effect(*l) {
-            report.skipped(layer, "draw effects (shadows, glows, blurs and the like)");
-        }
-    }
+    let effects: Vec<_> = layers.iter().filter_map(|(l, _)| super::effects::read(*l, reference, layer, report)).collect();
     let mut out = match sym.attribute("type") {
         Some("fill") => fill(&layers, reference, levels, layer, report),
         Some("line") => line(&layers, reference, levels, layer, report),
         _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
     };
     out.rotation = rotation;
+    out.effects = effects;
     if sym.attribute("type") == Some("fill") {
         // A fill kept alone for its symbol level, whose colour an expression sets: it takes the
         // symbol's colour, as the plain fill it stands for does.
@@ -588,7 +587,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     let top = stack.iter().enumerate().map(|(i, f)| f.level_at(i)).max().unwrap_or(0);
     // (Whether it shows, an expression's colour or width included, `read` decides.)
     let outline_level = levels.then(|| Outline { pass: outline_pass.unwrap_or(top), top });
-    Converted { symbol, strokes: Vec::new(), rotation: None, by: SymbolBy::default(), fills: stack, outline_level }
+    Converted { symbol, strokes: Vec::new(), rotation: None, by: SymbolBy::default(), fills: stack, outline_level, effects: Vec::new() }
 }
 
 /// A shown polygon outline (at `pass` in levels, its colour and width `now`) over one shown
@@ -844,7 +843,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
         }
         None => hidden(),
     };
-    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new(), outline_level: None }
+    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new(), outline_level: None, effects: Vec::new() }
 }
 
 /// A marker line (`hash` false) or hashed line as strokes of markers or hash marks along the line:
@@ -904,7 +903,7 @@ fn along(
             report.skipped(layer, "data-defined symbol settings (from fields or expressions)");
         }
         if has_effect(sub) {
-            report.skipped(layer, "draw effects (shadows, glows, blurs and the like)");
+            report.skipped(layer, "draw effects of the markers along a line");
         }
         let sp = settings(sub, unit);
         let class = sub.attribute("class").unwrap_or_default();
@@ -1142,7 +1141,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
             .iter()
             .all(|m| m.offset == 0.0 && m.level.unwrap_or(0) == 0 && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0));
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
-    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new(), outline_level: None }
+    Converted { symbol, strokes, rotation: None, by: SymbolBy::default(), fills: Vec::new(), outline_level: None, effects: Vec::new() }
 }
 
 /// Whether `path` starts from a root (`/…`, `\\…`) or names a drive (`C:\…`, or `C:x`, as `is_relative` counts

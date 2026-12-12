@@ -11,6 +11,7 @@
 
 mod annotation;
 mod diagram;
+mod effects;
 mod expr;
 mod labels;
 mod layout;
@@ -293,6 +294,10 @@ pub struct Style {
     /// What a 2.5D layer left flat draws otherwise than QGIS (its farthest-first order), said
     /// only where it lies flat ([`Style::left_flat`]). Import metadata only.
     pub extrusion_flat_notes: Vec<String>,
+    /// Its drop shadow and glow, from QGIS's draw effects (the renderer's, else a symbol layer's),
+    /// both set when a renderer is read: `Some(None)` takes one the layer had off.
+    pub shadow: Option<Option<crate::effects::DropShadow>>,
+    pub glow: Option<Option<crate::effects::OuterGlow>>,
     /// Its points drawn as a heat map (QGIS's heat map renderer), applied to a point layer.
     pub heat: Option<crate::effects::HeatMap>,
     /// The heat map's radius is in the map's units, made metres by [`Style::check_heat`] where
@@ -592,6 +597,12 @@ impl Style {
         }
         if let Some(r) = &self.renderer {
             layer.renderer = r.clone();
+        }
+        if let Some(sh) = self.shadow {
+            layer.shadow = sh;
+        }
+        if let Some(g) = self.glow {
+            layer.glow = g;
         }
         if let Some(s) = &self.line_strokes {
             layer.line_strokes = s.clone();

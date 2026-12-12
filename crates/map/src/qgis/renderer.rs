@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use roxmltree::Node;
 
 use super::symbol::{self, Converted};
-use super::{NoteKind, QGIS_SCALE, Report, Style, child, expr, has_effect, two_places};
+use super::{NoteKind, QGIS_SCALE, Report, Style, child, expr, two_places};
 use crate::color::Ramp;
 use crate::symbol_by::SymbolBy;
 use crate::symbology::{ClassMethod, LineStroke, Renderer, Symbol};
@@ -26,6 +26,10 @@ pub(super) fn reference_scale(r: Node) -> Option<f64> {
 /// scale and symbol levels.
 pub(super) fn read(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     read_depth(r, layer, style, report, 0);
+    // A renderer read sets the layer's shadow and glow, to none where QGIS draws no effect.
+    if style.renderer.is_some() && style.shadow.is_none() {
+        (style.shadow, style.glow) = (Some(None), Some(None));
+    }
     // Classes switched off are kept only where they matter: in a point cluster or displacement
     // renderer, which leaves them out of its groups. Elsewhere a switched-off class draws
     // nothing either way, and the project needn't require what an older RustGIS can't read.
@@ -64,8 +68,11 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             report.approximated(layer, order_by);
         }
     }
-    if has_effect(r) {
-        report.skipped(layer, "draw effects (shadows, glows, blurs and the like)");
+    // The renderer's own effect is the layer's, drawn under all of it as QGIS draws it; a wrapper's
+    // wins over the one inside it, read after.
+    let own = super::effects::read(r, reference, layer, report);
+    if let Some(fx) = own.filter(|_| style.shadow.is_none()) {
+        (style.shadow, style.glow) = (Some(fx.shadow), Some(fx.glow));
     }
     // The symbols the renderer names, by name.
     let symbols: BTreeMap<String, Node> = child(r, "symbols")
@@ -82,8 +89,13 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     let turned = symbols.values().any(|n| symbol::turns_by_field(*n));
     // Every symbol's data-defined expressions: the first that has any are the layer's.
     let by: std::cell::RefCell<Vec<SymbolBy>> = std::cell::RefCell::new(Vec::new());
+    // Every symbol layer's shadows and glows.
+    let effects: std::cell::RefCell<Vec<super::effects::Effects>> = std::cell::RefCell::new(Vec::new());
     let read = |n: Node, report: &mut Report| {
         let c = symbol::read(n, reference, turned, levels, layer, report);
+        if let Ok(mut all) = effects.try_borrow_mut() {
+            all.extend(c.effects.iter().copied());
+        }
         if let (Some(r), Ok(mut had)) = (&c.rotation, rotation.try_borrow_mut())
             && *had.get_or_insert_with(|| r.clone()) != *r
         {
@@ -129,6 +141,7 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
         "heatmapRenderer" => heatmap(r, layer, style, report),
         other => report.skipped(layer, format!("its {other} renderer")),
     }
+    symbol_effects(&effects.take(), layer, style, report);
     // A renderer read here (not by the one inside a wrapper) says whether its markers turn.
     let wrapper = matches!(kind, "pointCluster" | "pointDisplacement" | "invertedPolygonRenderer" | "mergedFeatureRenderer");
     if style.renderer.is_some() && !wrapper {
@@ -166,6 +179,22 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             );
         }
         style.fill_outline_level = Some(level);
+    }
+}
+
+/// Its symbol layers' shadows and glows (`all`) as the layer's, where the renderer gave it none: the
+/// first, drawn under the whole layer rather than under each feature's symbol layer in turn, as
+/// QGIS draws it. Different ones, or ones besides the renderer's, are noted.
+fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Style, report: &mut Report) {
+    let Some(first) = all.first() else { return };
+    if style.shadow.is_some() {
+        report.approximated(layer, "its symbol layers' shadows and glows besides the layer's own, left out");
+        return;
+    }
+    (style.shadow, style.glow) = (Some(first.shadow), Some(first.glow));
+    report.approximated(layer, "a symbol layer's drop shadow or outer glow, drawn under the whole layer, not under each feature in turn");
+    if all.iter().any(|f| f != first) {
+        report.approximated(layer, "different shadows and glows in its symbol layers or classes, all drawn as the first");
     }
 }
 
@@ -933,6 +962,7 @@ fn switched_off() -> Converted {
         by: Default::default(),
         fills: Vec::new(),
         outline_level: None,
+        effects: Vec::new(),
     }
 }
 

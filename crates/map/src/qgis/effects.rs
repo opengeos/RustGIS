@@ -1,0 +1,170 @@
+//! QGIS paint effects (`<effect>` under a renderer or a symbol layer) as a layer's drop shadow and
+//! outer glow (#882 piece 9a): what RustGIS draws of them (#3734). QGIS draws the effects of a
+//! stack in its order, each over the last; the source (the symbols themselves) only where the
+//! stack has a `drawSource`.
+
+use roxmltree::Node;
+
+use super::{Report, child, color, in_points, prop, props};
+use crate::effects::{DropShadow, OuterGlow};
+
+/// What a QGIS effect stack gives a layer: its first drop shadow and outer glow that draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Effects {
+    pub shadow: Option<DropShadow>,
+    pub glow: Option<OuterGlow>,
+}
+
+impl Effects {
+    pub fn is_empty(&self) -> bool {
+        self.shadow.is_none() && self.glow.is_none()
+    }
+}
+
+/// The effects of `node` (a renderer or a symbol layer) switched on, read as RustGIS's shadow and
+/// glow, with what doesn't read that way noted on `layer`. `None` when it has none on, or only
+/// the plain drawing QGIS's stack starts with.
+pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut Report) -> Option<Effects> {
+    if !super::has_effect(node) {
+        return None;
+    }
+    let top = child(node, "effect")?;
+    // A stack's effects, or the one effect on its own.
+    let list: Vec<Node> = if top.attribute("type") == Some("effectStack") {
+        top.children().filter(|c| c.has_tag_name("effect")).collect()
+    } else {
+        vec![top]
+    };
+    let on = |e: &Node| prop(&props(*e), "enabled").is_none_or(|v| v == "1");
+    let mut out = Effects::default();
+    let mut unread: Vec<&'static str> = Vec::new();
+    let mut source = false;
+    let mut over_source = false;
+    let mut second = false;
+    for e in list.iter().filter(|e| on(e)) {
+        let p = props(*e);
+        // Modifier only (QGIS's draw mode 0): changes what the next effect draws, draws nothing.
+        let draws = prop(&p, "draw_mode").is_none_or(|m| m.trim() != "0");
+        match e.attribute("type").unwrap_or_default() {
+            "drawSource" => source |= draws,
+            "dropShadow" if draws => {
+                over_source |= source;
+                match out.shadow {
+                    None => out.shadow = Some(shadow(&p, reference, layer, report)),
+                    Some(_) => second = true,
+                }
+            }
+            "outerGlow" if draws => {
+                over_source |= source;
+                match out.glow {
+                    None => out.glow = Some(glow(&p, reference, layer, report)),
+                    Some(_) => second = true,
+                }
+            }
+            "dropShadow" | "outerGlow" => {}
+            "innerShadow" => unread.push("inner shadows"),
+            "innerGlow" => unread.push("inner glows"),
+            "blur" => unread.push("blurs"),
+            "color" => unread.push("colour effects (greyscale, colorise and the like)"),
+            "transform" => unread.push("transforms"),
+            "effectStack" => unread.push("effect stacks inside a stack"),
+            _ => unread.push("draw effects of other kinds"),
+        }
+    }
+    unread.sort_unstable();
+    unread.dedup();
+    if !unread.is_empty() {
+        report.skipped(layer, format!("draw effects RustGIS hasn't: {}", unread.join(", ")));
+    }
+    if second {
+        report.approximated(layer, "a second drop shadow or outer glow in one effect stack, left out");
+    }
+    if over_source {
+        report.approximated(layer, "drop shadows and outer glows drawn over its symbols, drawn under them");
+    }
+    if !out.is_empty() && !source {
+        report.approximated(layer, "a shadow or glow drawn without its symbols (no Source in its effect stack), drawn with them");
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// How much wider QGIS's blur of a radius is than RustGIS's (three box passes about a third of
+/// it wide): QGIS 4.4.0's drop shadow and outer glow, measured across their edges against
+/// RustGIS's.
+const BLUR_SCALE: f64 = 1.5;
+
+/// The share of QGIS's glow spread RustGIS widens solidly by: QGIS fades a glow out across its
+/// spread, RustGIS widens the shapes by it whole and then blurs them, so half of it draws closest
+/// (measured as [`BLUR_SCALE`] is).
+const SPREAD_SCALE: f64 = 0.5;
+
+/// A size setting `k` of an effect, `or` when it has none, in its unit `unit_key` (`offset_unit`,
+/// `blur_unit`, `spread_unit`; millimetres when it has none), in points.
+fn size(p: &[(String, String)], (k, unit_key): (&str, &str), or: f64, reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
+    let v = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(or);
+    let unit = prop(p, unit_key).or(Some("MM"));
+    in_points(v, unit, reference, layer, report)
+}
+
+/// An effect's opacity, 0 to 1: `opacity`, or QGIS 2's `transparency`.
+fn opacity(p: &[(String, String)]) -> f64 {
+    let num = |k: &str| prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    num("opacity").or_else(|| num("transparency").map(|t| 1.0 - t)).unwrap_or(1.0).clamp(0.0, 1.0)
+}
+
+/// Notes a blending mode other than the one RustGIS draws the effect with (`own`: QGIS's
+/// multiply, 13, for a shadow; normal, 0, for a glow).
+fn blending(p: &[(String, String)], own: &str, what: &str, layer: &str, report: &mut Report) {
+    if prop(p, "blend_mode").is_some_and(|m| m.trim() != own && m.trim() != "0") {
+        report.approximated(layer, format!("{what} blending modes, drawn as RustGIS blends them"));
+    }
+}
+
+/// QGIS's drop shadow (`dropShadow`): offset `offset_distance` at `offset_angle` (clockwise from
+/// up, QGIS's 135 down to the right), blurred by `blur_level`.
+fn shadow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mut Report) -> DropShadow {
+    let d = size(p, ("offset_distance", "offset_unit"), 2.0, reference, layer, report);
+    let angle = prop(p, "offset_angle").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(135.0);
+    let (sin, cos) = angle.to_radians().sin_cos();
+    blending(p, "13", "drop shadows'", layer, report);
+    let shadow = DropShadow {
+        dx: d * sin,
+        dy: -d * cos,
+        blur: BLUR_SCALE * size(p, ("blur_level", "blur_unit"), 2.645, reference, layer, report),
+        color: prop(p, "color").and_then(color).unwrap_or(crate::Rgba::rgb(0, 0, 0)),
+        opacity: opacity(p),
+    };
+    held(shadow.drawn() != shadow, layer, report);
+    shadow.drawn()
+}
+
+/// QGIS's outer glow (`outerGlow`): spread by `spread`, blurred by `blur_level`, in its single
+/// colour (a ramp's first colour, noted).
+fn glow(p: &[(String, String)], reference: Option<f64>, layer: &str, report: &mut Report) -> OuterGlow {
+    let ramp = prop(p, "color_type").is_some_and(|t| t.trim() == "1");
+    let colour = if ramp {
+        report.approximated(layer, "outer glows coloured by a ramp, drawn in its first colour");
+        prop(p, "color1")
+    } else {
+        prop(p, "single_color")
+    };
+    blending(p, "0", "outer glows'", layer, report);
+    let glow = OuterGlow {
+        spread: SPREAD_SCALE * size(p, ("spread", "spread_unit"), 2.0, reference, layer, report),
+        blur: BLUR_SCALE * size(p, ("blur_level", "blur_unit"), 2.645, reference, layer, report),
+        color: colour.and_then(color).unwrap_or(crate::Rgba::rgb(255, 255, 255)),
+        opacity: opacity(p),
+    };
+    held(glow.drawn() != glow, layer, report);
+    glow.drawn()
+}
+
+/// Notes an offset, a spread or a blur past what RustGIS draws, drawn at its limit.
+fn held(past: bool, layer: &str, report: &mut Report) {
+    if past {
+        report.approximated(
+            layer,
+            "shadows and glows larger than RustGIS draws (offsets past 100 points, spreads and blurs past 50), drawn at its limits",
+        );
+    }
+}
