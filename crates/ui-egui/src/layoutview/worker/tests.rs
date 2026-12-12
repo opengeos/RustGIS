@@ -551,3 +551,33 @@ fn a_revision_that_moves_alone_does_not_stop_the_drawing() {
     settle(&mut h);
     assert!(current(&h) && h.state().layout.texture.is_some());
 }
+
+#[test]
+fn a_drawing_stopped_after_it_ended_is_discarded() {
+    // The drawing read its flag clear and replied; the frame stopped it before taking the reply.
+    let mut h = view(app());
+    settle(&mut h);
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].instance_id();
+    let (tx, done) = mpsc::channel();
+    let flight = super::Flight {
+        key: h.state().layout.key.unwrap(),
+        pictured: id,
+        opened: h.state().session.opened,
+        name: "Page".into(),
+        landed: (0, 0),
+        started: web_time::Instant::now(),
+        stop: Arc::new(AtomicBool::new(true)),
+        again: false,
+        trimmed: false,
+        done,
+    };
+    h.state_mut().layout.worker.flight = Some(flight);
+    let failed = rustgis_engine::cmd::layout::ViewFailed { error: "a failure".into(), text_losses: Vec::new(), text_note: None };
+    let copy = Some(h.state().session.page_maps());
+    tx.send(super::Done { drawn: Err(failed), copy, crs_used: Vec::new(), stopped: false }).unwrap();
+    let ctx = h.ctx.clone();
+    super::land(h.state_mut(), &ctx, Some(id));
+    assert!(h.state().layout.page_error.is_none(), "nothing of a stopped drawing is shown");
+    assert_eq!(said(&h, "couldn't be drawn"), 0);
+}

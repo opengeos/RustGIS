@@ -301,7 +301,8 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         }
     };
     let Some(flight) = app.layout.worker.flight.take() else { return };
-    if done.stopped {
+    // The flag too: the frame may have stopped it after the thread looked, before this took its reply.
+    if done.stopped || flight.stop.load(Ordering::Relaxed) {
         // Out of date: its page isn't shown, what it noted doesn't land and its copy is let go,
         // so the next drawing starts from the layers as they are. A bug in it, which leaves no
         // copy, is said all the same.
@@ -400,8 +401,9 @@ pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
         land(app, ctx, None);
     }
     if app.session.active_layout.is_none() || (app.mb.shown() && !super::detached(app)) {
-        // Nothing shows the page now, so `show` never stops its drawing: stopped here, its key was
-        // never landed, and the page is drawn again when it returns.
+        // Nothing shows the page now, so `show` never stops its drawing: stopped here, its picture
+        // doesn't land, and on return the page is drawn again unless the picture kept is still of
+        // the key wanted.
         stop_stale(app, None);
         land(app, ctx, None);
         app.layout.worker.forget();
