@@ -2687,7 +2687,9 @@ and a **Mann–Kendall** test of whether the trend is significant.
   the browser too, from Trend Analysis, Command Search, a script or the assistant. The call
   answers `{"pending": true, "summary": n}` at once, the dates are read one after another while
   the status bar shows the progress and Cancel, and the layers are added once read, as one step of
-  Undo (a script's later lines run before they are added; a failure or a Cancel is said). Items
+  Undo (a script's later lines run before they are added; a failure or a Cancel is said). They are
+  added to the map they were asked for on: with another map shown when they land, nothing is
+  added and that is said, and so is a caller (the assistant, a plugin) stopped since. Items
   whose files are reached through signed addresses (the Planetary Computer's) are refused, as on
   the desktop. A public bucket's region isn't probed there: an `s3://` file is read at the region
   its address names, else at AWS's global endpoint, and a bucket that endpoint doesn't reach

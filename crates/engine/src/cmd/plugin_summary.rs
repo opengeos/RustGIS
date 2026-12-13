@@ -351,8 +351,33 @@ pub(crate) fn direct(
 }
 
 /// A summary asked for directly that has landed, in [`UrlWaits::direct_landed`]: its number,
-/// command, parameters, its caller's authority, and what it made.
-pub(crate) type DirectLanded = (u64, &'static str, Value, Option<crate::policy::Continuation>, Result<Summary, String>);
+/// command, parameters, whose it is, and what it made.
+pub(crate) type DirectLanded = (u64, &'static str, Value, DirectOwner, Result<Summary, String>);
+
+/// Whose a summary asked for directly is, kept with it until its layers are added (#4510): the
+/// authority of the call that asked for it (none for a test's) and the map it was asked on.
+#[derive(Clone)]
+pub(crate) struct DirectOwner {
+    pub(crate) caller: Option<crate::policy::Continuation>,
+    pub(crate) map: u64,
+}
+
+impl DirectOwner {
+    /// Whether its layers may be added now: its caller's authority lasts (an Assistant not stopped,
+    /// a plugin not removed, the project not replaced) and its map is the one shown, which its
+    /// layers are added to. Else why not.
+    pub(crate) fn check(&self, s: &Session) -> Result<(), String> {
+        if let Some(c) = &self.caller {
+            s.check_continuation_accounts(c).map_err(|why| format!("its layers weren't added: {why}"))?;
+        }
+        if s.map().instance_id() != self.map {
+            return Err(
+                "its layers weren't added: another map is shown than the one it was asked for on; show that map and run it again".into()
+            );
+        }
+        Ok(())
+    }
+}
 
 /// A summary asked for directly in the web app that has landed ([`Session::cube_summaries_landed`]).
 #[derive(Debug)]
@@ -444,7 +469,10 @@ impl Session {
     fn summary_room(&self, command: &'static str, direct: bool) -> Result<(), String> {
         // Those being read, those landed whose commands haven't run again, and this call's new
         // ones: each counted once.
-        let waiting = self.url_waits.summaries.len() + self.url_waits.held_summaries() + self.call_summaries.len();
+        // Those asked for directly count until they are added or let go: landed, or kept to add.
+        let direct_landed = self.url_waits.direct_landed.len()
+            + self.trend_results.iter().filter(|(.., k)| matches!(k, super::super::cube::Kept::Made(..))).count();
+        let waiting = self.url_waits.summaries.len() + self.url_waits.held_summaries() + self.call_summaries.len() + direct_landed;
         if waiting >= MAX_SUMMARIES {
             return Err(if direct {
                 format!("{MAX_SUMMARIES} data cube summaries are already being read; try again when they have come")
@@ -492,7 +520,7 @@ impl Session {
         // Its layers are added only while the call's authority lasts (an Assistant stopped, a
         // plugin removed or the project replaced since adds nothing): an authority that can't be
         // captured starts nothing, as for the app's other late work (#4510).
-        let owner = Some(self.continuation()?);
+        let owner = DirectOwner { caller: Some(self.continuation()?), map: self.map().instance_id() };
         let work = start(self)?;
         self.next_request += 1;
         let n = self.next_request;
@@ -529,16 +557,17 @@ impl Session {
     pub fn cube_summaries_landed(&mut self) -> Vec<CubeSummaryLanded> {
         self.summaries_said();
         // Those an earlier call returned are added by now, or never will be.
-        self.trend_results.retain(|(.., kept)| !matches!(kept, super::super::cube::Kept::Made(_)));
+        self.trend_results.retain(|(.., kept)| !matches!(kept, super::super::cube::Kept::Made(..)));
         std::mem::take(&mut self.url_waits.direct_landed)
             .into_iter()
             .map(|(id, command, params, owner, out)| {
                 let cancelled = matches!(&out, Err(e) if *e == cancelled(command));
-                let out = match owner.as_ref().map(|c| self.check_continuation_accounts(c)) {
-                    Some(Err(why)) if out.is_ok() => Err(format!("{command}: its layers weren't added: {why}")),
+                let out = match owner.check(self) {
+                    // Said by the app with the command's name.
+                    Err(why) if out.is_ok() => Err(why),
                     _ => out,
                 };
-                let ran = out.map(|summary| super::super::cube::keep_made(self, command, summary));
+                let ran = out.map(|summary| super::super::cube::keep_made(self, command, summary, owner));
                 CubeSummaryLanded { id, command, params, ran, cancelled }
             })
             .collect()
@@ -609,7 +638,8 @@ impl Session {
         });
         self.next_request += 1;
         let n = self.next_request;
-        self.url_waits.direct.push((n, params, None));
+        let owner = DirectOwner { caller: None, map: self.map().instance_id() };
+        self.url_waits.direct.push((n, params, owner));
         self.url_waits
             .read_summary(Left { n, command, work, still: None, capture: rustgis_data::diagnostics::Capture::current() }, command);
         n

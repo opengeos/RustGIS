@@ -1575,16 +1575,22 @@ pub fn land_for(s: &mut Session, command: &'static str, rasters: Vec<Raster>, da
 /// read off the frame whose layers are made ([`plugins::summary`](super::plugins::summary)).
 pub(crate) enum Kept {
     Rasters(Vec<Raster>, usize),
-    Made(super::plugins::summary::Summary),
+    Made(super::plugins::summary::Summary, Box<super::plugins::summary::DirectOwner>),
 }
 
 /// Keeps a summary the web app read for `command` ([`Session::cube_summaries_landed`]), for that
 /// command with `"ran"`: the id returned, as [`land_for`] gives. Every one a poll returns is kept
 /// until it is added, or until the next poll lets go of those nobody added; none pushes out
 /// another.
-pub(crate) fn keep_made(s: &mut Session, command: &'static str, made: super::plugins::summary::Summary) -> u64 {
+/// It keeps whose it is (`owner`), checked again when it is added.
+pub(crate) fn keep_made(
+    s: &mut Session,
+    command: &'static str,
+    made: super::plugins::summary::Summary,
+    owner: super::plugins::summary::DirectOwner,
+) -> u64 {
     s.next_pending = s.next_pending.wrapping_add(1);
-    s.trend_results.push((s.next_pending, command, Kept::Made(made)));
+    s.trend_results.push((s.next_pending, command, Kept::Made(made, Box::new(owner))));
     s.next_pending
 }
 
@@ -1605,7 +1611,11 @@ fn ran_added(s: &mut Session, command: &str, p: &Value) -> Option<CmdResult> {
             .ok_or_else(|| format!("that {what} is no longer kept: run it again"))?;
         match s.trend_results.remove(at).2 {
             Kept::Rasters(rasters, dates) => add_outputs(s, rasters, dates),
-            Kept::Made(made) => made.add(s),
+            // Its caller's authority and its map checked again as it is added (#4510).
+            Kept::Made(made, owner) => {
+                owner.check(s).map_err(|why| format!("{command}: {why}"))?;
+                made.add(s)
+            }
         }
     })())
 }

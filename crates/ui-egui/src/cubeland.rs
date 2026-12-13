@@ -111,6 +111,20 @@ mod tests {
         assert_eq!(app.session.map().layers.len(), layers);
     }
 
+    /// A summary asked for on one map, landing once another is shown, is refused and said once,
+    /// and adds nothing to either map (#4510).
+    #[test]
+    fn a_summary_asked_on_another_map_is_refused_and_said() {
+        let mut app = RustGisApp::with_sample();
+        app.session.start_test_direct_summary("cube.reduce", json!({"collection": "s2"}), Some(Ok(vec![raster("NDVI mean")])));
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        let layers: Vec<usize> = app.session.project.maps.iter().map(|m| m.layers.len()).collect();
+        frames_until_landed(&mut app);
+        let said = app.session.notices.iter().filter(|n| n.text.contains("another map is shown") && n.error).count();
+        assert_eq!(said, 1, "{:?}", app.session.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+        assert_eq!(app.session.project.maps.iter().map(|m| m.layers.len()).collect::<Vec<_>>(), layers, "nothing added");
+    }
+
     /// Trend Analysis in the web app on a collection: the call's pending answer shows the section
     /// as reading, with no result or error, and the trend's four layers land there as its result.
     #[test]

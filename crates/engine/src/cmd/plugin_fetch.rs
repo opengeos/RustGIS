@@ -909,7 +909,7 @@ pub(crate) struct UrlWaits {
     /// parameters and the authority of the call that asked (none outside a command). No command
     /// waits for them; the app adds each once it lands, while that authority lasts
     /// ([`Session::cube_summaries_landed`]).
-    pub(super) direct: Vec<(u64, Value, Option<crate::policy::Continuation>)>,
+    pub(super) direct: Vec<(u64, Value, super::summary::DirectOwner)>,
     /// Those of [`UrlWaits::direct`] that have landed, for the app to add: their numbers, commands,
     /// parameters, callers' authority and what they made.
     pub(super) direct_landed: Vec<super::summary::DirectLanded>,

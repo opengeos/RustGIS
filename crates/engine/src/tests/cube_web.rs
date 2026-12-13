@@ -10,7 +10,8 @@ fn landed(s: &mut Session) -> Vec<crate::cmd::plugins::summary::CubeSummaryLande
     let started = web_time::Instant::now();
     loop {
         let landed = s.cube_summaries_landed();
-        if !landed.is_empty() || started.elapsed() > web_time::Duration::from_secs(60) {
+        // An agent's reads in these native tests can wait half a minute on one request.
+        if !landed.is_empty() || started.elapsed() > web_time::Duration::from_secs(120) {
             return landed;
         }
         std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the reads land on their threads, polled as the frame loop polls them
@@ -260,7 +261,7 @@ fn a_direct_summary_lands_only_while_its_caller_lasts() {
         // Revoked once its read has answered, before it lands (revoked while it is read, its reads
         // stop already, through the call's request context).
         let started = web_time::Instant::now();
-        while s.url_waits.summaries_answered() < 1 && started.elapsed() < web_time::Duration::from_secs(60) {
+        while s.url_waits.summaries_answered() < 1 && started.elapsed() < web_time::Duration::from_secs(120) {
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the read answers on the download threads
         }
         if revoke {
@@ -339,4 +340,90 @@ fn a_direct_summary_without_its_callers_authority_starts_nothing() {
     assert!(!started.get(), "its read wasn't prepared");
     assert!(s.plugin_summaries().is_empty() && s.cube_summaries_landed().is_empty());
     s.set_cubes_with_callbacks(false);
+}
+
+/// A summary an agent asked for directly keeps the agent's authority until its layers are added
+/// (#4510): returned by a poll while the agent lasts, then added after it was revoked, it adds
+/// nothing, and the error says why.
+#[test]
+fn a_direct_summarys_authority_is_checked_again_as_it_is_added() {
+    use crate::policy::{AgentAccess, Call, Scope};
+    let (api, _) = super::cube_mask::collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "stat": "mean"});
+    let live = Arc::new(Live(std::sync::atomic::AtomicBool::new(true)));
+    let agent = Scope::agent(AgentAccess::Allow, false, "cube-agent", None, live.clone());
+    s.set_cubes_with_callbacks(true);
+    s.run_scoped(agent, &Call::command("cube.reduce", p.clone())).unwrap();
+    s.set_cubes_with_callbacks(false);
+    let landed = landed(&mut s);
+    let ran = landed[0].ran.clone().unwrap();
+    live.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    let layers = s.map().layers.len();
+    let mut again = p.clone();
+    again["ran"] = json!(ran);
+    let e = s.run("cube.reduce", &again).unwrap_err();
+    assert!(e.contains("weren't added") && e.contains("revoked"), "{e}");
+    assert_eq!(s.map().layers.len(), layers, "nothing added");
+}
+
+/// Summaries asked for directly count among those waiting until they are added or let go
+/// (#4510): with four landed and none read, a fifth is refused; once they are added, it starts.
+#[test]
+fn direct_summaries_landed_count_until_they_are_added() {
+    use crate::cmd::plugins::summary::MAX_SUMMARIES;
+    let mut s = Session::new(Project::default());
+    for k in 0..MAX_SUMMARIES {
+        s.start_test_direct_summary("cube.reduce", json!({"stat": "mean", "name": format!("s{k}")}), Some(Ok(vec![output("o")])));
+    }
+    let started = web_time::Instant::now();
+    while s.url_waits.summaries_answered() < MAX_SUMMARIES && started.elapsed() < web_time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the reads end on their threads
+    }
+    // The frame loop's poll moves them to those landed, not yet added: none is being read.
+    s.poll_plugin_retries();
+    assert!(s.plugin_summaries().is_empty());
+    let p = json!({"url": "http://127.0.0.1:9/v1", "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46],
+        "start": "2024", "end": "2024", "stat": "max"});
+    s.set_cubes_with_callbacks(true);
+    let e = s.run("cube.reduce", &p).unwrap_err();
+    assert!(e.contains("already being read"), "{e}");
+    // Returned by a poll and kept to add: still counted.
+    s.set_cubes_with_callbacks(false);
+    let kept = s.cube_summaries_landed();
+    assert_eq!(kept.len(), MAX_SUMMARIES);
+    s.set_cubes_with_callbacks(true);
+    assert!(s.run("cube.reduce", &p).unwrap_err().contains("already being read"));
+    s.set_cubes_with_callbacks(false);
+    for l in kept {
+        let mut q = l.params.clone();
+        q["ran"] = json!(l.ran.unwrap());
+        s.run(l.command, &q).unwrap();
+    }
+    s.set_cubes_with_callbacks(true);
+    assert_eq!(s.run("cube.reduce", &p).unwrap()["pending"], true, "added, they no longer count");
+    s.set_cubes_with_callbacks(false);
+}
+
+/// A summary asked for on one map isn't added to another shown since (#4510): it is refused,
+/// saying why, and neither map gains a layer. On the map it was asked for, it is added.
+#[test]
+fn a_direct_summary_is_added_only_to_the_map_it_was_asked_on() {
+    let mut s = Session::new(Project::default());
+    let first = s.map().name.clone();
+    s.start_test_direct_summary("cube.reduce", json!({"stat": "mean"}), Some(Ok(vec![output("o")])));
+    s.run("map.new", &json!({"name": "Other"})).unwrap();
+    assert_ne!(s.map().name, first, "the new map is shown");
+    let refused = landed(&mut s);
+    let e = refused[0].ran.clone().unwrap_err();
+    assert!(e.contains("another map is shown"), "{e}");
+    assert!(s.project.maps.iter().all(|m| m.layers.is_empty()), "nothing added");
+    // Asked for on the map shown: added there.
+    s.start_test_direct_summary("cube.reduce", json!({"stat": "mean"}), Some(Ok(vec![output("o")])));
+    let landed = landed(&mut s);
+    let mut q = landed[0].params.clone();
+    q["ran"] = json!(landed[0].ran.clone().unwrap());
+    s.run("cube.reduce", &q).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
 }
