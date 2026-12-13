@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::RustGisApp;
+use crate::points::Unit;
 use egui::Ui;
 use rustgis_engine::map::layout::{Element, ElementKind, Layout, TEXT_OUTLINE_WIDTH, TextFill, TextOutline};
 use serde_json::{Value, json};
@@ -45,7 +46,13 @@ fn outline_rows(
     let mut width = o.width;
     let drag = crate::widgets::Dragged::lend(ui, id.with("width"), &mut width);
     let r = ui
-        .add(egui::DragValue::new(&mut width).update_while_editing(false).range(TEXT_OUTLINE_WIDTH).speed(0.05).suffix(" pt"))
+        .add(
+            egui::DragValue::new(&mut width)
+                .update_while_editing(false)
+                .range(TEXT_OUTLINE_WIDTH)
+                .speed(0.05)
+                .suffix(Unit::TextPt.suffix()),
+        )
         .labelled_by(input_label.id);
     if drag.settled(ui, &r, &mut width) && (width - o.width).abs() > 1e-6 {
         update(app, json!({"outline": {"width": width}}));

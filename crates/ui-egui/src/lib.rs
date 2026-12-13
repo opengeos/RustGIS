@@ -96,6 +96,7 @@ mod plugindialog;
 mod pluginpanel;
 mod pluginstart;
 mod pluginsui;
+mod points;
 mod pointscaleui;
 mod popupmedia;
 mod portalsui;

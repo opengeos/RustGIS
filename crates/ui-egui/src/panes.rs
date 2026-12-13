@@ -1,6 +1,7 @@
 //! Docked panes: Layers and Browser on the left; Geoprocessing, Symbology, History and the rest
 //! on the right.
 
+use crate::points::Unit;
 use std::collections::HashMap;
 
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -5575,7 +5576,7 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
         let mut changed = false;
         match d.size {
             DiagramSize::Fixed(mut s) => {
-                if held_drag(ui, ui.make_persistent_id(("diagram-size", key)), &mut s, 1.0..=200.0, " pt", None) {
+                if held_drag(ui, ui.make_persistent_id(("diagram-size", key)), &mut s, 1.0..=200.0, Unit::SymbolPt, None) {
                     d.size = DiagramSize::Fixed(s);
                     changed = true;
                 }
@@ -5583,8 +5584,8 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
             DiagramSize::Scaled { ref mut min_size, ref mut max_size, .. } => {
                 // Each bound stops at the other, so the pair never crosses (the command refuses that).
                 let (from, to) = (*min_size, *max_size);
-                let lo = held_drag(ui, ui.make_persistent_id(("diagram-size-min", key)), min_size, 1.0..=to, " pt", None);
-                let hi = held_drag(ui, ui.make_persistent_id(("diagram-size-max", key)), max_size, from..=200.0, " pt", None);
+                let lo = held_drag(ui, ui.make_persistent_id(("diagram-size-min", key)), min_size, 1.0..=to, Unit::SymbolPt, None);
+                let hi = held_drag(ui, ui.make_persistent_id(("diagram-size-max", key)), max_size, from..=200.0, Unit::SymbolPt, None);
                 changed = lo || hi;
             }
         }
@@ -5598,7 +5599,14 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
         ui.horizontal(|ui| {
             let mut a = d.start_angle;
             let input_label = ui.label(tl!("Start angle"));
-            if held_drag(ui, ui.make_persistent_id(("diagram-start-angle", key)), &mut a, 0.0..=360.0, "°", Some(input_label.id)) {
+            if held_drag(
+                ui,
+                ui.make_persistent_id(("diagram-start-angle", key)),
+                &mut a,
+                0.0..=360.0,
+                Unit::Other("°"),
+                Some(input_label.id),
+            ) {
                 d.start_angle = a;
                 apply(app, &d, d.categories.iter().map(|c| json!({"field": c.field, "color": c.colour.hex()})).collect());
             }
@@ -5651,7 +5659,7 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
             crate::widgets::one_step_per_press(app, &resp);
         }
         let mut w = d.stroke_width;
-        if held_drag(ui, ui.make_persistent_id(("diagram-outline-width", key)), &mut w, 0.0..=8.0, " pt", None) {
+        if held_drag(ui, ui.make_persistent_id(("diagram-outline-width", key)), &mut w, 0.0..=8.0, Unit::SymbolPt, None) {
             d.stroke_width = w;
             changed = true;
         }
@@ -5672,11 +5680,11 @@ fn diagram_colour(ui: &mut Ui, old: rustgis_engine::map::Rgba) -> (egui::Respons
 /// A number dragged or typed in the Diagram section. It is held in the UI's memory while the drag
 /// goes on, and `true` once the drag stops or the field is left, when the number is applied: so a
 /// drag is one undo step, as [`manual_breaks`] holds its bounds. `v` shows the held number.
-fn held_drag(ui: &mut Ui, id: egui::Id, v: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, label: Option<egui::Id>) -> bool {
+fn held_drag(ui: &mut Ui, id: egui::Id, v: &mut f32, range: std::ops::RangeInclusive<f32>, unit: Unit, label: Option<egui::Id>) -> bool {
     if let Some(held) = ui.data(|d| d.get_temp::<f32>(id)) {
         *v = held;
     }
-    let mut r = ui.add(egui::DragValue::new(v).range(range).suffix(suffix));
+    let mut r = unit.add(ui, egui::DragValue::new(v).range(range));
     if let Some(label) = label {
         r = r.labelled_by(label);
     }
@@ -6888,8 +6896,9 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
             let input_label = ui.label(tl!(if g == GeometryType::Polyline { "Line width" } else { "Outline width" }));
             let mut w = s.stroke_width;
             let resp = ui
-                .add(egui::DragValue::new(&mut w).update_while_editing(false).range(0.0..=12.0).speed(0.05).suffix(" pt"))
+                .add(egui::DragValue::new(&mut w).update_while_editing(false).range(0.0..=12.0).speed(0.05).suffix(Unit::SymbolPt.suffix()))
                 .labelled_by(input_label.id);
+            let resp = Unit::SymbolPt.hint(resp);
             if crate::widgets::changed(&resp) {
                 crate::widgets::one_step_per_press(app, &resp);
                 let _ = app.run("layer.outline", json!({"width": w}));
@@ -6905,9 +6914,10 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
                             // The range `layer.marker` takes (#4207).
                             .range(rustgis_engine::map::symbology::MIN_MARKER_SIZE..=rustgis_engine::map::symbology::MAX_MARKER_SIZE)
                             .speed(0.1)
-                            .suffix(" pt"),
+                            .suffix(Unit::SymbolPt.suffix()),
                     )
                     .labelled_by(input_label.id);
+                let resp = Unit::SymbolPt.hint(resp);
                 // egui adds an arrow key's step after it clamps to the range: kept in it here, so
                 // a step past an end sends the end, not a size the command sets back with a notice.
                 let sz = sz.clamp(rustgis_engine::map::symbology::MIN_MARKER_SIZE, rustgis_engine::map::symbology::MAX_MARKER_SIZE);
@@ -7290,8 +7300,15 @@ fn marker_rows(
     let input_label = ui.label(if m.mark == LineMark::Hash { tl!("Length") } else { tl!("Size") });
     let mut size = m.size;
     let resp = ui
-        .add(egui::DragValue::new(&mut size).update_while_editing(false).range(0.0..=MAX_LINE_MARKER_SIZE).speed(0.1).suffix(" pt"))
+        .add(
+            egui::DragValue::new(&mut size)
+                .update_while_editing(false)
+                .range(0.0..=MAX_LINE_MARKER_SIZE)
+                .speed(0.1)
+                .suffix(Unit::SymbolPt.suffix()),
+        )
         .labelled_by(input_label.id);
+    let resp = Unit::SymbolPt.hint(resp);
     if crate::widgets::changed(&resp) {
         crate::widgets::one_step_per_press(app, &resp);
         set(app, with(LineMarkers { size, ..m }));
@@ -7305,8 +7322,9 @@ fn marker_rows(
             .update_while_editing(false)
             .range(-MAX_STROKE_OFFSET..=MAX_STROKE_OFFSET)
             .speed(0.05)
-            .suffix(" pt");
+            .suffix(Unit::SymbolPt.suffix());
         let resp = ui.add(drag).on_hover_text(tl!("Shifts the mark right of the point (left when negative)")).labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         if crate::widgets::changed(&resp) {
             crate::widgets::one_step_per_press(app, &resp);
             set(app, with(LineMarkers { offset_along: along, ..m }));
@@ -7336,8 +7354,9 @@ fn marker_rows(
                 .update_while_editing(false)
                 .range(MIN_MARKER_INTERVAL..=MAX_MARKER_INTERVAL)
                 .speed(0.2)
-                .suffix(" pt");
+                .suffix(Unit::SymbolPt.suffix());
             let resp = ui.add(drag).on_hover_text(tl!("The distance between two marks along the line")).labelled_by(input_label.id);
+            let resp = Unit::SymbolPt.hint(resp);
             if crate::widgets::changed(&resp) {
                 crate::widgets::one_step_per_press(app, &resp);
                 set(app, with(LineMarkers { interval, ..m }));
@@ -7605,16 +7624,18 @@ fn proportional_size_rows(app: &mut RustGisApp, ui: &mut Ui, id: u32, values: [f
         let most = rustgis_engine::map::symbol_by::MAX_SIZE;
         let input_label = ui.label(tl!("Sizes"));
         let resp = ui.add(pt_size(&mut small, most)).labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, small < large, json!({"minSize": small}));
         ui.label(tl!("to"));
         let resp = ui.add(pt_size(&mut large, most)).labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, small < large, json!({"maxSize": large}));
     });
 }
 
 /// A marker size in points, from 0 to `most`.
 fn pt_size(v: &mut f32, most: f32) -> egui::DragValue<'_> {
-    egui::DragValue::new(v).update_while_editing(false).range(0.0..=most).speed(0.5).suffix(" pt")
+    egui::DragValue::new(v).update_while_editing(false).range(0.0..=most).speed(0.5).suffix(Unit::SymbolPt.suffix())
 }
 
 /// The field a classified point layer's markers are sized by (`layer.sizeBy`), beside its classes'
@@ -7705,9 +7726,10 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                     .update_while_editing(false)
                     .range(0.0..=most)
                     .speed(if lines { 0.1 } else { 1.0 })
-                    .suffix(" pt"),
+                    .suffix(Unit::SymbolPt.suffix()),
             )
             .labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, json!({"minSize": by.min_size}));
         ui.label(tl!("to"));
         let resp = ui
@@ -7716,9 +7738,10 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                     .update_while_editing(false)
                     .range(0.0..=most)
                     .speed(if lines { 0.1 } else { 1.0 })
-                    .suffix(" pt"),
+                    .suffix(Unit::SymbolPt.suffix()),
             )
             .labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, json!({"maxSize": by.max_size}));
     });
     ui.horizontal(|ui| {
@@ -8119,8 +8142,9 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 ui.horizontal(|ui| {
                     let mut ww = w;
                     let drag =
-                        egui::DragValue::new(&mut ww).update_while_editing(false).range(0.0..=MAX_STROKE_WIDTH).speed(0.05).suffix(" pt");
+                        egui::DragValue::new(&mut ww).update_while_editing(false).range(0.0..=MAX_STROKE_WIDTH).speed(0.05).suffix(Unit::SymbolPt.suffix());
                     let resp = ui.add_enabled(st.width.is_some(), drag).on_hover_text(tl!("Width"));
+                    let resp = Unit::SymbolPt.hint(resp);
                     if crate::widgets::changed(&resp) {
                         crate::widgets::one_step_per_press(app, &resp);
                         set(app, LineStroke { width: Some(ww), ..st });
@@ -8137,13 +8161,14 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     .update_while_editing(false)
                     .range(-MAX_STROKE_OFFSET..=MAX_STROKE_OFFSET)
                     .speed(0.05)
-                    .suffix(" pt");
+                    .suffix(Unit::SymbolPt.suffix());
                 let tip = if points {
                     tl!("Shifts the mark below the point (above when negative)")
                 } else {
                     tl!("Shifts the stroke sideways: positive to the right of the line's direction, negative to the left")
                 };
                 let resp = ui.add(drag).on_hover_text(tip);
+                let resp = Unit::SymbolPt.hint(resp);
                 if crate::widgets::changed(&resp) {
                     crate::widgets::one_step_per_press(app, &resp);
                     set(app, LineStroke { offset: off, ..st });
