@@ -536,7 +536,7 @@ Positions were moved to fit the coordinate system they were written in, for exam
 
 A label class named a field that the layer it was put on doesn't have, so the class labels another field of the layer and the map shows that field's text.
 
-**Where you see it:** applying a saved style (`style.apply`) whose labels name a field the layer doesn't have: the Default class keeps the layer's own label field, and every other class on a missing field moves to it (or, when the layer has no field to keep, to its first name-like field, or to none). A class whose text expression still reads, and a style whose labels are off, are not said. The notice names the classes and the fields.
+**Where you see it:** applying a saved style (`style.apply`) whose labels name a field the layer doesn't have: the Default class keeps the layer's own label field, and every other class on a missing field moves to it (or, when the layer has no field to keep, to its first name-like field, or to none). A class whose text expression still reads is not said; a style whose labels are off is, as its classes show that field once labels are turned on. The notice names the classes and the fields.
 
 **What to do:** Give the layer a field of that name, or set the label class's field to one the layer has (Label Field, `labels.field`).
 

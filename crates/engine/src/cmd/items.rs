@@ -859,10 +859,10 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     };
     let mut moved = Vec::new();
     for (c, was) in std::iter::once(&l.labels.default).chain(l.labels.classes.iter()).zip(named) {
-        // Labels turned off show nothing either way, and a class whose text expression still reads
-        // shows the same text on either field. A class that named no field labels nothing, but is
-        // moved to one all the same, so it is said.
-        if l.labels.enabled && c.field != was && !by_text(c) {
+        // A class whose text expression still reads shows the same text on either field. A class
+        // that named no field labels nothing, but is moved to one all the same, and labels turned
+        // off show that field once turned on, so both are said.
+        if c.field != was && !by_text(c) {
             moved.push(format!("{} labels {} instead of {}", crate::clip(&c.name, 80), field_said(&c.field), field_said(&was)));
         }
     }

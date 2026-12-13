@@ -7189,7 +7189,7 @@ fn applying_a_style_says_which_label_classes_moved_off_a_missing_field() {
     assert_eq!(said.len(), 1, "{:?}", s.notices_since(mark));
     assert!(said[0].contains("Blank labels") && said[0].contains("instead of no field"), "{}", said[0]);
     s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap().labels.classes.clear();
-    // Labels turned off show nothing on either field: nothing is said.
+    // Labels turned off show that field once turned on: said all the same.
     {
         let st = s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap();
         st.labels.enabled = false;
@@ -7197,7 +7197,7 @@ fn applying_a_style_says_which_label_classes_moved_off_a_missing_field() {
     }
     let mark = s.notice_mark();
     s.run("style.apply", &json!({"layer": id, "name": "Here"})).unwrap();
-    assert!(coded(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
+    assert_eq!(coded(&s, mark).len(), 1, "{:?}", s.notices_since(mark));
     s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap().labels.enabled = true;
     // The Default class alone, which keeps the layer's own field.
     s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap().labels.default.field = "gone".into();
