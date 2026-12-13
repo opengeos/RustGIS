@@ -20,6 +20,9 @@
 //! `{"plugin": path}` loads a `.rgplugin` or a plugin folder for the run (as `rustgis-cli run
 //! --plugin` does), and `{"testPlugin": "panel"}` the plugin tests use, with a panel
 //! (`"pick"`: one of picks on the map),
+//! `{"testSummary": "plugin:<plugin>/<command>"}` starts a data cube summary under way for that
+//! plugin command, one of its 4 slices read, as a plugin's `cube.reduce` on a STAC collection
+//! leaves one (the status bar shows it with its progress and Cancel),
 //! `{"titlebar": {"left_inset": 80, "height": 34}}`
 //! draws the header as a macOS unified title bar (`null` turns it off), and
 //! `{"width": w, "height": h}` on the first line sets the size (default 1480×900),
@@ -341,6 +344,11 @@ fn main() {
             if let Err(e) = rustgis_plugins::Package::from_zip(&bytes).and_then(|pkg| rustgis_plugins::load(pkg, "test")) {
                 eprintln!("{which}: {e}");
             }
+            for _ in 0..3 {
+                harness.step();
+            }
+        } else if let Some(owner) = l.get("testSummary").and_then(|v| v.as_str()) {
+            harness.state_mut().session.start_test_summary(owner);
             for _ in 0..3 {
                 harness.step();
             }
