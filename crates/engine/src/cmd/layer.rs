@@ -4811,15 +4811,16 @@ type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>), String>;
 
 /// The key of `layer.addDatabase`'s read made ahead. It holds the address with its secrets left
 /// out, and a hash of the address as given, so it needn't hold a password as text, and two
-/// addresses that redact alike still get keys of their own.
+/// addresses that redact alike still get keys of their own. The hash is salted once per run, so
+/// a key seen anywhere can't be checked against guesses at the password.
 #[cfg(not(target_arch = "wasm32"))]
 fn database_key(p: &Value) -> String {
-    use std::hash::{Hash, Hasher};
+    use std::hash::BuildHasher;
+    static SALT: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
     let address = ps(p, "database");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    address.hash(&mut hasher);
+    let keyed = SALT.get_or_init(std::collections::hash_map::RandomState::new).hash_one(address);
     let shown = address.map(crate::sources::redact);
-    format!("database:{}:{:016x}", json!([shown, ps(p, "layer"), ps(p, "crs")]), hasher.finish())
+    format!("database:{}:{keyed:016x}", json!([shown, ps(p, "layer"), ps(p, "crs")]))
 }
 
 /// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is

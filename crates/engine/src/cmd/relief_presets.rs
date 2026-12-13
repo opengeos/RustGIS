@@ -128,14 +128,21 @@ pub fn read_saved(text: &str) -> Option<(Map<String, Value>, Map<String, Value>)
 
 /// The settings of a saved preset this version doesn't apply (a newer RustGIS saved them), top
 /// level or within `flats` and `rock` (`"flats.mode"`): keys it doesn't know, and keys it knows
-/// holding a value of a kind it can't read (`"balanced": "auto"`).
+/// holding a value of a kind it can't read (`"balanced": "auto"`, `"rock": {"from": "30deg"}`).
 fn foreign_keys(settings: Option<&Value>) -> Vec<String> {
     let Some(m) = settings.and_then(Value::as_object) else { return Vec::new() };
     m.iter()
         .flat_map(|(k, v)| match (object_defaults(k), v) {
-            (Some(d), Value::Object(inner)) => {
-                inner.keys().filter(|ik| !d.iter().any(|(dk, _)| dk == ik)).map(|ik| format!("{k}.{ik}")).collect()
-            }
+            (Some(d), Value::Object(inner)) => inner
+                .iter()
+                .filter(|(ik, iv)| match d.iter().find(|(dk, _)| dk == ik) {
+                    // A known key holding a value of another kind than its default's (a number,
+                    // or a colour's text) is one this version can't read either.
+                    Some((_, dv)) => !iv.is_null() && (dv.is_number() != iv.is_number() || dv.is_string() != iv.is_string()),
+                    None => true,
+                })
+                .map(|(ik, _)| format!("{k}.{ik}"))
+                .collect(),
             _ if !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k) || unreadable_value(k, v) => vec![k.clone()],
             _ => Vec::new(),
         })

@@ -4601,6 +4601,15 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     s.relief_presets.insert("Auto".into(), json!({"balanced": true}));
     s.run("raster.saveReliefPreset", &json!({"save": "Auto"})).unwrap();
     s.relief_presets.remove("Auto");
+    // Within `rock` and `flats` too: a known key of another kind than its default is kept.
+    s.relief_presets.insert("Rocky".into(), json!({"rock": {"from": "30deg", "to": 60}}));
+    let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());
+    let e = s.run("raster.saveReliefPreset", &json!({"save": "Rocky"})).unwrap_err();
+    assert!(e.contains("\"Rocky\"") && e.contains("rock.from") && !e.contains("rock.to") && e.contains("another name"), "{e}");
+    assert_eq!((s.relief_presets.clone(), s.relief_presets_unread.clone()), before);
+    s.relief_presets.insert("Rocky".into(), json!({"rock": {"from": 30, "to": 60, "color": "#806040"}}));
+    s.run("raster.saveReliefPreset", &json!({"save": "Rocky"})).unwrap();
+    s.relief_presets.remove("Rocky");
     // Saving over one's own kept preset works though an entry passed over has its name too; that
     // entry stays as it was, and the replacement is said, not only answered.
     s.relief_presets.insert("Mine".into(), json!({"altitude": 1}));
