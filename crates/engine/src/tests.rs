@@ -6416,7 +6416,7 @@ pub(crate) fn assert_no_panics(panics: &Panics) {
     let list: Vec<String> =
         panics.iter().map(|((id, caught), (n, first))| format!("{id}: {caught}\n    {n} run(s), first {first}")).collect();
     let runs: usize = panics.values().map(|(n, _)| n).sum();
-    assert!(list.is_empty(), "{runs} panic(s) caught, {} distinct by command:\n{}", list.len(), list.join("\n"));
+    assert!(list.is_empty(), "{runs} panic(s) caught, {} distinct by command and message:\n{}", list.len(), list.join("\n"));
 }
 
 /// Every command with junk parameters returns Ok or Err, never panics, and leaves a usable session.
