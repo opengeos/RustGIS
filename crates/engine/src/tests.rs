@@ -45037,7 +45037,7 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
     assert_eq!(
         said,
         [(
-            "long: the line is 10000 cells long, but Line Of Sight reads the ground at no more than 10000 points along it: they are 10 m apart, so a ridge narrower than that can be missed".to_string(),
+            "long: the line is 10000 cells long, but Line Of Sight reads the ground at no more than 10000 points along it: they are 10 m apart on average, so a ridge narrower than that can be missed".to_string(),
             Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
         )]
     );
