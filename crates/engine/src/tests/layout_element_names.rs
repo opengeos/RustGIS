@@ -103,6 +103,15 @@ fn zoom_frame_takes_a_frames_name() {
     assert!(why.ends_with("isn't a map frame"), "{why}");
 }
 
+#[test]
+fn a_null_element_does_not_hide_a_named_frame() {
+    let mut s = world();
+    let (first, inset) = two_frames(&mut s);
+    let zoomed = |s: &mut Session, p: Value| s.run("layout.frameZoom", &p).unwrap()["element"].as_u64().and_then(|v| u32::try_from(v).ok());
+    assert_eq!(zoomed(&mut s, json!({"element": null, "frame": "Inset", "to": "full"})), Some(inset));
+    assert_eq!(zoomed(&mut s, json!({"element": null, "to": "full"})), Some(first));
+}
+
 /// The map layout's first frame and a second one named "Inset".
 fn two_frames(s: &mut Session) -> (u32, u32) {
     s.run("layout.new", &json!({"template": "map"})).unwrap();

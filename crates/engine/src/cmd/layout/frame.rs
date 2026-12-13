@@ -549,11 +549,11 @@ pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResul
     Ok(json!({"element": frame}))
 }
 
-/// The frame `element` gives, or the layout's first when it is null, else the one `frame` gives: an
-/// id or a name either way ([`frame_of`]).
+/// The frame `element` gives, else the one `frame` gives (a null `element` is not given, so it
+/// never hides a named `frame`): an id or a name either way ([`frame_of`]).
 pub(in crate::cmd::layout) fn zoom_frame(l: &Layout, p: &Value) -> Result<u32, String> {
     match p.get("element") {
-        Some(element) => frame_of(l, &json!({"frame": element})),
-        None => frame_of(l, p),
+        Some(element) if !element.is_null() => frame_of(l, &json!({"frame": element})),
+        _ => frame_of(l, p),
     }
 }
