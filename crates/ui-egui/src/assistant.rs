@@ -620,7 +620,8 @@ pub(crate) fn toggle_settings(app: &mut RustGisApp) {
         app.assistant.settings_pending = None;
         // Asked for from the connect view: the settings show, whether or not they were open
         // under it.
-        if std::mem::take(&mut app.connect.view) || !app.assistant.settings {
+        let from_connect = std::mem::take(&mut app.connect.view);
+        if from_connect || !app.assistant.settings {
             app.assistant.agents_found = None;
             app.assistant.settings = true;
             return;
