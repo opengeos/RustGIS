@@ -1657,14 +1657,14 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
     let by_angle = l.labels.in_order().zip(&along_only).any(|(c, along)| c.visible && c.by.angle.is_some() && !along)
         || sites.iter().any(|((_, i), site)| site.angle.is_some() && along_only.get(*i) == Some(&false));
     // A label drawn smaller to fit keeps that size in SIZE too.
-    let sized = by_size || sites.values().any(|site| site.size.is_some());
+    let size_field = by_size || sites.values().any(|site| site.size.is_some());
     // Texts cut to their most characters, said once.
     let mut cut = 0usize;
     // Labels along lines made upright points on them (not those moved by hand), and of them those
     // whose class repeats along lines (each converted once), said once each.
     let (mut flattened, mut repeated) = (0usize, 0usize);
     for (on, name, kind) in
-        [(sized, "SIZE", FieldType::Double), (by_color, "COLOR", FieldType::Text), (by_angle, "ANGLE", FieldType::Double)]
+        [(size_field, "SIZE", FieldType::Double), (by_color, "COLOR", FieldType::Text), (by_angle, "ANGLE", FieldType::Double)]
     {
         if on {
             out_fields.push(Field::new(name, kind));
@@ -1789,7 +1789,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
             };
             let e = exprs.get(i).and_then(Option::as_ref);
             let number = |v: Option<f32>| v.map_or(Attr::Null, |v| Attr::Float(f64::from(v)));
-            if sized {
+            if size_field {
                 attrs.push(number(site.and_then(|site| site.size).or_else(|| e.and_then(|e| e.size(&l.dataset, row)))));
             }
             if by_color {
@@ -1853,7 +1853,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         c.by = rustgis_map::label_by::LabelBy {
             text: None,
             // Empty in SIZE, the class's own.
-            size: sized.then(|| "\"SIZE\"".into()),
+            size: size_field.then(|| "\"SIZE\"".into()),
             color: field(by_color, &c.by.color, "COLOR"),
             angle: by_angle.then(|| "\"ANGLE\"".into()),
         };
