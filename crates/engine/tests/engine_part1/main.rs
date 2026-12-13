@@ -7175,6 +7175,20 @@ fn applying_a_style_says_which_label_classes_moved_off_a_missing_field() {
     let mark = s.notice_mark();
     s.run("style.apply", &json!({"layer": id, "name": "Here"})).unwrap();
     assert!(coded(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
+    // A class that names no field labels nothing, but is moved to the layer's field all the same: said.
+    {
+        let st = s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap();
+        let mut class = st.labels.default.clone();
+        class.name = "Blank".into();
+        class.field = String::new();
+        st.labels.classes.push(class);
+    }
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": id, "name": "Here"})).unwrap();
+    let said = coded(&s, mark);
+    assert_eq!(said.len(), 1, "{:?}", s.notices_since(mark));
+    assert!(said[0].contains("Blank labels") && said[0].contains("instead of no field"), "{}", said[0]);
+    s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap().labels.classes.clear();
     // Labels turned off show nothing on either field: nothing is said.
     {
         let st = s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap();

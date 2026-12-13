@@ -859,10 +859,11 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     };
     let mut moved = Vec::new();
     for (c, was) in std::iter::once(&l.labels.default).chain(l.labels.classes.iter()).zip(named) {
-        // Labels turned off show nothing either way, a class that named no field labels nothing, and
-        // one whose text expression still reads shows the same text on either field.
-        if l.labels.enabled && c.field != was && !was.is_empty() && !by_text(c) {
-            moved.push(format!("{} labels {} instead of {}", c.name, field_said(&c.field), field_said(&was)));
+        // Labels turned off show nothing either way, and a class whose text expression still reads
+        // shows the same text on either field. A class that named no field labels nothing, but is
+        // moved to one all the same, so it is said.
+        if l.labels.enabled && c.field != was && !by_text(c) {
+            moved.push(format!("{} labels {} instead of {}", crate::clip(&c.name, 80), field_said(&c.field), field_said(&was)));
         }
     }
     LabelsPut { foreign, lost, relock, moved }
@@ -901,16 +902,16 @@ impl LabelsPut {
         if self.foreign > 0 {
             s.notify(format!("{} saved label move(s) in {what} not applied: they name the features of {origin}", self.foreign), false);
         }
-        // The labels stay on the layer, on a field it has: said as the loss it is (#4382).
+        // A class's labels moved to the layer's own field, or to none: said as the loss it is (#4382).
         if !self.moved.is_empty() {
             let text = if self.moved.len() == 1 {
                 format!(
-                    "{what}: 1 label class now labels another field (or none), because the layer doesn't have the field it named: {}",
+                    "{what}: 1 label class now labels another field (or none), because the layer doesn't have the field it named, or it named none: {}",
                     crate::listed(&self.moved)
                 )
             } else {
                 format!(
-                    "{what}: {} label classes now label other fields (or none), because the layer doesn't have the fields they named: {}",
+                    "{what}: {} label classes now label other fields (or none), because the layer doesn't have the fields they named, or they named none: {}",
                     self.moved.len(),
                     crate::listed(&self.moved)
                 )
