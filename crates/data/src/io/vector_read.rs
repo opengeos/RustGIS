@@ -730,7 +730,7 @@ mod tests {
         std::fs::write(&package, b"7z\xBC\xAF\x27\x1C\x00\x04").unwrap();
         for refused in [read(ReadInput::path(&package)), read(ReadInput::bytes("Chile.mpk", b"7z\xBC\xAF\x27\x1C"))] {
             let Err(DataError::Unsupported(why)) = refused else { panic!("not refused as unsupported") };
-            assert!(why.contains("(a 7z archive): unpack it") && why.contains(".gdb folder"), "{why}");
+            assert!(why.contains("): unpack it, with 7-Zip") && why.contains(".gdb folder"), "{why}");
         }
         let Err(why) = read(ReadInput::path(&package)) else { panic!("read") };
         assert!(why.to_string().starts_with("unsupported file type: an ArcGIS Pro project package (a 7z archive)"), "{why}");
