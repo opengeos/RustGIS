@@ -2595,6 +2595,16 @@ pub(crate) mod tests {
         };
         assert_eq!(said("by-cost:5"), 1);
         assert_eq!(said("20"), 0);
+        // Choosing a provider in the settings says it too, once a session.
+        let mut app = RustGisApp::with_sample();
+        app.services.load_pref = Some(Box::new(|k| (k == "assistant_pause_openai").then(|| "by-cost:5".to_string())));
+        app.services.save_pref = Some(Box::new(|_, _| {}));
+        let ctx = egui::Context::default();
+        let mut cfg = crate::assistant::load_config(&mut app, "anthropic", &ctx);
+        crate::assistant::choose_provider(&mut app, &mut cfg, "openai", &ctx);
+        crate::assistant::choose_provider(&mut app, &mut cfg, "anthropic", &ctx);
+        crate::assistant::choose_provider(&mut app, &mut cfg, "openai", &ctx);
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("isn't one this version reads")).count(), 1);
     }
 
     /// A pause chosen in so many words stays chosen while the settings are drawn, even when it is
