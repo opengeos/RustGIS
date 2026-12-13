@@ -102,6 +102,8 @@ mod desktop {
         bbox: [f64; 4],
         grid: warp::Grid,
         name: String,
+        /// What to say of a typed `crs` that is read with a caveat.
+        warning: Option<Note>,
     }
 
     pub(super) fn work(s: &Session, p: &Value) -> Result<Work, String> {
@@ -109,6 +111,7 @@ mod desktop {
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let (mosaic, mut notes) = read_tiles(&plan)?;
+            notes.extend(plan.warning.clone());
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = warp::project(&mosaic, &plan.grid, warp::Method::Sample(warp::Resampling::Bilinear), plan.name.clone())?;
             let cell = ground_cell(plan.zoom, tile_size_of(&mosaic, &plan), centre_lat(plan.bbox));
@@ -206,7 +209,6 @@ mod desktop {
         // or about a tile cell on the ground. Corners are whole multiples of the cell, as
         // `raster.project`'s are, so grids of one size line up.
         let (given, warning) = super::super::imagery::crs_param_read(p, "crs")?;
-        let _ = warning;
         let (lon, lat) = ((bbox[0] + bbox[2]) / 2.0, centre_lat(bbox));
         let crs = match given {
             Some(c) => c,
@@ -235,7 +237,7 @@ mod desktop {
             None => "Elevation".to_string(),
             Some(v) => super::super::within("name", "the output's name", v.as_str().ok_or("name is text")?.trim(), 200)?,
         };
-        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, grid, name })
+        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, grid, name, warning })
     }
 
     /// The default source's address and finest zoom: the source catalogue's Elevation group.
@@ -273,7 +275,10 @@ mod desktop {
         // North has the smaller row. A box edge exactly on a tile edge belongs to the tile outside it
         // too, so it is nudged in.
         let eps = 1e-9;
-        ((x(bbox[0] + eps), x(bbox[2] - eps)), (y(bbox[3] - eps), y(bbox[1] + eps)))
+        // A box narrower than the nudge, on a tile edge, would reverse the ends: keep at least one tile.
+        let (west, east) = (x(bbox[0] + eps), x(bbox[2] - eps));
+        let (north, south) = (y(bbox[3] - eps), y(bbox[1] + eps));
+        ((west, east.max(west)), (north, south.max(north)))
     }
 
     fn tile_count(columns: (u32, u32), rows: (u32, u32)) -> usize {
@@ -366,6 +371,7 @@ mod desktop {
         let urls: Vec<String> = ids.iter().map(|id| template::expand(&plan.tiles, *id, 256, false, &[])).collect();
         let shape = ((plan.columns.1 - plan.columns.0 + 1) as usize, (plan.rows.1 - plan.rows.0 + 1) as usize);
         let start = web_time::Instant::now();
+        rustgis_data::progress::begin(ids.len());
         let mut state = vec![Tile::Waiting; ids.len()];
         let mut mosaic: Option<(usize, Vec<f32>)> = None;
         loop {
@@ -377,8 +383,14 @@ mod desktop {
                 }
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 match cache::get_tile(url, Want::Image) {
-                    State::Ready(payload) => state[i] = place(&payload, i, shape, plan.encoding, &mut mosaic)?,
-                    State::Failed(_) => state[i] = Tile::Failed,
+                    State::Ready(payload) => {
+                        state[i] = place(&payload, i, shape, plan.encoding, &mut mosaic)?;
+                        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+                    }
+                    State::Failed(_) => {
+                        state[i] = Tile::Failed;
+                        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+                    }
                     State::Pending => pending += 1,
                 }
             }
@@ -470,6 +482,13 @@ mod desktop {
             assert_eq!(tile_range([0.0, 0.0, 180.0, 85.0], 1), ((1, 1), (0, 0)));
             assert_eq!(tile_count((1, 3), (2, 3)), 6);
             assert_eq!(tile_count((5, 5), (7, 7)), 1);
+        }
+
+        #[test]
+        fn a_box_narrower_than_the_nudge_on_a_tile_edge_is_one_tile() {
+            let ((w, e), (n, so)) = tile_range([-5e-11, 45.0, 5e-11, 45.04], 1);
+            assert!(w <= e && n <= so, "{w} {e} {n} {so}");
+            assert!(tile_count((w, e), (n, so)) >= 1);
         }
 
         #[test]
