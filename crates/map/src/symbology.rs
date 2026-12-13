@@ -4262,7 +4262,11 @@ impl Labeling {
             .map(|(i, c)| (i, c.field.clone()))
             .collect();
         self.repoint_fields(ds, |_| false);
-        was.into_iter().filter_map(|(i, named)| self.classes.get(i).map(|c| (c.name.clone(), named, c.field.clone()))).collect()
+        was.into_iter()
+            .filter_map(|(i, named)| self.classes.get(i).map(|c| (c.name.clone(), named, c.field.clone())))
+            // A class on no field (one a layer without fields had) that stays on none moved nowhere.
+            .filter(|(_, named, now)| named != now)
+            .collect()
     }
 
     /// As [`Labeling::repoint_missing_fields`], and also every class on a field name `gone` says

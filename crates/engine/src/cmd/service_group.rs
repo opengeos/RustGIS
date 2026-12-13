@@ -380,6 +380,8 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let mut heat_cleared = Vec::new();
     let mut heat_unchecked = Vec::new();
     let mut area_notes = Vec::new();
+    // Label classes moved off a field the service dropped, by layer (#4382).
+    let mut relabelled: Vec<(String, Vec<(String, String, String)>)> = Vec::new();
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
         let existing = existing.and_then(|id| s.map_mut().layer_mut(id));
@@ -471,7 +473,10 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             if lost > 0 {
                 notes.push((layer.name.clone(), lost));
             }
-            layer.labels.repoint_missing_fields(&layer.dataset);
+            let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
+            if !moved_classes.is_empty() {
+                relabelled.push((layer.name.clone(), moved_classes));
+            }
             if layer.definition_query.as_deref().is_some_and(|q| rustgis_data::query::parse_fields(q, &layer.dataset).is_err()) {
                 layer.definition_query = None;
             }
@@ -502,6 +507,10 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(note) = crate::cmd::design::display_area_messages(area_notes.into_iter().filter_map(|id| s.map().layer(id))) {
         s.notify(note, false);
+    }
+    for (name, classes) in relabelled {
+        let text = crate::cmd::items::label_field_notice(&format!("refreshed service layer {name}"), &classes);
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
     }
     if !notes.is_empty() {
         let lost: usize = notes.iter().map(|(_, n)| n).sum();

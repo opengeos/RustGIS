@@ -858,7 +858,30 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
         }
     }
     put.repointed.extend(l.labels.repoint_missing_fields(&l.dataset));
+    // A field the layer doesn't have either (its own label field deleted) labels nothing.
+    for (_, _, now) in &mut put.repointed {
+        if l.dataset.field_index(now).is_none() {
+            now.clear();
+        }
+    }
     put
+}
+
+/// The notice, coded [`LossCode::ChangedLabelField`](rustgis_data::loss::LossCode::ChangedLabelField),
+/// for label classes in `what` ("style Roads") on a field the layer doesn't have: each class, the
+/// field it named and the field it labels now (blank: none). Names are said with their angle
+/// brackets turned, as the redactor reads `<Null>` as the start of a body and cuts a notice there
+/// (#4220).
+pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, String)]) -> String {
+    let safe = |t: &str| t.replace('<', "\u{2039}").replace('>', "\u{203a}");
+    let classes: Vec<String> = repointed
+        .iter()
+        .map(|(class, named, now)| {
+            let now = if now.is_empty() { "no field".to_string() } else { format!("'{}'", safe(now)) };
+            format!("{} labels {now} in place of '{}'", safe(class), safe(named))
+        })
+        .collect();
+    format!("{} label class(es) in {} name a field the layer doesn't have: {}", repointed.len(), safe(what), classes.join("; "))
 }
 
 impl LabelsPut {
@@ -894,14 +917,7 @@ impl LabelsPut {
             s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelMove, text.into());
         }
         if !self.repointed.is_empty() {
-            let field = |f: &str| if f.is_empty() { "no field".to_string() } else { format!("'{f}'") };
-            let classes: Vec<String> =
-                self.repointed.iter().map(|(class, named, now)| format!("{class} labels {} in place of '{named}'", field(now))).collect();
-            let text = format!(
-                "{} label class(es) in {what} name a field the layer doesn't have, so they label another: {}",
-                self.repointed.len(),
-                classes.join("; ")
-            );
+            let text = label_field_notice(what, &self.repointed);
             s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
         }
     }

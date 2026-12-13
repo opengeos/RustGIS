@@ -56,6 +56,34 @@ fn a_style_whose_label_fields_are_missing_says_which_classes_label_another() {
     assert!(note.starts_with("2 label class(es)") && !note.contains("Kept") && !note.contains("Shouted"), "{note}");
 }
 
+/// A layer whose own label field is gone too keeps a field it doesn't have: the notice says that
+/// class labels no field, and a class named like markup is said whole, not cut by the redactor
+/// (#4220).
+#[test]
+fn a_style_on_a_layer_without_its_label_field_says_the_class_labels_none() {
+    let mut s = super::world();
+    s.run("style.new", &json!({"layer": "Countries", "name": "own"})).unwrap();
+    let mut style = s.project.styles[0].clone();
+    style.name = "foreign".into();
+    style.labels.default.field = "NAME_EN".into();
+    let mut odd = style.labels.default.clone();
+    (odd.name, odd.field) = ("<Null>".into(), "POP_RANK".into());
+    style.labels.classes = vec![odd];
+    s.project.styles.push(style);
+    // The layer's own label field names a field it doesn't have (one deleted under it).
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().labels.default.field = "deleted".into();
+
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": "Countries", "name": "foreign"})).unwrap();
+    let notes = coded(&s, mark, LossCode::ChangedLabelField);
+    assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
+    let note = &notes[0];
+    assert!(note.contains("Default labels no field in place of 'NAME_EN'"), "{note}");
+    // Another class takes the first field that looks like a name.
+    assert!(note.contains("\u{2039}Null\u{203a} labels '") && note.ends_with("' in place of 'POP_RANK'"), "{note}");
+}
+
 /// A layer with a ring through both poles, its area ambiguous.
 fn polar() -> Dataset {
     let ring = [(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)];
@@ -83,4 +111,27 @@ fn a_style_reading_area_says_ambiguous_areas_from_the_kept_counts() {
         assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
         assert!(notes[0].contains("for 1 ring(s) in 1 feature(s)"), "{notes:?}");
     }
+}
+
+/// A service refresh moving a label class off a field the service no longer gives says so, with
+/// the same code; a refresh that moves none says nothing (#4382).
+#[test]
+fn a_service_refresh_says_which_label_classes_moved_off_a_dropped_field() {
+    let server = super::ogc_server::Server::group_fixture();
+    let mut s = Session::new(crate::Project::default());
+    s.run("service.import", &json!({"url": server.root()})).unwrap();
+    let id = s.map().layer_by_name("Places").unwrap().id;
+    s.run("labels.class.add", &json!({"layer": id, "name": "Named"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("service.refresh", &json!({"layer": id})).unwrap();
+    assert!(coded(&s, mark, LossCode::ChangedLabelField).is_empty(), "{:?}", said(&s, mark));
+
+    // A field the service no longer gives.
+    s.map_mut().layer_mut(id).unwrap().labels.classes[0].field = "dropped".into();
+    let mark = s.notice_mark();
+    s.run("service.refresh", &json!({"layer": id})).unwrap();
+    let notes = coded(&s, mark, LossCode::ChangedLabelField);
+    assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
+    assert!(notes[0].contains("refreshed service layer Places") && notes[0].contains("Named labels"), "{notes:?}");
+    assert!(notes[0].ends_with("in place of 'dropped'"), "{notes:?}");
 }
