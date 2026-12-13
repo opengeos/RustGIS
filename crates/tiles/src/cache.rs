@@ -657,7 +657,7 @@ pub fn read_time_limit(still: &Option<Still>) -> Option<Duration> {
 /// fetcher names the file in front ([`rustgis_data::diagnostics::message_with_address`]).
 pub fn past_read_limit(limit: Duration) -> String {
     let secs = limit.as_secs();
-    let limit = if secs >= 60 && secs % 60 == 0 { format!("{} minutes", secs / 60) } else { format!("{secs} seconds") };
+    let limit = if secs >= 60 && secs.is_multiple_of(60) { format!("{} minutes", secs / 60) } else { format!("{secs} seconds") };
     format!(
         "not read in full within {limit}, the most one read of a data cube summary may take in the browser; the server answers too slowly from here: try again later, or use the desktop app"
     )
