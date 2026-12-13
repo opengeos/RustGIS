@@ -207,9 +207,8 @@ fn a_table_of_the_project_is_not_replaced() {
 #[test]
 fn a_long_output_name_is_the_one_the_tool_makes() {
     let long = format!("{} b", "a".repeat(199));
-    let mut s = world();
-    let text = s.run("model.script", &json!({"graph": chain(&long)})).unwrap()["text"].as_str().unwrap().to_string();
-    assert!(text.contains(&format!(r#""output":"{}""#, "a".repeat(199))), "{text}");
+    let (run, scripted, text) = both(&chain(&long), |_| {});
+    assert_eq!(scripted, run, "{text}");
 }
 
 #[test]

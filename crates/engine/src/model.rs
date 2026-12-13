@@ -805,6 +805,8 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
                 };
                 let wanted = n.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output");
                 let wanted: String = wanted.chars().take(200).collect();
+                // As the tool that would take the name trims it.
+                let wanted = wanted.trim_end().to_string();
                 // A tool's own layer is renamed; an input passed straight through (or a tool's
                 // table) stays as it is.
                 let source = g.edges.iter().find(|e| e.to == n.id && e.to_port == IN).and_then(|e| handed.get(e.from.as_str()).copied());
