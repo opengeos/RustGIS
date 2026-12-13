@@ -57,6 +57,15 @@ fn archive(entries: Vec<Entry>) -> Vec<u8> {
     w.finish().unwrap().into_inner()
 }
 
+/// A 7z archive of `files`, LZMA-compressed in one solid block, in this order.
+fn solid_archive(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+    let (entries, readers) = files.into_iter().map(|(name, data)| (ArchiveEntry::new_file(name), Cursor::new(data).into())).unzip();
+    w.push_archive_entries(entries, readers).unwrap();
+    w.finish().unwrap().into_inner()
+}
+
 fn geotiff() -> Vec<u8> {
     use crate::raster::{ColorHint, Crs, GeoTransform, Raster};
     let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
@@ -175,8 +184,16 @@ fn entries_leading_out_of_the_folder_are_refused_and_nothing_is_written() {
         ("C:/evil.txt", "drive"),
         ("p20/file.txt:stream", "drive or a stream"),
         ("p20/CON", "Windows"),
+        ("p20/com¹", "Windows"),
+        ("p20/LPT³.txt", "Windows"),
+        ("p20/Com²", "Windows"),
         ("p20/evil.", "Windows"),
         ("p20/a\u{7}b", "control character"),
+        ("p20/what?.txt", "Windows doesn't allow"),
+        ("p20/a<b>.txt", "Windows doesn't allow"),
+        ("p20/\"quoted\"", "Windows doesn't allow"),
+        ("p20/a|b", "Windows doesn't allow"),
+        ("p20/*", "Windows doesn't allow"),
         (MARKER, "RustGIS keeps"),
     ] {
         let outer = tempfile::tempdir().unwrap();
@@ -218,6 +235,22 @@ fn two_entries_on_one_file_are_refused() {
 }
 
 #[test]
+fn a_file_where_another_entry_needs_a_folder_is_refused_in_either_order() {
+    let cases: [(Vec<Entry>, &str); 4] = [
+        (vec![file("p20/data", "a file"), file("p20/data/inside.txt", "under it")], "inside a file another entry names"),
+        (vec![file("p20/data/inside.txt", "under it"), file("p20/data", "a file")], "a folder another entry names or lies in"),
+        (vec![folder("p20/data"), file("p20/Data", "a file")], "a folder another entry names or lies in"),
+        (vec![file("p20/data", "a file"), folder("p20/DATA")], "names as a folder a file"),
+    ];
+    for (extra, words) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = sample_entries();
+        entries.extend(extra);
+        refused(&package_in(dir.path(), entries), Limits::default(), words);
+    }
+}
+
+#[test]
 fn past_the_entry_or_size_limit_is_refused_before_anything_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let package = package_in(dir.path(), sample_entries());
@@ -246,6 +279,7 @@ fn a_damaged_or_foreign_package_says_so() {
     // A package of a kind RustGIS doesn't open, and descriptions that can't be read.
     for (pkinfo, words) in [
         (PKINFO_XML.replace("Project Package", "Geoprocessing Package"), "of type \"Geoprocessing Package\""),
+        (PKINFO_XML.replace("Project Package", &"x".repeat(10_000)), &format!("of type \"{}…\"", "x".repeat(80))),
         (PKINFO_XML.replace("<name>Sample</name>", ""), "has no name"),
         (PKINFO_XML.replace("<version>3.1</version>", ""), "has no version"),
         ("<pkinfo><name>x".to_string(), "isn't XML"),
@@ -289,6 +323,51 @@ fn a_cancelled_unpack_leaves_nothing_and_the_next_one_unpacks() {
     let unpacked = unpack(&package).unwrap();
     assert!(!unpacked.reused);
     assert!(unpacked.folder.join("p20/dem.tif").is_file());
+}
+
+#[test]
+fn a_description_after_a_large_entry_in_a_solid_block_reads_and_cancels() {
+    let large = vec![7u8; 8 << 20];
+    let solid = solid_archive(vec![("p20/large.bin", large.clone()), ("esriinfo/item.pkinfo", PKINFO_XML.into())]);
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("Sample.ppkx");
+    fs::write(&package, &solid).unwrap();
+
+    // Reaching the description decodes the 8 MiB before it, in pieces, each one asked about.
+    let probe = Arc::new(Counted { after_checks: Some(3), ..Default::default() });
+    {
+        let _g = progress::install(Some(probe.clone() as Arc<dyn progress::Probe>));
+        assert!(matches!(unpack(&package), Err(DataError::Cancelled)));
+    }
+    assert_eq!(probe.total.load(std::sync::atomic::Ordering::Relaxed), 0, "cancelled before the entries were written");
+    assert_eq!(names(dir.path()), ["Sample.ppkx"]);
+
+    let unpacked = unpack(&package).unwrap();
+    assert_eq!(unpacked.info.name, "Sample");
+    assert_eq!(fs::read(unpacked.folder.join("p20/large.bin")).unwrap(), large);
+}
+
+#[test]
+fn a_folder_a_killed_unpack_left_is_removed_and_a_live_ones_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = package_in(dir.path(), sample_entries());
+    // No process has the largest id; this one is running.
+    let dead = dir.path().join(format!(".Sample.unpacking-{}-0", u32::MAX));
+    let live = dir.path().join(format!(".Sample.unpacking-{}-7", std::process::id()));
+    let other = dir.path().join(".Other.unpacking-4294967295-0");
+    // Another running process: the one that started these tests.
+    #[cfg(unix)]
+    let parent = dir.path().join(format!(".Sample.unpacking-{}-0", std::os::unix::process::parent_id()));
+    #[cfg(not(unix))]
+    let parent = live.clone();
+    for folder in [&dead, &live, &other, &parent] {
+        fs::create_dir_all(folder.join("p20")).unwrap();
+        fs::write(folder.join("p20/half.bin"), "half").unwrap();
+    }
+    unpack(&package).unwrap();
+    assert!(!dead.exists(), "a dead process's unpack is removed");
+    assert!(live.exists() && parent.exists(), "a running process's unpack is kept");
+    assert!(other.exists(), "another package's is not this unpack's to remove");
 }
 
 #[test]
