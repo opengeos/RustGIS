@@ -21912,6 +21912,34 @@ mod tests {
         }
     }
 
+    /// Unset, the overrun is the class's size in pixels: three quarters of the text's height,
+    /// which is drawn at 1.33 times it; so a set value of size / 1.33 points draws the same.
+    #[test]
+    fn an_unset_overrun_is_three_quarters_of_the_text_size() {
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+        // Lines shorter than their names by 11 and by 14 pixels past each end.
+        for (name, past, lat) in [("Seestrasse", 11.0, 0.0), ("Bergstrasse", 14.0, 0.5)] {
+            let half = f64::from(text::measure(name, 12.0, false) / 2.0 - past) * 1500.0 / 111_319.49;
+            d.push(Some(Geometry::Line(vec![vec![Coord::new(-half, lat), Coord::new(half, lat)]])), vec![Value::Text(name.into())]);
+        }
+        let id = m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 400.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
+        let l = m.layer_mut(id).unwrap();
+        l.labels.enabled = true;
+        l.labels.default.field = "name".into();
+        l.labels.default.size = 12.0;
+        l.labels.default.placement = rustgis_map::LabelPlacement::Parallel;
+        for overrun in [None, Some(12.0 / 1.33)] {
+            m.layer_mut(id).unwrap().labels.default.overrun = overrun;
+            let r = render(&mut m, &view).unwrap();
+            let shown = |name| r.labels.iter().any(|l| l.text == name);
+            assert_eq!((shown("Seestrasse"), shown("Bergstrasse")), (true, false), "{overrun:?}");
+        }
+    }
+
     #[test]
     fn labels_run_along_lines_straight_or_curved() {
         // A road rising to the right, labelled along it: straight and turned to it, or a
