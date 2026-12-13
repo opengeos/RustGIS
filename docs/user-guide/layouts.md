@@ -1113,8 +1113,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `null` for its default) or `"fill": "hatch"`. A PDF keeps the letters as text, invisible, made
   the clip the lines are drawn in, so they can still be searched and copied; in a PDF set in
   outlines the lines are clipped to the letters' outlines, which aren't text. SVG fills the `<text>`
-  with a `<pattern>` of the lines. A line of text that would take more than 50 000 lines (very
-  large letters at the closest spacing) is drawn filled instead, and said as the loss
+  with a `<pattern>` of the lines. In a PNG or PDF, a line of text that would take more than 50 000
+  lines (very large letters at the closest spacing) is drawn filled instead, and said as the loss
   [`approximated.text-hatch`](loss-codes.md#approximated.text-hatch). A project with a hatched text
   needs this release or a later one to open.
   **Vertical alignment** puts a text's block of lines at the **Top** of its box (the default, as

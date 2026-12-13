@@ -214,3 +214,22 @@ fn a_hatch_is_in_step_with_its_size_until_set() {
     assert_eq!(s.project.layouts[0].clamp().elements_adjusted, 0);
     assert_eq!(fill(&s, id), json!({"hatch": {"angle": 0.0, "width": 0.08}}));
 }
+
+/// A PDF whose hatched line of text would take more than 50 000 lines fills it and says so, with
+/// its code; a hatch drawn as lines says nothing (#3459).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pdf_says_a_hatch_drawn_filled() {
+    let dir = std::env::temp_dir().join(format!("rustgis-text-hatch-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let said = |hatch: Value| {
+        let (mut s, id) = texted(json!({"size": 100, "w": 3000, "h": 60, "fill": {"hatch": hatch}}));
+        update(&mut s, id, json!({"text": "W".repeat(80)})).unwrap();
+        let mark = s.notice_mark();
+        s.run("layout.export", &json!({"path": dir.join("page.pdf"), "dpi": 36})).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTextHatch)).count()
+    };
+    assert_eq!(said(json!({"angle": 90, "spacing": 0.1, "width": 0.05})), 1);
+    assert_eq!(said(json!({"angle": 90})), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}

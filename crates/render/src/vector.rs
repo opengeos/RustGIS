@@ -178,7 +178,8 @@ impl GlyphRun {
     /// each reaching past the glyphs' bounds; `None` when there are none, or more than 50 000 (the
     /// glyphs' extent across the lines over their spacing: a long line of the largest letters at
     /// the closest spacing), which their callers then fill.
-    pub(crate) fn hatch_lines(path: &Path, h: GlyphHatch) -> Option<Path> {
+    /// Over the cap, the text `named` (as it reads) is said as drawn filled.
+    pub(crate) fn hatch_lines(path: &Path, h: GlyphHatch, named: &str) -> Option<Path> {
         // Laid out level in the leant space, where the glyphs are drawn, and leant back.
         let lean = Transform::from_row(1.0, 0.0, h.slant, 1.0, 0.0, 0.0);
         let b = path.clone().transform(lean)?.bounds();
@@ -196,11 +197,9 @@ impl GlyphRun {
         }
         if last - first > 50_000.0 {
             // Filled by its callers instead: said, so a strict run and the tools see it.
-            crate::approximations::note_loss(
-                "\0text hatch filled".to_string(),
-                rustgis_data::loss::LossCode::ApproximatedTextHatch,
-                "Hatched text drawn filled, as a line of it would take more than 50 000 lines at its hatch's spacing".to_string(),
-            );
+            let short: String = named.chars().take(40).collect();
+            let more = if named.chars().nth(40).is_some() { "…" } else { "" };
+            crate::approximations::text_hatch_filled(format!("\"{short}{more}\""));
             return None;
         }
         let (t0, t1) = (t0 - h.width, t1 + h.width);
@@ -212,6 +211,11 @@ impl GlyphRun {
             pb.line_to(across.0 * c + along.0 * t1, across.1 * c + along.1 * t1);
         }
         pb.finish()?.transform(lean.invert()?)
+    }
+
+    /// What the run reads, as copying it gives: how a notice names it.
+    pub(crate) fn reads(&self) -> String {
+        self.glyphs.iter().map(|g| g.ch).collect()
     }
 
     /// The run's glyph outlines as one path, in the run's space (before `transform`); `None`
@@ -656,13 +660,13 @@ pub(crate) fn without_layers(items: Vec<Item>) -> Vec<Item> {
 /// what the glyphs cover on the canvas, to be placed at the corner given with it, so a large page
 /// needs no mask its size; `None` where they cover none of it, or there are no lines.
 pub(crate) fn hatch_pixels(
-    path: &Path,
+    (path, named): (&Path, &str),
     h: GlyphHatch,
     paint: &tiny_skia::Paint,
     at: Transform,
     size: (u32, u32),
 ) -> Option<(i32, i32, Pixmap)> {
-    let lines = GlyphRun::hatch_lines(path, h)?;
+    let lines = GlyphRun::hatch_lines(path, h, named)?;
     let canvas = tiny_skia::IntRect::from_xywh(0, 0, size.0, size.1)?;
     let area = path.bounds().transform(at)?.round_out()?.intersect(&canvas)?;
     let shift = at.post_translate(-(area.x() as f32), -(area.y() as f32));
@@ -767,7 +771,8 @@ fn replay_with(items: &[Item], pm: &mut Pixmap, base: Transform, decoded: &mut D
                 if let Some(path) = run.outline() {
                     let at = base.pre_concat(run.transform);
                     // A hatch whose lines can't be drawn is a fill, so the letters never vanish.
-                    let hatched = run.drawn_hatch().map(|h| hatch_pixels(&path, h, &paint(run.color), at, (pm.width(), pm.height())));
+                    let hatched =
+                        run.drawn_hatch().map(|h| hatch_pixels((&path, &run.reads()), h, &paint(run.color), at, (pm.width(), pm.height())));
                     if run.filled() || matches!(hatched, Some(None)) {
                         pm.fill_path(&path, &paint(run.color), tiny_skia::FillRule::Winding, at, None);
                     }
@@ -878,7 +883,7 @@ mod tests {
         let square = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, -20.0, 20.0, 20.0).unwrap());
         let upright = GlyphHatch { angle: std::f32::consts::FRAC_PI_2, spacing: 3.0, width: 1.0, slant: -0.25 };
         let lean = Transform::from_row(1.0, 0.0, -0.25, 1.0, 0.0, 0.0);
-        let lines = GlyphRun::hatch_lines(&square, upright).unwrap().transform(lean).unwrap();
+        let lines = GlyphRun::hatch_lines(&square, upright, "Square").unwrap().transform(lean).unwrap();
         let mut ends = Vec::new();
         for s in lines.segments() {
             match s {
@@ -898,7 +903,7 @@ mod tests {
         // A band stroked so and leant keeps its width across: its area over its length.
         let one = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, -20.0, 1.0, 20.0).unwrap());
         let diagonal = GlyphHatch { angle: 0.75 * std::f32::consts::PI, spacing: 2.0, width: 1.9, slant: -0.2126 };
-        let first = GlyphRun::hatch_lines(&one, GlyphHatch { spacing: 100.0, ..diagonal }).unwrap();
+        let first = GlyphRun::hatch_lines(&one, GlyphHatch { spacing: 100.0, ..diagonal }, "").unwrap();
         let mut pb = PathBuilder::new();
         pb.move_to(first.points()[0].x, first.points()[0].y);
         pb.line_to(first.points()[1].x, first.points()[1].y);
@@ -914,13 +919,20 @@ mod tests {
         // Too many lines to make is none, and said; replayed, the letters are then filled, not
         // left blank.
         crate::approximations::take();
-        assert!(GlyphRun::hatch_lines(&square, GlyphHatch { spacing: 1e-4, ..upright }).is_none());
+        assert!(GlyphRun::hatch_lines(&square, GlyphHatch { spacing: 1e-4, ..upright }, "Square").is_none());
+        // One notice, counting the texts and naming them, each once however often it is drawn.
+        assert!(GlyphRun::hatch_lines(&square, GlyphHatch { spacing: 1e-4, ..upright }, "Square").is_none());
+        assert!(GlyphRun::hatch_lines(&square, GlyphHatch { spacing: 1e-4, ..upright }, "Other").is_none());
         let said = crate::approximations::take();
         assert!(said.len() == 1 && said[0].loss == Some(rustgis_data::loss::LossCode::ApproximatedTextHatch), "{said:?}");
-        assert!(GlyphRun::hatch_lines(&square, upright).is_some() && crate::approximations::take().is_empty());
+        assert!(
+            said[0].text.starts_with("2 hatched text(s) drawn filled") && said[0].text.ends_with(": \"Other\", \"Square\""),
+            "{said:?}"
+        );
+        assert!(GlyphRun::hatch_lines(&square, upright, "Square").is_some() && crate::approximations::take().is_empty());
         // Far from the run's origin, where a float no longer steps by one, the lines still end.
         let far = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(4.0e7, -20.0, 20.0, 20.0).unwrap());
-        assert!(GlyphRun::hatch_lines(&far, GlyphHatch { spacing: 1.0, slant: 0.0, ..upright }).is_some());
+        assert!(GlyphRun::hatch_lines(&far, GlyphHatch { spacing: 1.0, slant: 0.0, ..upright }, "Far").is_some());
         let font = crate::text::label_font().unwrap();
         let black = |hatch: Option<GlyphHatch>| {
             let mut d = Drawing::new(60.0, 60.0);

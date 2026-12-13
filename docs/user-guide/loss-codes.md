@@ -704,10 +704,12 @@ built-in arrow is vectors, so it never says it.
 
 Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.
 
-**Where you see it:** a PNG, PDF or SVG export, or the layout view, of a layout text whose fill is a
+**Where you see it:** a PNG or PDF export, or the layout view, of a layout text whose fill is a
 hatch (`"fill": {"hatch": ...}`), when one line of it is so long and large, at so close a spacing,
-that its lines would pass 50 000; for example twenty 400-point capitals hatched upright 0.1 points
-apart. The letters are filled in the text's colour, so they don't vanish.
+that its lines would pass 50 000; for example eighty 100-point capitals hatched upright 0.1 points
+apart. The notice counts the texts and names them as they read. The letters are filled in the
+text's colour, so they don't vanish. A layout's SVG export fills the text with a pattern of lines,
+drawn at any spacing, so it never says it.
 
 **What to do:** Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.
 

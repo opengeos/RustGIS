@@ -29,6 +29,8 @@ const GRID_LABELS_CUT: &str = "\0grid labels cut";
 /// The kind of the one notice of layout elements drawn without their drop shadow
 /// ([`element_shadow_left_out`]).
 const ELEMENT_SHADOWS_LEFT_OUT: &str = "\0element shadows left out";
+/// The kind of the one notice of hatched texts drawn filled ([`text_hatch_filled`]).
+const TEXT_HATCHES_FILLED: &str = "\0text hatches filled";
 /// Starts the kind of the one notice of north arrows drawn from their SVG as a picture, one for
 /// those a PDF or SVG records and one for those a page enlarges ([`north_svg_pictures`]).
 const NORTH_SVG_PICTURES: &str = "\0north svg pictures\0";
@@ -41,6 +43,7 @@ fn is_summary(key: &str) -> bool {
     key == EXTRA_GLYPHS
         || key == GRID_LABELS_CUT
         || key == ELEMENT_SHADOWS_LEFT_OUT
+        || key == TEXT_HATCHES_FILLED
         || key.starts_with(NORTH_SVG_PICTURES)
         || key.starts_with(MORE_LOSSES)
 }
@@ -61,6 +64,9 @@ pub(crate) enum Detail {
     GridLabelsCut(BTreeSet<String>),
     /// The layout elements drawn without their drop shadow, as each is named (#3458).
     ElementShadowsLeftOut(BTreeSet<String>),
+    /// The hatched texts drawn filled, as a line of them would take too many lines, as each reads
+    /// (#3459).
+    TextHatchesFilled(BTreeSet<String>),
     /// The north arrows drawn from their SVG as a picture, as each is named (#4308): `enlarged` for
     /// those a page enlarges, else those a PDF or SVG records.
     NorthSvgPictures {
@@ -103,6 +109,18 @@ impl Detail {
                     format!(
                         "the drop shadows of {} layout element(s) aren't drawn, as there isn't memory for the pictures they are cast with: {named}{more}; a smaller export or view may draw them",
                         elements.len()
+                    ),
+                )
+            }
+            Self::TextHatchesFilled(texts) => {
+                let named = texts.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+                let more = texts.len().saturating_sub(10);
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                Note::loss(
+                    LossCode::ApproximatedTextHatch,
+                    format!(
+                        "{} hatched text(s) drawn filled, as a line of each would take more than 50 000 lines at its hatch's spacing: {named}{more}",
+                        texts.len()
                     ),
                 )
             }
@@ -296,6 +314,7 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
             (Detail::Glyphs { missing, .. }, Detail::Glyphs { missing: other, .. }) => missing.merge(other),
             (Detail::GridLabelsCut(frames), Detail::GridLabelsCut(other)) => frames.extend(other),
             (Detail::ElementShadowsLeftOut(elements), Detail::ElementShadowsLeftOut(other)) => elements.extend(other),
+            (Detail::TextHatchesFilled(texts), Detail::TextHatchesFilled(other)) => texts.extend(other),
             (Detail::NorthSvgPictures { arrows, .. }, Detail::NorthSvgPictures { arrows: other, .. }) => arrows.extend(other),
             (Detail::MoreLosses { kinds, more, .. }, Detail::MoreLosses { kinds: other, more: other_more, .. }) => {
                 *more |= other_more;
@@ -323,7 +342,11 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
         }
         // Another store's summary, of a code this one has none of yet, or the one notice of grid
         // labels cut or of elements' shadows left out, which names every frame or element already.
-        Detail::MoreLosses { .. } | Detail::GridLabelsCut(_) | Detail::ElementShadowsLeftOut(_) | Detail::NorthSvgPictures { .. } => {
+        Detail::MoreLosses { .. }
+        | Detail::GridLabelsCut(_)
+        | Detail::ElementShadowsLeftOut(_)
+        | Detail::TextHatchesFilled(_)
+        | Detail::NorthSvgPictures { .. } => {
             to.push((key, detail));
         }
         Detail::Loss(code, text) => more_losses(to, key, code, text),
@@ -387,6 +410,15 @@ pub(crate) fn grid_labels_cut(named: String) {
 /// couldn't be allocated: one loss for every such element, counting them (#3458).
 pub(crate) fn element_shadow_left_out(named: String) {
     let entry = (ELEMENT_SHADOWS_LEFT_OUT.to_string(), Detail::ElementShadowsLeftOut(BTreeSet::from([named])));
+    if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
+        turn_away(1);
+    }
+}
+
+/// Notes the hatched text `named` (as it reads) as drawn filled, as a line of it would take more
+/// than 50 000 lines: one loss for every such text, counting them (#3459).
+pub(crate) fn text_hatch_filled(named: String) {
+    let entry = (TEXT_HATCHES_FILLED.to_string(), Detail::TextHatchesFilled(BTreeSet::from([named])));
     if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
         turn_away(1);
     }
