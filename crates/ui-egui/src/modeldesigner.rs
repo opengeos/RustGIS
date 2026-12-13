@@ -411,14 +411,12 @@ fn save(app: &mut RustGisApp) -> bool {
 
 /// Copies the canvas as script lines (`model.script`), saying why when it can't.
 fn copy_as_script(app: &mut RustGisApp, ctx: &egui::Context) {
-    let mut p = json!({"name": app.mb.name.trim(), "graph": app.mb.graph});
-    // By name for a model from a file, so the engine holds it to its rules.
-    if app.mb.imported
-        && let Some(saved) = &app.mb.saved_as
-    {
-        p = json!({"name": saved});
+    // Refused here too: the canvas graph of a model from a file would pass as the user's own.
+    if app.mb.imported {
+        app.mb.log(tl!("A model from a file can't become a script.").to_string(), LogKind::Error);
+        return;
     }
-    match app.run("model.script", p) {
+    match app.run("model.script", json!({"name": app.mb.name.trim(), "graph": app.mb.graph})) {
         Ok(v) => {
             ctx.copy_text(v["text"].as_str().unwrap_or_default().to_string());
             app.mb.log(tl!("Copied the script."), LogKind::Ok);

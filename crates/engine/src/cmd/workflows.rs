@@ -1625,7 +1625,10 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     if !trusted {
         return Err(format!("{name} came in a file, so it can't become a script; make a new model with its steps"));
     }
-    let text = crate::model::script(s, &g)?;
+    // A model saved as steps runs as steps, which remove nothing.
+    let steps = p.get("graph").is_none_or(Value::is_null)
+        && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name) && m.graph.is_none());
+    let text = crate::model::script(s, &g, !steps)?;
     note_passed_graph(s, p);
     Ok(json!({"model": name, "text": text}))
 }

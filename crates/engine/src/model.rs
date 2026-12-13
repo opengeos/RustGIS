@@ -871,28 +871,47 @@ fn rename(s: &mut Session, id: u32, wanted: &str) -> Option<String> {
 /// The graph as Script pane lines, one `gp.run` per tool in run order, without running anything.
 /// Connections become layer names, so a tool whose result is read by another, or has an output
 /// node, takes a name of its own in `output`. The intermediate results `run` removes are kept,
-/// their `layer.remove` lines commented out.
-pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<String, String> {
+/// their `layer.remove` lines commented out when `removes` (a model saved as steps removes none).
+pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<String, String> {
     if let Some(p) = validate(s, g).first() {
         return Err(p.message.clone());
     }
     let order = topological_order(g).ok_or("The model contains a loop.")?;
-    // Lowercased, as layer names are matched.
-    let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_lowercase()).collect();
-    taken.extend(s.project.tables.iter().map(|t| t.name.to_lowercase()));
+    // Matched as `rename` matches them.
+    let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
     let mut unique = |wanted: &str| {
-        let mut name = wanted.to_string();
+        let wanted: String = wanted.chars().take(200).collect();
+        let mut name = wanted.clone();
         let mut k = 1;
-        while !taken.insert(name.to_lowercase()) {
+        while !taken.insert(name.to_ascii_lowercase()) {
             k += 1;
             name = format!("{wanted} {k}");
         }
         name
     };
+    // The outputs' names first, in the order a run gives them: an unnamed intermediate takes none
+    // of them.
+    let mut outputs: HashMap<&str, String> = HashMap::new();
+    for o in order.iter().filter_map(|&i| g.nodes.get(i)).filter(|n| n.kind == ModelNodeKind::Output) {
+        let wanted = o.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output");
+        if let Some(e) = g.edges.iter().find(|e| e.to == o.id && e.to_port == IN)
+            && g.nodes.iter().any(|n| n.id == e.from && n.kind == ModelNodeKind::Tool)
+        {
+            outputs.insert(e.from.as_str(), unique(wanted));
+        }
+    }
     // The layer name each node hands on.
     let mut value: HashMap<&str, String> = HashMap::new();
     let mut lines = Vec::new();
     let mut intermediate = Vec::new();
+    // The tools whose result a later line reads.
+    let tool_names: HashSet<&str> = g
+        .edges
+        .iter()
+        .filter(|e| g.nodes.iter().any(|n| n.id == e.to && n.kind == ModelNodeKind::Tool))
+        .filter_map(|e| g.nodes.iter().find(|n| n.id == e.from && n.kind == ModelNodeKind::Tool))
+        .map(|n| n.id.as_str())
+        .collect();
     for n in order.iter().filter_map(|&i| g.nodes.get(i)) {
         if n.kind == ModelNodeKind::Input {
             value.insert(n.id.as_str(), n.layer.clone().unwrap_or_default());
@@ -915,27 +934,28 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<String, String> {
                 params.insert(port.id.into(), json!(from.join(";")));
             }
         }
-        let to: Vec<&ModelNode> = g.edges.iter().filter(|e| e.from == n.id).filter_map(|e| g.nodes.iter().find(|m| m.id == e.to)).collect();
-        if !to.is_empty() {
-            // Split and Kriging make several layers, so the one a connection carries has no name
-            // to write before the run.
-            if matches!(tool.id, "split" | "kriging") {
-                return Err(format!("{}: it makes several layers, so a script can't name the one connected to it", tool.name));
+        if g.edges.iter().any(|e| e.from == n.id) {
+            // Split, Kriging, GeoLibre's and plugins' tools may name their layers after `output`
+            // rather than as it, which a connection can't know before the run.
+            if matches!(tool.id, "split" | "kriging") || rustgis_analysis::resolve_published(tool.id).is_some_and(|r| r.source().is_some())
+            {
+                return Err(format!("{}: a script can't know what its result will be called", tool.name));
             }
             if !tool.params.iter().any(|p| p.name == "output" && p.kind == ParamKind::Text) {
                 return Err(format!("{}: it takes no output name, so a script can't name its result", tool.name));
             }
-            let output = to.iter().find(|m| m.kind == ModelNodeKind::Output);
-            let given = match output {
-                Some(o) => Some(o.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output")),
-                None => params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()),
+            let name = match outputs.remove(n.id.as_str()) {
+                Some(name) => name,
+                None => {
+                    let given = params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
+                    let name = unique(given.unwrap_or(tool.name));
+                    if removes {
+                        intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
+                    }
+                    name
+                }
             };
-            let wanted: String = given.unwrap_or(tool.name).chars().take(200).collect();
-            let name = unique(&wanted);
             params.insert("output".into(), json!(name));
-            if output.is_none() {
-                intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
-            }
             value.insert(n.id.as_str(), name);
         }
         lines.push(format!("gp.run {}", json!({"tool": tool.id, "params": params})));
@@ -943,6 +963,9 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<String, String> {
     if !intermediate.is_empty() {
         lines.push("# Intermediate layers, which Run Model removes:".into());
         lines.append(&mut intermediate);
+    }
+    if g.edges.iter().any(|e| tool_names.contains(e.from.as_str())) {
+        lines.insert(0, "# Lines read each other's layers by name: on a map that already has them, rename or remove those first.".into());
     }
     Ok(lines.join("\n"))
 }

@@ -2280,8 +2280,11 @@ their name.
   Script pane, the command line or Python. **Copy as Script** (or `model.script`) copies the
   model as script lines instead, one `gp.run` per tool in run order, to carry on from there.
   Connections become layer names, intermediate layers are kept (their `layer.remove` lines are
-  written commented out), and a model from a file is refused, as is a tool whose result must be
-  named but takes no output name, or that makes several layers.
+  written commented out), and a model from a file is refused, as is a connected tool whose result
+  the script can't name: Split, Kriging, a GeoLibre or plugin tool, or one that takes no output
+  name. A result without an output node may be named differently than a run names it. Run the
+  script on a map that doesn't yet have its layers: a taken name gets a number, and the next line
+  would read the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step
