@@ -2444,13 +2444,11 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
     }))
 }
 
-/// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster's held pixels,
-/// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
-/// in place from a file is read from the overview it holds.
 /// A spacing in metres as a notice gives it: whole metres from 10, a tenth from 1, and two
-/// significant digits below, so a sub-metre spacing isn't said as 0.
+/// significant digits below, so a sub-metre spacing isn't said as 0. Zero, a negative and NaN
+/// read "0"; infinity reads "inf".
 fn metres_apart(m: f64) -> String {
-    if !m.is_finite() || m >= 10.0 {
+    if m >= 10.0 {
         format!("{m:.0}")
     } else if m >= 1.0 {
         format!("{m:.1}")
@@ -2462,6 +2460,9 @@ fn metres_apart(m: f64) -> String {
     }
 }
 
+/// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster's held pixels,
+/// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
+/// in place from a file is read from the overview it holds.
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     let input = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
     let (dem, dem_name) = (input.held, input.layer_name);
