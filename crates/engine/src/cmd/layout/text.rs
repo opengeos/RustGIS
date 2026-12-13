@@ -562,7 +562,7 @@ pub(in crate::cmd::layout) fn text_outline_fill(
                 "a text's hatch spacing of {} points is less than its {}-point lines, which would fill the letters: the smallest spacing is {} points",
                 round2(spacing),
                 round2(width),
-                round2(width)
+                least_spacing(width)
             ));
         }
     }
@@ -613,6 +613,17 @@ fn text_hatch(given: &serde_json::Map<String, Value>, current: TextFill) -> Resu
 /// `v` to two decimals, as a refusal names it.
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// The least spacing in hundredths of a point that isn't under lines `width` wide: what a refused
+/// spacing is told, so the figure given is one the command takes.
+fn least_spacing(width: f64) -> f64 {
+    let near = round2(width);
+    if near >= width {
+        return near;
+    }
+    let up = (width * 100.0).ceil() / 100.0;
+    if up >= width { up } else { up + 0.01 }
 }
 
 /// What a `font` given for an element that draws no text of a chosen family is told.

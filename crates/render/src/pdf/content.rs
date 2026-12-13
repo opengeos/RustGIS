@@ -287,26 +287,30 @@ impl Writer<'_, '_> {
         // the letters not set. An outline is stroked over the lines.
         if !clip && let Some(h) = run.drawn_hatch() {
             let path = run.outline();
-            let Some(lines) = path.as_ref().and_then(|p| GlyphRun::hatch_lines(p, h)) else {
-                // No lines (a run of spaces, or too many to draw): set filled, under its outline
-                // too, so it never vanishes.
+            let real = self.fonts.is_real(run.font);
+            let lines = path.as_ref().and_then(|p| GlyphRun::hatch_lines(p, h));
+            // In outlines, the clip is the letters' outlines where the page has them.
+            let outlines_clip = if real { None } else { path.clone().and_then(|p| p.transform(run.transform)) };
+            let letters = GlyphRun { outline: None, hatch: None, glyphs: run.glyphs.clone(), ..*run };
+            let Some(lines) = lines.filter(|_| real || outlines_clip.is_some()) else {
+                // No lines (a run of spaces, or too many to draw), or nothing to clip them to: set
+                // filled, under its outline too, so it never vanishes.
                 let outline = run.outline.map(|o| crate::vector::GlyphOutline { fill: true, ..o });
                 self.glyphs_as(out, st, &GlyphRun { hatch: None, outline, glyphs: run.glyphs.clone(), ..*run }, false);
                 return;
             };
             let saved = st.clone();
             out.extend_from_slice(b"q\n");
-            if self.fonts.is_real(run.font) {
-                let letters = GlyphRun { outline: None, hatch: None, glyphs: run.glyphs.clone(), ..*run };
+            if real {
                 self.glyphs_as(out, st, &letters, true);
-            } else if let Some(at) = path.clone().and_then(|p| p.transform(run.transform)) {
-                path_ops(out, &at);
+            } else if let Some(at) = &outlines_clip {
+                path_ops(out, at);
                 out.extend_from_slice(b"W n\n");
             }
             // Written a hundred times larger and scaled back, so the coordinates' one decimal is
             // a thousandth of a pixel: a close hatch's lines stay evenly spaced.
             if let Some(lines) = lines.transform(Transform::from_scale(100.0, 100.0)) {
-                let stroke = Stroke { width: h.width * 100.0, ..Stroke::default() };
+                let stroke = Stroke { width: h.stroke_width() * 100.0, ..Stroke::default() };
                 self.stroke(out, st, &lines, run.color, &stroke, run.transform.pre_scale(0.01, 0.01));
             }
             out.extend_from_slice(b"Q\n");
@@ -409,12 +413,12 @@ impl Writer<'_, '_> {
             let _ = if p.wide { write!(out, "<{:04X}>", p.code) } else { write!(out, "<{:02X}>", p.code) };
             pen = x + p.advance * size;
         }
-        // (The rendering mode is text state, kept past ET: set back for the text that follows.)
-        out.extend_from_slice(b"] TJ\n");
+        // (The rendering mode is text state, kept past ET: set back for the text that follows,
+        // after ET, as a reader such as PDFium takes the mode at ET for a clip's.)
+        out.extend_from_slice(b"] TJ\nET\n");
         if mode.is_some() {
             out.extend_from_slice(b"0 Tr\n");
         }
-        out.extend_from_slice(b"ET\n");
         if decorative {
             out.extend_from_slice(b"EMC\n");
         }

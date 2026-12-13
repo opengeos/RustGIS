@@ -631,7 +631,10 @@ impl<'de> Deserialize<'de> for TextFill {
             None | Some(serde_json::Value::Null) => TextFill::default(),
             Some(serde_json::Value::String(s)) => TextFill::from_name(&s).unwrap_or(TextFill::Invalid),
             Some(serde_json::Value::Object(o)) => match (o.len(), o.get("hatch")) {
-                (1, Some(serde_json::Value::Object(h))) => TextFill::Hatch(TextHatch::read(h)),
+                // A key a hatch doesn't have makes it `Invalid`, repaired and counted, not dropped unsaid.
+                (1, Some(serde_json::Value::Object(h))) if h.keys().all(|k| matches!(k.as_str(), "angle" | "spacing" | "width")) => {
+                    TextFill::Hatch(TextHatch::read(h))
+                }
                 (1, Some(serde_json::Value::Null)) => TextFill::Hatch(TextHatch::default()),
                 _ => TextFill::Invalid,
             },

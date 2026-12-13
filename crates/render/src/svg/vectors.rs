@@ -260,7 +260,7 @@ fn glyphs(out: &mut String, defs: &mut Defs, run: &GlyphRun) {
             path_data(&path),
             path_data(&lines),
             paint("stroke", run.color),
-            trimmed(h.width, 4)
+            trimmed(h.stroke_width(), 4)
         );
     }
     // The halo's copy is decoration: hidden from screen readers, which read the label once (as a

@@ -94,6 +94,11 @@ fn a_spacing_under_the_width_is_refused() {
             json!({"fill": {"hatch": {"width": 1.2}}}),
             "a text's hatch spacing of 0.9 points is less than its 1.2-point lines, which would fill the letters: the smallest spacing is 1.2 points",
         ),
+        // The smallest spacing named is rounded up, so it is one the command takes.
+        (
+            json!({"fill": {"hatch": {"spacing": 0.3, "width": 0.344}}}),
+            "a text's hatch spacing of 0.3 points is less than its 0.34-point lines, which would fill the letters: the smallest spacing is 0.35 points",
+        ),
     ] {
         let mut add = bad.clone();
         add["kind"] = json!("text");
@@ -103,6 +108,7 @@ fn a_spacing_under_the_width_is_refused() {
         change["element"] = json!(id);
         refused(&mut s, "layout.update", change, said);
     }
+    update(&mut s, id, json!({"fill": {"hatch": {"spacing": 0.35, "width": 0.344}}})).unwrap();
     // Equal is not under; and a size the set width would outgrow the spacing at is refused too.
     update(&mut s, id, json!({"fill": {"hatch": {"spacing": 0.5, "width": 0.5}}})).unwrap();
     update(&mut s, id, json!({"fill": {"hatch": {"spacing": null, "width": 0.5}}})).unwrap();
@@ -178,6 +184,8 @@ fn a_files_hatch_is_made_good() {
         (json!({"hatch": null}), json!({"hatch": {"angle": 0.0}}), 0),
         (json!({"hatch": 3}), Value::Null, 1),
         (json!({"hatch": {}, "other": 1}), Value::Null, 1),
+        // A key a hatch doesn't have isn't dropped unsaid: the fill is repaired and counted.
+        (json!({"hatch": {"angle": 45, "cross": 90}}), Value::Null, 1),
     ] {
         let mut l = saved.clone();
         l["elements"][at]["kind"]["Text"]["fill"] = given.clone();

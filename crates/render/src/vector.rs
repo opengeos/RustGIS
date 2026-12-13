@@ -130,6 +130,18 @@ pub struct GlyphHatch {
     pub slant: f32,
 }
 
+impl GlyphHatch {
+    /// The width to stroke [`GlyphRun::hatch_lines`] with, in the run's space, so the lines are
+    /// `width` wide across once the run's slant leans them. A line along `(cos, -sin)` where the
+    /// glyphs are drawn runs along `(cos + slant·sin, -sin)` in the run's space, and the lean (of
+    /// determinant 1) widens a band across it by that vector's length.
+    pub(crate) fn stroke_width(&self) -> f32 {
+        let (sin, cos) = self.angle.sin_cos();
+        let len = (cos + self.slant * sin).hypot(sin);
+        if len.is_finite() && len > 0.0 { self.width / len } else { self.width }
+    }
+}
+
 /// The line along a run's glyph edges (#3459): `width` wide (in the run's pixels), centred on the
 /// edge, round-joined, in `color`. Without `fill` the glyphs are not filled, only outlined.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -179,7 +191,16 @@ impl GlyphRun {
         };
         let ((a0, a1), (t0, t1)) = (span(across), span(along));
         let (first, last) = ((a0 / h.spacing).floor(), (a1 / h.spacing).ceil());
-        if !(first.is_finite() && last.is_finite()) || last - first > 50_000.0 {
+        if !(first.is_finite() && last.is_finite()) {
+            return None;
+        }
+        if last - first > 50_000.0 {
+            // Filled by its callers instead: said, so a strict run and the tools see it.
+            crate::approximations::note_loss(
+                "\0text hatch filled".to_string(),
+                rustgis_data::loss::LossCode::ApproximatedTextHatch,
+                "Hatched text drawn filled, as a line of it would take more than 50 000 lines at its hatch's spacing".to_string(),
+            );
             return None;
         }
         let (t0, t1) = (t0 - h.width, t1 + h.width);
@@ -648,7 +669,7 @@ pub(crate) fn hatch_pixels(
     let mut mask = tiny_skia::Mask::new(area.width(), area.height())?;
     mask.fill_path(path, FillRule::Winding, true, shift);
     let mut pic = Pixmap::new(area.width(), area.height())?;
-    let stroke = tiny_skia::Stroke { width: h.width, ..tiny_skia::Stroke::default() };
+    let stroke = tiny_skia::Stroke { width: h.stroke_width(), ..tiny_skia::Stroke::default() };
     pic.stroke_path(&lines, paint, &stroke, shift, Some(&mask));
     Some((area.x(), area.y(), pic))
 }
@@ -869,8 +890,34 @@ mod tests {
         // Spacing apart, across the square's leant bounds.
         let xs: Vec<f32> = ends.chunks(2).map(|l| l[0].x).collect();
         assert!(xs.windows(2).all(|w| (w[1] - w[0] - 3.0).abs() < 1e-3), "{xs:?}");
-        // Too many lines to make is none; replayed, the letters are then filled, not left blank.
+        // Stroked narrower in the run's space by what the lean widens them, so they are as wide
+        // across as set: upright lines on a -0.25 slant by sqrt(1 + 0.25²); level ones not at all.
+        assert!((upright.stroke_width() * 1.0625f32.sqrt() - 1.0).abs() < 1e-5, "{}", upright.stroke_width());
+        assert_eq!(GlyphHatch { angle: 0.0, ..upright }.stroke_width(), 1.0);
+        assert_eq!(GlyphHatch { slant: 0.0, ..upright }.stroke_width(), 1.0);
+        // A band stroked so and leant keeps its width across: its area over its length.
+        let one = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, -20.0, 1.0, 20.0).unwrap());
+        let diagonal = GlyphHatch { angle: 0.75 * std::f32::consts::PI, spacing: 2.0, width: 1.9, slant: -0.2126 };
+        let first = GlyphRun::hatch_lines(&one, GlyphHatch { spacing: 100.0, ..diagonal }).unwrap();
+        let mut pb = PathBuilder::new();
+        pb.move_to(first.points()[0].x, first.points()[0].y);
+        pb.line_to(first.points()[1].x, first.points()[1].y);
+        let line = pb.finish().unwrap();
+        let band = line.stroke(&tiny_skia::Stroke { width: diagonal.stroke_width(), ..Default::default() }, 1.0).unwrap();
+        let band = band.transform(Transform::from_row(1.0, 0.0, -0.2126, 1.0, 0.0, 0.0)).unwrap();
+        let leant = line.transform(Transform::from_row(1.0, 0.0, -0.2126, 1.0, 0.0, 0.0)).unwrap();
+        let ends: Vec<_> = leant.points().to_vec();
+        let length = ((ends[1].x - ends[0].x).powi(2) + (ends[1].y - ends[0].y).powi(2)).sqrt();
+        let pts = band.points();
+        let area = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>().abs() / 2.0;
+        assert!((area / length - 1.9).abs() < 0.01, "{}", area / length);
+        // Too many lines to make is none, and said; replayed, the letters are then filled, not
+        // left blank.
+        crate::approximations::take();
         assert!(GlyphRun::hatch_lines(&square, GlyphHatch { spacing: 1e-4, ..upright }).is_none());
+        let said = crate::approximations::take();
+        assert!(said.len() == 1 && said[0].loss == Some(rustgis_data::loss::LossCode::ApproximatedTextHatch), "{said:?}");
+        assert!(GlyphRun::hatch_lines(&square, upright).is_some() && crate::approximations::take().is_empty());
         // Far from the run's origin, where a float no longer steps by one, the lines still end.
         let far = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(4.0e7, -20.0, 20.0, 20.0).unwrap());
         assert!(GlyphRun::hatch_lines(&far, GlyphHatch { spacing: 1.0, slant: 0.0, ..upright }).is_some());
@@ -1087,6 +1134,7 @@ mod tests {
             halo,
             decorative: false,
             outline,
+            hatch: None,
         };
         let mut first = Drawing::new(10.0, 10.0);
         first.glyphs(run(None, None));

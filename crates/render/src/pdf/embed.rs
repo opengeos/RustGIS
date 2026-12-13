@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(text.matches("/Subtype /Type0").count(), 1, "the halo in the text's own font");
         let content = streams(&pdf);
         let halo = content.split("/Artifact BMC\n").nth(1).and_then(|h| h.split("EMC\n").next()).unwrap_or_else(|| panic!("{content}"));
-        assert!(halo.starts_with("BT\n2 Tr\n") && halo.ends_with("] TJ\n0 Tr\nET\n"), "{halo}");
+        assert!(halo.starts_with("BT\n2 Tr\n") && halo.ends_with("] TJ\nET\n0 Tr\n"), "{halo}");
         // Stroked in white, rounded, the run's 2.4 pixels doubled by its scale.
         assert!(
             content.contains("1 1 1 RG") && content.contains("4.8 w") && content.contains("1 J") && content.contains("1 j"),
@@ -437,7 +437,7 @@ mod tests {
         assert!(outlined.is_empty());
         let content = streams(&pdf);
         let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
-        assert!(text.starts_with("1 Tr\n") && text.ends_with("] TJ\n0 Tr\n"), "{text}");
+        assert!(text.starts_with("1 Tr\n") && text.ends_with("] TJ\n") && content.contains("ET\n0 Tr\n"), "{text}");
         // Red, rounded, its 1.5 pixels doubled by the run's scale; the text itself, once.
         assert!(content.contains("1 0 0 RG") && content.contains("3 w") && content.contains("1 J") && content.contains("1 j"), "{content}");
         assert!(!content.contains("/Artifact") && content.matches("BT\n").count() == 1, "{content}");
@@ -494,7 +494,9 @@ mod tests {
         let pdf = |outline: bool, text: Text| pdf_of(run(outline), text);
         let content = pdf(false, Text::Fonts);
         let text = content.split("BT\n").nth(1).and_then(|t| t.split("ET\n").next()).unwrap_or_else(|| panic!("{content}"));
-        assert!(text.starts_with("7 Tr\n") && text.ends_with("] TJ\n0 Tr\n"), "{text}");
+        // The mode set back after ET, not before it: a reader such as PDFium takes the mode at ET
+        // for the clip's, and would clip nothing.
+        assert!(text.starts_with("7 Tr\n") && text.ends_with("] TJ\n") && content.contains("ET\n0 Tr\n"), "{text}");
         assert_eq!(content.matches("BT\n").count(), 1, "{content}");
         // The lines, blue and half a pixel wide in the run (the page doubles it), stroked after the
         // text; written a hundred times larger, so a close hatch's lines stay evenly spaced.
