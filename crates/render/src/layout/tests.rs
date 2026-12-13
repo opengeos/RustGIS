@@ -11713,12 +11713,18 @@ fn the_rows_in_frame_keep_their_order_across_threads() {
     let camera = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
     // Several blocks of rows, every third one at the centre and the rest far off the frame.
     let mut ds = Dataset::new("g", GeometryType::Point, vec![]);
-    for row in 0..20_000 {
+    for row in 0..60_000 {
         ds.push(Some(Geometry::Point(Coord::new(if row % 3 == 0 { 0.0 } else { 90.0 }, 0.0))), vec![]);
     }
     let layer = rustgis_map::Layer::new(1, ds);
     let shown = rows_in_frame(&map, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
-    assert_eq!(shown, (0..20_000).map(|row| row % 3 == 0).collect::<Vec<_>>());
+    assert_eq!(shown, (0..60_000).map(|row| row % 3 == 0).collect::<Vec<_>>());
+}
+
+#[test]
+fn little_work_or_a_huge_row_is_placed_on_one_thread() {
+    assert_eq!(threads_for(10, 10, 8), 1, "little work");
+    assert_eq!(threads_for(usize::MAX, usize::MAX, 8), 1, "a row no second thread has room for");
 }
 
 #[test]

@@ -214,7 +214,9 @@ pub(super) fn rows_in_frame(
         }
         drawn.iter().enumerate().map(|(i, &keep)| keep && shows(n * ROW_BLOCK + i)).collect()
     };
-    let seen = crate::tile_mesh::parallel_on(&numbered, rustgis_data::threads::for_items(blocks.len()), |&n| block(n));
+    let drawn = rows.iter().enumerate().filter(|(_, keep)| **keep).filter_map(|(row, _)| ds.features.geometry(row));
+    let (total, biggest) = drawn.map(rustgis_map::lod::vertices).fold((0usize, 0usize), |(t, b), v| (t.saturating_add(v), b.max(v)));
+    let seen = crate::tile_mesh::parallel_on(&numbered, threads_for(total, biggest, blocks.len()), |&n| block(n));
     // A block whose thread caught a panic is read again here, where it is not swallowed: its rows
     // never leave the table without a word.
     seen.into_iter().enumerate().flat_map(|(n, shown)| shown.unwrap_or_else(|| block(n))).collect()
@@ -222,6 +224,18 @@ pub(super) fn rows_in_frame(
 
 /// The rows [`rows_in_frame`] hands a thread at a time, and between which it looks at Cancel.
 const ROW_BLOCK: usize = 4096;
+
+/// What placing a row takes per vertex: its copy, and on a globe its longitude/latitude and
+/// vectors too.
+const SCRATCH_PER_VERTEX: usize = 64;
+
+/// The threads to place rows of `total` vertices on, the biggest having `biggest`, by
+/// [`rustgis_map::lod::threads_for`]: one for little work, else no more than there are `blocks`
+/// and than [`rustgis_data::memory::thread_scratch`] holds, each thread placing the biggest row.
+pub(super) fn threads_for(total: usize, biggest: usize, blocks: usize) -> usize {
+    let most = rustgis_data::threads::for_items(blocks);
+    rustgis_map::lod::threads_for(total, biggest.saturating_mul(SCRATCH_PER_VERTEX), most, rustgis_data::memory::thread_scratch())
+}
 
 /// `g`, in longitude/latitude, as `globe` draws it, in its points: what is behind the horizon
 /// cut from a line and laid along the limb of a ring.
