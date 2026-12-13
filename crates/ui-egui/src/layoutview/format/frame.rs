@@ -433,7 +433,7 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
         .response
         .labelled_by(input_label.id);
     ui.end_row();
-    shape_rows(app, ui, (li, id), map, shape, update);
+    frame_shape_rows(app, ui, (li, id), map, shape, update);
     let input_label = ui.label(tl!("Scale 1:"));
     let mut sc = *scale;
     let speed = sc * 0.01;
@@ -473,7 +473,7 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
 /// tools, so it is shown here but not offered. The layers offered are those a frame can take its
 /// shape from, as a block diagram takes polygons (`walls_layer`): polygons, held whole, and the only
 /// layer of their name.
-fn shape_rows(
+fn frame_shape_rows(
     app: &mut RustGisApp,
     ui: &mut Ui,
     (li, id): (usize, u32),
@@ -529,7 +529,7 @@ fn shape_rows(
         let input_label = ui.label(tl!("Filter"));
         let current = filter.clone().unwrap_or_default();
         let hint = tl!("All its polygons");
-        if let Some(typed) = hinted_text_field(app, ui, (li, id, "shape filter"), &current, false, Some(hint), input_label.id) {
+        if let Some(typed) = hinted_text_field(app, ui, (li, id, super::SHAPE_FILTER), &current, false, Some(hint), input_label.id) {
             update(app, json!({"shape": {"layer": layer, "where": typed}}));
         }
         ui.end_row();

@@ -106,3 +106,17 @@ fn the_shape_box_offers_only_polygon_layers() {
     assert!(!offered.is_empty());
     assert_eq!(offered, polygons);
 }
+
+/// A filter typed and not yet sent, when the pane saves its drafts (the pane closed, the selection
+/// changed, a print started), is saved with the frame's layer rather than dropped.
+#[test]
+fn a_typed_filter_is_saved_with_the_drafts() {
+    let (mut h, li, id) = pane();
+    pick(&mut h, "Polygons of Countries");
+    h.get_by_label("Filter").focus();
+    h.run_steps(2);
+    h.get_by_label("Filter").type_text("NAME = 'Chile'");
+    h.run_steps(2);
+    super::commit_drafts(h.state_mut());
+    assert_eq!(shape(&h, li, id), FrameShape::Layer { layer: "Countries".into(), filter: Some("NAME = 'Chile'".into()) });
+}
