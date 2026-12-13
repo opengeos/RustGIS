@@ -918,7 +918,7 @@ struct PutAside {
     style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
     #[cfg(not(target_arch = "wasm32"))]
     sql_results: Vec<(u64, String, Option<String>, rustgis_data::source::duckdb::Output)>,
-    trend_results: Vec<(u64, Vec<rustgis_data::raster::Raster>, usize)>,
+    trend_results: Vec<(u64, &'static str, cmd::cube::Kept)>,
     raster_results: Vec<(u64, cmd::workflows::Made)>,
     raster_runs: Vec<(u64, policy::Continuation)>,
     edit_counts: std::collections::HashMap<u32, cmd::design::EditCounts>,
@@ -1385,9 +1385,10 @@ pub struct Session {
     /// the id, the query and database (label) they came from, and the result.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sql_results: Vec<(u64, String, Option<String>, rustgis_data::source::duckdb::Output)>,
-    /// Trends the app worked out on a thread, waiting for `cube.trend {"ran"}`: the id, the
-    /// layers and how many dates (see [`cmd::cube::land`]).
-    pub(crate) trend_results: Vec<(u64, Vec<rustgis_data::raster::Raster>, usize)>,
+    /// Trends and summaries the app worked out off the frame, waiting for `cube.trend {"ran"}` or
+    /// `cube.reduce {"ran"}`: the id, the command, the layers and how many dates (see
+    /// [`cmd::cube::land_for`]).
+    pub(crate) trend_results: Vec<(u64, &'static str, cmd::cube::Kept)>,
     /// Rasters the app made on a thread for an Analysis workflow, waiting for its command with
     /// `{"ran"}` (see [`cmd::workflows::raster_land`]).
     pub(crate) raster_results: Vec<(u64, cmd::workflows::Made)>,

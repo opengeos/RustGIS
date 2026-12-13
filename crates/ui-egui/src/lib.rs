@@ -36,6 +36,7 @@ mod copernicusui;
 mod crsexplorer;
 mod crspicker;
 mod cswui;
+mod cubeland;
 mod cubesui;
 mod detach;
 mod diagnosticlog;
@@ -1507,6 +1508,9 @@ pub struct UiState {
     pub plugin_dialog: plugindialog::State,
     /// Plugin commands the user asked for, waiting for the window to show they started.
     plugin_start: pluginstart::State,
+    /// A data cube summary the web app read is being added (#3883): its starting call is the
+    /// task's step, so adding it records none.
+    landing_summary: bool,
     /// The search box at the foot of the left pane.
     pub search: searchbox::State,
     /// The Data Sources pane's boxes, and the sources' generation last kept in the preferences.
@@ -1731,6 +1735,7 @@ impl Default for UiState {
             plugin_panel: Default::default(),
             plugin_dialog: Default::default(),
             plugin_start: Default::default(),
+            landing_summary: false,
             search: Default::default(),
             sources: Default::default(),
             sources_saved: 0,
@@ -5048,11 +5053,19 @@ impl RustGisApp {
             self.session.notify(tl!("Shape conversion isn't recorded: its preview belongs to this session. Convert the polygon explicitly after reopening the project."), false);
             return;
         }
+        // A summary the web app read, added once it landed (#3883): the call that started it is
+        // the step (when it was made here), and a replay reads it again, so adding it records
+        // nothing and says nothing.
+        if self.ui.landing_summary && matches!(id, "cube.trend" | "cube.reduce") {
+            return;
+        }
         // Downloaded data is kept for this session only, and adding it uses it up: a task
         // couldn't add it again.
         // A result handed over by the app (`ran`: a summary worked out on a thread) is used up
         // the same way.
-        if id == "layer.addDownload" || (matches!(id, "layer.addZarr" | "cube.trend") && params.get("ran").is_some_and(|r| !r.is_null())) {
+        if id == "layer.addDownload"
+            || (matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()))
+        {
             let text = crate::i18n::fmt(
                 "{command} isn't recorded: the downloaded data is kept for this session only, so a task couldn't add it again.",
                 &[("command", tl_raw!(spec.label))],
@@ -8726,6 +8739,8 @@ impl RustGisApp {
         // Plugin commands that waited for `host.fetch` answers (the browser) run again once
         // they are in; their errors are notices already.
         pluginstart::run_again(self, ctx);
+        // Data cube summaries asked for directly in the browser add their layers once read.
+        cubeland::land(self);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
         self.session.read_in_place_again();
         // Started just now, or by a command since the last frame.
