@@ -2295,10 +2295,10 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     });
     // The blocks average values rounded when the file was read, some or all of them.
     out.keep_rounded_mark(&r);
-    let notes: Vec<String> = resample_palette_note(&r, &r.name).into_iter().collect();
+    let notes: Vec<rustgis_data::loss::Note> = resample_palette_note(&r, &r.name).into_iter().collect();
     let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
         for note in notes {
-            s.notify(note, false);
+            s.say(note);
         }
     });
     super::workflows::made_then(out, None, Some(then))
@@ -2319,10 +2319,14 @@ fn alpha_nodata_note(source: &Raster, out: &str) -> Option<String> {
 }
 
 /// What a resample of `r` (layer `layer`) says it leaves out: a palette's colour table, whose
-/// indexes it averages as grey values (a mean of indexes is no colour of the table).
-fn resample_palette_note(r: &Raster, layer: &str) -> Option<String> {
-    matches!(r.color, ColorHint::Palette(_))
-        .then(|| format!("{layer}: its colour table isn't kept: its colour indexes are resampled as grey values"))
+/// indexes it averages as grey values (a mean of indexes is no colour of the table), as a loss.
+fn resample_palette_note(r: &Raster, layer: &str) -> Option<rustgis_data::loss::Note> {
+    matches!(r.color, ColorHint::Palette(_)).then(|| {
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedColorTable,
+            format!("{layer}: its colour table isn't kept: its colour indexes are resampled as grey values"),
+        )
+    })
 }
 
 /// A resample by `k` of a large file read in place, made a block at a time from the file at its
@@ -2345,7 +2349,7 @@ fn resample_in_blocks(
     let _held = rustgis_data::memory::Holding::of(need);
     let note = |rounded: u64| {
         let mut notes = super::gp::tiled_read_notes(&[super::gp::ReadNote::rounded(reading.layer(), rounded)], "its");
-        notes.extend(resample_palette_note(reading.held(), reading.layer()).map(rustgis_data::loss::Note::plain));
+        notes.extend(resample_palette_note(reading.held(), reading.layer()));
         notes
     };
     let Some(folder) = folder else {

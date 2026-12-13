@@ -186,6 +186,15 @@ A layer's mask was cleared because the destination map has no compatible mask la
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
+### `dropped.color-table` { #dropped.color-table }
+
+A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.
+
+**Where you see it:** a resample by a factor (`raster.process` with the `resample` operation) of a
+raster with a colour table, held or read in place from its file.
+
+**What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
+
 ### `dropped.transparency-mask` { #dropped.transparency-mask }
 
 A TIFF's internal transparency mask was left out, so masked pixels show their stored values.
