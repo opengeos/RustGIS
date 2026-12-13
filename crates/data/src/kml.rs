@@ -787,15 +787,6 @@ impl Reader {
                 keys.push((k.clone(), k.clone()));
                 continue;
             };
-            // A key only a schema declares, which no placemark carries, holds nothing: it takes
-            // no column, and leaves the fixed one free for a key that repeats it. Only a key that
-            // could stand in for the fixed column (below) is skipped, as it would have been left
-            // out anyway; one that couldn't (a `Description` that isn't `description`) keeps its
-            // empty column, as a key named like no fixed column does, so an all-empty field
-            // written by the KML writer reads back.
-            if (i != 1 || k == "description") && !self.rows.iter().any(|r| r.data.iter().any(|(dk, _)| dk == k)) {
-                continue;
-            }
             let repeats = |r: &Row| {
                 let fixed = match i {
                     0 => r.name.as_deref(),
@@ -1624,22 +1615,8 @@ mod tests {
         assert!(layers[0].report.messages.iter().any(|m| m.contains("'name' → 'name_1'")));
     }
 
-    /// A schema field named like a fixed column that no placemark carries doesn't take that
-    /// column from a key whose values repeat it.
-    #[test]
-    fn a_schema_only_key_leaves_the_name_column_to_one_that_repeats_it() {
-        let doc = r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
-            <Schema name="s" id="s"><SimpleField name="NAME" type="string"/></Schema>
-            <Placemark><name>Port</name><ExtendedData><Data name="name"><value>Port</value></Data></ExtendedData>
-            <Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"#;
-        let layers = read("places.kml", doc.as_bytes()).unwrap();
-        let names: Vec<&str> = layers[0].dataset.fields.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["name", "description", "folder", "style"]);
-        assert!(layers[0].report.messages.iter().all(|m| !m.contains("renamed")), "{:?}", layers[0].report.messages);
-    }
-
     /// A schema-only `Description`, which can't stand in for the fixed description column, keeps
-    /// its empty column as it did.
+    /// its empty column, so an all-empty field the KML writer declares reads back.
     #[test]
     fn a_schema_only_description_variant_keeps_its_column() {
         let doc = r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
