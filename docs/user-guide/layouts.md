@@ -390,7 +390,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   cut to its box, and no border is drawn along the box there. Outside it
   the page and the elements under the frame show through, and the frame's border runs along it.
   The outline is thinned as a block diagram's cut is: rings narrower than its spacing are left
-  out, which is said when the shape is set, and it stops at 85° north and south. The frame's box
+  out, which is said when the shape is set, and it stops at 85.05° north and south. The frame's box
   stays a rectangle for moving and aligning. A frame whose map has no polygon layer of that name
   (or more than one), whose layer is read in place, whose filter doesn't read or picks no
   polygon, whose polygons lie wholly outside it or can't all be placed, or that is on a globe, is

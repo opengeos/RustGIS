@@ -130,3 +130,20 @@ fn a_frame_shaped_by_a_layer_is_required_by_the_project() {
     let r = requires(&mut s);
     assert!(!r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-layer-shape"))), "{r}");
 }
+
+/// The polygon layer a frame's shape names is an input of the command that gives it, adding a
+/// frame or updating one, as a table's or a chart's layer is.
+#[test]
+fn the_layer_a_frame_shape_names_is_the_commands_input() {
+    let mut s = world_layout();
+    let id = s.run("layout.addFrame", &json!({})).unwrap()["element"].as_u64().unwrap();
+    let countries = (s.map().instance_id(), s.map().layer_by_name("Countries").unwrap().id);
+    for (cmd, p) in [
+        ("layout.addFrame", json!({"shape": {"layer": "Countries"}})),
+        ("layout.update", json!({"element": id, "shape": {"layer": "Countries"}})),
+    ] {
+        let spec = crate::cmd::all().into_iter().find(|c| c.id == cmd).unwrap();
+        let inputs = spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
+        assert!(inputs.layers.contains(&countries), "{cmd}: {:?}", inputs.layers);
+    }
+}

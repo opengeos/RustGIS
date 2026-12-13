@@ -78,8 +78,9 @@ impl Outline {
         if let Some(o) = LAST.lock().ok().and_then(|last| last.iter().find(|k| same(k)).map(|k| k.4.clone())) {
             return o;
         }
-        let keep = l.query_rows(&l.dataset);
+        // A filter that doesn't read is turned away before the rows are looked at.
         let pick = rustgis_data::rows::Query::compile(filter, &l.dataset).ok()?;
+        let keep = l.query_rows(&l.dataset);
         let env = rustgis_data::query::Env::default();
         let mut polygons: Vec<Vec<Vec<Coord>>> = Vec::new();
         // In longitude/latitude whatever system the layer holds its coordinates in, as the walls
