@@ -470,6 +470,14 @@ with details of their own (a route is read as a line, without its points' names 
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
+### `dropped.elevation-tiles` { #dropped.elevation-tiles }
+
+Elevation tiles that were asked for couldn't be read, or were not heights, so their cells have no value in the elevation raster made from them.
+
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when a tile of the box fails (a server that errors or has none there), doesn't arrive within two minutes, or isn't a picture of heights. The notice gives how many tiles of how many, and the cells they cover have no value. Where no tile at all can be read, the command stops with an error instead.
+
+**What to do:** Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.

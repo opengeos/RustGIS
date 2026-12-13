@@ -347,6 +347,12 @@ loss_codes! {
         "A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.",
         "Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.",
     ),
+    DroppedElevationTiles => (
+        "dropped.elevation-tiles",
+        Dropped,
+        "Elevation tiles that were asked for couldn't be read, or were not heights, so their cells have no value in the elevation raster made from them.",
+        "Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles."
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,

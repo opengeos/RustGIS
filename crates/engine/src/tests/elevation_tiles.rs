@@ -1,0 +1,143 @@
+//! `raster.elevationFromTiles`: a DEM of heights in metres made from elevation tiles (#4460).
+use super::*;
+
+const TILES: &str = "https://dem.example/{z}/{x}/{y}.png";
+const BOX: [f64; 4] = [10.0, 45.0, 10.04, 45.04];
+const ZOOM: u8 = 12;
+
+/// A Terrarium tile (R × 256 + G + B / 256 − 32768) of one height everywhere.
+fn tile_png(height: f64) -> Vec<u8> {
+    let v = height + 32768.0;
+    let (r, g, b) = ((v / 256.0).floor(), (v % 256.0).floor(), (v.fract() * 256.0).floor());
+    let mut pm = tiny_skia::Pixmap::new(256, 256).unwrap();
+    pm.fill(tiny_skia::Color::from_rgba8(r as u8, g as u8, b as u8, 255));
+    pm.encode_png().unwrap()
+}
+
+/// A tile's column and row from its address.
+fn xy(url: &str) -> (u32, u32) {
+    let mut parts = url.strip_prefix("https://dem.example/").unwrap().trim_end_matches(".png").split('/').skip(1);
+    (parts.next().unwrap().parse().unwrap(), parts.next().unwrap().parse().unwrap())
+}
+
+/// The height a tile has: it grows to the east and to the south, so the grid's corners tell
+/// the north-west from the south-east.
+fn height(x: u32, y: u32) -> f64 {
+    f64::from(x) * 10.0 + f64::from(y)
+}
+
+/// The columns and rows of the tiles covering `BOX` at `ZOOM`, worked out here independently.
+fn range() -> ((u32, u32), (u32, u32)) {
+    let n = f64::from(1u32 << ZOOM);
+    let col = |lon: f64| ((lon + 180.0) / 360.0 * n).floor() as u32;
+    let row = |lat: f64| ((1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * n).floor() as u32;
+    ((col(BOX[0]), col(BOX[2])), (row(BOX[3]), row(BOX[1])))
+}
+
+fn params() -> Value {
+    json!({"bbox": BOX, "zoom": ZOOM, "tiles": TILES, "name": "dem"})
+}
+
+/// The tiles come in, are joined north-up on the box's UTM grid with the cell size said, and the
+/// layer is a one-band float raster of metres.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tiles_make_a_dem_on_the_utm_grid() {
+    if isolate_process_test("tests::elevation_tiles::tiles_make_a_dem_on_the_utm_grid") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|url, done| {
+        let (x, y) = xy(&url);
+        done(Ok(tile_png(height(x, y))));
+    });
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("raster.elevationFromTiles", &params()).unwrap();
+    let layer = s.map().layer_by_name("dem").unwrap();
+    let r = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+    // The box's UTM zone (zone 32 north), one band.
+    assert_eq!(r.crs, rustgis_data::raster::Crs::Epsg(32632));
+    assert_eq!(r.band_count(), 1);
+    // A cell is about a tile cell on the ground: 2 π R / 2^12 / 256 × cos 45° = 27 m, not Web Mercator's 38 m.
+    assert!((r.transform.pixel_width - 27.0).abs() < 0.5, "{}", r.transform.pixel_width);
+    assert!(r.transform.pixel_height < 0.0);
+    let data = &r.bands[0].data;
+    let ((x0, x1), (y0, y1)) = range();
+    let (low, high) = (height(x0, y0) as f32, height(x1, y1) as f32);
+    let finite: Vec<f32> = data.iter().copied().filter(|v| v.is_finite()).collect();
+    assert!(finite.len() > data.len() / 2, "{} of {} cells", finite.len(), data.len());
+    assert!(finite.iter().all(|v| (low - 0.5..=high + 0.5).contains(v)), "heights outside {low}..{high}");
+    // North-up: the first cell holds the north-west tile's height, the last the south-east's.
+    assert!((finite[0] - low).abs() < 1.0, "{} vs {low}", finite[0]);
+    assert!((finite[finite.len() - 1] - high).abs() < 1.0, "{} vs {high}", finite[finite.len() - 1]);
+    // The cell size is said, and no loss is.
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("elevation tiles at zoom 12 have cells about 27")), "{notices:?}");
+    assert!(notices.iter().all(|n| n.loss().is_none()), "{notices:?}");
+}
+
+/// A tile that fails leaves its cells without a value and says how many, with the loss code; the
+/// other tiles are kept.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_tile_leaves_no_value_and_says_so() {
+    if isolate_process_test("tests::elevation_tiles::a_failed_tile_leaves_no_value_and_says_so") {
+        return;
+    }
+    let ((x0, _), (y0, _)) = range();
+    crate::render::rustgis_tiles::cache::set_fetcher(move |url, done| {
+        let (x, y) = xy(&url);
+        if (x, y) == (x0, y0) { done(Err("http status: 500".into())) } else { done(Ok(tile_png(height(x, y)))) }
+    });
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("raster.elevationFromTiles", &params()).unwrap();
+    let r = s.map().layer_by_name("dem").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
+    let data = &r.bands[0].data;
+    assert!(data.iter().any(|v| v.is_nan()), "the failed tile's cells have no value");
+    assert!(data.iter().any(|v| v.is_finite()), "the others are kept");
+    let said: Vec<_> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedElevationTiles))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 of") && said[0].contains("zoom 12"), "{}", said[0]);
+}
+
+/// With no tile read at all there is no raster: an error that says what to check.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn no_tile_at_all_is_an_error() {
+    if isolate_process_test("tests::elevation_tiles::no_tile_at_all_is_an_error") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| done(Err("http status: 404".into())));
+    let mut s = Session::new(Project::default());
+    let layers = s.map().layers.len();
+    let e = s.run("raster.elevationFromTiles", &params()).unwrap_err().to_string();
+    assert!(e.contains("no elevation tile could be read") && e.contains("tiles address"), "{e}");
+    assert_eq!(s.map().layers.len(), layers, "no layer is made");
+}
+
+/// What can't be made is refused before any tile is asked for, with a way out.
+#[test]
+fn bad_parameters_are_refused_with_a_way_out() {
+    let mut s = Session::new(Project::default());
+    let run = |s: &mut Session, p: Value| s.run("raster.elevationFromTiles", &p).unwrap_err().to_string();
+    // A box with west past east, or south past north, is the shared box check's to refuse.
+    assert!(run(&mut s, json!({"bbox": [10.1, 45.0, 10.0, 45.1], "tiles": TILES})).contains("bbox is [west, south, east, north]"));
+    assert!(run(&mut s, json!({"bbox": [10.0, 45.1, 10.1, 45.0], "tiles": TILES})).contains("bbox is [west, south, east, north]"));
+    assert!(run(&mut s, json!({"bbox": BOX, "tiles": "https://dem.example/{z}/{x}.png"})).contains("{z}, {x} and {y}"));
+    assert!(run(&mut s, json!({"bbox": BOX, "tiles": "ftp://dem.example/{z}/{x}/{y}.png"})).contains("http or https"));
+    assert!(run(&mut s, json!({"bbox": BOX, "tiles": TILES, "zoom": 19})).contains("0 to 18"));
+    assert!(run(&mut s, json!({"bbox": BOX, "tiles": TILES, "encoding": "rainbow"})).contains("terrarium or mapbox"));
+    assert!(run(&mut s, json!({"bbox": BOX, "tiles": TILES, "cellSize": 0})).contains("above 0"));
+    // A big box at a fine zoom is too many tiles: lower the zoom or shrink the box.
+    let e = run(&mut s, json!({"bbox": [0.0, 0.0, 10.0, 10.0], "tiles": TILES, "zoom": 18}));
+    assert!(e.contains("tiles cover the box") && e.contains("lower zoom or a smaller bbox"), "{e}");
+    // Near the pole there is no UTM zone to default to: say to give a crs.
+    let e = run(&mut s, json!({"bbox": [0.0, 84.5, 1.0, 85.0], "tiles": TILES, "zoom": 6}));
+    assert!(e.contains("give a crs"), "{e}");
+}
