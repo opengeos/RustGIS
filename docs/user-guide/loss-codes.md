@@ -675,6 +675,14 @@ A line of sight read the ground at points more than a cell apart, because it rea
 
 **What to do:** Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
 
+### `approximated.overlay-share` { #approximated.overlay-share }
+
+An overlay tool took a feature's share of a zone from the map plane where the ground differs: a feature that crosses the antimeridian without being split there was taken the long way round, as the map draws it, and for a polygon with an edge beyond 85.05 degrees running east or west, or one so narrow next to its zones that the overlay's rounding can move its area by more than 1%, its share and its area on the ground can disagree.
+
+**Where you see it:** Tabulate Intersection (`tabulateIntersection`), and Summarize Within (`countPoints`) with line or polygon summary features, in the analysis plane. One notice says, for each case, how many zone and class (or summary) features it applies to.
+
+**What to do:** Split features at the antimeridian, and keep polygons' edges beyond 85.05 degrees along meridians, before running the tool; for a very narrow polygon, check its result against Calculate Geometry (`edit.calculateGeometry`) on the clipped parts.
+
 ### `approximated.line-overlap` { #approximated.line-overlap }
 
 Dissolve kept two slanted line segments apart that may overlap, because their coordinates are too large, too small or too close together to test exactly whether they lie on one line, so any length they share stays in the result twice.
@@ -723,6 +731,21 @@ page makes that arrow bigger than its picture. A PNG that draws it smaller says 
 built-in arrow is vectors, so it never says it.
 
 **What to do:** Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.
+
+### `approximated.text-hatch` { #approximated.text-hatch }
+
+Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.
+
+**Where you see it:** a PNG or PDF export, or the layout view, of a layout text whose fill is a
+hatch (`"fill": {"hatch": ...}`), when one line of it is so long and large, at so close a spacing,
+that its lines would pass 50 000; for example eighty 100-point capitals hatched upright 0.1 points
+apart. One notice is given for each drawing or export, however many texts it fills. The letters
+are filled in the text's colour, so they don't vanish. A layout's SVG export fills the text with a
+pattern of lines, drawn at any spacing, so it never says it. A PDF's hatched texts count toward the
+size of the page's drawing, so a page too large to write as vectors is drawn as a picture, as other
+such pages are.
+
+**What to do:** Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.
 
 ## Assumed
 

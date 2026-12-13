@@ -425,6 +425,12 @@ loss_codes! {
         "A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.",
         "Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.",
     ),
+    ApproximatedTextHatch => (
+        "approximated.text-hatch",
+        Approximated,
+        "Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.",
+        "Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
@@ -520,6 +526,12 @@ loss_codes! {
         Approximated,
         "A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.",
         "Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`)."
+    ),
+    ApproximatedOverlayShare => (
+        "approximated.overlay-share",
+        Approximated,
+        "An overlay tool took a feature's share of a zone from the map plane where the ground differs: a feature that crosses the antimeridian without being split there was taken the long way round, as the map draws it, and for a polygon with an edge beyond 85.05 degrees running east or west, or one so narrow next to its zones that the overlay's rounding can move its area by more than 1%, its share and its area on the ground can disagree.",
+        "Split features at the antimeridian, and keep polygons' edges beyond 85.05 degrees along meridians, before running the tool; for a very narrow polygon, check its result against Calculate Geometry (`edit.calculateGeometry`) on the clipped parts."
     ),
     DroppedPdfAppearance => (
         "dropped.pdf-appearance",

@@ -269,6 +269,10 @@ A label class with a minimum size (`labels.placement` with a `minSize`) requires
 a layer, a saved style or a saved `labels.placement` step: an older reader would leave out the labels
 that don't fit at their size and save the layer again without the setting, or run the step without it.
 
+A label class with an overrun (`labels.placement` with an `overrun`) requires `label-overrun`, in a
+layer, a saved style or a saved `labels.placement` step: an older reader would place the labels with
+the usual overrun and save the layer again without the setting, or run the step without it.
+
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
 blended and saving it again without the setting. So do projects with a saved `map.addTiles` or
@@ -449,6 +453,12 @@ drawing the letters solid and saving them again so (#3459). Saved `layout.addEle
 for a text or dynamic text that give an outline or `"fill": "none"` require it, and imported
 layouts as for a text's halo; a saved `layout.update` doesn't, for the reason given for a north
 arrow's font.
+
+Projects with a layout text whose letters are hatched (`fill` `{"hatch": {...}}` on a text) require
+`layout-text-hatch`, so an older reader refuses them instead of drawing the letters solid and
+saving them again so (#3459). Saved `layout.addElement` commands for a text or dynamic text that
+give a hatch (`{"hatch": ...}` or `"hatch"`) require it, and imported layouts as for a text's
+outline; a saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
 Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 `layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and

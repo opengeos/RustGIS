@@ -208,6 +208,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.stack), "label-stack"),
         // And smaller sizes (#3898).
         (labels().any(|c| c.min_size.is_some()), "label-shrink"),
+        // And overruns (#4442).
+        (labels().any(|c| c.overrun.is_some()), "label-overrun"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -517,6 +519,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-svg", command_uses_north_arrow_svg),
     ("layout-text-halo", command_uses_text_halo),
     ("layout-text-outline", command_uses_text_outline),
+    ("layout-text-hatch", command_uses_text_hatch),
     ("layout-legend-halo", command_uses_legend_halo),
     ("layout-element-rotation", command_uses_element_rotation),
     ("layout-grid-halo", command_uses_grid_halo),
@@ -564,6 +567,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-duplicates", command_removes_duplicate_labels),
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
+    ("label-overrun", command_overruns_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
@@ -917,6 +921,16 @@ fn command_stacks_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("stack").and_then(Value::as_bool) == Some(true),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_stacks_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that gives a class an overrun (#4442): an older reader runs it without
+/// the key, saying nothing.
+fn command_overruns_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => params.get("overrun").and_then(crate::cmd::labels::number).is_some(),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_overruns_labels)),
         _ => false,
     }
 }
@@ -2251,6 +2265,34 @@ fn command_uses_text_outline(id: &str, params: &Value) -> bool {
     }
 }
 
+fn texts_with_hatch(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_uses_hatch()
+}
+
+/// A layout command that hatches a text's letters (#3459), read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's font.
+fn command_uses_text_hatch(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            let text = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| ["text", "dynamicText"].iter().any(|t| k.trim().eq_ignore_ascii_case(t)));
+            let hatched = match params.get("fill") {
+                Some(Value::Object(fill)) => fill.contains_key("hatch"),
+                Some(Value::String(name)) => {
+                    matches!(rustgis_map::layout::TextFill::from_name(name), Some(rustgis_map::layout::TextFill::Hatch(_)))
+                }
+                _ => false,
+            };
+            text && hatched
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"fill"], texts_with_hatch),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_hatch)),
+        _ => false,
+    }
+}
+
 fn legends_with_halo(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_uses_halo()
 }
@@ -2891,6 +2933,11 @@ fn stacks_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.stack)
 }
 
+/// Whether a layer's label classes have an overrun (#4442).
+fn overruns_labels(layer: &Layer) -> bool {
+    layer.labels.in_order().any(|c| c.overrun.is_some())
+}
+
 /// Whether a layer's label classes have a minimum size (#3898): an older reader would drop it, and
 /// place and save the labels at their size only.
 fn shrinks_labels(layer: &Layer) -> bool {
@@ -3042,6 +3089,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (removes_duplicate_labels(layer), "label-duplicates"),
         (stacks_labels(layer), "label-stack"),
         (shrinks_labels(layer), "label-shrink"),
+        (overruns_labels(layer), "label-overrun"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
@@ -3082,6 +3130,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
     let mut shrunk = false;
+    let mut overrunning = false;
     let mut dbf_encoding = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
@@ -3110,6 +3159,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         deduped |= map.layers.iter().any(removes_duplicate_labels);
         stacked |= map.layers.iter().any(stacks_labels);
         shrunk |= map.layers.iter().any(shrinks_labels);
+        overrunning |= map.layers.iter().any(overruns_labels);
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
@@ -3224,6 +3274,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (deduped, "label-duplicates"),
         (stacked, "label-stack"),
         (shrunk, "label-shrink"),
+        (overrunning, "label-overrun"),
         (crisp, "tile-resampling"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -3389,6 +3440,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(north_arrows_with_svg), "layout-north-arrow-svg"),
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(texts_with_outline), "layout-text-outline"),
+        (elements().any(texts_with_hatch), "layout-text-hatch"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
         (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(grids_with_halo), "layout-grid-halo"),
@@ -4053,6 +4105,9 @@ mod tests {
             "layout-text-outline" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "text", "outline": {}})).unwrap();
             }
+            "layout-text-hatch" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "text", "fill": {"hatch": {}}})).unwrap();
+            }
             "layout-legend-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "halo": true})).unwrap();
             }
@@ -4108,6 +4163,7 @@ mod tests {
             "layout-north-arrow-svg",
             "layout-text-halo",
             "layout-text-outline",
+            "layout-text-hatch",
             "layout-legend-halo",
             "layout-element-rotation",
             "layout-grid-halo",
@@ -4867,6 +4923,7 @@ mod tests {
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
+            (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["raster-scaled"], "map.setTiles", json!({"index": 0, "scaled": true})),
             (&["raster-scaled"], "layer.addUrl", json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})),
@@ -5005,6 +5062,8 @@ mod tests {
             ),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-text-outline"], "layout.addElement", json!({"kind": "text", "outline": {"width": 1}, "fill": "none"})),
+            (&["layout-text-hatch"], "layout.addElement", json!({"kind": "text", "fill": {"hatch": {"angle": 45}}})),
+            (&["layout-text-hatch"], "layout.addElement", json!({"kind": "dynamicText", "fill": "hatch"})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
             (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
@@ -7032,6 +7091,52 @@ mod tests {
             document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
             let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
             let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-text-outline")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
+    /// Hatched letters (#3459) require `layout-text-hatch`, in a saved layout, an imported one and
+    /// a saved command that gives a hatch; an outline alone doesn't.
+    #[test]
+    fn text_hatch_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ElementKind, TextFill};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_hatch.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-hatch"]));
+        let mut solid = fixture.clone();
+        for e in &mut solid.layouts[0].elements {
+            if let ElementKind::Text { fill, .. } = &mut e.kind {
+                *fill = TextFill::Solid;
+            }
+        }
+        assert_eq!(serde_json::to_value(&solid).unwrap().get("requires"), None);
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        // A fill named in capitals, which a layout's reader takes as a hatch all the same.
+        let mut shouted = headerless["layouts"][0].clone();
+        for e in shouted["elements"].as_array_mut().unwrap() {
+            if e["kind"]["Text"]["fill"].get("hatch").is_some() {
+                e["kind"]["Text"]["fill"] = json!(" HATCH");
+            }
+        }
+        let shouted = shouted.to_string();
+        assert!(shouted.contains("HATCH") && !shouted.contains("\"hatch"));
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": serde_json::to_value(&solid).unwrap().to_string()}), false),
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": shouted}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": {"hatch": {"angle": 30}}}), true),
+            ("layout.addElement", json!({"kind": " DynamicText", "fill": {"hatch": null}}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": " Hatch"}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": "none", "outline": {}}), false),
+            ("layout.addElement", json!({"kind": "rectangle", "fill": "#445566"}), false),
+            ("layout.update", json!({"element": 2, "fill": {"hatch": {}}}), false),
+        ] {
+            let mut document = serde_json::to_value(&solid).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-text-hatch")));
             assert_eq!(has, required, "{id} {params}");
         }
     }
