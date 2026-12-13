@@ -843,7 +843,7 @@ pub(crate) fn measured_step_widened(asked: f64, drawn: f64, most: usize, across:
         format!("\0measured step{} widened {}", if across { " across" } else { "" }, frame.as_deref().unwrap_or_default()),
         LossCode::ChangedGridStep,
         format!(
-            "{}a measured grid's step{} of {} is too fine for its map frame (it would take more than {most} lines), so it was drawn at {}; a larger step, or a smaller frame, keeps the step asked",
+            "{}a measured grid's step{} of {} is too fine for its map frame (at that step, the frame's longer side would take more than {most} lines), so it was drawn at {}; a larger step, or a smaller frame, keeps the step asked",
             frame.map_or_else(String::new, |f| format!("{f}: ")),
             if across { " across" } else { "" },
             units(asked),
