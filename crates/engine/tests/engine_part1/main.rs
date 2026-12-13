@@ -5907,14 +5907,25 @@ fn labels_take_an_overrun() {
     s.run("labels.placement", &json!({"layer": "Cities", "overrun": null})).unwrap();
     // Kept with the project, which requires `label-overrun`; the fixture reads back as saved.
     assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["label-overrun"]));
-    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/label_overrun.rgis")).unwrap();
-    assert_eq!(fixture.maps[0].layer_by_name("rios").unwrap().labels.default.overrun, Some(30.0));
+    let fixture = new_session(Project::from_json(include_str!("../../../../schema/fixtures/label_overrun.rgis")).unwrap());
+    assert!(!fixture.notices.iter().any(|n| n.text.contains("overrun")), "{:?}", fixture.notices);
+    assert_eq!(fixture.map().layer_by_name("rios").unwrap().labels.default.overrun, Some(30.0));
     let saved = serde_json::to_string(&s.project).unwrap();
     assert_eq!(overrun(&new_session(Project::from_json(&saved).unwrap())), Some(30.0));
     let damaged = saved.replace("\"overrun\":30.0", "\"overrun\":900.0");
     let opened = new_session(Project::from_json(&damaged).unwrap());
     assert!(opened.notices.iter().any(|n| n.text.contains("1 label overrun(s) out of range")), "{:?}", opened.notices);
     assert_eq!(overrun(&opened), Some(200.0));
+    // An annotation's labels aren't along a line: they keep none.
+    let r = s.run("labels.convert", &json!({"layer": "Rivers"})).unwrap();
+    let id = u32::try_from(r["layer"].as_u64().unwrap()).unwrap();
+    assert!(s.map().layers.iter().any(|l| l.id == id && l.labels.in_order().all(|c| c.overrun.is_none())), "{r}");
+    s.run("edit.undo", &Value::Null).unwrap();
+    // Unset, the project needs nothing again; undo brings it back.
+    s.run("labels.placement", &json!({"layer": "Rivers", "overrun": null})).unwrap();
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(overrun(&s), Some(30.0));
 }
 
 /// A line's label class takes a distance from the line (#1187): alone it keeps the position, it is

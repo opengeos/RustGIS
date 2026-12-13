@@ -1324,16 +1324,17 @@ fn line_offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     });
 }
 
-/// Along a line, how far the text may run past its ends (points); off, about its text size.
+/// Along a line, how far the text may run past its ends (points); off, three quarters of its text size,
+/// which is what ticking the box starts from.
 fn overrun_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::{LABEL_OVERRUN, label_overrun};
     ui.vertical(|ui| {
         let mut on = c.it.overrun.is_some();
-        let help = tl!("How far the text may run past each end of its line. Off: about the size of the text.");
+        let help = tl!("How far the text may run past each end of its line. Off: about three quarters of the text size.");
         let boxed = ui.checkbox(&mut on, tl!("Set how far past the line's ends")).on_hover_text(help);
         let toggled = boxed.changed();
         if toggled {
-            let value = if on { json!(label_overrun(f64::from(c.it.size))) } else { Value::Null };
+            let value = if on { json!(label_overrun(f64::from(c.it.size) / 1.33)) } else { Value::Null };
             run(app, "labels.placement", c.params(json!({"overrun": value})));
         }
         // As the minimum size's row: not in the frame the box changes, written when let go.
@@ -2182,7 +2183,8 @@ mod tests {
         h.get_by_role_and_label(Role::CheckBox, "Set how far past the line's ends").click();
         h.run();
         let (overrun, size) = class(&h);
-        assert_eq!(overrun, Some(size));
+        // Drawn as unset is: the text's size in pixels, without the points' 1.33.
+        assert_eq!(overrun, Some((f64::from(size) / 1.33) as f32));
         h.get_by_role_and_label(Role::CheckBox, "Set how far past the line's ends").click();
         h.run();
         assert_eq!(class(&h).0, None);

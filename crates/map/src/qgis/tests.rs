@@ -729,10 +729,11 @@ fn a_labels_wrapping_and_repeat_carry_over() {
     assert_eq!(c.repeat, None);
     assert!(report.notes.iter().any(|n| n.text.contains("repeated round polygons")), "{:?}", report.notes);
     let qgs = r#"<qgis version="4.2.3"><projectlayers><maplayer type="vector" geometry="Polygon" labelsEnabled="1"><id>p</id><datasource>/d/p.shp</datasource><layername>P</layername><provider>ogr</provider>
-        <labeling type="simple"><settings><text-style fieldName="nr"/><placement placement="2" repeatDistance="30"/></settings></labeling></maplayer></projectlayers></qgis>"#;
+        <labeling type="simple"><settings><text-style fieldName="nr"/><placement placement="2" repeatDistance="30" overrunDistance="5"/></settings></labeling></maplayer></projectlayers></qgis>"#;
     let mut report = Report::default();
     let p = read_project(qgs, "", &mut report).unwrap();
     assert_eq!(p.layers[0].style.labels.as_ref().unwrap().default.repeat, None);
+    assert_eq!(p.layers[0].style.labels.as_ref().unwrap().default.overrun, None, "a polygon's outline");
     assert!(report.notes.iter().any(|n| n.text.contains("repeated round polygons")), "{:?}", report.notes);
     // A placement QGIS doesn't repeat (horizontal, inside the polygon) keeps the distance unused:
     // not noted.

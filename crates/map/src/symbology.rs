@@ -3243,7 +3243,7 @@ pub struct LabelClass {
     #[serde(default, deserialize_with = "de_line_offset", skip_serializing_if = "is_zero")]
     pub line_offset: f32,
     /// Along a line, how far the text may run past each of its ends (points, within
-    /// [`LABEL_OVERRUN`]); none is the label's text size.
+    /// [`LABEL_OVERRUN`]); none is three quarters of the label's text size.
     #[serde(default, deserialize_with = "de_overrun", skip_serializing_if = "Option::is_none")]
     pub overrun: Option<f32>,
     /// Every label drawn, over the others where they crowd, rather than some left out.

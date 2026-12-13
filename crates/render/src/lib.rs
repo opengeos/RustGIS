@@ -21891,6 +21891,9 @@ mod tests {
         let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
         // Shorter on screen than its name.
         d.push(Some(Geometry::Line(vec![vec![Coord::new(-0.15, 0.0), Coord::new(0.15, 0.0)]])), vec![Value::Text("Seestrasse".into())]);
+        // A little shorter than its name: within what an unset overrun allows.
+        let half = f64::from(text::measure("Bergstrasse", 12.0, false) - 12.0) / 2.0 * 1500.0 / 111_319.49;
+        d.push(Some(Geometry::Line(vec![vec![Coord::new(-half, 0.5), Coord::new(half, 0.5)]])), vec![Value::Text("Bergstrasse".into())]);
         let id = m.add_dataset(d);
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 400.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
@@ -21900,10 +21903,11 @@ mod tests {
         l.labels.default.size = 12.0;
         for placement in [rustgis_map::LabelPlacement::Parallel, rustgis_map::LabelPlacement::Curved] {
             m.layer_mut(id).unwrap().labels.default.placement = placement;
-            for (overrun, shown) in [(None, false), (Some(0.0), false), (Some(100.0), true)] {
+            for (overrun, short, near) in [(None, false, true), (Some(0.0), false, false), (Some(100.0), true, true)] {
                 m.layer_mut(id).unwrap().labels.default.overrun = overrun;
                 let r = render(&mut m, &view).unwrap();
-                assert_eq!(r.labels.iter().any(|l| l.text == "Seestrasse"), shown, "{placement:?} {overrun:?}");
+                let shown = |name| r.labels.iter().any(|l| l.text == name);
+                assert_eq!((shown("Seestrasse"), shown("Bergstrasse")), (short, near), "{placement:?} {overrun:?}");
             }
         }
     }

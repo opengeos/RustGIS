@@ -2904,12 +2904,13 @@ fn stacks_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.stack)
 }
 
-/// Whether a layer's label classes have a minimum size (#3898): an older reader would drop it, and
-/// place and save the labels at their size only.
+/// Whether a layer's label classes have an overrun (#4442).
 fn overruns_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.overrun.is_some())
 }
 
+/// Whether a layer's label classes have a minimum size (#3898): an older reader would drop it, and
+/// place and save the labels at their size only.
 fn shrinks_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.min_size.is_some())
 }
