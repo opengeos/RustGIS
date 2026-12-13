@@ -12,6 +12,11 @@ fn collection(dates: usize) -> String {
 /// cells all 10 (k + 1), its items over [10, 11] × [45, 46]: its STAC API's address. The band is
 /// each item's B04, and its B08 and B11 too.
 fn collection_of(dates: usize, pixel: f64) -> String {
+    collection_with(dates, pixel, &[])
+}
+
+/// [`collection_of`] with `extra` items too, as their JSON.
+fn collection_with(dates: usize, pixel: f64, extra: &[&str]) -> String {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
     let band = |k: usize| {
         let t = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: pixel, pixel_height: -pixel };
@@ -30,6 +35,7 @@ fn collection_of(dates: usize, pixel: f64) -> String {
             )
         })
         .collect();
+    let features: Vec<String> = features.into_iter().chain(extra.iter().map(|e| e.to_string())).collect();
     let search = format!(r#"{{"type": "FeatureCollection", "features": [{}]}}"#, features.join(","));
     format!("{}/v1", serve_routes(vec![("/v1/search", search)], 64))
 }
@@ -530,6 +536,57 @@ fn a_browser_summary_is_held_to_the_room_by_its_real_size() {
     assert!(e.contains("more than the 1 MB the web app keeps for them"), "{e}");
     s.url_waits.summary_bytes.store(0, Ordering::Relaxed);
     crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(None));
+    s.set_cubes_with_callbacks(false);
+    rustgis_plugins::unload(id);
+}
+
+/// In the browser, what building a summary's cube says (an item left out) is said once the summary
+/// lands, as the desktop says it once the cube is built (#4465): though its command never runs
+/// again (its call replaced), and once only when it does. A clean collection says nothing of it.
+#[test]
+fn a_browser_summarys_build_notices_are_said_when_it_lands() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let id = "eng-summary-build-said";
+    plugin(id, &["edit", "files", "network"]);
+    // An item with B04 alone, left out of a summary of B04 and B08.
+    let lacking = r#"{"type": "Feature", "id": "x", "collection": "s2", "bbox": [10, 45, 11, 46], "geometry": null,
+        "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["t1"]}, "assets": {"B04": {"href": "https://x.invalid/x.tif"}}}"#;
+    let two = |api: &str, stat: &str| {
+        let mut p = reduce(api, stat);
+        if let Some(o) = p.as_object_mut() {
+            o.remove("asset");
+            o.insert("assets".into(), json!(["B04", "B08"]));
+        }
+        json!({"op": "cube.reduce", "params": p})
+    };
+    let left_out = |s: &Session, mark: u64| s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).count();
+    // Its command never runs again: still said, once.
+    let lossy = collection_with(3, 0.25, &[lacking]);
+    let mark = s.notice_mark();
+    let p = two(&lossy, "mean");
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{id}/f"), &p).unwrap()["pending"], true);
+    s.plugin_retries.clear();
+    let started = web_time::Instant::now();
+    while s.url_waits.held_summaries() == 0 && started.elapsed() < web_time::Duration::from_secs(60) {
+        s.poll_plugin_retries();
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the read lands on its thread, polled as the frame loop polls it
+    }
+    assert_eq!(left_out(&s, mark), 1, "{:?}", s.notices_since(mark));
+    // Its command runs again: said once, not again as it adds the layers.
+    let mark = s.notice_mark();
+    let q = two(&lossy, "first");
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{id}/f"), &q).unwrap()["pending"], true);
+    let ran = ran_again(&mut s);
+    assert!(ran[0].1.is_ok(), "{ran:?}");
+    assert_eq!(left_out(&s, mark), 1, "{:?}", s.notices_since(mark));
+    // A clean collection: nothing of the kind.
+    let mark = s.notice_mark();
+    let r = two(&collection(3), "median");
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{id}/f"), &r).unwrap()["pending"], true);
+    assert!(ran_again(&mut s)[0].1.is_ok());
+    assert_eq!(left_out(&s, mark), 0, "{:?}", s.notices_since(mark));
     s.set_cubes_with_callbacks(false);
     rustgis_plugins::unload(id);
 }

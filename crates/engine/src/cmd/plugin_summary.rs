@@ -194,7 +194,8 @@ fn fill(slot: &Mutex<Option<Result<Held, String>>>, count: &Arc<AtomicU64>, out:
 pub(crate) struct Held {
     layers: Vec<(String, RasterLayer)>,
     dates: usize,
-    /// What building its cube had to say (a run with callbacks'), said when its command adds it.
+    /// What building its cube had to say (a run with callbacks'), said when it lands
+    /// ([`UrlWaits::summaries_in`]), whether or not its command runs again.
     said: Vec<(String, bool)>,
     _holding: memory::Holding,
     _counted: Counted,
@@ -319,13 +320,6 @@ impl Session {
         let asked = asked(command, p);
         if let Some((answer, added)) = self.rerun_answer(&asked) {
             let held = answer.and_then(|_| added.summary.ok_or_else(|| format!("{command}: nothing was read")))?;
-            for (text, warning) in &held.0.said {
-                if *warning {
-                    self.warn(text.clone());
-                } else {
-                    self.notify(text.clone(), false);
-                }
-            }
             return super::super::cube::add_output_layers(self, &held.0.layers, held.0.dates);
         }
         // Asked for already in this call, or by a run before it for the same caller: that read,
@@ -556,14 +550,19 @@ impl super::fetch::UrlWaits {
 
     /// Lands the summaries read by now, and starts the next run with callbacks. One whose command
     /// gave up is dropped, and forgotten.
-    pub(super) fn summaries_in(&mut self) {
-        self.summaries_landed();
+    /// What the summaries landed now had to say of building their cubes, a warning or not each, for
+    /// the session to say: once each, as the desktop says them once the cube is built, whether or
+    /// not their commands run again (#4465).
+    pub(super) fn summaries_in(&mut self) -> Vec<(String, bool)> {
+        let said = self.summaries_landed();
         self.start_next_summary();
+        said
     }
 
-    /// Lands the summaries read by now; those no command waits for any more are let go once they
-    /// have answered, landing nothing.
-    fn summaries_landed(&mut self) {
+    /// Lands the summaries read by now, giving what building their cubes said; those no command
+    /// waits for any more are let go once they have answered, landing nothing.
+    fn summaries_landed(&mut self) -> Vec<(String, bool)> {
+        let mut said = Vec::new();
         self.draining.retain(Reading::under_way_with_callbacks);
         for r in std::mem::take(&mut self.summaries) {
             let out = r.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -574,13 +573,15 @@ impl super::fetch::UrlWaits {
             // Cancelled after its thread had finished, it is cancelled all the same.
             let out = if r.stop.is_stopped() { Err(cancelled(r.command)) } else { out };
             match out {
-                Ok(held) => {
+                Ok(mut held) => {
+                    said.append(&mut held.said);
                     self.land(r.n, Ok(json!({})), super::fetch::Added::of_summary(Summary(Arc::new(held))));
                 }
                 Err(e) => self.land(r.n, Err(e), super::fetch::Added::default()),
             }
             self.refused(r.n);
         }
+        said
     }
 
     /// What the summaries still being read will hold, by what each planned, and what the app holds
@@ -597,7 +598,7 @@ impl super::fetch::UrlWaits {
     }
 
     /// How many summaries have landed whose commands haven't run again: each holds its layers.
-    fn held_summaries(&self) -> usize {
+    pub(crate) fn held_summaries(&self) -> usize {
         self.landed.iter().filter(|(.., added)| added.summary.is_some()).count()
     }
 

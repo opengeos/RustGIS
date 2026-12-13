@@ -1550,7 +1550,13 @@ impl Session {
     /// by then are given up (a test passes a later time instead of backdating the waits).
     fn poll_plugin_retries_at(&mut self, now: Instant) -> Vec<(String, CmdResult)> {
         self.url_waits.documents_in();
-        self.url_waits.summaries_in();
+        for (text, warning) in self.url_waits.summaries_in() {
+            if warning {
+                self.warn(text);
+            } else {
+                self.notify(text, false);
+            }
+        }
         if self.plugin_retries.is_empty() {
             self.url_waits.prune_views();
             return Vec::new();
