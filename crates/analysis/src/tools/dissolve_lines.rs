@@ -182,11 +182,7 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
     if dropped_pieces > 0 {
         let dropped_km = dropped_m / 1e3;
         let len_text = if dropped_km >= 0.001 { format!("{dropped_km:.3} km") } else { format!("{dropped_km:.6} km") };
-        let suffix = if unplaced_dropped > 0 {
-            format!("; {unplaced_dropped} repeated piece(s) had no longitude/latitude and weren't measured")
-        } else {
-            String::new()
-        };
+        let suffix = if unplaced_dropped > 0 { ", not counting those below" } else { "" };
         messages.push(format!("Dissolve: dropped {len_text} of repeated segments ({dropped_pieces} repeated piece(s)){suffix}"));
     }
     if !requests.is_empty() {
@@ -218,6 +214,15 @@ pub(super) fn run_with_budget(inp: &dyn Inputs, p: &Json, ds: &Dataset, budget: 
                 "Dissolve: {unplaced} feature(s) of {} have a place with no longitude/latitude (beyond the poles, or not convertible from {}), so length_km was left empty",
                 ds.name,
                 to.source().label()
+            ),
+        });
+    }
+    if unplaced_dropped > 0 {
+        // The dropped length said above leaves these out: a figure short by an unknown amount.
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedCalculationResult,
+            text: format!(
+                "Dissolve: {unplaced_dropped} repeated piece(s) had no longitude/latitude, so their length isn't in the dropped length said"
             ),
         });
     }
@@ -889,6 +894,25 @@ mod tests {
         assert!(messages.iter().all(|t| !t.contains("slanted")), "{messages:?}");
         let err = crate::run("dissolve", &m, &serde_json::json!({"input": "l", "unsplit": "maybe"})).unwrap_err();
         assert!(err.contains("must be true or false"), "{err}");
+    }
+
+    #[test]
+    fn dissolve_lines_codes_repeated_pieces_it_cannot_measure() {
+        let unmeasured = |parts: &[Vec<Vec<(f64, f64)>>]| {
+            let r = crate::run("dissolve", &lines(parts), &serde_json::json!({"input": "l", "field": "grp"})).unwrap();
+            r.losses
+                .iter()
+                .filter(|l| l.code == rustgis_data::loss::LossCode::DroppedCalculationResult)
+                .map(|l| l.text.clone())
+                .collect::<Vec<_>>()
+        };
+        // Repeated pieces with longitude/latitude are measured: no notice.
+        let placed = vec![vec![(0.0, 0.0), (1.0, 0.0)]];
+        assert!(unmeasured(&[placed.clone(), placed]).is_empty());
+        // A repeated piece with no longitude/latitude: its length is missing from the dropped length.
+        let seg = vec![vec![(0.0, 95.0), (1.0, 95.0)]];
+        let said = unmeasured(&[seg.clone(), seg]);
+        assert!(said.iter().any(|t| t.contains("1 repeated piece(s)")), "{said:?}");
     }
 
     #[test]
