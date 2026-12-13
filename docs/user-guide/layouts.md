@@ -15,6 +15,12 @@ with your own text for a title that stays. The command
 Both `layout.new` and each layout in `info` include an `elements` array with each element's
 `element` ID, `name` and `kind`, ready to use in `layout.update` or `layout.removeElement`.
 The existing layout index, name and `info` map-frame summaries keep their meanings.
+
+A name is an element's own within its layout, ignoring ASCII case: a new or duplicated element whose
+name is taken is numbered (`Text 2`), and a rename to a name in use is refused. The `element` of every
+`layout.*` command takes the ID or the name, `"element": "Title"`. A project saved with repeated names keeps
+them, and such a name asks for the ID. To visit a family of elements, filter `info`'s list by name.
+
 Layouts open as tabs next to the maps; while one is open, its groups lead the Publish tab:
 
 - **Publication layouts**: Home › New Layout › **Publication Layout** builds a finished sheet or
@@ -547,9 +553,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a dark N, dark behind a light one) unless picked, and its **Halo width** is how far it reaches
   beyond the letter (0 to 10 points, 1 by default). From a command, `"halo":true`, `"haloColor"`
   and `"haloWidth"`; turned off, the colour and width are kept. PDF and SVG keep the halo as text.
-  To use your own north symbol, give the north arrow an SVG from a command (`"svg"` with its text,
-  or `"path"` with a file on this computer; `"svg":null` brings the arrow back): it replaces the
-  whole box, the N too, which the SVG draws itself as paths, with **Fill** and **Outline** set
+  To use your own north symbol, click **Choose File…** under **SVG** (desktop only) or give the
+  north arrow an SVG from a command (`"svg"` with its text, or `"path"` with a file on this
+  computer). **Remove**, or `"svg":null`, brings the arrow back. While the SVG is drawn, **Style**,
+  **Font** and the halo are dimmed. The SVG replaces the whole box, the N too, which the SVG
+  draws itself as paths, with **Fill** and **Outline** set
   where the SVG has `param(fill)` and `param(outline)`, and turns with the map, N included. It is
   read as a marker's SVG is: one with filters, text, images, links to other files or animation, or
   with more to draw than a marker's may, or over 256 KiB of text, is refused and the layout left
@@ -557,7 +565,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   effect while it has an SVG, and a command that gives them says so. A saved SVG that can't be
   drawn (a file written by another version, or damaged) leaves the built-in arrow, and the view and
   every export say so, naming the arrow, as the loss
-  [`dropped.north-svg`](loss-codes.md#dropped.north-svg); `"svg":null` takes it away. A colour
+  [`dropped.north-svg`](loss-codes.md#dropped.north-svg); **Remove** or `"svg":null` takes it away. A colour
   (`"fill"`, `"outline"`) reaches the SVG only through its `param(fill)` and `param(outline)`, and
   its opacity only through `param(fill-opacity)` and `param(outline-opacity)`; a command that gives
   a colour the SVG takes in none or in part says which part isn't applied. PDF and SVG exports carry it as an
@@ -1189,16 +1197,16 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update={"element":4,"background":{"fill":"#FFFFFFCC","radius":1,"padding":1.5}}`; the keys
   not given keep theirs, and `"background":null` removes it. `layout.addElement` takes it too. A
   map frame draws its own map and paper, so a background on one is refused.
-- **Shadow**: a rectangle can cast a soft shadow on what is under it, to lift a box or a card off
-  the page. The shadow is the rectangle's fill and outline, moved right and down, blurred, and
-  drawn just under the rectangle, over what is lower on the page; it moves, resizes, hides and
-  turns with the rectangle, and still falls right and down on the page when the rectangle is
-  turned. Set it by command (there is no Shadow section in the Format pane yet):
+- **Shadow**: a rectangle or an ellipse can cast a soft shadow on what is under it, to lift a box,
+  a card or a badge off the page. The shadow is the shape's fill and outline (an ellipse's is
+  round), moved right and down, blurred, and drawn just under the shape, over what is lower on the
+  page; it moves, resizes, hides and turns with the shape, and still falls right and down on the
+  page when the shape is turned. Set it by command (there is no Shadow section in the Format pane yet):
   `layout.update={"element":4,"shadow":{"dx":1.5,"dy":2,"blur":3,"color":"#000000","opacity":0.35}}`,
   in millimetres (offsets -25 to 25, blur 0 to 12) and an opacity of 0 to 1; those are the defaults,
   which `"shadow":{}` gives a new shadow (one already there keeps its values), the keys not given
   keep theirs, and `"shadow":null` removes it. A PNG export draws it at the export's resolution;
-  in a PDF or SVG it is a picture of up to 300 dpi under the rectangle, which stays a vector shape.
+  in a PDF or SVG it is a picture of up to 300 dpi under the shape, which stays a vector shape.
   Other kinds refuse a shadow so far.
 - **Ink**: a legend, a colorbar, a table and a chart draw their text and lines in dark grey; turn on
   **Ink** in the Format pane and pick its colour to read them on a dark page or over imagery. It
