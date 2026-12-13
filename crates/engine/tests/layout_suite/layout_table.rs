@@ -667,7 +667,8 @@ fn a_sort_or_a_row_switch_of_the_wrong_kind_is_refused() {
 fn only_tables_take_a_sort_and_selected_rows() {
     let (mut s, _) = tabled();
     let other = s.run("layout.addElement", &json!({"kind": "legend"})).unwrap()["element"].clone();
-    for (key, value) in [("sort", json!("NAME")), ("descending", json!(true)), ("selectedOnly", json!(true))] {
+    for (key, value) in [("sort", json!("NAME")), ("descending", json!(true)), ("selectedOnly", json!(true)), ("inFrameOnly", json!(true))]
+    {
         let mut add = json!({"kind": "legend"});
         add[key] = value.clone();
         refused(&mut s, "layout.addElement", add, "only tables take");
