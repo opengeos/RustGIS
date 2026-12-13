@@ -261,3 +261,24 @@ fn a_polygon_across_a_world_maps_edge_is_told_apart_from_one_along_it() {
         "{said:?}"
     );
 }
+
+/// Polygons thinned away from the shape (a strip some 1100 m by 5 m beside a square) are said at
+/// each draw, with their code, as a project opened or a layout exported draws them; polygons
+/// that lose nothing say nothing (#3457).
+#[test]
+fn a_frame_shape_thinned_from_its_polygons_is_said_when_drawn() {
+    let strip = [(20.0, 0.0), (20.01, 0.0), (20.01, 0.00005), (20.0, 0.00005), (20.0, 0.0)];
+    let strip = strip.iter().map(|&(x, y)| Coord::new(x, y)).collect();
+    let thinned = |polygons| {
+        crate::approximations::take();
+        page(area_map(polygons), Coord::new(0.0, 0.0), shaped(None), NO_BORDER);
+        crate::approximations::take()
+            .into_iter()
+            .filter(|s| s.loss == Some(LossCode::ApproximatedFrameShape))
+            .map(|s| s.text)
+            .collect::<Vec<_>>()
+    };
+    let said = thinned(vec![vec![square((0.0, 0.0), 1.0)], vec![strip]]);
+    assert!(said.len() == 1 && said[0].contains("Massif (2): 1 ring(s) of 'Area' were left out of the map frame"), "{said:?}");
+    assert!(thinned(vec![vec![square((0.0, 0.0), 1.0)]]).is_empty());
+}

@@ -111,6 +111,10 @@ fn placed_rings(map: &Map, view: &View, layer: &str, filter: Option<&str>) -> Re
     if held.abs() <= 1e-9 {
         return Err(format!("the polygons of '{layer}' it takes lie wholly outside the frame"));
     }
+    // What thinning the polygons left out of the shape, said at each draw and export.
+    if let Some(lost) = outline.simplified(layer, "map frame") {
+        crate::approximations::frame_shape_thinned(&lost);
+    }
     Ok(rings)
 }
 
