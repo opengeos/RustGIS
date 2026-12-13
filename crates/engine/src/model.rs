@@ -943,38 +943,48 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
     // inputs read (a table's name too, which a layer of that name would hide).
     let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
     taken.extend(g.nodes.iter().filter_map(|n| n.layer.as_ref().map(|l| l.to_ascii_lowercase())));
-    // Each named tool's name: what its last output node asks for first, so no result nothing
-    // named takes it, then the rest.
-    let (mut names, mut numbered) = (HashMap::new(), 0);
-    let output = |id: &str| steps().rfind(|m| m.kind == ModelNodeKind::Output && g.edges.iter().any(|e| e.from == id && e.to == m.id));
-    for first in [true, false] {
-        for n in steps() {
-            let Some(tool) = tool_of(n).filter(|t| n.kind == ModelNodeKind::Tool && SCRIPT_NAMED.contains(&t.id)) else {
-                continue;
-            };
-            let output = output(&n.id);
-            if output.is_some() != first {
-                continue;
+    // Each named tool's name, from a replay of the run: a tool's own `output` is taken when it
+    // runs (numbered "x (2)", as a new layer is) and held until an output node renames it
+    // ("x 2"). Results nothing named go last, so none takes a name asked for.
+    let mut names: HashMap<&str, (String, bool)> = HashMap::new();
+    let mut free = |wanted: &str, new_layer: bool, held: Option<&String>| {
+        if let Some(held) = held {
+            taken.remove(&held.to_ascii_lowercase());
+        }
+        let mut name = wanted.to_string();
+        let mut k = 1;
+        while !taken.insert(name.to_ascii_lowercase()) {
+            k += 1;
+            name = if new_layer { format!("{wanted} ({k})") } else { format!("{wanted} {k}") };
+        }
+        let numbered = name != wanted;
+        (name, numbered)
+    };
+    let named = |n: &ModelNode| tool_of(n).filter(|t| n.kind == ModelNodeKind::Tool && SCRIPT_NAMED.contains(&t.id));
+    for n in steps() {
+        if named(n).is_some() {
+            if let Some(own) = n.params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()) {
+                names.insert(n.id.as_str(), free(own, true, None));
             }
-            let asked = match output {
-                Some(o) => Some(o.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output")),
-                None => n.params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()),
-            };
-            let wanted = asked.unwrap_or(tool.name).to_string();
-            let mut name = wanted.clone();
-            let mut k = 1;
-            while !taken.insert(name.to_ascii_lowercase()) {
-                k += 1;
-                name = format!("{wanted} {k}");
-            }
+        } else if n.kind == ModelNodeKind::Output
+            && let Some(from) = g.edges.iter().find(|e| e.to == n.id).and_then(|e| steps().find(|m| m.id == e.from))
+            && named(from).is_some()
+        {
+            let wanted = n.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output");
+            let name = free(wanted, false, names.get(from.id.as_str()).map(|(held, _)| held));
+            names.insert(from.id.as_str(), name);
+        }
+    }
+    for n in steps() {
+        if let Some(tool) = named(n) {
+            let (name, _) = names.entry(n.id.as_str()).or_insert_with(|| (free(tool.name, false, None).0, false));
             // Checked as numbered: a tool that cuts a name would cut the number off.
             if name.chars().count() > 200 {
                 return Err(format!("{}: the name of its result is over 200 characters", tool.name));
             }
-            numbered += usize::from(asked.is_some() && name != wanted);
-            names.insert(n.id.as_str(), name);
         }
     }
+    let numbered = names.values().filter(|(_, numbered)| *numbered).count();
     // What each node hands on.
     let mut value: HashMap<&str, String> = HashMap::new();
     let (mut lines, mut intermediate) = (Vec::new(), Vec::new());
@@ -1001,9 +1011,22 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
                 params.insert(port.id.into(), if port.many { json!(from) } else { json!(from.join(";")) });
             }
         }
+        // A layer typed in, not wired, may be one a run makes under a name the script doesn't.
+        for port in input_ports(n) {
+            let typed = match n.params.get(port.id) {
+                _ if g.edges.iter().any(|e| e.to == n.id && e.to_port == port.id) => Vec::new(),
+                Some(Value::String(v)) => port_parts(v, port.many).filter(|x| !x.is_empty()).collect(),
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let missing = |x: &&str| s.map().layer_by_name(x).is_none() && crate::project::find_table(&s.project.tables, x).is_none();
+            if let Some(x) = typed.into_iter().find(missing) {
+                return Err(format!("{}: \"{x}\" isn't on the map, so a script can't tell which layer it reads", tool.name));
+            }
+        }
         let feeds = |kind: ModelNodeKind| g.edges.iter().any(|e| e.from == n.id && g.nodes.iter().any(|m| m.id == e.to && m.kind == kind));
         let read = feeds(ModelNodeKind::Tool);
-        if let Some(name) = names.remove(n.id.as_str()) {
+        if let Some((name, _)) = names.remove(n.id.as_str()) {
             if read && !feeds(ModelNodeKind::Output) {
                 intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
             }
@@ -1015,13 +1038,11 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
             if read || feeds(ModelNodeKind::Output) {
                 return Err(format!("{}: it makes no new layer, so a script can't say what the next node reads", tool.name));
             }
-            // A file, and what is in it, can be named after the layer read, which the script may
-            // have named otherwise than a run.
-            let renamed = g.edges.iter().any(|e| {
-                e.to == n.id && g.nodes.iter().any(|m| m.id == e.from && m.kind == ModelNodeKind::Tool) && output(&e.from).is_none()
-            });
-            if renamed && crate::cmd::gp::writes_files(tool) {
-                return Err(format!("{}: its file can be named after the result it reads; give that result an output node", tool.name));
+            // A file, and what is in it, can be named after the layer read, which a run may hold
+            // under another name at that point.
+            let from_tool = g.edges.iter().any(|e| e.to == n.id && g.nodes.iter().any(|m| m.id == e.from && m.kind == ModelNodeKind::Tool));
+            if from_tool && crate::cmd::gp::writes_files(tool) {
+                return Err(format!("{}: its file can be named after the result it reads; export that result on its own", tool.name));
             }
         } else {
             return Err(format!("{}: a script can't write it, as the name of its result isn't known before it runs", tool.name));

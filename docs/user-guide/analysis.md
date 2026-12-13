@@ -2284,9 +2284,11 @@ their name.
   without an output node may be named differently. Intermediate layers are kept (their
   `layer.remove` lines are written commented out). Refused with a reason: a model from a file; a
   model saved as steps, asked for by name; a tool whose result's name isn't known before it runs
-  (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools); a tool that
+  (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools; tools that only
+  write a file are written as they are); a tool that
   reads one that makes no new layer (a selection, a change in place, a table), or an output node
-  after one; a tool that writes a file from a result with no output node; and a result name over
+  after one; a tool that writes a file from another tool's result; a layer typed into a tool that isn't on the
+  map; and a result name over
   200 characters. Run the script on a map that doesn't yet have its layers: a taken name gets
   a number, and the next line would read the old layer.
 

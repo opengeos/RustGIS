@@ -177,6 +177,19 @@ fn a_script_makes_what_the_run_makes_whatever_the_names_and_the_order() {
             scripted.run("layer.remove", &serde_json::from_str(line).unwrap()).unwrap();
         }
         assert_eq!(made(&scripted, &before), made(&run, &before), "case {case}: {text}");
+        // `Cities_Buffer` is left out: a run gives that default to a result nothing named and numbers
+        // the output that asked for it, which the script doesn't.
+        for (of, id) in [("a", "a"), ("c", "c")].into_iter().filter(|(of, _)| {
+            graph["nodes"].as_array().unwrap().iter().all(|n| n["id"] != format!("o{of}") || n["name"] != "Cities_Buffer")
+        }) {
+            if graph["edges"].as_array().unwrap().iter().any(|e| e["from"] == of && e["to"] == format!("o{of}")) {
+                let name = v["layers"][id].as_str().unwrap();
+                let shape = |s: &crate::Session| {
+                    s.map().layer_by_name(name).map(|l| format!("{:?}", l.dataset.features.first().map(|f| &f.geometry)))
+                };
+                assert_eq!(shape(&scripted), shape(&run), "case {case}, {name}: {text}");
+            }
+        }
         for name in v["layers"].as_object().unwrap().values().filter(|_| text.lines().all(|l| !l.starts_with("# layer.remove"))) {
             assert!(scripted.map().layer_by_name(name.as_str().unwrap()).is_some(), "case {case}: {text}");
         }
@@ -316,4 +329,58 @@ fn a_numbered_name_over_200_characters_is_refused() {
     );
     let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
     assert!(e.contains("over 200"), "{e}");
+}
+
+#[test]
+fn outputs_of_one_name_are_numbered_in_the_order_the_run_reaches_them() {
+    // The tools run top to bottom, their output nodes bottom to top.
+    let mut graph = over_cities(
+        &[("a", "buffer", json!({"distance": 10}), "i"), ("b", "buffer", json!({"distance": 20}), "i")],
+        &[("Out", "a"), ("Out", "b")],
+    );
+    for (id, y) in [("o0", 100), ("o1", 0)] {
+        let node = graph["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == id).unwrap();
+        node["x"] = json!(500);
+        node["y"] = json!(y);
+    }
+    let v = world().run("model.script", &json!({"graph": graph})).unwrap();
+    assert_eq!((v["layers"]["b"].as_str(), v["layers"]["a"].as_str()), (Some("Out"), Some("Out 2")), "{v}");
+}
+
+#[test]
+fn a_tools_own_output_name_is_taken_when_it_runs() {
+    let graph = over_cities(
+        &[("a", "buffer", json!({"distance": 10, "output": "Buffer"}), "i"), ("b", "buffer", json!({"distance": 20}), "i")],
+        &[("Buffer", "b")],
+    );
+    let v = world().run("model.script", &json!({"graph": graph})).unwrap();
+    assert_eq!((v["layers"]["a"].as_str(), v["layers"]["b"].as_str()), (Some("Buffer"), Some("Buffer 2")), "{v}");
+}
+
+#[test]
+fn a_temporary_name_counts_when_an_output_renames_another() {
+    let graph = over_cities(
+        &[("a", "buffer", json!({"distance": 10, "output": "Final"}), "i"), ("b", "dissolve", json!({}), "a")],
+        &[("Final", "b")],
+    );
+    let v = world().run("model.script", &json!({"graph": graph})).unwrap();
+    assert_eq!(v["layers"]["b"], "Final 2", "{v}");
+}
+
+#[test]
+fn a_typed_layer_that_isnt_on_the_map_is_refused() {
+    let graph = json!({"nodes": [
+        {"id": "a", "kind": "tool", "tool": "buffer", "params": {"input": "Cities", "distance": 1}, "x": 0},
+        {"id": "b", "kind": "tool", "tool": "buffer", "params": {"input": "Cities_Buffer", "distance": 2}, "x": 200}],
+        "edges": []});
+    let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("isn't on the map"), "{e}");
+}
+
+#[test]
+fn a_file_of_a_tools_result_is_refused_though_an_output_renames_it() {
+    let params = json!({"minZoom": 0, "maxZoom": 1});
+    let graph = over_cities(&[("a", "buffer", json!({"distance": 10}), "i"), ("t", "vectorToPmtiles", params, "a")], &[("Final", "a")]);
+    let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("file"), "{e}");
 }
