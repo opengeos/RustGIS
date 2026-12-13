@@ -1739,6 +1739,10 @@ fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
         ("layout.update", "dash"),
         ("layout.addElement", "background"),
         ("layout.addElement", "patchHeight"),
+        ("layout.addElement", "patchWidth"),
+        ("layout.update", "patchWidth"),
+        ("layout.addElement", "of"),
+        ("layer.aggregation", "radiusUnit"),
         ("layout.addElement", "lineWidth"),
     ] {
         let text = entry(cmd, key);
