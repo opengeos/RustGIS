@@ -36,6 +36,7 @@ mod picker;
 #[cfg(any(target_arch = "wasm32", test))]
 mod request;
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), expect(dead_code, reason = "only the browser calls it; native tests check its keys"))]
 mod signin_text;
 #[cfg(target_arch = "wasm32")]
 mod web;
