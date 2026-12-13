@@ -899,6 +899,9 @@ pub(crate) struct UrlWaits {
     /// Summaries run with callbacks no command waits for any more, whose read under way hasn't
     /// answered yet: they keep their turn until it does, and land nothing.
     pub(super) draining: Vec<super::summary::Reading>,
+    /// The bytes the summaries' layers made hold, wherever they are kept (landed, or answering a
+    /// command waiting to run again): each counted once, while it is held ([`super::summary`]).
+    pub(crate) summary_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// What adding a landed download added, to tell when its command runs again whether it is still

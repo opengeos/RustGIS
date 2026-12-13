@@ -153,12 +153,19 @@ pub(crate) struct Reading {
     waiting: Arc<Mutex<Option<(Started, Option<cache::Still>, rustgis_data::diagnostics::Capture)>>>,
     /// Whether it is a run with callbacks that has started.
     started: Arc<AtomicBool>,
+    /// Its plugin commands' count of what their summaries' layers hold ([`UrlWaits::summary_bytes`]).
+    count: Arc<AtomicU64>,
 }
 
 impl Reading {
     /// Its steps (at least one; a run with callbacks' known once its cube is built).
     fn total(&self) -> usize {
         self.planned.total.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Whether its layers are made (counted in [`UrlWaits::summary_bytes`] from then on).
+    fn made(&self) -> bool {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(Result::is_ok)
     }
 
     /// Whether it is a run with callbacks that has started and not yet answered.
@@ -170,10 +177,16 @@ impl Reading {
 /// What a summary made put in its `slot`, its layers made there (their GeoTIFFs written, so its
 /// command's run again only adds them) and counted in what the app holds as they are put in, under
 /// its lock: a new read's plan finds them there or still to come, never both (`reading_and_held`).
-fn fill(slot: &Mutex<Option<Result<Held, String>>>, out: Result<super::super::cube::Ran, String>) {
+fn fill(slot: &Mutex<Option<Result<Held, String>>>, count: &Arc<AtomicU64>, out: Result<super::super::cube::Ran, String>) {
     let out = out.and_then(|(rasters, dates, said)| made(rasters).map(|(layers, bytes)| (layers, bytes, dates, said)));
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(out.map(|(layers, bytes, dates, said)| Held { layers, dates, said, _holding: memory::Holding::of(bytes) }));
+    *slot = Some(out.map(|(layers, bytes, dates, said)| Held {
+        layers,
+        dates,
+        said,
+        _holding: memory::Holding::of(bytes),
+        _counted: Counted::new(count.clone(), bytes),
+    }));
 }
 
 /// What a summary's thread made: its layers (with their names) and how many dates, and its part of
@@ -184,6 +197,28 @@ pub(crate) struct Held {
     /// What building its cube had to say (a run with callbacks'), said when its command adds it.
     said: Vec<(String, bool)>,
     _holding: memory::Holding,
+    _counted: Counted,
+}
+
+/// A summary's layers' bytes in its plugin commands' count ([`UrlWaits::summary_bytes`]), while
+/// they are held: wherever its layers are kept, they are counted once, until the last of them goes.
+struct Counted {
+    count: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Counted {
+    fn new(count: Arc<AtomicU64>, bytes: u64) -> Counted {
+        count.fetch_add(bytes, Ordering::Relaxed);
+        Counted { count, bytes }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let bytes = self.bytes;
+        let _ = self.count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(bytes)));
+    }
 }
 
 /// What a summary read off the frame made, held for its command's run again, which adds those
@@ -319,8 +354,10 @@ impl Session {
                 // this one, each at the most its command can make, within its room for them.
                 if self.cubes_with_callbacks {
                     let (room, most) = browser_room(command);
-                    let held = self.url_waits.landed_summaries().map(browser_room).map(|(_, b)| b).sum::<u64>()
-                        + self.url_waits.summaries.iter().map(|r| browser_room(r.command).1).sum::<u64>()
+                    // Those made, wherever they are kept (landed, or answering a command waiting to
+                    // run again), by what they hold; those still to make, at their command's most.
+                    let held = self.url_waits.summary_bytes.load(Ordering::Relaxed)
+                        + self.url_waits.summaries.iter().filter(|r| !r.made()).map(|r| browser_room(r.command).1).sum::<u64>()
                         + self.call_summaries.iter().map(|l| browser_room(l.command).1).sum::<u64>();
                     if held.saturating_add(most) > room {
                         let mb = |b: u64| b.div_ceil(1 << 20);
@@ -416,7 +453,8 @@ impl super::fetch::UrlWaits {
         // A run on a thread knows its steps (at least one, as the status bar counts them); one with
         // callbacks, once its cube's files are found (none until then).
         let total = if matches!(run, Run::Waited(_)) { total.max(1) } else { total };
-        let planned = super::super::cube::Planned { total: AtomicUsize::new(total), bytes: AtomicU64::new(bytes) };
+        let planned =
+            super::super::cube::Planned { total: AtomicUsize::new(total), bytes: AtomicU64::new(bytes), admit: Default::default() };
         let reading = Reading {
             n,
             command,
@@ -427,10 +465,11 @@ impl super::fetch::UrlWaits {
             slot: Arc::default(),
             waiting: Arc::default(),
             started: Arc::default(),
+            count: self.summary_bytes.clone(),
         };
         match run {
             Run::Waited(run) => {
-                let (stop, done, slot) = (reading.stop.clone(), reading.done.clone(), reading.slot.clone());
+                let (stop, done, slot, count) = (reading.stop.clone(), reading.done.clone(), reading.slot.clone(), reading.count.clone());
                 let spawned = std::thread::Builder::new().name("cube summary".into()).spawn(move || {
                     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
                     let cancel = stop.flag();
@@ -447,7 +486,7 @@ impl super::fetch::UrlWaits {
                         .unwrap_or_else(|_| Err(format!("{command} failed unexpectedly")));
                         if cancel.load(Ordering::Relaxed) { Err(cancelled(command)) } else { r }
                     };
-                    fill(&slot, out.map(|rasters| (rasters, dates, Vec::new())));
+                    fill(&slot, &count, out.map(|rasters| (rasters, dates, Vec::new())));
                 });
                 if let Err(e) = spawned {
                     *reading.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("{command} couldn't start: {e}")));
@@ -455,6 +494,24 @@ impl super::fetch::UrlWaits {
                 self.summaries.push(reading);
             }
             Run::Started(start) => {
+                // Once its cube is built and its layers' bytes known, before any slice is read: with
+                // what the summaries already made hold, within the browser's room for them.
+                let (room, _) = browser_room(command);
+                let count = reading.count.clone();
+                let admit = move |bytes: u64| {
+                    let held = count.load(Ordering::Relaxed);
+                    if held.saturating_add(bytes) <= room {
+                        return Ok(());
+                    }
+                    let mb = |b: u64| b.div_ceil(1 << 20);
+                    Err(format!(
+                        "{command}: its layers would hold about {} MB, which with the {} MB the summaries plugin commands have read hold until their commands run again is more than the {} MB the web app keeps for them: run the plugin commands waiting for their summaries first (their layers are then added), or take a smaller area or a coarser cell size",
+                        mb(bytes),
+                        mb(held),
+                        mb(room)
+                    ))
+                };
+                let _ = reading.planned.admit.set(Box::new(admit));
                 *reading.waiting.lock().unwrap_or_else(|e| e.into_inner()) = Some((start, still, capture));
                 self.summaries.push(reading);
                 self.start_next_summary();
@@ -478,9 +535,9 @@ impl super::fetch::UrlWaits {
         };
         let Some((start, still, capture)) = r.waiting.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         r.started.store(true, Ordering::Relaxed);
-        let (command, stop, slot) = (r.command, r.stop.clone(), r.slot.clone());
+        let (command, stop, slot, count) = (r.command, r.stop.clone(), r.slot.clone(), r.count.clone());
         if stop.is_stopped() {
-            return fill(&slot, Err(cancelled(command)));
+            return fill(&slot, &count, Err(cancelled(command)));
         }
         let heard = stop.clone();
         cache::with_optional_still(still, || {
@@ -489,7 +546,7 @@ impl super::fetch::UrlWaits {
                 stop,
                 r.done.clone(),
                 r.planned.clone(),
-                Box::new(move |out| fill(&slot, if heard.is_stopped() { Err(cancelled(command)) } else { out })),
+                Box::new(move |out| fill(&slot, &count, if heard.is_stopped() { Err(cancelled(command)) } else { out })),
             );
         });
     }
@@ -539,18 +596,6 @@ impl super::fetch::UrlWaits {
     /// How many summaries have landed whose commands haven't run again: each holds its layers.
     fn held_summaries(&self) -> usize {
         self.landed.iter().filter(|(.., added)| added.summary.is_some()).count()
-    }
-
-    /// The commands of the summaries landed whose commands haven't run again.
-    fn landed_summaries(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.landed.iter().filter_map(|(_, asked, _, added)| {
-            added.summary.as_ref()?;
-            match asked.get(SUMMARY).and_then(Value::as_str) {
-                Some("cube.trend") => Some("cube.trend"),
-                Some(_) => Some("cube.reduce"),
-                None => None,
-            }
-        })
     }
 
     /// Stops every summary being read: their project is gone (replaced, or closed).
@@ -765,6 +810,44 @@ mod tests {
             assert!(waits.landed.iter().all(|(m, ..)| *m != 1), "its late answer lands nothing: {given_up}");
             assert!(waits.draining.is_empty());
         }
+    }
+
+    /// A summary's layers count in its plugin commands' count while any copy of them is held:
+    /// still held by a command waiting to run again (its earlier answers) once its receipt has
+    /// left the landed ones, and let go only when the last goes (#4465).
+    #[test]
+    fn a_summary_counts_while_any_copy_is_held() {
+        let mut waits = super::super::fetch::UrlWaits::default();
+        let t = rustgis_data::raster::GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+        let raster = Raster::new(
+            "r",
+            4,
+            4,
+            vec![vec![1.0; 16]],
+            t,
+            rustgis_data::raster::Crs::LonLat,
+            None,
+            rustgis_data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let work = Work::with_callbacks(move |_, _, _, done| done(Ok((vec![raster], 2, Vec::new()))));
+        waits.wait(1, asked("cube.reduce", &json!({"n": 1})));
+        waits.read_summary(
+            Left { n: 1, command: "cube.reduce", work, still: None, capture: rustgis_data::diagnostics::Capture::current() },
+            "plugin:p/f",
+        );
+        waits.summaries_in();
+        let held = waits.summary_bytes.load(Ordering::Relaxed);
+        assert!(held > 64, "its pixels and its GeoTIFF: {held}");
+        // Kept as a command's earlier answer, its receipt gone from those landed.
+        let kept = waits.landed.iter().find_map(|(.., added)| added.summary.clone()).unwrap();
+        waits.landed.clear();
+        assert_eq!(waits.summary_bytes.load(Ordering::Relaxed), held, "still held, counted once");
+        let again = kept.clone();
+        assert_eq!(waits.summary_bytes.load(Ordering::Relaxed), held, "a copy of the same layers counts once");
+        drop((kept, again));
+        assert_eq!(waits.summary_bytes.load(Ordering::Relaxed), 0, "let go with its last copy");
     }
 
     /// A summary run on a thread counts at least one step, as the status bar shows it, whatever its

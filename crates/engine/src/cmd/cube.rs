@@ -369,6 +369,19 @@ pub(crate) fn most_output_bytes(command: &str) -> u64 {
 pub(crate) struct Planned {
     pub(crate) total: AtomicUsize,
     pub(crate) bytes: std::sync::atomic::AtomicU64,
+    /// What must agree to the run once its bytes are known, before any slice is read: the
+    /// browser's room for plugins' summaries ([`plugin_summary`](super::plugins::summary)).
+    pub(crate) admit: std::sync::OnceLock<Box<dyn Fn(u64) -> Result<(), String> + Send + Sync>>,
+}
+
+impl Planned {
+    /// The run's steps and the bytes its layers will hold, now its cube is built: an error when
+    /// what must agree to it ([`Planned::admit`]) refuses them.
+    pub(crate) fn known(&self, total: usize, bytes: u64) -> Result<(), String> {
+        self.total.store(total, Ordering::Relaxed);
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.admit.get().map_or(Ok(()), |admit| admit(bytes))
+    }
 }
 
 /// Whether `"assets"`, several bands, can be asked of a collection's cube for `needs`: a summary's,
@@ -1429,8 +1442,9 @@ impl TrendAsked {
             Box::new(move |r| match r {
                 Err(e) => done(Err(e)),
                 Ok((run, said)) => {
-                    planned.total.store(run.total(), Ordering::Relaxed);
-                    planned.bytes.store(run.output_bytes(), Ordering::Relaxed);
+                    if let Err(e) = planned.known(run.total(), run.output_bytes()) {
+                        return done(Err(e));
+                    }
                     let dates = run.dates();
                     Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates, said)))));
                 }
@@ -3156,8 +3170,9 @@ impl ReduceAsked {
             Box::new(move |r| match r {
                 Err(e) => done(Err(e)),
                 Ok((run, said)) => {
-                    planned.total.store(run.total(), Ordering::Relaxed);
-                    planned.bytes.store(run.output_bytes(), Ordering::Relaxed);
+                    if let Err(e) = planned.known(run.total(), run.output_bytes()) {
+                        return done(Err(e));
+                    }
                     let dates = run.dates();
                     Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates, said)))));
                 }

@@ -499,3 +499,37 @@ fn the_browsers_summaries_are_held_to_its_room_for_them() {
         rustgis_plugins::unload(id);
     }
 }
+
+/// In the browser a summary is held to its room again once its cube is built and its layers'
+/// real size known, before any slice is read (#4465): a seasonal trend, say, needs fewer pairs of
+/// dates a cell than its command's most at the call assumes, so its outputs can be larger. Past
+/// the room, the run fails, saying so, and nothing is added. The summaries already made, wherever
+/// they are kept until their commands run again, count by what they hold.
+#[test]
+fn a_browser_summary_is_held_to_the_room_by_its_real_size() {
+    use std::sync::atomic::Ordering;
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let api = collection(3);
+    let id = "eng-summary-real-size";
+    plugin(id, &["edit", "files", "network"]);
+    let p = json!({"op": "cube.reduce", "params": reduce(&api, "mean")});
+    // At the call it counts at its command's most, 1 byte; its 4 × 4 outputs hold more.
+    crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(Some((100, 1))));
+    let layers = s.map().layers.len();
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{id}/f"), &p).unwrap()["pending"], true);
+    let ran = ran_again(&mut s);
+    let e = ran[0].1.as_ref().unwrap_err();
+    assert!(e.contains("its layers would hold") && e.contains("the web app keeps for them"), "{e}");
+    assert_eq!(s.map().layers.len(), layers, "nothing added");
+    // What the summaries made hold counts at the call, wherever they are kept.
+    s.url_waits.summary_bytes.store(10_000, Ordering::Relaxed);
+    crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(Some((10_000, 1))));
+    let e = s.run_leaving_downloads(&format!("plugin:{id}/f"), &p).unwrap_err();
+    assert!(e.contains("more than the 1 MB the web app keeps for them"), "{e}");
+    s.url_waits.summary_bytes.store(0, Ordering::Relaxed);
+    crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(None));
+    s.set_cubes_with_callbacks(false);
+    rustgis_plugins::unload(id);
+}
