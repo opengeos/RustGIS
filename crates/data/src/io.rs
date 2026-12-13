@@ -6947,7 +6947,7 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         let mut got = crate::zip::read_matching_each_within(bytes, last, left, each)?;
         got.pop().map(|(_, data)| data).ok_or_else(|| "it couldn't be read".to_string())
     };
-    let data = one(&member, left, usize::MAX).map_err(|e| fail(zip_geotiff_error(&e)))?;
+    let data = one(&member, left, usize::MAX).map_err(|e| fail(error_said(&e)))?;
     left = left.saturating_sub(data.len());
     let pam_most = usize::try_from(crate::raster::pam::MAX_BYTES).unwrap_or(usize::MAX);
     let candidates = sidecars.iter().map(|name| {
@@ -6988,17 +6988,6 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         ));
     }
     Ok(ZipGeoTiff { raster, bytes: std::sync::Arc::new(data), file_name })
-}
-
-/// What reading a GeoTIFF member of a zip refused, with the way out when it was too large to
-/// expand from the archive: the GeoTIFF added by itself is read in place when it is tiled.
-fn zip_geotiff_error(e: &str) -> String {
-    let said = error_said(e);
-    if e.contains(" is too large: ") {
-        format!("{said}; unzip the archive and add the GeoTIFF by itself, which is read in place when it is tiled")
-    } else {
-        said
-    }
 }
 
 /// Most layers and standalone tables read together from one zip archive.

@@ -132,11 +132,7 @@ fn damaged_and_hostile_archives_are_errors_not_panics() {
     let at = lying.windows(4).position(|w| w == [0x50, 0x4B, 0x01, 0x02]).unwrap();
     lying[at + 24..at + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
     let e = read_zip_geotiff("t.zip", &lying, "d/m.tif").map(|_| ()).unwrap_err().to_string();
-    assert!(
-        e.contains("too large")
-            && e.ends_with("; unzip the archive and add the GeoTIFF by itself, which is read in place when it is tiled"),
-        "{e}"
-    );
+    assert!(e.contains("too large"), "{e}");
 }
 
 #[test]

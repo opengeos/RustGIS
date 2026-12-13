@@ -515,9 +515,6 @@ impl ParquetSource {
             || column.native_zm(md)
             || col_meta.and_then(|c| c.get("bbox")).and_then(|b| b.as_array()).is_some_and(|b| b.len() == 6);
         let count = u64::try_from(md.file_metadata().num_rows()).ok();
-        // No rows by the footer and by every row group: a footer that says none while a group
-        // holds some isn't taken at its word.
-        let no_rows = count == Some(0) && md.row_groups().iter().all(|g| g.num_rows() == 0);
         let mut info = SourceInfo {
             name: name.to_string(),
             format: "GeoParquet",
@@ -575,8 +572,7 @@ impl ParquetSource {
             // Nothing of a file read by its address is fetched only to word a notice.
             let known = Some(src.info.extent).filter(|e| !e.is_empty() || src.remote.is_some()).or_else(|| src.peek_extent());
             let known = known.unwrap_or(Extent::EMPTY);
-            // A file with no rows has no coordinates to place: nothing is assumed of them.
-            if column.unknown_crs && !no_rows {
+            if column.unknown_crs {
                 src.info.notes.push(declared::unknown_note(&known));
             } else if known.beyond_lonlat() && !in_assumed {
                 src.info.notes.push(column.beyond_note());
