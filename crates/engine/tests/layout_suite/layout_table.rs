@@ -833,10 +833,31 @@ fn a_table_lists_only_what_its_map_frame_shows() {
     };
     let seen = listed(&s);
     assert!(seen > 0 && seen < all / 2, "{seen} of {all}");
+    // With "selected only" too, the selected features the frame shows: France and not Japan.
+    let ds = &s.map().layer_by_name("Countries").unwrap().dataset;
+    let name = ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")).unwrap();
+    let rows: Vec<usize> = (0..all).filter(|row| ["France", "Japan"].contains(&ds.value(*row, name).to_string().as_str())).collect();
+    assert_eq!(rows.len(), 2);
+    select(&mut s, "Countries", &rows);
+    update(&mut s, id, json!({"selectedOnly": true})).unwrap();
+    assert_eq!(listed(&s), 1);
+    update(&mut s, id, json!({"selectedOnly": false})).unwrap();
     update(&mut s, id, json!({"inFrameOnly": false})).unwrap();
     assert!(table(&s, id).get("in_frame_only").is_none());
     assert_eq!(listed(&s), all);
     for (value, said) in [(json!("some"), "inFrameOnly must be"), (json!([]), "inFrameOnly must be")] {
         refused(&mut s, "layout.update", json!({"element": id, "inFrameOnly": value}), said);
+    }
+}
+
+/// Saved `layout.addElement` commands need the in-frame capability only with the switch on (#3409).
+#[test]
+fn a_saved_table_command_names_the_in_frame_capability_only_when_on() {
+    for (on, required) in [(true, true), (false, false)] {
+        let (mut s, _) = tabled();
+        s.run("layout.addElement", &json!({"kind": "table", "layer": "Countries", "inFrameOnly": on})).unwrap();
+        s.run("layout.close", &Value::Null).unwrap();
+        let saved = serde_json::to_value(&s.project).unwrap();
+        assert_eq!(saved["requires"].to_string().contains("layout-table-in-frame"), required, "{saved}");
     }
 }

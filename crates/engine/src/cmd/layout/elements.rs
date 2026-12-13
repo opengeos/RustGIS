@@ -450,6 +450,7 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
 /// a text; nothing of another element. With a definition query on the table's layer, the count
 /// reads it over every feature, once, on the command's thread and without a look at Cancel, as
 /// drawing the table does on every draw of the page.
+/// A table listing only what its frame shows also places each feature the frame's filters draw.
 pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
     // The counts don't depend on the resolution: the box, its columns and its rows scale with it.

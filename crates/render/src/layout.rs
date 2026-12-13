@@ -1289,7 +1289,12 @@ fn draw_page(
                     let m = maps.get(mi)?;
                     let shown = m.layer_by_name(layer)?;
                     let on_frame = frame_style_env(m, &cam, env);
-                    let in_frame = in_frame_only.then(|| rows_in_frame(m, shown, &cam, (fw, fh), &on_frame));
+                    let in_frame = match layout.element(*f).map(|e| &e.kind) {
+                        Some(ElementKind::MapFrame { shape, .. }) if *in_frame_only => {
+                            Some(rows_in_frame(m, shown, &cam, (fw, fh), shape, &on_frame))
+                        }
+                        _ => None,
+                    };
                     Some((shown, on_frame, in_frame))
                 });
                 match shown {

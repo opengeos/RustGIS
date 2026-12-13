@@ -11639,7 +11639,7 @@ fn a_frame_shows_the_features_reaching_into_its_box() {
     let map = Map::new("m");
     let camera = frame_camera(&map, at(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
     let shown = |layer: &rustgis_map::Layer, map: &Map, camera: &rustgis_map::Camera| {
-        rows_in_frame(map, layer, camera, (400.0, 400.0), &Env::default())
+        rows_in_frame(map, layer, camera, (400.0, 400.0), &Default::default(), &Env::default())
     };
     assert_eq!(shown(&layer, &map, &camera), [true, false, true, true, false]);
     layer.visible = false;
@@ -11660,6 +11660,44 @@ fn a_turned_frame_shows_what_its_turned_box_holds() {
     let mut ds = Dataset::new("p", GeometryType::Point, vec![]);
     ds.push(Some(Geometry::Point(corner)), vec![]);
     let layer = rustgis_map::Layer::new(1, ds);
-    let shown = |camera| rows_in_frame(&map, &layer, camera, (400.0, 400.0), &Env::default());
+    let shown = |camera| rows_in_frame(&map, &layer, camera, (400.0, 400.0), &Default::default(), &Env::default());
     assert_eq!((shown(&straight), shown(&turned)), (vec![true], vec![false]));
+}
+
+/// Only what a tilted, round or globe frame draws: nothing over the horizon or in a circle's
+/// corner, and a polygon holding the frame's middle whatever its corners (#3409).
+#[test]
+fn a_shaped_tilted_or_globe_frame_shows_what_it_draws() {
+    use rustgis_data::{Dataset, Geometry};
+    use rustgis_map::layout::FrameShape;
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    let of = |geometry: Vec<Geometry>| {
+        let mut ds = Dataset::new("g", GeometryType::Polygon, vec![]);
+        for g in geometry {
+            ds.push(Some(g), vec![]);
+        }
+        rustgis_map::Layer::new(1, ds)
+    };
+    let shown = |map: &Map, layer: &rustgis_map::Layer, camera: &rustgis_map::Camera, shape: &FrameShape| {
+        rows_in_frame(map, layer, camera, (400.0, 400.0), shape, &Env::default())
+    };
+    let flat = Map::new("m");
+    // A circle leaves its box's corners out.
+    let straight = frame_camera(&flat, at(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let corner = flat.to_lonlat(straight.to_map(10.0, 10.0, 400.0, 400.0)).unwrap();
+    let points = of(vec![Geometry::Point(corner), Geometry::Point(at(0.0, 0.0))]);
+    assert_eq!(shown(&flat, &points, &straight, &FrameShape::Rectangle), [true, true]);
+    assert_eq!(shown(&flat, &points, &straight, &FrameShape::Circle), [false, true]);
+    // Past a steeply tilted camera's reach is sky: 30 degrees ahead at this scale.
+    let tilted = frame_camera(&flat, at(0.0, 0.0), 100_000.0, 0.0, 80.0);
+    assert!(tilted.sky_y(400.0).is_some());
+    let far = of(vec![Geometry::Point(at(0.0, 30.0)), Geometry::Point(at(0.0, 0.0))]);
+    assert_eq!(shown(&flat, &far, &tilted, &FrameShape::Rectangle), [false, true]);
+    // On a globe, a polygon over the view with every corner behind the horizon.
+    let mut globe = Map::new("g");
+    globe.projection = rustgis_map::Projection::Globe;
+    let near = frame_camera(&globe, at(0.0, 0.0), 1_000_000.0, 0.0, 0.0);
+    let huge = vec![at(-80.0, -80.0), at(80.0, -80.0), at(80.0, 80.0), at(-80.0, 80.0), at(-80.0, -80.0)];
+    let layer = of(vec![Geometry::Polygon(vec![vec![huge]])]);
+    assert_eq!(shown(&globe, &layer, &near, &FrameShape::Rectangle), [true]);
 }
