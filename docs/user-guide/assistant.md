@@ -433,6 +433,7 @@ complete instructions do not fit. RustGIS comes with these:
 | `geoprocessing` | Running and chaining tools: buffer, clip, erase, dissolve, select by location, summarize within |
 | `add-data` | Adding files, web addresses, DuckDB SQL queries, databases, STAC catalogs and Overture Maps |
 | `share-web-map` | Sharing the map or a layer as files that work without a server: a web map, a web layer, a style, an image |
+| `raster-analysis` | Rasters: spectral indices, change between two rasters, slope, hillshade and band math, and a raster's statistics per polygon |
 
 On the desktop, the settings' **Skills** list shows every skill and where it comes from,
 with a switch to turn each one on or off:
