@@ -1140,6 +1140,8 @@ struct SizeRangeAhead {
     dataset: Dataset,
     field: usize,
     range: Result<Option<(f64, f64)>, String>,
+    /// Keeps the rows scanned in Undo's memory budget while the read holds them (#4191).
+    _retained: crate::undo_memory::ReadRows,
 }
 
 /// Scans one numeric field once, checking Cancel and advancing progress every 1024 rows.
@@ -1179,9 +1181,10 @@ pub(crate) fn size_by_ahead(s: &Session, p: &Value) -> Option<super::reads::Read
         return None;
     }
     let dataset = layer.dataset.clone();
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
     Some(super::reads::ahead("Size by Field", format!("layer.sizeBy:{id}"), move || {
         let range = size_range(&dataset, field);
-        SizeRangeAhead { dataset, field, range }
+        SizeRangeAhead { dataset, field, range, _retained: retained }
     }))
 }
 
@@ -2220,8 +2223,28 @@ fn gdb_path(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Notice and error text for a File Geodatabase's raster datasets, which RustGIS doesn't read:
+/// one for them all, naming the first 12, or None when there are none. On phones
+/// (`runs_programs` false), it doesn't suggest running a program.
+#[cfg(not(target_arch = "wasm32"))]
+fn gdb_raster_notice(path: &str, names: &[String], runs_programs: bool) -> Option<String> {
+    let (first, more) = (names.first()?, names.len().saturating_sub(12));
+    let what = match names.len() {
+        1 => format!("{first} is a raster dataset"),
+        n => {
+            let listed = names.iter().take(12).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            format!("{n} raster datasets ({listed}{more}) weren't read")
+        }
+    };
+    let it = if names.len() == 1 { "it" } else { "them" };
+    let how = if runs_programs { ", e.g. with gdal_translate or ArcGIS Copy Raster" } else { "" };
+    Some(format!("{path}: {what}; RustGIS doesn't read File Geodatabase rasters yet (export {it} to GeoTIFF{how})"))
+}
+
 /// Adds a File Geodatabase's feature classes and tables (`"layer"` picks one), read without GDAL;
-/// through GDAL, when it is installed, if they can't be (compressed tables, raster fields).
+/// through GDAL, when it is installed, if they can't be (compressed tables, standalone raster
+/// fields). Raster datasets aren't read and aren't sent to GDAL's vector route.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let layer = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty());
@@ -2232,18 +2255,21 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         }
         Err(e) => return Err(format!("{path}: {e}")),
     };
-    let reads = read
+    let reads: Vec<_> = read
         .layers
         .into_iter()
         .map(|(dataset, report)| rustgis_data::io::LayerRead { dataset, report, styles: Vec::new(), group: None })
         .collect();
-    // The tables read, then those it couldn't read (compressed, raster fields), through GDAL when it
-    // is installed; else, or if GDAL can't either, said. The second go on whether the first added.
+    // The tables read, then those it couldn't read (compressed, standalone raster fields), through
+    // GDAL when it is installed; else, or if GDAL can't either, said. Raster datasets are never
+    // sent to GDAL (which only reads vector layers here) and are said with a GeoTIFF export hint.
     let mut results: Vec<Value> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    match add_reads(s, p, path, reads, Vec::new(), None) {
-        Ok(r) => results.push(r),
-        Err(e) => failed.push(e),
+    if !reads.is_empty() {
+        match add_reads(s, p, path, reads, Vec::new(), None) {
+            Ok(r) => results.push(r),
+            Err(e) => failed.push(e),
+        }
     }
     let gdal = rustgis_data::source::gdal::available();
     for (table, why) in read.unread {
@@ -2254,23 +2280,25 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         }
         match gdal.then(|| add_gdal(s, &q, path)) {
             Some(Ok(r)) => results.push(r),
-            Some(Err(g)) => s.notify(format!("{path}: {table} not read: {why}; through GDAL: {g}"), true),
-            None if rustgis_data::RUNS_PROGRAMS => {
-                s.notify(format!("{path}: {table} not read: {why} (GDAL, when installed, reads it)"), true)
-            }
+            Some(Err(g)) => failed.push(format!("{path}: {table} not read: {why}; through GDAL: {g}")),
+            None if rustgis_data::RUNS_PROGRAMS => failed.push(format!("{path}: {table} not read: {why} (GDAL, when installed, reads it)")),
             // Installing GDAL is no help where no program runs (a phone, #1902).
-            None => s.notify(
-                format!("{path}: {table} not read: {why} (GDAL reads it, a program {} can't run)", rustgis_data::no_programs_here()),
-                true,
-            ),
+            None => failed
+                .push(format!("{path}: {table} not read: {why} (GDAL reads it, a program {} can't run)", rustgis_data::no_programs_here())),
         }
     }
+    let rasters = gdb_raster_notice(path, &read.rasters, rustgis_data::RUNS_PROGRAMS);
     if results.is_empty() {
+        failed.extend(rasters);
         return Err(if failed.is_empty() { format!("{path}: nothing could be added") } else { failed.join("; ") });
     }
-    // Something was added (through GDAL): the layers read natively that couldn't be are still said.
+    // Something was added: the layers read natively that couldn't be and unread tables are still
+    // said, and the raster datasets left out as a loss, in one notice.
     for e in failed {
         s.notify(e, true);
+    }
+    if let Some(text) = rasters {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
     // One result, as adding a single file gives it: every layer, the first, and the features.
     let layers: Vec<Value> = results.iter().filter_map(|r| r.get("layers").and_then(Value::as_array)).flatten().cloned().collect();
@@ -4784,10 +4812,18 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(not(target_arch = "wasm32"))]
 type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>), String>;
 
-/// The key of `layer.addDatabase`'s read made ahead.
+/// The key of `layer.addDatabase`'s read made ahead. It holds the address with its secrets left
+/// out, and a hash of the address as given, so it needn't hold a password as text, and two
+/// addresses that redact alike still get keys of their own. The hash is salted once per run, so
+/// a key seen anywhere can't be checked against guesses at the password.
 #[cfg(not(target_arch = "wasm32"))]
 fn database_key(p: &Value) -> String {
-    format!("database:{}", json!([ps(p, "database"), ps(p, "layer"), ps(p, "crs")]))
+    use std::hash::BuildHasher;
+    static SALT: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let address = ps(p, "database");
+    let keyed = SALT.get_or_init(std::collections::hash_map::RandomState::new).hash_one(address);
+    let shown = address.map(crate::sources::redact);
+    format!("database:{}:{keyed:016x}", json!([shown, ps(p, "layer"), ps(p, "crs")]))
 }
 
 /// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
@@ -10489,6 +10525,9 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     // On a layer read in place, classes worked out from the features of the view read so far
     // (#2497), and what becomes of the values elsewhere in the layer.
     let mut from_view: Option<&str> = None;
+    // Graduated Colors classed by manual bounds, given or kept: they make the classes, so a number
+    // of classes asked for that they don't make is said, as Classify says it of a raster.
+    let mut manual_bounds = false;
     // The file's largest value, when it closes Manual classes.
     let mut closed_at = None;
     let mut r = match kind.as_str() {
@@ -10538,7 +10577,9 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 _ => None,
             };
-            match (method, typed.or(kept)) {
+            let bounds = typed.or(kept);
+            manual_bounds = method == ClassMethod::Manual && bounds.is_some();
+            match (method, bounds) {
                 // A layer read in place holds only the features of the last view read, so its
                 // range is unknown: the classes take every value up to the first bound and past
                 // the last.
@@ -10642,7 +10683,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     notify_dropped(s, dropped);
     if !unread.is_empty() {
         s.warn(format!(
-            "layer.symbology ignores {}: they set Proportional Symbols' sizes (layer.sizeBy sizes other symbologies' markers)",
+            "layer.symbology ignores {}: they set Proportional Symbols' sizes and the values they stand for (layer.sizeBy sizes other symbologies' markers)",
             rustgis_analysis::quoted_keys(unread)
         ));
     }
@@ -10656,6 +10697,16 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
             ),
             false,
         );
+    }
+    if manual_bounds
+        && let Some(asked) = f(p, "classes")
+        && let Some(made) = s.map().layer(id).and_then(|l| match &l.renderer {
+            Renderer::Graduated { breaks, .. } => Some(breaks.len()),
+            _ => None,
+        })
+        && asked != made as f64
+    {
+        s.notify(format!("{name}: classes ignored, the manual breaks make {made} classes"), false);
     }
     if let Some((n, then)) = from_view {
         s.notify(
@@ -11006,6 +11057,18 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    /// A read made ahead is keyed without the address's password, and still by its address.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_database_reads_key_holds_no_password() {
+        let key = |d: &str| super::database_key(&json!({"database": d, "layer": "roads"}));
+        let one = key("postgresql://user:hunter2secret@db.example/gis");
+        assert!(!one.contains("hunter2secret"), "{one}");
+        assert!(one.contains("db.example"), "{one}");
+        assert_eq!(one, key("postgresql://user:hunter2secret@db.example/gis"));
+        assert_ne!(one, key("postgresql://user:another@db.example/gis"));
+    }
 
     /// A native raster's files are it and the files of its base name beside it, each once, in any
     /// case; a folder past the limit leaves them unlisted, so the call asks (#3985).
@@ -11749,5 +11812,271 @@ mod geodatabase_tests {
         let tables = ["t".to_string()];
         assert!(super::asks_link(path) && super::link_choice(path, &tables).is_none(), "{:?}", super::link_choice(path, &tables));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a minimal File Geodatabase folder (version 3 tables) for engine tests without GDAL.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_test_gdb(dir: &std::path::Path, entries: &[(&str, TestGdbTable)]) -> std::io::Result<()> {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let varuint = |mut v: u64| -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(b);
+                    return out;
+                }
+                out.push(b | 0x80);
+            }
+        };
+        let push_name = |f: &mut Vec<u8>, n: &str| {
+            f.push(n.encode_utf16().count() as u8);
+            f.extend(utf16(n));
+            f.push(0);
+        };
+        let finish_table = |layer_flags: u32, fields_count: i16, field_bytes: &[u8], rows: &[Vec<u8>]| -> (Vec<u8>, Vec<u8>) {
+            let mut f = Vec::new();
+            f.extend(4i32.to_le_bytes());
+            f.extend((layer_flags | 0x100).to_le_bytes());
+            f.extend(fields_count.to_le_bytes());
+            f.extend(field_bytes);
+            let mut t = vec![0u8; 40];
+            t.extend((f.len() as i32).to_le_bytes());
+            t.extend(&f);
+            let mut offsets = Vec::new();
+            for row in rows {
+                offsets.push(t.len() as u32);
+                t.extend((row.len() as i32).to_le_bytes());
+                t.extend(row);
+            }
+            let size = t.len() as i64;
+            t[0..4].copy_from_slice(&3i32.to_le_bytes());
+            t[4..8].copy_from_slice(&(rows.len() as i32).to_le_bytes());
+            t[12..16].copy_from_slice(&5i32.to_le_bytes());
+            t[24..32].copy_from_slice(&size.to_le_bytes());
+            t[32..40].copy_from_slice(&40i64.to_le_bytes());
+            let mut x = Vec::new();
+            for v in [3i32, 1, rows.len() as i32, 4] {
+                x.extend(v.to_le_bytes());
+            }
+            for i in 0..1024 {
+                x.extend(offsets.get(i).copied().unwrap_or(0).to_le_bytes());
+            }
+            x.extend([0u8; 16]);
+            (t, x)
+        };
+        let build = |kind: &TestGdbTable| -> (Vec<u8>, Vec<u8>) {
+            let mut f = Vec::new();
+            push_name(&mut f, "OBJECTID");
+            f.extend([6, 4, 2]);
+            match kind {
+                TestGdbTable::RasterField => {
+                    push_name(&mut f, "RASTER");
+                    f.push(9);
+                    finish_table(0, 2, &f, &[])
+                }
+                TestGdbTable::Blob(col) => {
+                    push_name(&mut f, col);
+                    f.extend([8, 0, 5]);
+                    let mut row = vec![0u8]; // 1 nullable field, not null
+                    row.extend(varuint(3));
+                    row.extend([1u8, 2, 3]);
+                    finish_table(0, 2, &f, &[row])
+                }
+                TestGdbTable::Text(col, val) => {
+                    push_name(&mut f, col);
+                    f.push(4);
+                    f.extend(255i32.to_le_bytes());
+                    f.extend([5, 0]);
+                    let mut row = vec![0u8];
+                    row.extend(varuint(val.len() as u64));
+                    row.extend(val.as_bytes());
+                    finish_table(0, 2, &f, &[row])
+                }
+                TestGdbTable::Point(lon, lat) => {
+                    const WKT: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+                    push_name(&mut f, "SHAPE");
+                    f.extend([7, 0, 7]);
+                    let w = utf16(WKT);
+                    f.extend((w.len() as i16).to_le_bytes());
+                    f.extend(w);
+                    f.push(1);
+                    for v in [0.0f64, 0.0, 1000.0, 0.001, 0.0, 0.0, 100.0, 100.0] {
+                        f.extend(v.to_le_bytes());
+                    }
+                    f.push(0);
+                    f.extend(1u32.to_le_bytes());
+                    f.extend(10.0f64.to_le_bytes());
+                    push_name(&mut f, "name");
+                    f.push(4);
+                    f.extend(255i32.to_le_bytes());
+                    f.extend([5, 0]);
+                    // Point blob: type 1, vx = lon * 1000 + 1, vy = lat * 1000 + 1.
+                    let mut geom = varuint(1);
+                    geom.extend(varuint((*lon * 1000.0).round() as u64 + 1));
+                    geom.extend(varuint((*lat * 1000.0).round() as u64 + 1));
+                    let mut row = vec![0u8]; // 2 nullable fields, neither null
+                    row.extend(varuint(geom.len() as u64));
+                    row.extend(geom);
+                    row.extend(varuint(4));
+                    row.extend(b"Main");
+                    finish_table(1, 3, &f, &[row])
+                }
+            }
+        };
+        // Catalog table: OBJECTID, Name, FileFormat.
+        let mut cat_fields = Vec::new();
+        push_name(&mut cat_fields, "OBJECTID");
+        cat_fields.extend([6, 4, 2]);
+        push_name(&mut cat_fields, "Name");
+        cat_fields.push(4);
+        cat_fields.extend(255i32.to_le_bytes());
+        cat_fields.extend([5, 0]);
+        push_name(&mut cat_fields, "FileFormat");
+        cat_fields.extend([1, 4, 5, 0]);
+        let cat_rows: Vec<Vec<u8>> = std::iter::once("GDB_SystemCatalog")
+            .chain(entries.iter().map(|(n, _)| *n))
+            .map(|n| {
+                let mut row = vec![0u8];
+                row.extend(varuint(n.len() as u64));
+                row.extend(n.as_bytes());
+                row.extend(0i32.to_le_bytes());
+                row
+            })
+            .collect();
+        let (ct, cx) = finish_table(0, 3, &cat_fields, &cat_rows);
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("a00000001.gdbtable"), ct)?;
+        std::fs::write(dir.join("a00000001.gdbtablx"), cx)?;
+        for (i, (_, kind)) in entries.iter().enumerate() {
+            let (t, x) = build(kind);
+            std::fs::write(dir.join(format!("a{:08x}.gdbtable", i + 2)), t)?;
+            std::fs::write(dir.join(format!("a{:08x}.gdbtablx", i + 2)), x)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    enum TestGdbTable {
+        RasterField,
+        Blob(&'static str),
+        Text(&'static str, &'static str),
+        Point(f64, f64),
+    }
+
+    /// A raster-only File Geodatabase fails `layer.addData` with the raster notice (never calling
+    /// GDAL nor adding `fras_*` tables), and `info.fileLayers` lists only the raster name (#4251).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filegdb_raster_only_fails_with_raster_message_and_hides_fras_tables() {
+        use crate::Session;
+        use serde_json::json;
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-only-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let gdb = dir.0.join("int8.gdb");
+        write_test_gdb(
+            &gdb,
+            &[
+                ("int8", TestGdbTable::RasterField),
+                ("fras_ras_int8", TestGdbTable::Blob("storage_def")),
+                ("fras_aux_int8", TestGdbTable::Blob("object")),
+                ("fras_blk_int8", TestGdbTable::Blob("block_data")),
+                ("fras_bnd_int8", TestGdbTable::Text("band_id", "1")),
+            ],
+        )
+        .unwrap();
+        let path = gdb.display().to_string();
+        let mut s = Session::new(crate::Project::default());
+        let listed = s.run("info.fileLayers", &json!({"path": path})).unwrap();
+        assert_eq!(listed["count"], json!(1), "{listed}");
+        assert_eq!(listed["layers"], json!(["int8"]), "{listed}");
+
+        let err = s.run("layer.addData", &json!({"path": path})).unwrap_err();
+        let expected = super::gdb_raster_notice(&path, &["int8".into()], rustgis_data::RUNS_PROGRAMS).unwrap();
+        assert_eq!(err, expected);
+        assert!(!err.contains("through GDAL") && !err.contains("GDAL 3.8") && !err.contains("a field this reader doesn't know"), "{err}");
+        assert!(s.map().layers.is_empty() && s.project.tables.is_empty());
+
+        // Phone wording omits program suggestions.
+        let phone = super::gdb_raster_notice("int8.gdb", &["int8".into()], false).unwrap();
+        assert_eq!(phone, "int8.gdb: int8 is a raster dataset; RustGIS doesn't read File Geodatabase rasters yet (export it to GeoTIFF)");
+        assert!(!phone.contains("gdal_translate") && !phone.contains("ArcGIS"));
+        // Several are said in one notice, naming the first 12.
+        let names: Vec<String> = (0..14).map(|i| format!("r{i}")).collect();
+        let several = super::gdb_raster_notice("x.gdb", &names, false).unwrap();
+        assert_eq!(
+            several,
+            "x.gdb: 14 raster datasets (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11 and 2 more) weren't read; RustGIS doesn't read File Geodatabase rasters yet (export them to GeoTIFF)"
+        );
+        assert!(super::gdb_raster_notice("x.gdb", &[], true).is_none());
+    }
+
+    /// A File Geodatabase holding both a feature class and a raster dataset adds the feature class
+    /// (and any ordinary `fras_` user table), skips the raster's `fras_*` storage tables, and
+    /// notifies the raster message once without calling GDAL (#4251).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filegdb_mixed_adds_feature_class_and_notifies_raster_once() {
+        use crate::Session;
+        use serde_json::json;
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-raster-mixed-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let gdb = dir.0.join("tsunami.gdb");
+        write_test_gdb(
+            &gdb,
+            &[
+                ("roads", TestGdbTable::Point(8.5, 47.4)),
+                ("int8", TestGdbTable::RasterField),
+                ("fras_ras_int8", TestGdbTable::Blob("storage_def")),
+                ("fras_aux_int8", TestGdbTable::Blob("object")),
+                ("fras_blk_int8", TestGdbTable::Blob("block_data")),
+                ("fras_bnd_int8", TestGdbTable::Text("band_id", "1")),
+                ("fras_notes", TestGdbTable::Text("note", "keep")),
+            ],
+        )
+        .unwrap();
+        let path = gdb.display().to_string();
+        let mut s = Session::new(crate::Project::default());
+        let listed = s.run("info.fileLayers", &json!({"path": path})).unwrap();
+        assert_eq!(listed["count"], json!(3), "{listed}");
+        assert_eq!(listed["layers"], json!(["roads", "int8", "fras_notes"]), "{listed}");
+
+        let mark = s.notice_mark();
+        let out = s.run("layer.addData", &json!({"path": path})).unwrap();
+        assert_eq!(out["features"], json!(1), "{out}");
+        assert_eq!(s.map().layers.len(), 1);
+        assert_eq!(s.map().layers[0].name, "roads");
+        let table_names: Vec<&str> = s.project.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(table_names, ["fras_notes"]);
+        // The raster dataset left out is a loss, with its code.
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.as_str(), n.loss())).collect();
+        let expected = super::gdb_raster_notice(&path, &["int8".into()], rustgis_data::RUNS_PROGRAMS).unwrap();
+        assert_eq!(notices, [(expected.as_str(), Some(rustgis_data::loss::LossCode::DroppedFeature))]);
+
+        // Picking the raster dataset or one of its `fras_*` tables fails with the raster message.
+        for picked in ["int8", "fras_ras_int8"] {
+            let err = s.run("layer.addData", &json!({"path": path, "layer": picked})).unwrap_err();
+            assert_eq!(err, expected, "{picked}");
+        }
+
+        // Picking the feature class alone succeeds with no raster notice.
+        let mut s2 = Session::new(crate::Project::default());
+        let mark = s2.notice_mark();
+        s2.run("layer.addData", &json!({"path": path, "layer": "roads"})).unwrap();
+        assert_eq!(s2.map().layers.len(), 1);
+        assert!(s2.notices_since(mark).is_empty(), "{:?}", s2.notices_since(mark));
     }
 }

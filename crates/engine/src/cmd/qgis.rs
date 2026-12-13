@@ -1755,6 +1755,8 @@ struct Series {
     /// left out.
     unlayered: usize,
     in_place: usize,
+    /// Whose coverage layer's source failed to read: left out.
+    unread: usize,
     empty: usize,
     /// Pages named by what isn't a field of the layer: by their numbers.
     names: usize,
@@ -1779,6 +1781,7 @@ impl Series {
         let skipped = [
             (self.unlayered, "atlases whose coverage layer didn't come in as a feature layer"),
             (self.in_place, "atlases whose coverage layer is read in place, which a map series can't step through"),
+            (self.unread, "atlases whose coverage layer couldn't be read in full"),
             (self.empty, "atlases whose coverage layer has no features"),
         ];
         for (n, what) in skipped {
@@ -1832,8 +1835,12 @@ fn land_series(
         left(series, layout);
         return false;
     };
-    if rustgis_map::layout::require_series_index(shown).is_err() {
-        series.in_place += once;
+    if let Err(incomplete) = rustgis_map::layout::require_series_index(shown) {
+        if incomplete.source_error.is_some() {
+            series.unread += once;
+        } else {
+            series.in_place += once;
+        }
         left(series, layout);
         return false;
     }
@@ -3643,8 +3650,6 @@ mod tests {
         );
     }
 
-    /// A layout picture read is held by its element, not kept again for the import: each use
-    /// reads and counts its own; a failure is kept, not read again.
     #[test]
     fn a_numbered_layout_name_stays_within_a_name() {
         // A page's number too long to keep: the name numbered as any, within a name's characters.
@@ -3656,6 +3661,8 @@ mod tests {
         assert_eq!((named.as_str(), cut), ("Plan (page 2) 2", false));
     }
 
+    /// A layout picture read is held by its element, not kept again for the import: each use
+    /// reads and counts its own; a failure is kept, not read again.
     #[test]
     fn layout_pictures_keep_no_second_copy() {
         let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png");

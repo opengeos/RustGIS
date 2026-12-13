@@ -1458,8 +1458,6 @@ fn share_widths(natural: &[f32], room: f32) -> Vec<f32> {
     widths
 }
 
-/// The TeX between `$…$` with its symbol commands as characters (`\rightarrow 3` → `→ 3`), or
-/// None when there is no command or one this doesn't know, so `$5 and $10` stays as written.
 /// A `$…$` span of known TeX symbols at the start of `s`: its characters and the text after it.
 /// As in Pandoc: no space just inside either `$`, no digit just after the closing one, so
 /// `$5 \times 3 and $10` is money, not TeX.
@@ -1473,6 +1471,8 @@ fn tex_span(s: &str) -> Option<(String, &str)> {
     Some((tex_symbols(tex)?, tail))
 }
 
+/// The TeX between `$…$` with its symbol commands as characters (`\rightarrow 3` → `→ 3`), or
+/// None when there is no command or one this doesn't know, so `$5 and $10` stays as written.
 fn tex_symbols(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut any = false;
@@ -1717,12 +1717,13 @@ fn markdown_escape(s: &str) -> Option<(&str, &str)> {
 }
 
 fn has_strike_end(mut s: &str) -> bool {
-    let length = s.len();
+    let start_len = s.len();
     // Skips what the line takes whole (escapes, code, links, tags), as `inline` does.
     while let Some(i) = s.find(['~', '\\', '`', '[', '!', '<', '$']) {
         let Some(mark) = s.get(i..) else { break };
         if mark.starts_with("~~") {
-            return mark.len() < length;
+            // A `~~` at the very start is an empty strike (`~~~~`), not a close.
+            return mark.len() < start_len;
         }
         s = if let Some((_, tail)) = markdown_escape(mark) {
             tail
@@ -1760,8 +1761,9 @@ fn unescape_label(mut label: &str) -> std::borrow::Cow<'_, str> {
     text.into()
 }
 
-/// Flat links and images with bare, whitespace-free destinations. Parentheses within a destination
-/// may be balanced, as in a page name with a disambiguator.
+/// Flat links and images: a destination without whitespace, a `<…>` destination, or a quoted title
+/// after one. Parentheses within a destination may be balanced, as in a page name with a
+/// disambiguator.
 fn markdown_address(s: &str) -> Option<(bool, &str, &str, &str)> {
     let (image, s) = match s.strip_prefix('!') {
         Some(tail) => (true, tail),
@@ -2366,6 +2368,8 @@ pub(crate) mod tests {
         // room for it.
         h.get_by_label("AI provider").click();
         h.run_steps(4);
+        assert!(h.state().assistant.provider_closed);
+        assert!(h.query_by_label("Provider").is_none());
         h.get_by_label("Show the tokens each message uses").click();
         h.run_steps(4);
         assert!(h.query_by_label("Tokens for this message: 1 234 in, 5 out").is_none());
@@ -2570,6 +2574,37 @@ pub(crate) mod tests {
         assert!(!prefs.lock().unwrap().iter().any(|(k, v)| k == "assistant_pause_custom" && v != "by-cost:5"), "kept as it was");
         assistant::save_config(&mut app, &Config { pause: provider::Pause::Never, ..metered }, &ctx);
         assert!(prefs.lock().unwrap().contains(&("assistant_pause_custom".into(), "off".into())), "another choice is saved");
+    }
+
+    /// A saved pause this version doesn't read is said once as the Assistant starts; one it reads
+    /// says nothing.
+    #[test]
+    fn an_unread_saved_pause_is_said() {
+        use std::sync::{Arc, Mutex};
+        let said = |pause: &str| {
+            let mut app = RustGisApp::with_sample();
+            let prefs = Arc::new(Mutex::new(vec![
+                (provider::PROVIDER_PREF.to_string(), "custom".to_string()),
+                ("assistant_pause_custom".to_string(), pause.to_string()),
+            ]));
+            let read = prefs.clone();
+            app.services.load_pref = Some(Box::new(move |k| read.lock().unwrap().iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())));
+            app.services.save_pref = Some(Box::new(|_, _| {}));
+            ensure_loaded(&mut app, &egui::Context::default());
+            app.session.notices.iter().filter(|n| n.text.contains("isn't one this version reads")).count()
+        };
+        assert_eq!(said("by-cost:5"), 1);
+        assert_eq!(said("20"), 0);
+        // Choosing a provider in the settings says it too, once a session.
+        let mut app = RustGisApp::with_sample();
+        app.services.load_pref = Some(Box::new(|k| (k == "assistant_pause_openai").then(|| "by-cost:5".to_string())));
+        app.services.save_pref = Some(Box::new(|_, _| {}));
+        let ctx = egui::Context::default();
+        let mut cfg = crate::assistant::load_config(&mut app, "anthropic", &ctx);
+        crate::assistant::choose_provider(&mut app, &mut cfg, "openai", &ctx);
+        crate::assistant::choose_provider(&mut app, &mut cfg, "anthropic", &ctx);
+        crate::assistant::choose_provider(&mut app, &mut cfg, "openai", &ctx);
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("isn't one this version reads")).count(), 1);
     }
 
     /// A pause chosen in so many words stays chosen while the settings are drawn, even when it is
