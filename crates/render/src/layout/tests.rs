@@ -22,6 +22,7 @@ mod multi_grid;
 mod scale_bar_labels;
 mod statistic_passes;
 mod text_halo;
+mod text_hatch;
 mod text_outline;
 
 thread_local! {
