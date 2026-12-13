@@ -852,8 +852,9 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     let default = &mut l.labels.default;
     if l.dataset.field_index(&default.field).is_none() {
         let named = std::mem::replace(&mut default.field, field);
-        // A style that named no field, or labels by an expression that reads, shows the same text.
-        if !named.is_empty() && !rustgis_map::symbology::labels_by_text(default, &l.dataset) && named != default.field {
+        // A class labelling by an expression that reads shows the same text, so it isn't named; one
+        // that named no field labels the layer's now, and is.
+        if !rustgis_map::symbology::labels_by_text(default, &l.dataset) && named != default.field {
             put.repointed.push((default.name.clone(), named, default.field.clone()));
         }
     }

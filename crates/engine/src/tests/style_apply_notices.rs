@@ -148,6 +148,8 @@ fn a_style_moving_many_label_classes_says_them_in_a_bounded_notice() {
     s.run("style.new", &json!({"layer": "Countries", "name": "own"})).unwrap();
     let mut style = s.project.styles[0].clone();
     style.name = "many".into();
+    // Default named no field: it labels the layer's own now.
+    style.labels.default.field = String::new();
     let mut blank = style.labels.default.clone();
     (blank.name, blank.field) = ("Blank".into(), String::new());
     style.labels.classes = vec![blank];
@@ -162,7 +164,8 @@ fn a_style_moving_many_label_classes_says_them_in_a_bounded_notice() {
     let notes = coded(&s, mark, LossCode::ChangedLabelField);
     assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
     let note = &notes[0];
-    assert!(note.starts_with("61 label class(es)") && note.ends_with("; and 57 more"), "{note}");
+    assert!(note.starts_with("62 label class(es)") && note.ends_with("; and 58 more"), "{note}");
     assert!(note.contains("Blank labels '") && note.contains("in place of no field"), "{note}");
+    assert!(note.starts_with("62 label class(es) in style many name a field the layer doesn't have, or none: Default labels '"), "{note}");
     assert!(note.len() < 4096, "{}", note.len());
 }
