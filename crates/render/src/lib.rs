@@ -5026,21 +5026,23 @@ fn footprint_middle(g: &Geometry) -> Option<Coord> {
 fn widest_inside_on_row(polys: &[Vec<Vec<Coord>>], m: Coord) -> Option<Coord> {
     // Where each edge crosses the row, counting an edge's lower end and not its upper one, so a
     // vertex on the row is crossed once by the two edges that meet there, or not at all.
-    let mut xs: Vec<f64> = Vec::new();
-    for ring in polys.iter().flatten() {
-        let pts: Vec<Coord> = ring.iter().copied().filter(|c| c.is_finite()).collect();
-        for (a, b) in pts.iter().zip(pts.iter().cycle().skip(1)) {
-            if (a.y > m.y) != (b.y > m.y) {
-                xs.push(a.x + (m.y - a.y) / (b.y - a.y) * (b.x - a.x));
-            }
-        }
-    }
-    xs.retain(|x| x.is_finite());
-    xs.sort_by(f64::total_cmp);
-    // Even-odd: `m` is inside when an odd number of crossings lie left of it.
-    if xs.iter().filter(|x| **x < m.x).count() % 2 == 1 {
+    let crossings = || {
+        polys.iter().flatten().flat_map(move |ring| {
+            let pts = || ring.iter().copied().filter(|c| c.is_finite());
+            pts()
+                .zip(pts().cycle().skip(1))
+                .filter(move |(a, b)| (a.y > m.y) != (b.y > m.y))
+                .map(move |(a, b)| a.x + (m.y - a.y) / (b.y - a.y) * (b.x - a.x))
+                .filter(|x| x.is_finite())
+        })
+    };
+    // Even-odd: `m` is inside when an odd number of crossings lie left of it. Asked first, without
+    // holding the crossings, as most footprints (convex ones) are left as they are.
+    if crossings().filter(|x| *x < m.x).count() % 2 == 1 {
         return None;
     }
+    let mut xs: Vec<f64> = crossings().collect();
+    xs.sort_by(f64::total_cmp);
     let mut widest: Option<(f64, f64)> = None;
     for [l, r] in xs.as_chunks::<2>().0 {
         if widest.is_none_or(|(wl, wr)| r - l > wr - wl) {
@@ -5796,7 +5798,7 @@ fn render_frame(
 ) -> Option<RenderOutput> {
     // Only a frame that may keep a linked source's projection can be asked to draw again
     // (`may_keep_projection` in `render_frame_attempt`), so only it needs the checkpoint.
-    let may_keep_projection = matches!(labels_to, Labels::Own | Labels::Turned(_));
+    let may_retry = matches!(labels_to, Labels::Own | Labels::Turned(_));
     // Lend the label destination to the first attempt so the retry can use it too.
     let attempt_labels = match &mut labels_to {
         Labels::Own => Labels::Own,
@@ -5804,7 +5806,7 @@ fn render_frame(
         Labels::Tilted(view, out) => Labels::Tilted(view, out),
         Labels::Shared => Labels::Shared,
     };
-    let checkpoint = (may_keep_projection && map.layers.iter().any(|layer| layer.source.is_some())).then(FrameCheckpoint::capture);
+    let checkpoint = (may_retry && map.layers.iter().any(|layer| layer.source.is_some())).then(FrameCheckpoint::capture);
     let mut reuse = if checkpoint.is_some() { LinkedProjectionReuse::Allow } else { LinkedProjectionReuse::Fresh };
     let frame = render_frame_attempt(map, view, full_res_rasters, backend, attempt_labels, record, failed_source, env, &mut reuse);
     if reuse == LinkedProjectionReuse::Retry
