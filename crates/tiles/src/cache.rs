@@ -631,6 +631,38 @@ pub fn held_to_public<T>(held: bool, f: impl FnOnce() -> T) -> T {
     with_optional_still(Some(still), f)
 }
 
+/// The longest one read of a data cube summary in the browser may take, from when it is sent to
+/// the last byte of its answer (#3883). Summaries take one turn in the browser, so a read that
+/// comes in slowly but steadily, which the stall guard never gives up, would otherwise hold every
+/// other summary back until its size cap (a search document's [`MAX_DOWNLOAD`], 256 MB: over an
+/// hour at 64 KB/s). Five minutes is ample for what a summary reads: a window is at most a few
+/// megabytes, and a search page a few, where 256 MB would need about 0.9 MB/s throughout.
+pub const SUMMARY_READ_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Runs `f` with every request made in it held to [`SUMMARY_READ_LIMIT`], where the fetcher keeps
+/// a limit (the browser's): the limit is part of the request context
+/// ([`rustgis_data::source::remote::time_limited_still`]), so the reads asked for from answers
+/// that carry the context on are held too.
+pub fn with_summary_read_limit<T>(f: impl FnOnce() -> T) -> T {
+    let still = rustgis_data::source::remote::time_limited_still(Arc::new(|| true));
+    with_optional_still(Some(still), f)
+}
+
+/// The overall time limit a request made in `still` is held to ([`with_summary_read_limit`]).
+pub fn read_time_limit(still: &Option<Still>) -> Option<Duration> {
+    rustgis_data::source::remote::is_time_limited(still).then_some(SUMMARY_READ_LIMIT)
+}
+
+/// Why a read past its overall time `limit` ([`read_time_limit`]) failed, saying the limit: the
+/// fetcher names the file in front ([`rustgis_data::diagnostics::message_with_address`]).
+pub fn past_read_limit(limit: Duration) -> String {
+    let secs = limit.as_secs();
+    let limit = if secs >= 60 && secs % 60 == 0 { format!("{} minutes", secs / 60) } else { format!("{secs} seconds") };
+    format!(
+        "not read in full within {limit}, the most one read of a data cube summary may take in the browser; the server answers too slowly from here: try again later, or use the desktop app"
+    )
+}
+
 /// Runs `f` with every request made in it never signed with the session's implicit S3
 /// connections when `unsigned` (a command run in a scope that may not use reserved authority: an
 /// Assistant or agent without it, a plugin, an imported item). The mark is part of the request

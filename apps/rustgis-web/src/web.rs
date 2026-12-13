@@ -794,8 +794,10 @@ async fn fetch_reached(
                     (None, None) => None,
                 };
                 let init = web_sys::RequestInit::new();
-                // A tile, document or picture that stalls is given up (see `STALL_MS`).
-                let abort = if gives_up { web_sys::AbortController::new().ok() } else { None };
+                // A tile, document or picture that stalls is given up (see `STALL_MS`), and so is a
+                // read held to an overall time limit (a data cube summary's) past it.
+                let limited = cache::read_time_limit(&still).is_some();
+                let abort = if gives_up || limited { web_sys::AbortController::new().ok() } else { None };
                 if let Some(a) = &abort {
                     init.set_signal(Some(&a.signal()));
                 }
@@ -843,14 +845,21 @@ async fn fetch_reached(
         // Harmony makes its file before it answers: its answer is waited for longer.
         let answer_ms = if earthdata::answers_pages(&url) { HARMONY_ANSWER_MS } else { STALL_MS };
         let stalled = |ms: i32| format!("{STALLED} {} seconds", ms / 1000);
+        // A data cube summary's read (#3883) is held to an overall time limit from when it is
+        // sent: its answer and its whole body come in by then, or it fails, naming the file and
+        // the limit, and nothing of it is kept.
+        let limit = cache::read_time_limit(&still);
+        let deadline = limit.map(|limit| web_time::Instant::now() + limit);
+        let past_limit = || limit.map_or_else(String::new, |limit| message_with_address(&url, &cache::past_read_limit(limit)));
         let result = async {
             // A refused fetch is an opaque TypeError ("Failed to fetch") by design. Keep its message
             // only on requests without a login: even a browser's error may repeat credentials.
-            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref(), answer_ms)
+            let (wait, limited) = body::step_ms(answer_ms, deadline, web_time::Instant::now()).unwrap_or((1, true));
+            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref(), wait)
                 .await
                 .ok_or_else(|| {
                     diagnostics.timed_out();
-                    stalled(answer_ms)
+                    if limited { past_limit() } else { stalled(answer_ms) }
                 })?
                 .map_err(|e| {
                     // A NASA file server that refuses every web page: where to read it instead.
@@ -907,13 +916,17 @@ async fn fetch_reached(
                 }
                 return Err(why);
             }
-            let bytes = body::read(&resp, max, range, tail, abort.as_ref(), err).await.map_err(|error| match error {
+            let bytes = body::read(&resp, max, range, tail, abort.as_ref(), deadline, err).await.map_err(|error| match error {
                 body::Error::Range => message_with_address(&url, cache::NO_RANGES),
                 body::Error::TooLarge(limit) => format!("{LARGER_THAN} {limit} bytes"),
                 body::Error::HeaderTooLarge(len) => format!("{len} bytes is too large"),
                 body::Error::Stalled => {
                     diagnostics.timed_out();
                     stalled(STALL_MS)
+                }
+                body::Error::PastLimit => {
+                    diagnostics.timed_out();
+                    past_limit()
                 }
                 body::Error::Read(why) => why,
             })?;
