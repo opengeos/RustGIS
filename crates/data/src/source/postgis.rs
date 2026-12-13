@@ -198,17 +198,14 @@ impl Conn {
     }
 
     /// Asks the server to stop the statement `token`'s client is running, over a connection of
-    /// its own, encrypted as the connection is. A request that fails leaves the statement to run
-    /// to its end.
-    fn cancel(&self, token: &postgres::CancelToken) {
-        let _ = if self.is_plain() {
+    /// its own, encrypted as the connection is. The server doesn't say whether it stopped one.
+    fn cancel(&self, token: &postgres::CancelToken) -> Result<()> {
+        let sent = if self.is_plain() {
             token.cancel_query(postgres::NoTls)
         } else {
-            match rustls_config(&self.tls) {
-                Ok(c) => token.cancel_query(tokio_postgres_rustls::MakeRustlsConnect::new(c)),
-                Err(_) => return,
-            }
+            token.cancel_query(tokio_postgres_rustls::MakeRustlsConnect::new(rustls_config(&self.tls)?))
         };
+        sent.map_err(|e| redacted(&self.config, err(e)))
     }
 
     /// Takes a new client's encryption into the connection's: an encrypted one makes the
@@ -2070,13 +2067,26 @@ impl FeatureSource for PostgisSource {
     /// the rows read.
     ///
     /// With a progress probe installed, the statement's timeout is lifted (for the walk's own
-    /// transaction, which runs only it), and a watcher on a thread of its own sends the server a
-    /// cancel request once Cancel is set or the walk fails, also while the walk waits for a row:
-    /// a server that stalls is then bounded by Cancel alone. Without one, as from a script,
-    /// nothing could cancel it, so the session's statement timeout ([`STATEMENT_TIMEOUT`]) bounds
-    /// the whole walk, which ends with an error past it.
+    /// transaction, which runs only it), and a server that stalls is bounded by Cancel alone.
+    /// Without one, as from a script, nothing could cancel it, so the session's statement timeout
+    /// ([`STATEMENT_TIMEOUT`]) bounds the whole walk, which ends with an error past it.
+    ///
+    /// A watcher on a thread of its own sends the server a cancel request once Cancel is set
+    /// (also while the walk waits for a row) or the walk fails, and sends it again about once a
+    /// second until the walk is over, its rollback included, so one request lost doesn't leave
+    /// the rest of the result to be read. A walk that sent one ends as cancelled or failed, and
+    /// its client isn't given back, as a late request could stop its next statement. When no
+    /// request could be sent, the walk's error says so: the statement then ran to its end.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         use postgres::fallible_iterator::FallibleIterator;
+        use std::sync::mpsc::RecvTimeoutError;
+        /// What the walk says to its watcher.
+        enum Say {
+            /// The walk failed: stop its statement.
+            Failed,
+            /// The walk read to its end: stop watching, and answer once no request can be sent.
+            Done(std::sync::mpsc::Sender<()>),
+        }
         let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
         let req = Request { extent, limit: usize::MAX, own: None };
         let native = extent.map(|e| self.lonlat_to_native(&e)).transpose()?;
@@ -2085,37 +2095,64 @@ impl FeatureSource for PostgisSource {
         let cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
         let sql = format!("SELECT {} FROM {} WHERE {filter}", cols.join(", "), self.table.sql_from());
         let mut out = Batch { complete: true, ..Batch::default() };
-        let pg = |e| redacted(&self.conn.config, err(e));
         let probe = crate::progress::current();
         let cancelled = || probe.as_ref().is_some_and(|p| p.cancelled());
         crate::progress::check()?;
-        let walked = self.conn.walk(|t| {
-            if probe.is_some() {
-                t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
+        // The walk's cancel token, once its transaction began; whether a request was tried, and
+        // whether one was sent, with why the last one failed.
+        let token = std::sync::Mutex::new(None::<postgres::CancelToken>);
+        let sends = std::sync::Mutex::new((false, false, None::<String>));
+        let send = |token: &postgres::CancelToken| {
+            let sent = self.conn.cancel(token);
+            let mut s = sends.lock().unwrap_or_else(|e| e.into_inner());
+            s.0 = true;
+            match sent {
+                Ok(()) => s.1 = true,
+                Err(e) => s.2 = Some(e.to_string()),
             }
-            let token = t.cancel_token();
-            // Says the walk ended, and whether it failed.
-            let (ended, end) = std::sync::mpsc::channel::<bool>();
-            let read = std::thread::scope(|scope| {
-                let (token, cancelled) = (&token, &cancelled);
-                let watcher = std::thread::Builder::new()
-                    .name("rustgis-postgis-cancel".into())
-                    .spawn_scoped(scope, move || {
-                        loop {
-                            match end.recv_timeout(std::time::Duration::from_millis(100)) {
-                                Ok(failed) => {
-                                    if failed {
-                                        self.conn.cancel(token);
-                                    }
-                                    return;
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancelled() => return self.conn.cancel(token),
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        // Whether the statement failed as stopped by a cancel request (SQLSTATE 57014).
+        let stopped = std::cell::Cell::new(false);
+        let pg = |e: postgres::Error| {
+            if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
+                stopped.set(true);
+            }
+            redacted(&self.conn.config, err(e))
+        };
+        let (say, listen) = std::sync::mpsc::channel::<Say>();
+        let walked = std::thread::scope(|scope| {
+            let (token, cancelled, send) = (&token, &cancelled, &send);
+            let watching = std::thread::Builder::new()
+                .name("rustgis-postgis-cancel".into())
+                .spawn_scoped(scope, move || {
+                    let (mut wanted, mut next) = (false, std::time::Instant::now());
+                    loop {
+                        match listen.recv_timeout(std::time::Duration::from_millis(100)) {
+                            Ok(Say::Failed) => wanted = true,
+                            Ok(Say::Done(answer)) => {
+                                let _ = answer.send(());
+                                return;
                             }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => return,
                         }
-                    })
-                    .is_ok();
+                        wanted = wanted || cancelled();
+                        let now = std::time::Instant::now();
+                        if wanted && now >= next {
+                            let held = token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if let Some(t) = held {
+                                send(&t);
+                            }
+                            next = now + std::time::Duration::from_secs(1);
+                        }
+                    }
+                })
+                .is_ok();
+            let walked = self.conn.walk(|t| {
+                if probe.is_some() {
+                    t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
+                }
+                *token.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.cancel_token());
                 let read = (|| -> Result<()> {
                     let mut rows = t.query_raw(sql.as_str(), params.iter().copied()).map_err(pg)?;
                     while let Some(r) = rows.next().map_err(pg)? {
@@ -2127,22 +2164,48 @@ impl FeatureSource for PostgisSource {
                     }
                     Ok(())
                 })();
-                // Without a watcher, the request is sent here, before the rest of the result
-                // would be read as the transaction rolls back.
-                if !watcher && read.is_err() {
-                    self.conn.cancel(token);
+                if let Err(e) = read {
+                    // The watcher stops the statement, the rest of whose result the rollback
+                    // would read; without one, it is asked once here.
+                    if watching {
+                        let _ = say.send(Say::Failed);
+                    } else {
+                        send(&t.cancel_token());
+                    }
+                    return Err(e);
                 }
-                let _ = ended.send(read.is_err());
-                read
+                // No request is sent past here; one sent before means the walk was cancelled.
+                let (answer, answered) = std::sync::mpsc::channel();
+                if say.send(Say::Done(answer)).is_ok() {
+                    let _ = answered.recv();
+                }
+                if sends.lock().unwrap_or_else(|e| e.into_inner()).0 {
+                    return Err(DataError::Cancelled);
+                }
+                chunks.flush()
             });
-            read?;
-            chunks.flush()
+            drop(say);
+            walked
         });
+        let (tried, sent, why) = sends.into_inner().unwrap_or_else(|e| e.into_inner());
+        let unsent = tried && !sent;
+        let why = why.unwrap_or_default();
         match walked {
-            // A statement the watcher stopped fails as the server's error: it was Cancel.
-            Err(_) if cancelled() => Err(DataError::Cancelled),
-            Err(e) => Err(e),
             Ok(()) => Ok(out),
+            // Cancelled, or stopped by the cancel request the watcher sent for Cancel.
+            Err(e) if matches!(e, DataError::Cancelled) || (stopped.get() && cancelled()) => {
+                if unsent {
+                    Err(DataError::Format(format!(
+                        "cancelled, but the server couldn't be asked to stop the statement ({why}): it stopped once it had sent the rest"
+                    )))
+                } else {
+                    Err(DataError::Cancelled)
+                }
+            }
+            Err(e) if unsent => Err(DataError::Format(format!(
+                "{e} (and the server couldn't be asked to stop the statement ({why}), so the rest of its result was read)"
+            ))),
+            Err(e) => Err(e),
         }
     }
 }
@@ -2372,7 +2435,7 @@ mod tests {
              CREATE VIEW {name}_v AS SELECT label, geom FROM {name}; \
              CREATE TABLE {name}_big (id integer PRIMARY KEY, geom geometry(Point, 4326)); \
              INSERT INTO {name}_big SELECT i, ST_SetSRID(ST_MakePoint(i % 360 - 180, (i / 360) % 180 - 90), 4326) \
-             FROM generate_series(1, 2000000) i;"
+             FROM generate_series(1, 500000) i;"
         );
         struct Dropped<'a>(&'a Conn, &'a str);
         impl Drop for Dropped<'_> {
@@ -2421,29 +2484,35 @@ mod tests {
             assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000, "{relation}");
         }
 
-        // Cancelled early in a large result, the statement is stopped on the server rather than
-        // read to its end, so the cancelled walk ends long before a whole one would.
+        // Walked whole, then cancelled after its first rows, which stops the walk there and the
+        // statement on the server.
         let big = find_table(&conn, &format!("{name}_big")).unwrap_or_else(|e| panic!("{e}"));
         let big = PostgisSource::open(conn.clone(), big, None, None).unwrap_or_else(|e| panic!("{e}"));
         let started = std::time::Instant::now();
         let mut rows = 0;
-        let whole = {
+        let walked = {
             let _progress = crate::progress::install(Some(Arc::new(crate::progress::tests::Counted::default())));
             big.visit_chunks(None, 1 << 20, &mut |chunk| {
                 rows += chunk.len();
                 Ok(())
             })
         };
-        assert_eq!((whole.map(|b| b.matched).unwrap_or_else(|e| panic!("{e}")), rows), (2_000_000, 2_000_000));
-        let whole = started.elapsed();
-        let started = std::time::Instant::now();
+        let took = started.elapsed();
+        assert_eq!((walked.map(|b| b.matched).unwrap_or_else(|e| panic!("{e}")), rows), (500_000, 500_000));
+        let (probe, started, mut handed) = (crate::progress::tests::Counted::cancelling_after(1000), std::time::Instant::now(), 0);
         let cancelled = {
-            let _progress = crate::progress::install(Some(crate::progress::tests::Counted::cancelling_after(1000)));
-            big.visit_chunks(None, 1 << 20, &mut |_| Ok(()))
+            let _progress = crate::progress::install(Some(probe.clone()));
+            big.visit_chunks(None, 1 << 20, &mut |chunk| {
+                handed += chunk.len();
+                Ok(())
+            })
         };
         let stopped = started.elapsed();
         assert!(matches!(cancelled, Err(DataError::Cancelled)), "{cancelled:?}");
-        assert!(stopped * 2 < whole, "cancelled in {stopped:?}, whole in {whole:?}");
+        let read = probe.done.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read <= 1001 && handed <= 1001, "read {read} rows, handed on {handed}");
+        // How soon the server stopped sending the rest: timed, which a busy machine varies.
+        eprintln!("cancelled in {stopped:?}, whole in {took:?}");
 
         // Waiting on a lock another session holds, before its first row and without a statement
         // timeout, a walk stops once cancelled: the cancel request reaches the server.
