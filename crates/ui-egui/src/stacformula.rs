@@ -320,8 +320,8 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     app.ui.stac.formula = (open && !cancel).then_some(d);
 }
 
-/// Remembers `text` under `name`, in place of any formula saved under it. Whether that put a
-/// different formula's place: Add says so, as it replaces it unasked.
+/// Remembers `text` under `name`, replacing any formula saved under it. Returns whether a different
+/// formula was replaced: Add says so, as it replaces it unasked.
 fn remember(app: &mut RustGisApp, name: &str, text: &str) -> Result<bool, String> {
     let replaced = std::cell::Cell::new(false);
     let put = |list: &mut Vec<(String, String)>| {

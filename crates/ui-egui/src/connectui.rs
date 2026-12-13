@@ -254,8 +254,13 @@ fn copyable(ui: &mut egui::Ui, text: &str, name: &str) {
 }
 
 /// Shows the view in the assistant pane (opening the pane is the caller's).
-/// Settings open under it close, so Back to the conversation shows the conversation, not them.
+/// Settings open under it close, so Back to the conversation shows the conversation, not them;
+/// a startup key read still running doesn't open them under it as it ends (as `toggle_settings`).
 pub(crate) fn open_view(app: &mut RustGisApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.assistant.settings_pending = None;
+    }
     app.assistant.settings = false;
     app.connect.view = true;
 }
@@ -930,6 +935,11 @@ mod tests {
         assert!(app.assistant.settings);
         app.run("ui.pane.assistant", json!({"connect": true})).unwrap();
         assert!(app.connect.view && !app.assistant.settings);
+        // A startup key read still running doesn't open them under the view as it ends.
+        app.connect.view = false;
+        app.assistant.settings_pending = Some("anthropic".into());
+        app.run("ui.pane.assistant", json!({"connect": true})).unwrap();
+        assert!(app.connect.view && app.assistant.settings_pending.is_none());
     }
 
     /// The command that opens the view refuses a message to send with it.
