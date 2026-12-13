@@ -94,19 +94,20 @@ impl TableCut {
 pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
     // Where the page draws each table (#3925).
     let layout = &*super::anchored_page(layout, maps);
-    layout.elements.iter().filter_map(|e| cut_of(layout, e, maps, dpi)).collect()
+    layout.elements.iter().filter_map(|e| cut_of(layout, e, maps, dpi, true)).collect()
 }
 
 /// [`tables_cut`] of the element `id` alone, reading no other table's layer: what a change to one
-/// table says.
+/// table says. It places no feature: the rows of a table listing only what its frame shows are
+/// counted by [`tables_cut`], where the page is drawn, so a command never waits on them (#3409).
 pub fn table_cut(layout: &Layout, id: u32, maps: &[Map], dpi: f64) -> Option<TableCut> {
     let layout = &*super::anchored_page(layout, maps);
-    cut_of(layout, layout.element(id)?, maps, dpi)
+    cut_of(layout, layout.element(id)?, maps, dpi, false)
 }
 
 /// What [`tables_cut`] says of the element `e` of `layout`; none when it isn't a table or has
-/// nothing to say.
-fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: f64) -> Option<TableCut> {
+/// nothing to say. Unless `place`, the rows of one listing what its frame shows go uncounted.
+fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: f64, place: bool) -> Option<TableCut> {
     if !e.visible || !on_page(layout, e) {
         return None;
     }
@@ -121,7 +122,8 @@ fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: 
     let ds = &shown.dataset;
     // At least a pixel each way, as the page draws it.
     let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
-    let in_frame = if *in_frame_only {
+    let unplaced = *in_frame_only && !place;
+    let in_frame = if *in_frame_only && place {
         let f = layout.element(*frame)?;
         let ElementKind::MapFrame { center, scale, bearing, pitch, shape, .. } = &f.kind else { return None };
         let camera = frame_camera(map, *center, *scale, *bearing, *pitch);
@@ -131,7 +133,7 @@ fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: 
     };
     let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only, shown: in_frame.as_deref() };
     let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
-    let listable = table_listing(shown, listed, &env).count();
+    let listable = if unplaced { 0 } else { table_listing(shown, listed, &env).count() };
     let fit = table_fit(r, look, ds.fields.len(), listable, ppp);
     let asked = asked_columns(look, ds.fields.len());
     let shown_rows = (fit.rows, (*rows).min(listable));

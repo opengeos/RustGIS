@@ -828,8 +828,8 @@ fn a_table_lists_only_what_its_map_frame_shows() {
     update(&mut s, id, json!({"rows": 1000, "inFrameOnly": true})).unwrap();
     assert_eq!(table(&s, id)["in_frame_only"], json!(true));
     let listed = |s: &Session| {
-        let cut = rustgis_render::layout::table_cut(&s.project.layouts[0], id as u32, &s.project.maps, 300.0).unwrap();
-        cut.rows.1
+        let cut = rustgis_render::layout::tables_cut(&s.project.layouts[0], &s.project.maps, 300.0);
+        cut.iter().find(|t| u64::from(t.id) == id).unwrap().rows.1
     };
     let seen = listed(&s);
     assert!(seen > 0 && seen < all / 2, "{seen} of {all}");
@@ -848,6 +848,22 @@ fn a_table_lists_only_what_its_map_frame_shows() {
     for (value, said) in [(json!("some"), "inFrameOnly must be"), (json!([]), "inFrameOnly must be")] {
         refused(&mut s, "layout.update", json!({"element": id, "inFrameOnly": value}), said);
     }
+}
+
+/// The rows a frame shows are found by projecting the layer, so no command waits to count them:
+/// the export says what the box leaves out (#3409).
+#[test]
+fn an_in_frame_tables_rows_are_counted_at_export_not_by_the_command() {
+    let (mut s, id) = tabled();
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"rows": 1000, "inFrameOnly": true})).unwrap();
+    // What a notice says its box shows, before its advice.
+    let rows =
+        |said: &str| said.split_once("box shows ").is_some_and(|(_, shown)| shown.split(';').next().unwrap_or_default().contains("rows"));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| rows(t)), "{said:?}");
+    let exported = table_exported(&mut s, "png");
+    assert!(exported.iter().any(|t| rows(t)), "{exported:?}");
 }
 
 /// Saved `layout.addElement` commands need the in-frame capability only with the switch on (#3409).

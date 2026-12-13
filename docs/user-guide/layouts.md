@@ -1272,7 +1272,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   removed or renamed afterwards is kept by name and its rows come in the layer's order; a change
   to the table's box or to what it lists says so, as an export and a report do. When its box doesn't
   hold the rows and columns it is asked to show, adding or changing the table says how many it
-  shows, and so does an export or a report.
+  shows, and so does an export or a report. With **In map frame only**, adding or changing the
+  table says nothing of its rows, which only an export or a report counts.
   A layer read in place lists only the rows its map frame has read for its view (a map series, the
   rows of each page), which adding or changing the table, an export and a report say; **Load All
   Features** lists every row.
