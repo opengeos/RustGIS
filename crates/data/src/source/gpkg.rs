@@ -199,13 +199,13 @@ fn names_super_journal(journal: &std::ffi::OsStr) -> bool {
     }
     let [l0, l1, l2, l3, c0, c1, c2, c3, magic @ ..] = tail;
     let (len, sum) = (u32::from_be_bytes([l0, l1, l2, l3]), u32::from_be_bytes([c0, c1, c2, c3]));
-    // SQLite takes a name no longer than its path buffer (512 bytes on Unix) and drops a longer one;
-    // this cap only bounds what is read, refusing such a name on the safe side.
+    // SQLite drops a name longer than its path buffer (512 bytes on Unix), so a name of 513 to
+    // 65,536 bytes is refused on the safe side; a longer one is read as no name, as SQLite reads it.
     if magic != JOURNAL_MAGIC || len == 0 || len > 65_536 || u64::from(len) > meta.len() - 16 {
         return false;
     }
     let mut name = vec![0u8; len as usize];
-    if f.seek(SeekFrom::End(-16 - i64::from(len))).and_then(|_| f.read_exact(&mut name)).is_err() || name[0] == 0 {
+    if f.seek(SeekFrom::End(-16 - i64::from(len))).and_then(|_| f.read_exact(&mut name)).is_err() || name.first() == Some(&0) {
         return false;
     }
     let unsigned = name.iter().fold(0u32, |s, &b| s.wrapping_add(u32::from(b)));
@@ -2288,7 +2288,7 @@ mod tests {
         nameless.extend(super_journal_tail(b"", 0));
         // And with a name SQLite reads as empty, its first byte 0.
         let mut empty = vec![1u8; 600];
-        empty.extend(super_journal_tail(b" ", 0));
+        empty.extend(super_journal_tail(b"\0", 0));
         for (i, planted) in [vec![1u8; 4], vec![1u8; 600], miscounted, nameless, empty].into_iter().enumerate() {
             std::fs::write(&journal, planted).unwrap();
             let more = crate::io::GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some(format!("more{i}")) };
