@@ -5910,6 +5910,7 @@ fn rule_values_past_the_classes_kept_are_noted() {
     let past = 6000 - renderer::MAX_CLASSES;
     let note = report.notes.iter().find(|n| n.text.contains("rule values past the first"));
     assert!(note.is_some_and(|n| n.text.contains(&format!("{past} rule values"))), "{:?}", report.notes);
+    assert_eq!(note.and_then(|n| n.loss), Some(rustgis_data::loss::LossCode::DroppedOverLimit), "{:?}", report.notes);
     // Within the classes kept, nothing is said.
     let qml = r#"<qgis><renderer-v2 type="RuleRenderer"><rules key="r"><rule filter="&quot;kind&quot; IN ('a', 'b')" symbol="0"/></rules>
         <symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2></qgis>"#;

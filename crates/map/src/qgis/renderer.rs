@@ -1323,7 +1323,12 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
     }
     if simple && let Some(field) = field {
         if past > 0 {
-            report.skipped(layer, format!("{past} rule values past the first {MAX_CLASSES} classes"));
+            report.lost(
+                layer,
+                NoteKind::Skipped,
+                LossCode::DroppedOverLimit,
+                format!("{past} rule values past the first {MAX_CLASSES} classes"),
+            );
         }
         unique(style, field, None, classes, other.as_ref(), other_label);
         return;
