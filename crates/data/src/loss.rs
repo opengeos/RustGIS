@@ -152,7 +152,7 @@ loss_codes! {
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
-        "A calculation gave no result for some rows, so the field was left empty there. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.",
+        "A calculation gave no result for some rows, so the field was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.",
         "Check the rows the notice names (or its expression, for a calculated field)."
     ),
     DroppedZm => (
@@ -398,8 +398,8 @@ loss_codes! {
     ChangedGridStep => (
         "changed.grid-step",
         Changed,
-        "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).",
-        "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
+        "A map frame's graticule or measured grid was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a graticule's step across of its own), or 100 lines each way for a measured grid.",
+        "Give the grid a larger step, or draw it over a smaller frame, to keep the step asked.",
     ),
     ChangedFrameShape => (
         "changed.frame-shape",
@@ -538,6 +538,12 @@ loss_codes! {
         Approximated,
         "A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.",
         "Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
+    ),
+    ApproximatedResampled => (
+        "approximated.resampled",
+        Approximated,
+        "A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.",
+        "Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled."
     ),
     ApproximatedStagingScale => (
         "approximated.staging-scale",
