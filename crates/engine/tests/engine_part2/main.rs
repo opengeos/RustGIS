@@ -3174,13 +3174,17 @@ fn layout_element_shadows_from_commands() {
         (rect, json!({"opacity": 2}), "a shadow's opacity is 0 to 1"),
         (rect, json!({"spread": 1}), "shadow takes dx, dy, blur, color and opacity, not 'spread'"),
         (rect, json!(5), "shadow is an object of dx, dy, blur, color and opacity, or null for none"),
-        (line, json!({}), "only a rectangle casts a shadow so far"),
+        (line, json!({}), "only a rectangle or an ellipse casts a shadow so far"),
     ] {
         let depth = s.undo_depth();
         let e = s.run("layout.update", &json!({"element": id, "shadow": bad})).unwrap_err();
         assert!(e.to_string().contains(says), "{bad}: {e}");
         assert_eq!((shadow(&s, rect), shadow(&s, line), s.undo_depth()), (kept, None, depth), "{bad}");
     }
+    // An ellipse casts one too.
+    let ellipse = add(&mut s, "ellipse");
+    s.run("layout.update", &json!({"element": ellipse, "shadow": {}})).unwrap();
+    assert_eq!(shadow(&s, ellipse), Some(Shadow::default()));
     // A duplicate keeps it, and a saved project names it, so an older RustGIS says it can't draw it.
     let copy = s.run("layout.duplicateElement", &json!({"element": rect})).unwrap()["element"].as_u64().unwrap() as u32;
     assert_eq!(shadow(&s, copy), kept);
@@ -3874,10 +3878,10 @@ fn layout_shapes_are_added_restyled_and_saved() {
     // Any part of a box makes a rectangle a shape, not the page's neatline.
     let partial = add(&mut s, json!({"kind": "rectangle", "x": 30, "y": 40, "h": 10}));
     let e = s.project.layouts[li].element(partial).unwrap();
-    assert_eq!((e.name.as_str(), e.x, e.y, e.h), ("Rectangle", 30.0, 40.0, 10.0));
-    for p in [json!({"kind": "rectangle"}), json!({"kind": "rectangle", "x": null, "w": null})] {
+    assert_eq!((e.name.as_str(), e.x, e.y, e.h), ("Rectangle 2", 30.0, 40.0, 10.0));
+    for (p, name) in [(json!({"kind": "rectangle"}), "Neatline"), (json!({"kind": "rectangle", "x": null, "w": null}), "Neatline 2")] {
         let neat = add(&mut s, p);
-        assert_eq!(s.project.layouts[li].element(neat).unwrap().name, "Neatline");
+        assert_eq!(s.project.layouts[li].element(neat).unwrap().name, name);
     }
     // Saved and read back.
     let back: rustgis_map::layout::Layout = serde_json::from_value(serde_json::to_value(&s.project.layouts[li]).unwrap()).unwrap();

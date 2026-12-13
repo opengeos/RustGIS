@@ -19,6 +19,8 @@ mod layout_removed_layer;
 mod drop_shadow;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/symbology_copy.rs"]
+mod symbology_copy;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
@@ -266,6 +268,10 @@ mod layout_mosaic;
 /// Layout elements past the page's edge (#3389).
 #[path = "tests/layout_off_page.rs"]
 mod layout_off_page;
+
+/// An element's name is its own, and addresses it (#4352).
+#[path = "tests/layout_element_names.rs"]
+mod layout_element_names;
 
 /// Where the tests' plugins folder keeps what plugins remember: not the user's.
 fn plugin_settings_dir() -> std::path::PathBuf {
@@ -9177,6 +9183,8 @@ fn publication_layouts_fit_their_pages() {
     s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "{scale}"})).unwrap();
     s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 1_500_000.0})).unwrap();
     let (b, arrow) = (id_of(&s, "Scale Box"), id_of(&s, "North Arrow"));
+    // Numbered, as an arrow added again is (#4352): it is still a north arrow to stay off.
+    s.run("layout.update", &json!({"layout": li, "element": arrow, "name": "North Arrow 2"})).unwrap();
     let boxed = s.project.layouts[li].element(b).cloned().unwrap();
     // Beside it on the side it grows to: the left one when it keeps its right edge.
     let x = if boxed.x + boxed.w / 2.0 > frame_x_mid(&s, li, frame) { boxed.x - 5.5 } else { boxed.x + boxed.w + 0.5 };
@@ -9187,6 +9195,18 @@ fn publication_layouts_fit_their_pages() {
     let after = s.project.layouts[li].element(b).cloned().unwrap();
     assert_eq!((after.x, after.w), (boxed.x, boxed.w), "the box stays");
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said");
+    // One of another kind is told by its name, as before.
+    s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "{scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 1_500_000.0})).unwrap();
+    let own = s.run("layout.addElement", &json!({"layout": li, "kind": "rectangle"})).unwrap()["element"].clone();
+    s.run("layout.update", &json!({"layout": li, "element": own, "name": "North Arrow", "x": x, "y": boxed.y, "w": 5.0, "h": 5.0}))
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"layout": li, "element": scale_text, "text": "Escala aproximada da folha {scale}"})).unwrap();
+    s.run("layout.update", &json!({"layout": li, "element": frame, "scale": 30_000_000.0})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("would now cover the north arrow")), "said by name");
+    s.run("layout.removeElement", &json!({"layout": li, "element": own})).unwrap();
     // A text longer than the widest box, its box widened by hand for it: the width is kept.
     s.run("layout.update", &json!({"layout": li, "element": arrow, "x": 0.0, "y": 0.0})).unwrap();
     let long = "Escala aproximada da folha impressa em papel de formato A4 {scale}";
@@ -29910,6 +29930,9 @@ fn a_new_renderer_from_a_style_or_subtypes_ends_no_fill() {
     assert!(l.no_fill.is_none() && l.hidden_fills.is_none());
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("turning No Fill off drops")), "{said:?}");
+    // A loss, coded (#4367).
+    let coded = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedHiddenFill)).count();
+    assert_eq!(coded, 1, "{said:?}");
     assert!(s.run("layer.restoreFill", &Value::Null).is_err());
 
     let (mut s, id) = no_fill_layer(false);
@@ -36065,6 +36088,55 @@ fn export_raster_band_all_writes_every_band() {
     let said = notes(&s, mark);
     assert!(said.iter().any(|n| n.contains("; 1 of its 3 bands written (give \"band\" for another)")), "{said:?}");
     assert!(said.iter().all(|n| !n.contains("or \"all\"")), "{said:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `"band": "all"` of a layer whose overview is still being read is decided on the raster the wait
+/// returns, not on its preview: a colour preview whose overview landed as three grey bands writes all
+/// three, a one-band preview whose overview has three writes all three, a grey preview whose overview is a
+/// colour raster writes its colour bands only, and a band number is held to the raster that landed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_raster_band_all_follows_the_raster_the_overview_wait_returns() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-overview-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let make = |bands: usize, color: ColorHint| {
+        let data: Vec<Vec<f32>> = (0..bands).map(|b| (0..16).map(|i| i as f32 + b as f32 * 100.0).collect()).collect();
+        Raster::new("p", 4, 4, data, gt, Crs::LonLat, None, color, "Float32").unwrap()
+    };
+    let rgb = ColorHint::Rgb { alpha: false };
+    // The preview, the raster the overview lands as, and the bands the file holds.
+    for (case, preview, landed, written) in [
+        ("colour_preview_grey_bands", make(3, rgb.clone()), make(3, ColorHint::Gray), 3),
+        ("one_band_preview_three_bands", make(1, ColorHint::Gray), make(3, ColorHint::Gray), 3),
+        // The fourth and fifth bands of a colour raster without alpha are not written.
+        ("grey_preview_colour_raster", make(5, ColorHint::Gray), make(5, rgb.clone()), 3),
+    ] {
+        let mut finish = None;
+        let layer = rustgis_map::RasterLayer::opening_tiled(format!("/nowhere/{case}.tif"), preview, false, |done| finish = Some(done));
+        let mut s = Session::new(Project::default());
+        s.map_mut().add_raster("Scene".to_string(), layer);
+        // The overview lands as a different raster than the preview promised.
+        finish.unwrap()(Ok((landed, false)));
+        let out = dir.join(format!("{case}.tif"));
+        s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": "all"})).unwrap();
+        assert_eq!(read_path(&out).unwrap().band_count(), written, "{case}");
+    }
+    // Band 3 is on the three-band preview, not on the one-band raster that landed: refused, not written.
+    let mut finish = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/band_number.tif".into(), make(3, ColorHint::Gray), false, |done| {
+        finish = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    finish.unwrap()(Ok((make(1, ColorHint::Gray), false)));
+    let out = dir.join("band_number.tif");
+    let why = s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": 3})).unwrap_err();
+    assert!(why.contains("bands 1–1"), "{why}");
+    assert!(!out.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 

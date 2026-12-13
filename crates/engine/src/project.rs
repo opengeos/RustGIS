@@ -223,6 +223,7 @@ pub const CAPABILITIES: &[&str] = &[
     "raster-class-style",
     "raster-classify-manual",
     "layout-element-shadow",
+    "layout-ellipse-shadow",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
