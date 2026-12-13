@@ -1622,7 +1622,9 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
 fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     let (name, g, trusted) = model_graph(s, p)?;
     // A script is the user's own and may touch files, which a model from a file may not.
-    if !trusted {
+    // A graph passed under the name of a model from a file is taken for that model's.
+    let from_file = |n: &str| s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(n)) && !s.item_trusted("model", n);
+    if !trusted || ps(p, "name").is_some_and(from_file) {
         return Err(format!("{name} came in a file, so it can't become a script; make a new model with its steps"));
     }
     // A model saved as steps runs as steps, which remove nothing.
@@ -1645,6 +1647,12 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     let tool = |id: &str| g.nodes.iter().any(|n| n.id == id && n.kind == crate::project::ModelNodeKind::Tool);
     if g.edges.iter().any(|e| tool(&e.from) && tool(&e.to) && !g.edges.iter().any(|next| next.from == e.to)) {
         s.notify("model.script: a result with no output node may be named differently than a model run names it", false);
+    }
+    let cut = g.nodes.iter().filter(|n| n.kind == crate::project::ModelNodeKind::Output);
+    let cut = cut.filter(|n| n.name.as_deref().is_some_and(|x| x.trim().chars().count() > 200)).count();
+    if cut > 0 {
+        let said = format!("model.script: {cut} output name(s) cut to 200 characters");
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedCut, said.into());
     }
     note_passed_graph(s, p);
     Ok(json!({"model": name, "text": text}))

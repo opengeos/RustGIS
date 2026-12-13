@@ -235,3 +235,21 @@ fn a_step_reference_a_script_cant_keep_is_refused() {
     let e = s.run("model.script", &json!({"name": "Ref"})).unwrap_err().to_string();
     assert!(e.contains("%n"), "{e}");
 }
+
+#[test]
+fn a_graph_passed_under_a_files_models_name_is_refused() {
+    let mut s = world();
+    s.run("model.new", &json!({"name": "From disk", "graph": chain("Out"), "imported": true})).unwrap();
+    let e = s.run("model.script", &json!({"name": "from disk", "graph": chain("Out")})).unwrap_err().to_string();
+    assert!(e.contains("came in a file"), "{e}");
+}
+
+#[test]
+fn an_output_name_cut_to_length_is_said() {
+    let mut s = world();
+    let said = |s: &crate::Session| s.notices.iter().any(|n| n.text.contains("cut to 200"));
+    s.run("model.script", &json!({"graph": chain(&"a".repeat(200))})).unwrap();
+    assert!(!said(&s));
+    s.run("model.script", &json!({"graph": chain(&"a".repeat(201))})).unwrap();
+    assert!(said(&s));
+}

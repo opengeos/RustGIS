@@ -927,8 +927,8 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
     // The layer name each node hands on.
     let mut value: HashMap<&str, String> = HashMap::new();
     let mut lines = Vec::new();
-    // Tools that name their own result, which nothing reads: run last, so it takes no name a
-    // connection reads.
+    // Tools given no name, which nothing reads: run last, so the name each takes by default is
+    // none a connection reads.
     let mut ends = Vec::new();
     let mut intermediate = Vec::new();
     for n in steps() {
