@@ -42557,7 +42557,10 @@ fn serve_ranged_files_with(
                 let range = req.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(|r| r.trim().to_string()));
                 log.lock().unwrap().push((path.clone(), range.clone().unwrap_or_default()));
                 before(&path);
-                let Some((_, body)) = files.iter().find(|(p, _)| *p == path) else {
+                // A path not listed is looked for without its query (`/v1/search?…`).
+                let bare = path.split('?').next().unwrap_or_default();
+                let found = files.iter().find(|(p, _)| *p == path).or_else(|| files.iter().find(|(p, _)| p == bare));
+                let Some((_, body)) = found else {
                     let missing = if files.iter().any(|(p, _)| p == "/!403") { "403 Forbidden" } else { "404 Not Found" };
                     let _ = write!(s, "HTTP/1.1 {missing}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return;

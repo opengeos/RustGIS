@@ -19,6 +19,7 @@ pub(crate) fn land(app: &mut RustGisApp) {
         }
         let command = app.session.registry.get(landed.command).map_or_else(|| landed.command.to_string(), |c| tl_raw!(c.label).to_string());
         let result = match landed.ran {
+            // A failure of the command itself is said by the engine, as any command's is.
             Ok(ran) => {
                 let mut p = landed.params;
                 p["ran"] = json!(ran);
@@ -35,12 +36,14 @@ pub(crate) fn land(app: &mut RustGisApp) {
                 }
                 continue;
             }
-            Err(e) => Err(e),
+            // The read's own failure: no command ran, so nothing else says it.
+            Err(e) => {
+                app.session.notify(i18n::fmt("{command} failed: {error}", &[("command", &command), ("error", &e)]), true);
+                Err(e)
+            }
         };
         if in_pane {
             crate::analysispane::trend_landed(app, Some(result));
-        } else if let Err(e) = result {
-            app.session.notify(i18n::fmt("{command} failed: {error}", &[("command", &command), ("error", &e)]), true);
         }
         app.map.invalidate();
     }
@@ -79,7 +82,7 @@ mod tests {
         let (undo, layers) = (app.session.undo_labels().count(), app.session.map().layers.len());
         // A task being recorded: the call that started it would be its step, not its landing.
         app.ws.recording = Some(Vec::new());
-        app.session.start_test_direct_summary("cube.reduce", params.clone(), Some(vec![raster("NDVI mean")]));
+        app.session.start_test_direct_summary("cube.reduce", params.clone(), Some(Ok(vec![raster("NDVI mean")])));
         frames_until_landed(&mut app);
         assert_eq!(app.session.map().layers.len(), layers + 1, "its layer added");
         assert_eq!(app.session.undo_labels().count(), undo + 1, "one Undo step");
@@ -95,13 +98,26 @@ mod tests {
         assert!(said, "the Cancel is said");
     }
 
+    /// A read that failed is said once, with its command's name: no command ran, so nothing else
+    /// says it, and nothing is added.
+    #[test]
+    fn a_failed_read_is_said_once() {
+        let mut app = RustGisApp::with_sample();
+        let layers = app.session.map().layers.len();
+        app.session.start_test_direct_summary("cube.reduce", json!({"collection": "s2"}), Some(Err("the server refused".into())));
+        frames_until_landed(&mut app);
+        let said = app.session.notices.iter().filter(|n| n.text.contains("the server refused")).count();
+        assert_eq!(said, 1, "{:?}", app.session.notices);
+        assert_eq!(app.session.map().layers.len(), layers);
+    }
+
     /// Trend Analysis in the web app on a collection: the call's pending answer shows the section
     /// as reading, with no result or error, and the trend's four layers land there as its result.
     #[test]
     fn a_trend_from_the_workflows_pane_lands_in_its_section() {
         let mut app = RustGisApp::with_sample();
         app.workflow.section = "trend";
-        let made = ["slope", "z", "p", "significant"].iter().map(|n| raster(n)).collect();
+        let made = Ok(["slope", "z", "p", "significant"].iter().map(|n| raster(n)).collect());
         let n = app.session.start_test_direct_summary("cube.trend", json!({"collection": "s2"}), Some(made));
         crate::analysispane::trend_started(&mut app, Ok(json!({"pending": true, "summary": n})));
         assert_eq!(app.workflow.trend.web_summary, Some(n));

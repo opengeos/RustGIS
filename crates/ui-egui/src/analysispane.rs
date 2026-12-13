@@ -441,16 +441,18 @@ pub(crate) fn trend_started(app: &mut RustGisApp, r: Result<Value, String>) {
 }
 
 /// A trend Trend Analysis started in the web app has landed: what adding it answered, or `None`
-/// when it was cancelled (said already).
+/// when it was cancelled. A failure or a Cancel is said already, so it is only shown in the
+/// section, while it is open.
 pub(crate) fn trend_landed(app: &mut RustGisApp, r: Option<Result<Value, String>>) {
     match r {
-        Some(r) => show_job(app, "trend", r),
-        None => app.map.invalidate(),
+        Some(r) if app.workflow.section == "trend" => show(app, r),
+        _ => app.map.invalidate(),
     }
 }
 
 /// A background workflow changes only its own section's output. Its applied data redraws the
 /// map either way, and failures remain visible as notices after the user changes sections.
+#[cfg(not(target_arch = "wasm32"))]
 fn show_job(app: &mut RustGisApp, section: &'static str, r: Result<Value, String>) {
     if app.workflow.section == section {
         show(app, r);

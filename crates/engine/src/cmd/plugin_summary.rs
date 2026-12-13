@@ -286,7 +286,8 @@ impl PartialEq for Summary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnderWay {
     pub id: u64,
-    /// The plugin command it is read for (`plugin:<plugin>/<command>`).
+    /// The plugin command it is read for (`plugin:<plugin>/<command>`), or the app's own command
+    /// (`cube.reduce`, `cube.trend`) for a summary asked for directly in the web app (#3883).
     pub command: String,
     /// The slices read, and how many there are: 0 for a summary read with callbacks until its
     /// cube's files are found (#3883).
@@ -348,6 +349,10 @@ pub(crate) fn direct(
 ) -> Option<CmdResult> {
     (s.cubes_with_callbacks && of_collection(p)).then(|| s.start_direct_summary(command, p, start))
 }
+
+/// A summary asked for directly that has landed, in [`UrlWaits::direct_landed`]: its number,
+/// command, parameters, its caller's authority, and what it made.
+pub(crate) type DirectLanded = (u64, &'static str, Value, Option<crate::policy::Continuation>, Result<Summary, String>);
 
 /// A summary asked for directly in the web app that has landed ([`Session::cube_summaries_landed`]).
 #[derive(Debug)]
@@ -492,7 +497,10 @@ impl Session {
         if let Some(o) = params.as_object_mut() {
             o.remove("ran");
         }
-        self.url_waits.direct.push((n, params));
+        // Its layers are added only while the call's authority lasts: an Assistant stopped, a
+        // plugin removed or the project replaced since adds nothing.
+        let owner = self.continuation().ok();
+        self.url_waits.direct.push((n, params, owner));
         self.url_waits.read_summary(Left { n, command, work, still, capture }, command);
         // It changed nothing yet: no Undo step, as a download left to the app takes none.
         self.request_only = true;
@@ -513,12 +521,22 @@ impl Session {
     /// The summaries asked for directly in the web app that have landed (#3883), for the app to add
     /// each with its command and `"ran"` (a step of Undo, as any command's), or to say why it
     /// can't. Their cubes' notices are said here, as they land.
+    /// Each one this returns is kept until it is added (or the next call, which lets go of those an
+    /// earlier call returned and nobody added). One whose caller's authority has ended since it was
+    /// asked for (an Assistant stopped, a plugin removed, the project replaced) is let go, its
+    /// error saying why.
     pub fn cube_summaries_landed(&mut self) -> Vec<CubeSummaryLanded> {
         self.summaries_said();
+        // Those an earlier call returned are added by now, or never will be.
+        self.trend_results.retain(|(.., kept)| !matches!(kept, super::super::cube::Kept::Made(_)));
         std::mem::take(&mut self.url_waits.direct_landed)
             .into_iter()
-            .map(|(id, command, params, out)| {
+            .map(|(id, command, params, owner, out)| {
                 let cancelled = matches!(&out, Err(e) if *e == cancelled(command));
+                let out = match owner.as_ref().map(|c| self.check_continuation_accounts(c)) {
+                    Some(Err(why)) if out.is_ok() => Err(format!("{command}: its layers weren't added: {why}")),
+                    _ => out,
+                };
                 let ran = out.map(|summary| super::super::cube::keep_made(self, command, summary));
                 CubeSummaryLanded { id, command, params, ran, cancelled }
             })
@@ -572,16 +590,16 @@ impl Session {
 
 impl Session {
     /// Tests in other crates: `command` with `params` as if asked for directly in the web app
-    /// (#3883), its read on a thread: given `made`, it makes those rasters of 4 dates at once; with
-    /// none, it reads until it is cancelled (one of its 4 slices read). The number its call would
-    /// answer. Only in a test build.
+    /// (#3883), its read on a thread: given `made`, it ends with it at once (rasters of 4 dates,
+    /// or an error); with none, it reads until it is cancelled (one of its 4 slices read). The
+    /// number its call would answer. Only in a test build.
     #[cfg(any(test, all(feature = "testing", debug_assertions)))]
     #[doc(hidden)]
-    pub fn start_test_direct_summary(&mut self, command: &'static str, params: Value, made: Option<Vec<Raster>>) -> u64 {
+    pub fn start_test_direct_summary(&mut self, command: &'static str, params: Value, made: Option<Result<Vec<Raster>, String>>) -> u64 {
         let work = Work::new(4, 4, 0, move |cancel: &AtomicBool, done: &AtomicUsize| {
             done.store(1, Ordering::Relaxed);
             if let Some(made) = made {
-                return Ok(made);
+                return made;
             }
             while !cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: a read that lasts until it is cancelled
@@ -590,7 +608,7 @@ impl Session {
         });
         self.next_request += 1;
         let n = self.next_request;
-        self.url_waits.direct.push((n, params));
+        self.url_waits.direct.push((n, params, None));
         self.url_waits
             .read_summary(Left { n, command, work, still: None, capture: rustgis_data::diagnostics::Capture::current() }, command);
         n
@@ -743,9 +761,9 @@ impl super::fetch::UrlWaits {
             // Cancelled after its thread had finished, it is cancelled all the same.
             let out = if r.stop.is_stopped() { Err(cancelled(r.command)) } else { out };
             // Asked for directly (the web app's, #3883): left for the app to add.
-            if let Some(at) = self.direct.iter().position(|(n, _)| *n == r.n) {
-                let (n, params) = self.direct.remove(at);
-                self.direct_landed.push((n, r.command, params, out.map(|held| Summary(Arc::new(held)))));
+            if let Some(at) = self.direct.iter().position(|(n, ..)| *n == r.n) {
+                let (n, params, owner) = self.direct.remove(at);
+                self.direct_landed.push((n, r.command, params, owner, out.map(|held| Summary(Arc::new(held)))));
                 continue;
             }
             match out {
@@ -785,10 +803,26 @@ impl super::fetch::UrlWaits {
 
     /// Stops the summaries being read that `kept` doesn't have: a failed command's, as its waits
     /// go back to `kept`, from before it.
-    pub(crate) fn stop_summaries_beside(&self, kept: &Self) {
-        for r in self.summaries.iter().filter(|r| !kept.summarising(r.n)) {
+    /// A run with callbacks stopped while its read is under way goes on in `kept`'s `draining`,
+    /// keeping its turn until that read answers ([`UrlWaits::start_next_summary`]), as do those
+    /// draining already: a retry of the command never reads beside it (#4510).
+    pub(crate) fn stop_summaries_beside(&self, kept: &mut Self) {
+        let stopped: Vec<&Reading> = self.summaries.iter().filter(|r| !kept.summarising(r.n)).collect();
+        for r in &stopped {
             r.stop.cancel();
         }
+        let under_way = stopped.into_iter().chain(&self.draining).filter(|r| r.under_way_with_callbacks());
+        for r in under_way {
+            if !kept.draining.iter().any(|d| d.n == r.n) {
+                kept.draining.push(r.clone());
+            }
+        }
+    }
+
+    /// Tests: how many runs with callbacks have a read under way, being read or draining.
+    #[cfg(test)]
+    pub(crate) fn under_way_with_callbacks(&self) -> usize {
+        self.summaries.iter().chain(&self.draining).filter(|r| r.under_way_with_callbacks()).count()
     }
 
     /// Tests: how many summaries being read have answered, not landed yet.
@@ -808,7 +842,7 @@ impl super::fetch::UrlWaits {
     /// Those asked for directly ([`UrlWaits::direct`]) are no command's, and are kept.
     pub(super) fn stop_summaries(&mut self, wanted: impl Fn(u64) -> bool) {
         let mut draining = Vec::new();
-        let direct: Vec<u64> = self.direct.iter().map(|(n, _)| *n).collect();
+        let direct: Vec<u64> = self.direct.iter().map(|(n, ..)| *n).collect();
         self.summaries.retain(|r| {
             let keep = wanted(r.n) || direct.contains(&r.n);
             if !keep {

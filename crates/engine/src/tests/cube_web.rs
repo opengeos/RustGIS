@@ -192,3 +192,129 @@ fn only_a_collection_in_the_browser_is_left() {
     assert!(s.plugin_summaries().is_empty());
     s.set_cubes_with_callbacks(false);
 }
+
+/// A 2 × 2 output named `name`.
+fn output(name: &str) -> rustgis_data::raster::Raster {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let t = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.5, pixel_height: -0.5 };
+    Raster::new(name, 2, 2, vec![vec![1.0; 4]], t, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap()
+}
+
+/// Every summary one poll returns can be added, however many landed since the last (#4510): none
+/// pushes out another. One returned and never added is let go by the next poll.
+#[test]
+fn every_summary_a_poll_returns_can_be_added() {
+    let mut s = Session::new(Project::default());
+    for name in ["a", "b", "c"] {
+        s.start_test_direct_summary("cube.reduce", json!({"stat": "mean", "name": name}), Some(Ok(vec![output(name)])));
+    }
+    let started = web_time::Instant::now();
+    while s.url_waits.summaries_answered() < 3 && started.elapsed() < web_time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the three reads end on their threads
+    }
+    let landed = s.cube_summaries_landed();
+    assert_eq!(landed.len(), 3, "{landed:?}");
+    for l in &landed {
+        let mut p = l.params.clone();
+        p["ran"] = json!(l.ran.clone().unwrap());
+        let added = s.run(l.command, &p);
+        assert!(added.is_ok(), "{}: {added:?}", l.params);
+    }
+    // Returned and not added: the next poll lets it go.
+    s.start_test_direct_summary("cube.reduce", json!({"stat": "max"}), Some(Ok(vec![output("d")])));
+    let landed = landed_now(&mut s);
+    let ran = landed[0].ran.clone().unwrap();
+    assert!(s.cube_summaries_landed().is_empty());
+    assert!(s.run("cube.reduce", &json!({"stat": "max", "ran": ran})).unwrap_err().contains("no longer kept"));
+}
+
+/// The summaries landed by now, waited for.
+fn landed_now(s: &mut Session) -> Vec<crate::cmd::plugins::summary::CubeSummaryLanded> {
+    landed(s)
+}
+
+/// A revocation the test turns off.
+struct Live(std::sync::atomic::AtomicBool);
+impl crate::policy::Revocation for Live {
+    fn allows(&self, _: crate::policy::Effects) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A summary an agent asked for directly is added only while the agent's authority lasts (#4510):
+/// revoked once read, before it lands, it lands as an error, kept for no one, and adds nothing.
+#[test]
+fn a_direct_summary_lands_only_while_its_caller_lasts() {
+    use crate::policy::{AgentAccess, Call, Scope};
+    let (api, _) = super::cube_mask::collection();
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "stat": "mean"});
+    for revoke in [false, true] {
+        let live = Arc::new(Live(std::sync::atomic::AtomicBool::new(true)));
+        let agent = Scope::agent(AgentAccess::Allow, false, "cube-agent", None, live.clone());
+        s.set_cubes_with_callbacks(true);
+        let answer = s.run_scoped(agent, &Call::command("cube.reduce", p.clone())).unwrap();
+        s.set_cubes_with_callbacks(false);
+        assert_eq!(answer["pending"], true, "{answer}");
+        // Revoked once its read has answered, before it lands (revoked while it is read, its reads
+        // stop already, through the call's request context).
+        let started = web_time::Instant::now();
+        while s.url_waits.summaries_answered() < 1 && started.elapsed() < web_time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the read answers on the download threads
+        }
+        if revoke {
+            live.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        let landed = landed(&mut s);
+        assert_eq!(landed.len(), 1);
+        if revoke {
+            assert!(landed[0].ran.as_ref().is_err_and(|e| e.contains("revoked")), "{:?}", landed[0].ran);
+            assert!(s.trend_results.is_empty(), "nothing kept to add");
+        } else {
+            assert!(landed[0].ran.is_ok(), "{:?}", landed[0].ran);
+        }
+    }
+}
+
+/// A command that starts a summary's read and then fails stops it, but the read under way keeps
+/// its turn until it answers (#4510): asked for again, the summary waits for it and doesn't read
+/// beside it, then lands. The collection's search is held at the server until the test lets it go.
+#[test]
+fn a_failed_scripts_read_keeps_its_turn() {
+    let (asked_tx, asked) = std::sync::mpsc::channel::<String>();
+    let (go_tx, go) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let (asked_tx, go) = (Mutex::new(asked_tx), Mutex::new(go));
+    let before: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |path: &str| {
+        asked_tx.lock().unwrap().send(path.to_string()).unwrap_or_default();
+        if path.starts_with("/v1/search") && !held.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // test-wait: the first search held until the test has retried
+            go.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_default();
+        }
+    });
+    let (files, _) = serve_ranged_files_with(vec![("/b0.tif".into(), Vec::new())], Arc::new(|_: &str| {}));
+    let search = format!(
+        r#"{{"type": "FeatureCollection", "features": [{{"type": "Feature", "id": "s0", "collection": "s2", "bbox": [10, 45, 11, 46],
+           "geometry": null, "properties": {{"datetime": "2024-01-01T00:00:00Z"}}, "assets": {{"B04": {{"href": "{files}/b0.tif"}}}}}}]}}"#
+    );
+    let (api, _) = serve_ranged_files_with(vec![("/v1/search".into(), search.into_bytes())], before);
+    let p = json!({"url": format!("{api}/v1"), "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2024-01-01",
+        "end": "2024-12-31", "stat": "mean"});
+    let mut s = Session::new(Project::default());
+    s.set_cubes_with_callbacks(true);
+    let script = format!("cube.reduce {p}\nlayer.remove {{\"layer\": \"no such layer\"}}");
+    assert!(s.run("script.run", &json!({"script": script})).is_err());
+    // test-wait: the search reaching the server
+    assert!(asked.recv_timeout(std::time::Duration::from_secs(30)).unwrap().starts_with("/v1/search"));
+    assert_eq!(s.url_waits.under_way_with_callbacks(), 1, "the stopped read keeps its turn");
+    // Asked for again: it waits its turn.
+    assert_eq!(s.run("cube.reduce", &p).unwrap()["pending"], true);
+    assert!(s.cube_summaries_landed().is_empty());
+    assert!(asked.try_recv().is_err(), "nothing read beside the stopped read");
+    go_tx.send(()).unwrap();
+    let landed = landed(&mut s);
+    assert_eq!(landed.len(), 1, "only the retry lands");
+    assert!(!landed[0].cancelled);
+    s.set_cubes_with_callbacks(false);
+}

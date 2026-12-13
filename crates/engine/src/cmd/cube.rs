@@ -1558,11 +1558,14 @@ pub fn land(s: &mut Session, rasters: Vec<Raster>, dates: usize) -> u64 {
 /// Keeps what `command` (`cube.trend` or `cube.reduce`) worked out elsewhere (its layers and how
 /// many dates) in this session, for that command with `"ran"`: the id returned. Only that command
 /// takes it. The last two are kept (a trend's are four full rasters), and another project opened
-/// doesn't see them.
+/// doesn't see them. Summaries the web app read ([`keep_made`]) aren't counted among them.
 pub fn land_for(s: &mut Session, command: &'static str, rasters: Vec<Raster>, dates: usize) -> u64 {
     s.next_pending = s.next_pending.wrapping_add(1);
-    if s.trend_results.len() >= 2 {
-        s.trend_results.remove(0);
+    let rasters_kept = s.trend_results.iter().filter(|(.., k)| matches!(k, Kept::Rasters(..))).count();
+    if rasters_kept >= 2
+        && let Some(at) = s.trend_results.iter().position(|(.., k)| matches!(k, Kept::Rasters(..)))
+    {
+        s.trend_results.remove(at);
     }
     s.trend_results.push((s.next_pending, command, Kept::Rasters(rasters, dates)));
     s.next_pending
@@ -1576,12 +1579,11 @@ pub(crate) enum Kept {
 }
 
 /// Keeps a summary the web app read for `command` ([`Session::cube_summaries_landed`]), for that
-/// command with `"ran"`: the id returned, as [`land_for`] gives.
+/// command with `"ran"`: the id returned, as [`land_for`] gives. Every one a poll returns is kept
+/// until it is added, or until the next poll lets go of those nobody added; none pushes out
+/// another.
 pub(crate) fn keep_made(s: &mut Session, command: &'static str, made: super::plugins::summary::Summary) -> u64 {
     s.next_pending = s.next_pending.wrapping_add(1);
-    if s.trend_results.len() >= 2 {
-        s.trend_results.remove(0);
-    }
     s.trend_results.push((s.next_pending, command, Kept::Made(made)));
     s.next_pending
 }

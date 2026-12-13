@@ -905,13 +905,14 @@ pub(crate) struct UrlWaits {
     /// What building the summaries' cubes said, put here as each cube is built, said by the
     /// session once each whatever becomes of the summary ([`super::summary`], #4465).
     pub(crate) build_said: super::super::cube::Said,
-    /// Summaries asked for directly in the web app (#3883), not by a plugin command: their numbers
-    /// and parameters. No command waits for them; the app adds each once it lands
+    /// Summaries asked for directly in the web app (#3883), not by a plugin command: their numbers,
+    /// parameters and the authority of the call that asked (none outside a command). No command
+    /// waits for them; the app adds each once it lands, while that authority lasts
     /// ([`Session::cube_summaries_landed`]).
-    pub(super) direct: Vec<(u64, Value)>,
+    pub(super) direct: Vec<(u64, Value, Option<crate::policy::Continuation>)>,
     /// Those of [`UrlWaits::direct`] that have landed, for the app to add: their numbers, commands,
-    /// parameters and what they made.
-    pub(super) direct_landed: Vec<(u64, &'static str, Value, Result<super::summary::Summary, String>)>,
+    /// parameters, callers' authority and what they made.
+    pub(super) direct_landed: Vec<super::summary::DirectLanded>,
 }
 
 /// What adding a landed download added, to tell when its command runs again whether it is still

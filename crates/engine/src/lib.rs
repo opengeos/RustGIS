@@ -2985,7 +2985,7 @@ impl Session {
         self.quiet_failure = false;
         // Requests a failed command left for the front end go with its other changes.
         let requests = self.url_request_checkpoint();
-        let retry_state = (self.plugin_retries.clone(), self.url_waits.clone());
+        let mut retry_state = (self.plugin_retries.clone(), self.url_waits.clone());
         let file_outputs: Vec<_> = self.file_outputs.iter().map(|file| file.id).collect();
         let said = self.notices_given;
         // The reliefs waiting to land, and those said as they landed: its own account, added to
@@ -3169,7 +3169,7 @@ impl Session {
         if res.is_err() {
             self.restore_url_request_checkpoint(requests);
             // The summaries it started stop: those before it are kept, and nothing waits for the others.
-            self.url_waits.stop_summaries_beside(&retry_state.1);
+            self.url_waits.stop_summaries_beside(&mut retry_state.1);
             (self.plugin_retries, self.url_waits) = retry_state;
             // Keep only still-present old identities: drained bytes and terminal refusals stay consumed.
             let (kept, mut dropped): (Vec<_>, Vec<_>) =
