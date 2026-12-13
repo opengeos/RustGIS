@@ -215,7 +215,8 @@ pub(super) fn rows_in_frame(
         drawn.iter().enumerate().map(|(i, &keep)| keep && shows(n * ROW_BLOCK + i)).collect()
     };
     let drawn = rows.iter().enumerate().filter(|(_, keep)| **keep).filter_map(|(row, _)| ds.features.geometry(row));
-    let (total, biggest) = drawn.map(rustgis_map::lod::vertices).fold((0usize, 0usize), |(t, b), v| (t.saturating_add(v), b.max(v)));
+    let (total, biggest) = drawn
+        .fold((0usize, 0usize), |(t, b), g| (t.saturating_add(rustgis_map::lod::vertices(g)), b.max(rustgis_map::lod::row_scratch(g))));
     let seen = crate::tile_mesh::parallel_on(&numbered, threads_for(total, biggest, blocks.len()), |&n| block(n));
     // A block whose thread caught a panic is read again here, where it is not swallowed: its rows
     // never leave the table without a word.
@@ -225,16 +226,13 @@ pub(super) fn rows_in_frame(
 /// The rows [`rows_in_frame`] hands a thread at a time, and between which it looks at Cancel.
 const ROW_BLOCK: usize = 4096;
 
-/// What placing a row takes per vertex: its copy, and on a globe its longitude/latitude and
-/// vectors too.
-const SCRATCH_PER_VERTEX: usize = 64;
-
-/// The threads to place rows of `total` vertices on, the biggest having `biggest`, by
+/// The threads to place rows of `total` vertices on, the biggest row taking `biggest` bytes (its
+/// parts counted too, [`rustgis_map::lod::row_scratch`], which covers the copies a globe makes), by
 /// [`rustgis_map::lod::threads_for`]: one for little work, else no more than there are `blocks`
 /// and than [`rustgis_data::memory::thread_scratch`] holds, each thread placing the biggest row.
 pub(super) fn threads_for(total: usize, biggest: usize, blocks: usize) -> usize {
     let most = rustgis_data::threads::for_items(blocks);
-    rustgis_map::lod::threads_for(total, biggest.saturating_mul(SCRATCH_PER_VERTEX), most, rustgis_data::memory::thread_scratch())
+    rustgis_map::lod::threads_for(total, biggest, most, rustgis_data::memory::thread_scratch())
 }
 
 /// `g`, in longitude/latitude, as `globe` draws it, in its points: what is behind the horizon
