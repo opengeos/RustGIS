@@ -31,6 +31,26 @@ const STATEMENT_TIMEOUT: &str = "120s";
 /// How long connecting may take, when the connection doesn't say.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a walk waits for the server's next row before it stops the statement and fails: the
+/// statement timeout and half a minute, as a MySQL read waits.
+const WALK_IDLE: Duration = Duration::from_secs(150);
+
+/// A shorter [`WALK_IDLE`] for a test, in milliseconds; none when 0.
+#[cfg(test)]
+static WALK_IDLE_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long a walk waits for the server's next row ([`WALK_IDLE`]).
+fn walk_idle() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = WALK_IDLE_TEST.load(Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    WALK_IDLE
+}
+
 /// Tables with an estimated row count above this aren't counted exactly when opened.
 const EXACT_COUNT_BELOW: f64 = 2_000_000.0;
 
@@ -197,17 +217,6 @@ impl Conn {
         self.plain.load(Ordering::Acquire)
     }
 
-    /// Asks the server to stop the statement `token`'s client is running, over a connection of
-    /// its own, encrypted as the connection is. The server doesn't say whether it stopped one.
-    fn cancel(&self, token: &postgres::CancelToken) -> Result<()> {
-        let sent = if self.is_plain() {
-            token.cancel_query(postgres::NoTls)
-        } else {
-            token.cancel_query(tokio_postgres_rustls::MakeRustlsConnect::new(rustls_config(&self.tls)?))
-        };
-        sent.map_err(|e| redacted(&self.config, err(e)))
-    }
-
     /// Takes a new client's encryption into the connection's: an encrypted one makes the
     /// connection encrypted for good; an unencrypted one is refused once it is. One store, never
     /// back to unencrypted, so clients connecting at once can't undo it.
@@ -328,14 +337,16 @@ impl Conn {
     /// editable connection (a pool of one) another read or an edit waits for it. Its snapshot
     /// holds back vacuum of the rows it can see until it ends. A client whose walk failed isn't
     /// given back: a cancel request sent for it may still reach its next statement.
-    fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T>) -> Result<T> {
+    /// `f` is told whether the walk's client is unencrypted.
+    fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>) -> Result<T> {
         let mut lease = self.lease()?;
         for attempt in 0..2 {
             let ran = {
-                let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
-                match client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
+                let leased = lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+                let plain = leased.plain;
+                match leased.client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
                     // A walk that failed is rolled back as `t` goes, before its client is let go.
-                    Ok(mut t) => Ok(f(&mut t).and_then(|r| t.commit().map(|()| r).map_err(|e| redacted(&self.config, err(e))))),
+                    Ok(mut t) => Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| redacted(&self.config, err(e))))),
                     Err(e) => Err(e),
                 }
             };
@@ -2066,19 +2077,25 @@ impl FeatureSource for PostgisSource {
     /// A table without a key is numbered in that statement, as a complete read numbers it. Counts
     /// the rows read.
     ///
-    /// With a progress probe installed, the statement's timeout is lifted (for the walk's own
-    /// transaction, which runs only it), and a server that stalls is bounded by Cancel alone.
-    /// Without one, as from a script, nothing could cancel it, so the session's statement timeout
-    /// ([`STATEMENT_TIMEOUT`]) bounds the whole walk, which ends with an error past it.
+    /// The statement's timeout is lifted for the walk's own transaction, which runs only it, so a
+    /// walk takes as long as its rows do. Instead, a watcher on a thread of its own ends a walk
+    /// whose server sends nothing for [`WALK_IDLE`] (150 seconds) with an error, as a MySQL
+    /// read ends: a table or view the server takes longer than that to start sending, as one
+    /// numbered or sorted before its first row, fails so. The watcher stops the statement with a
+    /// cancel request then, once Cancel is set (also while the walk waits for a row) or when the
+    /// walk fails, and sends it again about once a second until the walk is over, its rollback
+    /// included, so one request lost doesn't leave the rest of the result to be read. A walk that
+    /// sent one ends as cancelled or failed, and its client isn't given back, as a late request
+    /// could stop its next statement. When no request could be sent, the walk's error says so: the
+    /// statement then ran to its end.
     ///
-    /// A watcher on a thread of its own sends the server a cancel request once Cancel is set
-    /// (also while the walk waits for a row) or the walk fails, and sends it again about once a
-    /// second until the walk is over, its rollback included, so one request lost doesn't leave
-    /// the rest of the result to be read. A walk that sent one ends as cancelled or failed, and
-    /// its client isn't given back, as a late request could stop its next statement. When no
-    /// request could be sent, the walk's error says so: the statement then ran to its end.
+    /// A connection that died without closing (a half-open socket) ends neither by Cancel nor by
+    /// the wait for a row: the walk waits on its own socket, which the server no longer answers.
+    /// While the visitor works on the last chunk, after the last row, the transaction is idle, so
+    /// a server's `idle_in_transaction_session_timeout` shorter than that visit fails the walk.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         use postgres::fallible_iterator::FallibleIterator;
+        use std::sync::atomic::AtomicU64;
         use std::sync::mpsc::RecvTimeoutError;
         /// What the walk says to its watcher.
         enum Say {
@@ -2098,19 +2115,38 @@ impl FeatureSource for PostgisSource {
         let probe = crate::progress::current();
         let cancelled = || probe.as_ref().is_some_and(|p| p.cancelled());
         crate::progress::check()?;
-        // The walk's cancel token, once its transaction began; whether a request was tried, and
-        // whether one was sent, with why the last one failed.
-        let token = std::sync::Mutex::new(None::<postgres::CancelToken>);
+        let (idle_for, connect) = (walk_idle(), self.conn.config.get_connect_timeout().copied().unwrap_or(CONNECT_TIMEOUT));
+        // The walk's cancel token and whether its client is unencrypted, once its transaction
+        // began; the cancel connection's TLS, made once.
+        let token = std::sync::Mutex::new(None::<(postgres::CancelToken, bool)>);
+        let tls = std::sync::OnceLock::<std::result::Result<Option<tokio_postgres_rustls::MakeRustlsConnect>, String>>::new();
+        // Whether a request was tried, and whether one was sent, with why the last one failed.
         let sends = std::sync::Mutex::new((false, false, None::<String>));
-        let send = |token: &postgres::CancelToken| {
-            let sent = self.conn.cancel(token);
+        let send = |token: &postgres::CancelToken, plain: bool| {
+            let made = tls.get_or_init(|| {
+                if plain {
+                    Ok(None)
+                } else {
+                    rustls_config(&self.conn.tls).map(|c| Some(tokio_postgres_rustls::MakeRustlsConnect::new(c))).map_err(|e| e.to_string())
+                }
+            });
+            let sent = match made {
+                Ok(None) => token.cancel_query(postgres::NoTls).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
+                Ok(Some(c)) => token.cancel_query(c.clone()).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
+                Err(e) => Err(e.clone()),
+            };
             let mut s = sends.lock().unwrap_or_else(|e| e.into_inner());
             s.0 = true;
             match sent {
                 Ok(()) => s.1 = true,
-                Err(e) => s.2 = Some(e.to_string()),
+                Err(e) => s.2 = Some(e),
             }
         };
+        // Since when, in milliseconds from `started` and one more, the walk waits on the server for
+        // its next row (none when 0); and whether it waited too long.
+        let started = std::time::Instant::now();
+        let since = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1);
+        let (waiting, idle) = (AtomicU64::new(0), AtomicBool::new(false));
         // Whether the statement failed as stopped by a cancel request (SQLSTATE 57014).
         let stopped = std::cell::Cell::new(false);
         let pg = |e: postgres::Error| {
@@ -2121,13 +2157,13 @@ impl FeatureSource for PostgisSource {
         };
         let (say, listen) = std::sync::mpsc::channel::<Say>();
         let walked = std::thread::scope(|scope| {
-            let (token, cancelled, send) = (&token, &cancelled, &send);
+            let (token, cancelled, send, since, waiting, idle) = (&token, &cancelled, &send, &since, &waiting, &idle);
             let watching = std::thread::Builder::new()
                 .name("rustgis-postgis-cancel".into())
                 .spawn_scoped(scope, move || {
                     let (mut wanted, mut next) = (false, std::time::Instant::now());
                     loop {
-                        match listen.recv_timeout(std::time::Duration::from_millis(100)) {
+                        match listen.recv_timeout(Duration::from_millis(100)) {
                             Ok(Say::Failed) => wanted = true,
                             Ok(Say::Done(answer)) => {
                                 let _ = answer.send(());
@@ -2136,50 +2172,56 @@ impl FeatureSource for PostgisSource {
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        wanted = wanted || cancelled();
+                        let from = waiting.load(Ordering::Relaxed);
+                        if from != 0 && since().saturating_sub(from) >= u64::try_from(idle_for.as_millis()).unwrap_or(u64::MAX) {
+                            idle.store(true, Ordering::Relaxed);
+                        }
+                        wanted = wanted || cancelled() || idle.load(Ordering::Relaxed);
                         let now = std::time::Instant::now();
                         if wanted && now >= next {
                             let held = token.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if let Some(t) = held {
-                                send(&t);
+                            if let Some((t, plain)) = held {
+                                send(&t, plain);
                             }
-                            next = now + std::time::Duration::from_secs(1);
+                            next = now + Duration::from_secs(1);
                         }
                     }
                 })
                 .is_ok();
-            let walked = self.conn.walk(|t| {
-                if probe.is_some() {
-                    t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
-                }
-                *token.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.cancel_token());
+            let walked = self.conn.walk(|t, plain| {
+                t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
+                *token.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.cancel_token(), plain));
                 let read = (|| -> Result<()> {
+                    waiting.store(since(), Ordering::Relaxed);
                     let mut rows = t.query_raw(sql.as_str(), params.iter().copied()).map_err(pg)?;
                     while let Some(r) = rows.next().map_err(pg)? {
+                        waiting.store(0, Ordering::Relaxed);
                         out.matched += 1;
                         if let Some(feature) = self.kept(&r, &req, &mut out) {
                             chunks.push(feature)?;
                         }
                         crate::progress::step(1)?;
+                        waiting.store(since(), Ordering::Relaxed);
                     }
                     Ok(())
                 })();
+                waiting.store(0, Ordering::Relaxed);
                 if let Err(e) = read {
                     // The watcher stops the statement, the rest of whose result the rollback
                     // would read; without one, it is asked once here.
                     if watching {
                         let _ = say.send(Say::Failed);
                     } else {
-                        send(&t.cancel_token());
+                        send(&t.cancel_token(), plain);
                     }
                     return Err(e);
                 }
-                // No request is sent past here; one sent before means the walk was cancelled.
+                // No request is sent past here; one sent before, or one the watcher may still be
+                // sending (it answers within a connect timeout otherwise), means the walk was
+                // cancelled.
                 let (answer, answered) = std::sync::mpsc::channel();
-                if say.send(Say::Done(answer)).is_ok() {
-                    let _ = answered.recv();
-                }
-                if sends.lock().unwrap_or_else(|e| e.into_inner()).0 {
+                let unanswered = say.send(Say::Done(answer)).is_ok() && answered.recv_timeout(connect.saturating_mul(2)).is_err();
+                if unanswered || sends.lock().unwrap_or_else(|e| e.into_inner()).0 {
                     return Err(DataError::Cancelled);
                 }
                 chunks.flush()
@@ -2188,23 +2230,26 @@ impl FeatureSource for PostgisSource {
             walked
         });
         let (tried, sent, why) = sends.into_inner().unwrap_or_else(|e| e.into_inner());
-        let unsent = tried && !sent;
-        let why = why.unwrap_or_default();
+        let unsent = if tried && !sent {
+            format!(", and the server couldn't be asked to stop the statement ({}), so it ran to its end", why.unwrap_or_default())
+        } else {
+            String::new()
+        };
         match walked {
             Ok(()) => Ok(out),
+            Err(_) if idle.load(Ordering::Relaxed) => Err(DataError::Format(format!(
+                "the server sent nothing for {} seconds, so the read was stopped{unsent}",
+                idle_for.as_secs()
+            ))),
             // Cancelled, or stopped by the cancel request the watcher sent for Cancel.
             Err(e) if matches!(e, DataError::Cancelled) || (stopped.get() && cancelled()) => {
-                if unsent {
-                    Err(DataError::Format(format!(
-                        "cancelled, but the server couldn't be asked to stop the statement ({why}): it stopped once it had sent the rest"
-                    )))
-                } else {
+                if unsent.is_empty() {
                     Err(DataError::Cancelled)
+                } else {
+                    Err(DataError::Format(format!("cancelled{unsent}")))
                 }
             }
-            Err(e) if unsent => Err(DataError::Format(format!(
-                "{e} (and the server couldn't be asked to stop the statement ({why}), so the rest of its result was read)"
-            ))),
+            Err(e) if !unsent.is_empty() => Err(DataError::Format(format!("{e}{unsent}"))),
             Err(e) => Err(e),
         }
     }
@@ -2542,6 +2587,25 @@ mod tests {
         let waited = waited.unwrap_or_else(|e| panic!("{e}"));
         assert!(matches!(waited, Err(DataError::Cancelled)), "{waited:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "cancelled in {:?}", started.elapsed());
+        assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000);
+
+        // So waiting, with nothing to cancel it, a walk fails once the server has sent nothing for
+        // its wait (here 2 s rather than 150).
+        WALK_IDLE_TEST.store(2000, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let waited = writer.with(|c| {
+            let mut held = c.transaction()?;
+            held.batch_execute(&format!(
+                "SET LOCAL idle_in_transaction_session_timeout = '30s'; LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE"
+            ))?;
+            let waited = src.visit_chunks(None, 64 * 1024, &mut |_| Ok(()));
+            held.rollback()?;
+            Ok(waited)
+        });
+        WALK_IDLE_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+        let waited = waited.unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(&waited, Err(DataError::Format(m)) if m.contains("sent nothing for 2 seconds")), "{waited:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped in {:?}", started.elapsed());
         assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000);
     }
 
