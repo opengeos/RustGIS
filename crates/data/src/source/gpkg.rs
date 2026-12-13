@@ -175,28 +175,37 @@ fn refuse_super_journal(path: &Path) -> Result<()> {
 /// Whether the file `journal` ends as SQLite's `readSuperJournal` reads a super-journal's name:
 /// the name, its length (more than none, and no more than the bytes before it), its checksum (the
 /// sum of its bytes, as SQLite's `char` sums them, signed or not) and [`JOURNAL_MAGIC`]. A journal
-/// SQLite would read no name from is left for it to roll back. Only a file is rolled back:
-/// anything else (a pipe, which would hold an open) is no journal, nor is one that can't be read
-/// to its end.
+/// SQLite would read no name from is left for it to roll back, as is one whose name is empty as
+/// SQLite reads it (its first byte 0). Only a file is rolled back: anything else (a pipe, which
+/// would hold an open) is no journal, nor is one that can't be read to its end. It is opened
+/// without waiting, then looked at, so a pipe put there after all can't hold the write.
 fn names_super_journal(journal: &std::ffi::OsStr) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(meta) = std::fs::metadata(journal) else { return false };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let Ok(mut f) = options.open(journal) else { return false };
+    let Ok(meta) = f.metadata() else { return false };
     if !meta.is_file() || meta.len() < 16 {
         return false;
     }
-    let Ok(mut f) = std::fs::File::open(journal) else { return false };
     let mut tail = [0u8; 16];
     if f.seek(SeekFrom::End(-16)).and_then(|_| f.read_exact(&mut tail)).is_err() {
         return false;
     }
     let [l0, l1, l2, l3, c0, c1, c2, c3, magic @ ..] = tail;
     let (len, sum) = (u32::from_be_bytes([l0, l1, l2, l3]), u32::from_be_bytes([c0, c1, c2, c3]));
-    // Longer than any path SQLite takes, it is no name.
+    // SQLite takes a name no longer than its path buffer (512 bytes on Unix) and drops a longer one;
+    // this cap only bounds what is read, refusing such a name on the safe side.
     if magic != JOURNAL_MAGIC || len == 0 || len > 65_536 || u64::from(len) > meta.len() - 16 {
         return false;
     }
     let mut name = vec![0u8; len as usize];
-    if f.seek(SeekFrom::End(-16 - i64::from(len))).and_then(|_| f.read_exact(&mut name)).is_err() {
+    if f.seek(SeekFrom::End(-16 - i64::from(len))).and_then(|_| f.read_exact(&mut name)).is_err() || name[0] == 0 {
         return false;
     }
     let unsigned = name.iter().fold(0u32, |s, &b| s.wrapping_add(u32::from(b)));
@@ -2197,8 +2206,11 @@ mod tests {
         let super_journal = db.with_file_name("planted-mj012345967");
         std::fs::write(&super_journal, format!("{}\0", journal.display())).unwrap();
         let name = super_journal.to_str().unwrap().as_bytes();
-        assert!(name.is_ascii(), "summed alike whether SQLite's char is signed or not");
-        std::fs::write(&journal, super_journal_tail(name, 0)).unwrap();
+        // Summed as this system's `char` sums it, so SQLite reads the name whatever the path holds.
+        let unsigned = name.iter().fold(0u32, |s, &b| s.wrapping_add(u32::from(b)));
+        let signed = name.iter().fold(0u32, |s, &b| s.wrapping_add(i32::from(i8::from_ne_bytes([b])).cast_unsigned()));
+        let off = if std::ffi::c_char::MIN == 0 { 0 } else { signed.wrapping_sub(unsigned) };
+        std::fs::write(&journal, super_journal_tail(name, off)).unwrap();
         (journal, super_journal)
     }
 
@@ -2255,8 +2267,8 @@ mod tests {
         assert_eq!(tables, 0);
     }
 
-    /// A journal that names no super-journal (one too short to, one that doesn't end as one, and
-    /// one whose name's checksum doesn't add up) is left for SQLite to roll back, and the write
+    /// A journal that names no super-journal (one too short to, one that doesn't end as one, one
+    /// whose name's checksum doesn't add up, and ones whose name is of no length or empty) is left for SQLite to roll back, and the write
     /// goes ahead (#4230).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2274,14 +2286,17 @@ mod tests {
         // Ending as one does, with a name of no length.
         let mut nameless = vec![1u8; 600];
         nameless.extend(super_journal_tail(b"", 0));
-        for (i, planted) in [vec![1u8; 4], vec![1u8; 600], miscounted, nameless].into_iter().enumerate() {
+        // And with a name SQLite reads as empty, its first byte 0.
+        let mut empty = vec![1u8; 600];
+        empty.extend(super_journal_tail(b" ", 0));
+        for (i, planted) in [vec![1u8; 4], vec![1u8; 600], miscounted, nameless, empty].into_iter().enumerate() {
             std::fs::write(&journal, planted).unwrap();
             let more = crate::io::GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some(format!("more{i}")) };
             super::write_table_in(&points, &db, crate::raster::Crs::LonLat, &more).unwrap();
         }
         let conn = rusqlite::Connection::open(&db).unwrap();
         let tables: i64 = conn.query_row("SELECT count(*) FROM gpkg_contents", [], |r| r.get(0)).unwrap();
-        assert_eq!(tables, 5);
+        assert_eq!(tables, 6);
     }
 
     /// A super-journal's name is read whether its checksum sums its bytes as signed or unsigned,
