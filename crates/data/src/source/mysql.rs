@@ -1266,7 +1266,9 @@ impl FeatureSource for MysqlSource {
     /// server that waits for RustGIS longer than its `net_write_timeout` (a visit that stalls),
     /// or that sends nothing for the client's read timeout (150 seconds, as a large table
     /// without a key or a view is numbered before its first row), ends the walk with an error,
-    /// never with rows left out.
+    /// never with rows left out. Cancel is looked at before the statement is sent, but not while
+    /// it waits for its first row: a Cancel pressed while the server numbers a table without a
+    /// key or a view waits for that row (up to the read timeout) before the statement is stopped.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
         let req = Request { extent, limit: usize::MAX, own: None };
@@ -1282,6 +1284,7 @@ impl FeatureSource for MysqlSource {
         let sql = self.walk_sql(&self.filter(window.as_deref()));
         self.conn.walk(|c| {
             let id = c.connection_id();
+            crate::progress::check()?;
             let mut result = c.query_iter(sql.as_str()).map_err(err)?;
             if let Some(set) = result.iter() {
                 // The rows left are read to their end as `set` is let go, so the statement is
