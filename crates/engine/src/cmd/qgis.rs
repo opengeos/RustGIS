@@ -630,23 +630,18 @@ fn add_styled_layer(
             if let Some(z) = zmin {
                 q["minZoom"] = json!(z);
             }
-            // Only tile addresses take a zoom range: a TileJSON gives its own, and map.addTiles
-            // says the given one is ignored, so it is passed as is.
-            // (Its placeholders read as map.addTiles reads them: `%7Bz%7D` as `{z}`.)
-            let decoded = rustgis_render::rustgis_tiles::template::decode_placeholders(url).map(|d| d.url);
-            let kind = if *vector { rustgis_map::tiles::TileKind::Vector } else { rustgis_map::tiles::TileKind::Raster };
-            let takes_range = super::tiles::takes_zoom_range_at(kind, decoded.as_deref().unwrap_or(url));
-            // Said once the layer is added, at the level drawn (at most MAX_ZOOM, so map.addTiles
-            // fits nothing more).
+            // Said once the layer is added, and only when it took the level (at most MAX_ZOOM, so
+            // map.addTiles fits nothing more): a source with a zoom range of its own, such as a
+            // TileJSON, ignores the given one, and map.addTiles says so itself.
             let mut fitted = None;
             match (zmin, zmax) {
                 // A zmin above its zmax: map.addTiles refuses a range that draws nothing, so the layer
                 // would be lost. Kept at its zmax, as before #4336, and said.
-                (Some(min), Some(z)) if takes_range && *min > *z => {
+                (Some(min), Some(z)) if *min > *z => {
                     let level = (*z).min(rustgis_map::tiles::MAX_ZOOM);
                     q["minZoom"] = json!(level);
                     q["maxZoom"] = json!(level);
-                    fitted = Some(format!("its zmin {min} above its zmax {z}: drawn at level {level} only"));
+                    fitted = Some((level, format!("its zmin {min} above its zmax {z}: drawn at level {level} only")));
                 }
                 (_, Some(z)) => q["maxZoom"] = json!(z),
                 // A zmin above the default top level (14 for vector tiles, 19 for pictures), with no
@@ -654,20 +649,24 @@ fn add_styled_layer(
                 // its only level, and said.
                 (Some(min), None) => {
                     let top: u8 = if *vector { 14 } else { 19 };
-                    if takes_range && *min > top {
+                    if *min > top {
                         let level = (*min).min(rustgis_map::tiles::MAX_ZOOM);
                         q["minZoom"] = json!(level);
                         q["maxZoom"] = json!(level);
-                        fitted =
-                            Some(format!("its zmin {min} with no zmax, above the default top level {top}: drawn at level {level} only"));
+                        let text = format!("its zmin {min} with no zmax, above the default top level {top}: drawn at level {level} only");
+                        fitted = Some((level, text));
                     }
                 }
                 (None, None) => {}
             }
             let before = s.active_layer;
             let added = s.run_part("map.addTiles", &q)?;
-            if let Some(text) = fitted {
-                report.lost(name, NoteKind::Approximated, LossCode::ChangedRepaired, text);
+            if let Some((level, text)) = fitted {
+                let index = added.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+                let took = index.and_then(|i| s.map().tiles.get(i)).is_some_and(|t| (t.min_zoom, t.max_zoom) == (level, level));
+                if took {
+                    report.lost(name, NoteKind::Approximated, LossCode::ChangedRepaired, text);
+                }
             }
             *tile = landed(s, &added);
             web_settings(s, &added, before, layer, report);
@@ -3578,6 +3577,9 @@ mod tests {
             (url, false, 30, None, (24, 24), Some("drawn at level 24 only")),
             (url, false, 40, Some(30), (24, 24), Some("drawn at level 24 only")),
             (url, true, 12, None, (12, 14), None),
+            // Not a web address: its placeholders aren't decoded, so map.addTiles ignores the
+            // range (and says so itself); nothing said here of a level it didn't take.
+            ("s3://b/%7Bz%7D/%7Bx%7D/%7By%7D.pbf", true, 16, Some(15), (0, 14), None),
         ] {
             let layer = qgis::ProjectLayer {
                 id: "l".into(),
