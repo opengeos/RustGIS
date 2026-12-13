@@ -531,7 +531,7 @@ pub fn commands() -> Vec<C> {
             // A distance outside the range is brought within it, and says so once the layer is known.
             let line_offset_asked = line_offset.filter(|d| !rustgis_map::symbology::LABEL_OFFSET.contains(d));
             let line_offset = line_offset.map(rustgis_map::symbology::label_line_offset);
-            // Along a line, how far past its ends the text may run (points; null: its text size).
+            // Along a line, how far past its ends the text may run (points; null: about three quarters of its text size).
             let overrun = match p.get("overrun") {
                 None => None,
                 Some(Value::Null) => Some(None),
