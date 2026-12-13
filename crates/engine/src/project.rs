@@ -2377,7 +2377,8 @@ impl Project {
         let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none() && !styles_only).map(|a| &a.data);
         let shadows = label_losses::effect_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
         p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
-        if let Some(text) = shared_files_lost(&mut p) {
+        // The snapshots' too as the project opens; not when only its maps or styles are imported.
+        if let Some(text) = shared_files_lost(&mut p, map_limit.is_none() && !styles_only) {
             p.read_notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, text)));
         }
         p.read_notices.extend(repair_notices);
@@ -3196,12 +3197,13 @@ impl Repaired {
     }
 }
 
-/// The raster layers, in the maps and their offline snapshots, whose shared embedded file the
-/// read couldn't find (`embedded_same` naming no layer with one, or an id two layers have: a hand
-/// edit), left without data: marks cleared, one counted notice by map. `None` when there are none.
-fn shared_files_lost(p: &mut Project) -> Option<NoticeText> {
+/// The raster layers, in the maps and (with `snapshots`) their offline snapshots, whose shared
+/// embedded file the read couldn't find (`embedded_same` naming no layer with one, or an id two
+/// layers have: a hand edit), left without data: marks cleared, one counted notice by map. `None`
+/// when there are none.
+fn shared_files_lost(p: &mut Project, snapshots: bool) -> Option<NoticeText> {
     let mut lost = Tally::default();
-    for m in p.maps.iter_mut().chain(p.offline_areas.iter_mut().map(|a| &mut a.data)) {
+    for m in p.maps.iter_mut().chain(p.offline_areas.iter_mut().filter(|_| snapshots).map(|a| &mut a.data)) {
         let mut n = 0;
         for r in m.layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
             n += usize::from(std::mem::take(&mut r.embedded_lost));

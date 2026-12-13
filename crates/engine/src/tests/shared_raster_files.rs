@@ -33,7 +33,7 @@ fn a_shared_raster_file_the_project_lacks_is_said() {
     let rasters = clean.maps[0].layers.iter().filter_map(|l| l.raster.as_ref());
     assert!(rasters.clone().count() == 2 && rasters.into_iter().all(|r| r.embedded.is_some()));
 
-    let mut edited = text;
+    let mut edited = text.clone();
     edited["maps"][0]["layers"][second]["raster"]["embedded_same"] = json!(9999);
     let mut p = Project::from_json(&edited.to_string()).unwrap();
     let said = lost(&mut p);
@@ -42,4 +42,20 @@ fn a_shared_raster_file_the_project_lacks_is_said() {
     assert!(said[0].text.english().starts_with("1 raster layer(s)"), "{}", said[0].text.english());
     let layer = p.maps[0].layers.get(second).and_then(|l| l.raster.as_ref()).unwrap();
     assert!(layer.embedded.is_none() && !layer.embedded_lost);
+
+    // In an offline snapshot: said as the project opens, not when only its maps are imported.
+    let mut file = text_with_snapshot(&edited);
+    file["maps"][0] = text["maps"][0].clone();
+    let mut opened = Project::from_json(&file.to_string()).unwrap();
+    assert_eq!(lost(&mut opened).len(), 1);
+    let mut maps = Project::from_import_maps_json(&file.to_string(), None, 1).unwrap();
+    assert!(lost(&mut maps).is_empty());
+}
+
+/// `edited` with its first map also kept as an offline snapshot.
+fn text_with_snapshot(edited: &Value) -> Value {
+    let mut file = edited.clone();
+    let extent = json!({"min_x": 0.0, "min_y": 0.0, "max_x": 1.0, "max_y": 1.0});
+    file["offline_areas"] = json!([{"name": "Field", "map": "Map", "extent": extent, "created": 0.0, "data": edited["maps"][0].clone()}]);
+    file
 }
