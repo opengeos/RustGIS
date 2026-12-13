@@ -745,6 +745,10 @@ pub enum PrefsLeft {
     Busy,
     /// Writing them failed (the hook said why).
     Failed,
+    /// Nothing is left to save, but settings another copy saved over this one's changes wait for
+    /// a read of the file that succeeds before the window reads them again: tried again on a later
+    /// frame, and not an unsaved setting as the app closes.
+    Reload,
 }
 
 /// What a [`Services::update_pref`] came to.
