@@ -292,6 +292,18 @@ const LEGEND_BOX_REACH_MM: f64 = 4.0;
 /// A rounding, for a side that is on the legend's own rather than outside it.
 const LEGEND_BOX_EPSILON_MM: f64 = 0.01;
 
+/// `(x, y)` turned `degrees` clockwise about `(cx, cy)`: the turn
+/// [`rustgis_map::layout::Element::unturned`] turns back, so a legend's box can be read in the
+/// unturned frame of the box drawn round it, each turning about its own centre (#4406).
+fn turned_about((x, y): (f64, f64), (cx, cy): (f64, f64), degrees: f64) -> (f64, f64) {
+    if degrees == 0.0 {
+        return (x, y);
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (dx, dy) = (x - cx, y - cy);
+    (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+}
+
 /// What a publication places over its map, which a scale bar box measured again must stay off, as
 /// a notice names it: `None` for anything else. A kind says what it is for a north arrow, a legend,
 /// a locator (a map frame that outlines another frame) and the legend's box, a rectangle named as
@@ -301,9 +313,7 @@ const LEGEND_BOX_EPSILON_MM: f64 = 0.01;
 fn placed_over_map(l: &Layout, e: &rustgis_map::layout::Element) -> Option<String> {
     let what = |e: &rustgis_map::layout::Element| e.name.to_lowercase().replace(" box", "");
     // A rectangle hugging a legend is the box drawn round it; one reaching further is a banner,
-    // veil or frame of the user's own, which the scale bar has always grown over. Both boxes are
-    // unturned: an element turns about the centre of its box, so a legend and its box turned
-    // together keep the same reach on every side.
+    // veil or frame of the user's own, which the scale bar has always grown over.
     let hugs_legend = |boxed: &rustgis_map::layout::Element| {
         let (bx, by, bw, bh) = boxed.background_box();
         let (br, bb) = (bx + bw, by + bh);
@@ -312,7 +322,15 @@ fn placed_over_map(l: &Layout, e: &rustgis_map::layout::Element) -> Option<Strin
         let ends = |b: f64, l: f64| b >= l - LEGEND_BOX_EPSILON_MM && b <= l + LEGEND_BOX_REACH_MM;
         l.elements.iter().filter(|x| matches!(x.kind, ElementKind::Legend { .. })).any(|legend| {
             let (lx, ly, lw, lh) = legend.background_box();
-            starts(bx, lx) && ends(br, lx + lw) && starts(by, ly) && ends(bb, ly + lh)
+            let centre = (legend.x + legend.w / 2.0, legend.y + legend.h / 2.0);
+            // Its box read in the rectangle's own unturned frame: each corner turned with the
+            // legend, then through the rectangle, as the two turn about their own centres.
+            let corners = [(lx, ly), (lx + lw, ly), (lx, ly + lh), (lx + lw, ly + lh)]
+                .map(|p| turned_about(p, centre, legend.rotation()))
+                .map(|(x, y)| boxed.unturned(x, y));
+            let (min_x, max_x) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+            let (min_y, max_y) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+            starts(bx, min_x) && ends(br, max_x) && starts(by, min_y) && ends(bb, max_y)
         })
     };
     match &e.kind {

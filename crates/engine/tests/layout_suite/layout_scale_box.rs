@@ -87,6 +87,26 @@ fn a_scale_box_measured_again_stays_off_the_legend_box_however_named() {
     said(&grow_over(&mut s, &boxed, &[legend_box, legend]), "key");
 }
 
+/// A legend and the box round it, each turned a quarter about its own centre, are kept clear of
+/// even with uneven margins: the box is read in its own turned frame (#4406).
+#[test]
+fn a_scale_box_measured_again_stays_off_a_turned_box_hugging_its_legend() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    // The legend at (20, 20) 10 mm square, the box round it at (17.5, 20.5) 15 by 12 mm, both turned
+    // a quarter: their drawn margins are 1, 1, 1 and 4 mm, and each turns about its own centre.
+    let (tx, ty) = (boxed.x - 32.0, boxed.y - 31.0);
+    let legend = s.run("layout.addElement", &json!({"kind": "legend"})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run("layout.update", &json!({"element": legend, "x": 20.0 + tx, "y": 20.0 + ty, "w": 10.0, "h": 10.0, "rotation": 90.0})).unwrap();
+    let key = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run("layout.update", &json!({"element": key, "name": "Key", "x": 17.5 + tx, "y": 20.5 + ty, "w": 15.0, "h": 12.0, "rotation": 90.0}))
+        .unwrap();
+    // The box grows into the 4 mm margin only: the legend itself stays above it.
+    let (after, notices) = grow(&mut s);
+    assert_eq!((after.x, after.w), (boxed.x, boxed.w), "the box stays as it was");
+    said(&notices, "key");
+}
+
 /// A numbered copy of the legend box is still a legend's box (#4406), and so is a copy of the copy,
 /// numbered again.
 #[test]
@@ -167,7 +187,7 @@ fn a_scale_box_measured_again_stays_off_a_locator_however_named_or_copied() {
 }
 
 /// A frame a file saves with its outline only in `more_extents`, its first empty, is a locator too
-/// (#3394, #4406).
+/// (#3394, #4406), renamed so only its kind can say so.
 #[test]
 fn a_scale_box_measured_again_stays_off_a_frame_outlined_through_more_extents() {
     let (mut s, _) = sheet(json!({"locator": "inset"}));
@@ -184,7 +204,11 @@ fn a_scale_box_measured_again_stays_off_a_frame_outlined_through_more_extents() 
             fill: None,
         }));
     }
-    said(&grow_over(&mut s, &boxed, &[locator]), "locator");
+    let kind = &s.project.layouts[li].element(locator).unwrap().kind;
+    let ElementKind::MapFrame { extent_of, more_extents, .. } = kind else { panic!("a frame") };
+    assert_eq!((*extent_of, more_extents.len()), (None, 1), "outlined only through more_extents");
+    s.run("layout.update", &json!({"element": locator, "name": "Detail"})).unwrap();
+    said(&grow_over(&mut s, &boxed, &[locator]), "detail");
 }
 
 /// An element of another kind named as one a publication places over its map is kept clear of, as
