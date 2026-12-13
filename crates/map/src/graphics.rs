@@ -318,7 +318,34 @@ fn windows_offset(utc: u64) -> Option<i32> {
 /// prints. On macOS and the other Unix systems the zone the system names comes from elsewhere
 /// (CoreFoundation, say), and its tz database is the system's own; in the browser, and on Android
 /// and iOS, it is always the zone the system gives.
+///
+/// The answer is kept a second on each thread, as chrono keeps the zone it read, so a draw with
+/// many such texts looks at the system once rather than at each text.
 pub fn zone_unread() -> bool {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        thread_local! {
+            static LAST: std::cell::Cell<Option<(web_time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+        }
+        let now = web_time::Instant::now();
+        if let Some((at, unread)) = LAST.with(std::cell::Cell::get)
+            && now.duration_since(at) < std::time::Duration::from_secs(1)
+        {
+            return unread;
+        }
+        let unread = zone_unread_now();
+        LAST.with(|l| l.set(Some((now, unread))));
+        unread
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// [`zone_unread`], looked up afresh.
+#[cfg(any(windows, target_os = "linux"))]
+fn zone_unread_now() -> bool {
     #[cfg(windows)]
     {
         let utc = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -327,17 +354,15 @@ pub fn zone_unread() -> bool {
     #[cfg(target_os = "linux")]
     {
         let tz = std::env::var("TZ").ok();
+        // None when the file can't be opened, as chrono then looks on; else whether it is a tz file.
         let tz_file = |path: &str| {
+            let mut f = std::fs::File::open(path).ok()?;
             let mut magic = [0u8; 4];
-            std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && magic == *b"TZif"
+            Some(std::io::Read::read_exact(&mut f, &mut magic).is_ok() && magic == *b"TZif")
         };
         let link = |path: &str| std::fs::read_link(path).ok()?.into_os_string().into_string().ok();
         let text = |path: &str| std::fs::read_to_string(path).ok();
         !unix_zone_read(tz.as_deref(), &tz_file, &link, &text)
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        false
     }
 }
 
@@ -346,22 +371,28 @@ pub fn zone_unread() -> bool {
 const ZONE_DIRECTORIES: [&str; 4] = ["/usr/share/zoneinfo", "/share/zoneinfo", "/etc/zoneinfo", "/usr/share/lib/zoneinfo"];
 
 /// Whether chrono reads a time zone on Linux, `TZ` being `tz`: what [`zone_unread`] asks, through
-/// `tz_file` (whether a path is a tz file), `link` (where a link points) and `text` (a file's text),
+/// `tz_file` (none when a path can't be opened, else whether it is a tz file), `link` (where a link points) and `text` (a file's text),
 /// so a test can give them. chrono reads the zone `TZ` names (empty for UTC; `localtime` for
 /// `/etc/localtime`; a path, after a `:` or not, absolute or in [`ZONE_DIRECTORIES`]; else a rule
-/// such as `EST5EDT,M3.2.0,M11.1.0`), or with no `TZ` `/etc/localtime`. Failing that, the zone the
+/// such as `EST5EDT,M3.2.0,M11.1.0`), or with no `TZ` `/etc/localtime`. Of the folders, chrono
+/// reads the first file it can open, a tz file or not. Failing that, the zone the
 /// system names (where `/etc/localtime` links into the tz database, else `/etc/timezone`), from
 /// the tz database. Failing that, UTC: read too when the zone named is UTC ([`utc_named`]).
 #[cfg(any(target_os = "linux", test))]
 fn unix_zone_read(
     tz: Option<&str>,
-    tz_file: &dyn Fn(&str) -> bool,
+    tz_file: &dyn Fn(&str) -> Option<bool>,
     link: &dyn Fn(&str) -> Option<String>,
     text: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
     let found = |path: &str| {
-        if path.starts_with('/') { tz_file(path) } else { ZONE_DIRECTORIES.iter().any(|d| tz_file(&format!("{d}/{path}"))) }
+        if path.starts_with('/') {
+            tz_file(path).unwrap_or(false)
+        } else {
+            ZONE_DIRECTORIES.iter().find_map(|d| tz_file(&format!("{d}/{path}"))).unwrap_or(false)
+        }
     };
+    let tz_file = |path: &str| tz_file(path).unwrap_or(false);
     let own = match tz {
         Some("") => true,
         Some("localtime") => tz_file("/etc/localtime"),
@@ -707,7 +738,13 @@ mod tests {
         // whose tz files are `files`, `/etc/localtime` linking to `link`, `/etc/timezone` holding
         // `named`.
         let read = |tz: Option<&str>, files: &[&str], link: Option<&str>, named: Option<&str>| {
-            let tz_file = |path: &str| files.contains(&path);
+            // A file named with a leading `!` opens but isn't a tz file.
+            let tz_file = |path: &str| {
+                files.iter().find_map(|f| match f.strip_prefix('!') {
+                    Some(bad) => (bad == path).then_some(false),
+                    None => (*f == path).then_some(true),
+                })
+            };
             let link = |path: &str| (path == "/etc/localtime").then(|| link.map(str::to_string)).flatten();
             let text = |path: &str| (path == "/etc/timezone").then(|| named.map(str::to_string)).flatten();
             unix_zone_read(tz, &tz_file, &link, &text)
@@ -727,6 +764,11 @@ mod tests {
         assert!(read(Some("Europe/Berlin"), &[berlin], None, None));
         assert!(read(Some(":Europe/Berlin"), &["/etc/zoneinfo/Europe/Berlin"], None, None));
         assert!(read(Some("/opt/tz/Berlin"), &["/opt/tz/Berlin"], None, None));
+        // chrono reads the first of its folders' files it can open: one that isn't a tz file
+        // there hides a good one further on.
+        assert!(!read(Some("Custom"), &["!/usr/share/zoneinfo/Custom", "/etc/zoneinfo/Custom"], None, None));
+        assert!(read(Some("Custom"), &["/etc/zoneinfo/Custom"], None, None));
+        assert!(!read(Some("/opt/tz/Berlin"), &["!/opt/tz/Berlin"], None, None));
         for rule in ["UTC0", "EST5", "<-03>3", "<+0530>-5:30", "CET-1CEST,M3.5.0,M10.5.0/3", "EST5EDT4,J60/2,300", " JST-9 "] {
             assert!(read(Some(rule), &[], None, None), "{rule}");
         }
