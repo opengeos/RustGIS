@@ -341,7 +341,7 @@ const checkPng = async (bytes, width, height) => {
     bitmap.close();
     const pixels = new Uint32Array(ctx.getImageData(0, 0, width, height).data.buffer);
     return { width, height, varied: pixels.some((pixel) => pixel !== pixels[0]) };
-  })()`).catch(() => { throw new Error("PNG download could not be decoded"); });
+  })()`).catch((e) => { throw new Error(`PNG download could not be decoded: ${e.message}`); });
   if (image.width !== width || image.height !== height) {
     throw new Error(`PNG dimensions: expected ${width}×${height}, got ${image.width}×${image.height}`);
   }
@@ -431,7 +431,7 @@ try {
   await js(`(() => {
     const clipboardData = new DataTransfer();
     clipboardData.setData("text/plain", ${JSON.stringify(script)});
-    document.dispatchEvent(new ClipboardEvent("paste", { clipboardData, cancelable: true }));
+    document.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
     return true;
   })()`);
   const begun = (name) => event("Browser.downloadWillBegin", `script download of ${name}`, (p) => p.suggestedFilename === name);
