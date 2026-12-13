@@ -148,6 +148,39 @@ impl GpkgUpload {
 
 const PAGE_CACHE_KIB: usize = 65_536;
 
+/// How a rollback journal that names a super-journal ends: the name, its length, its checksum,
+/// then these 8 bytes (SQLite's `aJournalMagic`, as its `readSuperJournal` reads them).
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+/// Refuses to write the GeoPackage at `path` while the journal beside it names a super-journal
+/// (#4230). Opened to write, SQLite rolls such a journal back: it reads the super-journal it names,
+/// wherever that is, and may delete it. RustGIS never writes a transaction over several databases,
+/// so a journal it left behind never names one; any other journal is left for SQLite to roll back.
+/// On Unix SQLite names the journal after the file a link leads to, so that one is read too.
+fn refuse_super_journal(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    for db in std::iter::once(path.to_path_buf()).chain(std::fs::canonicalize(path).ok()) {
+        let mut journal = db.into_os_string();
+        journal.push("-journal");
+        // Only a file is rolled back: anything else (a pipe, which would hold an open) is no journal.
+        // Shorter than 16 bytes, it names none.
+        if !std::fs::metadata(&journal).is_ok_and(|m| m.is_file() && m.len() >= 16) {
+            continue;
+        }
+        let Ok(mut f) = std::fs::File::open(&journal) else { continue };
+        let mut tail = [0u8; 8];
+        f.seek(SeekFrom::End(-8))?;
+        f.read_exact(&mut tail)?;
+        if tail == JOURNAL_MAGIC {
+            let name = Path::new(&journal).file_name().unwrap_or_default().to_string_lossy().into_owned();
+            return Err(DataError::Format(format!(
+                "{name} names a super-journal, which RustGIS never writes, so nothing was written: rolling it back, SQLite would read the file it names, and could delete it. If no other program is writing the GeoPackage, move the journal away and write again"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn open_db(path: &Path) -> Result<Connection> {
     crate::open_guard::check_sqlite(path)?;
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
@@ -2131,5 +2164,79 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             assert!(read(Some(OsStr::from_bytes(b"10\xff"))).is_err(), "not Unicode");
         }
+    }
+
+    /// Plants beside the GeoPackage `db` a hot journal that names a super-journal, and that
+    /// super-journal: named as SQLite names one, and listing `db`'s journal, so rolling the journal
+    /// back would read it and delete it (#4230).
+    fn plant_super_journal(db: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let journal = std::path::PathBuf::from(format!("{}-journal", db.display()));
+        let super_journal = db.with_file_name("planted-mj012345967");
+        std::fs::write(&super_journal, format!("{}\0", journal.display())).unwrap();
+        let name = super_journal.to_str().unwrap().as_bytes();
+        let mut bytes = name.to_vec();
+        bytes.extend(u32::try_from(name.len()).unwrap().to_be_bytes());
+        bytes.extend(name.iter().fold(0u32, |sum, &b| sum.wrapping_add(u32::from(b))).to_be_bytes());
+        bytes.extend([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        std::fs::write(&journal, bytes).unwrap();
+        (journal, super_journal)
+    }
+
+    /// Neither a table's edits nor a table added are written into a GeoPackage beside which a
+    /// journal names a super-journal (RustGIS never writes one): SQLite would roll the journal
+    /// back, reading and deleting the super-journal it names. Both are left as they were (#4230).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_write_refuses_a_journal_that_names_a_super_journal() {
+        use crate::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("points.gpkg");
+        let mut points = Dataset::new("points", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        points.push_next(Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![Value::Int(1)]);
+        super::write(&points, &db).unwrap();
+        let table = super::edit::EditTable::open(&db, "points").unwrap();
+        let read = table.read_editable(super::edit::MAX_EDITABLE).unwrap();
+        let (journal, super_journal) = plant_super_journal(&db);
+        let mut changed = read.features[0].clone();
+        changed.attrs[0] = Value::Int(2);
+        let edits = crate::source::edits::Edits { updates: vec![(changed, read.versions[0].1)], ..Default::default() };
+        let saved = table.save(&edits, &table.info().fields, std::iter::empty(), &read.revision, table.coord_crs());
+        assert!(super_journal.exists(), "SQLite deleted the super-journal the planted journal names");
+        let error = saved.err().expect("the edits are refused").to_string();
+        assert!(error.contains("names a super-journal"), "{error}");
+        let more = crate::io::GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some("more".into()) };
+        let added = super::write_table_in(&points, &db, crate::raster::Crs::LonLat, &more);
+        assert!(super_journal.exists(), "SQLite deleted the super-journal the planted journal names");
+        let error = added.err().expect("the table is refused").to_string();
+        assert!(error.contains("names a super-journal"), "{error}");
+        assert!(journal.exists(), "the journal is left for the user");
+        // Moved away, the file is as it was: one point, still numbered 1.
+        std::fs::remove_file(&journal).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let rows: (i64, i64) = conn.query_row("SELECT count(*), max(n) FROM points", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(rows, (1, 1));
+        let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'more'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 0);
+    }
+
+    /// A journal that names no super-journal, one too short to and one that doesn't end as one,
+    /// is left for SQLite to roll back, and the write goes ahead (#4230).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_write_rolls_back_a_journal_that_names_no_super_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("points.gpkg");
+        let mut points = crate::Dataset::new("points", crate::GeometryType::Point, Vec::new());
+        points.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        super::write(&points, &db).unwrap();
+        let journal = std::path::PathBuf::from(format!("{}-journal", db.display()));
+        for (i, planted) in [vec![1u8; 4], vec![1u8; 600]].into_iter().enumerate() {
+            std::fs::write(&journal, planted).unwrap();
+            let more = crate::io::GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some(format!("more{i}")) };
+            super::write_table_in(&points, &db, crate::raster::Crs::LonLat, &more).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let tables: i64 = conn.query_row("SELECT count(*) FROM gpkg_contents", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 3);
     }
 }
