@@ -570,7 +570,7 @@ pub struct TableRows<'a> {
     pub descending: bool,
     /// Only the layer's selected features.
     pub selected_only: bool,
-    /// Only these rows, a flag a row: those the table's frame shows, its filters applied. None,
+    /// Only these rows, a flag per row: those the table's frame shows, its filters applied. None,
     /// every row the definition query keeps.
     pub shown: Option<&'a [bool]>,
 }

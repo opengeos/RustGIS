@@ -153,7 +153,7 @@ fn named(t: &TableCut) -> String {
 }
 
 /// The features of `layer` a map frame `w` by `h` points, shaped `shape`, looking at `map` through
-/// `camera` shows, a flag a row: those its filters draw at the frame's scale (`env`) whose shape
+/// `camera` shows, a flag per row: those its filters draw at the frame's scale (`env`) whose shape
 /// reaches into the frame's, whether or not the layer is turned on. A frame shaped by a layer's
 /// polygons counts its box.
 // shortcut: every drawn row is projected on each call, as drawing the map frame projects it; a box
@@ -170,7 +170,9 @@ pub(super) fn rows_in_frame(
     let ds = &layer.dataset;
     let flat = map.flat();
     let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(camera, w, h));
-    let (Ok(to_lonlat), Ok(held)) = (ds.lonlat_conversion(), flat.held(ds.coord_crs())) else { return vec![false; rows.len()] };
+    let Ok(held) = flat.held(ds.coord_crs()) else { return vec![false; rows.len()] };
+    // Only a globe places a layer by longitude and latitude.
+    let to_lonlat = globe.as_ref().and_then(|_| ds.lonlat_conversion().ok());
     // A tilted frame draws nothing over its horizon.
     let sky = if globe.is_some() { 0.0 } else { camera.sky_y(h).unwrap_or(0.0) };
     let outline: Vec<Coord> = shape.outline().into_iter().map(|(x, y)| Coord::new(x * w, (y * h).max(sky))).collect();
@@ -196,7 +198,7 @@ pub(super) fn rows_in_frame(
             let holds_middle = |p| matches!(g, Geometry::Polygon(polys) if polys.iter().any(|r| polygon_contains(r, p)));
             middle.is_some_and(holds_middle)
                 || match &globe {
-                    Some(globe) => reaches(&on_globe(globe, &to_lonlat.geometry(g)), &outline),
+                    Some(globe) => to_lonlat.as_ref().is_some_and(|to| reaches(&on_globe(globe, &to.geometry(g)), &outline)),
                     None => reaches(&held.geometry(g).0, &ground),
                 }
         })
