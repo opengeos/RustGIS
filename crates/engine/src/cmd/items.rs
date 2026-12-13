@@ -904,19 +904,20 @@ impl LabelsPut {
         }
         // A class's labels moved to the layer's own field, or to none: said as the loss it is (#4382).
         if !self.moved.is_empty() {
+            use crate::notice_text::NoticeText;
+            let list = ("list", crate::listed(&self.moved).into());
             let text = if self.moved.len() == 1 {
-                format!(
-                    "{what}: 1 label class now labels another field (or none), because the layer doesn't have the field it named, or it named none: {}",
-                    crate::listed(&self.moved)
+                NoticeText::format(
+                    "{what}: 1 label class now labels another field (or none), because the layer doesn't have the field it named, or it named none: {list}",
+                    [("what", what.to_string().into()), list],
                 )
             } else {
-                format!(
-                    "{what}: {} label classes now label other fields (or none), because the layer doesn't have the fields they named, or they named none: {}",
-                    self.moved.len(),
-                    crate::listed(&self.moved)
+                NoticeText::format(
+                    "{what}: {count} label classes now label other fields (or none), because the layer doesn't have the fields they named, or they named none: {list}",
+                    [("what", what.to_string().into()), ("count", self.moved.len().to_string().into()), list],
                 )
             };
-            s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
+            s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text);
         }
         if self.lost > 0 {
             let text = format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost);
