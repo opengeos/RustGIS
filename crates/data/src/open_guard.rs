@@ -102,9 +102,15 @@ fn check_for(path: &Path, named: &Path) -> std::io::Result<()> {
 /// link to a file elsewhere has them beside that file, under its name, and those are checked as
 /// the database's own.
 pub fn check_sqlite(path: &Path) -> std::io::Result<()> {
+    // With no guard in place (a user's own read, each tile of a layer) nothing is refused: no
+    // companion path is built.
+    if GUARD.with(|g| g.borrow().is_none()) {
+        return Ok(());
+    }
     check(path)?;
-    let guarded = GUARD.with(|g| g.borrow().is_some());
-    let real = if cfg!(unix) && guarded { std::fs::canonicalize(path).ok() } else { None };
+    // The resolved name's companions, where a link or a resolved folder spells it otherwise; the
+    // same spelling's were checked by name.
+    let real = if cfg!(unix) { std::fs::canonicalize(path).ok().filter(|real| real.as_path() != path) } else { None };
     let companion = |of: &Path, suffix: &str| {
         let mut companion = of.as_os_str().to_owned();
         companion.push(suffix);

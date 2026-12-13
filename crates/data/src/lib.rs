@@ -526,7 +526,8 @@ impl std::ops::Deref for Features {
 /// Storage helpers for tests only (`row-slice`).
 #[cfg(any(test, feature = "row-slice"))]
 impl Features {
-    /// Maximum rows in a storage part, for fixtures that cross part boundaries.
+    /// Maximum rows in a storage part, for fixtures that cross part boundaries. Not a stable
+    /// limit: the part size may change between versions, so only tests should use it.
     #[doc(hidden)]
     pub const ROWS_PER_PART: usize = columns::PART;
 

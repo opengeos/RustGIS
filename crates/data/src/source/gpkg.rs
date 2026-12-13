@@ -2083,6 +2083,8 @@ mod tests {
         let writer = rusqlite::Connection::open(&path).unwrap();
         // The fixture changes attributes only. The external writer has no spatial trigger functions.
         writer.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).unwrap();
+        // `FLOATING POINT` holds `INT` (in "POINT"), which SQLite ranks over REAL: an integer
+        // column, guardable for that reason. The REAL-affinity case is `double precision` below.
         writer.execute_batch("ALTER TABLE points ADD COLUMN amount FLOATING POINT;").unwrap();
         assert!(super::can_guard_row_lengths(&writer, "points", "geom").unwrap());
         writer
@@ -2094,6 +2096,8 @@ mod tests {
         let source = super::GpkgSource::open(&path, Some("points")).unwrap();
         let (loaded, _) = super::super::materialize_up_to(&source, 4 << 20, "row budget").unwrap();
         assert_eq!(loaded.features.len(), 1);
+        // The REAL column's 256 KiB value is what a smaller budget refuses.
+        assert!(super::super::materialize_up_to(&source, 64 << 10, "row budget").is_err());
     }
 
     /// Inspection, opening and later traversal all retain the one uploaded database.

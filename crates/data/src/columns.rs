@@ -1286,13 +1286,14 @@ impl Table {
         step: &mut dyn FnMut() -> Result<(), E>,
     ) -> Result<Vec<Vec<Arc<Col>>>, E> {
         let mut built = Vec::new();
+        // The metadata is charged once, before the parts are reserved for.
+        if !self.parts.is_empty() {
+            crate::rows_copy::allocate(self.column_build_metadata_bytes(n));
+            built.reserve_exact(self.parts.len());
+        }
         for p in &self.parts {
             let len = p.len();
             step()?;
-            if built.is_empty() {
-                crate::rows_copy::allocate(self.column_build_metadata_bytes(n));
-                built.reserve_exact(self.parts.len());
-            }
             let bytes = column_buffer_bytes(len).saturating_add(len.saturating_mul(value.heap_bytes(&allocation_block)));
             crate::rows_copy::allocate(n.saturating_mul(bytes));
             let mut cols: Vec<Vec<Value>> = (0..n).map(|_| Vec::with_capacity(len)).collect();
@@ -1438,7 +1439,9 @@ impl Table {
         left.len() + right.len() <= PART && left.fill_from(right)
     }
 
-    /// Packs each run of owned parts, leaving shared parts that kept all their rows in place.
+    /// Keeps the rows `keep` selects. Partly kept parts are rebuilt; the rows of each part move
+    /// into the previous output part while both are owned and the rows fit, and wholly kept shared
+    /// parts stay shared.
     pub(crate) fn retain(&mut self, keep: &[bool], copy: &mut dyn FnMut(usize)) {
         let parts = std::mem::take(&mut self.parts);
         let mut out: Vec<Part> = Vec::with_capacity(parts.len());
@@ -1635,7 +1638,9 @@ fn make_dense_mut<'a>(v: &'a mut Arc<Col>, copy: &mut dyn FnMut(usize)) -> &'a m
             // Decoded straight from the shared column: no copy of the encoded one is made, so the
             // decoded bytes are all it allocates.
             copy(bytes);
-            let decoded = (0..v.len()).filter_map(|i| v.get(i).cloned()).collect();
+            // Exactly as long as charged: a collect from `filter_map` would grow by doubling.
+            let mut decoded = Vec::with_capacity(v.len());
+            decoded.extend((0..v.len()).filter_map(|i| v.get(i).cloned()));
             *v = Arc::new(Col::dense(decoded));
         } else {
             crate::rows_copy::allocate(bytes);

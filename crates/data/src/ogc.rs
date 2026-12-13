@@ -3651,9 +3651,15 @@ fn cut_note(url: &str, bytes: &[u8], totals: bool) -> Option<(String, bool)> {
         return gml_cut(url, bytes).map(|note| (note, false));
     }
     let answer: CutMembers = serde_json::from_slice(bytes).ok()?;
-    let properties = answer.properties.and_then(|p| serde_json::from_str::<serde_json::Value>(p.get()).ok());
+    // Only the flag is read of `properties`: its other members are skipped, not built.
+    #[derive(Deserialize)]
+    struct RecordLimit {
+        #[serde(rename = "exceededTransferLimit")]
+        exceeded: Option<serde_json::Value>,
+    }
+    let in_properties = answer.properties.and_then(|p| serde_json::from_str::<RecordLimit>(p.get()).ok()).and_then(|p| p.exceeded);
     let flagged = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_bool) == Some(true);
-    if flagged(answer.exceeded.as_ref()) || flagged(properties.as_ref().and_then(|p| p.get("exceededTransferLimit"))) {
+    if flagged(answer.exceeded.as_ref()) || flagged(in_properties.as_ref()) {
         return Some((RECORD_LIMIT.into(), true));
     }
     let followed = answer.links.as_ref().is_some_and(|links| next_page(url, &serde_json::json!({ "links": links })).is_some());
