@@ -829,26 +829,36 @@ pub(super) struct LabelsPut {
     foreign: usize,
     lost: usize,
     relock: bool,
+    /// Classes whose field the layer doesn't have, labelling another of its fields instead: the
+    /// class, the field it named and the field it labels (#4382).
+    repointed: Vec<(String, String, String)>,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
 /// its own features, in the class of the same name (Default in Default). Unless `as_given` (a
 /// pasted symbology, whose fields were checked against the layer), the label field stays if the
-/// new one isn't in the layer, and classes on a missing field move to another.
+/// new one isn't in the layer, and classes on a missing field move to another; each class whose
+/// text that changes is returned to be said.
 pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling, as_given: bool) -> LabelsPut {
     let field = l.labels.default.field.clone();
     let (foreign, lost) = carry_moves(&l.labels, &mut labels);
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
     l.labels = labels;
+    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new() };
     if as_given {
-        return LabelsPut { foreign, lost, relock };
+        return put;
     }
-    if l.dataset.field_index(&l.labels.default.field).is_none() {
-        l.labels.default.field = field;
+    let default = &mut l.labels.default;
+    if l.dataset.field_index(&default.field).is_none() {
+        let named = std::mem::replace(&mut default.field, field);
+        // A style that named no field, or labels by an expression that reads, shows the same text.
+        if !named.is_empty() && !rustgis_map::symbology::labels_by_text(default, &l.dataset) && named != default.field {
+            put.repointed.push((default.name.clone(), named, default.field.clone()));
+        }
     }
-    l.labels.repoint_missing_fields(&l.dataset);
-    LabelsPut { foreign, lost, relock }
+    put.repointed.extend(l.labels.repoint_missing_fields(&l.dataset));
+    put
 }
 
 impl LabelsPut {
@@ -865,6 +875,7 @@ impl LabelsPut {
         self.foreign = self.foreign.max(other.foreign);
         self.lost = self.lost.saturating_add(other.lost);
         self.relock |= other.relock;
+        self.repointed.extend(other.repointed);
     }
 
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
@@ -881,6 +892,17 @@ impl LabelsPut {
         if self.lost > 0 {
             let text = format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost);
             s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelMove, text.into());
+        }
+        if !self.repointed.is_empty() {
+            let field = |f: &str| if f.is_empty() { "no field".to_string() } else { format!("'{f}'") };
+            let classes: Vec<String> =
+                self.repointed.iter().map(|(class, named, now)| format!("{class} labels {} in place of '{named}'", field(now))).collect();
+            let text = format!(
+                "{} label class(es) in {what} name a field the layer doesn't have, so they label another: {}",
+                self.repointed.len(),
+                classes.join("; ")
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
         }
     }
 }
