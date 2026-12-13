@@ -1,0 +1,157 @@
+//! A publication's scale bar box measured again stays off the legend box, a locator or a north
+//! arrow whatever they are called and whether or not they are a copy (#4406): a kind says what
+//! some of them are, and the names a publication gives them are found with a copy's number aside.
+
+use super::*;
+use rustgis_map::layout::Element;
+
+fn publish(s: &mut Session, parts: Value) -> Result<Value, String> {
+    let mut p = json!({"profile": "a4-portrait", "extent": [-30.0, -30.0, -20.0, -22.0]});
+    p.as_object_mut().unwrap().extend(parts.as_object().unwrap().clone());
+    s.run("layout.publication", &p)
+}
+
+fn sheet(parts: Value) -> (Session, Value) {
+    let mut s = world();
+    let r = publish(&mut s, parts).unwrap();
+    (s, r)
+}
+
+fn find<'a>(s: &'a Session, name: &str) -> &'a Element {
+    s.project.layouts.last().unwrap().elements.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("no {name}"))
+}
+
+fn id(s: &Session, name: &str) -> u32 {
+    find(s, name).id
+}
+
+/// The scale bar box narrowed by a short text and a small scale, as the tests below grow it again.
+fn narrow(s: &mut Session) -> Element {
+    s.run("layout.update", &json!({"element": id(s, "Scale"), "text": "{scale}"})).unwrap();
+    s.run("layout.update", &json!({"element": id(s, "Map Frame"), "scale": 1_500_000.0})).unwrap();
+    find(s, "Scale Box").clone()
+}
+
+/// Puts every element of `elements` beside the narrow box `boxed`, on the side the box grows to:
+/// their left when the box keeps its right edge.
+fn beside(s: &mut Session, boxed: &Element, elements: &[u32]) {
+    let map = find(s, "Map Frame");
+    let x = if boxed.x + boxed.w / 2.0 > map.x + map.w / 2.0 { boxed.x - 5.5 } else { boxed.x + boxed.w + 0.5 };
+    for element in elements {
+        s.run("layout.update", &json!({"element": element, "x": x, "y": boxed.y, "w": 5.0, "h": 5.0})).unwrap();
+    }
+}
+
+/// The scale box after a longer text and another scale, and what the notices said.
+fn grow(s: &mut Session) -> (Element, Vec<String>) {
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id(s, "Scale"), "text": "Escala aproximada da folha {scale}"})).unwrap();
+    s.run("layout.update", &json!({"element": id(s, "Map Frame"), "scale": 30_000_000.0})).unwrap();
+    let said = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    (find(s, "Scale Box").clone(), said)
+}
+
+/// Grows the box `boxed` with `elements` beside it and checks it stayed as it was, giving what the
+/// notices said.
+fn grow_over(s: &mut Session, boxed: &Element, elements: &[u32]) -> Vec<String> {
+    beside(s, boxed, elements);
+    let (after, said) = grow(s);
+    assert_eq!((after.id, after.x, after.w), (boxed.id, boxed.x, boxed.w), "the box stays as it was");
+    said
+}
+
+fn said(notices: &[String], what: &str) {
+    let want = format!("would now cover the {what}");
+    assert!(notices.iter().any(|t| t.contains(&want)), "{want} not in {notices:?}");
+}
+
+/// The scale box stays off the legend box under its own name, and under one its user gives it: a
+/// renamed box is still the rectangle holding the legend (#4398, #4406).
+#[test]
+fn a_scale_box_measured_again_stays_off_the_legend_box_however_named() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let legend_box = id(&s, "Legend Box");
+    said(&grow_over(&mut s, &boxed, &[legend_box]), "legend");
+
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let (legend_box, legend) = (id(&s, "Legend Box"), id(&s, "Legend"));
+    s.run("layout.update", &json!({"element": legend_box, "name": "Key"})).unwrap();
+    said(&grow_over(&mut s, &boxed, &[legend_box, legend]), "key");
+}
+
+/// A numbered copy of the legend box is still a legend's box (#4406).
+#[test]
+fn a_scale_box_measured_again_stays_off_a_copy_of_the_legend_box() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let copy = s.run("layout.duplicateElement", &json!({"element": id(&s, "Legend Box")})).unwrap();
+    assert_eq!(copy["name"], "Legend Box 2");
+    let copy = copy["element"].as_u64().unwrap() as u32;
+    said(&grow_over(&mut s, &boxed, &[copy]), "legend 2");
+}
+
+/// A rectangle of the user's own is no legend's box: the box is measured again over it as it
+/// always was, and nothing is said (#4406).
+#[test]
+fn a_scale_box_measured_again_grows_over_a_plain_rectangle() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let own = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap() as u32;
+    // A neatline frames the page, and is a plain rectangle over it once moved like any other.
+    assert_eq!(find(&s, "Neatline").id, own);
+    beside(&mut s, &boxed, &[own]);
+    let (after, said) = grow(&mut s);
+    assert!(after.w > boxed.w, "the box grew from {} mm", boxed.w);
+    assert!(!said.iter().any(|t| t.contains("would now cover")), "nothing said: {said:?}");
+}
+
+/// A locator is a frame that outlines another, so a renamed one and a numbered copy are kept clear
+/// of too (#4406), as the original is: the name keeps a copy one when its outline is removed.
+#[test]
+fn a_scale_box_measured_again_stays_off_a_locator_however_named_or_copied() {
+    for name in ["Locator", "Detail"] {
+        let (mut s, _) = sheet(json!({"locator": "inset"}));
+        let boxed = narrow(&mut s);
+        let locator = id(&s, "Locator");
+        if name != "Locator" {
+            s.run("layout.update", &json!({"element": locator, "name": name})).unwrap();
+        }
+        said(&grow_over(&mut s, &boxed, &[locator]), &name.to_lowercase());
+    }
+
+    let (mut s, _) = sheet(json!({"locator": "inset"}));
+    let boxed = narrow(&mut s);
+    let copy = s.run("layout.duplicateElement", &json!({"element": id(&s, "Locator")})).unwrap();
+    assert_eq!(copy["name"], "Locator 2");
+    said(&grow_over(&mut s, &boxed, &[copy["element"].as_u64().unwrap() as u32]), "locator 2");
+
+    let (mut s, _) = sheet(json!({"locator": "inset"}));
+    let boxed = narrow(&mut s);
+    let copy = s.run("layout.duplicateElement", &json!({"element": id(&s, "Locator")})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run("layout.update", &json!({"element": copy, "extentIndicator": false})).unwrap();
+    said(&grow_over(&mut s, &boxed, &[copy]), "locator 2");
+}
+
+/// An element of another kind named as one a publication places over its map is kept clear of, as
+/// its name always did (#4406): here an ellipse named as the north arrow.
+#[test]
+fn a_scale_box_measured_again_stays_off_another_kind_named_north_arrow() {
+    let (mut s, _) = sheet(json!({"northArrow": "none"}));
+    let boxed = narrow(&mut s);
+    let arrow = s.run("layout.addElement", &json!({"kind": "ellipse"})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run("layout.update", &json!({"element": arrow, "name": "North Arrow"})).unwrap();
+    said(&grow_over(&mut s, &boxed, &[arrow]), "north arrow");
+}
+
+/// A box with nothing near it is measured again and says nothing: the keep-clear rule holds the
+/// box only where it would newly cover one of them.
+#[test]
+fn a_scale_box_measured_again_says_nothing_it_leaves_clear() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let (after, said) = grow(&mut s);
+    assert!(after.w > boxed.w, "the box grew from {} mm", boxed.w);
+    assert!(!said.iter().any(|t| t.contains("would now cover")), "nothing said: {said:?}");
+}

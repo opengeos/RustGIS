@@ -267,8 +267,46 @@ pub(in crate::cmd::layout) fn scale_text_mm(text: &str, text_pt: f64, bold: bool
     text.lines().map(|line| crate::render::report::width_mm(line, text_pt as f32, bold)).fold(0.0, f64::max) + 2.0
 }
 
-/// What a publication places over its map, which a scale bar box measured again must stay off.
-pub(in crate::cmd::layout) const PLACED_OVER_MAP: [&str; 5] = ["Legend Box", "Locator", "Locator Inset", "Locator Globe", "North Arrow"];
+/// The names a publication gives what it places over its map, which a scale bar box measured again
+/// must stay off, a copy's number aside ([`unnumbered`], #4406).
+const PLACED_OVER_MAP: [&str; 5] = ["Legend Box", "Locator", "Locator Inset", "Locator Globe", "North Arrow"];
+
+/// `name` without the ` <digits>` [`crate::cmd::numbered_within`] gives a copy, so the name a
+/// publication gives an element is found again with a copy's number (#4406).
+fn unnumbered(name: &str) -> &str {
+    match name.rsplit_once(' ') {
+        Some((base, number)) if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
+/// What a publication places over its map, which a scale bar box measured again must stay off, as
+/// a notice names it: `None` for anything else. A kind says what it is for a north arrow, a legend,
+/// a locator (a map frame that outlines another frame) and the legend's box, a rectangle named as
+/// the publication names it or holding the legend (#4406); any other kind is one of
+/// [`PLACED_OVER_MAP`] by the name it was given, a copy's number aside, as it always was: a name is
+/// the user's to change (#4398), so kind and name are each asked. The name still says which one.
+fn placed_over_map(l: &Layout, e: &rustgis_map::layout::Element) -> Option<String> {
+    let what = |e: &rustgis_map::layout::Element| e.name.to_lowercase().replace(" box", "");
+    // The legend sits in the box drawn round it, which is a plain rectangle like any other.
+    let holds_legend = |boxed: &rustgis_map::layout::Element| {
+        let inside = |legend: &rustgis_map::layout::Element| {
+            let (x, y, w, h) = legend.bounds();
+            [(x, y), (x + w, y), (x, y + h), (x + w, y + h)].into_iter().all(|(x, y)| boxed.contains(x, y))
+        };
+        l.elements.iter().any(|x| matches!(x.kind, ElementKind::Legend { .. }) && inside(x))
+    };
+    match &e.kind {
+        ElementKind::NorthArrow { .. } => Some("north arrow".to_string()),
+        ElementKind::Legend { .. } => Some(what(e)),
+        ElementKind::MapFrame { extent_of, more_extents, .. } if extent_of.is_some() || !more_extents.is_empty() => {
+            Some(e.name.to_lowercase())
+        }
+        ElementKind::Rectangle { .. } if unnumbered(&e.name) == "Legend Box" || holds_legend(e) => Some(what(e)),
+        _ if PLACED_OVER_MAP.contains(&unnumbered(&e.name)) => Some(what(e)),
+        _ => None,
+    }
+}
 
 /// What a publication's scale bar box is measured from: its frame (id, map, centre, scale, width),
 /// its bar (id, and the bar as it is set: every setting changes its labels or their room) and the
@@ -374,8 +412,10 @@ pub(in crate::cmd::layout) fn frame_view_changed(s: &mut Session, li: usize, fra
 /// is measured again: one set by hand keeps its width. A change to the text under the bar or to
 /// anything of the bar's that changes its labels or their room (its units, divisions, text size,
 /// subdivisions, divisions before zero, labels, unit label and where it sits, decimals, fit or font)
-/// measures it again too, with every setting the bar has. A box that would then cover the legend,
-/// locator or north arrow, which it didn't, stays as it was, which is said.
+/// measures it again too, with every setting the bar has. A box that would then newly cover the
+/// legend's box, a legend, a locator or a north arrow — told by their kinds, or by the names a
+/// publication gives them, a copy's number aside ([`placed_over_map`]) — stays as it was, which is
+/// said.
 pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before: &BoxBasis) {
     let frame = before.frame;
     let Some(now) = scale_box_basis(s, li).filter(|b| b.frame == frame) else { return };
@@ -422,11 +462,7 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     let newly = l
         .elements
         .iter()
-        // A north arrow under any name: one added again is numbered (#4352).
-        .filter_map(|e| match &e.kind {
-            ElementKind::NorthArrow { .. } => Some((e, "north arrow".to_string())),
-            _ => PLACED_OVER_MAP.contains(&e.name.as_str()).then(|| (e, e.name.to_lowercase().replace(" box", ""))),
-        })
+        .filter_map(|e| placed_over_map(l, e).map(|what| (e, what)))
         .find(|(e, _)| e.visible && covers((x, w), e) && !covers((boxed.x, boxed.w), e))
         .map(|(_, what)| what);
     if let Some(what) = newly {
