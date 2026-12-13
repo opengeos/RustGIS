@@ -41897,14 +41897,17 @@ fn size_by_and_sync_state_reads_ahead_count_their_rows() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut s = world();
     s.undo_memory.memory = None;
-    let path = dir.join("towns.shp");
-    s.run("share.exportLayer", &json!({"layer": "Cities", "path": path})).unwrap();
-    s.run("layer.addData", &json!({"path": path, "name": "towns"})).unwrap();
-    s.run("edit.addField", &json!({"layer": "towns", "name": "n", "type": "double"})).unwrap();
+    // Lines, which Size by Field applies to drawn with one symbol (points need classes): a layer
+    // it doesn't apply to has nothing read ahead.
+    let path = dir.join("rivers.shp");
+    s.run("share.exportLayer", &json!({"layer": "Rivers", "path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "streams"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "streams", "name": "n", "type": "double"})).unwrap();
     s.clear_history();
-    for (command, p) in [("layer.sizeBy", json!({"layer": "towns", "field": "n"})), ("source.syncState", json!({"layer": "towns"}))] {
+    for (command, p) in [("layer.sizeBy", json!({"layer": "streams", "field": "n"})), ("source.syncState", json!({"layer": "streams"}))] {
         let read = read_ahead(&mut s, command, &p).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
-        s.run("edit.setValue", &json!({"layer": "towns", "row": 0, "field": "name", "value": "y".repeat(4096)})).unwrap();
+        // A value of its own each time, so each edit replaces the rows the read holds.
+        s.run("edit.setValue", &json!({"layer": "streams", "row": 0, "field": "name", "value": command.repeat(512)})).unwrap();
         s.clear_history();
         let with_read = s.undo_memory.held(&s.project, &[], &[]);
         drop(read);
