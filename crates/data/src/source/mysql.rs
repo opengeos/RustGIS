@@ -344,24 +344,13 @@ impl Conn {
     }
 
     /// Stops the statement connection `id` is running (`KILL QUERY`, which a connection's own
-    /// user may run), from a connection of its own, opened for it and closed after, on a thread
-    /// of its own: the walk meanwhile lets go of its result, which reads to its end until the
-    /// statement stops. A kill that fails leaves that result to read to its end.
+    /// user may run), from a connection of its own, opened for it and closed after. It returns
+    /// once the kill was sent, within the connect timeout, so a walk lets go of its result after
+    /// it, and the rest of that result reads only until the statement stops. A kill that fails
+    /// leaves that result to read to its end.
     fn kill_query(&self, id: u32) {
-        fn kill(cfg: &Config, password: Option<&str>, id: u32) {
-            if let Ok(((mut c, _), _)) = open_client(cfg, password) {
-                let _ = c.query_drop(format!("KILL QUERY {id}"));
-            }
-        }
-        let (cfg, password) = (self.reconnect_cfg(), self.password.clone());
-        let (theirs, their_password) = (cfg.clone(), password.clone());
-        // Without a thread, the kill runs here, before the result is let go.
-        if std::thread::Builder::new()
-            .name("rustgis-mysql-kill".into())
-            .spawn(move || kill(&theirs, their_password.as_deref(), id))
-            .is_err()
-        {
-            kill(&cfg, password.as_deref(), id);
+        if let Ok(((mut c, _), _)) = open_client(&self.reconnect_cfg(), self.password.as_deref()) {
+            let _ = c.query_drop(format!("KILL QUERY {id}"));
         }
     }
 }
@@ -1294,13 +1283,14 @@ impl FeatureSource for MysqlSource {
                 // The rows left are read to their end as `set` is let go, so the statement is
                 // stopped before then.
                 for row in set {
-                    let visited = row.map_err(err).and_then(|row| {
-                        out.matched += 1;
-                        if let Some(f) = self.kept(&row, &req, &mut out) {
-                            chunks.push(f)?;
-                        }
-                        crate::progress::step(1)
-                    });
+                    // A row the server failed to send ended its statement.
+                    let row = row.map_err(err)?;
+                    out.matched += 1;
+                    let visited = match self.kept(&row, &req, &mut out) {
+                        Some(f) => chunks.push(f),
+                        None => Ok(()),
+                    }
+                    .and_then(|()| crate::progress::step(1));
                     if let Err(e) = visited {
                         self.conn.kill_query(id);
                         return Err(e);
