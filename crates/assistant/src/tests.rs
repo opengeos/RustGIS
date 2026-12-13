@@ -3041,6 +3041,7 @@ fn every_api_says_its_tokens_streamed_or_not() {
     // A trailing chunk with no counts doesn't hide an earlier chunk's.
     assert_eq!(usage(Api::Gemini, stream(&[gemini.clone(), json!({"usageMetadata": null})])), want);
     assert_eq!(usage(Api::Gemini, stream(&[gemini.clone(), json!({"usageMetadata": {}})])), want);
+    assert_eq!(usage(Api::Gemini, stream(&[gemini.clone(), json!({"usageMetadata": {"promptTokenCount": null}})])), want);
     // Output after the last counts isn't in them: the total is short.
     let after = json!({"candidates": [{"content": {"parts": [{"text": " there"}]}, "finishReason": "STOP"}], "usageMetadata": null});
     let got = usage(Api::Gemini, stream(&[gemini, after]));

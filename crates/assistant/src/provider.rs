@@ -1253,9 +1253,10 @@ fn gemini_assembled(events: &[Value]) -> Value {
     let mut parts: Vec<Value> = Vec::new();
     let mut finish = Value::Null;
     let mut feedback = Value::Null;
-    // The last counts given; a chunk with none (null, `{}`) doesn't hide them. Output that comes
-    // after them isn't in them, so the total is then short.
-    let counted = events.iter().rposition(|e| e.get("usageMetadata").and_then(Value::as_object).is_some_and(|u| !u.is_empty()));
+    // The last counts given; a chunk without a count (null, `{}`, only nulls) doesn't hide them.
+    // Output that comes after them isn't in them, so the total is then short.
+    let counted =
+        events.iter().rposition(|e| e.get("usageMetadata").and_then(Value::as_object).is_some_and(|u| u.values().any(Value::is_u64)));
     let usage = counted.and_then(|i| events.get(i)).and_then(|e| e.get("usageMetadata")).cloned().map(|mut u| {
         let later = events.get(counted.map_or(0, |i| i + 1)..).unwrap_or_default();
         let more = later.iter().any(|e| e.pointer("/candidates/0/content/parts").and_then(Value::as_array).is_some_and(|p| !p.is_empty()));
