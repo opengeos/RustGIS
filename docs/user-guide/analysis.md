@@ -2282,14 +2282,15 @@ their name.
   `gp.run` per tool in run order, to carry on from there. Every layer a line makes is named by the
   line, a name not yet on the map: an output node's, the tool's own output name, or the tool's. The
   layers and feature counts are those of a run; results without an output node may be named
-  differently. Intermediate layers are kept (their `layer.remove` lines are written commented out).
-  Refused with a reason: a model from a file; a model saved as steps, asked for by name; a tool that
-  writes a file; a tool whose result's name isn't known before it runs (Split, Kriging, Join Field,
-  Flowpath Characteristics, GeoLibre and plugin tools); a tool that reads one that makes no new
-  layer (a selection, a change in place, a table), or an output node after one; a layer typed into a
-  tool that isn't on the map; and a result name over 200 characters. Run the script on a map that
-  doesn't yet have its layers: a taken name gets a number, and the next line would read the old
-  layer.
+  differently. An output keeps the name it asks for even where a run would number it, because a
+  temporary result took that name by default. Intermediate layers are kept (their `layer.remove`
+  lines are written commented out). Refused with a reason: a model from a file; a model saved as
+  steps, asked for by name; a tool that writes a file; a tool whose result's name isn't known before
+  it runs (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools); a tool
+  that reads one that makes no new layer (a selection, a change in place, a table), or an output
+  node after one; a layer typed into a tool that isn't on the map; and a result name over 200
+  characters. Run the script on a map that doesn't yet have its layers: a taken name gets a number,
+  and the next line would read the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step

@@ -943,6 +943,20 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
     // inputs read (a table's name too, which a layer of that name would hide).
     let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
     taken.extend(g.nodes.iter().filter_map(|n| n.layer.as_ref().map(|l| l.to_ascii_lowercase())));
+    // The layers typed into a tool rather than wired.
+    let typed = |n: &ModelNode| -> Vec<String> {
+        let mut out = Vec::new();
+        for port in input_ports(n) {
+            match n.params.get(port.id) {
+                _ if g.edges.iter().any(|e| e.to == n.id && e.to_port == port.id) => {}
+                Some(Value::String(v)) => out.extend(port_parts(v, port.many).filter(|x| !x.is_empty()).map(str::to_string)),
+                Some(Value::Array(a)) => out.extend(a.iter().filter_map(Value::as_str).map(str::to_string)),
+                _ => {}
+            }
+        }
+        out
+    };
+    taken.extend(g.nodes.iter().flat_map(&typed).map(|x| x.to_ascii_lowercase()));
     // Each named tool's name, from a replay of the run: a tool's own `output` is taken when it
     // runs (numbered "x (2)", as a new layer is) and held until an output node renames it
     // ("x 2"). Results nothing named go last, so none takes a name asked for.
@@ -1012,17 +1026,9 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
             }
         }
         // A layer typed in, not wired, may be one a run makes under a name the script doesn't.
-        for port in input_ports(n) {
-            let typed = match n.params.get(port.id) {
-                _ if g.edges.iter().any(|e| e.to == n.id && e.to_port == port.id) => Vec::new(),
-                Some(Value::String(v)) => port_parts(v, port.many).filter(|x| !x.is_empty()).collect(),
-                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
-                _ => Vec::new(),
-            };
-            let missing = |x: &&str| s.map().layer_by_name(x).is_none() && crate::project::find_table(&s.project.tables, x).is_none();
-            if let Some(x) = typed.into_iter().find(missing) {
-                return Err(format!("{}: \"{x}\" isn't on the map, so a script can't tell which layer it reads", tool.name));
-            }
+        let missing = |x: &String| s.map().layer_by_name(x).is_none() && crate::project::find_table(&s.project.tables, x).is_none();
+        if let Some(x) = typed(n).into_iter().find(missing) {
+            return Err(format!("{}: \"{x}\" isn't on the map, so a script can't tell which layer it reads", tool.name));
         }
         let feeds = |kind: ModelNodeKind| g.edges.iter().any(|e| e.from == n.id && g.nodes.iter().any(|m| m.id == e.to && m.kind == kind));
         let read = feeds(ModelNodeKind::Tool);

@@ -399,3 +399,17 @@ fn a_tool_that_writes_a_file_is_refused_even_on_an_input_layer() {
     let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
     assert!(e.contains("writes a file"), "{e}");
 }
+
+#[test]
+fn a_typed_tables_name_is_not_taken_by_a_layer() {
+    let mut s = world();
+    s.run("gp.run", &json!({"tool": "summaryStatistics", "params": {"input": "Cities", "field": "pop_max"}})).unwrap();
+    s.project.tables[0].name = "Stats".into();
+    let graph = json!({"nodes": [
+        {"id": "a", "kind": "tool", "tool": "buffer", "params": {"input": "Cities", "distance": 1}, "x": 0},
+        {"id": "b", "kind": "tool", "tool": "summaryStatistics", "params": {"input": "Stats", "field": "pop_max"}, "x": 200},
+        {"id": "o", "kind": "output", "name": "Stats", "x": 400}],
+        "edges": [{"from": "a", "fromPort": "out", "to": "o", "toPort": "in"}]});
+    let v = s.run("model.script", &json!({"graph": graph})).unwrap();
+    assert_eq!(v["layers"]["a"], "Stats 2", "{v}");
+}
