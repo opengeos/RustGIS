@@ -188,6 +188,30 @@ fn fill(slot: &Mutex<Option<Result<Held, String>>>, count: &Arc<AtomicU64>, out:
     }));
 }
 
+/// A run with callbacks' answer still to give: given once ([`Unanswered::give`]), or, dropped
+/// ungiven (a panic in one of its steps unwinding past it), that the run failed.
+struct Unanswered {
+    slot: Arc<Mutex<Option<Result<Held, String>>>>,
+    count: Arc<AtomicU64>,
+    command: &'static str,
+    answered: bool,
+}
+
+impl Unanswered {
+    fn give(mut self, out: Result<super::super::cube::Ran, String>) {
+        fill(&self.slot, &self.count, out);
+        self.answered = true;
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if !self.answered {
+            fill(&self.slot, &self.count, Err(format!("{} failed unexpectedly", self.command)));
+        }
+    }
+}
+
 /// What a summary's thread made: its layers (with their names) and how many dates, and its part of
 /// what the app holds.
 pub(crate) struct Held {
@@ -537,15 +561,25 @@ impl super::fetch::UrlWaits {
             return fill(&slot, &count, Err(cancelled(command)));
         }
         let heard = stop.clone();
-        cache::with_optional_still(still, || {
-            let _diagnostics = capture.enter();
-            start(
-                stop,
-                r.done.clone(),
-                r.planned.clone(),
-                Box::new(move |out| fill(&slot, &count, if heard.is_stopped() { Err(cancelled(command)) } else { out })),
-            );
-        });
+        let answer = Unanswered { slot, count, command, answered: false };
+        let (done, planned) = (r.done.clone(), r.planned.clone());
+        // A bug in the read, as one in a tool, must not take the app down, as the thread's guard
+        // has it ([`UrlWaits::read_summary`]): a panic here is caught, and one in a later step,
+        // run from a read's answer, drops `answer` as it unwinds, which answers that the
+        // summary failed, so its turn goes to the next. In the browser (wasm32, where a panic
+        // aborts) neither can help: this keeps the desktop's and the tests' runs the same.
+        // `answer` goes with the closure as a panic unwinds, answering already.
+        let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache::with_optional_still(still, || {
+                let _diagnostics = capture.enter();
+                start(
+                    stop,
+                    done,
+                    planned,
+                    Box::new(move |out| answer.give(if heard.is_stopped() { Err(cancelled(command)) } else { out })),
+                );
+            })
+        }));
     }
 
     /// Lands the summaries read by now, and starts the next run with callbacks. One whose command
@@ -775,6 +809,47 @@ mod tests {
             |n: u64| waits.landed.iter().find(|(m, ..)| *m == n).map(|(_, _, answer, added)| (answer.clone(), added.summary.is_some()));
         assert_eq!(landed(4), Some((Err("cube.reduce was cancelled".to_string()), false)), "its late answer lands nothing");
         assert_eq!(*started.lock().unwrap(), vec![1, 2, 4, 5], "the next starts once it has landed");
+    }
+
+    /// A panic in a summary run with callbacks, as it starts or in a later step run from a read's
+    /// answer, lands the summary as failed, once, and the next takes its turn, as a panic on the
+    /// thread of one that waits does (#4465).
+    #[test]
+    fn a_panic_in_a_run_with_callbacks_lands_it_as_failed() {
+        for later in [false, true] {
+            let mut waits = super::super::fetch::UrlWaits::default();
+            let started: Arc<Mutex<Vec<u64>>> = Arc::default();
+            let left = |n: u64| {
+                let started = started.clone();
+                let work = Work::with_callbacks(move |_, _, _, done| {
+                    started.lock().unwrap().push(n);
+                    if n == 2 {
+                        return done(Ok((Vec::new(), 2)));
+                    }
+                    if !later {
+                        panic!("a bug as the read starts");
+                    }
+                    // A later step, run from a read's answer on another thread, holding the answer.
+                    let step = std::thread::Builder::new().spawn(move || {
+                        let _answer = done;
+                        panic!("a bug in a later step");
+                    });
+                    assert!(step.unwrap().join().is_err());
+                });
+                Left { n, command: "cube.reduce", work, still: None, capture: rustgis_data::diagnostics::Capture::current() }
+            };
+            for n in 1..=2 {
+                waits.wait(n, asked("cube.reduce", &json!({"n": n})));
+                waits.read_summary(left(n), "plugin:p/f");
+            }
+            waits.summaries_in();
+            waits.summaries_in();
+            let landed = |n: u64| waits.landed.iter().find(|(m, ..)| *m == n).map(|(_, _, answer, _)| answer.clone());
+            assert_eq!(landed(1), Some(Err("cube.reduce failed unexpectedly".to_string())), "later {later}");
+            assert!(landed(2).is_some_and(|a| a.is_ok()), "later {later}: the next took its turn");
+            assert_eq!(*started.lock().unwrap(), vec![1, 2]);
+            assert_eq!(waits.landed.iter().filter(|(m, ..)| *m == 1).count(), 1, "landed once");
+        }
     }
 
     /// What building a summary's cube said is said once, whatever becomes of the summary after

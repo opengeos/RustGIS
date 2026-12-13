@@ -659,3 +659,62 @@ fn a_browser_summary_answered_then_replaced_says_what_it_left_out_once() {
     s.set_cubes_with_callbacks(false);
     rustgis_plugins::unload(id);
 }
+
+/// A browser summary whose read fails once its cube is built (an item's band that can't be read)
+/// still says what building the cube left out, once (#4465).
+#[test]
+fn a_browser_summary_whose_read_fails_says_what_its_build_left_out() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let id = "eng-summary-read-fails-said";
+    plugin(id, &["edit", "files", "network"]);
+    let lacking = r#"{"type": "Feature", "id": "x", "collection": "s2", "bbox": [10, 45, 11, 46], "geometry": null,
+        "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["t1"]}, "assets": {"B04": {"href": "https://x.invalid/x.tif"}}}"#;
+    let (files, _) = serve_ranged_files(vec![]);
+    let unreadable = format!(
+        r#"{{"type": "Feature", "id": "y", "collection": "s2", "bbox": [10, 45, 11, 46], "geometry": null,
+        "properties": {{"datetime": "2023-12-01T00:00:00Z", "bdc:tiles": ["t1"]}},
+        "assets": {{"B04": {{"href": "{files}/gone.tif"}}, "B08": {{"href": "{files}/gone.tif"}}}}}}"#
+    );
+    let mut p = reduce(&collection_with(3, 0.25, &[lacking, &unreadable]), "mean");
+    if let Some(o) = p.as_object_mut() {
+        o.remove("asset");
+        o.insert("assets".into(), json!(["B04", "B08"]));
+    }
+    let mark = s.notice_mark();
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{id}/f"), &json!({"op": "cube.reduce", "params": p})).unwrap()["pending"], true);
+    let ran = ran_again(&mut s);
+    assert!(ran[0].1.is_err(), "{ran:?}");
+    let left_out = s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).count();
+    assert_eq!(left_out, 1, "{ran:?} {:?}", s.notices_since(mark));
+    s.set_cubes_with_callbacks(false);
+    rustgis_plugins::unload(id);
+}
+
+/// A browser summary whose cube is built but whose run can't be made of it (no date in the months
+/// asked for) still says what building the cube left out, once, beside its error (#4465).
+#[test]
+fn a_browser_summary_refused_after_its_build_says_what_it_left_out() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let id = "eng-summary-no-months-said";
+    plugin(id, &["edit", "files", "network"]);
+    let lacking = r#"{"type": "Feature", "id": "x", "collection": "s2", "bbox": [10, 45, 11, 46], "geometry": null,
+        "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["t1"]}, "assets": {"B04": {"href": "https://x.invalid/x.tif"}}}"#;
+    let mut p = reduce(&collection_with(3, 0.25, &[lacking]), "mean");
+    if let Some(o) = p.as_object_mut() {
+        o.remove("asset");
+        o.insert("assets".into(), json!(["B04", "B08"]));
+        o.insert("months".into(), json!([12]));
+    }
+    let mark = s.notice_mark();
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{id}/f"), &json!({"op": "cube.reduce", "params": p})).unwrap()["pending"], true);
+    let ran = ran_again(&mut s);
+    assert!(ran[0].1.is_err(), "{ran:?}");
+    let left_out = s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).count();
+    assert_eq!(left_out, 1, "{ran:?} {:?}", s.notices_since(mark));
+    s.set_cubes_with_callbacks(false);
+    rustgis_plugins::unload(id);
+}

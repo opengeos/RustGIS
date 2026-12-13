@@ -311,7 +311,7 @@ pub fn cube_with_callbacks(
     done: Then<(Arc<dyn TimeCube>, Vec<(String, bool)>)>,
 ) {
     match cube_asked(s, p, needs) {
-        Ok(asked) => asked.build(stop, done),
+        Ok(asked) => told(done, |said, done| asked.build(stop, said, done)),
         Err(e) => done(Err(e)),
     }
 }
@@ -335,12 +335,13 @@ pub(crate) fn cube_asked(s: &mut Session, p: &Value, needs: Needs) -> Result<Cub
 }
 
 impl CubeAsked {
-    /// The cube, a collection's built with callbacks ([`cube_with_callbacks`]).
-    pub(crate) fn build(self, stop: Arc<Stop>, done: Then<(Arc<dyn TimeCube>, Vec<(String, bool)>)>) {
+    /// The cube, a collection's built with callbacks ([`cube_with_callbacks`]), what building it
+    /// says put in `said` as it is said.
+    pub(crate) fn build(self, stop: Arc<Stop>, said: Said, done: Then<Arc<dyn TimeCube>>) {
         match self {
-            CubeAsked::Had(cube) => done(Ok((cube, Vec::new()))),
+            CubeAsked::Had(cube) => done(Ok(cube)),
             CubeAsked::Collection(plan) => {
-                plan.build_with_callbacks(stop, Box::new(move |r| done(r.map(|(cube, said)| (Arc::new(cube) as Arc<dyn TimeCube>, said)))))
+                plan.build_with_callbacks(stop, said, Box::new(move |r| done(r.map(|cube| Arc::new(cube) as Arc<dyn TimeCube>))))
             }
         }
     }
@@ -379,6 +380,14 @@ pub(crate) struct Planned {
 
 /// What builds of cubes run with callbacks said, a warning or not each, waiting to be said.
 pub(crate) type Said = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+/// `start` given a [`Said`] of its own and a `done` that gives `done` its result with what was
+/// said: for those who take what a build said with its result.
+fn told<T: 'static>(done: Then<(T, Vec<(String, bool)>)>, start: impl FnOnce(Said, Then<T>)) {
+    let said = Said::default();
+    let kept = said.clone();
+    start(said, Box::new(move |r| done(r.map(|t| (t, std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner())))))));
+}
 
 impl Planned {
     /// The run's steps and the bytes its layers will hold, now its cube is built: an error when
@@ -1412,7 +1421,7 @@ pub fn trend_start(s: &mut Session, p: &Value) -> Result<TrendRun, String> {
 /// can't wait for a collection's search and headers.
 pub fn trend_start_with_callbacks(s: &mut Session, p: &Value, stop: Arc<Stop>, done: Then<(TrendRun, Vec<(String, bool)>)>) {
     match trend_asked(s, p) {
-        Ok(asked) => asked.start(stop, done),
+        Ok(asked) => told(done, |said, done| asked.start(stop, said, done)),
         Err(e) => done(Err(e)),
     }
 }
@@ -1432,10 +1441,11 @@ pub(crate) fn trend_asked(s: &mut Session, p: &Value) -> Result<TrendAsked, Stri
 }
 
 impl TrendAsked {
-    /// Builds the cube with callbacks: `done` given the run and what building it said.
-    pub(crate) fn start(self, stop: Arc<Stop>, done: Then<(TrendRun, Vec<(String, bool)>)>) {
+    /// Builds the cube with callbacks: `done` given the run, what building it says put in `said` as
+    /// it is said, so a build that then fails keeps it.
+    pub(crate) fn start(self, stop: Arc<Stop>, said: Said, done: Then<TrendRun>) {
         let ask = self.ask;
-        self.cube.build(stop, Box::new(move |r| done(r.and_then(|(cube, said)| Ok((ask.run_of(cube)?, said))))));
+        self.cube.build(stop, said, Box::new(move |r| done(r.and_then(|cube| ask.run_of(cube)))));
     }
 
     /// Builds the cube and runs the trend with callbacks ([`TrendRun::run_with_callbacks`]):
@@ -1445,10 +1455,10 @@ impl TrendAsked {
         let heard = stop.clone();
         self.start(
             stop,
+            planned.said.clone(),
             Box::new(move |r| match r {
                 Err(e) => done(Err(e)),
-                Ok((run, said)) => {
-                    planned.said.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
+                Ok(run) => {
                     if let Err(e) = planned.known(run.total(), run.output_bytes()) {
                         return done(Err(e));
                     }
@@ -3141,7 +3151,7 @@ pub fn reduce_start(s: &mut Session, p: &Value) -> Result<ReduceRun, String> {
 /// ([`cube_with_callbacks`]), `done` given the run and what building it had to say.
 pub fn reduce_start_with_callbacks(s: &mut Session, p: &Value, stop: Arc<Stop>, done: Then<(ReduceRun, Vec<(String, bool)>)>) {
     match reduce_asked(s, p) {
-        Ok(asked) => asked.start(stop, done),
+        Ok(asked) => told(done, |said, done| asked.start(stop, said, done)),
         Err(e) => done(Err(e)),
     }
 }
@@ -3161,10 +3171,11 @@ pub(crate) fn reduce_asked(s: &mut Session, p: &Value) -> Result<ReduceAsked, St
 }
 
 impl ReduceAsked {
-    /// Builds the cube with callbacks: `done` given the run and what building it said.
-    pub(crate) fn start(self, stop: Arc<Stop>, done: Then<(ReduceRun, Vec<(String, bool)>)>) {
+    /// Builds the cube with callbacks: `done` given the run, what building it says put in `said` as
+    /// it is said, so a build that then fails keeps it.
+    pub(crate) fn start(self, stop: Arc<Stop>, said: Said, done: Then<ReduceRun>) {
         let ask = self.ask;
-        self.cube.build(stop, Box::new(move |r| done(r.and_then(|(cube, said)| Ok((ask.run_of(cube)?, said))))));
+        self.cube.build(stop, said, Box::new(move |r| done(r.and_then(|cube| ask.run_of(cube)))));
     }
 
     /// Builds the cube and runs the summary with callbacks ([`ReduceRun::run_with_callbacks`]):
@@ -3174,10 +3185,10 @@ impl ReduceAsked {
         let heard = stop.clone();
         self.start(
             stop,
+            planned.said.clone(),
             Box::new(move |r| match r {
                 Err(e) => done(Err(e)),
-                Ok((run, said)) => {
-                    planned.said.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
+                Ok(run) => {
                     if let Err(e) = planned.known(run.total(), run.output_bytes()) {
                         return done(Err(e));
                     }

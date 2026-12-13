@@ -1083,6 +1083,7 @@ pub fn stac_cube(s: &mut Session, p: &Value) -> Result<StacCube, String> {
 }
 
 /// A cube built, and what its build says: each notice's text and whether it is a warning.
+#[cfg(test)]
 pub(crate) type CubeMade = (StacCube, Vec<(String, bool)>);
 
 /// [`stac_cube`] with callbacks (#3883): the same search and cube, each document and header asked
@@ -1092,7 +1093,15 @@ pub(crate) type CubeMade = (StacCube, Vec<(String, bool)>);
 #[cfg(test)]
 pub(crate) fn stac_cube_with_callbacks(s: &mut Session, p: &Value, stop: std::sync::Arc<Stop>, done: StepsDone<CubeMade>) {
     match cube_plan(s, p) {
-        Ok(plan) => plan.build_with_callbacks(stop, done),
+        Ok(plan) => {
+            let said = super::cube::Said::default();
+            let kept = said.clone();
+            plan.build_with_callbacks(
+                stop,
+                said,
+                Box::new(move |r| done(r.map(|cube| (cube, std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner())))))),
+            );
+        }
         Err(e) => done(Err(e)),
     }
 }
@@ -1106,8 +1115,9 @@ pub(crate) fn stac_cube_asked(s: &mut Session, p: &Value) -> Result<CubePlan, St
 
 impl CubePlan {
     /// The cube built with callbacks: its search, then its first headers, each asked for within
-    /// the request context this is called in; `done` given the cube and its notices to say.
-    pub(crate) fn build_with_callbacks(self, stop: std::sync::Arc<Stop>, done: StepsDone<CubeMade>) {
+    /// the request context this is called in; `done` given the cube, its notices to say put in
+    /// `said` as they are found, so a build that fails or is cancelled after keeps them (#4465).
+    pub(crate) fn build_with_callbacks(self, stop: std::sync::Arc<Stop>, said: super::cube::Said, done: StepsDone<StacCube>) {
         let plan = self;
         let still = crate::render::rustgis_tiles::cache::current_still();
         let search = plan.search.clone();
@@ -1120,13 +1130,13 @@ impl CubePlan {
                 if stop.is_stopped() {
                     return done(Err("cancelled".into()));
                 }
-                let mut said = Vec::new();
                 let heard = stop.clone();
                 #[cfg(not(target_arch = "wasm32"))]
                 let region_of = region_finder(Some(&heard), crate::render::rustgis_tiles::cache::probe_blocking);
                 #[cfg(target_arch = "wasm32")]
                 let region_of = region_finder(Some(&heard));
-                let built = match plan.built(found, &mut |why| said.push((why, true)), &region_of) {
+                let built = match plan.built(found, &mut |why| said.lock().unwrap_or_else(|e| e.into_inner()).push((why, true)), &region_of)
+                {
                     Ok(built) => built,
                     // A search cut short by the Cancel finds less, or nothing: the build is cancelled.
                     Err(e) => return done(Err(if stop.is_stopped() { "cancelled".into() } else { e })),
@@ -1137,8 +1147,8 @@ impl CubePlan {
                         stop,
                         Box::new(move |r| {
                             done(r.map(|(cube, notes)| {
-                                said.extend(notes.into_iter().map(|n| (n, false)));
-                                (cube, said)
+                                said.lock().unwrap_or_else(|e| e.into_inner()).extend(notes.into_iter().map(|n| (n, false)));
+                                cube
                             }))
                         }),
                     )
