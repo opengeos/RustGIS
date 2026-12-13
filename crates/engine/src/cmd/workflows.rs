@@ -2445,12 +2445,13 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
 }
 
 /// A spacing in metres as a notice gives it: whole metres from 10, a tenth from 1, and two
-/// significant digits below, so a sub-metre spacing isn't said as 0. Zero, a negative and NaN
-/// read "0"; infinity reads "inf".
+/// significant digits below, so a sub-metre spacing isn't said as 0. The bands are taken where
+/// the value rounds, so a spacing a hair under 10 m reads "10", not "10.0". Zero, a negative and
+/// NaN read "0"; infinity reads "inf".
 fn metres_apart(m: f64) -> String {
-    if m >= 10.0 {
+    if m >= 9.95 {
         format!("{m:.0}")
-    } else if m >= 1.0 {
+    } else if m >= 0.995 {
         format!("{m:.1}")
     } else if m > 0.0 {
         let decimals = ((-m.log10().floor()) as usize + 1).min(9);
@@ -3289,7 +3290,7 @@ mod tests {
 
     #[test]
     fn a_spacing_below_a_metre_is_not_said_as_zero() {
-        let said: Vec<String> = [0.012, 0.5, 2.54, 10.0, 123.4, 0.0].into_iter().map(metres_apart).collect();
-        assert_eq!(said, ["0.012", "0.50", "2.5", "10", "123", "0"]);
+        let said: Vec<String> = [0.012, 0.5, 0.999, 2.54, 9.999_999, 10.0, 123.4, 0.0].into_iter().map(metres_apart).collect();
+        assert_eq!(said, ["0.012", "0.50", "1.0", "2.5", "10", "10", "123", "0"]);
     }
 }
