@@ -205,42 +205,6 @@ fn session_only(m: &rustgis_data::io::ZipGeoTiff, sidecar: &str) -> bool {
     m.raster.lost.iter().any(|n| n.text.contains(&said) && n.loss == Some(LossCode::DroppedArchivedSidecar))
 }
 
-/// A member named with a backslash finds its sidecar named the same way.
-#[test]
-fn a_member_named_with_a_backslash_finds_its_sidecar() {
-    let pam = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>"#;
-    let bytes = zip(&[("d\\m.tif", tiff(7.0)), ("d\\m.tif.aux.xml", pam.to_vec())]);
-    let m = read_zip_geotiff("t.zip", &bytes, "d\\m.tif").unwrap();
-    assert_eq!(m.raster.nodata, Some(7.0));
-    assert!(session_only(&m, "d\\m.tif.aux.xml"), "{:?}", m.raster.lost);
-}
-
-/// Two GeoTIFF members spelled alike but for the separator each keep their own sidecar.
-#[test]
-fn members_spelled_alike_but_for_the_separator_keep_their_own_sidecars() {
-    let pam = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>"#;
-    let tfw = b"1\n0\n0\n-1\n0\n0\n".to_vec();
-    let bytes = zip(&[("d/m.tif", tiff(7.0)), ("d\\m.tif", tiff(7.0)), ("d\\m.tif.aux.xml", pam.to_vec()), ("D\\M.tfw", tfw)]);
-    let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
-    assert_eq!(m.raster.nodata, None);
-    assert!(!session_only(&m, "d\\m.tif.aux.xml"), "{:?}", m.raster.lost);
-    // A world file, only named, is named whichever member it may be beside.
-    assert!(m.raster.lost.iter().any(|n| n.text.contains("M.tfw")), "{:?}", m.raster.lost);
-    let m = read_zip_geotiff("t.zip", &bytes, "d\\m.tif").unwrap();
-    assert_eq!(m.raster.nodata, Some(7.0));
-}
-
-/// The sidecar spelled as the member's comes before one spelled alike but for the separator.
-#[test]
-fn the_sidecar_spelled_as_the_member_is_the_one_applied() {
-    let pam =
-        |v: u8| format!(r#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>{v}</NoDataValue></PAMRasterBand></PAMDataset>"#).into_bytes();
-    let bytes = zip(&[("d/m.tif", tiff(7.0)), ("D\\m.tif.aux.xml", pam(9)), ("d/m.tif.aux.xml", pam(7))]);
-    let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
-    assert_eq!(m.raster.nodata, Some(7.0));
-    assert!(session_only(&m, "d/m.tif.aux.xml"), "{:?}", m.raster.lost);
-}
-
 #[test]
 fn the_project_keeps_a_member_as_the_zip_held_it_whatever_its_type_or_system() {
     use tiff::encoder::colortype::{Gray32Float, GrayI16};

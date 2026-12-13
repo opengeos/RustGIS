@@ -6909,30 +6909,13 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
             )));
         }
     };
-    // Both sides spelled alike: a member named with a backslash (`a\b.tif`) finds its world file
-    // and overviews (`a\b.tfw`) whichever separator the paths built from it use. Those are only
-    // named, never read, so every one spelled alike is.
-    let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
     let beside = |paths: Vec<std::path::PathBuf>| -> Vec<String> {
-        let wanted: Vec<String> = paths.iter().map(|p| norm(&p.to_string_lossy())).collect();
-        files.iter().filter(|n| wanted.contains(&norm(n))).cloned().collect()
-    };
-    // A sidecar is applied, so it is the one spelled as the path built from the member (in any
-    // case), else the only one spelled alike but for the separator, and then only when no other
-    // GeoTIFF member is spelled alike that way (`d/m.tif` beside `d\m.tif`): none takes another's.
-    let ambiguous = geotiffs.iter().any(|g| *g != member && norm(g) == norm(&member));
-    let sidecar = |path: std::path::PathBuf| -> Option<String> {
-        let wanted = path.to_string_lossy().into_owned();
-        if let Some(exact) = files.iter().find(|n| n.eq_ignore_ascii_case(&wanted)) {
-            return Some(exact.clone());
-        }
-        match beside(vec![path]).as_slice() {
-            [one] if !ambiguous => Some(one.clone()),
-            _ => None,
-        }
+        let wanted: Vec<String> = paths.iter().map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase()).collect();
+        files.iter().filter(|n| wanted.contains(&n.to_ascii_lowercase())).cloned().collect()
     };
     // The sidecars there are, in the order GDAL reads them (`x.tif.aux.xml`, then `x.aux.xml`).
-    let sidecars: Vec<String> = crate::raster::pam::sidecar_paths(Path::new(&member)).into_iter().filter_map(sidecar).collect();
+    let sidecars: Vec<String> =
+        crate::raster::pam::sidecar_paths(Path::new(&member)).into_iter().filter_map(|p| beside(vec![p]).into_iter().next()).collect();
     // The member, then the sidecars one at a time in that order, only until one parses, all within
     // the memory a zip's members are read in: a fallback that isn't needed is never inflated, and
     // one that can't be (damaged, over what is left) is skipped and named like an invalid one.
