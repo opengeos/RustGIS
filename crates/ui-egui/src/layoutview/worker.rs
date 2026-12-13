@@ -24,6 +24,8 @@ struct Job {
     reply: mpsc::Sender<Done>,
     /// Set to stop the drawing: the page asked for has changed ([`stop_stale`]).
     stop: Arc<AtomicBool>,
+    /// The interface's language, which this thread's own text (a bug's message) is said in.
+    language: crate::i18n::Lang,
     /// A test's drawing that panics.
     #[cfg(test)]
     panic: bool,
@@ -164,6 +166,7 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
             ctx,
             reply,
             stop,
+            language,
             #[cfg(test)]
             panic,
             #[cfg(test)]
@@ -174,6 +177,7 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
             let _ = std::panic::catch_unwind(rustgis_engine::render::forget_decoded_pictures);
             continue;
         };
+        crate::i18n::set_current(language);
         let _diagnostics = diagnostics.enter();
         let _frames = rustgis_engine::render::cancel::install(stop.clone());
         let _reads = rustgis_engine::data::progress::also_stop_when(stop.clone());
@@ -187,7 +191,7 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
                         Ordering::Relaxed,
                     );
                 }
-                assert!(!panic, "a bug in drawing");
+                assert!(!panic, "a bug in drawing, said in {}", crate::i18n::current().code());
             }
             draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
         }));
@@ -198,8 +202,9 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
         let done = match drawn {
             Ok(drawn) => Done { drawn, copy: Some(copy), crs_used, stopped },
             Err(payload) => {
-                // (In the interface's language: shown on the page and in Messages.)
-                let error = crate::bug(crate::tl_raw!("Layout view"), payload.as_ref());
+                // In the interface's language, and in logical order: [`say_not_drawn`] puts the
+                // message it is said in into display form.
+                let error = crate::bug_raw(crate::tl_raw!("Layout view"), payload.as_ref());
                 Done { drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }), copy: None, crs_used, stopped }
             }
         };
@@ -252,6 +257,7 @@ pub(super) fn start(
         ctx: ctx.clone(),
         reply,
         stop: stop.clone(),
+        language: crate::i18n::current(),
         #[cfg(test)]
         panic: app.layout.worker.panic,
         #[cfg(test)]
