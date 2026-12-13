@@ -140,7 +140,7 @@ pub fn defs() -> Vec<ToolDef> {
                             "properties": {"name": {"type": "string"}, "expression": {"type": "string"}},
                             "required": ["name", "expression"]
                         },
-                        "description": "Named expressions in the same language as where. Values appear under _computed in each returned row. Missing values are null and sort last in either direction. An evaluation error stops the call: with order_by, on any matching row; without it, on a returned row."
+                        "description": "Named expressions in the same language as where. Values appear under _computed in each returned row. Missing values are null and sort last in either direction. An evaluation error stops the call: in the expression order_by names, on any matching row; in the others, on a returned row."
                     },
                     "order_by": {"type": "string", "description": "Sort by a field or expression name. An expression name takes precedence over a field of the same name, and an exact expression name over an ASC or DESC suffix."},
                     "descending": {"type": "boolean"},

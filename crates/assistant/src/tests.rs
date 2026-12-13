@@ -3039,7 +3039,12 @@ fn every_api_says_its_tokens_streamed_or_not() {
         "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10, "thoughtsTokenCount": 20}});
     assert_eq!(usage(Api::Gemini, stream(std::slice::from_ref(&gemini))), want);
     // A trailing chunk with no counts doesn't hide an earlier chunk's.
-    assert_eq!(usage(Api::Gemini, stream(&[gemini, json!({"usageMetadata": null})])), want);
+    assert_eq!(usage(Api::Gemini, stream(&[gemini.clone(), json!({"usageMetadata": null})])), want);
+    assert_eq!(usage(Api::Gemini, stream(&[gemini.clone(), json!({"usageMetadata": {}})])), want);
+    // Output after the last counts isn't in them: the total is short.
+    let after = json!({"candidates": [{"content": {"parts": [{"text": " there"}]}, "finishReason": "STOP"}], "usageMetadata": null});
+    let got = usage(Api::Gemini, stream(&[gemini, after]));
+    assert_eq!(got, Some(Usage { input: 120, output: 30, partial: true }));
 
     let done = json!({"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 120, "output_tokens": 30}}});
     assert_eq!(usage(Api::Responses, stream(&[done])), want);
