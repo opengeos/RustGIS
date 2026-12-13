@@ -394,6 +394,27 @@ mod tests {
         assert!(without.lock().unwrap().is_empty(), "asked for outside the search's context: {:?}", without.lock().unwrap());
     }
 
+    /// Many documents each answered at once, as a static collection's batches of cached items are,
+    /// are read in turn by the asking loop, not each from the answer before (#4465): on a small
+    /// stack, every one answers, in order.
+    #[test]
+    fn many_documents_answered_at_once_dont_nest() {
+        const DOCS: usize = 20_000;
+        let fetch: AsyncFetch<'static> = Arc::new(|u: &str, answer: Answer<'static>| answer(Ok(u.as_bytes().to_vec())));
+        let urls: Vec<String> = (0..DOCS).map(|k| format!("https://x.example/{k}.json")).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = urls.clone();
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || read_all_async(asked, fetch, Box::new(move |answers| tx.send(answers).unwrap())))
+            .unwrap()
+            .join()
+            .unwrap();
+        let answers = rx.try_recv().unwrap();
+        assert_eq!(answers.len(), DOCS);
+        assert!(answers.iter().zip(&urls).all(|(a, u)| a.as_deref() == Ok(u.as_bytes())));
+    }
+
     /// A search of many pages each answered at once, as cached documents are, takes them in turn
     /// rather than nesting each in the one before (#4465): on a small stack, every page is read.
     #[test]

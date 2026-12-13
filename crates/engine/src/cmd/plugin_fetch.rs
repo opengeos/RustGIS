@@ -902,6 +902,9 @@ pub(crate) struct UrlWaits {
     /// The bytes the summaries' layers made hold, wherever they are kept (landed, or answering a
     /// command waiting to run again): each counted once, while it is held ([`super::summary`]).
     pub(crate) summary_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// What building the summaries' cubes said, put here as each cube is built, said by the
+    /// session once each whatever becomes of the summary ([`super::summary`], #4465).
+    pub(crate) build_said: super::super::cube::Said,
 }
 
 /// What adding a landed download added, to tell when its command runs again whether it is still

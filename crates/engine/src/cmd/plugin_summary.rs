@@ -178,12 +178,11 @@ impl Reading {
 /// command's run again only adds them) and counted in what the app holds as they are put in, under
 /// its lock: a new read's plan finds them there or still to come, never both (`reading_and_held`).
 fn fill(slot: &Mutex<Option<Result<Held, String>>>, count: &Arc<AtomicU64>, out: Result<super::super::cube::Ran, String>) {
-    let out = out.and_then(|(rasters, dates, said)| made(rasters).map(|(layers, bytes)| (layers, bytes, dates, said)));
+    let out = out.and_then(|(rasters, dates)| made(rasters).map(|(layers, bytes)| (layers, bytes, dates)));
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(out.map(|(layers, bytes, dates, said)| Held {
+    *slot = Some(out.map(|(layers, bytes, dates)| Held {
         layers,
         dates,
-        said,
         _holding: memory::Holding::of(bytes),
         _counted: Counted::new(count.clone(), bytes),
     }));
@@ -194,9 +193,6 @@ fn fill(slot: &Mutex<Option<Result<Held, String>>>, count: &Arc<AtomicU64>, out:
 pub(crate) struct Held {
     layers: Vec<(String, RasterLayer)>,
     dates: usize,
-    /// What building its cube had to say (a run with callbacks'), said when it lands
-    /// ([`UrlWaits::summaries_in`]), whether or not its command runs again.
-    said: Vec<(String, bool)>,
     _holding: memory::Holding,
     _counted: Counted,
 }
@@ -450,8 +446,12 @@ impl super::fetch::UrlWaits {
         // A run on a thread knows its steps (at least one, as the status bar counts them); one with
         // callbacks, once its cube's files are found (none until then).
         let total = if matches!(run, Run::Waited(_)) { total.max(1) } else { total };
-        let planned =
-            super::super::cube::Planned { total: AtomicUsize::new(total), bytes: AtomicU64::new(bytes), admit: Default::default() };
+        let planned = super::super::cube::Planned {
+            total: AtomicUsize::new(total),
+            bytes: AtomicU64::new(bytes),
+            admit: Default::default(),
+            said: self.build_said.clone(),
+        };
         let reading = Reading {
             n,
             command,
@@ -483,7 +483,7 @@ impl super::fetch::UrlWaits {
                         .unwrap_or_else(|_| Err(format!("{command} failed unexpectedly")));
                         if cancel.load(Ordering::Relaxed) { Err(cancelled(command)) } else { r }
                     };
-                    fill(&slot, &count, out.map(|rasters| (rasters, dates, Vec::new())));
+                    fill(&slot, &count, out.map(|rasters| (rasters, dates)));
                 });
                 if let Err(e) = spawned {
                     *reading.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("{command} couldn't start: {e}")));
@@ -550,19 +550,18 @@ impl super::fetch::UrlWaits {
 
     /// Lands the summaries read by now, and starts the next run with callbacks. One whose command
     /// gave up is dropped, and forgotten.
-    /// What the summaries landed now had to say of building their cubes, a warning or not each, for
-    /// the session to say: once each, as the desktop says them once the cube is built, whether or
-    /// not their commands run again (#4465).
+    /// What building the summaries' cubes has said since, a warning or not each, for the session to
+    /// say: once each, as the desktop says it once the cube is built, whatever becomes of the
+    /// summary after (it lands, fails, is cancelled, let go or stopped; #4465).
     pub(super) fn summaries_in(&mut self) -> Vec<(String, bool)> {
-        let said = self.summaries_landed();
+        self.summaries_landed();
         self.start_next_summary();
-        said
+        std::mem::take(&mut *self.build_said.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Lands the summaries read by now, giving what building their cubes said; those no command
-    /// waits for any more are let go once they have answered, landing nothing.
-    fn summaries_landed(&mut self) -> Vec<(String, bool)> {
-        let mut said = Vec::new();
+    /// Lands the summaries read by now; those no command waits for any more are let go once they
+    /// have answered, landing nothing.
+    fn summaries_landed(&mut self) {
         self.draining.retain(Reading::under_way_with_callbacks);
         for r in std::mem::take(&mut self.summaries) {
             let out = r.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -573,15 +572,13 @@ impl super::fetch::UrlWaits {
             // Cancelled after its thread had finished, it is cancelled all the same.
             let out = if r.stop.is_stopped() { Err(cancelled(r.command)) } else { out };
             match out {
-                Ok(mut held) => {
-                    said.append(&mut held.said);
+                Ok(held) => {
                     self.land(r.n, Ok(json!({})), super::fetch::Added::of_summary(Summary(Arc::new(held))));
                 }
                 Err(e) => self.land(r.n, Err(e), super::fetch::Added::default()),
             }
             self.refused(r.n);
         }
-        said
     }
 
     /// What the summaries still being read will hold, by what each planned, and what the app holds
@@ -615,6 +612,12 @@ impl super::fetch::UrlWaits {
         for r in self.summaries.iter().filter(|r| !kept.summarising(r.n)) {
             r.stop.cancel();
         }
+    }
+
+    /// Tests: how many summaries being read have answered, not landed yet.
+    #[cfg(test)]
+    pub(crate) fn summaries_answered(&self) -> usize {
+        self.summaries.iter().filter(|r| r.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()).count()
     }
 
     /// Whether request `n` is a summary still being read: it isn't given up for taking long.
@@ -743,11 +746,11 @@ mod tests {
         waits.summaries_in();
         assert_eq!(*started.lock().unwrap(), vec![1], "the first is still under way");
         let first = answers.lock().unwrap().pop().unwrap();
-        first(Ok((Vec::new(), 2, Vec::new())));
+        first(Ok((Vec::new(), 2)));
         waits.summaries_in();
         assert_eq!(*started.lock().unwrap(), vec![1, 2], "the second starts once the first has landed");
         let second = answers.lock().unwrap().pop().unwrap();
-        second(Ok((Vec::new(), 2, Vec::new())));
+        second(Ok((Vec::new(), 2)));
         waits.summaries_in();
         waits.summaries_in();
         assert_eq!(*started.lock().unwrap(), vec![1, 2], "the cancelled one never starts");
@@ -766,12 +769,69 @@ mod tests {
         waits.summaries_in();
         assert_eq!(*started.lock().unwrap(), vec![1, 2, 4], "the cancelled one keeps its turn until its read answers");
         let late = answers.lock().unwrap().pop().unwrap();
-        late(Ok((Vec::new(), 2, Vec::new())));
+        late(Ok((Vec::new(), 2)));
         waits.summaries_in();
         let landed =
             |n: u64| waits.landed.iter().find(|(m, ..)| *m == n).map(|(_, _, answer, added)| (answer.clone(), added.summary.is_some()));
         assert_eq!(landed(4), Some((Err("cube.reduce was cancelled".to_string()), false)), "its late answer lands nothing");
         assert_eq!(*started.lock().unwrap(), vec![1, 2, 4, 5], "the next starts once it has landed");
+    }
+
+    /// What building a summary's cube said is said once, whatever becomes of the summary after
+    /// (#4465): it lands, its read fails, it is cancelled once its read has answered, it is let go
+    /// while its read is under way, or stopped once it has answered, before it lands. A build that
+    /// said nothing says nothing.
+    #[test]
+    fn what_a_build_said_is_said_once_whatever_becomes_of_the_summary() {
+        type Answer = super::super::super::cube::Then<super::super::super::cube::Ran>;
+        #[derive(Debug, Clone, Copy)]
+        enum Then {
+            Lands,
+            Fails,
+            CancelledAnswered,
+            LetGoUnderWay,
+            StoppedAnswered,
+        }
+        for then in [Then::Lands, Then::Fails, Then::CancelledAnswered, Then::LetGoUnderWay, Then::StoppedAnswered] {
+            for lossy in [true, false] {
+                let mut waits = super::super::fetch::UrlWaits::default();
+                let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
+                let kept = answers.clone();
+                // Its cube built at once, saying what it left out if `lossy`; its read answered later.
+                let work = Work::with_callbacks(move |_, _, planned, done| {
+                    if lossy {
+                        planned.said.lock().unwrap().push(("s2: 1 item(s) left out".into(), true));
+                    }
+                    kept.lock().unwrap().push(done);
+                });
+                waits.wait(1, asked("cube.reduce", &json!({"n": 1})));
+                waits.read_summary(
+                    Left { n: 1, command: "cube.reduce", work, still: None, capture: rustgis_data::diagnostics::Capture::current() },
+                    "plugin:p/f",
+                );
+                let answer = |r: Result<super::super::super::cube::Ran, String>| answers.lock().unwrap().pop().unwrap()(r);
+                let mut said = waits.summaries_in();
+                match then {
+                    Then::Lands => answer(Ok((Vec::new(), 2))),
+                    Then::Fails => answer(Err("a read failed".into())),
+                    Then::CancelledAnswered => {
+                        answer(Ok((Vec::new(), 2)));
+                        waits.summaries[0].stop.cancel();
+                    }
+                    Then::LetGoUnderWay => {
+                        waits.stop_summaries(|_| false);
+                        answer(Ok((Vec::new(), 2)));
+                    }
+                    Then::StoppedAnswered => {
+                        answer(Ok((Vec::new(), 2)));
+                        waits.stop_summaries(|_| false);
+                    }
+                }
+                said.extend(waits.summaries_in());
+                said.extend(waits.summaries_in());
+                assert_eq!(said.len(), usize::from(lossy), "{then:?}, lossy {lossy}: {said:?}");
+            }
+        }
     }
 
     /// A summary run with callbacks that no command waits for any more, stopped or given up while
@@ -808,7 +868,7 @@ mod tests {
             waits.summaries_in();
             assert_eq!(*started.lock().unwrap(), vec![1], "the one let go keeps its turn while its read is under way: {given_up}");
             let late = answers.lock().unwrap().pop().unwrap();
-            late(Ok((Vec::new(), 2, Vec::new())));
+            late(Ok((Vec::new(), 2)));
             waits.summaries_in();
             assert_eq!(*started.lock().unwrap(), vec![1, 2], "the next starts once it has answered: {given_up}");
             assert!(waits.landed.iter().all(|(m, ..)| *m != 1), "its late answer lands nothing: {given_up}");
@@ -835,7 +895,7 @@ mod tests {
             "Float32",
         )
         .unwrap();
-        let work = Work::with_callbacks(move |_, _, _, done| done(Ok((vec![raster], 2, Vec::new()))));
+        let work = Work::with_callbacks(move |_, _, _, done| done(Ok((vec![raster], 2))));
         waits.wait(1, asked("cube.reduce", &json!({"n": 1})));
         waits.read_summary(
             Left { n: 1, command: "cube.reduce", work, still: None, capture: rustgis_data::diagnostics::Capture::current() },

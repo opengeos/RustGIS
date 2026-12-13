@@ -590,3 +590,72 @@ fn a_browser_summarys_build_notices_are_said_when_it_lands() {
     s.set_cubes_with_callbacks(false);
     rustgis_plugins::unload(id);
 }
+
+/// A browser summary whose run fails once its cube is built (here refused for its real size) still
+/// says what building the cube left out, once, as the desktop has by then (#4465).
+#[test]
+fn a_browser_summary_failing_after_its_build_says_what_it_left_out() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let id = "eng-summary-fails-said";
+    plugin(id, &["edit", "files", "network"]);
+    let lacking = r#"{"type": "Feature", "id": "x", "collection": "s2", "bbox": [10, 45, 11, 46], "geometry": null,
+        "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["t1"]}, "assets": {"B04": {"href": "https://x.invalid/x.tif"}}}"#;
+    let mut p = reduce(&collection_with(3, 0.25, &[lacking]), "mean");
+    if let Some(o) = p.as_object_mut() {
+        o.remove("asset");
+        o.insert("assets".into(), json!(["B04", "B08"]));
+    }
+    crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(Some((100, 1))));
+    let mark = s.notice_mark();
+    let call = json!({"op": "cube.reduce", "params": p});
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{id}/f"), &call).unwrap()["pending"], true);
+    let ran = ran_again(&mut s);
+    assert!(ran[0].1.as_ref().is_err_and(|e| e.contains("its layers would hold")), "{ran:?}");
+    let left_out = s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).count();
+    assert_eq!(left_out, 1, "{:?}", s.notices_since(mark));
+    crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(None));
+    s.set_cubes_with_callbacks(false);
+    rustgis_plugins::unload(id);
+}
+
+/// A browser summary whose read has answered, its command then run again with other parameters
+/// before it lands (the user changed them), is let go: its layers aren't added, and what building
+/// its cube left out is said once all the same (#4465).
+#[test]
+fn a_browser_summary_answered_then_replaced_says_what_it_left_out_once() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let id = "eng-summary-replaced-said";
+    plugin(id, &["edit", "files", "network"]);
+    let lacking = r#"{"type": "Feature", "id": "x", "collection": "s2", "bbox": [10, 45, 11, 46], "geometry": null,
+        "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["t1"]}, "assets": {"B04": {"href": "https://x.invalid/x.tif"}}}"#;
+    let mut p = reduce(&collection_with(3, 0.25, &[lacking]), "mean");
+    if let Some(o) = p.as_object_mut() {
+        o.remove("asset");
+        o.insert("assets".into(), json!(["B04", "B08"]));
+    }
+    let layers = s.map().layers.len();
+    let mark = s.notice_mark();
+    let command = format!("plugin:{id}/f");
+    assert_eq!(s.run_leaving_downloads(&command, &json!({"op": "cube.reduce", "params": p})).unwrap()["pending"], true);
+    let started = web_time::Instant::now();
+    while s.url_waits.summaries_answered() == 0 && started.elapsed() < web_time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the read answers on its threads, not landed until polled
+    }
+    assert_eq!(s.url_waits.summaries_answered(), 1);
+    // Its command run again with other parameters, before the first lands: the first is let go.
+    let other = json!({"op": "cube.reduce", "params": reduce(&collection(3), "max")});
+    assert_eq!(s.run_leaving_downloads(&command, &other).unwrap()["pending"], true);
+    let ran = ran_again(&mut s);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    let answer = ran[0].1.as_ref().unwrap();
+    assert_eq!(first_cell(&s, &answer["layers"][0]), 30.0, "the second's, the max");
+    assert_eq!(s.map().layers.len(), layers + 1, "the first's layers aren't added");
+    let left_out = s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).count();
+    assert_eq!(left_out, 1, "{:?}", s.notices_since(mark));
+    s.set_cubes_with_callbacks(false);
+    rustgis_plugins::unload(id);
+}

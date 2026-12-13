@@ -346,9 +346,9 @@ impl CubeAsked {
     }
 }
 
-/// What a run with callbacks made: its outputs, how many dates it read, and what building its
-/// cube had to say, a warning or not each.
-pub(crate) type Ran = (Vec<Raster>, usize, Vec<(String, bool)>);
+/// What a run with callbacks made: its outputs and how many dates it read. What building its cube
+/// had to say goes to [`Planned::said`].
+pub(crate) type Ran = (Vec<Raster>, usize);
 
 /// The most bytes a run of `command` with callbacks can make its layers hold in the browser,
 /// known before its cube is, at the browser's caps (whichever build asks, as tests take the
@@ -372,7 +372,13 @@ pub(crate) struct Planned {
     /// What must agree to the run once its bytes are known, before any slice is read: the
     /// browser's room for plugins' summaries ([`plugin_summary`](super::plugins::summary)).
     pub(crate) admit: std::sync::OnceLock<Box<dyn Fn(u64) -> Result<(), String> + Send + Sync>>,
+    /// Where what building the cube said goes, as soon as it is built, apart from the run's result:
+    /// said once whether the run then lands, fails, is cancelled or is let go (#4465).
+    pub(crate) said: Said,
 }
+
+/// What builds of cubes run with callbacks said, a warning or not each, waiting to be said.
+pub(crate) type Said = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
 
 impl Planned {
     /// The run's steps and the bytes its layers will hold, now its cube is built: an error when
@@ -1442,11 +1448,12 @@ impl TrendAsked {
             Box::new(move |r| match r {
                 Err(e) => done(Err(e)),
                 Ok((run, said)) => {
+                    planned.said.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
                     if let Err(e) = planned.known(run.total(), run.output_bytes()) {
                         return done(Err(e));
                     }
                     let dates = run.dates();
-                    Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates, said)))));
+                    Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates)))));
                 }
             }),
         );
@@ -3170,11 +3177,12 @@ impl ReduceAsked {
             Box::new(move |r| match r {
                 Err(e) => done(Err(e)),
                 Ok((run, said)) => {
+                    planned.said.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
                     if let Err(e) = planned.known(run.total(), run.output_bytes()) {
                         return done(Err(e));
                     }
                     let dates = run.dates();
-                    Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates, said)))));
+                    Arc::new(run).run_with_callbacks(heard, progress, Box::new(move |out| done(out.map(|rasters| (rasters, dates)))));
                 }
             }),
         );
