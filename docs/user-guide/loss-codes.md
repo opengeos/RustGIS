@@ -186,6 +186,15 @@ A layer's mask was cleared because the destination map has no compatible mask la
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
+### `dropped.color-table` { #dropped.color-table }
+
+A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.
+
+**Where you see it:** a resample by a factor (`raster.process` with the `resample` operation) of a
+raster with a colour table, held or read in place from its file.
+
+**What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
+
 ### `dropped.transparency-mask` { #dropped.transparency-mask }
 
 A TIFF's internal transparency mask was left out, so masked pixels show their stored values.
@@ -251,10 +260,12 @@ A layer's legend swatch was left out because there wasn't memory for its picture
 
 **Where you see it:** exporting or drawing a layout, report or presentation whose legend draws a
 composited swatch for a layer (a see-through, stacked, reference-scaled or overhanging line or
-polygon swatch, a see-through or oversized point swatch, or a see-through block of nested sizes),
-when there isn't memory for the swatch's own picture.
+polygon swatch, a see-through or oversized point swatch, or a block of nested sizes that is
+see-through or has a marker too large for its box), when there isn't memory for the swatch's own
+picture.
 
-**What to do:** Export a smaller page or at a lower dpi, or make the legend or its patch smaller, which may leave memory for it.
+**What to do:** Export a smaller page or at a lower dpi, or make the legend or its patch smaller,
+which may leave memory for it.
 
 ### `dropped.off-page` { #dropped.off-page }
 
@@ -513,7 +524,7 @@ Text could not be represented in its source or destination encoding, so replacem
 
 A number or time was rounded to what the format or the field holds.
 
-**Where you see it:** exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32.
+**Where you see it:** exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read.
 
 **What to do:** Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).
 
@@ -529,7 +540,7 @@ A map frame's graticule or measured grid was drawn at a wider step than asked, b
 
 A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.
 
-**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`), and drawing or exporting its layout. The notice names the frame and the reason.
+**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, or that the frame's map can't place). The notice names the frame and the reason.
 
 **What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.
 
@@ -671,9 +682,9 @@ A height or other value was interpolated across cells with no value: a place on 
 
 A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).
 
-**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print) or viewing one for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
-**What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
+**What to do:** Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
 
 ### `approximated.sight-line` { #approximated.sight-line }
 

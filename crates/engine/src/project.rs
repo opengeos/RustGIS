@@ -2908,6 +2908,8 @@ pub(crate) const ALL_PARTS: [ReadPart; 7] = [
 
 /// The most layouts a project keeps (`layout.*` commands refuse to make more).
 pub(crate) const MAX_LAYOUTS: usize = 200;
+// A QGIS import makes at most as many layouts as a project holds.
+const _: () = assert!(rustgis_map::qgis::MAX_LAYOUTS == MAX_LAYOUTS);
 
 /// A name cut to 100 characters for a notice, so a long one can't crowd out the count (a
 /// notice too long is withheld whole).
@@ -3257,7 +3259,7 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(

@@ -714,11 +714,11 @@ pub(super) fn mgrs_squares(
 /// the frame across (how far it reaches in from its edge, `across`, at most the frame's other side:
 /// one reaching further in is left out, at any size, rather than cut by the frame), and none over
 /// another, of this grid or of an earlier one of the frame (`taken` holds the stretches of each edge
-/// that the frame's kept labels already take, and gains this grid's). Meridians are labelled along the top and bottom and parallels along the sides first; a
-/// line that leaves the frame through the other edges (a slanting meridian on a projected map) is
-/// labelled there only well clear of the labels already set on that edge. Their room from the
-/// corners and between them is in `unit`s, a point at the labels' default size in pixels, so it
-/// follows their size.
+/// that the frame's kept labels already take, and gains this grid's). Meridians are labelled
+/// along the top and bottom and parallels along the sides first; a line that leaves the frame
+/// through the other edges (a slanting meridian on a projected map) is labelled there only well
+/// clear of the labels already set on that edge. Their room from the corners and between them is
+/// in `unit`s, a point at the labels' default size in pixels, so it follows their size.
 /// A label left out for want of room is thinning, as on any map, not a loss to report: the grid
 /// still shows its lines, and the user guide says labels go where there is room.
 pub(super) fn kept_labels(

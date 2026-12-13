@@ -44,6 +44,18 @@ fn a_widened_step_is_said_once_and_a_step_that_fits_is_not() {
     assert!(said[0].text.contains("step of 0.01° is too fine") && said[0].text.contains("drawn at 1°"), "{}", said[0].text);
 }
 
+/// A frame whose step up and step across are both widened says each: the second widening isn't
+/// lost behind the first's notice.
+#[test]
+fn both_ways_widened_on_one_frame_are_each_said() {
+    crate::approximations::take();
+    drawn(&Grid { step: 0.01, step_y: Some(0.005), ..Grid::default() });
+    let said = crate::approximations::take();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("step of 0.01° is too fine")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("step across of 0.005° is too fine")), "{said:?}");
+}
+
 #[test]
 fn hostile_graticule_steps_are_widened_within_the_caps() {
     // The finest step over the whole world, and a frame with no extent to speak of.
@@ -153,15 +165,4 @@ fn a_measured_step_too_fine_for_its_frame_is_said_as_widened() {
     // The map view's grid picks its own step and says nothing.
     measured_lines_saying(&Grid { step: 1.0, ..utm }, &tr, &frame, false, &mut Vec::new(), false);
     assert!(crate::approximations::take().is_empty());
-}
-
-#[test]
-fn a_graticule_widened_both_ways_says_each() {
-    crate::approximations::take();
-    let ext = Extent { min_x: 0.0, min_y: 0.0, max_x: 100.0, max_y: 80.0 };
-    over(&Grid { step: 0.01, step_y: Some(0.02), ..Grid::default() }, ext);
-    let said = crate::approximations::take();
-    assert_eq!(said.len(), 2, "{said:?}");
-    assert!(said.iter().any(|n| n.text.contains("step of 0.01°")), "{said:?}");
-    assert!(said.iter().any(|n| n.text.contains("step of 0.02°")), "{said:?}");
 }

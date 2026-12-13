@@ -69,8 +69,7 @@ The shared pieces the everyday workflow stands on.
 ### Correct results
 A result is right, or RustGIS says what it lost or assumed
 ([AGENTS.md](AGENTS.md#never-silent)).
-- Known silent losses still to cover: DXF unreadable extrusion Z (group 230) on entities other than circles and arcs;
-  XLSB cached formula errors (`BrtFmlaError`) and rich inline strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
+- Known silent losses still to cover: DXF unreadable extrusion Z (group 230) on entities other than circles and arcs _(open)_.
 - Lossy sample files in `never_silent_reading.rs` for the readers it doesn't cover yet:
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
@@ -249,8 +248,6 @@ attributes kept.
 - ISEA3H (DGGAL) and DGGRID grids, next to Generate Tessellation's H3, S2, A5 and hexagons _(open)_.
 - Reverse geocoding; a DEM downloader so
   viewshed works without a loaded elevation raster _(open)_.
-- Reference results for zonal statistics and the terrain tools, beside the existing analysis
-  reference cases _(open)_.
 
 ### Lay out and share
 - Map series at a fixed scale, and the current feature's attributes in the page's text (the
