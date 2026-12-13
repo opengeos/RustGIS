@@ -11704,6 +11704,8 @@ fn a_shaped_tilted_or_globe_frame_shows_what_it_draws() {
     assert_eq!(shown(&globe, &layer, &near, &FrameShape::Rectangle), [true]);
 }
 
+/// The threaded path runs only on a computer with more than one core: the thread setting never goes
+/// above them.
 #[test]
 fn the_rows_in_frame_keep_their_order_across_threads() {
     use rustgis_data::{Dataset, Geometry};
