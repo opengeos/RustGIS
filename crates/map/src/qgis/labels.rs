@@ -277,6 +277,7 @@ fn class(
     let (wrap_char, wrap_length, line_align) =
         child(settings, "text-format").map_or((None, 0, follow_placement(placement)), |f| wrapping(f, placement, layer, report));
     let repeat = child(settings, "placement").and_then(|p| repeat(p, placement, geometry, layer, report));
+    let overrun = child(settings, "placement").and_then(|p| overrun(p, placement, layer, report));
     unread(settings, geometry, layer, report);
     // Within the settings' own scale range and the rule's (and its parents').
     let rendering = child(settings, "rendering");
@@ -321,6 +322,7 @@ fn class(
         line_align,
         repeat,
         line_offset: 0.0,
+        overrun,
         show_all: false,
         weight: crate::symbology::DEFAULT_LABEL_WEIGHT,
         clearance: crate::symbology::DEFAULT_LABEL_CLEARANCE,
@@ -444,6 +446,17 @@ fn repeat(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &st
         _ => "MM",
     });
     crate::symbology::label_repeat(points(d, unit, "label repeat distances", layer, report))
+}
+
+/// How far a label may run past its line's ends, in points: QGIS's overrun distance in its units,
+/// for a label placed along a line. QGIS's 0, its default, is left unset.
+fn overrun(p: Node, placement: LabelPlacement, layer: &str, report: &mut Report) -> Option<f32> {
+    if !placement.along_line() {
+        return None;
+    }
+    let d = p.attribute("overrunDistance").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)?;
+    let unit = p.attribute("overrunDistanceUnit").unwrap_or("MM");
+    crate::symbology::label_overrun(points(d, unit, "label overrun distances", layer, report))
 }
 
 /// A label's background as RustGIS's rectangle: QGIS's rectangle (its square, ellipse and circle

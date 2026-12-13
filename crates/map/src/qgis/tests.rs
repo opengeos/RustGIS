@@ -719,6 +719,11 @@ fn a_labels_wrapping_and_repeat_carry_over() {
     assert_eq!(c.repeat, Some(30.0));
     let (c, _) = read(r#"<placement placement="2" repeatDistance="30" repeatDistanceUnit="1"/>"#);
     assert!(c.repeat.is_some_and(|r| (r - 30.0 * 72.0 / 25.4).abs() < 1e-3), "{:?}", c.repeat);
+    // An overrun along a line, in its units; 0, QGIS's default, and labels off lines set none.
+    let (c, _) = read(r#"<placement placement="2" overrunDistance="5" overrunDistanceUnit="MM"/>"#);
+    assert!(c.overrun.is_some_and(|o| (o - 5.0 * 72.0 / 25.4).abs() < 1e-3), "{:?}", c.overrun);
+    assert_eq!(read(r#"<placement placement="2" overrunDistance="0"/>"#).0.overrun, None);
+    assert_eq!(read(r#"<placement placement="1" overrunDistance="5"/>"#).0.overrun, None);
     // Round polygons RustGIS labels once, and says so.
     let (c, report) = read(r#"<placement placement="7" repeatDistance="30"/>"#);
     assert_eq!(c.repeat, None);
