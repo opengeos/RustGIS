@@ -184,6 +184,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-duplicates",
     "label-stack",
     "label-shrink",
+    "label-overrun",
     "layer-raster-mask",
     "layer-shadow",
     "layer-glow",

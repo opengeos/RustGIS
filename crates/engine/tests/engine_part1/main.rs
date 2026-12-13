@@ -5900,6 +5900,15 @@ fn labels_take_an_overrun() {
     assert!(s.notices.iter().any(|n| n.text.starts_with("Rivers: overrun 1e9 points adjusted to 200")), "{:?}", s.notices);
     assert!(s.run("labels.placement", &json!({"layer": "Rivers", "overrun": "far"})).is_err());
     s.run("labels.placement", &json!({"layer": "Rivers", "overrun": 30})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.placement", &json!({"layer": "Cities", "overrun": 5})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.starts_with("Cities: overrun kept, but it does nothing")), "{said:?}");
+    s.run("labels.placement", &json!({"layer": "Cities", "overrun": null})).unwrap();
+    // Kept with the project, which requires `label-overrun`; the fixture reads back as saved.
+    assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["label-overrun"]));
+    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/label_overrun.rgis")).unwrap();
+    assert_eq!(fixture.maps[0].layer_by_name("rios").unwrap().labels.default.overrun, Some(30.0));
     let saved = serde_json::to_string(&s.project).unwrap();
     assert_eq!(overrun(&new_session(Project::from_json(&saved).unwrap())), Some(30.0));
     let damaged = saved.replace("\"overrun\":30.0", "\"overrun\":900.0");
