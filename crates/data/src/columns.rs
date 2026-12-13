@@ -1379,8 +1379,9 @@ impl Table {
     /// ascending order, each once and each a row of this table. A part whose rows are all listed is
     /// shared, its geometry and columns not copied; the listed rows of the other parts are copied
     /// into new parts, their columns encoded as a reader's are, so a copy takes no more than its
-    /// rows did.
-    pub(crate) fn subset(&self, rows: &[usize]) -> Option<Table> {
+    /// rows did. `step` is told how many listed rows each part of this table gave, and stops the
+    /// copy with its error.
+    pub(crate) fn subset<E>(&self, rows: &[usize], step: &mut dyn FnMut(usize) -> Result<(), E>) -> Option<Result<Table, E>> {
         if !rows.windows(2).all(|w| w.first() < w.get(1)) || rows.last().is_some_and(|&r| r >= self.len()) {
             return None;
         }
@@ -1402,6 +1403,9 @@ impl Table {
             if listed.is_empty() {
                 continue;
             }
+            if let Err(e) = step(listed.len()) {
+                return Some(Err(e));
+            }
             if listed.len() == part.len() && part.cols.len() == self.ncols {
                 copied.flush(&mut out.parts);
                 let ids = (0..part.len()).map(|_| next_id()).collect();
@@ -1422,7 +1426,7 @@ impl Table {
         }
         copied.flush(&mut out.parts);
         out.restart();
-        Some(out)
+        Some(Ok(out))
     }
 
     /// Adds one column holding `values` in row order; `values` must have one per row.
@@ -1929,10 +1933,10 @@ mod tests {
         let t = Table::from_rows(source.clone());
         // Half the first part, all of the second, then the third's last row and the tail.
         let listed: Vec<usize> = (0..PART).step_by(2).chain(PART..PART * 2).chain(PART * 3 - 1..PART * 3 + 10).collect();
-        let s = t.subset(&listed).unwrap();
+        let s = t.subset(&listed, &mut |_| Ok::<(), ()>(())).unwrap().unwrap();
         // Rows out of order, repeated or past the last are refused.
         for bad in [&[2, 1][..], &[1, 1], &[PART * 3 + 10]] {
-            assert!(t.subset(bad).is_none(), "{bad:?}");
+            assert!(t.subset(bad, &mut |_| Ok::<(), ()>(())).is_none(), "{bad:?}");
         }
         assert_eq!(s.len(), listed.len());
         // Half a part copied, a part shared, one row copied, the short tail shared.
