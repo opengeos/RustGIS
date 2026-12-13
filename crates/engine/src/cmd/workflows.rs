@@ -1628,6 +1628,18 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     // A model saved as steps runs as steps, which remove nothing.
     let steps = p.get("graph").is_none_or(Value::is_null)
         && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name) && m.graph.is_none());
+    // A run of steps puts `%n` anywhere; a connection carries it only into a layer input.
+    let reference = |v: &Value| v.as_str().and_then(|t| t.strip_prefix('%')).is_some_and(|n| n.parse::<usize>().is_ok());
+    if steps
+        && s.project.models.iter().filter(|m| m.name.eq_ignore_ascii_case(&name)).flat_map(|m| &m.steps).any(|st| {
+            let layer_inputs = rustgis_analysis::resolve_published(&st.tool)
+                .map(|r| r.spec().params.iter().filter(|p| crate::model::port_kind(p.kind).is_some()).map(|p| p.name).collect::<Vec<_>>())
+                .unwrap_or_default();
+            st.params.as_object().is_some_and(|o| o.iter().any(|(k, v)| reference(v) && !layer_inputs.contains(&k.as_str())))
+        })
+    {
+        return Err(format!("{name} uses %n outside a layer input, which a script can't keep"));
+    }
     let text = crate::model::script(s, &g, !steps)?;
     // A tool names its result after its input, which the script may have named otherwise.
     let tool = |id: &str| g.nodes.iter().any(|n| n.id == id && n.kind == crate::project::ModelNodeKind::Tool);

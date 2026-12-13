@@ -133,3 +133,105 @@ fn a_model_that_cant_be_written_as_a_script_says_why() {
     let e = s.run("model.script", &json!({"name": "From disk"})).unwrap_err().to_string();
     assert!(e.contains("came in a file"), "{e}");
 }
+
+/// The script of `graph` written and run on a copy of the sample, beside a run of it: their
+/// layers, the script's intermediates removed.
+fn both(graph: &Value, setup: impl Fn(&mut crate::Session)) -> (Vec<(String, usize)>, Vec<(String, usize)>, String) {
+    let sorted = |s: &crate::Session| {
+        let mut l = layers(s);
+        l.sort();
+        l
+    };
+    let mut run = world();
+    setup(&mut run);
+    run.run("model.run", &json!({"graph": graph})).unwrap();
+    let mut scripted = world();
+    setup(&mut scripted);
+    let v = scripted.run("model.script", &json!({"graph": graph})).unwrap();
+    let text = v["text"].as_str().unwrap().to_string();
+    scripted.run("script.run", &json!({"script": text})).unwrap();
+    for remove in text.lines().filter_map(|l| l.strip_prefix("# layer.remove ")) {
+        scripted.run("layer.remove", &serde_json::from_str(remove).unwrap()).unwrap();
+    }
+    (sorted(&run), sorted(&scripted), text)
+}
+
+/// A graph of `tools` over Cities: `(id, tool, params, input's id)`, and `outputs` as `(name, of)`.
+fn over_cities(tools: &[(&str, &str, Value, &str)], outputs: &[(&str, &str)]) -> Value {
+    let mut nodes = vec![json!({"id": "i", "kind": "input", "layer": "Cities"})];
+    let mut edges = Vec::new();
+    for (k, (id, tool, params, from)) in tools.iter().enumerate() {
+        nodes.push(json!({"id": id, "kind": "tool", "tool": tool, "params": params, "x": 200, "y": k * 100}));
+        edges.push(json!({"from": from, "fromPort": "out", "to": id, "toPort": "input"}));
+    }
+    for (k, (name, of)) in outputs.iter().enumerate() {
+        let id = format!("o{k}");
+        nodes.push(json!({"id": id, "kind": "output", "name": name, "x": 500, "y": k * 100}));
+        edges.push(json!({"from": of, "fromPort": "out", "to": id, "toPort": "in"}));
+    }
+    json!({"nodes": nodes, "edges": edges})
+}
+
+#[test]
+fn a_tools_own_output_name_counts_until_an_output_renames_it() {
+    let buffer = |output: &str, d: u32| json!({"distance": d, "output": output});
+    let swapped = over_cities(&[("a", "buffer", buffer("B", 10), "i"), ("b", "buffer", buffer("C", 20), "i")], &[("B", "b"), ("A", "a")]);
+    let (run, scripted, text) = both(&swapped, |_| {});
+    assert_eq!(scripted, run, "{text}");
+    let chained = over_cities(&[("a", "buffer", buffer("Final", 10), "i"), ("b", "dissolve", json!({}), "a")], &[("Final", "b")]);
+    let (run, scripted, text) = both(&chained, |_| {});
+    assert_eq!(scripted, run, "{text}");
+}
+
+#[test]
+fn an_end_tool_takes_no_name_a_connection_reads() {
+    // The end tool's default name is the name the other chain's output asks for.
+    let graph = over_cities(
+        &[("a", "buffer", json!({"distance": 10}), "i"), ("b", "buffer", json!({"distance": 20}), "i"), ("c", "dissolve", json!({}), "b")],
+        &[("Cities_Buffer", "c")],
+    );
+    let (_, scripted, text) = both(&graph, |_| {});
+    let dissolved = scripted.iter().find(|(n, _)| n == "Cities_Buffer").unwrap();
+    assert_eq!(dissolved.1, 1, "{text}");
+}
+
+#[test]
+fn a_table_of_the_project_is_not_replaced() {
+    let mut s = world();
+    s.run("gp.run", &json!({"tool": "summaryStatistics", "params": {"input": "Cities", "field": "pop_max"}})).unwrap();
+    let table = s.project.tables[0].name.clone();
+    let text = s.run("model.script", &json!({"graph": chain(&table)})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains(&format!(r#""output":"{table} 2""#)), "{table}: {text}");
+}
+
+#[test]
+fn a_long_output_name_is_the_one_the_tool_makes() {
+    let long = format!("{} b", "a".repeat(199));
+    let mut s = world();
+    let text = s.run("model.script", &json!({"graph": chain(&long)})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains(&format!(r#""output":"{}""#, "a".repeat(199))), "{text}");
+}
+
+#[test]
+fn a_port_of_many_layers_gets_their_names_as_a_list() {
+    let graph = json!({"nodes": [
+        {"id": "i1", "kind": "input", "layer": "Cities"},
+        {"id": "i2", "kind": "input", "layer": "Cities"},
+        {"id": "t", "kind": "tool", "tool": "merge"}],
+        "edges": [
+            {"from": "i1", "fromPort": "out", "to": "t", "toPort": "inputs"},
+            {"from": "i2", "fromPort": "out", "to": "t", "toPort": "inputs"}]});
+    let mut s = world();
+    let text = s.run("model.script", &json!({"graph": graph})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains(r#""inputs":["Cities","Cities"]"#), "{text}");
+}
+
+#[test]
+fn a_step_reference_a_script_cant_keep_is_refused() {
+    let mut s = world();
+    let steps = json!([{"tool": "buffer", "params": {"input": "Cities", "distance": 5, "output": "5"}},
+                       {"tool": "buffer", "params": {"input": "%1", "distance": "%1"}}]);
+    s.run("model.new", &json!({"name": "Ref", "steps": steps})).unwrap();
+    let e = s.run("model.script", &json!({"name": "Ref"})).unwrap_err().to_string();
+    assert!(e.contains("%n"), "{e}");
+}
