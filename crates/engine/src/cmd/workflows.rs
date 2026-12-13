@@ -403,9 +403,7 @@ pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, Stri
         let read = run.end();
         let made = made?;
         let read: Vec<super::gp::ReadNote> = read.into_iter().map(|r| r.note).collect();
-        let notes: Vec<rustgis_data::loss::Note> =
-            super::gp::tiled_read_notes(&read, "its").into_iter().map(|n| n.prefixed(name)).collect();
-        let losses = super::gp::tiled_read_losses(&read);
+        let (notes, losses) = super::gp::tiled_read_said(&read, "its");
         if notes.is_empty() && losses.is_empty() {
             return Ok(made);
         }
@@ -414,7 +412,7 @@ pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, Stri
         Ok(Made {
             then: Some(Box::new(move |s: &mut Session, v: &mut Value| {
                 for note in notes {
-                    s.say(note);
+                    s.notify(format!("{name}: {note}"), false);
                 }
                 for lost in losses {
                     s.notify_loss(lost.code, format!("{name}: {}", lost.text).into());

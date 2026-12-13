@@ -1903,13 +1903,9 @@ pub(crate) fn tiled_inputs(
             held_overviews.join("; ")
         ));
     }
-    for note in tiled_read_notes(&said, "the tool's") {
-        match note.loss {
-            Some(code) => losses.push(LossMessage { code, text: note.text }),
-            None => messages.push(note.text),
-        }
-    }
-    losses.extend(tiled_read_losses(&said));
+    let (plain, lost) = tiled_read_said(&said, "the tool's");
+    messages.extend(plain);
+    losses.extend(lost);
     Ok(read)
 }
 
@@ -2049,6 +2045,30 @@ pub(crate) fn tiled_read_losses(read: &[ReadNote]) -> Vec<LossMessage> {
         }
     }
     by.into_iter().map(|(code, all)| LossMessage { code, text: format!("as the file was read for the run: {}", all.join("; ")) }).collect()
+}
+
+/// All a run says of the raster files read in place it read again from their file: the plain
+/// notes of [`tiled_read_notes`], and its losses with [`tiled_read_losses`]'s, one per code, so
+/// values rounded as they were read and values scaled to 0 are one [`LossCode::ChangedRounded`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn tiled_read_said(read: &[ReadNote], whose: &str) -> (Vec<String>, Vec<LossMessage>) {
+    let (mut plain, mut losses) = (Vec::new(), Vec::<LossMessage>::new());
+    for note in tiled_read_notes(read, whose) {
+        match note.loss {
+            Some(code) => losses.push(LossMessage { code, text: note.text }),
+            None => plain.push(note.text),
+        }
+    }
+    for lost in tiled_read_losses(read) {
+        match losses.iter_mut().find(|l| l.code == lost.code) {
+            Some(same) => {
+                same.text.push_str("; ");
+                same.text.push_str(&lost.text);
+            }
+            None => losses.push(lost),
+        }
+    }
+    (plain, losses)
 }
 
 /// What a run says of the raster files read in place it read again from their file
@@ -4962,6 +4982,18 @@ fn publish_tool_loss(s: &mut Session, code: LossCode, text: &str, written: bool)
 #[cfg(test)]
 mod file_tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rounding_on_read_and_scaling_to_zero_are_one_notice() {
+        let scaled = rustgis_data::raster::ScaleCounts { underflowed: 3, ..Default::default() };
+        let read = [ReadNote::rounded("a", 5), ReadNote::rounded("b", 0).losses(scaled)];
+        let (plain, losses) = tiled_read_said(&read, "its");
+        assert!(plain.is_empty(), "{plain:?}");
+        assert_eq!(losses.len(), 1, "{losses:?}");
+        assert_eq!(losses[0].code, LossCode::ChangedRounded);
+        assert!(losses[0].text.contains("a 5") && losses[0].text.contains("b 3 nonzero"), "{}", losses[0].text);
+    }
 
     #[test]
     fn a_plugin_tools_input_losses_are_said_with_their_codes() {

@@ -490,10 +490,10 @@ pub(crate) fn page_scale(s: &Session, i: usize, k: usize, dpi: f64, format: &str
 }
 
 /// Says that pages past the renderer's budget are drawn at a lower dpi than asked (#3463), as the
-/// approximation it is: each different notice once, whatever the pages.
+/// approximation it is: one notice, each different page note in it once, whatever the pages.
 fn say_page_scale(s: &mut Session, notes: Vec<String>) {
-    for note in notes {
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResolution, format!("The presentation: {note}").into());
+    if !notes.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResolution, format!("The presentation: {}", notes.join("; ")).into());
     }
 }
 
