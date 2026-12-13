@@ -26,6 +26,10 @@ mod symbology_copy;
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/grads_url.rs"]
+mod grads_url;
+
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
 #[path = "tests/graphics_move.rs"]
@@ -5725,7 +5729,7 @@ fn raster_layers_open_style_identify_and_round_trip() {
     ] {
         s.run("raster.symbology", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
     }
-    // Bounds typed by hand are for Graduated Colors: a raster's classes are worked out.
+    // Manual with no bounds and no Classify to keep them from is refused (#4074).
     assert!(s.run("raster.symbology", &json!({"type": "classify", "method": "manual"})).is_err());
     assert!(s.run("raster.symbology", &json!({"type": "colormap"})).is_err());
     assert!(s.run("raster.symbology", &json!({"band": 9})).is_err());
@@ -36138,6 +36142,66 @@ fn export_raster_band_all_follows_the_raster_the_overview_wait_returns() {
     let why = s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": 3})).unwrap_err();
     assert!(why.contains("bands 1–1"), "{why}");
     assert!(!out.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The early `band` check on a layer whose overview is still being read checks parameter shape
+/// only, not the preview's band count or colour interpretation: requests the landed raster satisfies
+/// pass into the wait, while malformed `band` values are refused before waiting.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_raster_band_early_check_does_not_decide_on_preview() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-export-band-early-shape-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+    let make = |bands: usize, color: ColorHint| {
+        let data: Vec<Vec<f32>> = (0..bands).map(|b| (0..16).map(|i| i as f32 + b as f32 * 100.0).collect()).collect();
+        Raster::new("p", 4, 4, data, gt, Crs::LonLat, None, color, "Float32").unwrap()
+    };
+    // Band 3 on a 1-band grey preview whose overview lands as 3 grey bands: written with band 3's values.
+    let mut finish = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/one_to_three.tif".into(), make(1, ColorHint::Gray), false, |done| {
+        finish = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    finish.unwrap()(Ok((make(3, ColorHint::Gray), false)));
+    let out = dir.join("band3.tif");
+    s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": 3})).unwrap();
+    let got = read_path(&out).unwrap();
+    let band3: Vec<f32> = (0..16).map(|i| i as f32 + 200.0).collect();
+    assert_eq!((got.band_count(), got.bands[0].data.as_slice()), (1, band3.as_slice()));
+    // "all" with cog on a 3-band grey preview whose overview lands as 1 band: written as one band.
+    let mut finish = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/three_to_one.tif".into(), make(3, ColorHint::Gray), false, |done| {
+        finish = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    finish.unwrap()(Ok((make(1, ColorHint::Gray), false)));
+    let out = dir.join("all_cog.tif");
+    s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": "all", "cog": true})).unwrap();
+    assert_eq!(read_path(&out).unwrap().band_count(), 1);
+    // Malformed band values are refused before waiting while the overview is still reading.
+    let mut _pending = None;
+    let layer = rustgis_map::RasterLayer::opening_tiled("/nowhere/malformed.tif".into(), make(3, ColorHint::Gray), false, |done| {
+        _pending = Some(done)
+    });
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Scene".to_string(), layer);
+    let out = dir.join("malformed.tif");
+    for (bad, want) in [
+        (json!(4.5), "band 4.5: a band is a whole number from 1"),
+        (json!("x"), r#"band "x": a band is a whole number from 1"#),
+        (json!(-1), "band -1: a band is a whole number from 1"),
+        (json!(true), "band true: a band is a whole number from 1"),
+    ] {
+        let why = s.run("share.exportRaster", &json!({"layer": "Scene", "path": out.display().to_string(), "band": bad})).unwrap_err();
+        assert_eq!(why, want, "{bad}");
+        assert!(!out.exists(), "{bad}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -28,7 +28,7 @@ Formats](data-formats.md).
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
 | GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
-| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (desktop, command line and Python, by path) | No |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address) | By address (the same download path; not yet tried in a browser) |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -1934,6 +1934,17 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
 
+**Classify** draws one band in classes, worked out by the same methods as Graduated Colors, or
+typed by hand with **Manual** (`raster.symbology` with `"method": "manual", "breaks": [5, 10, 15]`):
+each number is a class's upper bound, the band's largest value closes the last class, and at most
+32 classes are made. Fixed bounds keep the classes the same on two rasters, or on a raster and the
+points it was interpolated from. The first manual class's legend row reads "≤ 5", as the band's
+smallest value may lie on either side of its bound. Manual with no `breaks` keeps the layer's
+current Classify breaks on the same band, and changing the mask keeps manual breaks as they are.
+Moving a manual bound keeps the class labels and colours set by hand while there are as many
+classes; with more or fewer, they are dropped and RustGIS says how many. Another colour scheme
+replaces the colours set by hand, and that is said too.
+
 Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
 position on the stretch without rounding that position to a 256-step grid. Continuous ramps
 interpolate between their stops, so closely spaced stops remain distinct even over wide custom bounds.
@@ -2011,6 +2022,11 @@ offline area's map posts the same notice, and one whose model is downloaded whol
 (an S3 or login-protected address) posts it when the cells land. Several such layers that arrive
 together, or whose cells land at the same moment, share one notice, which counts them and names the
 first five with their values; downloads that finish at different moments each post their own.
+
+In the Symbology pane each of a Shaded Relief's settings is a slider with its value beside it, so you
+can see where the value sits between its ends: drag the slider, or type a value in the box. The map
+redraws, and one Undo step is made, when you let go of the slider or leave the box. Z factor and
+Generalise run on a logarithmic scale, so the small values take as much of the track as the large ones.
 
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge

@@ -316,6 +316,23 @@ loss and isn't counted, nor is an extension's curve that repeats the one its cha
 
 **What to do:** Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.
 
+### `dropped.class-style` { #dropped.class-style }
+
+Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed (other breaks, another number of classes or another band), another colour ramp replaced the colours, or another Symbology type or a band combination replaced Classify.
+
+**Where you see it:** applying `raster.symbology` of type `classify` again, from a script or the
+Symbology pane, when the new classes don't match the old ones, or with another colour ramp, which
+replaces the colours set by hand; choosing another colour scheme (`layer.ramp`) does the same, and so
+does a mask (`raster.mask`) that changes the breaks a method works out. Another type of
+`raster.symbology` (Stretch, Unique Values…) or a band combination (`raster.bands`) replaces
+Classify with its labels and colours. Breaks typed by hand (`manual`) keep the labels and colours
+while there are as many classes, any method keeps them on the same breaks, and the same colour
+scheme keeps the colours. Importing a QGIS style onto the layer (`style.importQgis`) or pasting
+another layer's symbology (`layer.pasteSymbology`) replaces its whole style, these included,
+without this code.
+
+**What to do:** Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).
+
 ### `dropped.shapefile-companion` { #dropped.shapefile-companion }
 
 A Shapefile had several spellings of a companion file and was read with just one of them.
@@ -658,6 +675,14 @@ A line of sight read the ground at points more than a cell apart, because it rea
 
 **What to do:** Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
 
+### `approximated.line-overlap` { #approximated.line-overlap }
+
+Dissolve kept two slanted line segments apart that may overlap, because their coordinates are too large, too small or too close together to test exactly whether they lie on one line, so any length they share stays in the result twice.
+
+**Where you see it:** Dissolve (`dissolve`) on a line layer whose coordinates are extreme, such as values past 1e100. Ordinary projected and geographic coordinates never reach it. The notice gives how many pairs were kept apart.
+
+**What to do:** Project the layer to a coordinate system whose coordinates are of ordinary size (between 1e-100 and 1e100, and not closer together than 1e-100) before dissolving.
+
 ### `approximated.cell-scale` { #approximated.cell-scale }
 
 A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.
@@ -752,3 +777,11 @@ A layer's definition query could not be read, so RustGIS ignored it and read the
 **Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Validate Topology, Route, Neighborhood, Simulate Points and the AlphaEarth similarity's reference layer, when a layer's saved query names a field it no longer has or does not parse.
 
 **What to do:** Fix or clear the layer's definition query (Data › Definition Query).
+
+### `assumed.time-zone` { #assumed.time-zone }
+
+The computer's time zone could not be read, so `{date}` and `{time}` printed the time in UTC.
+
+**Where you see it:** a layout's texts and a map's graphics texts that hold `{date}` or `{time}`, when a layout or map is exported (PNG, PDF or SVG) or its page drawn: on Windows when the system can't give the time zone's rules, and on Linux when `TZ` names a zone the system doesn't have and none is set up (`/etc/localtime`), as in a bare container.
+
+**What to do:** Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again.

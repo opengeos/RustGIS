@@ -275,6 +275,12 @@ loss_codes! {
         "A curves file held curves a raster layer's tone curve has no channel for, or more than one curve for the same channel, and those were not read: curves past the fourth in a file that lists them in order (often a CMYK or Lab file's), in a slot past blue in a version 1 file whose header is a bitmap of channels, or in a slot past blue of its Crv extension, when they change tones; and a curve its Crv extension replaces with another for the same channel. A curves file doesn't record its colour mode: curves listed in order are read as composite, red, green and blue, a bitmap header's go to the channels its bits name, and an extension's to the channels it names.",
         "Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.",
     ),
+    DroppedClassStyle => (
+        "dropped.class-style",
+        Dropped,
+        "Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed (other breaks, another number of classes or another band), another colour ramp replaced the colours, or another Symbology type or a band combination replaced Classify.",
+        "Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).",
+    ),
     DroppedReference => (
         "dropped.reference",
         Dropped,
@@ -497,6 +503,12 @@ loss_codes! {
         "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.",
         "Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line."
     ),
+    ApproximatedLineOverlap => (
+        "approximated.line-overlap",
+        Approximated,
+        "Dissolve kept two slanted line segments apart that may overlap, because their coordinates are too large, too small or too close together to test exactly whether they lie on one line, so any length they share stays in the result twice.",
+        "Project the layer to a coordinate system whose coordinates are of ordinary size (between 1e-100 and 1e100, and not closer together than 1e-100) before dissolving."
+    ),
     ApproximatedCellScale => (
         "approximated.cell-scale",
         Approximated,
@@ -568,6 +580,12 @@ loss_codes! {
         Assumed,
         "A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
+    ),
+    AssumedTimeZone => (
+        "assumed.time-zone",
+        Assumed,
+        "The computer's time zone could not be read, so {date} and {time} printed the time in UTC.",
+        "Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again."
     ),
 }
 
