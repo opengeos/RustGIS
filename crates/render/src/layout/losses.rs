@@ -59,7 +59,13 @@ pub fn text_losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo) -> 
 
 /// [`text_losses`] for the element `id` alone, measuring no other: `None` when it isn't cut off.
 pub fn text_loss(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, id: u32) -> Option<TextLoss> {
-    losses(layout, maps, dpi, info, Some(id)).pop()
+    losses(layout, maps, dpi, info, Some(&[id])).pop()
+}
+
+/// [`text_loss`] for each of the elements `ids`, in the layout's order, from one placement of the
+/// anchored boxes (#3925): asked one by one, each would place the whole layout again.
+pub fn text_losses_of(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, ids: &[u32]) -> Vec<TextLoss> {
+    losses(layout, maps, dpi, info, Some(ids))
 }
 
 /// Whether ink bounded by `[left, top, right, bottom]` pixels, in element `e` drawn upright in `r`
@@ -109,7 +115,7 @@ pub(super) fn bar_labels_cut(
 /// box by its alignment and stepped by its spaced pitch. A block taller than its box starts at its
 /// top whatever its alignment, so the same trailing lines are left out and counted as for a text
 /// at the top.
-pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, only: Option<u32>) -> Vec<TextLoss> {
+pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, only: Option<&[u32]>) -> Vec<TextLoss> {
     // Measured where the page draws each element: an anchored one is where its frame shows its
     // place (#3925), and not drawn where it doesn't.
     let placed = super::with_anchors(layout, maps);
@@ -124,7 +130,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
     layout
         .elements
         .iter()
-        .filter(|e| e.visible && only.is_none_or(|id| id == e.id))
+        .filter(|e| e.visible && only.is_none_or(|ids| ids.contains(&e.id)))
         .filter_map(|e| {
             // At least a pixel each way, as the page draws it.
             let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
@@ -180,8 +186,10 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     valign,
                     line_spacing,
                     case,
+                    outline,
+                    fill,
                     ..
-                } if color.a() > 0 => {
+                } if rustgis_map::layout::text_shows(*color, *fill, *outline) => {
                     let style =
                         text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing).with_block(*valign, *line_spacing);
                     // Its lines as they are drawn: in its case, a wrapped text's broken to its box.
@@ -263,6 +271,12 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 r.y() + shift + px * 0.6
             };
             let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+            // A text's outline is centred on its letters' edge, so half its width lies outside
+            // their ink (#3459), and can run off the page where the letters don't.
+            let stroke = match &e.kind {
+                ElementKind::Text { outline: Some(o), .. } if o.color.a() > 0 => o.in_range().width as f32 * 1.33 * ppp / 2.0,
+                _ => 0.0,
+            };
             let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {
@@ -290,11 +304,12 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         TextAlign::Center => r.x() + (r.width() - ink.width()) / 2.0 - ink.left(),
                         TextAlign::Right => r.right() - ink.width() - ink.left(),
                     };
+                    let (l, rt, t, b) = (ink.left() - stroke, ink.right() + stroke, ink.top() - stroke, ink.bottom() + stroke);
                     let mut corners = [
-                        tiny_skia::Point::from_xy(left + ink.left(), cy + ink.top()),
-                        tiny_skia::Point::from_xy(left + ink.right(), cy + ink.top()),
-                        tiny_skia::Point::from_xy(left + ink.left(), cy + ink.bottom()),
-                        tiny_skia::Point::from_xy(left + ink.right(), cy + ink.bottom()),
+                        tiny_skia::Point::from_xy(left + l, cy + t),
+                        tiny_skia::Point::from_xy(left + rt, cy + t),
+                        tiny_skia::Point::from_xy(left + l, cy + b),
+                        tiny_skia::Point::from_xy(left + rt, cy + b),
                     ];
                     turn.map_points(&mut corners);
                     corners.iter().any(|p| p.x < 0.0 || p.y < 0.0 || p.x > w as f32 || p.y > h as f32)
@@ -390,6 +405,17 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
     Some(format!("Text is cut off in {} layout element(s): {names}; {advice}", clipped.len()))
 }
 
+/// How many `names` there are, and the first ten of them joined, the rest counted: a notice of
+/// every scale bar a frame carries stays short.
+fn up_to_ten(names: Vec<String>) -> (usize, String) {
+    let n = names.len();
+    let mut joined = names.into_iter().take(10).collect::<Vec<_>>().join(", ");
+    if n > 10 {
+        joined.push_str(&format!(" and {} more", n - 10));
+    }
+    (n, joined)
+}
+
 /// What scale bars whose labels don't fit are told (#2581), from their [`TextLoss`]es: one notice
 /// a kind, with the bars' count and names. Their boxes too small for their labels and bars (a bar
 /// drawn below its box, or an end label past its side), a label off the page, and a unit label
@@ -397,8 +423,7 @@ pub fn clipped_text_notice(layout: &Layout, clipped: &[(u32, String)]) -> Option
 pub fn scale_bar_fit_notices(losses: &[TextLoss]) -> Vec<String> {
     let said = |small: bool| {
         let kind = |l: &&TextLoss| if small { l.below_box } else { l.off_page };
-        let names: Vec<String> = losses.iter().filter(kind).map(|l| format!("\"{}\"", l.name)).collect();
-        let (n, names) = (names.len(), names.join(", "));
+        let (n, names) = up_to_ten(losses.iter().filter(kind).map(|l| format!("\"{}\"", l.name)).collect());
         match (n, small) {
             (0, _) => None,
             (1, true) => Some(format!(
@@ -415,8 +440,7 @@ pub fn scale_bar_fit_notices(losses: &[TextLoss]) -> Vec<String> {
     };
     // A unit label shortened to fit, or left out with no room for it.
     let unit_said = |cut: UnitLabelCut| {
-        let names: Vec<String> = losses.iter().filter(|l| l.unit_label == Some(cut)).map(|l| format!("\"{}\"", l.name)).collect();
-        let (n, names) = (names.len(), names.join(", "));
+        let (n, names) = up_to_ten(losses.iter().filter(|l| l.unit_label == Some(cut)).map(|l| format!("\"{}\"", l.name)).collect());
         match (n, cut) {
             (0, _) => None,
             (1, UnitLabelCut::Shortened) => Some(format!(
@@ -475,6 +499,23 @@ pub fn off_page_notice(loss: &TextLoss) -> Option<String> {
             loss.name, loss.id
         )
     })
+}
+
+/// [`off_page_notice`] for the texts of `losses` whose ink crosses the page's edge, in one notice
+/// (#4013): one text by itself as that says it, several with their count, naming up to ten. `None`
+/// when none does.
+pub fn texts_off_page_notice(losses: &[TextLoss]) -> Option<String> {
+    let off: Vec<&TextLoss> = losses.iter().filter(|l| l.off_page).collect();
+    match off.as_slice() {
+        [] => None,
+        [one] => off_page_notice(one),
+        many => {
+            let (n, names) = up_to_ten(many.iter().map(|l| format!("\"{}\" ({})", l.name, l.id)).collect());
+            Some(format!(
+                "{n} texts run off the page, so part of each isn't drawn: {names}; move them inside the page, resize them or reduce their size"
+            ))
+        }
+    }
 }
 
 /// Millimetres in a point: outline and line widths are in points.
@@ -726,11 +767,7 @@ pub fn named_off_page_notice(named: Vec<String>) -> Option<String> {
     if named.is_empty() {
         return None;
     }
-    let n = named.len();
-    let mut names = named.into_iter().take(10).collect::<Vec<_>>().join(", ");
-    if n > 10 {
-        names.push_str(&format!(" and {} more", n - 10));
-    }
+    let (n, names) = up_to_ten(named);
     let (counted, they) = if n == 1 { ("1 layout element runs".to_string(), "it") } else { (format!("{n} layout elements run"), "them") };
     Some(format!(
         "{counted} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"

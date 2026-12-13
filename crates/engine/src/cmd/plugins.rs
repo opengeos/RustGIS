@@ -861,7 +861,12 @@ impl Session {
         if !rustgis_plugins::is_current(pin.plugin()) {
             return Err("the plugin was disabled, updated or removed".into());
         }
-        let params = params.clone();
+        // A folder or a file to write that its dialog declares reaches the program as a full path
+        // (it runs in the plugin's own folder), whether it comes from the dialog, a script or the
+        // command line; a file to write is checked against what the session reads below (#3382).
+        // A deferred retry compares the parameters admitted, not these (`retry_plugin`).
+        let admitted = params;
+        let params = rustgis_plugins::tools::command_paths(&cmd.plugin.manifest, &cmd.decl.form, params)?;
         let params = &params;
         let id = rustgis_plugins::command_id(&cmd.plugin.manifest.id, &cmd.decl.id);
         let id = id.as_str();
@@ -893,6 +898,15 @@ impl Session {
         {
             self.merge = merge;
         }
+        // A file to write is none the session reads, checked once a running session's requests
+        // are answered, as one of them may have loaded it (#3382).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rustgis_plugins::manifest::FileMode;
+            let saves = cmd.decl.form.iter().filter(|p| p.kind == "file" && p.mode == FileMode::Save);
+            let saves = saves.filter_map(|p| params.get(&p.name).and_then(Value::as_str)).map(std::path::Path::new);
+            super::gp::refuse_bad_saves(self, saves, &[])?;
+        }
         // A program this command starts (none running, or the last one gone) takes the map as it
         // is now, not what an earlier program was last told.
         #[cfg(not(target_arch = "wasm32"))]
@@ -910,7 +924,7 @@ impl Session {
         // and may answer the panel's new state. A failed command leaves the values as they were.
         let pid = plugin.manifest.id.clone();
         let panel = plugin.manifest.panel.clone();
-        let given = params;
+        let given = admitted;
         let mut params = params;
         let mut stripped;
         let mut refused = rustgis_plugins::Dropped::default();
@@ -943,6 +957,7 @@ impl Session {
         // could change the project, it is no undo step. Other commands keep theirs.
         let state_command = panel.as_ref().is_some_and(|d| !d.state.is_empty() && d.state == cmd.decl.id);
         let mut pending = Vec::new();
+        let mut run = 0;
         let mut requested = Vec::new();
         let mut suspended = Vec::new();
         let queued_before = self.queued_authority();
@@ -951,7 +966,7 @@ impl Session {
         let outer_summaries = std::mem::take(&mut self.call_summaries);
         let mark = self.notice_mark();
         let res = self.guarded(label, mutates, |s| {
-            let fetches = fetch::Calls::for_plugin(&plugin.manifest.id);
+            let fetches = fetch::Calls::for_plugin(&plugin.manifest.id).leaving(s.leave_downloads).in_run(s.retry_run);
             let mut bridge = Bridge { s, plugin, fetches };
             let res = rustgis_plugins::run_command_with_panel(&cmd, &mut bridge, params, request);
             #[cfg(not(target_arch = "wasm32"))]
@@ -965,6 +980,7 @@ impl Session {
                 // call did is undone, quietly, and the command runs again from the start once
                 // the answers are in and the downloads added (#1202).
                 pending = std::mem::take(&mut bridge.fetches.pending);
+                run = bridge.fetches.run();
                 requested = asked;
                 // Retain the exact engine-issued requests only for successful suspension.
                 // A genuine guest error/panic keeps guarded's ordinary retirement behavior.
@@ -1038,7 +1054,7 @@ impl Session {
         let said: Vec<String> = self.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
         self.rerun_said.extend(said);
         // The panel's values went back with the failed call: the run again sets them again.
-        let res = self.retry_plugin(id, given, pending, requested);
+        let res = self.retry_plugin(id, given, run, pending, requested);
         self.rerun_said.truncate(earlier);
         if let Err(e) = &res {
             self.discard_plugin_requests(&suspended_keys);
@@ -1132,7 +1148,15 @@ impl Host for Between<'_> {
         rustgis_data::provenance::without(|| {
             self.s
                 .as_session_plugin(plugin.clone(), |s| {
-                    let _inputs = s.log.on().then(rustgis_data::provenance::Capture::start);
+                    // A command that drains queued requests already records their effects. An
+                    // idle edit has no enclosing command and needs its own recovery entry.
+                    let journal = if mutates && s.run.is_none() {
+                        s.journal_command_caller = None;
+                        crate::journal::Before::capture(s, op, params)
+                    } else {
+                        None
+                    };
+                    let _inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
                     let (at, start) = (crate::project_log::now_ms(), web_time::Instant::now());
                     let res = s.guarded(leak(&plugin.manifest.name), mutates, |s| {
                         let (res, changed, requested) = bridge(s);
@@ -1151,6 +1175,9 @@ impl Host for Between<'_> {
                         let mut e = crate::project_log::entry(project, op, kept, partial, &res, at, start.elapsed());
                         e.plugin = Some(plugin.manifest.id.clone());
                         s.log_entry(e, false);
+                    }
+                    if let Some(journal) = journal {
+                        journal.record(s, op, params, &res);
                     }
                     res
                 })

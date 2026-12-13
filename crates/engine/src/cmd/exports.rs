@@ -32,7 +32,8 @@ pub struct Wrote {
     pub(crate) notes: rustgis_data::loss::Notes,
     /// Drawing diagnostics available before the session finalizer, with their original severity.
     pub(crate) diagnostics: Vec<(rustgis_data::diagnostics::Severity, String)>,
-    /// Source failures to report if delivery cannot update their live layers.
+    /// What `then` says, in English, for the diagnostic of a refused completion: source failures,
+    /// and the places and layers the drawing couldn't give.
     pub(crate) refused_notes: Vec<String>,
     /// A physical write completed, even if authority to deliver its result is later refused.
     /// With `download` it is the download's name, and nothing is written yet.
@@ -50,6 +51,11 @@ pub struct Wrote {
     /// say which needed a missing datum grid (`Session::say_grid_notes`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) crs_used: Vec<(String, String)>,
+    /// The coordinate systems the worker thread converted coordinates through that a missing
+    /// datum grid placed then, as (definition, label), for the session to say
+    /// (`Session::note_grid_conversions`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) crs_converted: Vec<(String, String)>,
 }
 
 impl Wrote {
@@ -84,6 +90,77 @@ fn background_export(command: &str) -> Option<(&'static str, &'static str, Start
 /// [`export_start`]).
 pub fn runs_in_background(command: &str) -> Option<(&'static str, &'static str)> {
     background_export(command).map(|(id, name, _)| (id, name))
+}
+
+/// The parameter naming the file a command or tool writes, and that file as given (#4005): its
+/// admission binds it, so the writers check it again as they write it ([`rustgis_data::open_guard`]),
+/// whether or not the command can list every other file it reads. A tool that makes a file writes
+/// it at its `output` ([`super::gp::writes_files`]). `None` for anything else, and for a tool that
+/// writes its file under its own name.
+pub(crate) fn destination<'a>(id: &str, params: &'a Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Option<(&'static str, &'a str)> {
+    /// The commands that write their file at `path`.
+    const AT_PATH: &[&str] = &[
+        "share.exportRaster",
+        "share.exportMap",
+        "share.exportLayer",
+        "share.exportTable",
+        "share.export3d",
+        "layout.export",
+        "report.export",
+        "presentation.export",
+        "project.saveTemplate",
+        "project.package",
+        "map.save",
+        "map.package",
+        "gp.package",
+        "layer.save",
+        "offline.package",
+        "data.convert",
+        "map.exportOrbit",
+        "map.exportBlock",
+        "time.export",
+        "layout.save",
+        "report.save",
+        "report.saveTemplate",
+        "presentation.save",
+        "notebook.save",
+        "style.save",
+        "ramp.save",
+        "task.save",
+        "bookmark.save",
+        "raster.saveCurve",
+        "project.newTemplate",
+        "dl.package",
+        "imagery.hostedImagery",
+        "imagery.mesh",
+        "model.export",
+        "animation.export",
+        "share.webMap",
+        "share.webLayer",
+        "share.webStyle",
+        "share.locator",
+        "share.geodataService",
+        "share.webTool",
+        "share.webScene",
+        "share.linkChart",
+        "project.exportLog",
+        "raster.georeference",
+        "raster.project",
+        "raster.rasterize",
+        "raster.mosaic",
+    ];
+    let key = match tool {
+        Some(spec) if super::gp::writes_files(spec) => "output",
+        Some(_) => return None,
+        None if id == "layout.publication" => "coverage",
+        None if AT_PATH.contains(&id) => "path",
+        None => return None,
+    };
+    // Bound as its writer writes it: `path` as given (a mosaic's trimmed), `output` and `coverage`
+    // trimmed.
+    let given = params.get(key)?.as_str()?;
+    let path = if key == "path" && id != "raster.mosaic" { given } else { given.trim() };
+    (!given.trim().is_empty()).then_some((key, path))
 }
 
 /// Puts an export's finished file where it goes: written at `path`, or, when it is downloaded
@@ -566,6 +643,8 @@ pub(crate) fn download_command(
         owner: None,
         #[cfg(not(target_arch = "wasm32"))]
         crs_used: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        crs_converted: Vec::new(),
     };
     let mut out = match super::gp::queue_export(s, wrote) {
         Ok(out) => out,
@@ -656,7 +735,7 @@ pub(super) fn said(s: &mut Session, wrote: Wrote) -> CmdResult {
 /// then that it was written to `path`, or why not. A cancelled one says only that it was cancelled.
 pub(crate) fn drawn(
     maps: &[rustgis_map::Map],
-    mut notices: Vec<(rustgis_data::diagnostics::Severity, String)>,
+    notices: Vec<(rustgis_data::diagnostics::Severity, String)>,
     written: Result<Value, String>,
     path: String,
 ) -> Result<Wrote, String> {
@@ -668,39 +747,23 @@ pub(crate) fn drawn(
     let (mut unplaced, mut partly, mut undrawn) = (0usize, Vec::new(), Vec::new());
     for m in maps {
         for l in &m.layers {
-            let named = format!("map '{}', layer '{}'", m.name, l.name);
+            use crate::notice_text::NoticeText;
+            let named = [("map", m.name.clone().into()), ("layer", l.name.clone().into())];
             // Only the layers this export drew: a hidden one, or a map the layout doesn't
             // show, keeps a count from an earlier drawing.
             match l.unplaced_drawn() {
                 Some(Ok(n)) if *n > 0 => {
                     unplaced += n;
-                    partly.push(format!("{named} ({n})"));
+                    let [map, layer] = named;
+                    partly
+                        .push(NoticeText::format("map '{map}', layer '{layer}' ({count})", [map, layer, ("count", n.to_string().into())]));
                 }
-                Some(Err(e)) => undrawn.push(format!("{named}: {e}")),
+                Some(Err(e)) => {
+                    let [map, layer] = named;
+                    undrawn.push(NoticeText::format("map '{map}', layer '{layer}': {error}", [map, layer, ("error", e.clone().into())]));
+                }
                 _ => {}
             }
-        }
-    }
-    if written.is_ok() {
-        let warn = rustgis_data::diagnostics::Severity::Warning;
-        if unplaced > 0 {
-            notices.push((
-                warn,
-                format!(
-                    "{path}: {unplaced} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({})",
-                    crate::listed(&partly)
-                ),
-            ));
-        }
-        if !undrawn.is_empty() {
-            notices.push((
-                warn,
-                format!(
-                    "{path}: {} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {}",
-                    undrawn.len(),
-                    crate::listed(&undrawn)
-                ),
-            ));
         }
     }
     // Each by its live layer, with the source it failed on: one the user removed, or opened
@@ -713,8 +776,23 @@ pub(crate) fn drawn(
             Some((l.instance_id(), l.name.clone(), src.error.clone()?, src.clone()))
         })
         .collect();
-    // Every output needs its own counted notice, independent of screen suppression.
     use crate::notice_text::NoticeText;
+    let mut lost = Vec::new();
+    if written.is_ok() {
+        if unplaced > 0 {
+            lost.push(NoticeText::format(
+                "{path}: {features} feature(s) have a place that can't be given in longitude/latitude, drawn without it ({layers})",
+                [("path", path.clone().into()), ("features", unplaced.to_string().into()), ("layers", crate::listed_text(partly))],
+            ));
+        }
+        if !undrawn.is_empty() {
+            lost.push(NoticeText::format(
+                "{path}: {count} layer(s) aren't drawn, as their system can't be given in longitude/latitude: {layers}",
+                [("path", path.clone().into()), ("count", undrawn.len().to_string().into()), ("layers", crate::listed_text(undrawn))],
+            ));
+        }
+    }
+    // Every output needs its own counted notice, independent of screen suppression.
     let mut source_errors = Vec::new();
     let mut linked = 0;
     for (_, name, error, source) in &failed {
@@ -732,7 +810,7 @@ pub(crate) fn drawn(
     }
     let source_notice = NoticeText::source_errors(failed.len(), source_errors, linked)
         .map(|message| NoticeText::format("{path}: {message}", [("path", path.clone().into()), ("message", message)]));
-    let refused_notes = source_notice.iter().map(NoticeText::english).collect();
+    let refused_notes = lost.iter().chain(&source_notice).map(NoticeText::english).collect();
     let written_path = written.is_ok().then(|| path.clone());
     let answer = written.as_ref().map_or(Value::Null, Value::clone);
     let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
@@ -749,6 +827,9 @@ pub(crate) fn drawn(
             }
         }
         let mark = s.notice_mark();
+        for text in lost {
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text);
+        }
         if let Some(message) = source_notice {
             s.notify_text(message, true);
         }
@@ -778,6 +859,8 @@ pub(crate) fn drawn(
         owner: None,
         #[cfg(not(target_arch = "wasm32"))]
         crs_used: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        crs_converted: Vec::new(),
     })
 }
 
@@ -912,21 +995,32 @@ impl ExportRun {
         owner.check()?;
         let current = owner.clone();
         let still = std::sync::Arc::new(move || current.check().is_ok());
+        // Its file is written on this thread, under the open guard its admission fixed (#4005).
+        let guard = owner.open_guard();
         // A bug in a writer must not take the app down.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_still(still, || {
-                if uses_fonts(command) {
-                    rustgis_render::fonts::with_blocking_cjk_scan(|| written_under(name, control, work))
-                } else {
-                    written_under(name, control, work)
-                }
+            rustgis_data::open_guard::with_guard(guard, || {
+                rustgis_data::raster::crs::on_worker(|| {
+                    crate::render::rustgis_tiles::cache::with_still(still, || {
+                        if uses_fonts(command) {
+                            rustgis_render::fonts::with_blocking_cjk_scan(|| written_under(name, control, work))
+                        } else {
+                            written_under(name, control, work)
+                        }
+                    })
+                })
             })
         }))
         .unwrap_or_else(|payload| {
             let incident = rustgis_data::incident::caught(payload.as_ref());
             Err(rustgis_data::incident::message(name, false, &incident.id))
         })
-        .map(|w| Wrote { owner: Some(owner), crs_used: rustgis_data::raster::crs::take_used(), ..w });
+        .map(|w| Wrote {
+            owner: Some(owner),
+            crs_used: rustgis_data::raster::crs::take_used(),
+            crs_converted: rustgis_data::raster::crs::take_approximated(),
+            ..w
+        });
         if let Some(inputs) = inputs {
             started.inputs.lock().unwrap_or_else(|e| e.into_inner()).extend(inputs.inputs());
         }
@@ -945,7 +1039,7 @@ pub fn export_start(s: &mut Session, command: &str, p: &Value) -> Result<ExportR
 /// Prepares only a registered, admitted export and seals its initiating authority.
 pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<crate::policy::CommandOp>) -> Result<ExportRun, String> {
     let crate::policy::CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered export".into()) };
-    let inputs = s.log.on().then(rustgis_data::provenance::Capture::start);
+    let inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     let (command, p) = (spec.id, params);
     let (_, name, start) = background_export(command).ok_or_else(|| format!("{command} doesn't run in the background"))?;
     let owner = s.continuation()?;
@@ -961,7 +1055,7 @@ pub(crate) fn export_start_raw(s: &mut Session, op: crate::policy::Authorized<cr
         owner,
         project,
         inputs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        capture_inputs: s.log.on(),
+        capture_inputs: s.capture_project_inputs(),
     };
     let work = crate::render::rustgis_tiles::cache::with_still(still, || start(s, p))?;
     if let Some(inputs) = inputs {
@@ -984,28 +1078,29 @@ pub fn export_land(s: &mut Session, started: Started, done: Result<Wrote, String
 /// [`export_land`], before field packages' id floors are kept.
 #[cfg(not(target_arch = "wasm32"))]
 fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, String>) -> CmdResult {
-    let _inputs = s.log.on().then(rustgis_data::provenance::Capture::start);
+    let _inputs = s.capture_project_inputs().then(rustgis_data::provenance::Capture::start);
     rustgis_data::provenance::record(started.inputs.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
     let Started { command, params, at, start, owner, project, .. } = started;
     let before = s.diagnostic_source.replace(command);
     let mark = s.notice_mark();
+    let mut converted: Vec<(String, String)> = Vec::new();
     let landed: CmdResult = (|| {
         if let Ok(wrote) = &done {
+            s.crs_used_elsewhere.extend(wrote.crs_used.iter().cloned());
+            converted.extend(wrote.crs_converted.iter().cloned());
             let completed = wrote.owner.as_ref().ok_or("the export has no initiating authority")?;
             if !owner.same_run(completed) {
                 return Err("this export result belongs to another run".into());
             }
         }
         let written_path = done.as_ref().ok().and_then(|wrote| wrote.written_path.clone());
-        if let Ok(wrote) = &done {
-            s.crs_used_elsewhere.extend(wrote.crs_used.iter().cloned());
-        }
         let notes = done.as_ref().ok().map(Wrote::completion_notes).unwrap_or_default();
         s.finish_export(&owner, |s| done.and_then(|wrote| said(s, wrote)))
             .map_err(|why| completion_with_notes(command, written_path.as_deref(), &notes, why))?
     })();
     // The coordinate systems its worker used that needed a missing datum grid, as the command
     // run here says them after it.
+    s.note_grid_conversions(&converted);
     s.say_grid_notes();
     // Its failure said once, under the command, as `Session::run` says one.
     if let Err(e) = &landed {
@@ -1047,6 +1142,8 @@ mod tests {
                 owner: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 crs_used: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                crs_converted: Vec::new(),
             })
         });
         let wrote = written_under("Export Raster", &control, work).unwrap();

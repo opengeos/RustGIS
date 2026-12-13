@@ -1110,7 +1110,8 @@ fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let (mut m, _) = town();
     let v = view();
     let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
-    for i in 0..20_000 {
+    // 2,000 lines against a limit of 5,000 (set below): the proportion 20,000 lines had to 50,000.
+    for i in 0..2_000 {
         let (x0, y0) = ((i % 200) as f32 * 4.0 - 50.0, (i / 200) as f32 * 6.0 - 50.0);
         let part: Vec<Coord> = (0..50).map(|k| at(&v, (x0 + k as f32 * 20.0, y0 + (k % 3) as f32 * 5.0))).collect();
         d.push(Some(Geometry::Line(vec![part])), vec![Value::Null]);
@@ -1119,7 +1120,7 @@ fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let l = m.layer_mut(id).unwrap();
     l.labels.enabled = false;
     l.labels.obstacle_weight = 5;
-    OBSTACLE_LIMIT.with(|l| l.set(Some(50_000)));
+    OBSTACLE_LIMIT.with(|l| l.set(Some(5_000)));
     approximations::take();
     render(&mut m, &v).unwrap();
     let said = approximations::take();
@@ -2135,7 +2136,7 @@ fn a_fill_keeps_off_as_far_as_it_is_painted() {
     let stacked = |colour: Option<Rgba>, pattern: FillPattern| {
         move |m: &mut Map, id: u32| {
             fill_of(m, id, clear);
-            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { color: colour, pattern }];
+            m.layer_mut(id).unwrap().fill_layers = vec![FillLayer { level: None, color: colour, pattern }];
         }
     };
     assert!(!stays_in_a_lake(about, stacked(red, FillPattern::Solid)), "a stacked fill");
@@ -2405,4 +2406,39 @@ fn a_small_fill_is_judged_by_its_own_size_on_a_flat_map_and_as_drawn_on_the_glob
     lake(&mut m, &v, &[vec![(397.2, -125.6), (402.8, -125.6), (402.8, -114.4), (397.2, -114.4)]], 5);
     let kept = held(&gathered(&mut m, &v, v));
     assert!(matches!(kept.as_slice(), [o] if o.r < FILL_CELL / 2.0), "one box as drawn: {kept:?}");
+}
+
+/// A displaced point's symbol keeps labels off where it is drawn, not where its point is (#882
+/// piece 8c).
+#[test]
+fn a_displaced_points_symbol_is_an_obstacle_where_it_is_drawn() {
+    use rustgis_map::effects::{Aggregation, Displacement, Placement, displaced_layout};
+    let (mut m, _) = town();
+    let v = view();
+    let free_label = label_of(&render(&mut m.clone(), &v).unwrap()).unwrap();
+    let spot = (free_label.center_x(), free_label.y);
+    // Two points together, the first of them drawn below their middle, on the label's middle.
+    let d = Displacement { distance: 20.0, centre: None, ring: None, gap: 10.0, ..Displacement::default() };
+    let id = points(&mut m, "hospitals", &[]);
+    let size = f64::from(m.layer_mut(id).unwrap().symbol(0).size);
+    let off = displaced_layout(2, size, 0.0, 10.0, Placement::Ring).offsets[0];
+    let middle = at(&v, (spot.0 - off.0 as f32, spot.1 - off.1 as f32));
+    let l = m.layer_mut(id).unwrap();
+    for _ in 0..2 {
+        l.dataset.push(Some(Geometry::Point(middle)), vec![Value::Null]);
+    }
+    l.labels.enabled = false;
+    l.labels.obstacle_weight = 10;
+    l.aggregation = Some(Aggregation { displacement: Some(d), ..Aggregation::bins(true, 24.0) });
+    let r = render(&mut m, &v).unwrap();
+    assert!(!covers(&r, spot), "{:?} over the symbol at {spot:?}", label_of(&r).map(|l| (l.x, l.y)));
+    // Masked to a strip away from it, the symbol isn't shown, and keeps the label off no more.
+    let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let ring: Vec<Coord> = [(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0), (10.0, 10.0)].map(|p| at(&v, p)).to_vec();
+    d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Null]);
+    let area = m.add_dataset(d);
+    m.layer_mut(area).unwrap().visible = false;
+    m.layer_mut(id).unwrap().mask = Some("area".into());
+    let r = render(&mut m, &v).unwrap();
+    assert!(covers(&r, spot), "masked away, {:?} not at {spot:?}", label_of(&r).map(|l| (l.x, l.y)));
 }

@@ -52,8 +52,8 @@ const PIN_JPEG: &str = concat!(
 /// What [`pictures_save_and_say_as_before`] saved before pictures remembered their file, in turn.
 #[cfg(not(target_arch = "wasm32"))]
 const PINNED_PICTURE_SAVES: [u64; 3] = [
-    0xa9fd_f881_3487_56d3, // the project's layouts
-    0x9595_ade9_9651_60a0, // the layout's own file
+    0xb09e_f8e6_4267_d510, // the project's layouts
+    0x8300_ef6b_68ff_30c9, // the layout's own file
     0xdf18_dc46_0b16_30e7, // what the project requires: ["layout-element-background"]
 ];
 /// What each export of its layout said, in the order of the routes: where it wrote the file, and
@@ -391,15 +391,17 @@ fn a_picture_is_read_again_from_a_file_and_relinked() {
     assert_eq!(picture_in(&s, "L", &id), (third_b64.clone(), None));
     let (before, depth) = (serde_json::to_value(&s.project).unwrap(), s.undo_depth());
     s.run("layout.update", &json!({"element": id, "path": null, "image": null})).unwrap();
-    // Null changes nothing, and leaves its Undo step as every update does.
-    assert_eq!((serde_json::to_value(&s.project).unwrap(), s.undo_depth()), (before, depth + 1), "null changes nothing");
+    // Null changes nothing, and leaves no Undo step.
+    assert_eq!((serde_json::to_value(&s.project).unwrap(), s.undo_depth()), (before, depth), "null changes nothing");
     assert_eq!(picture_in(&s, "L", &id), (third_b64, None));
-    // Any other update keeps its Undo step, as it always has, even one that changes nothing.
+    // An update that changes nothing leaves no Undo step; one that moves the picture leaves one.
     let x = |s: &Session| s.project.layouts.iter().find(|l| l.name == "L").unwrap().element(id.as_u64().unwrap() as u32).unwrap().x;
-    for p in [json!({"element": id}), json!({"element": id, "text": null}), json!({"element": id, "path": null, "x": 12.0})] {
+    for (p, step) in
+        [(json!({"element": id}), 0), (json!({"element": id, "text": null}), 0), (json!({"element": id, "path": null, "x": 12.0}), 1)]
+    {
         let depth = s.undo_depth();
         s.run("layout.update", &p).unwrap();
-        assert_eq!(s.undo_depth(), depth + 1, "{p}");
+        assert_eq!(s.undo_depth(), depth + step, "{p}");
     }
     assert_eq!(x(&s), 12.0);
     // A picture an older file holds with no image, only its file, relinked: it draws again.
@@ -490,7 +492,7 @@ fn a_bad_file_is_refused_and_the_picture_left_as_it_was() {
     s.run("layout.update", &json!({"element": text, "path": null, "image": null})).unwrap();
     let after = state(&s);
     assert!((&after.0, after.1, &after.2) == (&before.0, before.1, &before.2), "null picture keys on a text changed it");
-    assert_eq!(s.undo_depth(), depth + 1);
+    assert_eq!(s.undo_depth(), depth);
     // Locked, it is refused before its file is read.
     s.run("layout.update", &json!({"element": id, "locked": true})).unwrap();
     let before = state(&s);
@@ -692,7 +694,12 @@ fn a_picture_drawn_as_a_grey_box_is_said_by_every_export() {
     let said = |s: &mut Session, run: &dyn Fn(&mut Session)| -> Vec<String> {
         let mark = s.notice_mark();
         run(s);
-        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("layout picture(s)")).collect()
+        let notices = s.notices_since(mark);
+        let said: Vec<String> = notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("layout picture(s)")).collect();
+        // Said as a loss, so --strict, Python and MCP see it.
+        let coded = notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedPicture)).count();
+        assert_eq!(coded, said.len(), "{said:?}");
+        said
     };
     let export = |file: &'static str| {
         let path = at(file);

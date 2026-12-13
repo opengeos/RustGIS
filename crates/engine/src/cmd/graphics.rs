@@ -33,7 +33,7 @@ pub fn commands() -> Vec<C> {
             .when(super::need_selection)
             .params(r##"{"fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "text"?: string}"##),
         C::new("graphics.edit", "Edit Graphic", "Edit › Graphics", edit).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
+            r##"{"layer": graphics layer, "row": number, "points"?: [[lon, lat]] (a point or a text: where it sits), "move"?: {"from": [lon, lat], "to": [lon, lat]} (any graphic: every point goes by what the map shows between the two places, as when it is dragged; on the globe and a regional or polar view, longitudes more than half a turn apart are read the short way round; not with points), "text"?: string, "fontSize"?: number, "bold"?: bool, "italic"?: bool, "align"?: "left"|"center"|"right", "letterSpacing"?: points, -5 to 50, "fill"?: "#RRGGBBAA", "outline"?: "#RRGGBBAA", "width"?: number, "size"?: number}"##,
         ),
         C::new("graphics.keepTool", "Keep the last tool active", "Edit › Graphics", |s, p| {
             s.keep_tool = b(p, "on").unwrap_or(!s.keep_tool);
@@ -587,6 +587,9 @@ fn style(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Changes one graphic, named by layer and row, as `graphics.style` changes the selected ones.
+/// On the UI thread: a drag of a graphic needs its answer on release, and the work is that one
+/// graphic's (a pass over its points to place or move them and one to write them back), not its
+/// layer's: a graphics layer is held in longitude/latitude, where no stored place is looked up.
 fn edit(s: &mut Session, p: &Value) -> CmdResult {
     // Never the active layer: a row means nothing without the layer it was read from.
     if !p.get("layer").is_some_and(|v| v.is_number() || v.is_string()) {
@@ -604,8 +607,43 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             return Err("text is required".into());
         }
     }
+    // Moved (a shape dragged on the map): every point of any graphic goes by what the map shows
+    // between two places, with editing off as its style changes. Placing it at a point is the
+    // other way, so not both.
+    if let Some(m) = p.get("move").filter(|v| !v.is_null()) {
+        if p.get("points").is_some_and(|v| !v.is_null()) {
+            return Err("give points or move, not both".into());
+        }
+        let shifted = moved(s, id, row, m)?;
+        let wrote = shifted.is_some();
+        // Everything that can refuse runs before anything is written, and `restyle` checks its
+        // values before it writes any: the shape is written last, so a refused style leaves it where
+        // it was even in a transaction no outer guard restores (a plugin that handles the error).
+        let in_layer = match shifted {
+            Some(shape) => {
+                let held = super::design::held_places(s, id, &[], &[&shape]);
+                Some(s.map().layer(id).ok_or("no such layer")?.dataset.edit_from_lonlat(shape, &held)?)
+            }
+            None => None,
+        };
+        let answer = if styled(p) {
+            let mut a = restyle(s, p, Some((id, row)))?;
+            a["moved"] = json!(usize::from(wrote));
+            a
+        } else {
+            // A move of no distance changes nothing: no step to undo, the project as saved.
+            s.request_only = !wrote;
+            json!({"moved": usize::from(wrote)})
+        };
+        if let Some(written) = in_layer {
+            let layer = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+            layer.dataset.features.set_geometry(row, Some(written));
+            layer.touch_geometry();
+        }
+        return Ok(answer);
+    }
     // Placed again (a text dragged on the map, #516): only what sits at one point; other shapes
-    // move with `edit.move`.
+    // move with `move` or `edit.move`.
     let placed = match p.get("points") {
         Some(_) => {
             let kind = graphics::kind(&l.dataset, row).to_string();
@@ -627,15 +665,260 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
         l.dataset.features.set_geometry(row, Some(g));
         l.touch_geometry();
         say_clamped(s, clamped, &plane);
-        // A null is no style, as `restyle` reads it: placed with only nulls, it is just placed.
-        let styled = ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
-            .iter()
-            .any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
-        if !styled {
+        if !styled(p) {
             return Ok(json!({"placed": 1}));
         }
     }
     restyle(s, p, Some((id, row)))
+}
+
+/// The shape of the graphic at `row`, in longitude/latitude, moved by what the map shows between
+/// the two places of `"move"`: a point's place in the map's view, as a dragged shape is previewed
+/// ([`Plane::view`]), so it follows the cursor on any map and turned. `None` for a move of no
+/// distance. Refused, with nothing changed, where a part of it would fall where the map doesn't
+/// show. `every_move_keeps_the_rules_on_every_map_for_every_shape` runs all of it together.
+fn moved(s: &Session, id: u32, row: usize, m: &Value) -> Result<Option<rustgis_data::Geometry>, String> {
+    let (from, to) = drag_ends(m)?;
+    let map = MoveMap::of(s);
+    let Some(by) = map.drag(from, to)? else {
+        return Ok(None);
+    };
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    let own = l.dataset.features.geometry(row).ok_or("that graphic has no shape")?;
+    let conversion = l.dataset.shown_conversion()?;
+    let lonlat =
+        rustgis_data::Dataset::converted_to_lonlat(&conversion, own).ok_or("that graphic's place can't be given in longitude/latitude")?;
+    map.within_540(map.shifted(&lonlat, by)?).map(Some)
+}
+
+/// The places of `"move"`, `{"from": [lon, lat], "to": [lon, lat]}`.
+/// Test: `a_move_that_is_not_two_places_is_refused_and_nothing_changes`.
+fn drag_ends(m: &Value) -> Result<(Coord, Coord), String> {
+    let place = |key: &str| -> Result<Coord, String> {
+        let pair = m.get(key).and_then(Value::as_array).filter(|a| a.len() == 2);
+        match pair.map(|a| (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64))) {
+            Some((Some(x), Some(y))) if x.abs() <= 540.0 && y.abs() <= 90.0 => Ok(Coord::new(x, y)),
+            _ => Err(format!(
+                "move is {{\"from\": [lon, lat], \"to\": [lon, lat]}}; {key} is two numbers, longitude within 540° and latitude within 90°"
+            )),
+        }
+    };
+    Ok((place("from")?, place("to")?))
+}
+
+const SEAM: &str = "this map draws the world once: a move across its edge, or from a place already past it, is refused";
+
+/// Why a shape can't be moved. Declared in order of precedence: [`MoveMap::shifted`] keeps the
+/// `max`, so a shape with both gets the seam's message.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Off {
+    /// A vertex is, or would go, where the map doesn't show.
+    Hidden,
+    /// The shape, once moved, would touch the edge of a world drawn once (one already across it is
+    /// refused by [`MoveMap::one_copy`] with the same message).
+    Seam,
+}
+
+/// What the map of the view makes of longitudes, which every rule of a move turns on.
+struct MoveMap {
+    plane: Plane,
+    custom: bool,
+    /// The 360° of longitude a projection that draws the world once shows, from its edge back a
+    /// whole turn. Web Mercator and a regional or polar view have no edge: none there.
+    world: Option<f64>,
+    /// Where a longitude and the same a whole turn on are one place: the globe (its plane is Web
+    /// Mercator's), and a regional or polar view, whose projection reads them alike. Flat Web
+    /// Mercator draws each longitude at its own place, a world apart (the map pans past 180°, where
+    /// a cursor reports 181°), and a graphic once, at the longitude it is stored at.
+    turns_alike: bool,
+}
+
+impl MoveMap {
+    fn of(s: &Session) -> Self {
+        let plane = Plane::view(s);
+        let custom = matches!(plane, Plane::View { flat: rustgis_map::projection::Flat::Custom(_), .. });
+        let world = match &plane {
+            Plane::View { flat: rustgis_map::projection::Flat::Custom(p), .. } => p.edge().map(|e| e.lon - 360.0),
+            _ => None,
+        };
+        let turns_alike = world.is_none() && (custom || s.map().projection == rustgis_map::globe::Projection::Globe);
+        Self { plane, custom, world, turns_alike }
+    }
+
+    /// Past the latitude the map draws a place is squashed against it, not kept (85.05° on Web
+    /// Mercator, the pole elsewhere).
+    fn limit(&self) -> f64 {
+        (if self.custom { 90.0 } else { rustgis_geom::MAX_LAT }) + 1e-6
+    }
+
+    /// The drag from one place to the other in the map's plane; `None` for no distance. Tests:
+    /// `a_move_across_the_antimeridian_goes_the_short_way_on_the_globe`,
+    /// `a_drag_of_more_than_half_a_turn_on_a_world_drawn_once_is_not_folded`,
+    /// `a_long_drag_on_flat_web_mercator_lands_where_it_is_dropped`,
+    /// `a_whole_turn_is_no_distance_for_any_longitude_on_the_globe`,
+    /// `a_whole_turn_typed_in_decimals_is_no_distance_on_a_world_drawn_once`,
+    /// `a_hair_of_a_real_drag_on_a_world_drawn_once_is_not_swallowed`,
+    /// `a_grab_past_the_latitude_mercator_draws_is_refused`,
+    /// `a_move_past_the_edge_mercator_draws_is_refused`,
+    /// `a_move_of_no_distance_leaves_no_step`.
+    fn drag(&self, mut from: Coord, mut to: Coord) -> Result<Option<(f64, f64)>, String> {
+        let here = "the map doesn't show where the graphic is moved from or to";
+        match self.world {
+            // Each longitude has one place on a world drawn once: the two are put in it, and the
+            // drag is what is given, even one of more than half a turn (a point at 80° goes most of
+            // the way across such a map for a drag at the equator).
+            Some(lo) => {
+                let (kf, kt) = (into_world(lo, from.x), into_world(lo, to.x));
+                from.x += kf;
+                to.x += kt;
+                // The same place a whole turn apart (typed decimals such as 153.8 and 513.8 are a
+                // rounding apart once each is put in the world): no distance. Only when a whole turn
+                // was taken off one of them: a real drag of a hair is a move.
+                if kf != kt && (to.x - from.x).abs() < 1e-9 {
+                    to.x = from.x;
+                }
+            }
+            // Where a whole turn is the same place, two longitudes more than half a turn apart are
+            // read the short way round: a cursor over the antimeridian of the globe reports 179° and
+            // then -179°, two degrees east and not a world away.
+            None if self.turns_alike => {
+                let turns = ((to.x - from.x) / 360.0).round();
+                // What is left past the whole turns, a rounding's worth of it taken for none (typed
+                // decimals a turn apart, such as 153.8 and 513.8, subtract to 360 less an ulp): the
+                // same place.
+                let rest = (to.x - from.x) - 360.0 * turns;
+                to.x = from.x + if turns != 0.0 && rest.abs() < 1e-9 { 0.0 } else { rest };
+            }
+            // Flat Web Mercator: the drag is what is given, so the place grabbed lands where it is
+            // dropped, however far.
+            None => {}
+        }
+        // Refused whether the grab is past the limit or the move takes it there.
+        if from.y.abs() > self.limit() || to.y.abs() > self.limit() {
+            return Err(here.into());
+        }
+        let (a, b) = self.plane.to(from).zip(self.plane.to(to)).ok_or(here)?;
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        Ok((dx != 0.0 || dy != 0.0).then_some((dx, dy)))
+    }
+
+    /// Every vertex gone by the drag, or why the shape can't be.
+    /// Tests: `an_ordinary_move_works_on_another_world_projection`,
+    /// `a_result_on_the_edge_of_a_world_drawn_once_is_refused`.
+    fn shifted(&self, shape: &rustgis_data::Geometry, by: (f64, f64)) -> Result<rustgis_data::Geometry, String> {
+        self.one_copy(shape)?;
+        let worst = std::cell::Cell::new(None::<Off>);
+        let done = shape.map_coords(&|c: Coord| {
+            if !c.is_finite() {
+                return c;
+            }
+            self.shifted_vertex(c, by).unwrap_or_else(|off| {
+                worst.set(worst.get().max(Some(off)));
+                c
+            })
+        });
+        match worst.get() {
+            None => Ok(done),
+            Some(Off::Hidden) => Err("part of the graphic would fall where the map doesn't show it".into()),
+            Some(Off::Seam) => Err(SEAM.into()),
+        }
+    }
+
+    /// A shape that is not all in one copy of a world drawn once straddles the edge, and is torn
+    /// there. Tests: `a_shape_across_the_antimeridian_is_refused_whole_on_another_projection`,
+    /// `a_shape_stored_past_180_is_not_torn_by_a_short_move_on_another_projection`,
+    /// `a_vertex_a_hair_past_the_edge_is_in_the_other_copy_and_the_move_is_refused`.
+    fn one_copy(&self, shape: &rustgis_data::Geometry) -> Result<(), String> {
+        let Some(lo) = self.world else { return Ok(()) };
+        let (mut first, mut torn) = (None, false);
+        shape.for_each_coord(|c| {
+            if c.is_finite() {
+                let k = into_world(lo, c.x);
+                torn |= *first.get_or_insert(k) != k;
+            }
+        });
+        if torn { Err(SEAM.into()) } else { Ok(()) }
+    }
+
+    /// Where one vertex goes, in longitude/latitude. Tests:
+    /// `an_ordinary_move_works_on_another_world_projection`,
+    /// `a_move_across_the_centre_of_a_regional_view_is_made`,
+    /// `a_place_stored_in_another_copy_of_the_world_is_written_back_in_it`,
+    /// `a_result_on_the_edge_of_a_world_drawn_once_is_refused`.
+    fn shifted_vertex(&self, c: Coord, (dx, dy): (f64, f64)) -> Result<Coord, Off> {
+        let k = self.world.map_or(0.0, |lo| into_world(lo, c.x));
+        let c_in = Coord::new(c.x + k, c.y);
+        let n = (c.y.abs() <= self.limit())
+            .then(|| self.plane.to(c_in))
+            .flatten()
+            .and_then(|v| self.plane.back(Coord::new(v.x + dx, v.y + dy)))
+            .filter(|n| n.y.abs() <= self.limit())
+            .ok_or(Off::Hidden)?;
+        // A projection reads a place back in -180°..180°. On a world drawn once the place is kept in
+        // the copy that lies in the world shown, the only one it is drawn at (a point at 80° on a
+        // pseudo-cylindrical map goes much further in longitude than the grab at the equator, so the
+        // nearest copy of where it started may lie off the map); a move that would cross the edge
+        // has no place there (`back` gives none). Where there is no edge (a regional or polar view),
+        // the copy nearest where it started, so a shape that spans a longitude the reading wraps is
+        // not torn by it. Web Mercator keeps what it is given.
+        let x = match self.world {
+            Some(lo) => n.x + into_world(lo, n.x),
+            None if self.custom => n.x + 360.0 * ((c_in.x - n.x) / 360.0).round(),
+            None => n.x,
+        };
+        // A place within a hair of the edge has no side to be put on: it could be written at the far
+        // end of the shape.
+        if self.world.is_some_and(|lo| (x - lo).abs() < 1e-6 || (x - lo - 360.0).abs() < 1e-6) {
+            return Err(Off::Seam);
+        }
+        Ok(Coord::new(x - k, n.y))
+    }
+
+    /// The longitudes a move leaves would grow with every move where a whole turn is the same place,
+    /// and a world drawn once centred elsewhere keeps the copy a shape was stored in: past what
+    /// `graphics.add` keeps (540°) the shape is brought back by whole turns, one for every vertex so
+    /// it keeps its width, the same place on those maps. On flat Web Mercator a turn is a world away
+    /// on the screen, so no turn is taken there. A shape that still lies past the bound is refused;
+    /// where turns are taken, one no wider than 720° always fits and a wider one only if where it
+    /// lies allows. Tests:
+    /// `moves_on_the_globe_do_not_carry_the_longitudes_past_what_add_keeps`,
+    /// `a_world_centred_elsewhere_keeps_the_stored_longitudes_within_540`,
+    /// `a_shape_whose_far_end_passes_540_is_brought_back_whole`,
+    /// `a_move_past_540_on_flat_web_mercator_is_refused`,
+    /// `a_move_that_leaves_a_very_wide_shape_past_540_is_refused`.
+    fn within_540(&self, done: rustgis_data::Geometry) -> Result<rustgis_data::Geometry, String> {
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        done.for_each_coord(|c| {
+            if c.is_finite() {
+                (lo, hi) = (lo.min(c.x), hi.max(c.x));
+            }
+        });
+        if lo >= -540.0 && hi <= 540.0 {
+            return Ok(done);
+        }
+        let turns = if self.world.is_none() && !self.turns_alike { 0.0 } else { 360.0 * (((lo + hi) / 2.0) / 360.0).round() };
+        if lo - turns < -540.0 || hi - turns > 540.0 {
+            return Err("the move would carry the graphic past 540° of longitude, further than a graphic is kept".into());
+        }
+        Ok(done.map_coords(&|c: Coord| if c.is_finite() { Coord::new(c.x - turns, c.y) } else { c }))
+    }
+}
+
+/// The whole turns, in degrees, that bring longitude `x` into the 360° that start at `lo`; a place
+/// on the far edge counts as in.
+fn into_world(lo: f64, x: f64) -> f64 {
+    let u = (x - lo) / 360.0;
+    // The projection keeps a longitude within 5.7e-11° past its edge as it is, and reads any further as the
+    // opposite edge: the room here is 1e-13 of a turn (3.6e-11°), under that.
+    if (-1e-13..=1.0 + 1e-13).contains(&u) { 0.0 } else { -360.0 * u.floor() }
+}
+
+/// Whether a style is given with an edit: a null is no style, as `restyle` reads it, so a graphic
+/// placed or moved with only nulls is just placed or moved.
+fn styled(p: &Value) -> bool {
+    ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
+        .iter()
+        .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
 }
 
 /// Sets the style (and a text graphic's text) of one graphic, or else of the selected ones.

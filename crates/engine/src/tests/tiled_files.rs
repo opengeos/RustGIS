@@ -30,10 +30,10 @@ fn dir(name: &str) -> Dir {
 }
 
 /// Holds files whole up to `max` samples on this thread while it lives, then as before.
-struct HeldWhole;
+pub(super) struct HeldWhole;
 
 impl HeldWhole {
-    fn at(max: usize) -> HeldWhole {
+    pub(super) fn at(max: usize) -> HeldWhole {
         HELD_WHOLE.with(|c| c.set(Some(max)));
         HeldWhole
     }
@@ -48,7 +48,7 @@ impl Drop for HeldWhole {
 /// A 1024-pixel RGB cloud-optimised GeoTIFF over 10°–11° E, 45°–46° N in tiles of 512, with its
 /// 512 overview: 3.1 million samples. Its red band is a checkerboard of single pixels (200 and
 /// 20), which an overview averages away; green and blue climb across and down it.
-fn checkerboard(dir: &std::path::Path) -> String {
+pub(super) fn checkerboard(dir: &std::path::Path) -> String {
     const N: u32 = 1024;
     let at = |f: fn(u32, u32) -> f32| (0..N * N).map(|i| f(i % N, i / N)).collect::<Vec<f32>>();
     let bands = vec![at(|x, y| if (x + y) % 2 == 0 { 200.0 } else { 20.0 }), at(|x, _| (x / 4) as f32), at(|_, y| (y / 4) as f32)];
@@ -350,33 +350,64 @@ fn pam_band_records_are_reported_before_admission() {
     let folder = dir("unsupported-pam-band");
     let _held = HeldWhole::at(512);
     let code = rustgis_data::loss::LossCode::DroppedValue;
-    for (name, unsupported) in [("unsupported", true), ("supported", false)] {
+    for (name, interpretation, tiled, expected_loss) in [
+        ("unsupported", "Unrecognized", false, Some("unsupported PAM band record")),
+        ("supported", "Gray", true, None),
+        ("mismatch", "Alpha", true, Some("colour interpretation")),
+    ] {
         let path = folder.join(format!("{name}.tif"));
         std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
-        let extra = if unsupported { "<ColorInterp>Alpha</ColorInterp>" } else { "" };
         std::fs::write(
             path.with_extension("tif.aux.xml"),
-            format!("<PAMDataset><PAMRasterBand band=\"1\"><Description>Height</Description>{extra}</PAMRasterBand></PAMDataset>"),
+            format!(
+                "<PAMDataset><PAMRasterBand band=\"1\"><Description>Height</Description><ColorInterp>{interpretation}</ColorInterp></PAMRasterBand></PAMDataset>"
+            ),
         )
         .unwrap();
         let mut session = Session::new(Project::default());
         let mark = session.notice_mark();
         session.run("layer.addData", &json!({"path":path})).unwrap();
         let layer = raster(&session, name);
-        assert_eq!(layer.tiled, !unsupported);
+        assert_eq!(layer.tiled, tiled, "{name}");
         assert_eq!(layer.data.as_ref().unwrap().bands[0].name, "Height");
         let notices = session.notices_since(mark);
-        assert_eq!(notices.iter().filter(|n| n.loss() == Some(code)).count(), usize::from(unsupported));
-        if unsupported {
-            assert!(notices.iter().any(|n| n.text.contains("unsupported PAM band record")));
+        assert_eq!(notices.iter().filter(|n| n.loss() == Some(code)).count(), usize::from(expected_loss.is_some()), "{name}");
+        if let Some(text) = expected_loss {
+            assert!(notices.iter().any(|n| n.loss() == Some(code) && n.text.contains(text)), "{notices:?}");
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cog_window_applies_the_local_sidecar() {
+    use crate::cmd::layer::{WindowAsked, read_window_raster};
+    use rustgis_data::raster::{
+        RgbChannel,
+        cog::{Example, example_with},
+    };
+    let folder = dir("window-pam");
+    let path = folder.join("scene.tif");
+    std::fs::write(&path, example_with(&Example { size: 64, tile: 16, bands: 4, wavelengths: true, ..Example::default() })).unwrap();
+    std::fs::write(path.with_extension("tif.aux.xml"), r#"<PAMDataset>
+        <PAMRasterBand band="1"><Description>Near infrared</Description><Metadata domain="IMAGERY"><MDI key="CENTRAL_WAVELENGTH_UM">0.81</MDI></Metadata></PAMRasterBand>
+        <PAMRasterBand band="2"><ColorInterp>Blue</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="3"><ColorInterp>Red</ColorInterp></PAMRasterBand>
+        <PAMRasterBand band="4"><ColorInterp>Green</ColorInterp></PAMRasterBand>
+    </PAMDataset>"#).unwrap();
+    let read =
+        read_window_raster(&WindowAsked::of(path.to_str().unwrap(), [10.0, 45.0, 10.5, 45.5], None, 4), &Default::default()).unwrap();
+    let whole = rustgis_data::raster::read_path(&path).unwrap();
+    let band_metadata = |r: &Raster| r.bands.iter().map(|b| (b.name.clone(), b.wavelength, b.rgb_channel)).collect::<Vec<_>>();
+    assert_eq!(band_metadata(&read.raster), band_metadata(&whole), "window uses the same band metadata as the whole file");
+    assert_eq!(read.raster.bands[0].name, "Near infrared");
+    assert_eq!(read.raster.bands[0].wavelength, Some(810.0));
+    assert_eq!(read.raster.bands[1].rgb_channel, Some(RgbChannel::Blue));
+}
+
 /// How each kind of run reads a raster layer read in place from its file: a built-in tool's run
-/// reads the file, a plugin's reads the overview the layer holds and says so, and a suite tool
-/// (which stages the file by its path) neither reads nor says anything. A layer held whole is
-/// read as it is, with nothing said.
+/// reads the file, and a plugin's reads the overview the layer holds and says so. A layer held
+/// whole is read as it is, with nothing said. A suite tool's: below.
 #[test]
 fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
     use crate::cmd::gp::{Tiled, tiled_inputs};
@@ -403,17 +434,49 @@ fn each_kind_of_run_reads_a_tiled_file_as_it_says() {
             "read as the layer holds it, as plugin tools don't read a raster read in place from its file: checks at the 512 × 512 overview of the 1024 × 1024 raster it holds"
         ]
     );
-    assert_eq!(read(&s, Tiled::ByPath), (None, Vec::new()));
-    // A suite tool would stage the held overview of a file no longer there: refused.
-    let moved = d.join("moved.tif");
-    std::fs::rename(&path, &moved).unwrap();
-    let e = tiled_inputs(s.map(), Some(spec), &params, Tiled::ByPath, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()).unwrap_err();
-    assert!(e.starts_with("checks: its file") && e.contains("is no longer there"), "{e}");
-    std::fs::rename(&moved, &path).unwrap();
     // Held whole: nothing read again, nothing said.
     let mut whole = Session::new(Project::default());
     whole.run("layer.addData", &json!({"path": path})).unwrap();
     assert_eq!(read(&whole, Tiled::Overview), (None, Vec::new()));
+}
+
+/// A suite tool (`geolibre`), which stages a raster layer read in place by its file's path,
+/// neither reads it nor says anything; it would stage the held overview of a file no longer
+/// there, so that is refused.
+#[cfg(feature = "geolibre")]
+#[test]
+fn a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there() {
+    use crate::cmd::gp::{Tiled, tiled_inputs};
+    // The suite's tools are global: loaded in a process of its own.
+    if isolate_process_test("tests::tiled_files::a_suite_tool_stages_a_tiled_file_by_its_path_and_refuses_one_no_longer_there") {
+        return;
+    }
+    let d = dir("suite");
+    let path = checkerboard(&d);
+    let mut s = Session::new(Project::default());
+    {
+        let _held = HeldWhole::at(1_000_000);
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    crate::cmd::gp::external_load_manifests(
+        &json!([{"id": "staging", "display_name": "Staging", "params": [
+            {"name": "raster", "io_role": "input", "data_kind": "raster"},
+            {"name": "output", "io_role": "output", "data_kind": "raster"}
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    let spec = rustgis_analysis::tool("geolibre:staging").unwrap();
+    let staged = |s: &Session, messages: &mut Vec<String>| {
+        tiled_inputs(s.map(), Some(spec), &json!({"raster": "checks"}), Tiled::ByPath, messages, &mut Vec::new(), &mut Vec::new())
+    };
+    let mut said = Vec::new();
+    assert!(staged(&s, &mut said).unwrap().is_empty() && said.is_empty(), "{said:?}");
+    let moved = d.join("moved.tif");
+    std::fs::rename(&path, &moved).unwrap();
+    let e = staged(&s, &mut Vec::new()).unwrap_err();
+    assert!(e.starts_with("checks: its file") && e.contains("is no longer there"), "{e}");
+    std::fs::rename(&moved, &path).unwrap();
 }
 
 /// A batch reads a raster file read in place once for its items (kept only while it runs), and
@@ -1270,6 +1333,42 @@ fn raster_functions_and_resamples_run_a_block_at_a_time() {
     s.run("raster.functionChain", &p).unwrap();
     assert_eq!(reads(), before + 1, "read as before");
     assert!(!d.join("Fallback.rgis.data").exists());
+}
+
+/// A resample of a file too large to hold whose factor the run refuses (#4238) is planned as one
+/// that writes its result, as a factor of 2 is: the Assistant is asked for files rather than not.
+/// The run then refuses the factor, naming it, and leaves no layer and no file. A factor of 64,
+/// whose result is held, asks for nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_resample_factor_the_run_refuses_is_planned_as_writing() {
+    struct Live;
+    impl crate::policy::Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let d = dir("resample-refused");
+    let path = thousandths(&d);
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(300_000));
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(raster(&s, "checks").tiled);
+    let scope = crate::policy::Scope::assistant(8, std::sync::Arc::new(Live));
+    let p = |factor: Value| json!({"layer": "checks", "operation": "resample", "factor": factor, "name": "out"});
+    let review = |s: &Session, factor: Value| s.review(&scope, &crate::policy::Call::command("raster.process", p(factor)));
+    assert!(matches!(review(&s, json!(2)), crate::policy::Outcome::NeedsApproval(_)), "factor 2: its result is written");
+    assert!(matches!(review(&s, json!(64)), crate::policy::Outcome::Allowed), "factor 64: its result is held");
+    for factor in [json!(1.25), json!(1), json!(100), json!("abc")] {
+        assert!(matches!(review(&s, factor.clone()), crate::policy::Outcome::NeedsApproval(_)), "factor {factor}: asked");
+        let e = s.run("raster.process", &p(factor.clone())).unwrap_err();
+        let want =
+            format!("factor {factor}: resample takes a whole number from 2 to 64; for another cell size use raster.project with cellSize");
+        assert_eq!(e, want);
+        assert!(s.map().layer_by_name("out").is_none(), "factor {factor}: no layer");
+    }
+    assert!(!d.join("Survey.rgis.data").exists(), "no file written");
 }
 
 /// A resample's pixel covering no pixel with a value takes the result's no-data value, the

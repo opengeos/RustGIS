@@ -11,8 +11,10 @@
 //! What a server sends is hostile input: geometry is decoded by [`wkb`], reads are bounded by
 //! `LIMIT`, and statements time out.
 
+use super::client_pool::{Lease, Pool};
 use super::edits::{Conflict, Edits, Saved};
-use super::{Batch, Family, FeatureSource, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
+use super::pg_where::{self, Kind, Where};
+use super::{Applied, Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
 use crate::raster::Crs;
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use postgres::types::ToSql;
@@ -28,6 +30,26 @@ const STATEMENT_TIMEOUT: &str = "120s";
 
 /// How long connecting may take, when the connection doesn't say.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a walk waits for the server's next row before it stops the statement and fails: the
+/// statement timeout and half a minute, as a MySQL read waits.
+const WALK_IDLE: Duration = Duration::from_secs(150);
+
+/// A shorter [`WALK_IDLE`] for a test, in milliseconds; none when 0.
+#[cfg(test)]
+static WALK_IDLE_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long a walk waits for the server's next row ([`WALK_IDLE`]).
+fn walk_idle() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = WALK_IDLE_TEST.load(Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    WALK_IDLE
+}
 
 /// Tables with an estimated row count above this aren't counted exactly when opened.
 const EXACT_COUNT_BELOW: f64 = 2_000_000.0;
@@ -156,32 +178,72 @@ enum Tls {
 }
 
 /// A connection to a server, shared by every layer read from it (a database of many tables
-/// shouldn't take as many of its connections). Its statements run one at a time: a slow read
-/// holds up the other layers of that server until it ends or times out.
+/// shouldn't take as many of its connections): a small pool of clients
+/// ([`Pool::read_size`], one for a connection that saves), each statement or transaction on one
+/// of them, so a slow read holds up the other layers only when every client is busy.
 pub struct Conn {
     config: postgres::Config,
     tls: Tls,
     /// Whether the connection isn't encrypted (`sslmode=disable`, or `prefer` when the server
-    /// offered no TLS).
+    /// offered no TLS). Once one of its clients is encrypted it stays encrypted: it never goes
+    /// back, and later clients must be encrypted too ([`Conn::admit`]).
     plain: AtomicBool,
     /// A connection that saves edits ([`connect_writable`]); every other one is read only.
     writable: bool,
-    client: Mutex<Option<postgres::Client>>,
+    clients: Pool<PgClient>,
+}
+
+/// A client of the pool, and whether it is unencrypted.
+struct PgClient {
+    client: postgres::Client,
+    plain: bool,
+}
+
+impl super::client_pool::Client for PgClient {
+    fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
 }
 
 impl Conn {
+    /// A connection whose pool starts with `first`: a writable one keeps to that one client.
+    fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
+        let size = if writable { 1 } else { Pool::<PgClient>::read_size() };
+        let first = first.map(|client| PgClient { client, plain });
+        Conn { config, tls, plain: AtomicBool::new(plain), writable, clients: Pool::new(size, first) }
+    }
+
     fn is_plain(&self) -> bool {
         self.plain.load(Ordering::Acquire)
     }
 
-    fn has_open_client(&self) -> bool {
-        match self.client.try_lock() {
-            Ok(guard) => guard.as_ref().is_some_and(|c| !c.is_closed()),
-            // A connection actively running a query or save holds `client`; treat it as open
-            // rather than blocking the global `live()` pool lock.
-            Err(std::sync::TryLockError::WouldBlock) => true,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().as_ref().is_some_and(|c| !c.is_closed()),
+    /// Takes a new client's encryption into the connection's: an encrypted one makes the
+    /// connection encrypted for good; an unencrypted one is refused once it is. One store, never
+    /// back to unencrypted, so clients connecting at once can't undo it.
+    fn admit(&self, plain: bool) -> Result<()> {
+        if !plain {
+            self.plain.store(false, Ordering::Release);
+            return Ok(());
         }
+        // A connection that was encrypted isn't continued in the clear.
+        if !self.is_plain() {
+            return Err(DataError::Format(
+                "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a client can't be used: closed, or unencrypted on a connection since encrypted
+    /// (made before another client was).
+    fn unusable(&self, c: Option<&PgClient>) -> bool {
+        c.is_none_or(|c| c.client.is_closed() || (c.plain && !self.is_plain()))
+    }
+
+    /// Whether it has a client that may be open; one running a query or save counts, without
+    /// blocking the global `live()` lock.
+    fn has_open_client(&self) -> bool {
+        self.clients.has_open()
     }
 
     fn reconnect_cfg(&self) -> postgres::Config {
@@ -192,53 +254,53 @@ impl Conn {
         cfg
     }
 
-    fn reconnect_client(&self) -> Result<postgres::Client> {
+    fn reconnect_client(&self) -> Result<PgClient> {
         let cfg = self.reconnect_cfg();
         let (client, plain) = open_client(&cfg, &self.tls, self.writable)?;
-        // A connection that was encrypted isn't continued in the clear.
-        if plain && !self.is_plain() {
-            return Err(DataError::Format(
-                "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
-            ));
-        }
-        self.plain.store(plain, Ordering::Release);
-        Ok(client)
+        self.admit(plain)?;
+        Ok(PgClient { client, plain })
     }
 
     /// Runs `f` with the client, connecting again when the connection dropped: a drop (a server
     /// restart, an idle timeout) shows only when it is used, so `f` runs once more on a new one.
+    /// `f` runs on one client of the pool, taken for it alone.
     fn with<T>(&self, mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lease = self.lease()?;
         for attempt in 0..2 {
-            if guard.as_ref().is_none_or(postgres::Client::is_closed) {
-                *guard = Some(self.reconnect_client()?);
-            }
-            let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+            let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
             let r = f(client);
-            if !client.is_closed() {
+            if !client.is_closed() || attempt == 1 || r.is_ok() {
                 return r.map_err(|e| redacted(&self.config, err(e)));
             }
-            *guard = None;
-            if attempt == 1 || r.is_ok() {
-                return r.map_err(|e| redacted(&self.config, err(e)));
-            }
+            // The closed client isn't given back; the next is taken like any other.
+            drop(lease);
+            lease = self.lease()?;
         }
         Err(DataError::Format("not connected".into()))
+    }
+
+    /// Takes a client that can be used from the pool: one closed, or unencrypted on a connection
+    /// since encrypted, is let go and another taken, so a refused connect waits for a busy client
+    /// as any other read does. It ends: the clients let go are the idle ones there were, and a new
+    /// one is stale only when another made the connection encrypted, which happens once.
+    fn lease(&self) -> Result<Lease<'_, PgClient>> {
+        loop {
+            let mut lease = self.clients.take(|| self.reconnect_client())?;
+            if !self.unusable(lease.client.as_ref()) {
+                return Ok(lease);
+            }
+            lease.client = None;
+        }
     }
 
     /// Runs `f` once, without the reconnect of [`Conn::with`]: a write that failed when the connection
     /// dropped may have been committed, so it must not run again on a new one.
     fn once<T>(&self, f: impl FnOnce(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_none_or(postgres::Client::is_closed) {
-            *guard = Some(self.reconnect_client()?);
-        }
-        let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+        let mut lease = self.lease()?;
+        let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
         let r = f(client);
+        // A closed client isn't given back.
         let dropped = client.is_closed();
-        if dropped {
-            *guard = None;
-        }
         match r {
             Ok(v) => Ok(v),
             Err(_) if dropped => {
@@ -264,6 +326,48 @@ impl Conn {
             t.commit()?;
             Ok(r)
         })
+    }
+
+    /// Runs `f` in a read-only transaction seeing one snapshot of the database (`REPEATABLE
+    /// READ`), for a walk that hands on rows as it reads them. A connection that dropped while
+    /// idle shows when the transaction begins, and only then is `f` run on a new one: once `f`
+    /// ran, running it again would hand on rows twice.
+    ///
+    /// The walk holds its client from the pool until it ends, as one long read does: on an
+    /// editable connection (a pool of one) another read or an edit waits for it. Its snapshot
+    /// holds back vacuum of the rows it can see until it ends. A client whose walk failed isn't
+    /// given back: a cancel request sent for it may still reach its next statement.
+    /// `f` is told whether the walk's client is unencrypted.
+    fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>) -> Result<T> {
+        let mut lease = self.lease()?;
+        for attempt in 0..2 {
+            let ran = {
+                let leased = lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+                let plain = leased.plain;
+                match leased.client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
+                    // A walk that failed is rolled back as `t` goes, before its client is let go.
+                    Ok(mut t) => Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| redacted(&self.config, err(e))))),
+                    Err(e) => Err(e),
+                }
+            };
+            let e = match ran {
+                Ok(r) => {
+                    if r.is_err() {
+                        lease.client = None;
+                    }
+                    return r;
+                }
+                Err(e) => e,
+            };
+            let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
+            if attempt == 1 || !closed {
+                return Err(redacted(&self.config, err(e)));
+            }
+            // The closed client isn't given back; the next is taken like any other.
+            drop(lease);
+            lease = self.lease()?;
+        }
+        Err(DataError::Format("not connected".into()))
     }
 }
 
@@ -368,6 +472,11 @@ where
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; moving every \
+              client to aws-lc-rs is a separate change"
+)]
 fn rustls_config(tls: &Tls) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -449,6 +558,12 @@ fn live() -> &'static Mutex<Vec<Live>> {
     L.get_or_init(Default::default)
 }
 
+/// How many clients a server's reads share: the most of its tables read at once that don't wait
+/// for one.
+pub fn read_clients() -> usize {
+    Pool::<PgClient>::read_size()
+}
+
 /// Connects to a database (`dsn`: a libpq connection string or `postgresql://` address, as
 /// [`super::duckdb::Database::Postgres`] holds it, without its password), or shares a connection
 /// already open to it.
@@ -493,9 +608,20 @@ fn finish_live(live: &mut Vec<Live>, dsn: &str, password: Option<String>, writab
     conn
 }
 
+/// Connects to a database as the user adding it ([`connect`] with `ask`), with `password` when
+/// given: one typed for this add, not whatever was remembered for the address since (another
+/// add of it may have been asked for meanwhile).
+pub fn connect_given(dsn: &str, password: Option<&str>) -> Result<Arc<Conn>> {
+    connect_with(dsn, true, false, password)
+}
+
 fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
+    connect_with(dsn, ask, writable, None)
+}
+
+fn connect_with(dsn: &str, ask: bool, writable: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let (mut config, tls) = config(dsn)?;
-    let password = super::duckdb::remembered_password(dsn).or_else(|| {
+    let password = given.map(str::to_string).or_else(|| super::duckdb::remembered_password(dsn)).or_else(|| {
         if !ask {
             return None;
         }
@@ -511,7 +637,7 @@ fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
     }
     // Connecting can take as long as the timeout: other connections don't wait for it.
     let (client, plain) = open_client(&config, &tls, writable)?;
-    let conn = Arc::new(Conn { config, tls, plain: AtomicBool::new(plain), writable, client: Mutex::new(Some(client)) });
+    let conn = Arc::new(Conn::new(config, tls, plain, writable, Some(client)));
     let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
     // Another layer may have connected meanwhile; stale closed or downgraded slots are replaced.
     Ok(finish_live(&mut live, dsn, password, writable, conn))
@@ -825,6 +951,7 @@ pub struct Editable {
 }
 
 /// One geometry column of a table (one family of it, for a column of mixed types), read live.
+#[derive(Clone)]
 pub struct PostgisSource {
     info: SourceInfo,
     conn: Arc<Conn>,
@@ -853,6 +980,21 @@ pub struct PostgisSource {
     /// RustGIS kept a table's own coordinates read it: what [`Self::save`] compares the rows of
     /// a layer held so with.
     lonlat_wkb: String,
+    /// How each field's column is compared on the server, for a definition query sent with a
+    /// read; `None` for one that can't be ([`pg_where`]).
+    columns: Vec<Option<pg_where::Column>>,
+    /// The part of the layer's definition query every read adds to its condition
+    /// ([`FeatureSource::narrowed`]).
+    pushed: Option<Arc<Where>>,
+    /// Whether its ids are the rows' numbers as read: a view or partitioned table without a key.
+    numbered: bool,
+    /// Ends the names a read gives its own columns, so they name none of the table's
+    /// ([`internal_tag`]).
+    tag: String,
+    /// The table's columns the expressions after the id in [`Self::select`] read
+    /// (`t."geom", t."name"`): a view's read takes only these, which the user may be allowed to
+    /// read where not every column.
+    raw: Vec<String>,
 }
 
 impl std::fmt::Debug for PostgisSource {
@@ -876,6 +1018,24 @@ fn field_cast(ty: &str) -> Option<(FieldType, &'static str)> {
         "geometry" | "geography" | "raster" | "bytea" | "box2d" | "box3d" | "tsvector" => None,
         _ => Some((FieldType::Text, "text")),
     }
+}
+
+/// How a column of a PostgreSQL type read as `ft` is compared on the server: as the number or text
+/// it is read as. Integer and floating-point columns compare as they are (the server compares
+/// across their widths exactly), so an integer column's index serves; `numeric` and `oid` as their
+/// cast.
+///
+/// Text only on a server whose text is UTF-8 (`utf8`), for the letters it is lowered by.
+fn compared(name: &str, ty: &str, ft: FieldType, utf8: bool) -> Option<pg_where::Column> {
+    let (sql, kind) = match (ft, ty) {
+        (FieldType::Integer, "int2" | "int4" | "int8") => (ident(name), Kind::Int),
+        (FieldType::Integer, _) => (format!("{}::int8", ident(name)), Kind::Int),
+        (FieldType::Double, "float4" | "float8") => (ident(name), Kind::Float),
+        (FieldType::Double, _) => (format!("{}::float8", ident(name)), Kind::Float),
+        (FieldType::Text, _) if utf8 => (format!("{}::text", ident(name)), Kind::Text),
+        _ => return None,
+    };
+    Some(pg_where::Column { sql, kind })
 }
 
 impl PostgisSource {
@@ -937,7 +1097,8 @@ impl PostgisSource {
         let rel = format!("{}.{}", ident(&table.schema), ident(&table.name));
         let cols = conn.with(|c| {
             c.query(
-                "SELECT a.attname::text, t.typname::text, COALESCE(i.indisprimary, false), c.relkind::text \
+                "SELECT a.attname::text, t.typname::text, COALESCE(i.indisprimary, false), c.relkind::text, \
+                 current_setting('server_encoding') = 'UTF8' \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_type t ON t.oid = a.atttypid \
@@ -949,14 +1110,18 @@ impl PostgisSource {
         })?;
         let mut fields = Vec::new();
         let mut casts = Vec::new();
+        let mut columns = Vec::new();
+        let mut raw = vec![format!("t.{}", ident(&table.column))];
         let mut pk = None;
         let mut relkind = String::new();
+        let tag = internal_tag(&cols.iter().filter_map(|r| r.try_get::<_, String>(0).ok()).collect::<Vec<_>>());
         for r in &cols {
             let (Ok(name), Ok(ty), Ok(is_pk), Ok(kind)) =
                 (r.try_get::<_, String>(0), r.try_get::<_, String>(1), r.try_get::<_, bool>(2), r.try_get::<_, String>(3))
             else {
                 continue;
             };
+            let utf8 = r.try_get::<_, bool>(4).unwrap_or(false);
             relkind = kind;
             if is_pk && matches!(ty.as_str(), "int2" | "int4" | "int8") {
                 pk = Some(name.clone());
@@ -966,12 +1131,15 @@ impl PostgisSource {
             }
             if let Some((ft, cast)) = field_cast(&ty) {
                 casts.push(format!("{}::{cast}", ident(&name)));
+                raw.push(format!("t.{}", ident(&name)));
+                columns.push(compared(&name, &ty, ft, utf8));
                 fields.push(Field::new(name, ft));
             }
         }
         // Ids stable between reads: the key, else the row's place in the table (`ctid`, which an
         // `UPDATE`, `VACUUM FULL` or `CLUSTER` changes); a view has neither, and a partitioned table's `ctid`s repeat across its partitions, so their
         // rows are numbered as read.
+        let numbered = pk.is_none() && !matches!(relkind.as_str(), "r" | "m");
         let id = match (&pk, relkind.as_str()) {
             (Some(k), _) => format!("{}::int8", ident(k)),
             (None, "r" | "m") => "(((ctid::text::point)[0])::int8 * 65536 + ((ctid::text::point)[1])::int8)".to_string(),
@@ -1013,6 +1181,11 @@ impl PostgisSource {
             reproject,
             held,
             lonlat_wkb,
+            columns,
+            pushed: None,
+            numbered,
+            tag,
+            raw,
         };
         src.info.indexed = src.has_index();
         src.info.count = src.count_rows();
@@ -1226,6 +1399,38 @@ impl PostgisSource {
         self.server_transform(e, self.srid, 4326).ok().flatten().unwrap_or(Extent::EMPTY)
     }
 
+    /// The feature row `r` gives, when it is within `req`: `None` for one outside it, and for one
+    /// whose shape can't be read or placed, which is counted in `out.skipped`. Its dates that
+    /// aren't ones are counted in `out` when it is kept.
+    fn kept(&self, r: &postgres::Row, req: &Request, out: &mut Batch) -> Option<Feature> {
+        let mut unread = Vec::new();
+        let Some(mut feature) = self.feature(r, &mut unread) else {
+            out.skipped += 1;
+            return None;
+        };
+        // The index matched the request's box in the table's coordinates, which holds more
+        // than the request when they are projected. Held in its own system, a geometry is
+        // compared in the request's box there when it gives one, else placed in
+        // longitude/latitude to be compared, and kept as the table holds it.
+        if self.held != Crs::LonLat {
+            let placed = feature.geometry.take().and_then(|g| self.reproject.as_ref().and_then(|r| r.place(g, req)));
+            let Some(placed) = placed else {
+                out.skipped += 1;
+                return None;
+            };
+            if !placed.inside {
+                return None;
+            }
+            feature.geometry = Some(placed.geometry);
+        } else if let Some(geometry) = &feature.geometry
+            && !in_request(geometry, req)
+        {
+            return None;
+        }
+        super::add_unread_dates(&mut out.unread_dates, &unread);
+        Some(feature)
+    }
+
     /// A longitude/latitude extent in the table's coordinates; a refused box is an error,
     /// so sampling cannot discard view matches before local filtering.
     fn lonlat_to_native(&self, e: &Extent) -> Result<Extent> {
@@ -1258,6 +1463,34 @@ impl PostgisSource {
             }
         })?;
         Ok(row.and_then(|r| row_extent(&r)))
+    }
+
+    /// [`FeatureSource::narrowed`], as this type: a field is compared on the server only when it
+    /// is the source's field of that place, name and type.
+    fn narrowed_by(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<(PostgisSource, Applied)> {
+        let columns = pg_where::matched(&self.info.fields, &self.columns, fields);
+        let (w, applied) = pg_where::translate(query, &columns, pg_where::Dialect::Postgres)?;
+        let mut source = self.clone();
+        source.pushed = Some(Arc::new(w));
+        Some((source, applied))
+    }
+
+    /// The `WHERE` condition of a read and its parameters: [`Self::filter`], in the box `native`
+    /// (in the column's coordinates) when given, and the part of the definition query this source
+    /// applies ([`FeatureSource::narrowed`]).
+    fn condition(&self, native: Option<Extent>) -> (String, Vec<Param>) {
+        let mut filter = self.filter(native.is_some());
+        let mut params: Vec<Param> =
+            native.map(|e| [e.min_x, e.min_y, e.max_x, e.max_y].map(|a| Box::new(a) as Param).into()).unwrap_or_default();
+        if let Some(w) = &self.pushed {
+            filter.push_str(&format!(" AND ({})", w.sql(params.len() + 1)));
+            params.extend(w.params.iter().map(|p| match p {
+                pg_where::Param::Int(i) => Box::new(*i) as Param,
+                pg_where::Param::Float(x) => Box::new(*x) as Param,
+                pg_where::Param::Text(t) => Box::new(t.clone()) as Param,
+            }));
+        }
+        (filter, params)
     }
 
     /// The `WHERE` condition: a geometry, of the family read, and with `in_extent`, in the extent
@@ -1693,15 +1926,91 @@ fn row_extent(r: &postgres::Row) -> Option<Extent> {
     }
 }
 
+/// What ends a read's own column names, `rustgis id` and `rustgis rn` ([`PostgisSource::read_sql`]),
+/// so neither is one of the table's column `names`: nothing, else the first number (` 1`, ` 2`…)
+/// that does. The names stay short, far within the server's 63 bytes, so it never cuts them.
+fn internal_tag(names: &[String]) -> String {
+    let clashes = |tag: &str| names.iter().any(|n| *n == format!("rustgis id{tag}") || *n == format!("rustgis rn{tag}"));
+    // Each name clashes with at most one number: one past them all is free.
+    (0..=names.len()).map(|i| if i == 0 { String::new() } else { format!(" {i}") }).find(|tag| !clashes(tag)).unwrap_or_default()
+}
+
 /// The box a read narrows its query by when the request gives it in the table's own system
 /// ([`Request::own`], [`Reproject::own_box`]); `None` otherwise, for the extent to be converted.
 fn own_query_box(reproject: Option<&Reproject>, req: &Request) -> Option<Extent> {
     reproject.and_then(|r| r.own_box(req))
 }
 
+impl PostgisSource {
+    /// The rows matching `filter`, counted in the same statement: every one when no more than
+    /// `limit` match, else an evenly spread sample of at most `limit` of them, every `step`-th
+    /// row, `step` being the count over `limit` rounded up as [`stride`] gives it. Each row ends
+    /// with the count. Rows are numbered as they are, and only those kept are converted (the
+    /// geometry, the casts): the expressions name the table's columns, which the sample carries
+    /// ([`Self::raw`]).
+    fn read_sql(&self, from: &str, filter: &str, limit: usize) -> String {
+        let id = self.select.first().map(String::as_str).unwrap_or("0");
+        let rest: Vec<String> = self.select.iter().enumerate().skip(1).map(|(i, e)| format!("{e} AS c{i}")).collect();
+        let n = "(SELECT n FROM \"rustgis n\")";
+        // The sample carries the table's columns beside its own two, named so they clash with none.
+        let (key, rn) = (format!("\"rustgis id{}\"", self.tag), format!("\"rustgis rn{}\"", self.tag));
+        let inner: Vec<String> =
+            self.raw.iter().cloned().chain([format!("{id} AS {key}"), format!("row_number() OVER () AS {rn}")]).collect();
+        // The step is `stride(n, limit)`: the count over the limit rounded up, at least 1. The two
+        // must agree, as `read` gives the batch's step from `stride`.
+        format!(
+            "WITH \"rustgis n\" AS (SELECT count(*) AS n FROM {from} WHERE {filter}) \
+             SELECT {key} AS c0, {}, {n} AS c{} FROM (SELECT {} \
+             FROM {from} t WHERE {filter}) s WHERE ({rn} - 1) % GREATEST(({n} + {limit} - 1) / {limit}, 1) = 0 LIMIT {limit}",
+            rest.join(", "),
+            self.select.len(),
+            inner.join(", ")
+        )
+    }
+}
+
 impl FeatureSource for PostgisSource {
     fn info(&self) -> &SourceInfo {
         &self.info
+    }
+
+    fn numbers_rows(&self) -> bool {
+        self.numbered
+    }
+
+    /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
+    /// condition.
+    fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
+        let (source, applied) = self.narrowed_by(query, fields)?;
+        Some(Narrowed { source: Box::new(source), applied })
+    }
+
+    /// `ST_Extent` of the rows a read keeps (with the part of a definition query it applies),
+    /// within the probe's time: a server that can't answer in time gives the error. One request,
+    /// which Cancel doesn't stop.
+    fn measured_extent(&self) -> Option<Result<Extent>> {
+        let (filter, params) = self.condition(None);
+        // Where the server converts the features to longitude/latitude, as it does to draw them,
+        // the extent is of the converted features: a box converted at its edges can miss a pole
+        // or a bend its features reach.
+        let server = self.reproject.is_none() && self.srid != 0 && self.srid != 4326;
+        let measured_geometry = if server { format!("ST_Transform({}, 4326)", self.native) } else { self.native.clone() };
+        let sql = format!(
+            "SELECT ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b) FROM (SELECT ST_Extent({measured_geometry}) AS b FROM {} WHERE {filter}) s WHERE b IS NOT NULL",
+            self.table.sql_from()
+        );
+        let params = refs(&params);
+        let measured = self.conn.snapshot(Some(PROBE_TIMEOUT), |t| t.query_opt(sql.as_str(), &params)).and_then(|row| {
+            let Some(native) = row.as_ref().and_then(row_extent) else { return Ok(Extent::EMPTY) };
+            let lonlat = match &self.reproject {
+                // Converted by RustGIS: its box, converted along its edges as the table's extent is.
+                Some(r) => Some(r.extent_to_lonlat(&native)).filter(|e| !e.is_empty()),
+                None if server => Some(native),
+                None => self.server_transform(&native, self.srid, 4326)?,
+            };
+            lonlat.ok_or_else(|| DataError::Format("the server can't give the features' extent in longitude/latitude".into()))
+        });
+        Some(measured)
     }
 
     fn reads_own_box(&self) -> bool {
@@ -1714,7 +2023,7 @@ impl FeatureSource for PostgisSource {
         self.held
     }
 
-    /// Refuses an unbounded view before the server counts or samples the query.
+    /// Refuses an unbounded view before it reaches the server.
     fn read(&self, req: &Request) -> Result<Batch> {
         let limit = clamp_limit(req.limit);
         let mut out = Batch::default();
@@ -1728,64 +2037,232 @@ impl FeatureSource for PostgisSource {
         if limit == 0 {
             return Ok(out);
         }
-        let filter = self.filter(native.is_some());
-        let args: Vec<f64> = native.map(|e| vec![e.min_x, e.min_y, e.max_x, e.max_y]).unwrap_or_default();
-        let params: Vec<&(dyn ToSql + Sync)> = args.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+        let (filter, params) = self.condition(native);
+        let params = refs(&params);
         let from = self.table.sql_from();
-        // Counted first, so a sample keeps every `step`-th row, numbered on the server; both in
-        // one snapshot, so the count is of the rows read.
-        let (matched, step, rows) = self.conn.snapshot(None, |t| {
-            let n: i64 = t.query_one(format!("SELECT count(*) FROM {from} WHERE {filter}").as_str(), &params)?.try_get(0)?;
-            let matched = u64::try_from(n).unwrap_or(0);
-            let step = stride(matched, limit);
-            let sql = if step <= 1 {
-                let cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
-                format!("SELECT {} FROM {from} WHERE {filter} LIMIT {limit}", cols.join(", "))
-            } else {
-                // Rows are numbered as they are, and only those kept are converted (the geometry,
-                // the casts): the expressions name the table's columns, which the sample carries.
-                let id = self.select.first().map(String::as_str).unwrap_or("0");
-                let rest: Vec<String> = self.select.iter().enumerate().skip(1).map(|(i, e)| format!("{e} AS c{i}")).collect();
-                format!(
-                    "SELECT \"rustgis id\" AS c0, {} FROM (SELECT t.*, {id} AS \"rustgis id\", row_number() OVER () AS \"rustgis rn\" \
-                     FROM {from} t WHERE {filter}) s WHERE (\"rustgis rn\" - 1) % {step} = 0 LIMIT {limit}",
-                    rest.join(", ")
-                )
+        // Counted and read in one statement, which sees one snapshot, so the count is of the rows
+        // read: one round trip to the server, with no transaction around it.
+        let (matched, rows) = self.conn.with(|c| {
+            let rows = c.query(self.read_sql(&from, &filter, limit).as_str(), &params)?;
+            // Every read keeps the first match, so one of none is empty.
+            let n = match rows.first() {
+                Some(r) => r.try_get::<_, i64>(self.select.len())?,
+                None => 0,
             };
-            Ok((matched, step, t.query(sql.as_str(), &params)?))
+            Ok((u64::try_from(n).unwrap_or(0), rows))
         })?;
+        let step = stride(matched, limit);
         out.matched = matched;
         for r in &rows {
-            // Dates that aren't ones are counted in the rows kept.
-            let mut unread = Vec::new();
-            let Some(mut feature) = self.feature(r, &mut unread) else {
-                out.skipped += 1;
-                continue;
-            };
-            // The index matched the request's box in the table's coordinates, which holds more
-            // than the request when they are projected. Held in its own system, a geometry is
-            // compared in the request's box there when it gives one, else placed in
-            // longitude/latitude to be compared, and kept as the table holds it.
-            if self.held != Crs::LonLat {
-                let placed = feature.geometry.take().and_then(|g| self.reproject.as_ref().and_then(|r| r.place(g, req)));
-                let Some(placed) = placed else {
-                    out.skipped += 1;
-                    continue;
-                };
-                if !placed.inside {
-                    continue;
-                }
-                feature.geometry = Some(placed.geometry);
-            } else if let Some(geometry) = &feature.geometry
-                && !in_request(geometry, req)
-            {
-                continue;
+            if let Some(feature) = self.kept(r, req, &mut out) {
+                out.features.push(feature);
             }
-            super::add_unread_dates(&mut out.unread_dates, &unread);
-            out.features.push(feature);
         }
         out.complete = step <= 1 && (rows.len() as u64) >= out.matched;
         Ok(out)
+    }
+
+    /// Load whole, tools and exports walk the table rather than read it at once.
+    fn visits_chunks(&self) -> bool {
+        true
+    }
+
+    /// A view keeps its sample: its walk would go on after the view moved on.
+    fn walks_views(&self) -> bool {
+        false
+    }
+
+    /// Every row a complete read gives (in `extent`, when given), streamed in one statement and so
+    /// one snapshot, a row at a time, and handed on as chunks fill: it holds one row and one chunk.
+    /// A table without a key is numbered in that statement, as a complete read numbers it. Counts
+    /// the rows read.
+    ///
+    /// The statement's timeout is lifted for the walk's own transaction, which runs only it, so a
+    /// walk takes as long as its rows do; if the system refuses the watcher, the timeout
+    /// ([`STATEMENT_TIMEOUT`]) stays and bounds the whole walk instead. Instead, a watcher on a thread of its own ends a walk
+    /// whose server sends nothing for [`WALK_IDLE`] (150 seconds) with an error, as a MySQL
+    /// read ends: a table or view the server takes longer than that to start sending, as one
+    /// numbered or sorted before its first row, fails so. The watcher stops the statement with a
+    /// cancel request then, once Cancel is set (also while the walk waits for a row) or when the
+    /// walk fails, and sends it again about once a second until the walk is over, its rollback
+    /// included, so one request lost doesn't leave the rest of the result to be read. A walk that
+    /// sent one ends as cancelled or failed, and its client isn't given back, as a late request
+    /// could stop its next statement. When no request could be sent, the walk's error says so: the
+    /// statement then ran to its end.
+    ///
+    /// A connection that died without closing (a half-open socket) ends neither by Cancel nor by
+    /// the wait for a row: the walk waits on its own socket, which the server no longer answers.
+    /// Nor does a cancel connection the server accepts but never answers (its TLS handshake has
+    /// no deadline): the walk's end waits for the watcher sending on it.
+    /// While the visitor works on the last chunk, after the last row, the transaction is idle, so
+    /// a server's `idle_in_transaction_session_timeout` shorter than that visit fails the walk.
+    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        use postgres::fallible_iterator::FallibleIterator;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::mpsc::RecvTimeoutError;
+        /// What the walk says to its watcher.
+        enum Say {
+            /// The walk failed: stop its statement.
+            Failed,
+            /// The walk read to its end: stop watching, and answer once no request can be sent.
+            Done(std::sync::mpsc::Sender<()>),
+        }
+        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        let req = Request { extent, limit: usize::MAX, own: None };
+        let native = extent.map(|e| self.lonlat_to_native(&e)).transpose()?;
+        let (filter, params) = self.condition(native);
+        let params = refs(&params);
+        let cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
+        let sql = format!("SELECT {} FROM {} WHERE {filter}", cols.join(", "), self.table.sql_from());
+        let mut out = Batch { complete: true, ..Batch::default() };
+        let probe = crate::progress::current();
+        let cancelled = || probe.as_ref().is_some_and(|p| p.cancelled());
+        crate::progress::check()?;
+        let (idle_for, connect) = (walk_idle(), self.conn.config.get_connect_timeout().copied().unwrap_or(CONNECT_TIMEOUT));
+        // The walk's cancel token and whether its client is unencrypted, once its transaction
+        // began; the cancel connection's TLS, made once.
+        let token = std::sync::Mutex::new(None::<(postgres::CancelToken, bool)>);
+        let tls = std::sync::OnceLock::<std::result::Result<Option<tokio_postgres_rustls::MakeRustlsConnect>, String>>::new();
+        // Whether a request was tried, and whether one was sent, with why the last one failed.
+        let sends = std::sync::Mutex::new((false, false, None::<String>));
+        let send = |token: &postgres::CancelToken, plain: bool| {
+            let made = tls.get_or_init(|| {
+                if plain {
+                    Ok(None)
+                } else {
+                    rustls_config(&self.conn.tls).map(|c| Some(tokio_postgres_rustls::MakeRustlsConnect::new(c))).map_err(|e| e.to_string())
+                }
+            });
+            let sent = match made {
+                Ok(None) => token.cancel_query(postgres::NoTls).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
+                Ok(Some(c)) => token.cancel_query(c.clone()).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
+                Err(e) => Err(e.clone()),
+            };
+            let mut s = sends.lock().unwrap_or_else(|e| e.into_inner());
+            s.0 = true;
+            match sent {
+                Ok(()) => s.1 = true,
+                Err(e) => s.2 = Some(e),
+            }
+        };
+        // Since when, in milliseconds from `started` and one more, the walk waits on the server for
+        // its next row (none when 0); and whether it waited too long.
+        let started = std::time::Instant::now();
+        let since = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1);
+        let (waiting, idle) = (AtomicU64::new(0), AtomicBool::new(false));
+        // Whether the statement failed as stopped by a cancel request (SQLSTATE 57014).
+        let stopped = std::cell::Cell::new(false);
+        let pg = |e: postgres::Error| {
+            if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
+                stopped.set(true);
+            }
+            redacted(&self.conn.config, err(e))
+        };
+        let (say, listen) = std::sync::mpsc::channel::<Say>();
+        let walked = std::thread::scope(|scope| {
+            let (token, cancelled, send, since, waiting, idle) = (&token, &cancelled, &send, &since, &waiting, &idle);
+            let watching = std::thread::Builder::new()
+                .name("rustgis-postgis-cancel".into())
+                .spawn_scoped(scope, move || {
+                    let (mut wanted, mut next) = (false, std::time::Instant::now());
+                    loop {
+                        match listen.recv_timeout(Duration::from_millis(100)) {
+                            Ok(Say::Failed) => wanted = true,
+                            Ok(Say::Done(answer)) => {
+                                let _ = answer.send(());
+                                return;
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                        let from = waiting.load(Ordering::Acquire);
+                        // Only while the same wait still runs: a row that came as the time was
+                        // read ended it.
+                        if from != 0
+                            && since().saturating_sub(from) >= u64::try_from(idle_for.as_millis()).unwrap_or(u64::MAX)
+                            && waiting.load(Ordering::Acquire) == from
+                        {
+                            idle.store(true, Ordering::Relaxed);
+                        }
+                        wanted = wanted || cancelled() || idle.load(Ordering::Relaxed);
+                        let now = std::time::Instant::now();
+                        if wanted && now >= next {
+                            let held = token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if let Some((t, plain)) = held {
+                                send(&t, plain);
+                            }
+                            next = now + Duration::from_secs(1);
+                        }
+                    }
+                })
+                .is_ok();
+            let walked = self.conn.walk(|t, plain| {
+                // Without a watcher nothing ends a stalled wait, so the statement timeout stays.
+                if watching {
+                    t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
+                }
+                *token.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.cancel_token(), plain));
+                let read = (|| -> Result<()> {
+                    waiting.store(since(), Ordering::Release);
+                    let mut rows = t.query_raw(sql.as_str(), params.iter().copied()).map_err(pg)?;
+                    while let Some(r) = rows.next().map_err(pg)? {
+                        waiting.store(0, Ordering::Release);
+                        out.matched += 1;
+                        if let Some(feature) = self.kept(&r, &req, &mut out) {
+                            chunks.push(feature)?;
+                        }
+                        crate::progress::step(1)?;
+                        waiting.store(since(), Ordering::Release);
+                    }
+                    Ok(())
+                })();
+                waiting.store(0, Ordering::Relaxed);
+                if let Err(e) = read {
+                    // The watcher stops the statement, the rest of whose result the rollback
+                    // would read; without one, it is asked once here.
+                    if watching {
+                        let _ = say.send(Say::Failed);
+                    } else {
+                        send(&t.cancel_token(), plain);
+                    }
+                    return Err(e);
+                }
+                // No request is sent past here; one sent before, or one the watcher may still be
+                // sending (it answers within a connect timeout otherwise), means the walk was
+                // cancelled.
+                let (answer, answered) = std::sync::mpsc::channel();
+                let unanswered = say.send(Say::Done(answer)).is_ok() && answered.recv_timeout(connect.saturating_mul(2)).is_err();
+                if unanswered || sends.lock().unwrap_or_else(|e| e.into_inner()).0 {
+                    return Err(DataError::Cancelled);
+                }
+                chunks.flush()
+            });
+            drop(say);
+            walked
+        });
+        let (tried, sent, why) = sends.into_inner().unwrap_or_else(|e| e.into_inner());
+        let unsent = if tried && !sent {
+            format!(", and the server couldn't be asked to stop the statement ({}), so it ran to its end", why.unwrap_or_default())
+        } else {
+            String::new()
+        };
+        match walked {
+            Ok(()) => Ok(out),
+            Err(_) if idle.load(Ordering::Relaxed) => Err(DataError::Format(format!(
+                "the server sent nothing for {} seconds, so the read was stopped{unsent}",
+                idle_for.as_secs()
+            ))),
+            // Cancelled, or stopped by the cancel request the watcher sent for Cancel.
+            Err(e) if matches!(e, DataError::Cancelled) || (stopped.get() && cancelled()) => {
+                if unsent.is_empty() {
+                    Err(DataError::Cancelled)
+                } else {
+                    Err(DataError::Format(format!("cancelled{unsent}")))
+                }
+            }
+            Err(e) if !unsent.is_empty() => Err(DataError::Format(format!("{e}{unsent}"))),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1793,6 +2270,26 @@ impl FeatureSource for PostgisSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Begins the name of each table these tests create (in `public`), which the tests reading every
+    /// table skip: another test may drop one as they read it.
+    const SCRATCH: &str = "rustgis_scratch_";
+
+    /// Drops the role a test made to read `table`, when there is one: its grant on the schema
+    /// first, which would keep it (dropping the table takes the table's grants), and the test
+    /// login's membership, which `SET ROLE` needs (dropping the role would take it too).
+    fn drop_reader(table: &str) -> String {
+        format!(
+            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{table}_reader') THEN \
+             REVOKE ALL ON SCHEMA public FROM {table}_reader; REVOKE {table}_reader FROM CURRENT_USER; DROP ROLE {table}_reader; \
+             END IF; END $$;"
+        )
+    }
+
+    /// Whether `t` is one of the tables these tests create ([`SCRATCH`]).
+    fn scratch(t: &Table) -> bool {
+        t.schema == "public" && t.name.starts_with(SCRATCH)
+    }
 
     /// A read given its box in the table's own system narrows the query by it, not by its
     /// longitude/latitude extent converted; one in another system, or a table in
@@ -1838,13 +2335,7 @@ mod tests {
                 notes: Default::default(),
                 zm_dropped: false,
             },
-            conn: Arc::new(Conn {
-                config: postgres::Config::new(),
-                tls: Tls::Disable,
-                plain: AtomicBool::new(true),
-                writable: false,
-                client: Mutex::new(None),
-            }),
+            conn: Arc::new(Conn::new(postgres::Config::new(), Tls::Disable, true, false, None)),
             table: Table {
                 schema: "public".into(),
                 name: "t".into(),
@@ -1863,7 +2354,374 @@ mod tests {
             reproject: None,
             held: Crs::LonLat,
             lonlat_wkb: String::new(),
+            columns: Vec::new(),
+            pushed: None,
+            numbered: false,
+            tag: String::new(),
+            raw: Vec::new(),
         }
+    }
+
+    /// A definition query narrows a read by the terms the server compares exactly, numbered after
+    /// the box's four parameters; a field the source doesn't hold at that place isn't compared.
+    #[test]
+    fn a_narrowed_read_adds_the_query_to_its_condition() {
+        let mut src = source("POINT");
+        src.info.fields = vec![Field::new("week", FieldType::Integer), Field::new("site", FieldType::Text)];
+        src.columns = vec![compared("week", "int4", FieldType::Integer, true), compared("site", "varchar", FieldType::Text, true)];
+        let ds = crate::Dataset::new("t", GeometryType::Point, src.info.fields.clone());
+        let query = crate::query::parse("week = 49 AND site = 'North' AND week + 1 > 2", &ds).unwrap();
+        let (narrowed_src, applied) = src.narrowed_by(&query, &ds.fields).unwrap();
+        assert_eq!(applied, Applied::Part);
+        let (sql, params) = narrowed_src.condition(Some(Extent::new(0.0, 0.0, 1.0, 1.0)));
+        assert!(sql.ends_with(" AND ((\"week\" = $5::int8) AND (translate(replace(\"site\"::text, '\u{130}', 'i\u{307}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ\u{212A}\u{17F}', 'abcdefghijklmnopqrstuvwxyzks') COLLATE \"C\" = $6::text))"), "{sql}");
+        assert_eq!(params.len(), 6);
+        let (sql, params) = narrowed_src.condition(None);
+        assert!(sql.contains("$1::int8") && sql.contains("$2::text") && params.len() == 2, "{sql}");
+        // Text isn't compared on a server whose text isn't UTF-8, nor a field of another name.
+        assert_eq!(compared("site", "text", FieldType::Text, false), None);
+        let renamed = [Field::new("wk", FieldType::Integer), Field::new("site", FieldType::Text)];
+        let query = crate::query::parse("wk = 49", &crate::Dataset::new("t", GeometryType::Point, renamed.to_vec())).unwrap();
+        assert!(src.narrowed(&query, &renamed).is_none());
+    }
+
+    /// A view holding no more rows than the limit is read whole, its count the rows read, at the
+    /// limit too; one holding a row more is an evenly spread sample, counted. The same for a box,
+    /// and an empty one is complete. `RUSTGIS_TEST_POSTGIS` must allow creating a table and a role
+    /// (`CREATEROLE`): a role allowed only some columns reads it too.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation and CREATEROLE rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_reads_a_view_whole_up_to_its_limit() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}limit_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                // Best effort, in a drop: one left behind is dropped by the setup of the next run.
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}; {}", self.1, drop_reader(self.1))));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        let setup = format!(
+            "DROP TABLE IF EXISTS {name}; \
+             CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326), \"rustgis id\" text, \"rustgis rn\" integer, hidden bytea); \
+             INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326), 'row ' || i, -i FROM generate_series(1, 50) i; \
+             {} CREATE ROLE {name}_reader NOLOGIN; GRANT {name}_reader TO CURRENT_USER; GRANT USAGE ON SCHEMA public TO {name}_reader; \
+             GRANT SELECT (id, geom, \"rustgis id\", \"rustgis rn\") ON {name} TO {name}_reader;",
+            drop_reader(&name)
+        );
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let ten = Some(Extent::new(0.5, 0.5, 10.5, 10.5));
+        for (extent, limit, features, matched, complete) in [
+            (None, 51, 50, 50, true),
+            (None, 50, 50, 50, true),
+            (None, 49, 25, 50, false),
+            (None, 1, 1, 50, false),
+            (ten, 10, 10, 10, true),
+            (ten, 9, 5, 10, false),
+            (Some(Extent::new(60.0, 60.0, 70.0, 70.0)), 10, 0, 0, true),
+        ] {
+            let read = src.read(&Request { extent, limit, own: None }).unwrap_or_else(|e| panic!("{e}"));
+            let got = (read.features.len(), read.matched, read.complete);
+            assert_eq!(got, (features, matched, complete), "{extent:?}, limit {limit}");
+        }
+        // Columns named as the read names its own are read as the table holds them.
+        let read = src.read(&Request { extent: None, limit: 50, own: None }).unwrap_or_else(|e| panic!("{e}"));
+        let first = read.features.iter().find(|f| f.id == 1).unwrap_or_else(|| panic!("no row 1"));
+        let field = |name: &str| src.info.fields.iter().position(|f| f.name == name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(first.attrs.get(field("rustgis id")), Some(&Value::Text("row 1".into())));
+        assert_eq!(first.attrs.get(field("rustgis rn")), Some(&Value::Int(-1)));
+        // A read takes only the columns it reads: one allowed only those reads, as a sample too.
+        let (filter, params) = src.condition(None);
+        let read_as_reader = |limit| {
+            src.conn.with(|c| {
+                c.batch_execute(&format!("SET ROLE {name}_reader"))?;
+                let rows = c.query(src.read_sql(&src.table.sql_from(), &filter, limit).as_str(), &refs(&params));
+                c.batch_execute("RESET ROLE")?;
+                Ok(rows?.len())
+            })
+        };
+        assert_eq!(read_as_reader(50).unwrap_or_else(|e| panic!("{e}")), 50);
+        assert_eq!(read_as_reader(10).unwrap_or_else(|e| panic!("{e}")), 10);
+        // The role goes with the table, its grant on the schema too.
+        let left = writer
+            .with(|c| {
+                c.batch_execute(&format!("DROP TABLE {name}; {}", drop_reader(&name)))?;
+                c.query_one("SELECT count(*) FROM pg_roles WHERE rolname = $1", &[&format!("{name}_reader")])?.try_get::<_, i64>(0)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(left, 0);
+    }
+
+    /// A read's own column names clash with none of the table's.
+    #[test]
+    fn a_read_names_its_columns_apart_from_the_tables() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(internal_tag(&names(&["id", "geom"])), "");
+        assert_eq!(internal_tag(&names(&["rustgis rn"])), " 1");
+        assert_eq!(internal_tag(&names(&["rustgis id", "rustgis rn 1", "rustgis id 2"])), " 3");
+        // However many columns take the names, the read's stay short (the server cuts past 63 bytes).
+        let many: Vec<String> = (0..60).map(|i| if i == 0 { "rustgis id".to_string() } else { format!("rustgis id {i}") }).collect();
+        let tag = internal_tag(&many);
+        assert_eq!(tag, " 60");
+        assert!(format!("rustgis id{tag}").len() <= 63);
+    }
+
+    /// A walk of a table or a view without a key hands on every row a complete read gives, with
+    /// the same ids, in chunks within its budget; by area, those in the area; and loads the
+    /// table whole. Cancelled, it stops, also partway through a large result and while it waits
+    /// on the server before its first row, and the connection reads on.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_walks_a_table_in_chunks() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}walk_{}", std::process::id());
+        let setup = format!(
+            "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}, {name}_big; \
+             CREATE TABLE {name} (id integer PRIMARY KEY, label text, geom geometry(Point, 4326)); \
+             INSERT INTO {name} SELECT i, repeat('x', i % 50), ST_SetSRID(ST_MakePoint(i % 100, i / 100), 4326) \
+             FROM generate_series(1, 5000) i; \
+             CREATE VIEW {name}_v AS SELECT label, geom FROM {name}; \
+             CREATE TABLE {name}_big (id integer PRIMARY KEY, geom geometry(Point, 4326)); \
+             INSERT INTO {name}_big SELECT i, ST_SetSRID(ST_MakePoint(i % 360 - 180, (i / 360) % 180 - 90), 4326) \
+             FROM generate_series(1, 500000) i;"
+        );
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                // A failed drop leaves a table behind, which the next run drops first.
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP VIEW IF EXISTS {0}_v; DROP TABLE IF EXISTS {0}, {0}_big", self.1)));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        for relation in [name.clone(), format!("{name}_v")] {
+            let table = find_table(&conn, &relation).unwrap_or_else(|e| panic!("{e}"));
+            let src = PostgisSource::open(conn.clone(), table, None, None).unwrap_or_else(|e| panic!("{e}"));
+            let mut whole: Vec<u64> = src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.iter().map(|f| f.id).collect();
+            whole.sort_unstable();
+            assert_eq!(whole.len(), 5000, "{relation}");
+            let (mut ids, mut chunks) = (Vec::new(), 0);
+            let batch = src
+                .visit_chunks(None, 64 * 1024, &mut |chunk| {
+                    chunks += 1;
+                    ids.extend(chunk.iter().map(|f| f.id));
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(chunks > 1, "{relation}: {chunks} chunks");
+            assert_eq!((batch.matched, batch.skipped, batch.complete), (5000, 0, true), "{relation}");
+            ids.sort_unstable();
+            assert_eq!(ids, whole, "{relation}");
+            // Rows 1–2,499 lie below y = 25.
+            let mut below = 0;
+            src.visit_chunks(Some(Extent::new(-0.5, -0.5, 99.5, 24.5)), 64 * 1024, &mut |chunk| {
+                below += chunk.len();
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(below, 2499, "{relation}");
+            let (ds, _) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(ds.features.len(), 5000, "{relation}");
+            // Cancelled partway, it stops, and the connection reads on.
+            let cancelled = {
+                let _progress = crate::progress::install(Some(crate::progress::tests::Counted::cancelling_after(1000)));
+                src.visit_chunks(None, 64 * 1024, &mut |_| Ok(()))
+            };
+            assert!(matches!(cancelled, Err(DataError::Cancelled)), "{relation}: {cancelled:?}");
+            assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000, "{relation}");
+        }
+
+        // Walked whole, then cancelled after its first rows, which stops the walk there and the
+        // statement on the server.
+        let big = find_table(&conn, &format!("{name}_big")).unwrap_or_else(|e| panic!("{e}"));
+        let big = PostgisSource::open(conn.clone(), big, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let started = std::time::Instant::now();
+        let mut rows = 0;
+        let walked = {
+            let _progress = crate::progress::install(Some(Arc::new(crate::progress::tests::Counted::default())));
+            big.visit_chunks(None, 1 << 20, &mut |chunk| {
+                rows += chunk.len();
+                Ok(())
+            })
+        };
+        let took = started.elapsed();
+        assert_eq!((walked.map(|b| b.matched).unwrap_or_else(|e| panic!("{e}")), rows), (500_000, 500_000));
+        let (probe, started, mut handed) = (crate::progress::tests::Counted::cancelling_after(1000), std::time::Instant::now(), 0);
+        let cancelled = {
+            let _progress = crate::progress::install(Some(probe.clone()));
+            big.visit_chunks(None, 1 << 20, &mut |chunk| {
+                handed += chunk.len();
+                Ok(())
+            })
+        };
+        let stopped = started.elapsed();
+        assert!(matches!(cancelled, Err(DataError::Cancelled)), "{cancelled:?}");
+        let read = probe.done.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read <= 1001 && handed <= 1001, "read {read} rows, handed on {handed}");
+        // How soon the server stopped sending the rest: timed, which a busy machine varies.
+        eprintln!("cancelled in {stopped:?}, whole in {took:?}");
+
+        // Waiting on a lock another session holds, before its first row and without a statement
+        // timeout, a walk stops once cancelled: the cancel request reaches the server.
+        let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn.clone(), table, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let started = std::time::Instant::now();
+        let waited = writer.with(|c| {
+            let mut held = c.transaction()?;
+            // Should the cancel fail, the lock goes after 30 s, and the time below fails the test.
+            held.batch_execute(&format!(
+                "SET LOCAL idle_in_transaction_session_timeout = '30s'; LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE"
+            ))?;
+            let probe = Arc::new(crate::progress::tests::Counted::default());
+            let waited = std::thread::scope(|s| {
+                let cancel = probe.clone();
+                s.spawn(move || {
+                    // The walk is waiting on the lock by the time Cancel is set.
+                    std::thread::sleep(std::time::Duration::from_secs(1)); // test-wait: Cancel must come while the walk waits on the lock
+                    cancel.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                let _progress = crate::progress::install(Some(probe.clone()));
+                src.visit_chunks(None, 64 * 1024, &mut |_| Ok(()))
+            });
+            held.rollback()?;
+            Ok(waited)
+        });
+        let waited = waited.unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(waited, Err(DataError::Cancelled)), "{waited:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "cancelled in {:?}", started.elapsed());
+        assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000);
+
+        // So waiting, with nothing to cancel it, a walk fails once the server has sent nothing for
+        // its wait (here 2 s rather than 150).
+        WALK_IDLE_TEST.store(2000, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let waited = writer.with(|c| {
+            let mut held = c.transaction()?;
+            held.batch_execute(&format!(
+                "SET LOCAL idle_in_transaction_session_timeout = '30s'; LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE"
+            ))?;
+            let waited = src.visit_chunks(None, 64 * 1024, &mut |_| Ok(()));
+            held.rollback()?;
+            Ok(waited)
+        });
+        WALK_IDLE_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+        let waited = waited.unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(&waited, Err(DataError::Format(m)) if m.contains("sent nothing for 2 seconds")), "{waited:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped in {:?}", started.elapsed());
+        assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000);
+    }
+
+    /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
+    /// fewer, for each kind of term sent: nulls, NaN, letters that fold past ASCII, LIKE's
+    /// wildcards and a backslash. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_definition_query() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}where_{}", std::process::id());
+        let setup = format!(
+            "DROP TABLE IF EXISTS {name}; \
+             CREATE TABLE {name} (id integer PRIMARY KEY, week int4, big int8, area numeric, depth float4, site varchar(40), code char(6), geom geometry(Point, 4326)); \
+             INSERT INTO {name} VALUES \
+             (1, 49, 9007199254740993, 1.5, 0.25, 'North', 'a', 'SRID=4326;POINT(1 1)'), \
+             (2, 49, NULL, 'NaN', 'NaN', 'NORTH', 'B', 'SRID=4326;POINT(2 2)'), \
+             (3, 50, -1, NULL, NULL, 'Mine \u{212A}ilo', NULL, 'SRID=4326;POINT(3 3)'), \
+             (4, NULL, 0, 2, 1e30, '\u{130}stanbul', 'c_d', 'SRID=4326;POINT(4 4)'), \
+             (5, 7, 5, -3.5, -2, 'MÜNCHEN', 'x\\y', 'SRID=4326;POINT(5 5)'), \
+             (6, 49, 6, 0, 0, 'mine kilo', '', 'SRID=4326;POINT(6 6)'), \
+             (7, 1, 7, 2.5, 3, NULL, 'CD', 'SRID=4326;POINT(7 7)'), \
+             (8, 2, 8, 'Infinity', '-Infinity', 'ſouth', 'abc', 'SRID=4326;POINT(8 8)');"
+        );
+        // Dropped however the test ends.
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}", self.1)));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let mut ds = crate::Dataset::new(name.clone(), src.info().geometry_type, src.info().fields.clone());
+        let whole = src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}"));
+        ds.features = whole.features.into();
+        for text in [
+            "week = 49",
+            "week <> 49",
+            "NOT (week = 49)",
+            "week IS NULL OR week > 7",
+            "week IN (49, NULL, 1)",
+            "week NOT IN (49, NULL)",
+            "week BETWEEN 2 AND 49",
+            "week NOT BETWEEN 2 AND 49",
+            "big = 9007199254740993",
+            "big < 5.0",
+            "area > 1",
+            "area >= 0",
+            "NOT (area > 1)",
+            "area <> 2",
+            "depth > 0.2",
+            "depth < 2",
+            "depth > -5",
+            "depth <= -5",
+            "area BETWEEN -1 AND 2",
+            "site = 'north'",
+            "site <> 'NORTH'",
+            "NOT (site = 'North')",
+            "site = 'mine kilo'",
+            "site LIKE 'mine k%'",
+            "site LIKE 'i%'",
+            "site LIKE '__stanbul'",
+            "site LIKE 'south'",
+            "site NOT LIKE '%n%'",
+            "site IN ('NORTH', 'south')",
+            "area IN (1e308)",
+            "depth NOT IN (-1e308, 3)",
+            "code LIKE 'c_d'",
+            "code LIKE 'x\\y'",
+            "code = ''",
+            "code IS NULL",
+            "site = 'north' AND week = 49 AND area IS NOT NULL",
+        ] {
+            let expr = crate::query::parse(text, &ds).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap_or_else(|| panic!("{text}: not sent"));
+            // A LIKE isn't counted as exact (the expression may give up on one).
+            let like = if text.contains("LIKE") { Applied::Rechecked } else { Applied::Exactly };
+            assert_eq!(applied, like, "{text}");
+            let read = narrowed.read(&Request::all()).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let mut server: Vec<u64> = read.features.iter().map(|f| f.id).collect();
+            server.sort_unstable();
+            let local: Vec<u64> = (0..ds.features.len())
+                .filter(|&r| crate::query::eval(&expr, &ds, r))
+                .filter_map(|r| ds.features.row(r).map(|f| f.id()))
+                .collect();
+            assert_eq!(server, local, "{text}");
+            assert_eq!(read.matched, local.len() as u64, "{text}");
+        }
+        // A part sent: the server keeps the rows of the terms it can compare.
+        let expr = crate::query::parse("week = 49 AND upper(site) = 'NORTH'", &ds).unwrap();
+        let (narrowed, applied) = src.narrowed_by(&expr, &ds.fields).unwrap();
+        assert_eq!(applied, Applied::Part);
+        assert_eq!(narrowed.read(&Request::all()).unwrap().matched, 3);
+        // The server's extent of the rows a narrowed read keeps (#4301): weeks 49 at 1, 2 and 6.
+        let expr = crate::query::parse("week = 49", &ds).unwrap();
+        let (narrowed, _) = src.narrowed_by(&expr, &ds.fields).unwrap();
+        let e = narrowed.measured_extent().unwrap().unwrap_or_else(|e| panic!("{e}"));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(e.min_x, 1.0) && near(e.min_y, 1.0) && near(e.max_x, 6.0) && near(e.max_y, 6.0), "{e:?}");
     }
 
     #[test]
@@ -2065,22 +2923,10 @@ mod tests {
         // `Conn` entries in `Live` don't block a fresh connection or linger in the pool.
         let (base_cfg, _) = config("host=db.example dbname=gis user=me sslmode=prefer").unwrap();
         assert_eq!(base_cfg.get_ssl_mode(), postgres::config::SslMode::Prefer);
-        let dropped_tls = Arc::new(Conn {
-            config: base_cfg.clone(),
-            tls: Tls::Unverified,
-            plain: AtomicBool::new(false),
-            writable: false,
-            client: Mutex::new(None),
-        });
+        let dropped_tls = Arc::new(Conn::new(base_cfg.clone(), Tls::Unverified, false, false, None));
         assert!(!dropped_tls.has_open_client());
         assert_eq!(dropped_tls.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Require);
-        let dropped_plain = Arc::new(Conn {
-            config: base_cfg,
-            tls: Tls::Unverified,
-            plain: AtomicBool::new(true),
-            writable: false,
-            client: Mutex::new(None),
-        });
+        let dropped_plain = Arc::new(Conn::new(base_cfg, Tls::Unverified, true, false, None));
         assert_eq!(dropped_plain.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Prefer);
 
         let dsn = "host=db.example dbname=gis user=me";
@@ -2092,13 +2938,13 @@ mod tests {
         assert_eq!(pool.len(), 1);
         assert!(Arc::ptr_eq(&pool[0].3.upgrade().unwrap(), &dropped_plain));
 
-        // `find_live` never blocks on a `Conn`'s `client` mutex while another thread holds it:
+        // `find_live` never blocks on a `Conn`'s pool lock while another thread holds it:
         // a blocking lock inside `has_open_client` would deadlock before `done.wait()`.
         let ready = std::sync::Barrier::new(2);
         let done = std::sync::Barrier::new(2);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let _held = dropped_plain.client.lock().unwrap();
+                let _held = dropped_plain.clients.lock();
                 ready.wait();
                 done.wait();
             });
@@ -2210,6 +3056,79 @@ mod tests {
         assert!(saved_dates_notes(&fields, &Saved::default(), "wells").is_empty());
     }
 
+    /// Once a client of a connection is encrypted, the connection is: later reconnects require
+    /// TLS and an unencrypted client is refused, however clients connect at once.
+    #[test]
+    fn encryption_only_goes_one_way() {
+        let c = Conn::new(postgres::Config::new(), Tls::Unverified, true, false, None);
+        assert!(c.admit(true).is_ok() && c.is_plain());
+        assert_eq!(c.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Prefer);
+        // Plain, then encrypted, then plain again: refused.
+        assert!(c.admit(false).is_ok() && !c.is_plain());
+        assert!(c.admit(true).is_err());
+        assert_eq!(c.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Require);
+        // Clients admitted at once: an encrypted one is never undone by a plain one.
+        let c = Conn::new(postgres::Config::new(), Tls::Unverified, true, false, None);
+        std::thread::scope(|s| {
+            for k in 0..8 {
+                let c = &c;
+                std::thread::Builder::new()
+                    .spawn_scoped(s, move || {
+                        for _ in 0..1000 {
+                            let _ = c.admit(k % 2 == 0);
+                        }
+                    })
+                    .unwrap();
+            }
+        });
+        assert!(!c.is_plain());
+        assert!(c.admit(true).is_err());
+    }
+
+    /// Layers of one server read side by side, each statement on a client of its own, up to the
+    /// pool's size; a layer read alongside others reads what it reads alone.
+    #[test]
+    #[ignore = "needs a live PostGIS database in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_layers_read_side_by_side() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let size = Pool::<PgClient>::read_size();
+        assert!(size > 1, "reading side by side needs more than one thread (the threads setting or the computer's cores)");
+        // Each holds its client for a moment: as many backends as the pool holds serve them.
+        let pids: Vec<i32> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..size)
+                .map(|_| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(s, || conn.with(|c| c.query_one("SELECT pg_backend_pid(), pg_sleep(0.5)", &[])?.try_get::<_, i32>(0)))
+                        .unwrap()
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap().unwrap()).collect()
+        });
+        let mut distinct = pids.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), size, "{pids:?}");
+        // Every table read at once reads as it does alone, but for those other tests make and drop.
+        let tables: Vec<Table> = tables(&conn).unwrap().into_iter().filter(|t| !scratch(t)).collect();
+        let open = |t: &Table| PostgisSource::open(conn.clone(), t.clone(), None, None).ok();
+        let read = |src: &PostgisSource| {
+            let mut ids: Vec<u64> =
+                src.read(&Request { extent: None, limit: 10_000, own: None }).unwrap().features.iter().map(|f| f.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let sources: Vec<PostgisSource> = tables.iter().filter_map(open).collect();
+        assert!(sources.len() > 1, "the database has fewer than two tables to read");
+        let alone: Vec<Vec<u64>> = sources.iter().map(read).collect();
+        let together: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = sources.iter().map(|src| std::thread::Builder::new().spawn_scoped(s, move || read(src)).unwrap()).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        assert_eq!(together, alone);
+    }
+
     /// Reads every table of a live database: `RUSTGIS_TEST_POSTGIS="host=… dbname=… user=…
     /// password=…" cargo test -p rustgis-data -- --ignored postgis_live --nocapture`.
     #[test]
@@ -2222,7 +3141,8 @@ mod tests {
         // A connection the server drops is opened again on the next use, which still works.
         let _ = conn.with(|c| c.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())"));
         let all = tables(&conn).unwrap_or_else(|e| panic!("after a dropped connection: {e}"));
-        for t in all.iter().filter(|t| t.schema != "tiger") {
+        // Not the tables other tests make and drop as this one runs.
+        for t in all.iter().filter(|t| t.schema != "tiger" && !scratch(t)) {
             let fams = families(&conn, t).unwrap_or_else(|e| panic!("{}: {e}", t.label()));
             for f in fams.iter().copied().map(Some).chain(fams.is_empty().then_some(None)) {
                 let start = std::time::Instant::now();

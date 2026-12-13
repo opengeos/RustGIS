@@ -87,7 +87,6 @@ const DIALOGS: &[&str] = &[
     "calculateGeometry",
     "renameLayer",
     "renameMap",
-    "coordinateSystem",
     "projectProperties",
     "defineProjection",
     "addShapefile",
@@ -159,6 +158,38 @@ fn surfaces() -> Vec<Surface> {
             None => Surface::new(format!("dialog {name}"), commands, move |a, _| a.dialogs.open == Some(*name)),
         });
     }
+    // The STAC Index menu's Custom formula dialog, a window of its own, open for a listed item with bands.
+    all.push(
+        Surface::new("stac custom formula", vec![], |_, ctx| {
+            ctx.memory(|m| m.area_rect(Id::unique("stac_formula")).is_some())
+        })
+        .then(|app, _| {
+            use rustgis_engine::render::rustgis_tiles::stac;
+            let assets: serde_json::Map<String, Value> = ["red", "green", "nir"]
+                .iter()
+                .map(|b| {
+                    let asset = json!({"href": format!("https://scene.invalid/{b}.tif"), "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                        "eo:bands": [{"common_name": b}]});
+                    (b.to_string(), asset)
+                })
+                .collect();
+            let feature = json!({"type": "Feature", "id": "scene", "bbox": [0, 0, 1, 1], "properties": {"datetime": "2024-06-01T00:00:00Z"}, "assets": assets});
+            if let Some(item) = stac::item_from_json(&feature, None) {
+                app.ui.stac.chosen = vec![item.pick(None).map(|a| a.key.clone()).unwrap_or_default()];
+                app.ui.stac.items = vec![item];
+                // A saved formula, shown in the fields, so the Saved list and an enabled Delete are drawn too.
+                let saved = ("Green ratio".to_string(), "green / red".to_string());
+                app.ui.stac.formulas = Some(Ok(vec![saved.clone()]));
+                app.ui.stac.formula = Some(crate::stacformula::Dialog {
+                    item: 0,
+                    id: "scene".into(),
+                    name: saved.0.clone(),
+                    text: saved.1.clone(),
+                    picked: Some(saved),
+                });
+            }
+        }),
+    );
     let table = ("table.open", json!({"layer": "Cities"}));
     let layout = ("layout.new", json!({"page": "a4", "template": "map"}));
     let designer = ("ui.modelDesigner", Value::Null);
@@ -168,6 +199,48 @@ fn surfaces() -> Vec<Surface> {
     all.push(Surface::new("pane Script, long script", vec![("ui.pane.script", Value::Null)], |a, _| a.ui.right == Some(RightPane::Script)));
     all.push(Surface::new("Script window", vec![("ui.script.window", json!({"detached": true}))], |a, _| a.workflow.script_window.out));
     all.push(Surface::new("table window", vec![table.clone(), ("ui.table.window", json!({"detached": true}))], |a, _| a.table.window.out));
+    // A right pane in a window of its own: the Symbology pane, one of the fullest.
+    let symbology_out = ("ui.pane.window", json!({"pane": "Symbology", "detached": true}));
+    all.push(Surface::new("Symbology window", vec![cities.clone(), symbology.clone(), symbology_out], |a, _| {
+        a.ui.pane_out(RightPane::Symbology)
+    }));
+    // The Symbology pane on a Shaded Relief, whose settings are sliders with a value box each (#3999), with flat-area
+    // detail on so its size row is drawn too.
+    all.push(
+        Surface::new("pane Symbology, Shaded Relief", vec![symbology.clone()], |a, _| {
+            use rustgis_engine::map::RasterRenderer;
+            // Drawn as a Shaded Relief: the active layer's own rows are the ones this surface is for.
+            let relief =
+                a.session.active_layer.and_then(|id| a.session.map().layer(id)).and_then(|l| l.raster.as_ref()).map(|r| &r.style.renderer);
+            a.ui.right == Some(RightPane::Symbology) && matches!(relief, Some(RasterRenderer::ShadedRelief { .. }))
+        })
+        .then(|app, _| {
+            use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+            // The relief alone in the map: opening the Contents list's menus at the first size selects the
+            // layers they are on, and the pane would show another layer's rows at the second.
+            app.session.map_mut().layers.clear();
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+            let cells = vec![vec![0.0, 1.0, 2.0, 3.0]];
+            // A failed setup leaves the surface unreached, which the test reports, rather than panicking.
+            let Ok(dem) = Raster::new("dem", 2, 2, cells, gt, Crs::LonLat, None, ColorHint::Gray, "Float32") else { return };
+            let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(dem, "dem.tif"));
+            app.session.active_layer = Some(id);
+            let _ = app.run("raster.symbology", json!({"layer": id, "type": "shadedRelief", "flats": {"amount": 0.5}}));
+        }),
+    );
+    // The side-by-side view's second map in a window of its own: the map and its Attach.
+    let second_map = vec![("map.new", json!({"name": "Other"})), ("ui.splitView", json!({"window": true}))];
+    all.push(Surface::new("second map window", second_map, |a, _| a.ws.split_window.out && crate::splitwindow::other(a).is_some()));
+    all.push(Surface::new("layout window", vec![layout.clone(), ("ui.layout.window", json!({"detached": true}))], |a, _| {
+        a.layout.window.out && a.session.active_layout.is_some()
+    }));
+    // The window's Format pane, beside the sheet, on a legend: its rows, as in the right pane below.
+    let out = ("ui.layout.window", json!({"detached": true}));
+    let legend_steps = vec![("layout.new", json!({"page": "a4", "template": "blank"})), ("layout.addFrame", json!({})), out];
+    all.push(
+        Surface::new("layout window, legend format", legend_steps, |a, _| a.layout.window.out && a.layout.selected.is_some())
+            .then(select_legend),
+    );
     let open_assistant = || vec![("ui.pane.assistant", Value::Null)];
     all.push(Surface::new("assistant model and agents menu", open_assistant(), |a, _| {
         a.ui.right == Some(RightPane::Assistant) && !crate::agentthreads::in_pane(a)
@@ -180,6 +253,18 @@ fn surfaces() -> Vec<Surface> {
     );
     all.push(Surface::new("assistant connect", vec![("ui.pane.assistant", json!({"connect": true}))], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.view
+    }));
+    // A box's coordinate systems window has no command: the globe beside the box opens it, which the
+    // fixture does as that box would. The map's own is opened by `coordinateSystem` below.
+    all.push(
+        Surface::new("coordinate systems window", vec![cities.clone(), ("ui.dialog", json!({"name": "projectProperties"}))], |_, ctx| {
+            crate::crsexplorer::is_open(ctx)
+        })
+        .then(|_, ctx| crate::crsexplorer::open_for(ctx, "projectProperties", crate::crspicker::Offer::All, "EPSG:2056")),
+    );
+    // Home › Coordinate System opens the same window, for the map's own system.
+    all.push(Surface::new("coordinate systems window for the map", vec![("ui.dialog", json!({"name": "coordinateSystem"}))], |_, ctx| {
+        crate::crsexplorer::is_open(ctx)
     }));
     all.push(
         Surface::new("connected agent approval", vec![], |_, ctx| {
@@ -194,12 +279,20 @@ fn surfaces() -> Vec<Surface> {
                 }
             }
             let scope = Scope::assistant(1, std::sync::Arc::new(Live));
-            let call = Call::command("share.exportLayer", json!({"layer":"Cities","path":"output.geojson"}));
+            // A full path: with the sample unsaved, a relative one is refused rather than asked (#3390).
+            let call = Call::command("share.exportLayer", json!({"layer":"Cities","path":std::env::temp_dir().join("output.geojson")}));
             if let Outcome::NeedsApproval(pending) = app.session.review(&scope, &call) {
                 ctx.data_mut(|d| d.insert_temp(Id::unique("connected_agent_approval_fixture"), pending.review().clone()));
             }
         }),
     );
+    all.push(
+        Surface::new("recovery progress", vec![], |app, _| crate::autosave::replay_in_progress(app))
+            .then(|app, _| crate::autosave::show_replay_progress_for_layout_test(app)),
+    );
+    all.push(Surface::new("recovery result", vec![], |app, _| app.autosave.replay_summary.is_some()).then(|app, _| {
+        app.autosave.replay_summary = Some("Changes before “Add Feature” are back. Do that step and any after it again.".into());
+    }));
     all.push(Surface::new("assistant offer", vec![("ui.pane.assistant", Value::Null)], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.detected.as_ref().is_some_and(|names| !names.is_empty())
     }));
@@ -221,12 +314,7 @@ fn surfaces() -> Vec<Surface> {
         Surface::new("view layout, legend format", vec![blank, frame, ("ui.pane.format", Value::Null)], |a, _| {
             a.ui.right == Some(RightPane::Format) && a.layout.selected.is_some()
         })
-        .then(|app, _| {
-            let legend = json!({"kind": "legend", "fit": "adjustColumnsAndSize", "sizes": "nested",
-                "wrapWidth": 22.5, "titleBold": false, "layerNameBold": false, "labelBold": false});
-            let added = app.run("layout.addElement", legend).expect("a legend is added");
-            app.layout.selected = added["element"].as_u64().map(|id| id as u32);
-        }),
+        .then(select_legend),
     );
     all.push(Surface::new("view designer", vec![designer.clone()], |a, _| a.mb.shown()));
     all.push(Surface::new("view designer, pane", vec![designer, cities, symbology], move |a, _| a.mb.shown() && with_pane(a)));
@@ -290,6 +378,15 @@ fn harness() -> Harness<'static> {
 /// Where the desktop's surfaces are tested.
 fn suite() -> Suite {
     Suite { sizes: SIZES.to_vec(), known: KNOWN, min_controls: MIN_CONTROLS, app }
+}
+
+/// Adds a legend and selects it, so its Format rows are checked: its Fit, Sizes and level weight
+/// lists show the value chosen, here the longest of each (#3757).
+fn select_legend(app: &mut RustGisApp, _: &egui::Context) {
+    let legend = json!({"kind": "legend", "fit": "adjustColumnsAndSize", "sizes": "nested",
+        "wrapWidth": 22.5, "titleBold": false, "layerNameBold": false, "labelBold": false});
+    let added = app.run("layout.addElement", legend).expect("a legend is added");
+    app.layout.selected = added["element"].as_u64().map(|id| id as u32);
 }
 
 /// Tests every [`PARTS`]th surface.

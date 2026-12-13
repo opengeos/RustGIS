@@ -24,6 +24,15 @@ impl PageMaps {
     pub fn maps_mut(&mut self) -> &mut [Map] {
         &mut self.maps
     }
+
+    /// Whether a layer's rows are read in place (a streamed vector source): drawing the copy
+    /// reads a window of rows of its own, which keeping the copy would hold besides the live
+    /// layer's. A raster read in place holds only an overview, which the copy shares through the
+    /// slot its read lands in. A hidden layer isn't read (and showing it moves the revision, which
+    /// retires a kept copy).
+    pub fn reads_in_place(&self) -> bool {
+        self.maps.iter().flat_map(|m| &m.layers).any(|l| l.visible && l.source.is_some())
+    }
 }
 
 impl Session {
@@ -42,11 +51,20 @@ impl Session {
         PageMaps { maps, made: (self.opened, self.revision), _retained: retained }
     }
 
-    /// Takes what drawing `copy` noted in its layers' sources to the live layers, and says it.
+    /// Whether `copy` was made of the project as it is now: it can be drawn on again, and what
+    /// it notes still lands.
+    pub fn page_maps_current(&self, copy: &PageMaps) -> bool {
+        copy.made == (self.opened, self.revision)
+    }
+
+    /// Takes what drawing `copy` noted in its layers' sources to the live layers, and says it,
+    /// with the places it couldn't give; the geometry it projected is kept for the live layers.
     /// What was noted leaves the copy, so landing it again after another drawing says nothing
     /// twice; a layer removed or opened anew since keeps its own. Nothing is taken from a copy
-    /// made before the project changed: a new copy reads again.
+    /// made before the project changed: a new copy reads again. Raster reads that have landed,
+    /// which a copy shares, are installed here whatever its age.
     pub fn land_noted(&mut self, copy: &mut PageMaps) {
+        self.project.maps.iter_mut().for_each(Map::take_landed_rasters);
         // What the layers still had to say comes first: what the copy noted may replace it.
         self.notice_landed_pixels();
         if copy.made != (self.opened, self.revision) {
@@ -57,18 +75,22 @@ impl Session {
             let instance = layer.instance_id();
             let areas = layer.source.is_some() && crate::cmd::design::has_area_display(layer);
             let live = self.project.maps.iter_mut().flat_map(|m| &mut m.layers).find(|l| l.instance_id() == instance);
-            if let Some(live) = live.and_then(|l| l.source.as_mut())
+            let Some(live) = live else { continue };
+            if let Some(own) = &mut live.source
                 && let Some(source) = &mut layer.source
-                && live.take_noted(source, areas)
+                && own.take_noted(source, areas)
             {
                 shown.push(&*layer);
             }
+            live.adopt_cache(layer);
         }
         if let Some(message) = crate::cmd::design::display_area_messages(shown.into_iter()) {
             self.notify(message, false);
         }
         // Then what the copy's reads noted, now the layers hold it.
         self.notice_landed_pixels();
+        // And the places its drawing couldn't give.
+        self.say_unplaced();
     }
 }
 
@@ -88,7 +110,7 @@ pub struct ViewPage {
     /// The section lines its frames don't draw.
     pub section_note: Option<String>,
     /// The pictures drawn as a grey box, when asked for.
-    pub pictures: Option<Vec<String>>,
+    pub pictures: Option<Vec<rustgis_data::loss::Note>>,
     /// The profiles it doesn't draw, or draws from fewer samples than cells or with gaps.
     pub profiles: Vec<String>,
 }
@@ -105,6 +127,10 @@ pub struct ViewFailed {
 /// the pictures it draws as a grey box too, which can decode them.
 pub fn draw_view_page(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo, pictures: bool) -> Result<ViewPage, ViewFailed> {
     let (drawn, shadows) = rustgis_render::shadows_said(|| rustgis_render::layout::render_preview(layout, maps, dpi, info));
+    // A drawing stopped (#3253) has a page nobody wants: its texts' figures aren't counted.
+    if rustgis_render::cancel::requested() {
+        return Err(ViewFailed { error: rustgis_data::DataError::Cancelled.to_string(), text_losses: Vec::new(), text_note: None });
+    }
     // After drawing, which reads what a text's figures count in layers read in place.
     let text_losses = rustgis_render::layout::text_losses(layout, maps, dpi, info);
     let clipped: Vec<_> = text_losses.iter().map(|l| (l.id, l.name.clone())).collect();
@@ -129,4 +155,26 @@ pub fn draw_view_page(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageIn
         pictures,
         profiles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// A drawing stopped (#3253) ends as cancelled, counting no texts; the same page not stopped is drawn.
+    #[test]
+    fn a_stopped_drawing_is_cancelled() {
+        let layout = Layout::new("Page", 100.0, 80.0);
+        let flag = Arc::new(AtomicBool::new(false));
+        let _frames = rustgis_render::cancel::install(flag.clone());
+        assert!(draw_view_page(&layout, &mut [], 96.0, &PageInfo::default(), false).is_ok());
+        flag.store(true, Ordering::Relaxed);
+        let failed = draw_view_page(&layout, &mut [], 96.0, &PageInfo::default(), false).err().expect("stopped");
+        assert_eq!(failed.error, rustgis_data::DataError::Cancelled.to_string());
+        assert!(failed.text_losses.is_empty() && failed.text_note.is_none());
+    }
 }

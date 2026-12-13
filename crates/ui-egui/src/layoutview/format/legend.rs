@@ -244,8 +244,9 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         }
         ui.end_row();
     }
-    // Its names' and labels' points; the title, rows and swatches follow (#2581).
-    if let Some(pt) = text_size_row(ui, tl!("Text size"), drag_key("textSize"), *text_size) {
+    // Its layer names' points; the labels, title, rows and swatches follow (#2581, #4210).
+    let hint = tl!("The size of the layer names. Class labels and the subtitle are drawn at 17/18 of it");
+    if let Some(pt) = points_row(ui, tl!("Text size"), drag_key("textSize"), *text_size, LAYOUT_TEXT_SIZE, Some(hint)) {
         update(app, json!({"textSize": pt}));
     }
     // Each level of its texts over that size (#3676).
@@ -536,6 +537,11 @@ pub(super) fn legend_layers(
                     .filter(|l| l.name.eq_ignore_ascii_case(n))
                     .flat_map(class_row_labels)
                     .collect();
+                // The classes it leaves out (#3735), each a box unticked beside its label.
+                let hidden: Vec<&String> = match &e.kind {
+                    ElementKind::Legend { hidden_classes, .. } => hidden_classes.of(n).into_iter().flatten().collect(),
+                    _ => Vec::new(),
+                };
                 let mut entry = |ui: &mut Ui, class: Option<&str>, hint: &str, name: String| {
                     let field = Field::Label { layer: layer.clone(), class: class.map(Arc::from) };
                     let current = legend_text(&e.kind, n, class);
@@ -547,6 +553,19 @@ pub(super) fn legend_layers(
                         let column = vec2(ui.available_width() * CAPTION_WIDTH, ui.spacing().interact_size.y);
                         ui.allocate_ui_with_layout(column, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.set_min_width(column.x);
+                            if let Some(class) = class {
+                                let mut listed = !hidden.iter().any(|h| *h == class);
+                                let tick = ui.checkbox(&mut listed, "").on_hover_text(tl!("List this class in the legend"));
+                                let named = crate::i18n::fmt("List {class} of {name}", &[("class", class), ("name", n.as_str())]);
+                                tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, listed, &named));
+                                if tick.changed() {
+                                    let mut next: Vec<&str> = hidden.iter().map(|h| h.as_str()).filter(|h| *h != class).collect();
+                                    if !listed {
+                                        next.push(class);
+                                    }
+                                    texts.push(json!({"hiddenClasses": {&*layer: next}}));
+                                }
+                            }
                             ui.add(egui::Label::new(class.unwrap_or(tl!("Label"))).truncate());
                         });
                         if let Some(text) = label_box(app, ui, &key, &current, hint, &name) {

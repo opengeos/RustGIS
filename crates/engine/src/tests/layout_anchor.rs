@@ -435,3 +435,82 @@ fn with_anchor(s: &mut Session, frame: u32, kind: &str) -> u64 {
     update(s, id, json!({"anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
     id
 }
+
+#[test]
+fn a_series_index_that_cant_be_read_loses_only_the_texts_that_read_the_page() {
+    let (mut s, frame, _) = with_rectangle();
+    s.run("layout.update", &json!({"element": frame, "center": [0, 0], "scale": 1_000_000})).unwrap();
+    let mut shops = rustgis_data::Dataset::new("Shops", rustgis_data::GeometryType::Point, Vec::new());
+    shops.push(Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))), Vec::new());
+    s.map_mut().add_dataset(shops);
+    s.run("layout.series", &json!({"layer": "Shops"})).unwrap();
+    let add = |s: &mut Session, text: &str, w: u32| {
+        let id = s.run("layout.addElement", &json!({"kind": "text", "text": text, "x": 10, "y": 10, "w": w, "h": 10})).unwrap()["element"]
+            .as_u64()
+            .unwrap();
+        update(s, id, json!({"anchor": {"frame": frame, "lon": 0, "lat": 0}})).unwrap();
+        id
+    };
+    // Both stand on the frame's middle and run past the page, one reading the page's number.
+    let (plain, paged) = (add(&mut s, "A label", 700), add(&mut s, "Page {page}", 700));
+    // The index is windowed: the series can't be read whole.
+    for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter(|l| l.name == "Shops") {
+        layer.dataset.windowed = true;
+    }
+    let li = s.project.layouts.len() - 1;
+    let mark = s.notice_mark();
+    let losses = crate::cmd::layout::text_fit_losses(&mut s, li, &[plain as u32, paged as u32]);
+    let measured: Vec<u32> = losses.iter().map(|l| l.id).collect();
+    assert_eq!(measured, [plain as u32], "the plain text is measured, the one reading the page isn't: {:?}", s.notices);
+    let said = s.notices_since(mark).iter().filter(|n| n.text.contains("Shops")).count();
+    assert_eq!(said, 1, "the index is said once: {:?}", s.notices);
+}
+
+#[test]
+fn moving_a_frame_says_each_kind_once_with_a_count_and_one_element_as_before() {
+    let (mut s, frame, _) = with_rectangle();
+    // A small frame, moved to the page's right edge, stays more than half on it while what stands on
+    // its middle crosses that edge.
+    s.run("layout.update", &json!({"element": frame, "center": [0, 0], "scale": 1_000_000, "x": 10, "y": 10, "w": 40, "h": 40})).unwrap();
+    let edge = s.project.layouts[0].width - 22.0;
+    let rect = with_anchor(&mut s, frame, "rectangle");
+    let said = |s: &Session, mark: u64| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    // One element taken past the edge reads as it always has (#3389).
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "x": edge})).unwrap();
+    let one = said(&s, mark);
+    assert!(one.iter().any(|t| t.starts_with('"') && t.contains(&format!("({rect}) runs "))), "{one:?}");
+    assert!(!one.iter().any(|t| t.contains("layout elements run")), "{one:?}");
+    s.run("layout.update", &json!({"element": frame, "x": 10})).unwrap();
+    // Several (#4013): one notice a kind, counted and naming them.
+    let rects: Vec<u64> = std::iter::once(rect).chain((0..2).map(|_| with_anchor(&mut s, frame, "rectangle"))).collect();
+    let texts: Vec<u64> = (0..3).map(|_| with_anchor(&mut s, frame, "text")).collect();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "x": edge})).unwrap();
+    let many = said(&s, mark);
+    let boxes: Vec<&String> = many.iter().filter(|t| t.contains("layout elements run past the page's edge")).collect();
+    assert_eq!(boxes.len(), 1, "{many:?}");
+    assert!(rects.iter().all(|id| boxes[0].contains(&format!("({id})"))), "{many:?}");
+    let inks: Vec<&String> = many.iter().filter(|t| t.contains("texts run off the page")).collect();
+    assert_eq!(inks.len(), 1, "{many:?}");
+    assert!(inks[0].starts_with("3 texts ") && texts.iter().all(|id| inks[0].contains(&format!("({id})"))), "{many:?}");
+    assert!(!many.iter().any(|t| t.starts_with('"') || t.starts_with("The text \"")), "no notice of its own: {many:?}");
+    // A move along the edge leaves the boxes past it as they were, so they aren't said again. The
+    // texts' ink is measured from the layout as it now is, so it is said again, still in one notice.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "y": 20})).unwrap();
+    let again = said(&s, mark);
+    assert!(!again.iter().any(|t| t.contains("layout elements run") || t.contains(&format!("({rect}) runs "))), "{again:?}");
+    assert!(again.iter().filter(|t| t.contains("texts run off the page")).count() <= 1, "{again:?}");
+    // The frame itself, more than half off, keeps its own notice beside the others' one.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "x": edge + 10.0})).unwrap();
+    let with_frame = said(&s, mark);
+    assert!(
+        with_frame.iter().any(|t| t.starts_with("More than half of the map frame") && t.contains(&format!("({frame})"))),
+        "{with_frame:?}"
+    );
+    let boxes: Vec<&String> = with_frame.iter().filter(|t| t.contains("layout elements run")).collect();
+    assert_eq!(boxes.len(), 1, "{with_frame:?}");
+    assert!(!boxes[0].contains(&format!("({frame})")), "{with_frame:?}");
+}

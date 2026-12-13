@@ -133,6 +133,35 @@ fn parse(text: &str) -> Result<roxmltree::Document<'_>, Refusal> {
     Ok(doc)
 }
 
+/// Which `param(…)` of the colours [`with_params`] sets `text` has: as an attribute's value or an
+/// entry of a `style` attribute, as it reads them, not in a title, a comment or a style sheet.
+/// All of them for text that doesn't parse, which draws no differently.
+pub(super) fn takes_colours(text: &str) -> super::NorthSvgParams {
+    let Ok(doc) = parse(text) else { return super::NorthSvgParams::ALL };
+    let name = |value: &str| {
+        let value = value.trim_start().to_ascii_lowercase();
+        value.strip_prefix("param(")?.split_once(')').map(|(name, _)| name.to_string())
+    };
+    let mut found = super::NorthSvgParams::default();
+    for a in doc.descendants().flat_map(|n| n.attributes()) {
+        let values: Vec<&str> = if a.name() == "style" {
+            a.value().split(';').filter_map(|e| e.split_once(':')).map(|(_, v)| v).collect()
+        } else {
+            vec![a.value()]
+        };
+        for value in values {
+            match name(value).as_deref() {
+                Some("fill") => found.fill = true,
+                Some("fill-opacity") => found.fill_opacity = true,
+                Some("outline") => found.outline = true,
+                Some("outline-opacity") => found.outline_opacity = true,
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
 /// SVG text `text` with the values it leaves to its marker layer set from `colours`, or `None` if
 /// it leaves none. Such a value starts, in any letter case, with `param(fill)`, `param(outline)`,
 /// `param(fill-opacity)`, `param(outline-opacity)` or `param(outline-width)`, and is replaced whole,
@@ -241,13 +270,11 @@ pub(super) fn read(text: &str, cap: u64, matched: &mut u64) -> Result<usvg::Tree
         let (_, by_sheet) = elements(&doc, sheet, cap, matched)?;
         if nested_markers(&doc, &by_sheet) { Err(Refusal::TooMuch) } else { Ok(()) }
     })?;
-    let opt = usvg::Options {
-        resources_dir: None,
-        max_depth: DEPTH,
-        image_href_resolver: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _| None), resolve_string: Box::new(|_, _| None) },
-        ..Default::default()
+    let opt = usvg::Options { resources_dir: None, max_depth: DEPTH, ..Default::default() };
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _, _| None), resolve_string: Box::new(|_, _, _| None) },
     };
-    usvg::Tree::from_xmltree(&doc, &opt).map_err(|e| match e {
+    usvg::Tree::from_xmltree(&doc, &opt, &resolvers).map_err(|e| match e {
         usvg::Error::ElementsLimitReached => Refusal::TooMuch,
         // usvg checks the depth of every node, a comment or a line break too, which the count
         // doesn't walk.

@@ -1,5 +1,6 @@
 //! The Format pane of the selected layout element; each element's own rows are in its file under `format/`.
 
+mod anchor;
 mod chart;
 mod checklist;
 mod colorbar;
@@ -17,6 +18,7 @@ use super::*;
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 use crate::widgets::Dragged;
+use anchor::*;
 use chart::*;
 use colorbar::*;
 use egui::{Color32, Ui, vec2};
@@ -89,13 +91,28 @@ pub(super) fn section_place(field: &Field) -> Option<usize> {
     }
 }
 
+/// The coordinate system boxes of a frame's grids, by the grid's place (#4019).
+pub(super) const GRID_CRS: [&str; rustgis_engine::map::layout::MAX_GRIDS] = ["crs", "crs1", "crs2", "crs3"];
+
+/// A grid's place among its frame's, for the coordinate system box `field` is.
+pub(super) fn grid_place(field: &Field) -> Option<usize> {
+    match field {
+        Field::Own(f) => GRID_CRS.iter().position(|n| n == f),
+        Field::Label { .. } => None,
+    }
+}
+
 /// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
 pub(super) fn field_change(field: &Field, current: &str, text: String) -> Value {
+    let grid = grid_place(field);
     match field {
         // A section line is told by its name; a grid's coordinate system is as the box sends it.
         Field::Own(_) if section_place(field).is_some() => json!({"section": {"name": current, "newName": text}}),
         // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
-        Field::Own("crs") => json!({"grid": {"crs": text.trim()}}),
+        Field::Own(_) if grid.is_some() => match grid {
+            Some(n @ 1..) => json!({"grid": {"crs": text.trim(), "index": n}}),
+            _ => json!({"grid": {"crs": text.trim()}}),
+        },
         // An emptied unit label gives the unit's abbreviation back.
         Field::Own("unitLabel") if text.is_empty() => json!({"unitLabel": Value::Null}),
         Field::Own(key) => json!({*key: text}),
@@ -242,9 +259,10 @@ pub(super) fn outline_rows(
 }
 
 /// The Format pane (#516): the selected layout element's properties, while its layout is on
-/// screen. On the map (no layout open) or under Model Designer, it waits for a selection.
+/// screen: in its own window, or in the view unless Model Designer is there. Otherwise it waits
+/// for a selection.
 pub fn format(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
-    let on_screen = app.session.active_layout.filter(|_| !app.mb.shown());
+    let on_screen = app.session.active_layout.filter(|_| !app.mb.shown() || super::window::detached(app));
     let layout = on_screen.and_then(|li| Some((li, shown_layout(app, li)?)));
     let selected = layout.as_ref().and_then(|(li, l)| Some((*li, app.layout.selected.filter(|id| l.element(*id).is_some())?)));
     match (layout, selected) {
@@ -265,6 +283,10 @@ pub fn format(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let _ = app.run("layout.update", json!({"layout": li, "element": e.id, "locked": lock}));
             }
             ui.add_enabled_ui(!e.locked, |ui| properties(app, ui, &layout, li));
+            // The list stays usable on a locked frame: selecting one of them changes nothing of it.
+            if let Some(placed) = placed_layout(app, li) {
+                anchored_list(app, ui, &layout, &placed, e);
+            }
             element_actions(app, ui, &layout, li, e.id);
         }
         _ => {
@@ -335,6 +357,9 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
         p["element"] = json!(id);
         let _ = app.run("layout.update", p);
     };
+    // Where the page draws it, for an element anchored to a place: its box stored isn't.
+    let Some(placed) = placed_layout(app, li) else { return };
+    let drawn = placed.element(id).unwrap_or(&e);
     crate::textform::section(ui, "Element", |ui| {
         egui::Grid::new(("layout_props", id)).num_columns(2).min_col_width(crate::textform::LABEL_W).spacing(vec2(8.0, 6.0)).show(
             ui,
@@ -346,6 +371,14 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                 ui.end_row();
                 for (label, key, v) in [("X (mm)", "x", e.x), ("Y (mm)", "y", e.y), ("Width (mm)", "w", e.w), ("Height (mm)", "h", e.h)] {
                     let input_label = ui.label(tl!(label));
+                    // An anchored element's box is where its anchor puts it: read, not set.
+                    if e.anchor.is_some() && matches!(key, "x" | "y") {
+                        let shown = if key == "x" { drawn.x } else { drawn.y };
+                        // One the frame doesn't show is drawn nowhere.
+                        ui.label(if e.visible && !drawn.visible { "–".to_string() } else { format!("{shown:.1}") });
+                        ui.end_row();
+                        continue;
+                    }
                     let mut val = v;
                     let drag = Dragged::lend(ui, drag_key(key), &mut val);
                     let r = ui
@@ -362,6 +395,9 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     update(app, json!({"visible": vis}));
                 }
                 ui.end_row();
+                if e.kind.takes_anchor() {
+                    anchor_rows(app, ui, layout, li, &e, drawn, &update);
+                }
                 if e.kind.takes_rotation() {
                     rotation_row(app, ui, li, &e, &update);
                 }
@@ -390,7 +426,8 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                         let mut on = ink.is_some();
                         let hint = tl!("Its own colour for its text and lines; off, the default dark grey");
                         if ui.checkbox(&mut on, "").labelled_by(input_label.id).on_hover_text(hint).changed() {
-                            update(app, json!({"color": on.then(|| first_ink(layout, &e).hex())}));
+                            let ink = on.then(|| ink_where_drawn(layout, &app.session.project.maps, &e).hex());
+                            update(app, json!({"color": ink}));
                         }
                         let Some(current) = ink else { return };
                         let mut c = crate::theme::c32(current);
@@ -518,6 +555,13 @@ pub(super) fn choice(ui: &mut Ui, salt: (&str, u32), label: egui::Id, current: &
     picked
 }
 
+/// [`first_ink`] for `e` where the page draws it: an anchored element is read at the place its
+/// anchor gives it, over what is drawn there, the pictures' bytes still in the stored layout.
+pub(super) fn ink_where_drawn(layout: &Layout, maps: &[rustgis_engine::map::Map], e: &Element) -> rustgis_engine::map::Rgba {
+    let page = rustgis_engine::render::layout::anchored_page(layout, maps);
+    first_ink(&page, page.element(e.id).unwrap_or(e))
+}
+
 /// The ink an element starts with when Ink is turned on (#2257): white over what shows under its
 /// text when that is dark, else the default dark grey, so its text never disappears. What shows is
 /// read at the centre of its box: the page's colour (#2855), the fills drawn there by the visible
@@ -558,7 +602,8 @@ fn hides(e: &Element, (x, y): (f64, f64)) -> bool {
                 })
         }
         ElementKind::MapFrame { shape, .. } => match shape {
-            FrameShape::Rectangle => in_box,
+            // A shape from a layer's polygons (#3457) is placed only as the frame is drawn: its box.
+            FrameShape::Rectangle | FrameShape::Layer { .. } => in_box,
             FrameShape::Circle => dx.hypot(dy) <= e.w.min(e.h) / 2.0,
             FrameShape::Ellipse => (dx / e.w).hypot(dy / e.h) <= 0.5,
             FrameShape::Polygon(points) => winds_around(points, (u, v)),

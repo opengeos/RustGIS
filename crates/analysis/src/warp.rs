@@ -405,10 +405,16 @@ pub fn footprint_in(r: &Raster, crs: Crs) -> Result<([f64; 4], f64), String> {
 /// The bounds in `crs` of a longitude/latitude box `[west, south, east, north]`, its edges
 /// followed (a projection bends them).
 pub fn bounds_in(lonlat: [f64; 4], crs: Crs) -> Result<[f64; 4], String> {
-    let [west, south, east, north] = lonlat;
-    let re = Reproject::new(Crs::LonLat, crs)?;
+    bounds_from(lonlat, Crs::LonLat, crs)
+}
+
+/// The bounds in `to` of a box `[xmin, ymin, xmax, ymax]` in `from`, its edges and inside
+/// followed (a projection bends them): as it is when the two are one system.
+pub fn bounds_from(b: [f64; 4], from: Crs, to: Crs) -> Result<[f64; 4], String> {
+    let [west, south, east, north] = b;
+    let re = Reproject::new(from, to)?;
     let place = |u: f64, v: f64| re.forward(west + u * (east - west), north - v * (north - south));
-    footprint(1.0, 1.0, &place).ok_or_else(|| format!("the area can't be placed in {}", crs.label()))
+    footprint(1.0, 1.0, &place).ok_or_else(|| format!("the area can't be placed in {}", to.label()))
 }
 
 /// How [`project`] fills a cell: sampled at its centre, or from every source pixel whose centre
@@ -511,6 +517,8 @@ pub struct Burned {
     pub burned: usize,
     /// The shapes with a part that couldn't be placed on the grid (their other parts are burned).
     pub unplaced: Vec<usize>,
+    /// How many of [`Burned::unplaced`] held no cell centre, so none of them is in the band.
+    pub unplaced_whole: usize,
     /// The shapes, all of them placed, that hold no cell centre: narrower than a cell, or off the grid.
     pub missed: usize,
 }
@@ -565,7 +573,7 @@ pub fn rasterize_in(g: &Grid, from: Crs, shapes: &[Shape], nodata: f32) -> Resul
     let t = g.transform();
     let mut data = crate::rasterops::new_band(g.width, g.height, nodata)?;
     let mut unplaced = Vec::new();
-    let (mut burned, mut missed) = (0, 0);
+    let (mut burned, mut missed, mut unplaced_whole) = (0, 0, 0);
     let mut failed = Vec::new();
     crate::control::begin(shapes.len());
     for (i, shape) in shapes.iter().enumerate() {
@@ -590,10 +598,11 @@ pub fn rasterize_in(g: &Grid, from: Crs, shapes: &[Shape], nodata: f32) -> Resul
             burned += 1;
         } else {
             missed += usize::from(failed.is_empty());
+            unplaced_whole += usize::from(!failed.is_empty());
         }
     }
     let cells = data.iter().filter(|v| !(**v == nodata || (v.is_nan() && nodata.is_nan()))).count();
-    Ok(Burned { data, cells, burned, unplaced, missed })
+    Ok(Burned { data, cells, burned, unplaced, unplaced_whole, missed })
 }
 
 /// How an output raster holds a source's bands.
@@ -683,12 +692,13 @@ impl Canvas {
         )
         .map_err(|e| e.to_string())?;
         for (i, band) in out.bands.iter_mut().enumerate() {
-            band.name = r.bands.get(i).map_or_else(|| "Alpha".to_string(), |b| b.name.clone());
-            band.wavelength = r.bands.get(i).and_then(|b| b.wavelength);
-            if matches!(method, Method::Sample(Resampling::Nearest) | Method::Mode)
-                && let Some(source) = r.bands.get(i)
-            {
-                band.classes = source.classes.clone();
+            if let Some(source) = r.bands.get(i) {
+                band.copy_identity_from(source);
+                if matches!(method, Method::Sample(Resampling::Nearest) | Method::Mode) {
+                    band.classes.clone_from(&source.classes);
+                }
+            } else {
+                band.name = "Alpha".into();
             }
         }
         out.copyright = r.copyright.clone();

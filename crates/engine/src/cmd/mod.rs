@@ -23,7 +23,9 @@ pub mod extensions;
 pub mod field;
 pub(crate) mod field_changes;
 pub mod geocode;
+pub mod geolens;
 pub mod geolibre;
+pub mod given_paths;
 pub mod gp;
 pub mod gpkg;
 pub mod graphics;
@@ -33,6 +35,7 @@ pub mod history;
 pub mod imagery;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod in_blocks;
+mod info_chart;
 pub mod items;
 pub mod labels;
 pub mod layer;
@@ -60,6 +63,7 @@ pub mod service;
 pub mod service_added;
 pub mod share;
 pub mod sharing;
+pub mod shown;
 mod similar;
 pub mod sources;
 pub mod sql;
@@ -67,6 +71,7 @@ pub mod stac;
 pub mod stac_area;
 pub mod stac_bands;
 pub mod surface;
+pub mod symbology_copy;
 pub mod table_stats;
 pub(crate) mod terrain_blocks;
 pub mod tile_export;
@@ -105,6 +110,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(diagram::commands());
     v.extend(group::commands());
     v.extend(layer_copy::commands());
+    v.extend(symbology_copy::commands());
     v.extend(raster::commands());
     v.extend(relief_presets::commands());
     v.extend(repair::commands());
@@ -138,6 +144,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(plugins::commands());
     v.extend(extensions::commands());
     v.extend(sharing::commands());
+    v.extend(geolens::commands());
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
@@ -173,7 +180,7 @@ pub fn spec(id: &str) -> Option<&'static CommandSpec> {
 pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::raster::Crs, String> {
     let crs = rustgis_data::raster::Crs::parse(text)?;
     if let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs) {
-        s.warn(format!("crs: {note}"));
+        s.say_warning(note.prefixed("crs"));
     }
     Ok(crs)
 }
@@ -210,7 +217,7 @@ pub(crate) fn say_crs_note(s: &mut Session, text: &str) {
     if let Ok(crs) = rustgis_data::raster::Crs::parse(text)
         && let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs)
     {
-        s.warn(format!("crs: {note}"));
+        s.say_warning(note.prefixed("crs"));
     }
 }
 
@@ -291,18 +298,7 @@ pub(crate) fn numbered(base: &str, taken: impl Fn(&str) -> bool) -> String {
     numbered_within(base, MAX_NAME, taken)
 }
 
-/// [`numbered`] for names kept to `max` characters.
-pub(crate) fn numbered_within(base: &str, max: usize, taken: impl Fn(&str) -> bool) -> String {
-    let base: String = base.chars().take(max).collect();
-    let mut name = base.clone();
-    let mut k = 1u64;
-    while taken(&name) {
-        k += 1;
-        let suffix = format!(" {k}");
-        name = base.chars().take(max.saturating_sub(suffix.len())).chain(suffix.chars()).collect();
-    }
-    name
-}
+pub(crate) use rustgis_map::layout::numbered_within;
 
 /// [`numbered_within`] for an item's name, with the notice to give when the number that tells it
 /// apart cuts the name. It is the same notice `task.new` gives (#1888). `command` is the command's
@@ -418,6 +414,22 @@ pub fn bool_value(v: &Value) -> Option<bool> {
         },
         _ => None,
     }
+}
+
+/// The true/false keys a download request carries to how it is read: a service's features, a
+/// coverage, and an anonymous read. Each is read with [`read_flag`], and a queued request keeps
+/// them as JSON booleans, so text such as `"true"` means what `true` does all the way through.
+pub const READ_FLAGS: [&str; 3] = ["service", "coverage", "anonymous"];
+
+/// One of [`READ_FLAGS`] in `p`, as [`bool_value`] reads it: `"true"` as text counts as `true` does.
+pub fn read_flag(p: &Value, key: &str) -> bool {
+    p.get(key).and_then(bool_value) == Some(true)
+}
+
+/// Whether parameters ask for an anonymous read ([`read_flag`]). Everything that reads the key
+/// decides with this, so no path attaches a stored login to a read asked anonymously.
+pub fn asks_anonymous(p: &Value) -> bool {
+    read_flag(p, "anonymous")
 }
 
 /// A true/false parameter, as [`bool_value`] reads it. Other text (such as `"auto"`) is read as
@@ -551,6 +563,27 @@ pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     }
 }
 
+/// A feature (vector) layer is active, or the command is given a standalone table as its `layer` (it
+/// refuses it, saying why: [`table_given_as_layer`]).
+pub(crate) fn need_feature_layer_or_table(s: &Session) -> Option<&'static str> {
+    if s.condition_table.is_some() { None } else { need_feature_layer(s) }
+}
+
+/// The standalone table, as its position among the project's tables, that `p["layer"]` names where
+/// no layer has that name or id. `None` when it names a layer, or nothing at all.
+pub(crate) fn table_given_as_layer(s: &Session, p: &Value) -> Option<usize> {
+    let Some(Value::String(name)) = p.get("layer") else { return None };
+    if given_layer(s.map(), p, "layer").is_some_and(|l| l.is_ok()) {
+        return None;
+    }
+    crate::project::find_table(&s.project.tables, name)
+}
+
+/// The map has layers, or the project has a standalone table (Select By Attributes takes either).
+pub(crate) fn need_layers_or_tables(s: &Session) -> Option<&'static str> {
+    if s.map().layers.is_empty() && s.project.tables.is_empty() { Some("the map has no layers or tables") } else { None }
+}
+
 pub(crate) fn need_layers(s: &Session) -> Option<&'static str> {
     if s.map().layers.is_empty() { Some("the map has no layers") } else { None }
 }
@@ -573,6 +606,15 @@ pub(crate) fn map_is_empty(s: &Session) -> bool {
 
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
     if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+}
+
+/// Something is selected: features of a layer, or rows of a standalone table.
+pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
+        Some("nothing is selected")
+    } else {
+        None
+    }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.
@@ -677,6 +719,24 @@ pub(crate) struct Selection {
     pub names_changed: bool,
 }
 
+/// Why a resolver couldn't list the files an operation reads or writes ([`Inputs::file_places`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Unlisted {
+    /// Nothing more is known.
+    #[default]
+    Unknown,
+    /// Add Data may read a QGIS style beside `path`; with `"qgisStyle": false` it reads `files`.
+    Style { path: std::path::PathBuf, files: Option<Vec<std::path::PathBuf>> },
+    /// A save would replace this existing file, which isn't the open project's.
+    Replaces(std::path::PathBuf),
+    /// This file couldn't be checked against the open project's (an error other than not found).
+    Unchecked(std::path::PathBuf),
+    /// The call itself is refused, for this reason.
+    Refused(String),
+    /// A raster's companion files weren't listed: its folder has more entries than RustGIS looks through.
+    LargeFolder(std::path::PathBuf),
+}
+
 /// Pure references selected by an executor, before it loads data or changes the session.
 /// Stored selector state is private equality data; output roles are not consulted here.
 pub(crate) struct Inputs {
@@ -690,6 +750,10 @@ pub(crate) struct Inputs {
     pub review_places: Vec<String>,
     /// Complete local file inputs and outputs for Full access. Unknown or partial bindings are `None`.
     pub file_places: Option<Vec<std::path::PathBuf>>,
+    /// The file the call names, when it names one: Full access checks it whether or not it's there.
+    pub file_given: Option<std::path::PathBuf>,
+    /// Why `file_places` is `None`, when the resolver knows: the policy's refusal says so.
+    pub unlisted: Unlisted,
     /// This owner actually selected the ordinary active/default layer.
     pub uses_default: bool,
 }
@@ -705,6 +769,8 @@ impl Inputs {
             unresolved: false,
             review_places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: Unlisted::Unknown,
             uses_default: false,
         }
     }
@@ -759,6 +825,8 @@ impl Inputs {
             unresolved: false,
             review_places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: Unlisted::Unknown,
             uses_default: !matches!(p.get("layer"), Some(serde_json::Value::String(_) | serde_json::Value::Number(_))),
         })
     }
@@ -783,6 +851,10 @@ impl Inputs {
             ours.extend(theirs);
             ours
         });
+        self.file_given = self.file_given.take().or(other.file_given);
+        if self.unlisted == Unlisted::Unknown {
+            self.unlisted = other.unlisted;
+        }
         self.uses_default |= other.uses_default;
         if !other.state.is_null() {
             self.state = if self.state.is_null() { other.state } else { serde_json::json!([self.state, other.state]) };

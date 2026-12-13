@@ -109,7 +109,7 @@ pub fn commands() -> Vec<C> {
             let name = given.map(String::from).unwrap_or_else(|| l.name.clone());
             let (renderer, left_out) = super::layer::renderer_with_fills(l);
             let layer = l.name.clone();
-            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency };
+            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, levels_unread: 0 };
             let (name, cut) = add_style(s, item);
             if cut {
                 s.notify(format!("New Style: the style takes the first {MAX_STYLE_NAME} characters of the layer's name"), false);
@@ -123,8 +123,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?, "name"?: string}"#),
         C::new("style.add", "Add Style", "Style › Styles", |s, p| {
             let text = read_text(p)?;
-            crate::project::check_format(&text, "style file")?;
-            let items: Vec<StyleItem> = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS style file: {e}"))?;
+            let items = crate::project::style_file_items(&text)?;
             for notice in crate::project::picture_notices([], items.iter().map(|i| (i.name.as_str(), &i.renderer))) {
                 s.notify_text(notice, false);
             }
@@ -143,33 +142,14 @@ pub fn commands() -> Vec<C> {
             l.renderer = st.renderer;
             // The style's fills are drawn, as with a new symbology (#1301).
             let no_fill_dropped = super::layer::end_no_fill_for_new_renderer(l);
-            let field = l.labels.default.field.clone();
             // Saved moves name features by id: the style's belong to the layer it was made from,
             // so this layer keeps its own, in the class of the same name (Default in Default).
-            let mut labels = st.labels;
-            let (foreign, lost) = carry_moves(&l.labels, &mut labels);
-            // Compared with the layer as it stands, its moves still in it.
-            let relock = !super::labels::lock_holds(l, &labels);
-            l.labels = labels;
-            // The label field stays if the style's isn't in this layer.
-            if l.dataset.field_index(&l.labels.default.field).is_none() {
-                l.labels.default.field = field;
-            }
-            l.labels.repoint_missing_fields(&l.dataset);
+            let put = put_labels(l, st.labels, false);
             l.transparency = st.transparency;
             let area_notice = super::design::display_area_message(l);
-            if let Some(notice) = no_fill_dropped { s.notify(notice, false); }
+            super::layer::notify_no_fill_dropped(s, no_fill_dropped);
             if let Some(notice) = area_notice { s.notify(notice,false); }
-            if relock {
-                s.map_mut().label_lock = None;
-                s.map_mut().label_lock_line_anchors.clear();
-            }
-            if foreign > 0 {
-                s.notify(format!("{foreign} saved label move(s) in style {name} not applied: they name the features of the layer the style was made from"), false);
-            }
-            if lost > 0 {
-                s.notify(format!("{lost} saved label move(s) dropped with label classes style {name} doesn't have"), false);
-            }
+            put.say(s, &format!("style {name}"), "the layer the style was made from");
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
@@ -242,7 +222,7 @@ pub fn commands() -> Vec<C> {
             super::connections::clear_active();
             // What it names is held within this as it is read, before anything it names is read.
             let reach = s.file_reach(p);
-            let (mut proj, named) = match Project::from_import_json_within(&text, None, reach) {
+            let (mut proj, named) = match Project::from_import_json_within(&text, None, reach, super::project::defer_point_clouds(s)) {
                 Ok(proj) => proj,
                 Err(error) => {
                     super::connections::restore_active(s);
@@ -250,7 +230,7 @@ pub fn commands() -> Vec<C> {
                 }
             };
             proj.name = name;
-            super::project::reset_to(s, proj);
+            super::project::reset_to(s, proj)?;
             named.say(s, "the template");
             s.path = None;
             super::connections::resolve_project(s);
@@ -271,7 +251,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"path": "*.rgisgpk"}"#),
         // Layer templates.
         C::new("layer.template", "Layer Template", "Data › Layer Templates", layer_template).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"template": "points"|"lines"|"polygons"|"places"|"routes"|"areas"|"observations", "name"?: string}"#),
+            .params(r#"{"template": "points"|"lines"|"polygons"|"places"|"routes"|"areas"|"observations"|"annotationPoints"|"annotationPolygons", "name"?: string}"#),
         // Tasks.
         C::new("task.new", "New Task", "Analyze › Tasks", |s, p| {
             let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Task");
@@ -506,12 +486,13 @@ pub fn package_text_within(bytes: &[u8], budget: usize) -> Result<String, String
 pub(crate) const MAX_EMBED: u64 = rustgis_data::zip::MAX_TOTAL as u64 / 2;
 
 /// A raster layer with its file embedded (so the copy stands alone), within what's left of
-/// `budget`. A file that doesn't fit stays linked by its path.
+/// `budget`. A file that doesn't fit stays linked by its path, as does one the open guard the
+/// layer kept refuses (#4005).
 pub(crate) fn embed_layer(mut l: Layer, budget: &mut u64) -> Layer {
     if let Some(rl) = &mut l.raster
         && rl.embedded.is_none()
         && let Some(path) = rl.path.clone()
-        && let Ok(bytes) = crate::project::read_file(Path::new(&path), *budget)
+        && let Ok(bytes) = rl.open_guard.with(|| crate::project::read_file(Path::new(&path), *budget))
     {
         *budget -= bytes.len() as u64;
         rl.file_name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string());
@@ -593,6 +574,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What they name is held within this before anything they name is read: a map file's before
     // its maps are added, a project's as it is read.
     let reach = s.file_reach(p);
+    // In a window, their saved database layers open off the frame once they are in, as a
+    // project's do (`connections::resolve_project`).
+    let defer_databases = super::project::defer_point_clouds(s);
     let (maps, named): (Vec<Map>, _) = match serde_json::from_str::<Map>(&text) {
         Ok(mut m) => {
             if crate::project::ensure_map_imports_complete(&m).is_err() {
@@ -605,17 +589,28 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
             super::tiles::cog_tiles_to_rasters(&mut m);
-            for notice in crate::project::label_losses::map_notices(&text, &m, true) {
-                s.notify(notice, false);
+            for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
+                s.say_read(notice);
+            }
+            for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
+                s.notify_loss(code, text);
             }
             for notice in crate::project::picture_notices(&m.layers, []) {
                 s.notify_text(notice, false);
             }
+            if let Some((code, text)) = crate::levels_unread_notice(&m.layers, []) {
+                s.notify_loss(code, text);
+            }
+            m.layers.iter_mut().for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
-        Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach) {
+        Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach, defer_databases) {
             Ok((mut project, named)) => {
+                // Only its first maps are imported: the levels read elsewhere in it go unsaid.
+                project.styles.iter_mut().for_each(|s| s.levels_unread = 0);
+                let left = project.maps.iter_mut().skip(MAX_IMPORTED_MAPS).chain(project.offline_areas.iter_mut().map(|a| &mut a.data));
+                left.flat_map(|m| m.layers.iter_mut()).for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
                 let parts = [crate::project::ReadPart::Labels, crate::project::ReadPart::Diagrams, crate::project::ReadPart::Maps];
                 for notice in project.take_read_notices(&parts) {
                     s.say_read(notice);
@@ -682,13 +677,19 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // Repair what was read (rasters reopen, cameras clamp); the sources that read S3 wait for
     // the saved connection that is to read them.
     let when = if s.project.maps.len().saturating_sub(first_map) == 1 { "while importing the map" } else { "while importing the maps" };
-    for notice in s.project.normalize_after(when) {
+    for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
+        // The command's own authority: nothing is replaced. With none, a still that never
+        // stops, as no authority restricts nothing.
+        s.deferred_databases = Some(rustgis_data::source::remote::current_still().unwrap_or_else(|| std::sync::Arc::new(|| true)));
     }
     super::connections::restore_active(s);
     super::connections::resolve_project(s);
     crate::s3_connections::resolve_project_s3(s);
-    s.wait_in_place_reads();
+    s.wait_in_place_reads()?;
     super::project::say_conversion_fallbacks(s);
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
@@ -755,6 +756,12 @@ fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize 
     if replaced > 0 {
         s.notify(format!("{what}: {replaced} style(s) replaced by a later one of the same name in the file"), false);
     }
+    // The levels read otherwise of the styles added, not of those left out or replaced; said once.
+    let added = |t: &StyleItem| names.contains(&t.name.to_ascii_lowercase());
+    if let Some((code, text)) = crate::levels_unread_notice([], s.project.styles.iter().filter(|t| added(t))) {
+        s.notify_loss(code, text);
+    }
+    s.project.styles.iter_mut().filter(|t| added(t)).for_each(|t| t.levels_unread = 0);
     names.len()
 }
 
@@ -765,16 +772,16 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
     let layers: Vec<Layer> = if super::group_file::holds_group(&text) {
         super::group_file::layers_for_styles(s, &text)?
     } else if let Ok(l) = serde_json::from_str::<Layer>(&text) {
-        for notice in crate::project::label_losses::layer_notices(&text, &l, false) {
-            s.notify(notice, false);
+        for notice in crate::project::label_losses::layer_notices(&text, &l, false, true) {
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices([&l], []) {
             s.notify_text(notice, false);
         }
         vec![l]
     } else if let Ok(m) = serde_json::from_str::<Map>(&text) {
-        for notice in crate::project::label_losses::map_notices(&text, &m, false) {
-            s.notify(notice, false);
+        for notice in crate::project::label_losses::map_notices(&text, &m, false, true) {
+            s.say_read(notice);
         }
         for notice in crate::project::picture_notices(&m.layers, []) {
             s.notify_text(notice, false);
@@ -784,7 +791,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         // A project parse opens sources even though this import only takes their styles: held
         // within where the file came from first ([`Session::file_reach`]).
         super::connections::clear_active();
-        let project = Project::from_import_json_within(&text, None, s.file_reach(p));
+        let project = Project::from_import_styles_json_within(&text, None, s.file_reach(p), false);
         super::connections::restore_active(s);
         let (mut project, named) = project.map_err(|e| not_a(e, "layer file, map file or project"))?;
         named.say(s, "the style file");
@@ -806,12 +813,76 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
             renderer: l.renderer,
             labels: l.labels,
             transparency: l.transparency,
+            // A style keeps the layer's renderer: its levels, not the layer's own fills' or outlines'.
+            levels_unread: l.levels_unread.in_renderer,
         })
         .collect();
     if items.is_empty() {
         return Err("no feature layers to take styles from".into());
     }
     Ok(json!({"imported": add_file_styles(s, "Import Styles", items)}))
+}
+
+/// What putting a style's labels on a layer, or on several, left to say.
+#[derive(Default)]
+pub(super) struct LabelsPut {
+    foreign: usize,
+    lost: usize,
+    relock: bool,
+}
+
+/// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
+/// its own features, in the class of the same name (Default in Default). Unless `as_given` (a
+/// pasted symbology, whose fields were checked against the layer), the label field stays if the
+/// new one isn't in the layer, and classes on a missing field move to another.
+pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling, as_given: bool) -> LabelsPut {
+    let field = l.labels.default.field.clone();
+    let (foreign, lost) = carry_moves(&l.labels, &mut labels);
+    // Compared with the layer as it stands, its moves still in it.
+    let relock = !super::labels::lock_holds(l, &labels);
+    l.labels = labels;
+    if as_given {
+        return LabelsPut { foreign, lost, relock };
+    }
+    if l.dataset.field_index(&l.labels.default.field).is_none() {
+        l.labels.default.field = field;
+    }
+    l.labels.repoint_missing_fields(&l.dataset);
+    LabelsPut { foreign, lost, relock }
+}
+
+impl LabelsPut {
+    /// Put back on the layer they were copied from: the moves left out name its own features,
+    /// which keep theirs, so there is nothing to say of them.
+    pub(super) fn on_its_own_layer(mut self) -> LabelsPut {
+        self.foreign = 0;
+        self
+    }
+
+    /// Adds what putting labels on another layer left to say, to be said once for all. The moves
+    /// left out are the copied labels' own, the same on every layer, so they are counted once.
+    pub(super) fn add(&mut self, other: LabelsPut) {
+        self.foreign = self.foreign.max(other.foreign);
+        self.lost = self.lost.saturating_add(other.lost);
+        self.relock |= other.relock;
+    }
+
+    /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
+    /// it; `what` names where the labels came from ("style Roads") and `origin` the layer they
+    /// were made on ("the layer the style was made from").
+    pub(super) fn say(self, s: &mut Session, what: &str, origin: &str) {
+        if self.relock {
+            s.map_mut().label_lock = None;
+            s.map_mut().label_lock_line_anchors.clear();
+        }
+        if self.foreign > 0 {
+            s.notify(format!("{} saved label move(s) in {what} not applied: they name the features of {origin}", self.foreign), false);
+        }
+        if self.lost > 0 {
+            let text = format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost);
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelMove, text.into());
+        }
+    }
 }
 
 /// Copies `old`'s saved label moves into the class of the same name in `new` (Default into
@@ -1095,10 +1166,13 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
 pub(super) fn layer_template(s: &mut Session, p: &Value) -> CmdResult {
     let t = ps(p, "template").ok_or("template is required")?;
     let text = |n: &str| Field::new(n, FieldType::Text);
+    let annotation_fields = || vec![text("name"), text("notes"), text("class")];
     let (gt, title, fields) = match t {
         "points" => (GeometryType::Point, "Points", vec![text("name"), text("notes")]),
         "lines" => (GeometryType::Polyline, "Lines", vec![text("name"), text("notes")]),
         "polygons" => (GeometryType::Polygon, "Polygons", vec![text("name"), text("notes")]),
+        "annotationPoints" => (GeometryType::Point, "Annotations", annotation_fields()),
+        "annotationPolygons" => (GeometryType::Polygon, "Annotations", annotation_fields()),
         "places" => {
             (GeometryType::Point, "Places", vec![text("name"), text("category"), text("address"), Field::new("rating", FieldType::Double)])
         }
@@ -1227,16 +1301,8 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
 /// and tool classifier, including network, reserved and plugin actions, while retaining the
 /// conservative legacy prefix, verb and parameter checks. Undo/redo keep their existing behavior.
 pub(crate) fn touches_files(s: &Session, command: &str, params: &Value) -> bool {
-    use crate::policy::Effect;
     let e = s.registry.get(command).map(|spec| crate::policy::command_effects(spec, params)).unwrap_or(crate::policy::Effects::UNREVIEWED);
-    e.contains(Effect::Files)
-        || e.contains(Effect::Network)
-        || e.contains(Effect::Plugin)
-        || e.contains(Effect::Automation)
-        || e.contains(Effect::Reserved)
-        || e.contains(Effect::Replaces)
-        || e.contains(Effect::Unreviewed)
-        || crate::policy::imported_heuristic(command, params)
+    e.reaches_outside_project() || crate::policy::imported_heuristic(command, params)
 }
 
 /// Parameters without a built-in tool's output layer name, which stays in the session, so a task
@@ -2035,7 +2101,7 @@ fn item_output_within(
             if s.project.styles.is_empty() {
                 return Err("the project has no styles; make one with New Style".into());
             }
-            ("styles".to_string(), out.json(&s.project.styles)?)
+            ("styles".to_string(), crate::project::style_file_within(&s.project.styles, out)?)
         }
         "ramps" => {
             if s.project.ramps.is_empty() {

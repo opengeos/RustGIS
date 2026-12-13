@@ -324,7 +324,7 @@ pub(super) fn glyphs(
 
 /// The rings of the polygon `polys` near the view on the screen, thinned before they are projected
 /// (about [`MAX_VERTICES`] in all). On the globe they are cut at the horizon as its fill is
-/// ([`super::Ctx::globe_ring_vectors`], which draws them whole, so this never costs more): a
+/// ([`crate::globe_ring_vectors`], which draws them whole, so this never costs more): a
 /// polygon with its outer ring wholly behind is left out, holes and all, as is a hole wholly
 /// behind. `None` when none is left.
 pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<(f32, f32)>>> {
@@ -360,7 +360,7 @@ fn globe_outline(globe: &rustgis_map::Globe, mut ring: Vec<Coord>) -> Vec<(f32, 
     {
         ring.push(first);
     }
-    let seen = super::Ctx::globe_ring_vectors(globe, &ring);
+    let seen = super::globe_ring_vectors(globe, &ring);
     seen.into_iter().map(|v| globe.project(v)).map(|(x, y)| (x as f32, y as f32)).collect()
 }
 
@@ -828,7 +828,7 @@ mod tests {
     }
 
     /// Every character of a long name is checked against the other parts, not every other one: a small
-    /// part just over one character moves the name to the other side (#3877).
+    /// part just over one character moves the name along the line or to the other side (#3877).
     #[test]
     fn a_long_label_beside_a_polygon_is_checked_at_every_character() {
         let name = "Rio Estreito Largo Comprido de Teste";
@@ -840,13 +840,14 @@ mod tests {
         // Above the strip, and the second character is one that every other one skips.
         let g = first.glyphs.get(1).expect("a second character");
         assert!(first.y + g.dy < y(0.0), "above the strip with nothing else: {first:?}");
-        let at = view.camera.to_map(f64::from(first.x + g.dx), f64::from(first.y + g.dy), view.width, view.height);
+        let sx = first.x + g.dx;
+        let at = view.camera.to_map(f64::from(sx), f64::from(first.y + g.dy), view.width, view.height);
         let at = rustgis_geom::merc_to_lonlat(at);
         let speck = strip(at.y, 0.04, at.x - 0.01, at.x + 0.01);
         let (labels, _) = rivers(vec![(name, vec![vec![main], vec![speck]])]);
         let l = labels.iter().find(|l| l.text == name).expect("placed");
         assert_eq!(l.glyphs.len(), first.glyphs.len(), "{l:?}");
-        assert!(l.glyphs.iter().all(|g| l.y + g.dy > y(0.0)), "below the strip, off the speck: {l:?}");
+        assert!(l.glyphs.iter().all(|g| l.y + g.dy > y(0.0) || ((l.x + g.dx) - sx).abs() > 3.0), "off the speck: {l:?}");
     }
 
     /// A thin strip along the top edge of the view: set above it, the name would be wholly out of the

@@ -21,13 +21,24 @@ pub enum FrameShape {
     Ellipse,
     /// A polygon in the frame's unit square (0..1 from its top-left), drawn by Polygon or Lasso.
     Polygon(Vec<(f64, f64)>),
+    /// The polygons of the frame map's `layer` (by name, as a block diagram cut to polygons
+    /// takes one) that `filter` picks among the rows its definition query keeps (all of them
+    /// without one), as the frame draws them at its centre, scale and bearing (#3457): worked out
+    /// each time the frame is drawn, so it follows the map and the layer. The frame's box stays
+    /// its rectangle.
+    Layer {
+        layer: String,
+        #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+    },
 }
 
 impl FrameShape {
-    /// The outline as points in the frame's unit square.
+    /// The outline as points in the frame's unit square: for a shape taken from a layer, the
+    /// frame's box, as the layer's polygons are only placed when the frame is drawn.
     pub fn outline(&self) -> Vec<(f64, f64)> {
         match self {
-            FrameShape::Rectangle => vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            FrameShape::Rectangle | FrameShape::Layer { .. } => vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
             FrameShape::Circle | FrameShape::Ellipse => (0..96)
                 .map(|i| {
                     let t = i as f64 / 96.0 * std::f64::consts::TAU;
@@ -57,6 +68,10 @@ pub struct ExtentIndicator {
     pub color: Rgba,
     #[serde(default = "indicator_width", skip_serializing_if = "is_indicator_width")]
     pub width: f64,
+    /// What the outline encloses is filled with, under the outline (#4019): none unless set, and
+    /// left out then, so layouts saved before keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Rgba>,
 }
 
 /// A map frame's border until it is set (#2557): dark grey, 0.8 points.

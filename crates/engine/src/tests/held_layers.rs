@@ -736,6 +736,40 @@ fn a_held_layer_is_rasterized_alike() {
     assert_eq!(ca, cb);
 }
 
+/// An interpolation's `extent` naming a layer takes its whole box, the layer held in UTM too
+/// though the run works in longitude/latitude, where the map hides it (#4071): its box followed
+/// into degrees, a little wider than the same layer's held there (UTM's grid is turned).
+#[test]
+fn an_interpolation_extent_naming_a_held_layer_takes_its_box() {
+    // Wells in longitude/latitude in both; Parcels held there, and held in UTM.
+    let parcels_in_utm = {
+        let mut s = Session::new(Project::default());
+        for mut ds in layers() {
+            if ds.name == "Parcels" {
+                ds.hold_in(UTM).unwrap();
+            }
+            s.map_mut().add_dataset(ds);
+        }
+        s
+    };
+    let mut ss = [session(Crs::LonLat), parcels_in_utm];
+    for tool in ["idwInterpolation", "kriging"] {
+        let p = json!({"tool": tool, "params": {"input": "Wells", "field": "n", "extent": "Parcels", "pixelSize": 0.001, "output": tool}});
+        run_both(&mut ss, "gp.run", &p);
+        let [a, b] = [&ss[0], &ss[1]].map(|s| s.map().layer_by_name(tool).unwrap().raster.as_ref().unwrap().data.clone().unwrap());
+        // Parcels reach 11.5..11.525 east, 48.7..48.725 north: 25 cells across, or 26 where the
+        // division lands a hair past 25.
+        assert_eq!(a.crs, Crs::LonLat, "{tool}");
+        assert!((25..=26).contains(&a.width) && (25..=26).contains(&a.height), "{tool}: {} × {}", a.width, a.height);
+        assert!((a.transform.origin_x - 11.5).abs() < 1e-9 && (a.transform.origin_y - 48.725).abs() < 1e-9, "{tool}: {:?}", a.transform);
+        assert_eq!(b.crs, Crs::LonLat, "{tool}");
+        let t = b.transform;
+        assert!(t.origin_x <= 11.5 + 1e-9 && t.origin_x > 11.497, "{tool}: {t:?}");
+        assert!(t.origin_y >= 48.725 - 1e-9 && t.origin_y < 48.727, "{tool}: {t:?}");
+        assert!((25..=29).contains(&b.width) && (25..=29).contains(&b.height), "{tool}: {} × {}", b.width, b.height);
+    }
+}
+
 /// Calculating a geometry property into a field, and `$area`/`$length` in a field calculation,
 /// give the same values.
 #[test]
@@ -1405,7 +1439,7 @@ fn a_project_saved_by_an_older_release_opens_as_it_did() {
 
     let mut s = Session::new(Project::default());
     s.run("project.open", &json!({"path": project.display().to_string()})).unwrap();
-    s.wait_in_place_reads();
+    s.wait_in_place_reads().unwrap();
     let kept = s.map().layer_by_name("Kept").unwrap().id;
     let streamed = s.map().layer_by_name("Streamed").unwrap().id;
     // Kept: as saved, in longitude/latitude, its system remembered for exports.
@@ -2680,8 +2714,14 @@ fn an_extent_layers_unplaced_vertices_are_said() {
     let mark = s.notice_mark();
     s.run("raster.rasterize", &json!({"layer": "Plot", "cellSize": 0.001, "crs": "EPSG:4326", "extent": "Clean", "name": "A"})).unwrap();
     assert!(said(&s, mark).iter().all(|n| !n.contains("left out of the grid's extent")), "{:?}", said(&s, mark));
+    let dropped = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedGeometry)).count()
+    };
+    assert_eq!(dropped(&s, mark), 0);
     let mark = s.notice_mark();
     s.run("raster.rasterize", &json!({"layer": "Plot", "cellSize": 0.001, "crs": "EPSG:4326", "extent": "Odd", "name": "B"})).unwrap();
+    // Coded, so `--strict`, Python and MCP see it.
+    assert_eq!(dropped(&s, mark), 1, "{:?}", said(&s, mark));
     assert!(
         said(&s, mark)
             .iter()
@@ -2716,6 +2756,11 @@ fn rasterize_says_the_vertices_left_out_of_its_extent() {
     s.run("raster.rasterize", &json!({"layer": "Plots", "crs": "EPSG:4326", "cellSize": 0.001, "name": "A"})).unwrap();
     let a = said(&s, mark);
     assert!(a.iter().any(|t| t.contains(&format!("Plots: 1 {left_out}"))), "{a:?}");
+    // Coded, so `--strict`, Python and MCP see it.
+    let dropped = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedGeometry)).count()
+    };
+    assert_eq!(dropped(&s, mark), 1, "{a:?}");
     let mark = s.notice_mark();
     s.run(
         "raster.rasterize",
@@ -2724,6 +2769,36 @@ fn rasterize_says_the_vertices_left_out_of_its_extent() {
     .unwrap();
     let b = said(&s, mark);
     assert!(!b.iter().any(|t| t.contains(left_out)), "{b:?}");
+    assert_eq!(dropped(&s, mark), 0, "{b:?}");
+}
+
+/// A feature with a part Rasterize can't place on its grid lost that part when its other parts
+/// were burned (a dropped geometry), and the whole feature when none was (a dropped feature):
+/// a square and a polygon with a vertex far beyond any place UTM holds, as one feature, and the
+/// far polygon alone, burned onto a grid in degrees.
+#[test]
+fn rasterize_tells_a_part_left_out_from_a_feature_left_out() {
+    use rustgis_data::loss::LossCode;
+    let (x0, y0) = (784_000.0, 5_401_300.0);
+    let square: Vec<Coord> =
+        [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0), (0.0, 0.0)].iter().map(|(x, y)| Coord::new(x0 + x, y0 + y)).collect();
+    let far = vec![Coord::new(x0, y0), Coord::new(1e12, 1e12), Coord::new(x0, y0 + 500.0), Coord::new(x0, y0)];
+    let mut s = Session::new(Project::default());
+    let both = Geometry::Polygon(vec![vec![square.clone()], vec![far.clone()]]);
+    add_in(&mut s, "Parts", GeometryType::Polygon, vec![both, Geometry::Polygon(vec![vec![far]])], UTM);
+    add_in(&mut s, "Clean", GeometryType::Polygon, vec![Geometry::Polygon(vec![vec![square]])], UTM);
+    let coded = |s: &mut Session, layer: &str| {
+        let mark = s.notice_mark();
+        let p = json!({"layer": layer, "crs": "EPSG:4326", "cellSize": 0.001, "extent": [12.8, 48.6, 12.9, 48.8], "name": format!("{layer} burned")});
+        s.run("raster.rasterize", &p).unwrap();
+        let notices = s.notices_since(mark);
+        let of = |code| notices.iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect::<Vec<_>>();
+        (of(LossCode::DroppedFeature), of(LossCode::DroppedGeometry))
+    };
+    let (features, parts) = coded(&mut s, "Parts");
+    assert_eq!(features, ["Parts: features skipped: 1 with a part that can't be placed on the grid and no other part burned"]);
+    assert_eq!(parts, ["Parts: 1 feature(s) with a part that can't be placed on the grid, left out; their other parts were burned"]);
+    assert_eq!(coded(&mut s, "Clean"), (Vec::new(), Vec::new()));
 }
 
 /// Clean input says nothing of places left out: points and a polygon held in UTM, all of which the
@@ -2830,7 +2905,12 @@ fn a_moved_label_the_layers_system_cant_hold_is_said() {
         let mark = s.notice_mark();
         let made = s.run("labels.convert", &json!({"layer": "Wells"})).unwrap();
         let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(notices.iter().any(|n| n.contains("can't be placed in")), said, "{to:?}: {notices:?}");
+        assert_eq!(notices.iter().any(|n| n.contains("whose place can't be given in")), said, "{to:?}: {notices:?}");
+        let lost = s
+            .notices_since(mark)
+            .iter()
+            .any(|n| n.text.contains("whose place can't be given in") && n.loss == Some(rustgis_data::loss::LossCode::ChangedPosition));
+        assert_eq!(lost, said, "a loss exactly when said");
         let a = s.map().layer(made["layer"].as_u64().unwrap() as u32).unwrap();
         assert_eq!(a.dataset.coord_crs(), polar);
         if said {

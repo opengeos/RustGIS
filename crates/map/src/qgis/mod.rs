@@ -11,6 +11,7 @@
 
 mod annotation;
 mod diagram;
+mod effects;
 mod expr;
 mod labels;
 mod layout;
@@ -62,6 +63,10 @@ const MAX_NODES: u32 = 5_000_000;
 pub const MAX_LAYERS: usize = 1000;
 /// The most notes a report keeps.
 const MAX_NOTES: usize = 5000;
+/// The most notes past [`MAX_NOTES`] a report remembers, so they can be withdrawn
+/// ([`Report::forget`]): 32 bytes each in a table of 2^18 slots, under 9 MB. One past those stays
+/// counted in its closing note, which then says more than there are, never fewer.
+const MAX_PAST: usize = 200_000;
 
 /// RustGIS's scale takes a screen pixel to be 0.28 mm (OGC); QGIS works out its scale at the
 /// screen's 96 dots to the inch. The same view is a larger scale in QGIS by this much, so QGIS's
@@ -84,6 +89,11 @@ pub struct Report {
     /// Where each closing note is in `notes`, kept in step by [`Report::forget`].
     #[serde(skip)]
     closing: HashMap<(NoteKind, Option<LossCode>), usize>,
+    /// The notes counted past the cap, by identity, so only one of them is taken back out of its
+    /// closing note ([`Report::forget`]). Kept as hashes of their layer and text ([`PastKey`])
+    /// rather than the text itself, at most [`MAX_PAST`] of them.
+    #[serde(skip)]
+    past: HashMap<PastKey, usize>,
     /// Raster image and SVG markers' images by their path (`imageFile`, `name`) and the colours
     /// set in them, read before the symbols showing them (`symbol::read_images`): each kept image,
     /// or why it isn't drawn. Carried here because every symbol reader already takes the report;
@@ -148,6 +158,23 @@ pub enum NoteKind {
 /// A note's identity: a coded note never merges with a plain one or one of another code.
 type NoteKey = (String, NoteKind, Option<LossCode>, String);
 
+/// A note past the cap: its kind, loss code and the hashes of its layer and of its text
+/// ([`text_hash`]), so [`Report::merge_as`] can give it another layer.
+type PastKey = (NoteKind, Option<LossCode>, u64, u64);
+
+/// A hash of `text`, for [`PastKey`] (kept in memory only, never saved).
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// The [`PastKey`] of a note.
+fn past_key(layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str) -> PastKey {
+    (kind, loss, text_hash(layer), text_hash(text))
+}
+
 impl Report {
     /// Notes `text` about `layer`, counting a repeat rather than listing it again.
     pub fn note(&mut self, layer: &str, kind: NoteKind, text: impl Into<String>) {
@@ -155,8 +182,13 @@ impl Report {
     }
 
     /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
-    /// `other`'s closing notes (past its cap) are counted in this report's, never listed.
+    /// `other`'s closing notes (past its cap) are counted in this report's, never listed, and the
+    /// notes in them can still be withdrawn as `layer`'s.
     pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
+        let layer_hash = text_hash(layer);
+        for (&(kind, loss, _, other_text), &n) in &other.past {
+            self.remember_past((kind, loss, layer_hash, other_text), n);
+        }
         for (i, n) in other.notes.iter().enumerate() {
             if other.closing.get(&(n.kind, n.loss)) == Some(&i) {
                 self.count_past_cap(n.kind, n.loss, other.more.get(&(n.kind, n.loss)).copied().unwrap_or(n.count));
@@ -178,7 +210,18 @@ impl Report {
             let (layer, kind, loss, text) = key;
             self.notes.push(Note { layer, kind, text, count: 1, loss });
         } else {
+            let (layer, kind, loss, text) = key;
+            self.remember_past(past_key(&layer, kind, loss, &text), 1);
             self.count_past_cap(kind, loss, 1);
+        }
+    }
+
+    /// Remembers `n` more of the note `key` counted past the cap, unless [`MAX_PAST`] others are
+    /// remembered already.
+    fn remember_past(&mut self, key: PastKey, n: usize) {
+        if self.past.len() < MAX_PAST || self.past.contains_key(&key) {
+            let at = self.past.entry(key).or_default();
+            *at = at.saturating_add(n);
         }
     }
 
@@ -212,8 +255,9 @@ impl Report {
         self.note(layer, NoteKind::Skipped, text);
     }
 
-    /// Notes a loss of the layer's data (not of how it is drawn) with its code, which a notice
-    /// and `--strict` go by. A coded note never merges with a plain one.
+    /// Notes a loss with its code, which a notice and `--strict` go by: of the layer's data, or of
+    /// how it is drawn where a code says it (`approximated.levels`). A coded note never merges
+    /// with a plain one.
     pub fn lost(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>) {
         self.note_coded(layer, kind, Some(code), text.into());
     }
@@ -228,7 +272,17 @@ impl Report {
     /// Found among the notes themselves, not the index, so a note renamed for the layer it went on
     /// (a style read beside a file under the file's name) is found too.
     fn forget(&mut self, layer: &str, kind: NoteKind, text: &str) {
-        let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss.is_none() && n.text == text) else {
+        self.forget_coded(layer, kind, None, text);
+    }
+
+    /// [`Self::forget`] for a note said with the loss code `loss` (`None`: a plain one).
+    fn forget_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: &str) {
+        let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss == loss && n.text == text) else {
+            // Not listed: if said past the cap, counted in its closing note.
+            if let Some(n) = self.past.get_mut(&past_key(layer, kind, loss, text)).filter(|n| **n > 0) {
+                *n -= 1;
+                self.uncount_past_cap(kind, loss);
+            }
             return;
         };
         if let Some(note) = self.notes.get_mut(at)
@@ -237,6 +291,31 @@ impl Report {
             note.count -= 1;
             return;
         }
+        self.remove_note(at);
+    }
+
+    /// Takes one note of `kind` and `loss` back out of the closing note it was counted in past the
+    /// cap ([`Self::count_past_cap`]); the closing note goes with its last one.
+    fn uncount_past_cap(&mut self, kind: NoteKind, loss: Option<LossCode>) {
+        let at = (kind, loss);
+        let Some(more) = self.more.get(&at).copied().filter(|&m| m > 0) else {
+            return;
+        };
+        let more = more - 1;
+        self.more.insert(at, more);
+        let Some(i) = self.closing.get(&at).copied() else {
+            return;
+        };
+        if more == 0 {
+            self.remove_note(i);
+        } else if let Some(closing) = self.notes.get_mut(i) {
+            closing.text = format!("{more} more note(s) not listed");
+            closing.count = closing.count.saturating_sub(1);
+        }
+    }
+
+    /// Removes the note at `at`, the index and the closing notes following.
+    fn remove_note(&mut self, at: usize) {
         self.notes.remove(at);
         // The index follows: its entry goes, the ones after it move up (no rebuild).
         self.index.retain(|_, i| *i != at);
@@ -268,6 +347,12 @@ pub struct Style {
     /// A polygon layer's stacked fills (a single-symbol fill with patterns, or several fills).
     pub fill_layers: Option<Vec<crate::fills::FillLayer>>,
     pub stroke_levels: Option<bool>,
+    /// A polygon layer's outline level, drawn in levels (`Some(None)`: each outline with its
+    /// feature's top fill).
+    pub fill_outline_level: Option<Option<u8>>,
+    /// The outlines of the fill symbols its renderer keeps, as it keeps them (turned into
+    /// `fill_outline_level` once the renderer is read).
+    pub outlines: Vec<symbol::Outline>,
     /// Point markers turned by a field (`Some(None)`: not turned).
     pub marker_rotation: Option<Option<MarkerRotation>>,
     /// Its data-defined size, colours, outline width and angle, as expressions (`Some` of an
@@ -286,6 +371,15 @@ pub struct Style {
     /// What a 2.5D layer left flat draws otherwise than QGIS (its farthest-first order), said
     /// only where it lies flat ([`Style::left_flat`]). Import metadata only.
     pub extrusion_flat_notes: Vec<String>,
+    /// Its drop shadow and glow, from QGIS's draw effects (the renderer's, else a symbol layer's),
+    /// both set when a renderer (a heat map's too) is read: `Some(None)` takes one the layer had
+    /// off.
+    pub shadow: Option<Option<crate::effects::DropShadow>>,
+    pub glow: Option<Option<crate::effects::OuterGlow>>,
+    /// While a renderer is read: the shadows and glows of the symbols it keeps, where it keeps fewer
+    /// than it read (`None`: every symbol read). Taken when its symbols' effects are given to the
+    /// layer, so always `None` once the style is read.
+    pub kept_effects: Option<Vec<(Option<crate::effects::DropShadow>, Option<crate::effects::OuterGlow>)>>,
     /// Its points drawn as a heat map (QGIS's heat map renderer), applied to a point layer.
     pub heat: Option<crate::effects::HeatMap>,
     /// The heat map's radius is in the map's units, made metres by [`Style::check_heat`] where
@@ -298,6 +392,14 @@ pub struct Style {
     /// What the heat map draws otherwise than QGIS, noted where it was read and taken back where
     /// the layer it goes on draws none ([`Style::not_heated`]). Import metadata only.
     pub heat_notes: Vec<(NoteKind, String)>,
+    /// Its points drawn as clusters (QGIS's point cluster renderer), applied to a point layer.
+    pub cluster: Option<crate::effects::Cluster>,
+    /// Its points drawn displaced (QGIS's point displacement renderer), applied to a point layer.
+    pub displacement: Option<crate::effects::Displacement>,
+    /// What the clusters or displacement draw otherwise than QGIS, noted where they were read and
+    /// taken back where the layer they go on draws neither ([`Style::not_grouped`]). Import
+    /// metadata only.
+    pub grouping_notes: Vec<(NoteKind, Option<LossCode>, String)>,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -371,7 +473,7 @@ pub fn quoted_expression(expr: &str) -> String {
 /// Renames the Unique Values class `from` of `r` to `to`, with its label, strokes and fills;
 /// `false` (nothing renamed) when there is no such class or another class is already `to`.
 pub fn rename_class(r: &mut Renderer, from: &str, to: &str) -> bool {
-    let Renderer::Unique { classes, class_labels, class_strokes, class_fills, .. } = r else { return false };
+    let Renderer::Unique { classes, class_labels, class_strokes, class_fills, off, .. } = r else { return false };
     if from == to {
         return true;
     }
@@ -388,6 +490,9 @@ pub fn rename_class(r: &mut Renderer, from: &str, to: &str) -> bool {
     }
     if let Some(v) = class_fills.remove(from) {
         class_fills.insert(to.to_string(), v);
+    }
+    if off.remove(from) {
+        off.insert(to.to_string());
     }
     true
 }
@@ -568,12 +673,18 @@ impl Style {
         // layer's parts.
         if let Some(r) = layer.raster.as_mut() {
             if let Some(st) = self.raster.as_ref().filter(|_| self.raster_misfit(r).is_none()) {
-                r.style = st.clone();
+                r.set_explicit_style(st.clone());
             }
             return;
         }
         if let Some(r) = &self.renderer {
             layer.renderer = r.clone();
+        }
+        if let Some(sh) = self.shadow {
+            layer.shadow = sh;
+        }
+        if let Some(g) = self.glow {
+            layer.glow = g;
         }
         if let Some(s) = &self.line_strokes {
             layer.line_strokes = s.clone();
@@ -584,6 +695,10 @@ impl Style {
         }
         if let Some(on) = self.stroke_levels {
             layer.stroke_levels = on;
+        }
+        // (Only a polygon layer's outlines.)
+        if let Some(l) = self.fill_outline_level.filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
+            layer.fill_outline_level = l;
         }
         // Only a point layer's markers turn.
         if let Some(r) = &self.marker_rotation {
@@ -613,16 +728,36 @@ impl Style {
         // Only a point layer draws a heat map; bins it had are kept for the way back. Another
         // renderer takes a heat map's place, as in QGIS: the points drawn with its symbols, not
         // binned (a layer binned without a heat map stays binned).
-        if let Some(h) = self.heat.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Point) {
+        let points = layer.geometry_type() == rustgis_data::GeometryType::Point;
+        if let Some(h) = self.heat.as_ref().filter(|_| points) {
             let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
             a.heat = Some(h.clone());
-            // A heat map takes the clusters' place, keeping none of their settings, as
-            // `layer.aggregation` does.
+            // A heat map takes the place of clusters or displacement, keeping none of their
+            // settings, as `layer.aggregation` does.
             a.cluster = None;
+            a.displacement = None;
             layer.aggregation = Some(a);
-        } else if self.renderer.is_some() && layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some() || a.cluster.is_some()) {
-            // Clusters too: in QGIS a point cluster renderer is the layer's renderer.
+        } else if points && (self.cluster.is_some() || self.displacement.is_some()) {
+            // Clusters or displacement in place of what the layer had, its bins kept for the
+            // way back, as `layer.aggregation` keeps them.
+            let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
+            a.heat = None;
+            a.cluster.clone_from(&self.cluster);
+            a.displacement.clone_from(&self.displacement);
+            layer.aggregation = Some(a);
+        } else if self.renderer.is_some()
+            && layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some() || a.cluster.is_some() || a.displacement.is_some())
+        {
+            // Clusters and displacement too: in QGIS each is the layer's renderer.
             layer.aggregation = None;
+        }
+        // Classes switched off are kept only on a layer they leave out of its groups: elsewhere
+        // they change nothing drawn, and needn't be required of an older reader.
+        // (A heat map takes grouping's place, so the layer's own classes too.)
+        let groups = points && self.heat.is_none() && (self.cluster.is_some() || self.displacement.is_some());
+        let heat = points && self.heat.is_some();
+        if (self.renderer.is_some() || heat) && !groups {
+            layer.renderer.clear_off();
         }
     }
 
@@ -754,27 +889,63 @@ impl Style {
         }
     }
 
-    /// Whether a style applied to `layer` takes a heat map it has away: another renderer takes a
-    /// heat map's place, as in QGIS ([`Style::apply`]). Asked before applying, so it can be said.
-    pub fn replaces_heat(&self, layer: &crate::Layer) -> bool {
-        let heated = layer.aggregation.as_ref().is_some_and(|a| a.heat.is_some());
-        heated && self.renderer.is_some() && !(self.heat.is_some() && layer.geometry_type() == rustgis_data::GeometryType::Point)
+    /// What this style draws a point `layer`'s points as beside its renderer, by the name notes
+    /// give it: a heat map, clusters or displacement; `None` on another layer, or for none.
+    pub fn effect_on(&self, layer: &crate::Layer) -> Option<&'static str> {
+        if layer.geometry_type() != rustgis_data::GeometryType::Point {
+            return None;
+        }
+        if self.heat.is_some() {
+            Some("heat map")
+        } else if self.cluster.is_some() {
+            Some("point clusters")
+        } else {
+            self.displacement.as_ref().map(|_| "point displacement")
+        }
     }
 
-    /// Whether a style applied to `layer` takes its point clusters away: another renderer takes
-    /// their place, as in QGIS, where the cluster renderer is the layer's renderer
-    /// ([`Style::apply`]). Asked before applying, so it can be said.
-    pub fn replaces_clusters(&self, layer: &crate::Layer) -> bool {
-        let clustered = layer.aggregation.as_ref().is_some_and(|a| a.cluster.is_some() && a.heat.is_none());
-        clustered && self.renderer.is_some() && !(self.heat.is_some() && layer.geometry_type() == rustgis_data::GeometryType::Point)
+    /// What a style applied to `layer` takes away of how it draws its points, said: its heat map,
+    /// clusters or displacement, which the style's renderer, or its own of another kind, takes
+    /// the place of, as in QGIS, where each is the layer's renderer ([`Style::apply`]). Asked
+    /// before applying, so it can be said; one of the same kind is said after
+    /// ([`Style::own_effect_replaced`]).
+    pub fn replaced_effect(&self, layer: &crate::Layer) -> Option<String> {
+        let had = effect_of(layer)?;
+        match self.effect_on(layer) {
+            Some(own) if own == had => None,
+            Some(own) => {
+                let theirs = if had == "point clusters" { "their" } else { "its" };
+                let take = if own == "point clusters" { "take" } else { "takes" };
+                Some(format!("the layer's {had}, which the style's {own} {take} the place of ({theirs} settings aren't kept)"))
+            }
+            None if self.renderer.is_some() => Some(match had {
+                "heat map" => "the layer's heat map, which its renderer takes the place of: its points drawn with the style's symbols (the bins kept under the heat map aren't kept)".to_string(),
+                "point clusters" => "the layer's point clusters, which its renderer takes the place of: its points drawn one by one with the style's symbols".to_string(),
+                _ => "the layer's point displacement, which its renderer takes the place of: its points drawn where they are with the style's symbols".to_string(),
+            }),
+            None => None,
+        }
     }
 
-    /// Whether a style's heat map applied to `layer` takes its point clusters away: a heat map
-    /// takes their place, keeping none of their settings ([`Style::apply`]). Asked before
-    /// applying, so it can be said.
-    pub fn heat_replaces_clusters(&self, layer: &crate::Layer) -> bool {
-        let clustered = layer.aggregation.as_ref().is_some_and(|a| a.cluster.is_some());
-        clustered && self.heat.is_some() && layer.geometry_type() == rustgis_data::GeometryType::Point
+    /// Said after applying, `before` being the layer's aggregation then: its own heat map,
+    /// clusters or displacement settings, which the style's of the same kind replaced with
+    /// others.
+    pub fn own_effect_replaced(&self, before: Option<&crate::effects::Aggregation>, layer: &crate::Layer) -> Option<String> {
+        let kind = self.effect_on(layer)?;
+        let after = layer.aggregation.as_ref()?;
+        let before = before?;
+        let changed = match kind {
+            "heat map" => before.heat.is_some() && before.heat != after.heat,
+            "point clusters" => before.heat.is_none() && before.cluster.is_some() && before.cluster != after.cluster,
+            _ => {
+                before.heat.is_none()
+                    && before.cluster.is_none()
+                    && before.displacement.is_some()
+                    && before.displacement != after.displacement
+            }
+        };
+        let verb = if kind == "point clusters" { "replace" } else { "replaces" };
+        changed.then(|| format!("the layer's own {kind} settings, which the style's {kind} {verb}"))
     }
 
     /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
@@ -859,13 +1030,47 @@ impl Style {
         }
     }
 
+    /// For a layer this style's clusters or displacement didn't go on (a raster, tiles, a layer
+    /// that isn't of points, one left out): takes back the notes on how they are drawn.
+    pub fn not_grouped(&self, name: &str, report: &mut Report) {
+        for (kind, loss, t) in &self.grouping_notes {
+            report.forget_coded(name, *kind, *loss, t);
+        }
+    }
+
+    /// Says a style's clusters or displacement that the layer they were applied to can't draw:
+    /// a layer that isn't of points, which draws with the renderer inside them.
+    pub fn check_grouping(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
+        if let Some(what) = self.grouping_renderer().filter(|_| layer.geometry_type() != rustgis_data::GeometryType::Point) {
+            report.skipped(name, format!("its {what} renderer, which groups only points: its features drawn ungrouped"));
+        }
+    }
+
+    /// The QGIS renderer its clusters or displacement came from, by name, if either.
+    pub fn grouping_renderer(&self) -> Option<&'static str> {
+        if self.cluster.is_some() { Some("point cluster") } else { self.displacement.as_ref().map(|_| "point displacement") }
+    }
+
     /// Why this style's raster colouring doesn't fit the raster `r` (it reads a band the file
     /// hasn't), or `None` when it fits or there is none.
     pub fn raster_misfit(&self, r: &crate::raster::RasterLayer) -> Option<String> {
         let st = self.raster.as_ref()?;
-        let count = r.data.as_ref()?.band_count();
+        let count = r.drawing_grid()?.band_count();
         let band = st.renderer.bands().into_iter().find(|b| *b >= count)?;
         Some(format!("its raster colouring, which reads band {} of a raster with {count}", band + 1))
+    }
+}
+
+/// How `layer` draws its points beside its renderer, by the name notes give it: a heat map,
+/// clusters or displacement (as drawn: a heat map before clusters before displacement).
+fn effect_of(layer: &crate::Layer) -> Option<&'static str> {
+    let a = layer.aggregation.as_ref()?;
+    if a.heat.is_some() {
+        Some("heat map")
+    } else if a.cluster.is_some() {
+        Some("point clusters")
+    } else {
+        a.displacement.as_ref().map(|_| "point displacement")
     }
 }
 
@@ -948,7 +1153,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     let doc = parse(text, "a QGIS project")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
-        return Err("not a QGIS project (.qgs): its root element isn't <qgis>".into());
+        return Err("not a QGIS project (.qgs): its root element isn't qgis".into());
     }
     symbol::read_images(root, dir, images, report);
     // The main map canvas: its view, and (before QGIS 3) the project's coordinate system.
@@ -1197,7 +1402,7 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
             }
             let (path, layer, ignored) = (path.clone(), layer.clone(), ignored.clone());
             let (subset, base_too_long) = match subset {
-                Some(q) if q.len() > max => (None, true),
+                Some(q) if q.chars().count() > max => (None, true),
                 q => (q.clone(), false),
             };
             let filter = filter.clone();
@@ -1218,7 +1423,7 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
             }
             // Its own filter likewise; the rest of the filter is kept, noted.
             let filter = match filter {
-                Some(f) if f.len() > max => {
+                Some(f) if f.chars().count() > max => {
                     report.skipped(&l.name, "its filter (from its virtual layer's query), which is too long to read");
                     None
                 }
@@ -1227,7 +1432,7 @@ fn resolve_virtual_layers(layers: &mut [ProjectLayer], report: &mut Report) {
             // What the combined filter holds, each part under its own dialect.
             let mut parts: Vec<(String, expr::Dialect)> = Vec::new();
             let subset = match (subset, filter) {
-                (Some(a), Some(b)) if a.len() + b.len() + 11 > max => {
+                (Some(a), Some(b)) if a.chars().count() + b.chars().count() + 11 > max => {
                     report.skipped(&l.name, "its filter (from its virtual layer's query) with that of the layer it selects from, too long to read together: the latter alone kept");
                     parts.extend(base_parts(&a));
                     Some(a)
@@ -1341,7 +1546,7 @@ pub fn read_style(text: &str, layer: &str, dir: &str, images: &mut ReadImage, re
     let doc = parse(text, "a QGIS layer style")?;
     let root = doc.root_element();
     if !root.has_tag_name("qgis") {
-        return Err("not a QGIS layer style (.qml): its root element isn't <qgis>".into());
+        return Err("not a QGIS layer style (.qml): its root element isn't qgis".into());
     }
     symbol::read_images(root, dir, images, report);
     Ok(read_style_node(root, layer, report))
@@ -1491,7 +1696,7 @@ fn group_notes(tree: &Tree, blended: &[String], effects: &[String], report: &mut
     }
     if !effects.is_empty() {
         let names: Vec<&str> = effects.iter().map(String::as_str).collect();
-        report.skipped("", format!("the draw effects of groups drawn as one ({})", listed(&names)));
+        effects::dropped(report, "", format!("the draw effects of groups drawn as one ({})", listed(&names)));
     }
     if tree.custom_order {
         report.approximated("", "its layer order (set apart from the layer tree): drawn in the layer tree's order");
@@ -1542,7 +1747,14 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
 /// like, not only the plain drawing QGIS's effect stack starts with.
 pub(crate) fn has_effect(node: Node) -> bool {
     let Some(top) = node.children().find(|c| c.has_tag_name("effect")) else { return false };
-    if top.attribute("enabled") != Some("1") {
+    // A stack says whether it is on in its `enabled` attribute; an effect saved on its own, in its
+    // `enabled` setting, as each effect in a stack does.
+    let on = if top.attribute("type") == Some("effectStack") {
+        top.attribute("enabled") == Some("1")
+    } else {
+        prop(&props(top), "enabled").is_none_or(|on| on == "1")
+    };
+    if !on {
         return false;
     }
     top.descendants().filter(|e| e.has_tag_name("effect")).any(|e| {

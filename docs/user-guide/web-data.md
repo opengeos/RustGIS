@@ -76,7 +76,7 @@ at a time; other assets download whole (see [Files on the web](data-formats.md#f
 Sentinel-2 and Landsat publish a file a band, so a card also has two menus (desktop) for what
 several files make. **Bands** offers the colour combinations the item's bands allow (true colour,
 colour infrared, shortwave infrared, false colour urban, agriculture, geology and bathymetric), and
-**Index** the spectral indices (NDVI, NDWI, SAVI, NBR, NDBI and EVI, the formulas of the Indices
+**Index** the spectral indices (NDVI, NDWI, SAVI, NBR, NDBI, EVI, CIgreen and GEMI, the formulas of the Indices
 section). Each reads the part of each band's file that is in view, on a thread of its own with
 progress and Cancel in the Workflows pane, with the catalog's scale and offset applied, and adds one
 layer: three bands drawn as red, green and blue, or one band of index values. A band is found by
@@ -84,8 +84,20 @@ its common name (`red`, `nir`, `swir16`…), from a file of its own before a col
 `visual` or `preview` whose bands carry the same names; bands read on a coarser grid are put on the
 finest one by nearest cell, and a cell with no value in one band is no data in all, which is said.
 Where no cell has a value in every band (the item's data doesn't reach this part of the map), it is
-an error and no layer is added. `stac.addBands` (`"item"`, `"combination"` or `"red"`, `"green"`
-and `"blue"`, `"bbox"`, `"cellSize"`, `"name"`) and `stac.addIndex` (`"item"`, `"index"`, `"bbox"`,
+an error and no layer is added. CIgreen (near infrared and green) and GEMI (near infrared and red) leave a cell
+with green 0 or below, or red 1 or above (or near infrared plus red at -0.5), without a value and say how many; GEMI needs the reflectance
+from 0 to 1 that the scale and offset give.
+
+**Index › Custom formula…** takes a name and your own formula over band names, such as
+`(nir - red) / (nir + red)`: numbers (`1e-4` too), the band names the dialog lists (a common name
+or an asset's key, such as `B8A`), `+ - * /` and brackets, up to 16 bands. It says what is wrong
+as you type (a character it can't use, a bracket left open, a band the item lacks) and adds the
+index as the built-in ones are, drawn red to blue over -1 to 1. A formula added is remembered and
+offered in the Index menu of every item that has its bands; the dialog's **Saved** list loads one,
+and **Delete** forgets it.
+
+`stac.addBands` (`"item"`, `"combination"` or `"red"`, `"green"` and `"blue"`, `"bbox"`,
+`"cellSize"`, `"name"`) and `stac.addIndex` (`"item"`, `"index"` or `"formula"`, `"bbox"`,
 `"cellSize"`, `"name"`) do the same; the web app makes neither yet.
 
 The commands do the same: `stac.collections` (`"url"`), `stac.search` (`"collections"`,
@@ -438,7 +450,9 @@ latest release (or one named with `"release"`). Two ways:
   Some themes' tiles hold their features only when zoomed in (places from zoom 14).
 
 `overture.add` does the same (`"theme"`, `"type"`, `"bbox"` or the view, `"tiles": true` for the
-tiles):
+tiles). Read in place, an address's `address_levels` (its region and town, as JSON text), a road
+segment's and a place's `names.primary` are fields too; `"columns"` names other nested columns to
+read instead (as [`layer.addData`](data-formats.md) takes them), `[]` none:
 
 ```sh
 rustgis-cli run --cmd 'map.zoomToExtent={"extent":[7.40,46.93,7.47,46.97]}' --cmd 'overture.add={"theme":"buildings"}' --cmd 'overture.add={"theme":"transportation"}' --cmd 'share.exportMap={"path":"bern.png"}'
@@ -574,7 +588,8 @@ use the remembered token too; without them, and in the web app, a token lasts fo
 
 In the web app, searching and footprints work, and the pane takes a token too (there is no
 **Remember** box: it is kept until the page closes, never in the page's storage). The browser
-sends it as the desktop does, to the same servers and never with a connection's login, and only
+sends it to the same servers as the desktop (but, unlike the desktop, not again on a redirect to
+another server, and never with a connection's login), and only
 [Harmony](https://harmony.earthdata.nasa.gov/docs) accepts it from web pages: its subsets, such as
 a NISAR GeoTIFF of an area, are read there. Harmony answers such a request with a redirect to the
 file it made, which the browser follows without the token (it drops `Authorization` on a hop to

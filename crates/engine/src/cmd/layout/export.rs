@@ -263,6 +263,12 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     // Every page of a map series (PDF), or just the layout as it is now.
     let pages: Vec<usize> = match (&names, all && pdf) {
         (Some(n), true) => {
+            if n.is_empty() {
+                return Err(
+                    "the map series index layer has no features; add or restore features, or export the current page with allPages: false"
+                        .into(),
+                );
+            }
             if n.len() > 500 {
                 s.warn(format!("The map series has {} pages; the PDF holds the first 500", n.len()));
             }
@@ -451,8 +457,15 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     if !pdf {
         return png.ok_or_else(|| "nothing to draw".to_string());
     }
-    let (bytes, outlined) =
-        crate::cmd::exports::held_to(download, |limit| rustgis_render::pdf::write_with_within(&pages, &saved.name, options, limit))?;
+    // What the writer itself draws otherwise (a hatch too close to draw, filled): said as the
+    // pages' drawing says it.
+    let (written, said) = rustgis_render::shadows_said(|| {
+        crate::cmd::exports::held_to(download, |limit| rustgis_render::pdf::write_with_within(&pages, &saved.name, options, limit))
+    });
+    let (bytes, outlined) = written?;
+    for w in crate::cmd::share::shadow_warnings("The layout", said) {
+        s.say_warning(w);
+    }
     outlined_notice(s, &outlined);
     Ok(bytes)
 }

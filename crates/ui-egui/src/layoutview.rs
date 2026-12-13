@@ -12,6 +12,9 @@ use serde_json::json;
 
 mod actions;
 #[cfg(test)]
+mod anchor_tests;
+mod anchored;
+#[cfg(test)]
 mod drawn_tests;
 mod format;
 mod handles;
@@ -26,9 +29,15 @@ mod snap;
 mod table_tests;
 #[cfg(test)]
 mod tests;
+mod window;
+#[cfg(test)]
+mod window_tests;
+mod worker;
 
 pub(crate) use actions::locked_delete;
 use actions::*;
+use anchored::*;
+pub(crate) use anchored::{nudged, say_no_place};
 pub use format::format;
 #[cfg(test)]
 use format::*;
@@ -36,6 +45,8 @@ use handles::*;
 use interact::*;
 use section::*;
 use snap::*;
+pub(crate) use window::{Window, detached, on_layout, show_window};
+pub(crate) use worker::release;
 
 /// Width of the rulers along the view's top and left edges (points).
 const RULER: f32 = 18.0;
@@ -72,11 +83,11 @@ pub(crate) fn say_frame_shadows(app: &mut RustGisApp, said: &rustgis_engine::ren
 /// Says `notices`, what is said of the pictures a page draws as a grey box (see
 /// [`rustgis_engine::render::layout::pictures_not_drawn`]), each kind once, again only when what
 /// is said of them changes, and forgets it once none is left.
-pub(crate) fn say_pictures(app: &mut RustGisApp, notices: Vec<String>) {
-    let note = Some(notices.join("\n")).filter(|n| !n.is_empty());
+pub(crate) fn say_pictures(app: &mut RustGisApp, notices: Vec<rustgis_engine::data::loss::Note>) {
+    let note = Some(notices.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n")).filter(|n| !n.is_empty());
     if note != app.layout.picture_warning {
         for notice in notices {
-            app.session.warn(notice);
+            app.session.say_warning(notice);
         }
         app.layout.picture_warning = note;
     }
@@ -143,8 +154,9 @@ struct PageWait {
 }
 
 /// How long after a drawing that took `cost` is over the next one for what lands may start: at
-/// least [`FRAMES_REDRAW_S`], and, as it is drawn on the interface's thread (#3253), four times as
-/// long as the drawing held the window.
+/// least [`FRAMES_REDRAW_S`], and four times `cost` (#3253). `cost` is the time from the drawing's
+/// start to its landing: the drawing itself where it is on the interface's thread, which it held
+/// that long, and on the page's thread that plus the wait for the frame that takes the result.
 fn redraw_pause(cost: std::time::Duration) -> f64 {
     FRAMES_REDRAW_S.max(4.0 * cost.as_secs_f64())
 }
@@ -159,6 +171,10 @@ fn redraw_due(w: PageWait, landed: (u64, u64), now: f64, legends_pending: impl F
 
 #[derive(Default)]
 pub struct LayoutView {
+    /// Whether the open layout is in a window of its own, and where that window is.
+    pub(crate) window: crate::detach::Detached,
+    /// The layout its window showed last frame: another one opened brings the window forward.
+    window_showing: Option<usize>,
     texture: Option<egui::TextureHandle>,
     /// The layout ([`Layout::instance_id`]) `texture` and `key` are of.
     pictured: u64,
@@ -219,6 +235,8 @@ pub struct LayoutView {
     /// The layout shown, shared between frames until the project changes (layouts can hold
     /// megabytes of pictures, too much to copy every frame), keyed by layout and revision.
     shown: Option<(usize, u64, std::sync::Arc<Layout>)>,
+    /// The same layout with its anchored elements where the page draws them (#3925), by the same key.
+    placed: Option<(usize, u64, std::sync::Arc<Layout>)>,
     /// The map series page count and the current page's name, by the same key.
     series: Option<(usize, u64, usize, String)>,
     /// Dragged elements don't snap (they do by default; Alt places freely for one drag).
@@ -243,6 +261,7 @@ pub struct LayoutView {
     /// layout, element and time (seconds), for [`LayoutView::nudge_key`].
     nudges: u64,
     nudged: Option<(u64, u32, f64)>,
+    worker: worker::Worker,
 }
 
 /// How far (mm) an arrow key nudges the selected layout element, and with Shift.
@@ -285,6 +304,8 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.views.clear();
         // The pictures decoded for the project that is gone aren't kept for this one.
         rustgis_engine::render::forget_decoded_pictures();
+        app.layout.worker.forget();
+        app.layout.worker.said_failures.clear();
     }
     app.layout.project = Some(opened);
     // A page view stays with its layout: one removed or renamed leaves none for a new layout
@@ -349,10 +370,16 @@ fn pan_preview(app: &mut RustGisApp, ctx: &egui::Context, layout: &Layout, id: u
 const FRAME_ZOOM_SETTLE: f64 = 0.35;
 
 impl LayoutView {
+    /// Low memory: lets go what the page's thread keeps of the maps ([`RustGisApp::release_memory`]).
+    pub fn release_memory(&mut self) {
+        self.worker.release_memory();
+    }
+
     /// Draws the page again on the next frame, though the project hasn't changed (the installed
     /// fonts a text names have just been indexed).
     pub fn redraw(&mut self) {
         self.key = None;
+        self.worker.draw_again();
     }
 
     /// Makes `zoom` and `pan` those of the layout named `name`: each layout keeps its own view of
@@ -371,6 +398,10 @@ impl LayoutView {
             self.views.insert(old, (self.zoom, self.pan));
         }
         (self.zoom, self.pan) = self.views.remove(name).unwrap_or_default();
+    }
+
+    pub(crate) fn page_drawing(&self) -> bool {
+        self.worker.drawing()
     }
 
     /// Stops drawing a polygon or lasso frame, or navigating map frames (Esc).
@@ -445,7 +476,7 @@ fn say_texts(
 fn page_failed(
     app: &mut RustGisApp,
     ctx: &egui::Context,
-    name: &str,
+    layout: (u64, &str),
     key: PageKey,
     landed: (u64, u64),
     cost: std::time::Duration,
@@ -462,10 +493,24 @@ fn page_failed(
         return;
     }
     app.layout.page_wait = Some(wait);
-    if app.layout.page_error.as_ref() != Some(&failed.error) {
-        let said = crate::i18n::fmt("Layout '{layout}' couldn't be drawn: {error}", &[("layout", name), ("error", &failed.error)]);
-        app.session.notify(said, true);
-        app.layout.page_error = Some(failed.error);
+    worker::say_not_drawn(app, layout, &failed.error);
+    app.layout.page_error = Some(failed.error);
+}
+
+/// `error` without the reference of the incident it names: a bug that happens again is the same
+/// failure, said once, though each time is another incident.
+fn without_incident(error: &str) -> String {
+    match error.find("(incident ").and_then(|from| error[from..].find(')').map(|len| (from, from + len + 1))) {
+        Some((from, to)) => format!("{}{}", &error[..from], &error[to..]),
+        None => error.to_string(),
+    }
+}
+
+fn set_texture(app: &mut RustGisApp, ctx: &egui::Context, pm: &rustgis_engine::render::Pixmap) {
+    let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+    match &mut app.layout.texture {
+        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+        None => app.layout.texture = Some(ctx.load_texture("layout", img, egui::TextureOptions::LINEAR)),
     }
 }
 
@@ -480,14 +525,12 @@ fn show_page(
     started: web_time::Instant,
     drawn: rustgis_engine::cmd::layout::ViewPage,
 ) {
-    let pm = &drawn.pixmap;
-    let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
-    match &mut app.layout.texture {
-        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-        None => app.layout.texture = Some(ctx.load_texture("layout", img, egui::TextureOptions::LINEAR)),
-    }
+    set_texture(app, ctx, &drawn.pixmap);
     app.layout.key = Some(key);
     app.layout.page_error = None;
+    if let Some(layout) = app.session.project.layouts.get(li) {
+        app.layout.worker.said_failures.remove(&layout.instance_id());
+    }
     say_frame_shadows(app, &drawn.shadows);
     say_texts(app, ctx, li, drawn.text_losses, drawn.text_note);
     if drawn.section_note != app.layout.section_warning {
@@ -531,12 +574,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.layout.selected = None;
     }
     // Selecting an element shows its properties in the Format pane (#516). The pane is drawn
-    // before the page, so it shows them from the next frame.
+    // before the page, so it shows them from the next frame. In the layout's window the pane is
+    // always there, beside the sheet: the main window's right pane stays as it is.
     let selected = app.layout.selected.map(|id| (layout.instance_id(), id));
     if selected != app.layout.formatted {
         app.layout.formatted = selected;
         if selected.is_some() {
-            app.ui.open_right(crate::RightPane::Format);
+            if !window::detached(app) {
+                app.ui.open_right(crate::RightPane::Format);
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -548,7 +594,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 0.0, if t.dark { Color32::from_gray(38) } else { Color32::from_rgb(0xD9, 0xDD, 0xE3) });
     let (page, s) = page_rect(&app.layout, area, &layout);
-    interact(app, ui, &resp, &layout, li, page, s);
+    // Where the page draws an anchored element, not the box stored, is where it is hit and moved.
+    let Some(placed) = placed_layout(app, li) else { return };
+    interact(app, ui, &resp, &placed, li, page, s);
     // The right-click menu of the selected element: a right-click on empty page cleared the
     // selection, so none opens there, nor while a drawing tool is picked. Before the page is
     // drawn, as its rows change the layout.
@@ -560,6 +608,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // The properties, a drag or the menu may have just changed the layout: draw the page as it is
     // now, or the texture would be keyed to the new revision but show the old layout (#325).
     let Some(layout) = shown_layout(app, li) else { return };
+    let Some(placed) = placed_layout(app, li) else { return };
     let (page, s) = page_rect(&app.layout, area, &layout);
     // The picture stays when a page can't be drawn, so it goes with its layout, whatever its name:
     // never another's, nor another project's. So does why it couldn't be, as last said.
@@ -568,6 +617,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.layout.texture = None;
         app.layout.key = None;
         app.layout.page_error = None;
+        app.layout.page_wait = None;
     }
 
     // Render the page at screen resolution when it changes.
@@ -601,13 +651,21 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.layout.page_wait = None;
         app.layout.page_error = None;
         app.layout.text_losses = None;
-    } else if (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
+    }
+    worker::land(app, ui.ctx(), blocked.is_none().then(|| layout.instance_id()));
+    worker::stop_stale(app, blocked.is_none().then(|| (layout.instance_id(), key)));
+    // One drawing at a time; and under a drag, with a picture to show, none starts on the thread.
+    let drawing = app.layout.worker.drawing() || (app.reads_off_frame && busy && app.layout.texture.is_some());
+    if blocked.is_none() && !drawing && (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
         let info = page_info(app, li);
         let pictures = app.layout.pictures_checked != Some((li, key.0));
-        let started = web_time::Instant::now();
-        match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
-            Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
-            Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), failed),
+        // The thread wakes the interface when it is done; without one it is drawn here.
+        if !worker::start(app, ui.ctx(), &layout, key, dpi, &info, pictures) {
+            let started = web_time::Instant::now();
+            match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
+                Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
+                Err(failed) => page_failed(app, ui.ctx(), (layout.instance_id(), &layout.name), key, landed, started.elapsed(), failed),
+            }
         }
     }
     // A page that failed waits too: nothing else may wake the interface when something lands.
@@ -695,7 +753,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     }
     // The dragged element's outline where it will land, and the lines it snapped to.
     if let Some(p) = pointer
-        && let Some((dragged, r, sx, sy)) = drag_landing(&app.layout, ui, &layout, s, to_mm(page, s, p))
+        && let Some((dragged, r, sx, sy)) = drag_landing(&app.layout, ui, &placed, s, to_mm(page, s, p))
     {
         if let Some(x) = sx {
             vline(to_screen(page, s, (x, 0.0)).x, SNAP_COLOR);
@@ -704,10 +762,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             hline(to_screen(page, s, (0.0, y)).y, SNAP_COLOR);
         }
         // Turned as the element being dragged is.
-        let rot = layout.element(dragged).map_or(0.0, |e| e.rotation());
+        let rot = placed.element(dragged).map_or(0.0, |e| e.rotation());
         painter.add(egui::Shape::closed_line(turned_corners(page, s, r, rot).to_vec(), Stroke::new(1.5, accent)));
     }
-    if let Some(e) = app.layout.selected.and_then(|id| layout.element(id)) {
+    if let Some(e) = app.layout.selected.and_then(|id| placed.element(id)) {
         let r = Rect::from_min_max(to_screen(page, s, (e.x, e.y)), to_screen(page, s, (e.x + e.w, e.y + e.h)));
         // A turned text's box turned with it.
         let [lt, rt, rb, lb] = turned_corners(page, s, (e.x, e.y, e.w, e.h), e.rotation());
@@ -715,7 +773,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         // The handle under the pointer, or being dragged, is filled.
         let active = match app.layout.drag {
             Some(Drag::Resize(id, h, _)) if id == e.id => Some(h),
-            None => pointer.and_then(|p| handle_at(app, &layout, page, s, p)).map(|(_, h)| h),
+            None => pointer.and_then(|p| handle_at(app, &placed, page, s, p)).map(|(_, h)| h),
             _ => None,
         };
         if e.locked {
@@ -729,9 +787,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             }
             // A line's rotation handle: a round knob on a stem above it, filled while it's under
             // the pointer or turning.
-            if let Some((_, knob, _)) = rotate_handle(app, &layout, page, s) {
+            if let Some((_, knob, _)) = rotate_handle(app, &placed, page, s) {
                 let on = matches!(app.layout.drag, Some(Drag::Rotate(..)))
-                    || (app.layout.drag.is_none() && pointer.is_some_and(|p| rotate_at(app, &layout, page, s, p).is_some()));
+                    || (app.layout.drag.is_none() && pointer.is_some_and(|p| rotate_at(app, &placed, page, s, p).is_some()));
                 painter.line_segment([pos2(r.center().x, r.top()), knob], Stroke::new(1.2, accent));
                 painter.circle(knob, HANDLE * 0.6, if on { accent } else { Color32::WHITE }, Stroke::new(1.5, accent));
             }
@@ -779,7 +837,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     };
     // The page is short of something still on its way (`page_wait`): a busy mark in the view's
     // corner, so it doesn't pass for the whole page.
-    if app.layout.page_wait.is_some() && app.layout.page_error.is_none() {
+    if (app.layout.page_wait.is_some() && app.layout.page_error.is_none()) || app.layout.worker.drawing() {
         busy_mark(ui, area.right_top() + vec2(-20.0, inset + 20.0));
     }
     // Status: page size, zoom and hint.
@@ -847,7 +905,7 @@ pub fn page_info(app: &mut RustGisApp, li: usize) -> rustgis_engine::render::lay
 /// A text kept after a refusal is dropped with its field. A legend's label box goes only with its
 /// legend, as its row can be closed or filtered out while the legend stays shown, and its text is
 /// kept while the legend's is still the one it was typed over, so an accepted one isn't (#3436).
-/// Runs once a frame, after the panes and the view.
+/// Runs once a frame, after the panes, the view and the layout's window.
 pub(crate) fn save_drafts(app: &mut RustGisApp) {
     follow_project(app);
     let shown = app.layout.drawn.take();
@@ -895,6 +953,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
     use format::Field;
     for key in keys {
         let (l, id, field) = &key;
+        let place = format::grid_place(field);
         let current = app.session.project.layouts.get(*l).and_then(|x| x.element(*id)).and_then(|e| match (field, &e.kind) {
             (Field::Own("name"), _) => Some(e.name.clone()),
             (Field::Own("text"), ElementKind::Text { text, .. }) => Some(text.clone()),
@@ -903,7 +962,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             (Field::Own("title"), ElementKind::Chart { title, .. }) => title.clone(),
             (Field::Own("unitLabel"), ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             (Field::Label { layer, class }, kind @ ElementKind::Legend { .. }) => Some(format::legend_text(kind, layer, class.as_deref())),
-            (Field::Own("crs"), ElementKind::MapFrame { grid: Some(g), .. }) => Some(g.crs.clone().unwrap_or_default()),
+            (_, kind) if place.is_some() => place.and_then(|n| kind.grid_list().nth(n)).map(|g| g.crs.clone().unwrap_or_default()),
             (field, ElementKind::MapFrame { sections, .. }) => {
                 format::section_place(field).and_then(|i| sections.get(i)).map(|s| s.name.clone())
             }
@@ -914,7 +973,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
         let Some(current) = current else { continue };
         let Some(text) = app.layout.typing.remove(&key) else { continue };
         // The CRS box sends its text trimmed, so an untouched box sends nothing.
-        let text = if matches!(field, Field::Own("crs")) { text.trim().to_string() } else { text };
+        let text = if place.is_some() { text.trim().to_string() } else { text };
         if let Some(text) = format::send(app, &key, &current, text) {
             let mut p = format::field_change(&key.2, &current, text);
             p["layout"] = json!(key.0);
@@ -924,8 +983,9 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
     }
 }
 
-/// Saves the text being typed, the field the Format pane shows included, for a command that
-/// draws the page before the pane runs this frame (the ribbon is drawn first). A chart's
+/// Saves the text being typed, the field the Format pane shows included: for a command that
+/// draws the page before the pane runs this frame (the ribbon is drawn first), and as the layout's
+/// window moves or its system window loses the keys (`window::Window`). A chart's
 /// automatic title has no value in [`save_typed`] and stays being typed.
 pub(crate) fn commit_drafts(app: &mut RustGisApp) {
     follow_project(app);

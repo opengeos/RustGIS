@@ -84,8 +84,44 @@ pub(in crate::cmd::layout) fn series_page_inputs(input: &crate::cmd::InputContex
 }
 /// Collects only the selectors the requested surround validates, including chart field precedence.
 pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
-    let s = input;
     let kind = ps(p, "kind").ok_or("kind is required")?;
+    let mut inputs = element_reads(input, p, kind)?;
+    let unlisted = kind == "profile"
+        || (kind == "legend" && {
+            let layout = input.project.layouts.get(index(input, p)?).ok_or("no layout")?;
+            legend_may_read_source(input, layout, frame_of(layout, p)?)
+        });
+    if !unlisted {
+        bind_picture_file(&mut inputs, p, Some(kind).filter(|k| matches!(*k, "picture" | "northArrow")))?;
+    }
+    Ok(inputs)
+}
+
+/// Binds the exact path of a picture's image or a north arrow's SVG, or an empty list for an element that reads no files.
+/// `kind` is the element's, when it takes a file: a north arrow's refusals say SVG, a picture's say image.
+fn bind_picture_file(inputs: &mut crate::cmd::Inputs, p: &Value, kind: Option<&str>) -> Result<(), String> {
+    let path = match kind {
+        Some("northArrow") => picture::north_path_param(p)?.map(std::path::PathBuf::from),
+        Some(_) => picture::picture_path_param(p)?.map(std::path::PathBuf::from),
+        None => None,
+    };
+    inputs.file_given = path.clone();
+    inputs.file_places = Some(path.into_iter().collect());
+    Ok(())
+}
+
+/// Measuring legend fit can read whole streamed layers. Leave those reads unlisted until their
+/// files can be bound. A missing frame map also leaves the files unknown.
+fn legend_may_read_source(input: &crate::cmd::InputContext<'_>, layout: &Layout, frame: u32) -> bool {
+    frame_map(input, layout, frame).ok().is_none_or(|map| {
+        map.layers
+            .iter()
+            .any(|layer| layer.source.as_ref().is_some_and(|source| source.chunk_source().is_some() || source.count_source().is_some()))
+    })
+}
+
+fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) -> Result<crate::cmd::Inputs, String> {
+    let s = input;
     // A profile reads the raster it draws (#2863 part 2).
     if kind == "profile" {
         let layout = s.project.layouts.get(index(input, p)?).ok_or("no layout")?;
@@ -113,6 +149,7 @@ pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_
         && legend_column_breaks(input, layout, frame, p)?.is_none()
         && legend_labels(input, layout, frame, p)?.is_none()
         && legend_class_labels(input, layout, frame, p)?.is_none()
+        && legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?.is_none()
     {
         let mut inputs = object_inputs(input, p)?;
         inputs.state["frame"] = json!(frame);
@@ -130,7 +167,9 @@ pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_
     } else {
         let (names, labels) = (legend_exclude(input, layout, frame, p)?, legend_labels(input, layout, frame, p)?);
         let (order, breaks) = (legend_layer_order(input, layout, frame, p)?, legend_column_breaks(input, layout, frame, p)?);
-        legend_inputs(&mut inputs, map, names, [order, breaks], labels, legend_class_labels(input, layout, frame, p)?);
+        let classes =
+            (legend_class_labels(input, layout, frame, p)?, legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?);
+        legend_inputs(&mut inputs, map, names, [order, breaks], labels, classes);
     }
     inputs.maps.push(map.instance_id());
     inputs.state = json!({"layout":index(input,p)?,"frame":frame,"selectors":inputs.state});
@@ -243,14 +282,39 @@ pub(in crate::cmd::layout) fn added_frame_map<'a>(
 /// Records the map whose current view initializes the new frame.
 pub(in crate::cmd::layout) fn add_frame_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let mut inputs = object_inputs(input, p)?;
-    inputs.maps.push(added_frame_map(input, p)?.instance_id());
+    let map = added_frame_map(input, p)?;
+    inputs.maps.push(map.instance_id());
+    // The polygon layer that shapes it (#3457), which its notices read.
+    if let Ok(rustgis_map::layout::FrameShape::Layer { layer, .. }) = super::frame::frame_shape(p) {
+        inputs.extend(crate::cmd::Inputs::named(map, [layer.as_str()])?);
+    }
     Ok(inputs)
 }
 /// Records only stored references actually validated by this element update.
 pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
+    let mut inputs = update_reads(input, p)?;
+    let layout = input.project.layouts.get(index(input, p)?).ok_or("no layout")?;
+    let kind = layout.element(element_id(input, p)?).map(|e| &e.kind);
+    let unlisted = match kind {
+        Some(ElementKind::Profile(_)) => true,
+        Some(ElementKind::Legend { frame, .. }) => legend_may_read_source(input, layout, *frame),
+        _ => false,
+    };
+    if !unlisted {
+        let file = match kind {
+            Some(ElementKind::Picture { .. }) => Some("picture"),
+            Some(ElementKind::NorthArrow { .. }) => Some("northArrow"),
+            _ => None,
+        };
+        bind_picture_file(&mut inputs, p, file)?;
+    }
+    Ok(inputs)
+}
+
+fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let s = input;
     let li = index(input, p)?;
-    let id = element_id(p)?;
+    let id = element_id(input, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
     if let Some((name, _)) = checked_update(input, p, li, id)? {
@@ -259,6 +323,13 @@ pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>
             _ => return Ok(inputs),
         };
         inputs.extend(crate::cmd::Inputs::named(frame_map(input, l, frame)?, [name.as_str()])?);
+    }
+    // A map frame's new shape from a layer's polygons (#3457), in its new map or its own.
+    if let Some(ElementKind::MapFrame { .. }) = l.element(id).map(|e| &e.kind)
+        && let Ok(rustgis_map::layout::FrameShape::Layer { layer, .. }) = super::frame::frame_shape(p)
+    {
+        let map = if ps(p, "map").is_some() { added_frame_map(input, p)? } else { frame_map(input, l, id)? };
+        inputs.extend(crate::cmd::Inputs::named(map, [layer.as_str()])?);
     }
     match l.element(id).map(|e| &e.kind) {
         Some(ElementKind::MapFrame { .. }) if ps(p, "map").is_some() => inputs.maps.push(added_frame_map(input, p)?.instance_id()),
@@ -274,11 +345,11 @@ pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>
             let name = added_profile_layer(map, p)?;
             inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
         }
-        Some(ElementKind::Legend { frame, .. }) => {
+        Some(ElementKind::Legend { frame, hidden_classes, .. }) => {
             let (names, labels) = (legend_exclude(input, l, *frame, p)?, legend_labels(input, l, *frame, p)?);
-            let classes = legend_class_labels(input, l, *frame, p)?;
+            let classes = (legend_class_labels(input, l, *frame, p)?, legend_hidden_classes(input, (l, *frame), hidden_classes, p)?);
             let lists = [legend_layer_order(input, l, *frame, p)?, legend_column_breaks(input, l, *frame, p)?];
-            if names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classes.is_some() {
+            if names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classes.0.is_some() || classes.1.is_some() {
                 legend_inputs(&mut inputs, frame_map(input, l, *frame)?, names, lists, labels, classes);
             }
         }
@@ -288,7 +359,7 @@ pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>
     Ok(inputs)
 }
 
-/// The layers a legend's `exclude`, `layerOrder`, `columnBreaks`, `labels` and `classLabels` name,
+/// The layers a legend's `exclude`, `layerOrder`, `columnBreaks`, `labels`, `classLabels` and `hiddenClasses` name,
 /// as inputs: every layer of a name, in any case, as the legend applies its lists, each once. Tile
 /// layers' names are stored selector text, not invented layer/table identities.
 pub(in crate::cmd::layout) fn legend_inputs(
@@ -297,7 +368,7 @@ pub(in crate::cmd::layout) fn legend_inputs(
     names: Option<Vec<String>>,
     [order, breaks]: [Option<Vec<String>>; 2],
     labels: Option<Vec<(String, Option<String>)>>,
-    classes: Option<GivenClassLabels>,
+    (classes, hidden): (Option<GivenClassLabels>, Option<GivenHiddenClasses>),
 ) {
     let named = names
         .iter()
@@ -305,11 +376,12 @@ pub(in crate::cmd::layout) fn legend_inputs(
         .chain(order.iter().flatten())
         .chain(breaks.iter().flatten())
         .chain(labels.iter().flatten().map(|(n, _)| n))
-        .chain(classes.iter().flatten().map(|(n, _)| n));
+        .chain(classes.iter().flatten().map(|(n, _)| n))
+        .chain(hidden.iter().flatten().map(|(n, _)| n));
     // Walking the map's layers, not the names, binds a layer two lists name once.
     let reached = map.layers.iter().filter(|l| named.clone().any(|n| l.name.eq_ignore_ascii_case(n)));
     inputs.layers.extend(reached.map(|l| (map.instance_id(), l.id)));
-    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes});
+    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes, "hiddenClasses": hidden});
 }
 
 /// Reference-only operations bind the actual chosen layout, without reading its stored maps.
@@ -319,6 +391,10 @@ pub(in crate::cmd::layout) fn object_inputs(input: &crate::cmd::InputContext<'_>
     let layout = s.project.layouts.get(i).ok_or("no layout")?;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
     inputs.state = json!({"layout":i,"name":layout.name});
+    // A name is approved as the element that has it then.
+    if p.get("element").is_some_and(Value::is_string) {
+        inputs.state["element"] = json!(element_id(input, p).ok());
+    }
     Ok(inputs)
 }
 /// Browser name-based actions use their existing name-to-layout parameter projection.
@@ -344,8 +420,8 @@ pub(in crate::cmd::layout) fn element_selectors(kind: &ElementKind) -> Option<Va
         ElementKind::Chart { frame, layer, field, label, group, stack, .. } => {
             json!({"frame":frame,"layer":layer,"field":field,"label":label,"group":group,"stack":stack})
         }
-        ElementKind::Legend { frame, exclude, layer_order, column_breaks, labels, class_labels, .. } => {
-            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels})
+        ElementKind::Legend { frame, exclude, layer_order, column_breaks, labels, class_labels, hidden_classes, .. } => {
+            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels,"hiddenClasses":hidden_classes})
         }
         ElementKind::Colorbar { frame, layer, .. } => json!({"frame":frame,"layer":layer}),
         ElementKind::Profile(p) => json!({"frame":p.frame,"layer":p.layer,"section":p.section}),

@@ -23,6 +23,8 @@ mod logins;
 mod token;
 #[cfg(not(target_arch = "wasm32"))]
 use logins::request_password;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use logins::{OpeningDatabase, came_back, given_back, notice_landed};
 pub(crate) use logins::{clear_active, resolve_keys, resolve_project, restore_active};
 #[path = "connection_use.rs"]
 mod connection_use;
@@ -165,13 +167,26 @@ pub(crate) fn waiting(s: &Session) -> Vec<(Connection, usize)> {
 
 /// Says, once per connection, which layers wait for its login (a project just opened).
 pub(crate) fn note_waiting(s: &mut Session) {
-    for (c, n) in waiting(s) {
+    note_waiting_for(s, None);
+}
+
+/// [`note_waiting`] for the database `only` names (its layers opened off the frame have landed),
+/// or for all.
+fn note_waiting_for(s: &mut Session, only: Option<&(&'static str, String)>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let named =
+        |database: &str| only.is_none_or(|key| crate::connections::database_key(&crate::sources::redact(database)).as_ref() == Some(key));
+    #[cfg(target_arch = "wasm32")]
+    let named = |_: &str| only.is_none();
+    for (c, n) in waiting(s).into_iter().filter(|(c, _)| named(&c.address)) {
         s.notify(format!("{n} layer(s) read the database of the connection '{}' and need its password: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In…", c.name), false);
     }
     let mut ambiguous = BTreeMap::<Vec<String>, usize>::new();
     for l in s.project.maps.iter().flat_map(|m| &m.layers) {
         let Some(src) = l.source.as_ref().filter(|src| src.login) else { continue };
-        let Some((kind, database)) = crate::connections::layer_database(src) else { continue };
+        let Some((kind, database)) = crate::connections::layer_database(src).filter(|(_, database)| named(database)) else {
+            continue;
+        };
         let candidates = s.connections.matching_database(kind, database);
         if candidates.len() > 1 {
             let labels = candidates.iter().map(|c| format!("{} ({})", c.name, c.id)).collect();
@@ -215,9 +230,22 @@ fn list(s: &mut Session, p: &Value) -> CmdResult {
         }).collect::<Vec<_>>() }))
 }
 
+/// Decodes percent-encoded tile placeholders (`%7Bz%7D` → `{z}`) for an `xyz` connection (or a
+/// `service` connection whose decoded address is an XYZ template). Other connection kinds stay
+/// untouched.
+fn decode_xyz_address(kind: &str, address: &str) -> Option<crate::render::rustgis_tiles::template::DecodedTemplate> {
+    if !matches!(kind, "xyz" | "service") {
+        return None;
+    }
+    let decoded = crate::render::rustgis_tiles::template::decode_placeholders(address.trim())?;
+    (kind == "xyz" || tile_test::is_template(&decoded.url)).then_some(decoded)
+}
+
 fn new(s: &mut Session, p: &Value) -> CmdResult {
     let kind = ps(p, "kind").ok_or_else(|| format!("kind is required ({})", KINDS.join(", ")))?.trim();
-    let address = ps(p, "address").unwrap_or("");
+    let raw_address = ps(p, "address").unwrap_or("");
+    let decoded = decode_xyz_address(kind, raw_address);
+    let address = decoded.as_ref().map_or(raw_address, |d| d.url.as_str());
     let mut c = Connection {
         kind: crate::connections::saved_kind(kind, address.trim()).into(),
         address: address.into(),
@@ -234,6 +262,9 @@ fn new(s: &mut Session, p: &Value) -> CmdResult {
     for said in s.connections.redaction_notices_since(redactions) {
         s.warn(said);
     }
+    if let Some(d) = &decoded {
+        s.notify(d.notice(&c.name), false);
+    }
     // A copy running a command of its session's (#2476) only records the connection: resolving
     // logins would set the process's database passwords from its own, empty, logins. Its session
     // makes the connection again when the command lands, and resolves them then.
@@ -241,7 +272,7 @@ fn new(s: &mut Session, p: &Value) -> CmdResult {
         resolve_keys(s, &address_keys(&c.address));
         resolve_origins(s, &[&c]);
     }
-    Ok(shown_stripped(s, &c, stripped, ps(p, "address").unwrap_or(""), key_hint.as_deref()))
+    Ok(shown_stripped(s, &c, stripped, address, key_hint.as_deref()))
 }
 
 /// What an ArcGIS Pro `.sde` connection file says: where to connect and as whom, never the
@@ -350,6 +381,11 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             *field = value.as_str().ok_or_else(|| format!("{key} is text"))?.into();
         }
     }
+    let decoded = if p.get("address").is_some() && c.kind == "xyz" { decode_xyz_address(&c.kind, &c.address) } else { None };
+    if let Some(d) = &decoded {
+        c.address = d.url.clone();
+    }
+    let given_address = decoded.as_ref().map_or_else(|| ps(p, "address").unwrap_or(""), |d| d.url.as_str());
     if let Some(v) = p.get("options") {
         c.options = options(v)?;
     }
@@ -410,7 +446,10 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             s3::disconnect(&c.name);
         }
     }
-    Ok(shown_stripped(s, &c, stripped, ps(p, "address").unwrap_or(""), key_hint.as_deref()))
+    if let Some(d) = &decoded {
+        s.notify(d.notice(&c.name), false);
+    }
+    Ok(shown_stripped(s, &c, stripped, given_address, key_hint.as_deref()))
 }
 
 fn duplicate(s: &mut Session, p: &Value) -> CmdResult {
@@ -629,8 +668,11 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
     let mut first_error = None;
     for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         let Some(src) = layer.source.as_mut().filter(|src| match mode {
-            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open(),
-            ReopenMode::Login { all_unopened } => src.login || src.reconnect_required() || all_unopened && !src.is_open(),
+            // One still opening off the frame isn't counted: it says how it opened as it lands.
+            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open() && !src.is_pending(),
+            ReopenMode::Login { all_unopened } => {
+                !src.is_pending() && (src.login || src.reconnect_required() || all_unopened && !src.is_open())
+            }
         }) else {
             continue;
         };
@@ -659,6 +701,23 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
             }
         }
     }
+    reopened(s, c, saved, session, &key, result, first_error)
+}
+
+/// Says how a connection's layers reopened and asks again for a password the server refused:
+/// after [`reopen`], or once the layers a window opened off the frame have all landed
+/// ([`logins::notice_landed`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn reopened(
+    s: &mut Session,
+    c: &Connection,
+    saved: bool,
+    session: bool,
+    key: &(&'static str, String),
+    result: Reopened,
+    first_error: Option<String>,
+) -> Reopened {
+    let key = key.clone();
     if result.refused {
         use crate::connections::{LoginReason, LoginRequest};
         if saved {
@@ -1206,9 +1265,13 @@ fn tested(s: &Session, p: &Value) -> Result<Connection, String> {
         }
         return Ok(c.clone());
     }
+    let kind = ps(p, "kind").ok_or_else(|| format!("id, or kind and address, is required ({})", KINDS.join(", ")))?.trim();
+    let raw_address = ps(p, "address").unwrap_or("");
+    let decoded = decode_xyz_address(kind, raw_address);
+    let address = decoded.as_ref().map_or(raw_address, |d| d.url.as_str());
     let mut c = Connection {
-        kind: ps(p, "kind").ok_or_else(|| format!("id, or kind and address, is required ({})", KINDS.join(", ")))?.trim().into(),
-        address: ps(p, "address").unwrap_or("").into(),
+        kind: kind.into(),
+        address: address.into(),
         name: ps(p, "name").unwrap_or("").into(),
         group: ps(p, "group").unwrap_or("").into(),
         options: p.get("options").map(options).transpose()?.unwrap_or_default(),

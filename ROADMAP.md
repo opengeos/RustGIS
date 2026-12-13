@@ -69,8 +69,8 @@ The shared pieces the everyday workflow stands on.
 ### Correct results
 A result is right, or RustGIS says what it lost or assumed
 ([AGENTS.md](AGENTS.md#never-silent)).
-- Known silent losses still to cover: DXF unreadable extrusion Z (group 230); XLSB cached formula errors (`BrtFmlaError`) and
-  rich inline strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
+- Known silent losses still to cover: DXF unreadable extrusion Z (group 230) on entities other than circles and arcs;
+  XLSB cached formula errors (`BrtFmlaError`) and rich inline strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
 - Lossy sample files in `never_silent_reading.rs` for the readers it doesn't cover yet:
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
@@ -211,8 +211,7 @@ And alongside it:
 - A legend and colour bar on the map (layouts have both).
 - Extend QGIS QML style import beyond the supported renderers
   ([#882](https://github.com/opengeos/RustGIS/issues/882)); add SLD styles.
-- A histogram for raster stretches; editable raster class labels (labels from a colour table or
-  `.aux.xml` attribute table are read; [#889](https://github.com/opengeos/RustGIS/issues/889)).
+- A histogram for raster stretches.
 - What [#1042](https://github.com/opengeos/RustGIS/issues/1042) leaves open of UTM and MGRS
   grids: MGRS square labels in layout frames north of 84° N or south of 80° S, where MGRS uses UPS
   (measured and UTM zone graticules, MGRS labels elsewhere and UPS readouts are done) _(open)_;

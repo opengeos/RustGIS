@@ -29,9 +29,9 @@ pub struct Style {
     pub width: Option<f32>,
     /// The polygon fill; `None` when the style says not to fill.
     pub fill: Option<[u8; 4]>,
-    /// Whether polygons are filled (`<fill>0</fill>` turns it off).
+    /// Whether polygons are filled (`<fill>0</fill>` or `<fill>false</fill>` turns it off).
     pub filled: bool,
-    /// Whether polygons are outlined (`<outline>0</outline>` turns it off).
+    /// Whether polygons are outlined (`<outline>0</outline>` or `<outline>false</outline>` turns it off).
     pub outlined: bool,
     /// The point icon's colour tint.
     pub icon: Option<[u8; 4]>,
@@ -303,8 +303,10 @@ fn style_of(n: &Node) -> Style {
     }
     if let Some(p) = child(n, "PolyStyle") {
         s.fill = child_text(&p, "color").and_then(|c| color(&c));
-        s.filled = child_text(&p, "fill").is_none_or(|f| f != "0");
-        s.outlined = child_text(&p, "outline").is_none_or(|f| f != "0");
+        // `xsd:boolean`s, which a file may write `0` or `false`.
+        let off = |f: String| matches!(f.as_str(), "0" | "false");
+        s.filled = !child_text(&p, "fill").is_some_and(off);
+        s.outlined = !child_text(&p, "outline").is_some_and(off);
     }
     if let Some(i) = child(n, "IconStyle") {
         s.icon = child_text(&i, "color").and_then(|c| color(&c));
@@ -776,6 +778,8 @@ impl Reader {
             fields.iter().cloned().chain(self.keys.iter().map(|k| Field::new(k.clone(), FieldType::Text))).collect();
         let mut keys: Vec<(String, String)> = Vec::new();
         let mut renamed: Vec<(String, String)> = Vec::new();
+        // A fixed column can stand in for only one source field, even when two have equal values.
+        let mut represented = vec![false; fixed_fields];
         for k in &self.keys {
             let Some(i) = fields.iter().position(|f| f.name.eq_ignore_ascii_case(k)) else {
                 keys.push((k.clone(), k.clone()));
@@ -795,7 +799,12 @@ impl Reader {
                     None => i != 4 && v.is_empty(),
                 })
             };
-            if (i != 1 || k == "description") && self.rows.iter().all(repeats) {
+            if (i != 1 || k == "description")
+                && self.rows.iter().all(repeats)
+                && let Some(slot) = represented.get_mut(i)
+                && !*slot
+            {
+                *slot = true;
                 continue;
             }
             let column = crate::io::free_column_name(&taken, k);
@@ -1340,6 +1349,22 @@ mod tests {
         assert!(layer.report.messages[0].contains("'id' → 'id_1'"));
     }
 
+    /// `fill` and `outline` are `xsd:boolean`s in the KML 2.2 schema: `false` turns them off as `0`
+    /// does, and `true` leaves them on.
+    #[test]
+    fn fill_and_outline_read_false_as_off() {
+        let doc = r##"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+  <Style id="hollow"><PolyStyle><fill>false</fill><outline>false</outline></PolyStyle></Style>
+  <Style id="solid"><PolyStyle><fill>true</fill><outline>1</outline></PolyStyle></Style>
+  <Placemark><styleUrl>#hollow</styleUrl><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 1,0 1,1 0,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>
+  <Placemark><styleUrl>#solid</styleUrl><Polygon><outerBoundaryIs><LinearRing><coordinates>0,0 1,0 1,1 0,0</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>
+</Document></kml>"##;
+        let layers = read("a.kml", doc.as_bytes()).unwrap();
+        let style = |id: &str| layers[0].styles.iter().find(|(s, _)| s == id).unwrap().1;
+        assert_eq!((style("hollow").filled, style("hollow").outlined), (false, false));
+        assert_eq!((style("solid").filled, style("solid").outlined), (true, true));
+    }
+
     #[test]
     fn reads_placemarks_folders_data_and_styles() {
         let layers = read("trip.kml", DOC.as_bytes()).unwrap();
@@ -1571,6 +1596,41 @@ mod tests {
         // Without a clash, nothing is said.
         let layers = read("trip.kml", DOC.as_bytes()).unwrap();
         assert!(layers[0].report.messages.iter().all(|m| !m.contains("renamed")), "{:?}", layers[0].report.messages);
+    }
+
+    #[test]
+    fn equal_name_fields_keep_separate_columns_on_a_kml_round_trip() {
+        let mut ds =
+            Dataset::new("places", GeometryType::Point, vec![Field::new("NAME", FieldType::Text), Field::new("name", FieldType::Text)]);
+        ds.push_next(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("Port".into()), Value::Text("Port".into())]);
+        let kml = crate::interop::to_kml(&ds, crate::io::name_field(&ds)).unwrap();
+        let layers = read("places.kml", kml.as_bytes()).unwrap();
+        let back = &layers[0].dataset;
+        for field in ["name", "name_1"] {
+            let index = back.fields.iter().position(|f| f.name == field).expect(field);
+            assert_eq!(back.value(0, index), &Value::Text("Port".into()));
+        }
+        assert!(layers[0].report.messages.iter().any(|m| m.contains("'name' → 'name_1'")));
+    }
+
+    #[test]
+    fn three_equal_name_fields_keep_separate_columns_on_a_kml_round_trip() {
+        let mut ds = Dataset::new(
+            "places",
+            GeometryType::Point,
+            vec![Field::new("NAME", FieldType::Text), Field::new("name", FieldType::Text), Field::new("Name", FieldType::Text)],
+        );
+        ds.push_next(
+            Some(Geometry::Point(Coord::new(0.0, 0.0))),
+            vec![Value::Text("Port".into()), Value::Text("Port".into()), Value::Text("Port".into())],
+        );
+        let kml = crate::interop::to_kml(&ds, crate::io::name_field(&ds)).unwrap();
+        let layers = read("places.kml", kml.as_bytes()).unwrap();
+        let back = &layers[0].dataset;
+        for field in ["name", "name_1", "Name_2"] {
+            let index = back.fields.iter().position(|f| f.name == field).expect(field);
+            assert_eq!(back.value(0, index), &Value::Text("Port".into()));
+        }
     }
 
     #[test]

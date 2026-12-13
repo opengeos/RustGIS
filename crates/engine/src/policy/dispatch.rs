@@ -9,6 +9,15 @@ use crate::{CmdResult, CommandSpec, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const JOURNAL_EXTERNAL: &str = "it reads or writes outside the project";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn journal_external(node: &Node, reads_local: bool) -> bool {
+    let effects = if reads_local { node.effects.without_files() } else { node.effects };
+    effects.reaches_outside_project() || node.children.iter().any(|child| journal_external(child, false))
+}
+
 pub(crate) enum Txn {
     Own,
     Shared,
@@ -129,7 +138,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -145,6 +154,7 @@ impl Session {
                 | "map.reloadTiles"
                 | "map.repairTiles"
                 | "table.statistics"
+                | "info.chart"
                 | "data.similar"
                 | "topology.validate"
                 | "edit.previewShapeConversion"
@@ -152,7 +162,7 @@ impl Session {
                 | "layer.sizeBy"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid or size-by-field commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -184,7 +194,14 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let original_params = params;
-        let mut params = params.as_object().cloned().ok_or("read parameters must be an object")?;
+        // A zoom without params (the ribbon's Full Extent and Zoom To Layer give none) reads as `{}`;
+        // other reads still need an object.
+        let zoom = crate::cmd::shown::COMMANDS.contains(&command);
+        let mut params = if zoom && params.is_null() {
+            Default::default()
+        } else {
+            params.as_object().cloned().ok_or("read parameters must be an object")?
+        };
         // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
         // pins the resolved target; landing rechecks that these selectors still name it.
         let keeps_approved_selector = (matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral")
@@ -198,6 +215,7 @@ impl Session {
                 | "labels.convert"
                 | "source.syncState"
                 | "table.statistics"
+                | "info.chart"
                 | "data.similar"
                 | "raster.imageGrid"
                 | "raster.spectral"
@@ -213,6 +231,26 @@ impl Session {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
         }
+        // Zoom To Layer lands on the layers selected as it was asked, not those selected by then,
+        // and Zoom Frame on the layout and frame open then, not another opened meanwhile.
+        if command == "layer.zoomTo" && !keeps_approved_selector {
+            let ids = crate::cmd::layer::layer_ids(&*self, &Value::Object(params.clone()))?;
+            params.insert("layer".into(), json!(ids));
+        }
+        if command == "layout.frameZoom" && !keeps_approved_selector {
+            // The layout itself is kept by its identity with what is measured (`cmd::shown`).
+            let (_, frame) = crate::cmd::layout::frame_zoom_target(self, &Value::Object(params.clone()))?;
+            params.insert("element".into(), json!(frame));
+            // And the layer it zooms to by its id, as the other zooms are: a name is looked up
+            // again when it lands, after layers may have been renamed.
+            let given = Value::Object(params.clone());
+            if crate::cmd::ps(&given, "to") == Some("layer")
+                && let Some((_, ids)) = crate::cmd::layout::frame_zoom_layers(self, &given)
+                && let Some(id) = ids.first()
+            {
+                params.insert("layer".into(), json!(id));
+            }
+        }
         // A QGIS project's import runs on a copy that borrows the logins its services need: they
         // are opened here, before its approval and its read record the accounts they are checked
         // against (#2476).
@@ -220,7 +258,11 @@ impl Session {
         {
             self.import_opened = None;
             if command == "project.importQgis" && self.policy_user() {
-                self.import_opened = crate::cmd::qgis::open_import_logins(self, &Value::Object(params.clone()));
+                // On the file the import will read, beside a saved project (#4045): the read is
+                // authorized on these paths, so the opened import matches it.
+                let given = Value::Object(params.clone());
+                let read = self.command_paths(command, &given);
+                self.import_opened = crate::cmd::qgis::open_import_logins(self, &read);
             }
         }
         // The opened import is let go on every way out, refused or prepared: logins it opened end
@@ -289,12 +331,16 @@ impl Session {
                             crate::cmd::imagery::check_spectral_landing(s, &params)?;
                         }
                         crate::cmd::surface::check_landing(s, command, &params)?;
-                        if let Some(target) = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())? {
+                        let mut landing_layer = crate::cmd::surface::prepared_target(s.read_ahead.as_ref())?;
+                        if crate::cmd::reads::is_layer_calculation(command, &params) {
+                            landing_layer = Some(Some(s.layer_id(&params)?));
+                        }
+                        if let Some(target) = landing_layer {
                             s.reclaim_rooms();
                             let pending = s.room_pending();
                             let spec = s.registry.get(command).ok_or("no such command")?;
                             let label = spec.label;
-                            if let Some(current) = s.room_for_edit(command, true, label, target, None)? {
+                            if let Some(current) = s.room_for_edit(command, true, label, target, None, &params)? {
                                 if pending && current.count > 0 {
                                     s.put_back(&current, true, true);
                                     return Err(format!(
@@ -309,7 +355,7 @@ impl Session {
                         }
                         // An edit without a worker copies here, when it lands.
                         let result = match room.as_ref().filter(|room| room.count > 0) {
-                            Some(room) => room.copying(|| s.invoke(op, Txn::Own)),
+                            Some(room) => room.landing(|| s.invoke(op, Txn::Own)),
                             None => s.invoke(op, Txn::Own),
                         };
                         if result.is_ok()
@@ -338,7 +384,12 @@ impl Session {
     /// Preserves ordinary command conditions for the admitted read's layer or table selector.
     fn check_read_command(&mut self, op: &Authorized<CommandOp>) -> Result<(), String> {
         let CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered read command".into()) };
-        let named = self.layer_id(params).ok();
+        // The first of a list of layers (Zoom To Layer's, pinned as it was asked), as ordinary
+        // dispatch checks it.
+        let named = match params.get("layer") {
+            Some(Value::Array(list)) => list.first().and_then(|v| self.layer_id(&json!({"layer": v})).ok()),
+            _ => self.layer_id(params).ok(),
+        };
         let active = self.active_layer;
         if named.is_some() {
             self.active_layer = named;
@@ -417,6 +468,24 @@ impl Session {
     /// Native completion helpers may resume an owner only at a root ingress.
     pub(crate) fn policy_ingress_idle(&self) -> bool {
         self.policy.scopes.is_empty()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn journal_caller(&self, id: &str) -> crate::journal::Caller {
+        use crate::journal::Caller;
+        if id.starts_with(rustgis_plugins::PREFIX) {
+            return Caller::Plugin;
+        }
+        match self.policy.scopes.last().map(|s| &s.kind) {
+            None | Some(Kind::User) => Caller::User,
+            Some(Kind::Assistant(_)) => Caller::Assistant,
+            Some(Kind::Agent { .. }) => Caller::Agent,
+            Some(Kind::Plugin { .. }) => Caller::Plugin,
+            Some(Kind::Item { .. } | Kind::Peer) => Caller::Imported,
+        }
+    }
+    /// Whether the active scope is an agent's ([`Kind::is_agent`]).
+    pub(crate) fn policy_agent(&self) -> bool {
+        self.policy.scopes.last().is_some_and(|s| s.kind.is_agent())
     }
     /// Only the native user scope may record executable-content provenance.
     pub(crate) fn policy_user(&self) -> bool {
@@ -525,6 +594,12 @@ impl Session {
                 ));
             }
             let review = plan.review(decision == Decision::Remember, full_access)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let plan = {
+                let mut plan = plan;
+                plan.root.guard_opens(&context, scope);
+                plan
+            };
             Ok(Outcome::NeedsApproval(Pending { plan: Arc::new(plan), review: Box::new(review), request: call.request.clone() }))
         })();
         result.unwrap_or_else(Outcome::Refused)
@@ -636,7 +711,7 @@ impl Session {
                 let node = self.call_node(&self.scope(), call)?;
                 let decision = node.decision(self, &self.scope())?;
                 if self.policy.cursor.is_none() && decision != Decision::Allow {
-                    return Err("this operation needs your approval".into());
+                    return Err(super::decide::unasked(self, &self.scope(), &node, &DecisionContext::default()));
                 }
                 let node = self.admit(node)?;
                 // Its lines run nested: what they couldn't read as true or false is said here (#1600).
@@ -657,7 +732,7 @@ impl Session {
                 let node = self.call_node(&self.scope(), call)?;
                 let decision = node.decision(self, &self.scope())?;
                 if self.policy.cursor.is_none() && decision != Decision::Allow {
-                    return Err("this operation needs your approval".into());
+                    return Err(super::decide::unasked(self, &self.scope(), &node, &DecisionContext::default()));
                 }
                 let node = self.admit(node)?;
                 self.with_node(node, |_| Ok(Value::Null))
@@ -675,8 +750,10 @@ impl Session {
                 Op::Adapter("script") => Call::script(node.params.get("script").and_then(Value::as_str).ok_or("script is required")?),
                 _ => return Err("this operation's steps cannot be planned".into()),
             };
-            if self.plan_assistant_workflow(&scope, &call, &context)?.is_some_and(|(_, decision)| decision != Decision::Allow) {
-                return Err("this operation needs your approval".into());
+            if let Some((plan, decision)) = self.plan_assistant_workflow(&scope, &call, &context)?
+                && decision != Decision::Allow
+            {
+                return Err(super::decide::unasked(self, &scope, &plan.root, &context));
             }
         }
         let current_sources = self
@@ -830,15 +907,22 @@ impl Session {
             *at += 1;
             node = expected.clone();
         } else if decision != Decision::Allow {
-            return Err("this operation needs your approval".into());
+            return Err(super::decide::unasked(self, &scope, &node, &context));
         }
         // Plugins reach only the internet: so does every command one runs that connects.
         if node.effects.contains(super::Effect::Network) {
             self.hold_plugin_addresses(&node.params)?;
         }
+        // A step approved while its files were outside RustGIS's own folders keeps the guard its
+        // review fixed, wherever they lead now ([`Node::guard_opens`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let approved = node.open_guard.0.take();
+            node.open_guard = super::plan::OpenGuard(super::decide::open_guard(&context, &scope, &node, approved));
+        }
         Ok(Arc::new(node))
     }
-    /// Keeps the admitted node and synchronous request predicate through nested execution; restores both on panic.
+    /// Keeps the admitted node, synchronous request predicate and open guard through nested execution; restores them on panic.
     fn with_node<T>(&mut self, node: Arc<Node>, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
         let before_layers = self.project.maps.iter().flat_map(|m| m.layers.iter().map(move |l| LayerKey::of(m, l))).collect::<Vec<_>>();
         let before_tables = self.project.tables.iter().map(|t| t.id).collect::<Vec<_>>();
@@ -849,6 +933,9 @@ impl Session {
             cursor.frames.push((node.children.clone(), 0));
         }
         let still = continuation.map(|c| Arc::new(move || c.check().is_ok()) as crate::render::rustgis_tiles::cache::Still);
+        // A file its admission let through is checked again as it is opened, in place of any
+        // check of an enclosing operation's (#4005).
+        let guard = node.open_guard.0.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // Plugins reach only the internet: so does every request a command one runs makes,
             // whether it declares Network directly or reads a file that names web addresses.
@@ -857,9 +944,11 @@ impl Session {
             // script is only the order its commands run in: each of them is held to what it was
             // approved for, so one approved for connections signs and its siblings don't.
             let unsigned = !self.policy_allows_reserved() && !matches!(node.op, Op::Adapter("script"));
-            crate::render::rustgis_tiles::cache::with_optional_still(still, || {
-                crate::render::rustgis_tiles::cache::held_to_public(held, || {
-                    crate::render::rustgis_tiles::cache::without_implicit_signing(unsigned, || f(self))
+            rustgis_data::open_guard::with_guard(guard, || {
+                crate::render::rustgis_tiles::cache::with_optional_still(still, || {
+                    crate::render::rustgis_tiles::cache::held_to_public(held, || {
+                        crate::render::rustgis_tiles::cache::without_implicit_signing(unsigned, || f(self))
+                    })
                 })
             })
         }));
@@ -908,6 +997,12 @@ impl Session {
             return Err(why);
         }
         let op = self.authorize_unchecked(id, params)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(check) = &self.journal_replay
+            && journal_external(&op.node, check.inputs.is_some() && self.depth == 0 && id == "layer.addData")
+        {
+            return Err(JOURNAL_EXTERNAL.into());
+        }
         if let Some(why) = self.extensions().blocks(op.node.id()) {
             return Err(why);
         }
@@ -915,6 +1010,9 @@ impl Session {
     }
     /// [`Self::authorize`] before the extension check.
     fn authorize_unchecked(&mut self, id: &str, params: &Value) -> Result<Authorized<CommandOp>, String> {
+        // The command runs on the paths its node was checked with ([`Session::given_paths`]).
+        let resolved = self.given_paths(self.policy_agent(), id, params)?;
+        let (given, params) = (params, &*resolved);
         if let Some(id_of_run) = params.get("ran").and_then(Value::as_u64)
             && let Some(c) = self.raster_results.iter().find(|(n, _)| *n == id_of_run).and_then(|(_, m)| m.continuation.clone())
         {
@@ -922,7 +1020,12 @@ impl Session {
             if id != c.node.id() {
                 return Err("that run made another command's raster".into());
             }
-            if params.as_object().is_none_or(|p| p.iter().any(|(key, value)| key != "ran" && c.node.params.get(key) != Some(value))) {
+            if params.as_object().is_none_or(|p| {
+                p.iter().any(|(key, value)| {
+                    // As given too: a relative path resolves elsewhere once the project is saved mid-run.
+                    key != "ran" && c.node.params.get(key) != Some(value) && c.node.params.get(key) != given.get(key)
+                })
+            }) {
                 return Err("the raster completion's command or parameters changed".into());
             }
             let mut original = c.node.params.clone();
@@ -1071,6 +1174,10 @@ impl Session {
     }
     /// The sole Handler call seam; preserves transaction ownership and provenance rollback.
     pub(crate) fn invoke(&mut self, op: Authorized<CommandOp>, txn: Txn) -> CmdResult {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.depth == 0 && self.on_journal.is_some() {
+            self.journal_command_caller = Some(self.journal_caller(op.node.id()));
+        }
         let result = self.invoke_unfloored(op, txn);
         // Whatever the command replaced, new features stay above the ids field packages hold: here,
         // where every command runs (a script's or a task's lines too), so the next one allocates
@@ -1134,8 +1241,7 @@ impl Session {
                         // An add command asked to read anonymously runs as an anonymous scope
                         // does, so what it adds is marked so too and never adopts a login.
                         let anonymous = s.web_logins.is_anonymous()
-                            || (crate::service_logins::ADD_COMMANDS.contains(&spec.id)
-                                && params.get("anonymous").and_then(Value::as_bool) == Some(true));
+                            || (crate::service_logins::ADD_COMMANDS.contains(&spec.id) && crate::cmd::asks_anonymous(&params));
                         let result = crate::service_logins::anonymously(s, anonymous, add)
                             .unwrap_or_else(|payload| {
                                 let incident = rustgis_data::incident::caught(payload.as_ref());
@@ -1144,6 +1250,24 @@ impl Session {
                             .map_err(|e| crate::durable::generated_text(&e));
                         if let Ok(value) = &result {
                             s.trust_after(spec.id, &params, value, editor);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if s.journal_replay.is_some() && spec.mutates && rustgis_data::progress::check().is_err() {
+                                return Err("you cancelled".into());
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if s.depth == 1
+                                && spec.mutates
+                                && s.journal_replay.as_ref().is_some_and(|expected| expected.shape != crate::journal::Shape::of(&s.project))
+                            {
+                                return Err("it gave a different result this time".into());
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if s.depth == 1
+                                && let Some(inputs) = s.journal_replay.as_ref().and_then(|check| check.inputs.as_ref())
+                                && rustgis_data::provenance::current() != *inputs
+                            {
+                                return Err("it read different data this time".into());
+                            }
                         }
                         result
                     })
@@ -1195,6 +1319,30 @@ impl Session {
     /// Invalidates off-thread predicates whenever the active project generation changes.
     pub(crate) fn sync_policy_generation(&self) {
         self.policy.epoch.store(self.opened, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Carries the complete admitted predicate, including enclosing scopes and reach marks,
+    /// into the opens off the frame of the project this command is about to install (its assigned
+    /// point clouds and its saved database layers).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn replacement_still(&self) -> rustgis_data::source::remote::Still {
+        use rustgis_data::source::remote;
+
+        let mut still = super::scope::replacement_still(
+            super::scope::ReplacementEpoch {
+                epoch: self.policy.epoch.clone(),
+                previous: self.opened,
+                replacement: self.opened.wrapping_add(1),
+                nodes: self.policy.nodes.clone(),
+            },
+            remote::current_still().unwrap_or_else(|| Arc::new(|| true)),
+        );
+        if remote::requests_held() {
+            still = remote::held_still(still);
+        }
+        if remote::requests_unsigned() {
+            still = remote::unsigned_still(still);
+        }
+        still
     }
     /// Copies the admitted tool authority without consulting its public name again.
     pub(crate) fn tool_continuation(&self, op: &Authorized<ToolOp>) -> Result<Continuation, String> {
@@ -1289,6 +1437,8 @@ impl Session {
             targets: Vec::new(),
             places: Vec::new(),
             file_places: None,
+            file_given: None,
+            unlisted: crate::cmd::Unlisted::Unknown,
             display: Default::default(),
             children: Vec::new(),
             item: None,
@@ -1298,6 +1448,7 @@ impl Session {
             graph_output: false,
             fixed_tool: None,
             auth: None,
+            open_guard: Default::default(),
         };
         if node.decision(self, &self.scope())? != Decision::Allow {
             return Err("this host request needs approval".into());
@@ -1464,8 +1615,13 @@ impl Session {
         self.policy.nodes.push(c.node.clone());
         let owned = c.clone();
         let still = Arc::new(move || owned.check().is_ok()) as crate::render::rustgis_tiles::cache::Still;
+        // What its admission let through is checked again as it is opened or written, as when it
+        // started (`with_node`, #4005).
+        let guard = c.node.open_guard.0.clone();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::render::rustgis_tiles::cache::with_still(still, || self.in_scope(c.scope.clone(), f))
+            rustgis_data::open_guard::with_guard(guard, || {
+                crate::render::rustgis_tiles::cache::with_still(still, || self.in_scope(c.scope.clone(), f))
+            })
         }));
         self.policy.nodes.truncate(n);
         match r {

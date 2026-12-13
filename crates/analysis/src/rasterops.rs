@@ -468,19 +468,50 @@ pub fn band_math(r: &Raster, expr: &str) -> Result<Vec<f32>, String> {
 /// [`band_math`], with how many cells came out finite but past the range of 32-bit floats and
 /// were stored as no-data ([`past_f32_note`]).
 pub fn band_math_reported(r: &Raster, expr: &str) -> Result<(Vec<f32>, usize), String> {
-    band_math_on(None, r, expr)
+    band_math_on(None, r, expr, &[]).map(|(cells, past, _)| (cells, past))
 }
 
-/// [`band_math_reported`] on `threads` threads (none: as many as pay off): each cell on its own,
+/// Where an expression can't be worked out: the cells where it holds are no-data, and are counted
+/// so the caller says so. A cell with no value in the band is not counted (it has none anyway).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Undefined {
+    /// The band (from 1, as in the expression) is at or below the limit.
+    AtMost(usize, f64),
+    /// The band (from 1, as in the expression) is at or above the limit.
+    AtLeast(usize, f64),
+    /// The two bands (from 1, as in the expression) add up to exactly the value.
+    SumIs(usize, usize, f64),
+}
+
+impl Undefined {
+    fn holds(self, vals: &[f64]) -> bool {
+        let band = |b: usize| b.checked_sub(1).and_then(|i| vals.get(i)).copied();
+        match self {
+            Undefined::AtMost(b, limit) => band(b).is_some_and(|v| v <= limit),
+            Undefined::AtLeast(b, limit) => band(b).is_some_and(|v| v >= limit),
+            Undefined::SumIs(a, b, sum) => band(a).zip(band(b)).is_some_and(|(x, y)| x + y == sum),
+        }
+    }
+}
+
+/// [`band_math_reported`] for an expression that is undefined where any of `undefined` holds (an
+/// index that divides by a band, say): those cells are no-data, and their number is the third of
+/// the answer.
+pub fn band_math_guarded(r: &Raster, expr: &str, undefined: &[Undefined]) -> Result<(Vec<f32>, usize, usize), String> {
+    band_math_on(None, r, expr, undefined)
+}
+
+/// [`band_math_guarded`] on `threads` threads (none: as many as pay off): each cell on its own,
 /// so rows go on several threads (#1252), each with its own band values.
-fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str) -> Result<(Vec<f32>, usize), String> {
+fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str, undefined: &[Undefined]) -> Result<(Vec<f32>, usize, usize), String> {
     let e = Expr::parse(expr, r.band_count())?;
     let (w, h) = (r.width as usize, r.height as usize);
     let mut out = new_band(w, h, NODATA)?;
     if w == 0 {
-        return Ok((out, 0));
+        return Ok((out, 0, 0));
     }
     let past = std::sync::atomic::AtomicUsize::new(0);
+    let skipped = std::sync::atomic::AtomicUsize::new(0);
     // A cell reads every band and evaluates the expression: about a unit a band.
     let work = w.saturating_mul(h).saturating_mul(r.band_count().max(1));
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(h, work, 0));
@@ -498,11 +529,15 @@ fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str) -> Result<(Vec<f
                         *val = if r.is_valid(v) { f64::from(v) } else { f64::NAN };
                     }
                 }
+                if undefined.iter().any(|u| u.holds(vals)) {
+                    skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 *slot = stored_counting(e.eval(vals), &past);
             }
         },
     )?;
-    Ok((out, past.into_inner()))
+    Ok((out, past.into_inner(), skipped.into_inner()))
 }
 
 /// A remap's cells, its ranges whose low end isn't below the high end, which match nothing, and
@@ -643,6 +678,71 @@ fn dist_m(a: Coord, b: Coord) -> f64 {
     rustgis_geom::haversine_m(a, b)
 }
 
+/// The most points a [`profile`] reads along its path.
+pub const MAX_PROFILE_SAMPLES: usize = 10_000;
+
+/// How many cells long a straight line from `a` to `b` (longitude/latitude) is on the raster's
+/// grid: the larger of its column and row offsets, rounded up, as a viewshed's ray steps a cell at
+/// a time along its longer axis. It runs the short way round, as [`profile`] runs it. Off the
+/// grid, its cells are counted as if the grid went on. `None` when an end has no place in the
+/// raster's system.
+pub fn cells_along(r: &Raster, a: Coord, b: Coord) -> Option<u64> {
+    whole_cells(cells_between(r, a, b)?)
+}
+
+/// How many cells long the path through `pts` (longitude/latitude) is on the raster's grid, each
+/// step counted as [`cells_along`] counts a line (the steps summed, then rounded up), and the
+/// longest step, in cells: on a projected grid, points spread evenly in longitude/latitude can
+/// bend or spread out (a parallel near a pole is an arc there, longer than its ends' offsets).
+/// `None` when a point has no place in the raster's system.
+pub fn cells_on_path(r: &Raster, pts: &[Coord]) -> Option<(u64, f64)> {
+    let (mut total, mut widest) = (0.0, 0.0f64);
+    for (p, q) in pts.iter().zip(pts.iter().skip(1)) {
+        let step = cells_between(r, *p, *q)?;
+        total += step;
+        widest = widest.max(step);
+    }
+    Some((whole_cells(total)?, widest))
+}
+
+/// A millionth of a cell is rounding, not a cell: ends on cell centres given through another
+/// system (UTM to longitude/latitude and back) count the cells between them.
+fn whole_cells(cells: f64) -> Option<u64> {
+    let cells = (cells - 1e-6).ceil().max(0.0);
+    // (A float past u64's range saturates; the samples are capped well below it.)
+    cells.is_finite().then_some(cells as u64)
+}
+
+/// The larger of the line's column and row offsets on the grid, in cells, unrounded ([`cells_along`]).
+fn cells_between(r: &Raster, a: Coord, b: Coord) -> Option<f64> {
+    let t = r.transformer();
+    let (pw, ph) = (r.transform.pixel_width.abs(), r.transform.pixel_height.abs());
+    // The larger of a stretch's column and row offsets, in cells. A geographic grid's columns
+    // are counted the short way round, whichever turn its system gives each end.
+    let span = |p: Coord, q: Coord| -> Option<f64> {
+        let (p, q) = (t.from_lonlat(p)?, t.from_lonlat(q)?);
+        let dx = if t.is_geographic() { rustgis_geom::fold_lon(q.x - p.x) } else { q.x - p.x };
+        Some((dx / pw).abs().max(((q.y - p.y) / ph).abs()))
+    };
+    // Where the short way crosses the antimeridian, a projected grid places the ends near its two
+    // edges: the stretches either side of it are counted, as the profile runs them.
+    let (ax, d) = (rustgis_geom::fold_lon(a.x), rustgis_geom::fold_lon(b.x - a.x));
+    if t.is_geographic() {
+        span(a, b)
+    } else {
+        // Each end within -180..180°, the far one where the short way from the near one ends: one
+        // given past 180° (a path in 0..360°) is the same place, and -180° to 180° is no way at all.
+        let (a, b) = (Coord::new(ax, a.y), Coord::new(rustgis_geom::fold_lon(ax + d), b.y));
+        if (ax + d).abs() <= 180.0 {
+            span(a, b)
+        } else {
+            let edge = 180f64.copysign(d);
+            let y = a.y + (b.y - a.y) * (edge - ax) / d;
+            Some(span(a, Coord::new(edge, y))? + span(Coord::new(-edge, y), b)?)
+        }
+    }
+}
+
 /// Elevation (bilinear) at a longitude/latitude point ([`Raster::bilinear`]).
 pub fn elevation_at(r: &Raster, b: usize, ll: Coord) -> Option<f64> {
     r.bilinear(b, ll)
@@ -653,7 +753,7 @@ pub fn elevation_at(r: &Raster, b: usize, ll: Coord) -> Option<f64> {
 /// A leg whose ends are under 180° apart keeps the path's own longitudes (a path given in
 /// 0..360 is sampled there); a longer one, which goes round the other way, is given in -180..180.
 pub fn profile(r: &Raster, b: usize, path: &[Coord], samples: usize) -> Vec<(f64, Coord, Option<f64>)> {
-    let samples = samples.clamp(2, 10_000);
+    let samples = samples.clamp(2, MAX_PROFILE_SAMPLES);
     if path.iter().any(|p| !p.is_finite()) {
         return Vec::new();
     }
@@ -705,6 +805,17 @@ const SIGHT_RADIUS_M: f64 = 6_371_000.0 * 7.0 / 6.0;
 /// Whether `b` is visible from `a` (observer and target heights above the ground, in metres),
 /// and each profile sample with whether it can be seen. Earth curvature is included, with the
 /// refraction of visible light (see `SIGHT_RADIUS_M`), not the 4/3 Earth of radio links.
+///
+/// The ground is read at `samples` points, or at one more than the line is cells long
+/// ([`cells_along`]) when that is more, so that each cell along its longer axis is read, as a
+/// viewshed's ray reads it (#4248; a line clipping a cell's corner can still miss that cell), up
+/// to [`MAX_PROFILE_SAMPLES`]: past that, points can be more than a cell apart. The points are
+/// spread evenly in longitude/latitude: on a projected grid, where that path can bend or its
+/// scale change (a parallel near a pole in a polar system is an arc), more are read until no two
+/// are more than a cell apart ([`cells_on_path`]), up to the same cap, which a line shorter than
+/// it can reach where the scale changes a lot (Web Mercator toward a pole).
+/// Each point keeps the ends' own longitudes when their leg is no more than 180° (as [`profile`]
+/// gives them); a longer one is given in -180..180.
 pub fn line_of_sight(
     r: &Raster,
     band: usize,
@@ -714,7 +825,24 @@ pub fn line_of_sight(
     hb: f64,
     samples: usize,
 ) -> Option<(bool, Vec<(f64, Coord, Option<f64>, bool)>)> {
-    let prof = profile(r, band, &[a, b], samples);
+    let projected = !r.transformer().is_geographic();
+    // With an end that has no place in the raster's system there is no ground to read there
+    // either (the observer's makes this `None`; a target's is hidden): `samples` points.
+    let cells = cells_along(r, a, b).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let mut prof = profile(r, band, &[a, b], samples.max(cells.saturating_add(1)));
+    // On a projected grid, as many more points as the widest step between them is over a cell, a
+    // few times over (the scale can change along the path), until none is or the cap is reached.
+    if projected {
+        for _ in 0..4 {
+            let pts: Vec<Coord> = prof.iter().map(|p| p.1).collect();
+            let (n, Some((_, widest))) = (prof.len(), cells_on_path(r, &pts)) else { break };
+            let want = (n.saturating_sub(1) as f64 * widest - 1e-6).ceil().min(MAX_PROFILE_SAMPLES as f64) as usize + 1;
+            if want <= n || n >= MAX_PROFILE_SAMPLES {
+                break;
+            }
+            prof = profile(r, band, &[a, b], want);
+        }
+    }
     let (_, _, za) = *prof.first()?;
     let eye = za? + ha;
     let drop = |d: f64| d * d / (2.0 * SIGHT_RADIUS_M);
@@ -1210,8 +1338,13 @@ fn idw_on(
     name: &str,
     crs: Crs,
 ) -> Result<Raster, String> {
+    let finite = crate::knn::filter_finite_points(points, crate::parallel::scratch_budget())?;
+    let points: &[(Coord, f64)] = &finite.points;
     if points.len() < 2 {
-        return Err("interpolation needs at least two points with values".into());
+        return Err(match finite.left_out_summary() {
+            Some(why) => format!("interpolation needs at least two points with values ({why})"),
+            None => "interpolation needs at least two points with values".into(),
+        });
     }
     if !(cell.is_finite() && cell > 0.0) {
         return Err("the cell size must be positive".into());
@@ -1235,12 +1368,34 @@ fn idw_on(
     let exact = if squared { IDW_EXACT_D2 } else { 1e-12 };
     // With every point weighed, the cells pass over them as columns, with no buffer of distances.
     let every_point = k == points.len();
-    // Each row on its own, on several threads when the work is large (#1252); a thread's
-    // distances for the nearest few go into its own buffer.
-    let scratch_bytes = if every_point { 0 } else { points.len().saturating_mul(std::mem::size_of::<(f64, f64)>()) };
-    // Every cell weighs every point: as many times the work as there are threads (#1291).
-    let work = w.saturating_mul(h).saturating_mul(points.len());
-    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(h, work, scratch_bytes));
+    let budget = crate::parallel::scratch_budget();
+    let (index_bytes, scratch_bytes, work) = if every_point {
+        // Every cell weighs every point: as many times the work as there are threads (#1291).
+        (0, 0, w.saturating_mul(h).saturating_mul(points.len()))
+    } else {
+        // The spatial index is built once and shared read-only across row threads; each thread
+        // keeps only its k nearest candidates.
+        // The filtered copy of the points, when there is one, stays alive with the index.
+        let index_bytes = crate::knn::index_bytes(points.len()).saturating_add(finite.retained_bytes());
+        let per_thread = k.saturating_mul(std::mem::size_of::<crate::knn::Candidate>());
+        if index_bytes.saturating_add(per_thread) > budget {
+            return Err(format!(
+                "not enough memory to index {} points (needs about {} MiB, more than this computer's {} MiB scratch budget); filter or clip the points first",
+                points.len(),
+                index_bytes.saturating_add(per_thread).div_ceil(1 << 20),
+                budget / (1 << 20),
+            ));
+        }
+        let work_per_cell = crate::knn::query_work(points.len(), k).saturating_add(k);
+        // The cells' work only: the index build is the same at any cell size.
+        let work = w.saturating_mul(h).saturating_mul(work_per_cell);
+        (index_bytes, per_thread, work)
+    };
+    let remaining_budget = budget.saturating_sub(index_bytes);
+    let threads = threads.unwrap_or_else(|| {
+        let t = crate::parallel::threads_for_rows(h, work, scratch_bytes);
+        remaining_budget.checked_div(scratch_bytes).map_or(t, |extra| t.min(1 + extra))
+    });
     let cap = crate::parallel::work_cap(MAX_IDW_WORK, threads);
     if work > cap {
         return Err(format!(
@@ -1250,6 +1405,7 @@ fn idw_on(
         ));
     }
     let every = every_point.then(|| IdwColumns::new(points));
+    let index = (!every_point).then(|| crate::knn::KnnIndex::build_with_budget(points, budget)).transpose()?;
     let mut data = new_band(w, h, NODATA)?;
     crate::control::begin(h);
     let past = std::sync::atomic::AtomicUsize::new(0);
@@ -1257,8 +1413,14 @@ fn idw_on(
     crate::parallel::for_each_row(
         data.chunks_mut(w),
         threads,
-        || (Vec::with_capacity(if every_point { 0 } else { points.len() }), crate::control::Pace::default(), [0.0; IDW_BLOCK]),
-        |(near, pace, dy2): &mut (Vec<(f64, f64)>, crate::control::Pace, [f64; IDW_BLOCK]), row, out: &mut [f32]| {
+        || {
+            (
+                Vec::<crate::knn::Candidate>::with_capacity(if every_point { 0 } else { k }),
+                crate::control::Pace::default(),
+                [0.0; IDW_BLOCK],
+            )
+        },
+        |(near, pace, dy2): &mut (Vec<crate::knn::Candidate>, crate::control::Pace, [f64; IDW_BLOCK]), row, out: &mut [f32]| {
             let y = extent.max_y - (row as f64 + 0.5) * cell;
             let x = |col: usize| extent.min_x + (col as f64 + 0.5) * cell;
             // East-west degrees shrink with latitude, which only changes by row; a projected
@@ -1278,34 +1440,31 @@ fn idw_on(
                 return;
             }
             for (col, o) in out.iter_mut().enumerate() {
-                if pace.stop(points.len()) {
-                    return;
-                }
                 let c = Coord::new(x(col), y);
                 if let Some(every) = &every {
+                    if pace.stop(points.len()) {
+                        return;
+                    }
                     *o = stored(every.by_nearest(c, kx, power));
                     continue;
                 }
-                near.clear();
-                // One loop or the other, each kept tight.
-                if squared {
-                    near.extend(points.iter().map(|(p, v)| (d2(c, kx, p.x, p.y), *v)));
-                } else {
-                    near.extend(points.iter().map(|(p, v)| (d2(c, kx, p.x, p.y).sqrt(), *v)));
+                let Some(index) = &index else { continue };
+                let visited = index.nearest(c, kx, k, near);
+                if pace.stop(visited.saturating_add(k)) {
+                    return;
                 }
-                if k < near.len() {
-                    near.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
-                    near.truncate(k);
-                }
-                let v = if let Some(on) = near.iter().find(|(d, _)| *d < exact) {
-                    on.1
+                // `near` is sorted by `(d2, index)`, so `near[0]` is the nearest point.
+                let nearest_d = near.first().map_or(f64::INFINITY, |cand| if squared { cand.d2 } else { cand.d2.sqrt() });
+                let v = if nearest_d < exact {
+                    near.first().and_then(|cand| points.get(cand.index)).map_or(f64::NAN, |(_, v)| *v)
                 } else {
                     // Weights relative to the nearest point's: the same ratios as 1/dᵖ, without
                     // overflowing for a high power.
-                    let nearest = near.iter().map(|(d, _)| *d).fold(f64::INFINITY, f64::min);
-                    let (num, den) = near.iter().fold((0.0, 0.0), |(n, d), (dist, v)| {
-                        let wgt = if squared { nearest / dist } else { (nearest / dist).powf(power) };
-                        (n + wgt * v, d + wgt)
+                    let (num, den) = near.iter().fold((0.0, 0.0), |(n, d), cand| {
+                        let dist = if squared { cand.d2 } else { cand.d2.sqrt() };
+                        let val = points.get(cand.index).map_or(0.0, |(_, v)| *v);
+                        let wgt = if squared { nearest_d / dist } else { (nearest_d / dist).powf(power) };
+                        (n + wgt * val, d + wgt)
                     });
                     num / den
                 };
@@ -1316,6 +1475,7 @@ fn idw_on(
     let gt = GeoTransform { origin_x: extent.min_x, origin_y: extent.max_y, pixel_width: cell, pixel_height: -cell };
     let mut r = Raster::new(name, w as u32, h as u32, vec![data], gt, crs, Some(NODATA as f64), ColorHint::Gray, "Float32")
         .map_err(|e| e.to_string())?;
+    finite.push_losses(&mut r);
     if let Some(note) = past_f32_note(past.into_inner()) {
         r.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, note));
     }
@@ -3569,9 +3729,9 @@ mod tests {
                 .unwrap();
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for expr in ["(b1 - b2) / (b1 + b2)", "b3 * 2 + 1 / b1"] {
-            let one = band_math_on(Some(1), &r, expr).unwrap().0;
+            let one = band_math_on(Some(1), &r, expr, &[]).unwrap().0;
             for threads in [2, 7, 16] {
-                assert_eq!(bits(&band_math_on(Some(threads), &r, expr).unwrap().0), bits(&one), "{expr}, {threads} threads");
+                assert_eq!(bits(&band_math_on(Some(threads), &r, expr, &[]).unwrap().0), bits(&one), "{expr}, {threads} threads");
             }
         }
         let f = |c: i64, row: i64| (c % 5 != 0).then(|| r.value(1, c, row).map(|v| f64::from(v) / ((c - row) as f64))).flatten();
@@ -3604,6 +3764,109 @@ mod tests {
         let seen = |lon: f64| line_of_sight(&flat, 0, eye, Coord::new(lon, 0.0), 10.0, 0.0, 200).map(|(v, _)| v);
         assert_eq!(seen(0.1035), Some(true));
         assert_eq!(seen(0.1155), Some(false));
+    }
+
+    /// A one-cell wall 50 m high halfway along a line 2,000 cells long hides its far end, as the
+    /// viewshed from the same eye says (#4248): the line reads the ground at each cell it crosses,
+    /// not at 400 points spread over its length, which fell 2.5 cells either side of the wall.
+    /// Without the wall both see the far end.
+    #[test]
+    fn line_of_sight_reads_each_cell_a_long_line_crosses() {
+        // Three rows of 2,001 cells, 11 m wide, on the equator: ground at 100 m.
+        let (w, h) = (2001u32, 3u32);
+        let transform = GeoTransform { origin_x: 0.0, origin_y: 0.00015, pixel_width: 0.0001, pixel_height: -0.0001 };
+        let (eye, far) = (Coord::new(0.00005, 0.0), Coord::new(0.20005, 0.0));
+        for wall in [true, false] {
+            let z = (0..w * h).map(|i| if wall && i % w == 1005 { 150.0 } else { 100.0 }).collect();
+            let r = Raster::new("wall", w, h, vec![z], transform, Crs::LonLat, None, ColorHint::Gray, "Float32")
+                .unwrap_or_else(|e| panic!("{e}"));
+            let vs = viewshed(&r, 0, eye, 60.0, 30_000.0, Heights::Nearest).unwrap_or_else(|e| panic!("{e}")).cells;
+            assert_eq!(vs.get(w as usize + 2000), Some(&if wall { 0.0 } else { 1.0 }), "the viewshed, wall {wall}");
+            let (seen, prof) = line_of_sight(&r, 0, eye, far, 60.0, 0.0, 400).unwrap_or_else(|| panic!("no line of sight"));
+            assert_eq!(seen, !wall, "the line of sight, wall {wall}");
+            // A point at each cell's centre, the wall's among them.
+            assert_eq!(prof.len(), 2001);
+            let top = prof.get(1005).and_then(|p| p.2).unwrap_or(0.0);
+            assert!((top - if wall { 150.0 } else { 100.0 }).abs() < 1e-6, "the ground at the wall: {top}");
+        }
+    }
+
+    /// On a polar grid (EPSG:3031) of 50 m cells, a line along the parallel at 89.9° S from 0° to
+    /// 180° is an arc half round the pole, its ends some 435 cells apart: its points, spread
+    /// evenly in longitude, are read no more than a cell apart on the grid, where as many as the
+    /// ends are cells apart would be about 1.6 cells apart (#4248).
+    #[test]
+    fn line_of_sight_reads_each_cell_a_bending_line_crosses() {
+        let crs = Crs::from_epsg(3031).unwrap_or_else(|| panic!("3031"));
+        let gt = GeoTransform { origin_x: -12_525.0, origin_y: 12_525.0, pixel_width: 50.0, pixel_height: -50.0 };
+        let polar = Raster::new("polar", 501, 501, vec![vec![0.0; 501 * 501]], gt, crs, None, ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (a, b) = (Coord::new(0.0, -89.9), Coord::new(180.0, -89.9));
+        let apart = cells_along(&polar, a, b).unwrap_or_else(|| panic!("no cells"));
+        assert!((430..440).contains(&apart), "{apart}");
+        let (seen, prof) = line_of_sight(&polar, 0, a, b, 1000.0, 0.0, 400).unwrap_or_else(|| panic!("no line of sight"));
+        assert!(seen && prof.iter().all(|p| p.2 == Some(0.0)));
+        let pts: Vec<Coord> = prof.iter().map(|p| p.1).collect();
+        let (cells, widest) = cells_on_path(&polar, &pts).unwrap_or_else(|| panic!("no path"));
+        assert!(widest <= 1.0 + 1e-6, "{widest} cells between points, {} points", prof.len());
+        // The arc is longer on the grid than its ends' offsets; the ends stay where they were given.
+        assert!(cells > apart + 100 && prof.len() > cells as usize, "{cells} cells, {} points", prof.len());
+        assert_eq!((pts.first().copied(), pts.last().copied()), (Some(a), Some(b)));
+        // The ends alone are one step as long as the line.
+        assert_eq!(cells_on_path(&polar, &[a, b]).map(|(n, _)| n), Some(apart));
+    }
+
+    /// A line's cells are the larger of its column and row offsets, rounded up, the short way
+    /// round as the profile runs: one cell across the antimeridian on a grid one turn wide (not
+    /// 359), 9 on a regional grid the far end lies off, 10 on a grid from 0 to 360°, in NAD83 as
+    /// in WGS 84, and 3 on a world Web Mercator grid of 1 km cells, not its whole width. An end
+    /// with no place gives none.
+    #[test]
+    fn cells_along_counts_the_way_the_profile_runs() {
+        let transform = GeoTransform { origin_x: -180.0, origin_y: 1.5, pixel_width: 1.0, pixel_height: -1.0 };
+        let globe = Raster::new("globe", 360, 3, vec![vec![0.0; 1080]], transform, Crs::LonLat, None, ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cells_along(&globe, Coord::new(179.5, 0.0), Coord::new(-179.5, 0.0)), Some(1));
+        // On a grid of 10° east of the antimeridian, a line from it across to 175.5° E runs 9°.
+        let west = Raster::new("west", 10, 3, vec![vec![0.0; 30]], transform, Crs::LonLat, None, ColorHint::Gray, "Float32")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cells_along(&west, Coord::new(-175.5, 0.0), Coord::new(175.5, 0.0)), Some(9));
+        // From 0 to 360°, and the same in NAD83, whose system gives longitudes from -180 to 180.
+        let east = GeoTransform { origin_x: 0.0, ..transform };
+        for crs in [Crs::LonLat, Crs::from_epsg(4269).unwrap_or_else(|| panic!("NAD83"))] {
+            let grid = Raster::new("east", 360, 3, vec![vec![0.0; 1080]], east, crs, None, ColorHint::Gray, "Float32")
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(cells_along(&grid, Coord::new(175.0, 0.0), Coord::new(185.0, 0.0)), Some(10), "{crs:?}");
+            assert_eq!(cells_along(&grid, Coord::new(-175.5, 0.0), Coord::new(175.5, 0.0)), Some(9), "{crs:?}");
+        }
+        // Web Mercator, 1 km cells round the world: 0.02° across the antimeridian on the equator
+        // is 2.2 km, so 3 cells.
+        let half = 20_037_508.342789244;
+        let merc = GeoTransform { origin_x: -half, origin_y: 1500.0, pixel_width: 1000.0, pixel_height: -1000.0 };
+        let world = Raster::new(
+            "merc",
+            40_076,
+            3,
+            vec![vec![0.0; 120_228]],
+            merc,
+            Crs::from_epsg(3857).unwrap_or_else(|| panic!("3857")),
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cells_along(&world, Coord::new(179.99, 0.0), Coord::new(-179.99, 0.0)), Some(3));
+        assert_eq!(cells_along(&world, Coord::new(-179.99, 0.0), Coord::new(179.99, 0.0)), Some(3));
+        // Ends given past 180° (a path in 0..360°): 20° on the equator is 2,226.4 km, either way.
+        assert_eq!(cells_along(&world, Coord::new(170.0, 0.0), Coord::new(190.0, 0.0)), Some(2227));
+        assert_eq!(cells_along(&world, Coord::new(190.0, 0.0), Coord::new(170.0, 0.0)), Some(2227));
+        assert_eq!(cells_along(&world, Coord::new(190.0, 0.0), Coord::new(195.0, 0.0)), Some(557));
+        assert_eq!(cells_along(&world, Coord::new(-180.0, 0.0), Coord::new(180.0, 0.0)), Some(0));
+        // Rounding below a millionth of a cell isn't a cell more.
+        assert_eq!(cells_along(&globe, Coord::new(0.5, 0.0), Coord::new(10.5 + 1e-9, 0.0)), Some(10));
+        assert_eq!(cells_along(&globe, Coord::new(-10.0, 0.0), Coord::new(10.0, 1.0)), Some(20));
+        assert_eq!(cells_along(&globe, Coord::new(0.0, 0.0), Coord::new(0.2, 1.3)), Some(2));
+        assert_eq!(cells_along(&globe, Coord::new(0.0, 0.0), Coord::new(f64::NAN, 0.0)), None);
     }
 
     /// Viewsheds on DEMs whose answer is known from their geometry: flat ground (the horizon at
@@ -3852,6 +4115,137 @@ mod tests {
             // The cell centred on the last point takes its value.
             assert_eq!(fast.bands[0].data[0], 1234.5, "{neighbours} neighbours");
         }
+    }
+
+    /// Brute-force k-NN IDW reference with the same `(d2, index)` tie-breaking.
+    fn idw_knn_brute_force(points: &[(Coord, f64)], extent: &Extent, cell: f64, power: f64, k: usize, crs: Crs) -> Vec<f32> {
+        let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
+        let squared = power == 2.0;
+        let geographic = crs.is_geographic();
+        let exact = if squared { IDW_EXACT_D2 } else { 1e-12 };
+        let mut out = vec![NODATA; w * h];
+        let mut dists: Vec<(f64, usize)> = Vec::with_capacity(points.len());
+        let dummy = std::sync::atomic::AtomicUsize::new(0);
+        for row in 0..h {
+            let y = extent.max_y - (row as f64 + 0.5) * cell;
+            let kx = if geographic { y.to_radians().cos() } else { 1.0 };
+            for col in 0..w {
+                let c = Coord::new(extent.min_x + (col as f64 + 0.5) * cell, y);
+                dists.clear();
+                dists.extend(points.iter().enumerate().map(|(i, (p, _))| (d2(c, kx, p.x, p.y), i)));
+                if k < dists.len() {
+                    dists.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    dists.truncate(k);
+                }
+                dists.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let nearest_d = if squared { dists[0].0 } else { dists[0].0.sqrt() };
+                let v = if nearest_d < exact {
+                    points[dists[0].1].1
+                } else {
+                    let (num, den) = dists.iter().fold((0.0, 0.0), |(n, d), &(d2v, idx)| {
+                        let dist = if squared { d2v } else { d2v.sqrt() };
+                        let wgt = if squared { nearest_d / dist } else { (nearest_d / dist).powf(power) };
+                        (n + wgt * points[idx].1, d + wgt)
+                    });
+                    num / den
+                };
+                out[row * w + col] = stored_counting(v, &dummy);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn idw_indexed_matches_brute_force_bit_for_bit() {
+        let mut seed = 0xFEED_FACE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let pts: Vec<(Coord, f64)> = (0..400).map(|_| (Coord::new(next() * 10.0, 50.0 + next() * 10.0), next() * 200.0 - 100.0)).collect();
+        let extent = Extent::new(0.0, 50.0, 10.0, 60.0);
+        for crs in [Crs::LonLat, Crs::Epsg(3857)] {
+            for (power, k) in [(2.0, 1), (2.0, 8), (2.0, 12), (3.0, 12)] {
+                let got = idw_on(Some(1), &pts, &extent, 0.25, power, k, "idw", crs).unwrap();
+                let want = idw_knn_brute_force(&pts, &extent, 0.25, power, k, crs);
+                assert!(got.bands[0].data.iter().map(|v| v.to_bits()).eq(want.iter().map(|v| v.to_bits())), "{crs:?} power={power} k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn idw_filters_and_reports_non_finite_points() {
+        use rustgis_data::loss::LossCode;
+
+        let clean =
+            vec![(Coord::new(0.0, 0.0), 10.0), (Coord::new(2.0, 0.0), 20.0), (Coord::new(0.0, 2.0), 15.0), (Coord::new(2.0, 2.0), 25.0)];
+        let mut dirty = clean.clone();
+        dirty.push((Coord::new(f64::NAN, 1.0), 12.0));
+        dirty.push((Coord::new(1.0, f64::NEG_INFINITY), 14.0));
+        dirty.push((Coord::new(1.0, 1.0), f64::NAN));
+        dirty.push((Coord::new(1.0, 1.0), f64::INFINITY));
+
+        let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
+        for neighbours in [0, 3] {
+            let r_clean = idw(&clean, &extent, 0.5, 2.0, neighbours, "clean", Crs::LonLat).unwrap();
+            assert!(r_clean.lost.is_empty(), "neighbours={neighbours}: {:?}", r_clean.lost);
+
+            let r_dirty = idw(&dirty, &extent, 0.5, 2.0, neighbours, "dirty", Crs::LonLat).unwrap();
+            assert!(
+                r_clean.bands[0].data.iter().map(|v| v.to_bits()).eq(r_dirty.bands[0].data.iter().map(|v| v.to_bits())),
+                "neighbours={neighbours}"
+            );
+            assert!(
+                r_dirty.lost.iter().any(|n| n.loss == Some(LossCode::DroppedFeature) && n.text.contains("2 of 8")),
+                "neighbours={neighbours}: {:?}",
+                r_dirty.lost
+            );
+            assert!(
+                r_dirty.lost.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry) && n.text.contains("2 of 8")),
+                "neighbours={neighbours}: {:?}",
+                r_dirty.lost
+            );
+        }
+
+        let too_few = vec![(Coord::new(0.0, 0.0), 1.0), (Coord::new(f64::NAN, 0.0), 2.0), (Coord::new(1.0, 1.0), f64::NAN)];
+        let err = idw(&too_few, &extent, 0.5, 2.0, 3, "few", Crs::LonLat).unwrap_err();
+        assert!(err.contains("at least two points") && err.contains("left out"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "timing benchmark comparing indexed IDW against brute force"]
+    fn bench_idw_20k_points_200x200_k12() {
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let pts: Vec<(Coord, f64)> = (0..20_000).map(|_| (Coord::new(next() * 10.0, 40.0 + next() * 10.0), next() * 100.0)).collect();
+        let extent = Extent::new(0.0, 40.0, 10.0, 50.0);
+        let cell = 10.0 / 200.0;
+
+        let t0 = std::time::Instant::now();
+        let bf = idw_knn_brute_force(&pts, &extent, cell, 2.0, 12, Crs::LonLat);
+        let bf_elapsed = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let idx_one = idw_on(Some(1), &pts, &extent, cell, 2.0, 12, "idw", Crs::LonLat).unwrap();
+        let idx_one_elapsed = t1.elapsed();
+
+        let t2 = std::time::Instant::now();
+        let idx_auto = idw(&pts, &extent, cell, 2.0, 12, "idw", Crs::LonLat).unwrap();
+        let idx_auto_elapsed = t2.elapsed();
+
+        assert!(idx_one.bands[0].data.iter().map(|v| v.to_bits()).eq(bf.iter().map(|v| v.to_bits())));
+        assert!(idx_auto.bands[0].data.iter().map(|v| v.to_bits()).eq(bf.iter().map(|v| v.to_bits())));
+        eprintln!(
+            "idw 20,000 pts, 200x200 cells, k=12: brute-force 1T = {:.3}s, indexed 1T = {:.3}s ({:.1}x), indexed multiT = {:.3}s ({:.1}x)",
+            bf_elapsed.as_secs_f64(),
+            idx_one_elapsed.as_secs_f64(),
+            bf_elapsed.as_secs_f64() / idx_one_elapsed.as_secs_f64(),
+            idx_auto_elapsed.as_secs_f64(),
+            bf_elapsed.as_secs_f64() / idx_auto_elapsed.as_secs_f64(),
+        );
     }
 
     /// Counts belong to valid outputs in the kept rectangle, including at most one of each
@@ -4598,6 +4992,24 @@ mod tests {
         assert_eq!(out, vec![20.0, NODATA, 60.0, 80.0]);
         let both = band_math(&r, "b1 + b2").unwrap();
         assert_eq!(both, vec![NODATA, NODATA, NODATA, 44.0]);
+    }
+
+    #[test]
+    fn band_math_guarded_leaves_undefined_cells_without_a_value_and_counts_them() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let b1 = vec![1.0, 2.0, 3.0, 4.0];
+        let b2 = vec![0.5, 0.0, -1.0, NODATA];
+        let r = Raster::new("g", 2, 2, vec![b1, b2], gt, Crs::LonLat, Some(NODATA as f64), ColorHint::Gray, "Float32").unwrap();
+        // Band 2 at or below 0 is undefined: two cells; the cell with no value in it isn't counted.
+        let (cells, past, skipped) = band_math_guarded(&r, "b1 / b2", &[Undefined::AtMost(2, 0.0)]).unwrap();
+        assert_eq!((cells, past, skipped), (vec![2.0, NODATA, NODATA, NODATA], 0, 2));
+        let (cells, _, skipped) = band_math_guarded(&r, "b1 + b2", &[Undefined::AtLeast(1, 3.0)]).unwrap();
+        assert_eq!((cells, skipped), (vec![1.5, 2.0, NODATA, NODATA], 2));
+        // Nothing undefined: nothing counted.
+        assert_eq!(band_math_guarded(&r, "b1", &[Undefined::AtMost(2, -5.0)]).unwrap().2, 0);
+        // Any of several conditions: 1 + 0.5 is the sum, and band 1 is 3.5 or more in the last cell.
+        let either = [Undefined::SumIs(1, 2, 1.5), Undefined::AtLeast(1, 3.5)];
+        assert_eq!(band_math_guarded(&r, "b1 + b2", &either).unwrap(), (vec![NODATA, 2.0, 2.0, NODATA], 0, 2));
     }
 
     #[test]
