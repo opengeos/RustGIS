@@ -1657,7 +1657,9 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     if g.edges.iter().any(|e| tool(&e.from) && tool(&e.to) && !g.edges.iter().any(|next| next.from == e.to)) {
         s.notify("model.script: a result with no output node may be named differently than a model run names it", false);
     }
-    let cut = g.nodes.iter().filter(|n| n.kind == crate::project::ModelNodeKind::Output);
+    // Only an output fed by a tool renames its result.
+    let cut =
+        g.nodes.iter().filter(|n| n.kind == crate::project::ModelNodeKind::Output && g.edges.iter().any(|e| e.to == n.id && tool(&e.from)));
     let cut = cut.filter(|n| n.name.as_deref().is_some_and(|x| x.trim().chars().count() > 200)).count();
     if cut > 0 {
         let said = format!("model.script: {cut} output name(s) cut to 200 characters");

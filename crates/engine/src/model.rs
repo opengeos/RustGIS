@@ -889,7 +889,8 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
     if let Some(p) = validate(s, g).first() {
         return Err(p.message.clone());
     }
-    let order = topological_order(g).ok_or("The model contains a loop.")?;
+    // A model saved as steps runs step by step, the order its graph's nodes are built in.
+    let order = if removes { topological_order(g).ok_or("The model contains a loop.")? } else { (0..g.nodes.len()).collect() };
     let steps = || order.iter().filter_map(|&i| g.nodes.get(i));
     // Split and Kriging, GeoLibre's and plugins' tools may name their layers after `output` rather
     // than as it, which a connection can't know before the run.
@@ -897,10 +898,8 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
         matches!(tool.id, "split" | "kriging") || rustgis_analysis::resolve_published(tool.id).is_some_and(|r| r.source().is_some())
     };
     let takes_name = |tool: &ToolSpec| tool.params.iter().any(|p| p.name == "output" && p.kind == ParamKind::Text);
-    // The layer names a run has, lowercased as they are matched; tables too, which a tool given
-    // their name would replace.
+    // The layer names a run has, lowercased as they are matched.
     let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
-    taken.extend(s.project.tables.iter().map(|t| t.name.to_ascii_lowercase()));
     // The name each tool's layer ends with, from a replay of the run: a tool's own `output` is
     // taken when it runs (numbered as a new layer is), until an output node renames it.
     let mut names: HashMap<&str, String> = HashMap::new();
@@ -933,9 +932,6 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
     // none a connection reads.
     let mut ends = Vec::new();
     let mut intermediate = Vec::new();
-    // A tool that makes no layer of its own may change what the next one reads (a selection), so
-    // then nothing moves.
-    let may_move = steps().filter(|n| n.kind == ModelNodeKind::Tool).all(|n| tool_of(n).is_some_and(takes_name));
     for n in steps() {
         if n.kind == ModelNodeKind::Input {
             value.insert(n.id.as_str(), n.layer.clone().unwrap_or_default());
@@ -965,8 +961,13 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
                 return Err(format!("{}: a script can't know what its result will be called", tool.name));
             }
             // A run renames and removes map layers, never a table.
-            let table_input =
-                || params.get("input").and_then(Value::as_str).is_some_and(|t| crate::project::find_table(&s.project.tables, t).is_some());
+            let table_input = || {
+                params
+                    .get("target")
+                    .or_else(|| params.get("input"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| crate::project::find_table(&s.project.tables, t).is_some())
+            };
             if matches!(tool.id, "pivotTable" | "tabulateArea" | "tabulateIntersection" | "odCostMatrix")
                 || tool.id == "joinField" && table_input()
             {
@@ -989,7 +990,12 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
         {
             intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
         }
-        let own_name = may_move && name.is_none();
+        // A tool that makes no layer of its own, or a plugin's or GeoLibre's, may change what a
+        // later one reads (a selection): the tools waiting go before it.
+        if !takes_name(tool) || names_itself(tool) {
+            lines.append(&mut ends);
+        }
+        let own_name = removes && name.is_none() && takes_name(tool);
         if let Some(name) = name {
             params.insert("output".into(), json!(name));
             value.insert(n.id.as_str(), name);

@@ -196,12 +196,12 @@ fn an_end_tool_takes_no_name_a_connection_reads() {
 }
 
 #[test]
-fn a_table_of_the_project_is_not_replaced() {
+fn a_tables_name_is_free_for_a_layer_as_in_a_run() {
     let mut s = world();
     s.run("gp.run", &json!({"tool": "summaryStatistics", "params": {"input": "Cities", "field": "pop_max"}})).unwrap();
     let table = s.project.tables[0].name.clone();
     let text = s.run("model.script", &json!({"graph": chain(&table)})).unwrap()["text"].as_str().unwrap().to_string();
-    assert!(text.contains(&format!(r#""output":"{table} 2""#)), "{table}: {text}");
+    assert!(text.contains(&format!(r#""output":"{table}""#)), "{table}: {text}");
 }
 
 #[test]
@@ -284,4 +284,57 @@ fn tools_keep_their_order_around_one_that_changes_the_selection() {
     );
     let text = world().run("model.script", &json!({"graph": graph})).unwrap()["text"].as_str().unwrap().to_string();
     assert!(text.find("selectByAttributes").unwrap() < text.find("buffer").unwrap(), "{text}");
+}
+
+#[test]
+fn a_steps_models_script_keeps_the_order_of_its_steps() {
+    let mut s = world();
+    let steps = json!([{"tool": "buffer", "params": {"input": "Cities", "distance": 5}},
+                       {"tool": "clip", "params": {"input": "%1", "clip": "Countries"}},
+                       {"tool": "selectByAttributes", "params": {"input": "Countries", "where": "pop_est > 1"}}]);
+    s.run("model.new", &json!({"name": "Order", "steps": steps})).unwrap();
+    let text = s.run("model.script", &json!({"name": "Order"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.find(r#""clip""#).unwrap() < text.find("selectByAttributes").unwrap(), "{text}");
+}
+
+#[test]
+fn a_table_joined_in_place_is_refused() {
+    let mut s = world();
+    s.run("gp.run", &json!({"tool": "summaryStatistics", "params": {"input": "Cities", "field": "pop_max"}})).unwrap();
+    let table = s.project.tables[0].name.clone();
+    let params = json!({"joinTable": table, "targetField": "pop_max", "joinField": "pop_max"});
+    let graph = json!({"nodes": [
+        {"id": "i", "kind": "input", "layer": table},
+        {"id": "t", "kind": "tool", "tool": "joinField", "params": params},
+        {"id": "o", "kind": "output", "name": "Joined"}],
+        "edges": [{"from": "i", "fromPort": "out", "to": "t", "toPort": "target"},
+                  {"from": "t", "fromPort": "out", "to": "o", "toPort": "in"}]});
+    let e = s.run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("table"), "{e}");
+}
+
+#[test]
+fn an_unnamed_end_tool_waits_even_after_a_selection_tool() {
+    let graph = over_cities(
+        &[
+            ("s", "selectByAttributes", json!({"where": "pop_max > 1"}), "i"),
+            ("a", "buffer", json!({"distance": 10}), "i"),
+            ("b", "buffer", json!({"distance": 20}), "i"),
+            ("c", "dissolve", json!({}), "b"),
+        ],
+        &[],
+    );
+    let text = world().run("model.script", &json!({"graph": graph})).unwrap()["text"].as_str().unwrap().to_string();
+    let at = |what: &str| text.find(what).unwrap();
+    assert!(at("selectByAttributes") < at(r#""distance":20"#) && at(r#""distance":20"#) < at(r#""distance":10"#), "{text}");
+}
+
+#[test]
+fn a_long_name_on_an_output_nothing_renames_is_not_said() {
+    let mut s = world();
+    let mut graph = chain("Out");
+    graph["nodes"].as_array_mut().unwrap().push(json!({"id": "o2", "kind": "output", "name": "a".repeat(201)}));
+    graph["edges"].as_array_mut().unwrap().push(json!({"from": "i2", "fromPort": "out", "to": "o2", "toPort": "in"}));
+    s.run("model.script", &json!({"graph": graph})).unwrap();
+    assert!(!s.notices.iter().any(|n| n.text.contains("cut to 200")));
 }
