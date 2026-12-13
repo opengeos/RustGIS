@@ -47,7 +47,7 @@ pub(crate) fn show(ui: &mut Ui, registry: &Registry, review: &Review) {
         }
         // Secrets are left out of what is shown (a CREATE SECRET's options, a key): said, so the
         // text isn't taken for the whole query.
-        if review.sql_hidden {
+        if review.secrets_hidden {
             ui.label(RichText::new(tl!("Secret values are hidden here, but the request runs with them.")).small().italics());
         }
         // These are starting defaults, not an exhaustive target list for a composite request.
@@ -123,8 +123,11 @@ pub(crate) fn agent_request(ui: &mut Ui, registry: &Registry, reviews: &[Review]
     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
         for (index, review) in reviews.iter().enumerate() {
             ui.push_id(index, |ui| {
+                // Several reviews on one card are told apart by their number.
                 if reviews.len() > 1 {
                     ui.separator();
+                    let (current, count) = ((index + 1).to_string(), reviews.len().to_string());
+                    ui.label(crate::i18n::fmt("Request {current} of {count}", &[("current", &current), ("count", &count)]));
                 }
                 show(ui, registry, review);
             });

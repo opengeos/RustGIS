@@ -5,24 +5,18 @@
 //! its bands; the dialog's Saved list deletes one. The formula's rules are
 //! [`stac::bands::formula`]'s. Desktop only, as the Index menu is.
 
-#[cfg(not(target_arch = "wasm32"))]
 use rustgis_engine::render::rustgis_tiles::stac::{self, Item, bands as sb};
-#[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::{RustGisApp, i18n};
 
 /// The preference that keeps the saved formulas: a JSON object, name → formula.
-#[cfg(not(target_arch = "wasm32"))]
 const PREF: &str = "stac_formulas";
 
 /// The longest name taken for a formula, in characters.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_NAME: usize = 100;
 
 /// The most formulas kept.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_SAVED: usize = 100;
 
 /// The Custom formula dialog, open on one card.
@@ -41,7 +35,6 @@ pub struct Dialog {
 
 /// The saved formulas, name → formula, read from the preference once and kept. A preference that is
 /// not an object of text (damaged, or from a newer RustGIS) is an error, and is then never written over.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn saved(app: &mut RustGisApp) -> Result<Vec<(String, String)>, String> {
     if app.ui.stac.formulas.is_none() {
         app.ui.stac.formulas = Some(read(crate::assistant::pref(app, PREF).as_deref()));
@@ -50,7 +43,6 @@ pub(crate) fn saved(app: &mut RustGisApp) -> Result<Vec<(String, String)>, Strin
 }
 
 /// The saved formulas in a preference's text (none when there is none).
-#[cfg(not(target_arch = "wasm32"))]
 fn read(pref: Option<&str>) -> Result<Vec<(String, String)>, String> {
     // Empty is none, as `assistant::pref` reads it, so both ways of reading the list agree.
     let Some(text) = pref.filter(|t| !t.is_empty()) else { return Ok(Vec::new()) };
@@ -59,13 +51,11 @@ fn read(pref: Option<&str>) -> Result<Vec<(String, String)>, String> {
     map.iter().map(|(name, f)| f.as_str().map(|f| (name.clone(), f.to_string())).ok_or_else(unread)).collect()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn unread() -> String {
     tl!("The saved formulas can't be read (damaged, or from a newer RustGIS), so they are kept as they are").to_string()
 }
 
 /// The preference's text for a list of formulas.
-#[cfg(not(target_arch = "wasm32"))]
 fn text_of(formulas: &[(String, String)]) -> String {
     let object: serde_json::Map<String, serde_json::Value> = formulas.iter().map(|(n, f)| (n.clone(), json!(f))).collect();
     serde_json::Value::Object(object).to_string()
@@ -73,7 +63,6 @@ fn text_of(formulas: &[(String, String)]) -> String {
 
 /// Whether a change is refused for the cap: only one that grows the list past it, so a list already
 /// longer (edited by hand, or a newer RustGIS's) can still be brought down.
-#[cfg(not(target_arch = "wasm32"))]
 fn over(before: usize, after: usize) -> bool {
     after > MAX_SAVED && after > before
 }
@@ -83,7 +72,6 @@ fn over(before: usize, after: usize) -> bool {
 /// another copy's formulas aren't written over; what is stored but can't be read (damaged, or a
 /// newer RustGIS's) is never written over, and is the error. Without it the change is made on the
 /// list read once, and saved with `save_pref`.
-#[cfg(not(target_arch = "wasm32"))]
 fn change(app: &mut RustGisApp, apply: &dyn Fn(&mut Vec<(String, String)>)) -> Result<(), String> {
     let too_many = || i18n::fmt("At most {n} formulas are kept", &[("n", &MAX_SAVED.to_string())]);
     let Some(update) = &app.services.update_pref else {
@@ -135,7 +123,6 @@ fn change(app: &mut RustGisApp, apply: &dyn Fn(&mut Vec<(String, String)>)) -> R
 }
 
 /// The saved formulas an item's bands can make, as (name, formula), for its Index menu.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn offered(saved: &[(String, String)], bands: &[sb::Band]) -> Vec<(String, String)> {
     let takes = |f: &str| sb::hyphenated(f, bands).is_none() && sb::formula(f).is_ok_and(|f| sb::formula_offered(&f, bands));
     saved.iter().filter(|(_, f)| takes(f)).cloned().collect()
@@ -143,7 +130,6 @@ pub(crate) fn offered(saved: &[(String, String)], bands: &[sb::Band]) -> Vec<(St
 
 /// The layer an item's formula makes: "<item id> <name>", or the name alone where both would pass
 /// the 200 characters `stac.addIndex` takes. Neither is ever cut.
-#[cfg(not(target_arch = "wasm32"))]
 fn layer_name(id: &str, name: &str) -> String {
     if id.chars().count() + 1 + name.chars().count() > 200 { name.to_string() } else { format!("{id} {name}") }
 }
@@ -152,7 +138,6 @@ fn layer_name(id: &str, name: &str) -> String {
 /// own, with progress and Cancel in the Workflows pane, as a built-in index does.
 ///
 /// Returns whether it started; why not (another is under way) is said by the pane and the status bar.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add(app: &mut RustGisApp, item: &Item, name: &str, formula: &str) -> bool {
     let layer = layer_name(&item.id, name);
     let p = json!({"item": stac::item_json(item), "formula": formula, "name": layer, "bbox": "view"});
@@ -161,7 +146,6 @@ pub(crate) fn add(app: &mut RustGisApp, item: &Item, name: &str, formula: &str) 
 }
 
 /// What stops a formula from being added, or `None`: a name and a formula the item's bands can make.
-#[cfg(not(target_arch = "wasm32"))]
 fn problem(name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -186,7 +170,6 @@ fn problem(name: &str, text: &str, bands: &[sb::Band]) -> Option<String> {
 }
 
 /// The names an item's bands go by, for the dialog: common names, else keys, each once.
-#[cfg(not(target_arch = "wasm32"))]
 fn names(bands: &[sb::Band]) -> String {
     let mut seen = std::collections::BTreeSet::new();
     // Common names, then the keys that pick one band by themselves (two assets can share a common name).
@@ -206,7 +189,6 @@ fn names(bands: &[sb::Band]) -> String {
 }
 
 /// Draws the Custom formula dialog while it is open; Add adds the index and remembers the formula.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(mut d) = app.ui.stac.formula.clone() else { return };
     // The item isn't cloned each frame (it carries its footprint), only to be added; its bands are listed afresh.
@@ -305,14 +287,13 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
         // A run that can't start keeps the dialog and what is typed in it.
         let item = app.ui.stac.items.get(d.item).cloned();
         if item.is_some_and(|item| add(app, &item, &name, &text)) {
-            let put = |list: &mut Vec<(String, String)>| {
-                list.retain(|(n, _)| *n != name);
-                list.push((name.clone(), text.clone()));
-                list.sort();
-            };
-            if let Some(e) = (!reused).then(|| change(app, &put).err()).flatten() {
+            match (!reused).then(|| remember(app, &name, &text)) {
                 // A notice, not the pane's line: the dialog closes and Workflows opens, and the run goes on either way.
-                app.session.notify(i18n::fmt("The index was started, but the formula was not remembered: {why}", &[("why", &e)]), true);
+                Some(Err(e)) => {
+                    app.session.notify(i18n::fmt("The index was started, but the formula was not remembered: {why}", &[("why", &e)]), true);
+                }
+                Some(Ok(true)) => app.session.notify(i18n::fmt("Replaced the saved formula {name}", &[("name", &name)]), false),
+                Some(Ok(false)) | None => {}
             }
             app.ui.stac.formula = None;
             return;
@@ -321,8 +302,21 @@ pub(crate) fn dialog(app: &mut RustGisApp, ctx: &egui::Context) {
     app.ui.stac.formula = (open && !cancel).then_some(d);
 }
 
+/// Remembers `text` under `name`, replacing any formula saved under it. Returns whether a different
+/// formula was replaced: Add says so, as it replaces it unasked.
+fn remember(app: &mut RustGisApp, name: &str, text: &str) -> Result<bool, String> {
+    let replaced = std::cell::Cell::new(false);
+    let put = |list: &mut Vec<(String, String)>| {
+        replaced.set(list.iter().any(|(n, t)| n == name && t != text));
+        list.retain(|(n, _)| n != name);
+        list.push((name.to_string(), text.to_string()));
+        list.sort();
+    };
+    change(app, &put)?;
+    Ok(replaced.get())
+}
+
 #[cfg(test)]
-#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::*;
 
@@ -385,6 +379,19 @@ mod tests {
         let prefs = saved_prefs.lock().unwrap().clone();
         assert_eq!(prefs, [(PREF.to_string(), r#"{"Green ratio":"green / red"}"#.to_string())]);
         assert_eq!(read(Some(&prefs[0].1)).unwrap(), list, "what is kept reads back");
+    }
+
+    /// Remembering under a saved name replaces its formula and says so; the same text or a new
+    /// name replaces nothing.
+    #[test]
+    fn remembering_under_a_saved_name_says_it_replaced_the_formula() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.stac.formulas = Some(Ok(vec![("Mine".to_string(), "nir / red".to_string())]));
+        assert_eq!(remember(&mut app, "Mine", "red / nir"), Ok(true));
+        assert_eq!(saved(&mut app).unwrap(), [("Mine".to_string(), "red / nir".to_string())]);
+        assert_eq!(remember(&mut app, "Mine", "red / nir"), Ok(false));
+        assert_eq!(remember(&mut app, "Other", "nir"), Ok(false));
+        assert_eq!(saved(&mut app).unwrap().len(), 2);
     }
 
     /// A list longer than the cap (edited by hand) takes no more, but can be brought down.

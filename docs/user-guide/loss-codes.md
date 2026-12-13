@@ -186,6 +186,15 @@ A layer's mask was cleared because the destination map has no compatible mask la
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
+### `dropped.color-table` { #dropped.color-table }
+
+A raster's colour table was not kept: its colour indexes were resampled as grey values, so the result is drawn in greys, not in the table's colours.
+
+**Where you see it:** a resample by a factor (`raster.process` with the `resample` operation) of a
+raster with a colour table, held or read in place from its file.
+
+**What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
+
 ### `dropped.transparency-mask` { #dropped.transparency-mask }
 
 A TIFF's internal transparency mask was left out, so masked pixels show their stored values.
@@ -251,10 +260,12 @@ A layer's legend swatch was left out because there wasn't memory for its picture
 
 **Where you see it:** exporting or drawing a layout, report or presentation whose legend draws a
 composited swatch for a layer (a see-through, stacked, reference-scaled or overhanging line or
-polygon swatch, a see-through or oversized point swatch, or a see-through block of nested sizes),
-when there isn't memory for the swatch's own picture.
+polygon swatch, a see-through or oversized point swatch, or a block of nested sizes that is
+see-through or has a marker too large for its box), when there isn't memory for the swatch's own
+picture.
 
-**What to do:** Export a smaller page or at a lower dpi, or make the legend or its patch smaller, which may leave memory for it.
+**What to do:** Export a smaller page or at a lower dpi, or make the legend or its patch smaller,
+which may leave memory for it.
 
 ### `dropped.off-page` { #dropped.off-page }
 
@@ -513,7 +524,7 @@ Text could not be represented in its source or destination encoding, so replacem
 
 A number or time was rounded to what the format or the field holds.
 
-**Where you see it:** exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32.
+**Where you see it:** exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read.
 
 **What to do:** Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).
 
@@ -529,7 +540,7 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.
 
-**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`), and drawing or exporting its layout. The notice names the frame and the reason.
+**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, or that the frame's map can't place). The notice names the frame and the reason.
 
 **What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.
 
@@ -564,6 +575,14 @@ Positions were moved to fit the coordinate system they were written in, for exam
 **Where you see it:** exporting in Web Mercator.
 
 **What to do:** Export in a coordinate system that holds the positions, such as WGS 84.
+
+### `changed.label-field` { #changed.label-field }
+
+A label class of a saved style applied to a layer named a field the layer doesn't have, so it labels another of the layer's fields: the Default class keeps the layer's own label field, and another class takes the Default class's field (or the first field that looks like a name).
+
+**Where you see it:** applying a saved style (`style.apply`) whose labels name a field the layer doesn't have, unless the class labels by an expression the layer can read; refreshing a service layer (`service.refresh`) whose service no longer gives a field a label class labels by. The notice names each class, the field the style gave it and the field it labels now.
+
+**What to do:** Add the field the style names to the layer, or set the label class's field or text in the layer's labels.
 
 ### `changed.stale-sidecar` { #changed.stale-sidecar }
 
@@ -663,9 +682,9 @@ A height or other value was interpolated across cells with no value: a place on 
 
 A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).
 
-**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print) or viewing one for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
+**Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
-**What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
+**What to do:** Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.
 
 ### `approximated.sight-line` { #approximated.sight-line }
 
@@ -674,6 +693,14 @@ A line of sight read the ground at points more than a cell apart, because it rea
 **Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest, or one part of which has no place in the raster's coordinate system (read as hidden, the points along it unmeasured). The notice gives the spacing, or how many points were read.
 
 **What to do:** Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
+
+### `approximated.overlay-share` { #approximated.overlay-share }
+
+An overlay tool took a feature's share of a zone from the map plane where the ground differs: a feature that crosses the antimeridian without being split there was taken the long way round, as the map draws it, and for a polygon with an edge beyond 85.05 degrees running east or west, or one so narrow next to its zones that the overlay's rounding can move its area by more than 1%, its share and its area on the ground can disagree.
+
+**Where you see it:** Tabulate Intersection (`tabulateIntersection`), and Summarize Within (`countPoints`) with line or polygon summary features, in the analysis plane. One notice says, for each case, how many zone and class (or summary) features it applies to.
+
+**What to do:** Split features at the antimeridian, and keep polygons' edges beyond 85.05 degrees along meridians, before running the tool; for a very narrow polygon, check its result against Calculate Geometry (`edit.calculateGeometry`) on the clipped parts.
 
 ### `approximated.line-overlap` { #approximated.line-overlap }
 

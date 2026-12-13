@@ -32,7 +32,7 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_layers",
-            description: "Everything about the open project in one call: its path and unsaved changes, the view (centre, lon/lat extent, scale, projection), the active layer, its layers in table-of-contents order, top first (id, name, group, type, source, lon/lat extent and feature count (the whole table's, whatever its definition query), selection, definition query (with it, shown and shownExtent: the feature count and extent the map draws; for a layer read in place shown counts only the features loaded, shownOf \"loaded\", and shownExtent stays the source's whole extent), renderer, labels, fields, visibility), its web tile layers (XYZ, WMS, vector tiles; index 0 on top, each with the layer it's drawn over, changed with map.setTiles), basemap, tables and layouts with their map frames.",
+            description: "Everything about the open project in one call: its path and unsaved changes, the view (centre, lon/lat extent, scale, projection), the active layer, its layers in table-of-contents order, top first (id, name, group, type, source, lon/lat extent and feature count (the whole table's, whatever its definition query), selection, definition query (with it, shown and shownExtent: the feature count and extent the query alone lets through, read with no map scale, time window or display filters; for a layer read in place shown counts only the features loaded, shownOf \"loaded\", and shownExtent stays the source's whole extent), renderer, labels, fields, visibility), its web tile layers (XYZ, WMS, vector tiles; index 0 on top, each with the layer it's drawn over, changed with map.setTiles), basemap, tables and layouts with their map frames.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -125,7 +125,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_features",
-            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Compute values without changing the project, for example expressions [{\"name\": \"size\", \"expression\": \"area('km2')\"}] with order_by \"size DESC\" and limit 1. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
+            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Compute values without changing the project, for example expressions [{\"name\": \"size\", \"expression\": \"area('km2')\"}] with order_by \"size DESC\" and limit 1. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these, or _computed when expressions are given, is given as field:<name> (field:field:<name> where that is a field's name too).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -140,9 +140,9 @@ pub fn defs() -> Vec<ToolDef> {
                             "properties": {"name": {"type": "string"}, "expression": {"type": "string"}},
                             "required": ["name", "expression"]
                         },
-                        "description": "Named expressions in the same language as where. Values appear under _computed in each returned row. Missing values are null and sort last in either direction. Evaluation errors stop the call."
+                        "description": "Named expressions in the same language as where. Values appear under _computed in each returned row. Missing values are null and sort last in either direction. An evaluation error stops the call: in the expression order_by names, on any matching row; in the others, on a returned row."
                     },
-                    "order_by": {"type": "string", "description": "Sort by a field or expression name. An exact expression name takes precedence over an ASC or DESC suffix."},
+                    "order_by": {"type": "string", "description": "Sort by a field or expression name. An expression name takes precedence over a field of the same name, and an exact expression name over an ASC or DESC suffix."},
                     "descending": {"type": "boolean"},
                     "selected": {"type": "boolean", "description": "Only the selected rows"},
                     "limit": {"type": "integer", "description": "At most this many rows (default 20, at most 200)"}
@@ -413,6 +413,9 @@ fn draw_map(s: &mut Session, region: Option<[f64; 4]>, asked: (Option<f64>, Opti
         }
     };
     let (camera, view_size) = (s.map().camera, s.view_size);
+    // A region isn't the map's view: its tiles failing or loading leave the status `map.tiles`
+    // gives for the view as it was (#4201).
+    let _off_view = fitted.is_some().then(rustgis_engine::render::rustgis_tiles::status::off_view);
     let drawn = draw_within(asked_w, asked_h, max, |w, h| {
         if let Some(e) = &fitted {
             // Fitted at the picture's own size, which the image then keeps.
@@ -680,6 +683,7 @@ const MAX_DEPTH: usize = 16;
 /// `pmtiles:…@`) replaced by its plain address. Commands return the bound addresses the app needs
 /// to use a connection's login; the model and MCP clients get only the public ones. Active
 /// raw secrets are scrubbed too, including an echo with no wrapper in the result.
+/// `public_attribute_text` runs the same steps on a bounded prefix: keep the two in step.
 fn public_text(text: String) -> String {
     rustgis_engine::sources::scrub_s3_wrappers(&rustgis_engine::render::rustgis_tiles::logins::scrub(&text))
 }
@@ -1437,6 +1441,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         } else {
             (by, descending)
         };
+        // `exact` matched the whole text; once a suffix is taken off, the rest may name one too.
         let key = if let Some((alias, expr)) = exact.or_else(|| expressions.iter().find(|(alias, _)| *alias == by)) {
             ReadOrder::Expression(alias, expr)
         } else {
