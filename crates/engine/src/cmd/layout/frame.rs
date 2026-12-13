@@ -271,30 +271,49 @@ pub(in crate::cmd::layout) fn scale_text_mm(text: &str, text_pt: f64, bold: bool
 /// must stay off, a copy's number aside ([`unnumbered`], #4406).
 const PLACED_OVER_MAP: [&str; 5] = ["Legend Box", "Locator", "Locator Inset", "Locator Globe", "North Arrow"];
 
-/// `name` without the ` <digits>` [`crate::cmd::numbered_within`] gives a copy, so the name a
-/// publication gives an element is found again with a copy's number (#4406).
-fn unnumbered(name: &str) -> &str {
-    match name.rsplit_once(' ') {
-        Some((base, number)) if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => base,
-        _ => name,
+/// `name` without the ` <digits>` tokens [`crate::cmd::numbered_within`] appends, one for each copy
+/// made from it, so the name a publication gives an element is found again however often it has
+/// been copied (#4406).
+fn unnumbered(mut name: &str) -> &str {
+    while let Some((base, number)) = name.rsplit_once(' ') {
+        if base.is_empty() || number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        name = base;
     }
+    name
 }
+
+/// How far outside a legend its own box may reach on a side: the publication insets the legend 2 mm
+/// inside its box (`legend_pad = 2.0` in `cmd/layout/publication/mod.rs`), leaving 2 mm more for a
+/// box drawn by hand (#4406).
+const LEGEND_BOX_REACH_MM: f64 = 4.0;
+
+/// A rounding, for a side that is on the legend's own rather than outside it.
+const LEGEND_BOX_EPSILON_MM: f64 = 0.01;
 
 /// What a publication places over its map, which a scale bar box measured again must stay off, as
 /// a notice names it: `None` for anything else. A kind says what it is for a north arrow, a legend,
 /// a locator (a map frame that outlines another frame) and the legend's box, a rectangle named as
-/// the publication names it or holding the legend (#4406); any other kind is one of
+/// the publication names it or hugging the legend (#4406); any other kind is one of
 /// [`PLACED_OVER_MAP`] by the name it was given, a copy's number aside, as it always was: a name is
 /// the user's to change (#4398), so kind and name are each asked. The name still says which one.
 fn placed_over_map(l: &Layout, e: &rustgis_map::layout::Element) -> Option<String> {
     let what = |e: &rustgis_map::layout::Element| e.name.to_lowercase().replace(" box", "");
-    // The legend sits in the box drawn round it, which is a plain rectangle like any other.
-    let holds_legend = |boxed: &rustgis_map::layout::Element| {
-        let inside = |legend: &rustgis_map::layout::Element| {
-            let (x, y, w, h) = legend.bounds();
-            [(x, y), (x + w, y), (x, y + h), (x + w, y + h)].into_iter().all(|(x, y)| boxed.contains(x, y))
-        };
-        l.elements.iter().any(|x| matches!(x.kind, ElementKind::Legend { .. }) && inside(x))
+    // A rectangle hugging a legend is the box drawn round it; one reaching further is a banner,
+    // veil or frame of the user's own, which the scale bar has always grown over. Both boxes are
+    // unturned: an element turns about the centre of its box, so a legend and its box turned
+    // together keep the same reach on every side.
+    let hugs_legend = |boxed: &rustgis_map::layout::Element| {
+        let (bx, by, bw, bh) = boxed.background_box();
+        let (br, bb) = (bx + bw, by + bh);
+        // A side outside the legend's own, or on it, by no more than the reach.
+        let starts = |b: f64, l: f64| b <= l + LEGEND_BOX_EPSILON_MM && b >= l - LEGEND_BOX_REACH_MM;
+        let ends = |b: f64, l: f64| b >= l - LEGEND_BOX_EPSILON_MM && b <= l + LEGEND_BOX_REACH_MM;
+        l.elements.iter().filter(|x| matches!(x.kind, ElementKind::Legend { .. })).any(|legend| {
+            let (lx, ly, lw, lh) = legend.background_box();
+            starts(bx, lx) && ends(br, lx + lw) && starts(by, ly) && ends(bb, ly + lh)
+        })
     };
     match &e.kind {
         ElementKind::NorthArrow { .. } => Some("north arrow".to_string()),
@@ -302,7 +321,7 @@ fn placed_over_map(l: &Layout, e: &rustgis_map::layout::Element) -> Option<Strin
         ElementKind::MapFrame { extent_of, more_extents, .. } if extent_of.is_some() || !more_extents.is_empty() => {
             Some(e.name.to_lowercase())
         }
-        ElementKind::Rectangle { .. } if unnumbered(&e.name) == "Legend Box" || holds_legend(e) => Some(what(e)),
+        ElementKind::Rectangle { .. } if unnumbered(&e.name) == "Legend Box" || hugs_legend(e) => Some(what(e)),
         _ if PLACED_OVER_MAP.contains(&unnumbered(&e.name)) => Some(what(e)),
         _ => None,
     }

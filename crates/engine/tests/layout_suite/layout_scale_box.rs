@@ -3,7 +3,7 @@
 //! some of them are, and the names a publication gives them are found with a copy's number aside.
 
 use super::*;
-use rustgis_map::layout::Element;
+use rustgis_map::layout::{Element, ElementKind, ExtentIndicator};
 
 fn publish(s: &mut Session, parts: Value) -> Result<Value, String> {
     let mut p = json!({"profile": "a4-portrait", "extent": [-30.0, -30.0, -20.0, -22.0]});
@@ -65,8 +65,14 @@ fn said(notices: &[String], what: &str) {
     assert!(notices.iter().any(|t| t.contains(&want)), "{want} not in {notices:?}");
 }
 
+fn grew_over_no_one(s: &mut Session, boxed: &Element) {
+    let (after, said) = grow(s);
+    assert!(after.w > boxed.w, "the box grew from {} mm", boxed.w);
+    assert!(!said.iter().any(|t| t.contains("would now cover")), "nothing said: {said:?}");
+}
+
 /// The scale box stays off the legend box under its own name, and under one its user gives it: a
-/// renamed box is still the rectangle holding the legend (#4398, #4406).
+/// renamed box hugging its legend is still the legend's box (#4398, #4406).
 #[test]
 fn a_scale_box_measured_again_stays_off_the_legend_box_however_named() {
     let (mut s, _) = sheet(json!({}));
@@ -81,7 +87,8 @@ fn a_scale_box_measured_again_stays_off_the_legend_box_however_named() {
     said(&grow_over(&mut s, &boxed, &[legend_box, legend]), "key");
 }
 
-/// A numbered copy of the legend box is still a legend's box (#4406).
+/// A numbered copy of the legend box is still a legend's box (#4406), and so is a copy of the copy,
+/// numbered again.
 #[test]
 fn a_scale_box_measured_again_stays_off_a_copy_of_the_legend_box() {
     let (mut s, _) = sheet(json!({}));
@@ -90,6 +97,14 @@ fn a_scale_box_measured_again_stays_off_a_copy_of_the_legend_box() {
     assert_eq!(copy["name"], "Legend Box 2");
     let copy = copy["element"].as_u64().unwrap() as u32;
     said(&grow_over(&mut s, &boxed, &[copy]), "legend 2");
+
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let copy = s.run("layout.duplicateElement", &json!({"element": id(&s, "Legend Box")})).unwrap()["element"].as_u64().unwrap() as u32;
+    let twice = s.run("layout.duplicateElement", &json!({"element": copy})).unwrap();
+    assert_eq!(twice["name"], "Legend Box 2 2");
+    let twice = twice["element"].as_u64().unwrap() as u32;
+    said(&grow_over(&mut s, &boxed, &[twice]), "legend 2 2");
 }
 
 /// A rectangle of the user's own is no legend's box: the box is measured again over it as it
@@ -99,12 +114,29 @@ fn a_scale_box_measured_again_grows_over_a_plain_rectangle() {
     let (mut s, _) = sheet(json!({}));
     let boxed = narrow(&mut s);
     let own = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap() as u32;
-    // A neatline frames the page, and is a plain rectangle over it once moved like any other.
-    assert_eq!(find(&s, "Neatline").id, own);
+    s.run("layout.update", &json!({"element": own, "name": "Frame Of Mine"})).unwrap();
+    assert_eq!(find(&s, "Frame Of Mine").id, own);
     beside(&mut s, &boxed, &[own]);
-    let (after, said) = grow(&mut s);
-    assert!(after.w > boxed.w, "the box grew from {} mm", boxed.w);
-    assert!(!said.iter().any(|t| t.contains("would now cover")), "nothing said: {said:?}");
+    grew_over_no_one(&mut s, &boxed);
+}
+
+/// A frame of the user's own drawn round the legend, 30 mm clear of it on every side, is no
+/// legend's box either: the box is measured again over it (#4406).
+#[test]
+fn a_scale_box_measured_again_grows_over_a_frame_drawn_round_the_legend() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let page_h = s.project.layouts.last().unwrap().height;
+    // Its right edge a millimetre into the width the box grows to, and its top and bottom round the
+    // box's row: a frame over the map, drawn round a legend 30 mm inside it on every side.
+    let (right, top) = (boxed.x - 1.0, (boxed.y - 130.0).max(5.0));
+    let bottom = (boxed.y + boxed.h + 10.0).min(page_h - 2.0);
+    let (fx, fy, fw, fh) = (right - 100.0, top, 100.0, bottom - top);
+    let legend = s.run("layout.addElement", &json!({"kind": "legend"})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run("layout.update", &json!({"element": legend, "x": fx + 30.0, "y": fy + 30.0, "w": fw - 60.0, "h": fh - 60.0})).unwrap();
+    let own = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run("layout.update", &json!({"element": own, "name": "Frame Of Mine", "x": fx, "y": fy, "w": fw, "h": fh})).unwrap();
+    grew_over_no_one(&mut s, &boxed);
 }
 
 /// A locator is a frame that outlines another, so a renamed one and a numbered copy are kept clear
@@ -134,6 +166,27 @@ fn a_scale_box_measured_again_stays_off_a_locator_however_named_or_copied() {
     said(&grow_over(&mut s, &boxed, &[copy]), "locator 2");
 }
 
+/// A frame a file saves with its outline only in `more_extents`, its first empty, is a locator too
+/// (#3394, #4406).
+#[test]
+fn a_scale_box_measured_again_stays_off_a_frame_outlined_through_more_extents() {
+    let (mut s, _) = sheet(json!({"locator": "inset"}));
+    let boxed = narrow(&mut s);
+    let locator = id(&s, "Locator");
+    let li = s.project.layouts.len() - 1;
+    if let Some(ElementKind::MapFrame { extent_of, more_extents, .. }) =
+        s.project.layouts.get_mut(li).and_then(|l| l.element_mut(locator)).map(|e| &mut e.kind)
+    {
+        more_extents.extend(extent_of.take().map(|of| ExtentIndicator {
+            of,
+            color: rustgis_map::layout::INDICATOR_COLOR,
+            width: rustgis_map::layout::INDICATOR_WIDTH,
+            fill: None,
+        }));
+    }
+    said(&grow_over(&mut s, &boxed, &[locator]), "locator");
+}
+
 /// An element of another kind named as one a publication places over its map is kept clear of, as
 /// its name always did (#4406): here an ellipse named as the north arrow.
 #[test]
@@ -145,13 +198,20 @@ fn a_scale_box_measured_again_stays_off_another_kind_named_north_arrow() {
     said(&grow_over(&mut s, &boxed, &[arrow]), "north arrow");
 }
 
+/// A legend with no box round it is kept clear of by its kind (#4406).
+#[test]
+fn a_scale_box_measured_again_stays_off_a_legend_without_a_box() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    let legend = s.run("layout.addElement", &json!({"kind": "legend"})).unwrap()["element"].as_u64().unwrap() as u32;
+    said(&grow_over(&mut s, &boxed, &[legend]), "legend 2");
+}
+
 /// A box with nothing near it is measured again and says nothing: the keep-clear rule holds the
 /// box only where it would newly cover one of them.
 #[test]
 fn a_scale_box_measured_again_says_nothing_it_leaves_clear() {
     let (mut s, _) = sheet(json!({}));
     let boxed = narrow(&mut s);
-    let (after, said) = grow(&mut s);
-    assert!(after.w > boxed.w, "the box grew from {} mm", boxed.w);
-    assert!(!said.iter().any(|t| t.contains("would now cover")), "nothing said: {said:?}");
+    grew_over_no_one(&mut s, &boxed);
 }
