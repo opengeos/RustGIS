@@ -489,6 +489,10 @@ impl Session {
         start: impl FnOnce(&mut Session) -> Result<Work, String>,
     ) -> CmdResult {
         self.summary_room(command, true)?;
+        // Its layers are added only while the call's authority lasts (an Assistant stopped, a
+        // plugin removed or the project replaced since adds nothing): an authority that can't be
+        // captured starts nothing, as for the app's other late work (#4510).
+        let owner = Some(self.continuation()?);
         let work = start(self)?;
         self.next_request += 1;
         let n = self.next_request;
@@ -497,9 +501,6 @@ impl Session {
         if let Some(o) = params.as_object_mut() {
             o.remove("ran");
         }
-        // Its layers are added only while the call's authority lasts: an Assistant stopped, a
-        // plugin removed or the project replaced since adds nothing.
-        let owner = self.continuation().ok();
         self.url_waits.direct.push((n, params, owner));
         self.url_waits.read_summary(Left { n, command, work, still, capture }, command);
         // It changed nothing yet: no Undo step, as a download left to the app takes none.

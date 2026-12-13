@@ -318,3 +318,25 @@ fn a_failed_scripts_read_keeps_its_turn() {
     assert!(!landed[0].cancelled);
     s.set_cubes_with_callbacks(false);
 }
+
+/// A direct summary whose caller's authority can't be captured (here, asked for outside any
+/// admitted command) is refused before anything is read (#4510): it would otherwise land with no
+/// authority to check.
+#[test]
+fn a_direct_summary_without_its_callers_authority_starts_nothing() {
+    let (api, _) = super::cube_mask::collection();
+    let mut s = Session::new(Project::default());
+    s.set_cubes_with_callbacks(true);
+    let p = json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+        "end": "2024-02-29", "stat": "mean"});
+    let started = std::cell::Cell::new(false);
+    let r = crate::cmd::plugins::summary::direct(&mut s, "cube.reduce", &p, |_| {
+        started.set(true);
+        Err("not to be started".into())
+    });
+    let e = r.expect("a collection's summary in the browser is left").unwrap_err();
+    assert!(e.contains("authorized initiating operation"), "{e}");
+    assert!(!started.get(), "its read wasn't prepared");
+    assert!(s.plugin_summaries().is_empty() && s.cube_summaries_landed().is_empty());
+    s.set_cubes_with_callbacks(false);
+}
