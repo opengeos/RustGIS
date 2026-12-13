@@ -156,7 +156,8 @@ const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 /// (#4230). Opened to write, SQLite rolls such a journal back: it reads the super-journal it names,
 /// wherever that is, and may delete it. RustGIS never writes a transaction over several databases,
 /// so a journal it left behind never names one; any other journal is left for SQLite to roll back.
-/// On Unix SQLite names the journal after the file a link leads to, so that one is read too.
+/// SQLite may name the journal after the file a link leads to (on Unix it does), so the journal
+/// beside that file is read too, on every system.
 fn refuse_super_journal(path: &Path) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     for db in std::iter::once(path.to_path_buf()).chain(std::fs::canonicalize(path).ok()) {
