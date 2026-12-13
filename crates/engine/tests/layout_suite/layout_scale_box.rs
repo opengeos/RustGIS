@@ -107,6 +107,32 @@ fn a_scale_box_measured_again_stays_off_a_turned_box_hugging_its_legend() {
     said(&notices, "key");
 }
 
+/// A surround exactly the reach out, turned with its legend, is still the legend's box after the
+/// turn and the unturn round it: a rounding past 4 mm must not lose it (#4406).
+#[test]
+fn a_scale_box_measured_again_stays_off_a_turned_box_exactly_the_reach_out() {
+    let (mut s, _) = sheet(json!({}));
+    let boxed = narrow(&mut s);
+    // The legend at (118.7, 50) 10 mm square and the box round it at (114.7, 46) 18 mm square: 4 mm
+    // clear on every side, both turned 30° about their common centre.
+    let legend = s.run("layout.addElement", &json!({"kind": "legend"})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run("layout.update", &json!({"element": legend, "x": 118.7, "y": 50.0, "w": 10.0, "h": 10.0, "rotation": 30.0})).unwrap();
+    let own = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap() as u32;
+    s.run(
+        "layout.update",
+        &json!({"element": own, "name": "Frame Of Mine", "x": 114.7, "y": 46.0, "w": 18.0, "h": 18.0, "rotation": 30.0}),
+    )
+    .unwrap();
+    // The scale bar's box brought over it, its bottom edge in the surround's 4 mm margin: a longer
+    // text and another scale make it grow into the surround.
+    for element in [id(&s, "Scale Box"), id(&s, "Scale Bar"), id(&s, "Scale")] {
+        s.run("layout.update", &json!({"element": element, "x": 137.0, "y": 63.0})).unwrap();
+    }
+    let (after, notices) = grow(&mut s);
+    assert_eq!((after.x, after.w), (137.0, boxed.w), "the box stays as it was");
+    said(&notices, "frame of mine");
+}
+
 /// A numbered copy of the legend box is still a legend's box (#4406), and so is a copy of the copy,
 /// numbered again.
 #[test]

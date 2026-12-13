@@ -317,9 +317,10 @@ fn placed_over_map(l: &Layout, e: &rustgis_map::layout::Element) -> Option<Strin
     let hugs_legend = |boxed: &rustgis_map::layout::Element| {
         let (bx, by, bw, bh) = boxed.background_box();
         let (br, bb) = (bx + bw, by + bh);
-        // A side outside the legend's own, or on it, by no more than the reach.
-        let starts = |b: f64, l: f64| b <= l + LEGEND_BOX_EPSILON_MM && b >= l - LEGEND_BOX_REACH_MM;
-        let ends = |b: f64, l: f64| b >= l - LEGEND_BOX_EPSILON_MM && b <= l + LEGEND_BOX_REACH_MM;
+        // A side outside the legend's own, or on it, by no more than the reach; the reach itself
+        // takes the rounding of the turn and the unturn.
+        let starts = |b: f64, l: f64| b <= l + LEGEND_BOX_EPSILON_MM && b >= l - LEGEND_BOX_REACH_MM - LEGEND_BOX_EPSILON_MM;
+        let ends = |b: f64, l: f64| b >= l - LEGEND_BOX_EPSILON_MM && b <= l + LEGEND_BOX_REACH_MM + LEGEND_BOX_EPSILON_MM;
         l.elements.iter().filter(|x| matches!(x.kind, ElementKind::Legend { .. })).any(|legend| {
             let (lx, ly, lw, lh) = legend.background_box();
             let centre = (legend.x + legend.w / 2.0, legend.y + legend.h / 2.0);
