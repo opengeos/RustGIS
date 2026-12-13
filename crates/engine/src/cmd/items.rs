@@ -829,26 +829,48 @@ pub(super) struct LabelsPut {
     foreign: usize,
     lost: usize,
     relock: bool,
+    /// Each class the labels give on a field the layer doesn't have, said as the field it named
+    /// and the field it labels instead (#4382).
+    moved: Vec<String>,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
 /// its own features, in the class of the same name (Default in Default). Unless `as_given` (a
 /// pasted symbology, whose fields were checked against the layer), the label field stays if the
-/// new one isn't in the layer, and classes on a missing field move to another.
+/// new one isn't in the layer, and classes on a missing field move to another, said.
 pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling, as_given: bool) -> LabelsPut {
     let field = l.labels.default.field.clone();
     let (foreign, lost) = carry_moves(&l.labels, &mut labels);
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
+    // The field each class of the labels given names, Default first: a class whose field the
+    // layer doesn't have is moved to another below, and the labels then show that field's text.
+    let named: Vec<String> = std::iter::once(&labels.default).chain(labels.classes.iter()).map(|c| c.field.clone()).collect();
     l.labels = labels;
     if as_given {
-        return LabelsPut { foreign, lost, relock };
+        return LabelsPut { foreign, lost, relock, moved: Vec::new() };
     }
     if l.dataset.field_index(&l.labels.default.field).is_none() {
         l.labels.default.field = field;
     }
     l.labels.repoint_missing_fields(&l.dataset);
-    LabelsPut { foreign, lost, relock }
+    let by_text = |c: &rustgis_map::symbology::LabelClass| {
+        c.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok())
+    };
+    let mut moved = Vec::new();
+    for (c, was) in std::iter::once(&l.labels.default).chain(l.labels.classes.iter()).zip(named) {
+        // Labels turned off show nothing either way, a class that named no field labels nothing, and
+        // one whose text expression still reads shows the same text on either field.
+        if l.labels.enabled && c.field != was && !was.is_empty() && !by_text(c) {
+            moved.push(format!("{} labels {} instead of {}", c.name, field_said(&c.field), field_said(&was)));
+        }
+    }
+    LabelsPut { foreign, lost, relock, moved }
+}
+
+/// A field name as a label notice says it, or "no field" when a class names none.
+fn field_said(field: &str) -> String {
+    if field.is_empty() { "no field".to_string() } else { format!("'{}'", crate::clip(field, 80)) }
 }
 
 impl LabelsPut {
@@ -865,6 +887,7 @@ impl LabelsPut {
         self.foreign = self.foreign.max(other.foreign);
         self.lost = self.lost.saturating_add(other.lost);
         self.relock |= other.relock;
+        self.moved.extend(other.moved);
     }
 
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
@@ -877,6 +900,22 @@ impl LabelsPut {
         }
         if self.foreign > 0 {
             s.notify(format!("{} saved label move(s) in {what} not applied: they name the features of {origin}", self.foreign), false);
+        }
+        // The labels stay on the layer, on a field it has: said as the loss it is (#4382).
+        if !self.moved.is_empty() {
+            let text = if self.moved.len() == 1 {
+                format!(
+                    "{what}: 1 label class now labels another field (or none), because the layer doesn't have the field it named: {}",
+                    crate::listed(&self.moved)
+                )
+            } else {
+                format!(
+                    "{what}: {} label classes now label other fields (or none), because the layer doesn't have the fields they named: {}",
+                    self.moved.len(),
+                    crate::listed(&self.moved)
+                )
+            };
+            s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
         }
         if self.lost > 0 {
             let text = format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost);

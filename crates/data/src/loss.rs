@@ -401,6 +401,12 @@ loss_codes! {
         "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
         "Export in a coordinate system that holds the positions, such as WGS 84."
     ),
+    ChangedLabelField => (
+        "changed.label-field",
+        Changed,
+        "A label class named a field that the layer it was put on doesn't have, so the class labels another field of the layer and the map shows that field's text.",
+        "Give the layer a field of that name, or set the label class's field to one the layer has (Label Field, `labels.field`)."
+    ),
     ApproximatedNorthSvg => (
         "approximated.north-svg",
         Approximated,

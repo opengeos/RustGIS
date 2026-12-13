@@ -532,6 +532,14 @@ Positions were moved to fit the coordinate system they were written in, for exam
 
 **What to do:** Export in a coordinate system that holds the positions, such as WGS 84.
 
+### `changed.label-field` { #changed.label-field }
+
+A label class named a field that the layer it was put on doesn't have, so the class labels another field of the layer and the map shows that field's text.
+
+**Where you see it:** applying a saved style (`style.apply`) whose labels name a field the layer doesn't have: the Default class keeps the layer's own label field, and every other class on a missing field moves to it (or, when the layer has no field to keep, to its first name-like field, or to none). A class whose text expression still reads, and a style whose labels are off, are not said. The notice names the classes and the fields.
+
+**What to do:** Give the layer a field of that name, or set the label class's field to one the layer has (Label Field, `labels.field`).
+
 ### `changed.stale-sidecar` { #changed.stale-sidecar }
 
 A companion file was left behind and may no longer match the data written.

@@ -7134,6 +7134,67 @@ fn applying_a_style_keeps_the_layers_own_label_moves() {
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 saved label move(s) in style Moved not applied")));
 }
 
+/// A style's labels on fields the layer doesn't have are put on a field it has: applying it says
+/// which classes moved and the fields involved, once, as a loss (#4382); a style whose fields the
+/// layer has says nothing, and the labels are put on as before.
+#[test]
+fn applying_a_style_says_which_label_classes_moved_off_a_missing_field() {
+    use rustgis_data::loss::LossCode;
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let own = s.map().layer(id).unwrap().labels.default.field.clone();
+    assert!(s.map().layer(id).unwrap().dataset.field_index(&own).is_some(), "the sample labels by a field it has: {own}");
+    let coded = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ChangedLabelField)).map(|n| n.text.clone()).collect()
+    };
+    // A style whose Default class and named class both name fields the layer hasn't.
+    s.run("style.new", &json!({"layer": id, "name": "Away"})).unwrap();
+    {
+        let st = s.project.styles.iter_mut().find(|t| t.name == "Away").unwrap();
+        st.labels.enabled = true;
+        st.labels.default.field = "gone".into();
+        let mut class = st.labels.default.clone();
+        class.name = "Coded".into();
+        class.field = "gone too".into();
+        st.labels.classes.push(class);
+    }
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": id, "name": "Away"})).unwrap();
+    let said = coded(&s, mark);
+    assert_eq!(said.len(), 1, "{:?}", s.notices_since(mark));
+    let text = &said[0];
+    assert!(text.starts_with("style Away: 2 label classes"), "{text}");
+    for part in ["Default", "Coded", "'gone'", "'gone too'", &format!("'{own}'")] {
+        assert!(text.contains(part), "{part} in {text}");
+    }
+    // The labels are put on as before: the layer keeps its own field, and the class moves to it.
+    let l = s.map().layer(id).unwrap();
+    assert_eq!((l.labels.default.field.as_str(), l.labels.classes[0].field.as_str()), (own.as_str(), own.as_str()));
+    // A style made from the layer afterwards names fields it has: nothing is said.
+    s.run("style.new", &json!({"layer": id, "name": "Here"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": id, "name": "Here"})).unwrap();
+    assert!(coded(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
+    // Labels turned off show nothing on either field: nothing is said.
+    {
+        let st = s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap();
+        st.labels.enabled = false;
+        st.labels.default.field = "gone".into();
+    }
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": id, "name": "Here"})).unwrap();
+    assert!(coded(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
+    s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap().labels.enabled = true;
+    // The Default class alone, which keeps the layer's own field.
+    s.project.styles.iter_mut().find(|t| t.name == "Here").unwrap().labels.default.field = "gone".into();
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": id, "name": "Here"})).unwrap();
+    let said = coded(&s, mark);
+    assert_eq!(said.len(), 1, "{:?}", s.notices_since(mark));
+    assert!(said[0].starts_with("style Here: 1 label class now labels another field"), "{}", said[0]);
+    assert!(said[0].contains(&format!("Default labels '{own}' instead of 'gone'")), "{}", said[0]);
+}
+
 /// Styles: a name given past 200 characters is refused, not cut; a file's styles past the 1,000
 /// one file adds, names cut to fit and styles a later one of the same name replaces are said, one
 /// notice a kind with its count (#1972). Within the limits, nothing is said.
