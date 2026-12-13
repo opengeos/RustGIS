@@ -317,7 +317,7 @@ fn a_file_named_after_a_result_nothing_named_is_refused() {
     let params = json!({"minZoom": 0, "maxZoom": 1});
     let graph = over_cities(&[("a", "buffer", json!({"distance": 10}), "i"), ("t", "vectorToPmtiles", params, "a")], &[]);
     let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
-    assert!(e.contains("file"), "{e}");
+    assert!(e.contains("writes a file"), "{e}");
 }
 
 #[test]
@@ -382,5 +382,20 @@ fn a_file_of_a_tools_result_is_refused_though_an_output_renames_it() {
     let params = json!({"minZoom": 0, "maxZoom": 1});
     let graph = over_cities(&[("a", "buffer", json!({"distance": 10}), "i"), ("t", "vectorToPmtiles", params, "a")], &[("Final", "a")]);
     let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
-    assert!(e.contains("file"), "{e}");
+    assert!(e.contains("writes a file"), "{e}");
+}
+
+#[test]
+fn a_numbered_default_name_is_said() {
+    let mut s = world();
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": 1, "output": "Buffer"}})).unwrap();
+    s.run("model.script", &json!({"graph": over_cities(&[("a", "buffer", json!({"distance": 10}), "i")], &[])})).unwrap();
+    assert!(s.notices.iter().any(|n| n.text.contains("written numbered")));
+}
+
+#[test]
+fn a_tool_that_writes_a_file_is_refused_even_on_an_input_layer() {
+    let graph = over_cities(&[("t", "vectorToPmtiles", json!({"minZoom": 0, "maxZoom": 1}), "i")], &[]);
+    let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("writes a file"), "{e}");
 }

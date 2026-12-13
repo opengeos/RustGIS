@@ -977,7 +977,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
     }
     for n in steps() {
         if let Some(tool) = named(n) {
-            let (name, _) = names.entry(n.id.as_str()).or_insert_with(|| (free(tool.name, false, None).0, false));
+            let (name, _) = names.entry(n.id.as_str()).or_insert_with(|| free(tool.name, false, None));
             // Checked as numbered: a tool that cuts a name would cut the number off.
             if name.chars().count() > 200 {
                 return Err(format!("{}: the name of its result is over 200 characters", tool.name));
@@ -1033,16 +1033,13 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
             params.insert("output".into(), json!(name));
             layers.insert(n.id.clone(), json!(name));
             value.insert(n.id.as_str(), name);
-        } else if SCRIPT_NO_LAYER.contains(&tool.id) || crate::cmd::gp::writes_files(tool) {
+        } else if crate::cmd::gp::writes_files(tool) {
+            // So no script of a model, one passed from a file's included, writes a file.
+            return Err(format!("{}: it writes a file, which a script from a model doesn't", tool.name));
+        } else if SCRIPT_NO_LAYER.contains(&tool.id) {
             // A run fails at an output node with no layer to name.
             if read || feeds(ModelNodeKind::Output) {
                 return Err(format!("{}: it makes no new layer, so a script can't say what the next node reads", tool.name));
-            }
-            // A file, and what is in it, can be named after the layer read, which a run may hold
-            // under another name at that point.
-            let from_tool = g.edges.iter().any(|e| e.to == n.id && g.nodes.iter().any(|m| m.id == e.from && m.kind == ModelNodeKind::Tool));
-            if from_tool && crate::cmd::gp::writes_files(tool) {
-                return Err(format!("{}: its file can be named after the result it reads; export that result on its own", tool.name));
             }
         } else {
             return Err(format!("{}: a script can't write it, as the name of its result isn't known before it runs", tool.name));
