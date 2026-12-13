@@ -17,6 +17,8 @@ mod anchored;
 #[cfg(test)]
 mod drawn_tests;
 mod format;
+#[cfg(test)]
+mod frame_shape_tests;
 mod handles;
 mod interact;
 #[cfg(test)]
