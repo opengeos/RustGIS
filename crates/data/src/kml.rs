@@ -239,7 +239,9 @@ fn schema_strings<'a>(root: Node<'a, '_>) -> HashSet<(&'a str, &'a str)> {
     let mut strings = HashSet::new();
     for schema in root.descendants().filter(|n| local(n) == "Schema") {
         let Some(id) = schema.attribute("id") else { continue };
-        for field in schema.children().filter(|n| local(n) == "SimpleField" && n.attribute("type") == Some("string")) {
+        // A type written with a prefix (`xs:string`) or spaces is the same type.
+        let string = |n: &Node| n.attribute("type").map(str::trim).and_then(|t| t.rsplit(':').next()) == Some("string");
+        for field in schema.children().filter(|n| local(n) == "SimpleField" && string(n)) {
             if let Some(name) = field.attribute("name") {
                 strings.insert((id, name));
             }
@@ -785,6 +787,11 @@ impl Reader {
                 keys.push((k.clone(), k.clone()));
                 continue;
             };
+            // A key only a schema declares, which no placemark carries, holds nothing: it takes
+            // no column, and leaves the fixed one free for a key that repeats it.
+            if !self.rows.iter().any(|r| r.data.iter().any(|(dk, _)| dk == k)) {
+                continue;
+            }
             let repeats = |r: &Row| {
                 let fixed = match i {
                     0 => r.name.as_deref(),
@@ -1611,6 +1618,38 @@ mod tests {
             assert_eq!(back.value(0, index), &Value::Text("Port".into()));
         }
         assert!(layers[0].report.messages.iter().any(|m| m.contains("'name' → 'name_1'")));
+    }
+
+    /// A schema field named like a fixed column that no placemark carries doesn't take that
+    /// column from a key whose values repeat it.
+    #[test]
+    fn a_schema_only_key_leaves_the_name_column_to_one_that_repeats_it() {
+        let doc = r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+            <Schema name="s" id="s"><SimpleField name="NAME" type="string"/></Schema>
+            <Placemark><name>Port</name><ExtendedData><Data name="name"><value>Port</value></Data></ExtendedData>
+            <Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"#;
+        let layers = read("places.kml", doc.as_bytes()).unwrap();
+        let names: Vec<&str> = layers[0].dataset.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["name", "description", "folder", "style"]);
+        assert!(layers[0].report.messages.iter().all(|m| !m.contains("renamed")), "{:?}", layers[0].report.messages);
+    }
+
+    /// A schema type written with a prefix keeps its column as text, as `string` does.
+    #[test]
+    fn a_prefixed_schema_string_type_keeps_its_column_as_text() {
+        for ty in ["string", "xs:string", " string "] {
+            let doc = format!(
+                r##"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+                <Schema name="s" id="s"><SimpleField name="code" type="{ty}"/></Schema>
+                <Placemark><ExtendedData><SchemaData schemaUrl="#s"><SimpleData name="code">007</SimpleData></SchemaData></ExtendedData>
+                <Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"##
+            );
+            let layers = read("codes.kml", doc.as_bytes()).unwrap();
+            let ds = &layers[0].dataset;
+            let k = ds.fields.iter().position(|f| f.name == "code").unwrap();
+            assert_eq!(ds.fields[k].ty, FieldType::Text, "{ty:?}");
+            assert_eq!(ds.value(0, k), &Value::Text("007".into()), "{ty:?}");
+        }
     }
 
     #[test]

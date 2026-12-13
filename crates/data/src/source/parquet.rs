@@ -572,7 +572,8 @@ impl ParquetSource {
             // Nothing of a file read by its address is fetched only to word a notice.
             let known = Some(src.info.extent).filter(|e| !e.is_empty() || src.remote.is_some()).or_else(|| src.peek_extent());
             let known = known.unwrap_or(Extent::EMPTY);
-            if column.unknown_crs {
+            // A file with no rows has no coordinates to place: nothing is assumed of them.
+            if column.unknown_crs && count != Some(0) {
                 src.info.notes.push(declared::unknown_note(&known));
             } else if known.beyond_lonlat() && !in_assumed {
                 src.info.notes.push(column.beyond_note());

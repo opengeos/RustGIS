@@ -540,6 +540,11 @@ mod tests {
 
     /// As [`file`], of a line from `at` when `line`.
     fn file_of(columns: &[(&str, Option<LogicalType>)], at: Coord, metadata: &[(&str, String)], line: bool) -> Vec<u8> {
+        file_rows(columns, at, metadata, line, 1)
+    }
+
+    /// As [`file_of`], with `rows` rows (0 or 1).
+    fn file_rows(columns: &[(&str, Option<LogicalType>)], at: Coord, metadata: &[(&str, String)], line: bool, rows: usize) -> Vec<u8> {
         let fields = columns
             .iter()
             .map(|(name, ty)| {
@@ -558,7 +563,8 @@ mod tests {
         let mut group = writer.next_row_group().unwrap();
         while let Some(mut column) = group.next_column().unwrap() {
             let wkb = crate::wkb::encode(&geometry);
-            column.typed::<ByteArrayType>().write_batch(&[wkb.into()], None, None).unwrap();
+            let values: Vec<parquet::data_type::ByteArray> = std::iter::repeat_n(wkb.into(), rows).collect();
+            column.typed::<ByteArrayType>().write_batch(&values, None, None).unwrap();
             column.close().unwrap();
         }
         group.close().unwrap();
@@ -673,6 +679,10 @@ mod tests {
             assert_eq!(metres.len(), 1, "{metres:?}");
             assert_eq!(metres[0].0, Some(LossCode::AssumedCrs));
             assert!(metres[0].1.contains("are not longitude/latitude") && metres[0].1.contains("Define Projection"), "{metres:?}");
+            // A file with no rows has no coordinates the unknown system could misplace.
+            let empty = ParquetSource::open_bytes(file_rows(&columns, DEGREES, &metadata, false, 0), "t").unwrap();
+            assert_eq!(notes(&empty), [], "{columns:?}");
+            assert_eq!(empty.refusal(), None);
         }
     }
 

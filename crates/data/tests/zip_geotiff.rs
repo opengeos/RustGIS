@@ -90,7 +90,7 @@ fn an_ovr_and_a_world_file_in_the_zip_are_named_not_read() {
         m.raster
             .lost
             .iter()
-            .filter(|n| n.loss == Some(LossCode::DroppedFeature) && n.text.contains(name))
+            .filter(|n| n.loss == Some(LossCode::DroppedArchivedSidecar) && n.text.contains(name))
             .map(|n| n.text.clone())
             .collect::<Vec<_>>()
     };
@@ -132,7 +132,7 @@ fn damaged_and_hostile_archives_are_errors_not_panics() {
     let at = lying.windows(4).position(|w| w == [0x50, 0x4B, 0x01, 0x02]).unwrap();
     lying[at + 24..at + 28].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
     let e = read_zip_geotiff("t.zip", &lying, "d/m.tif").map(|_| ()).unwrap_err().to_string();
-    assert!(e.contains("too large"), "{e}");
+    assert!(e.contains("too large") && e.ends_with("; unzip the archive and add the GeoTIFF by itself"), "{e}");
 }
 
 #[test]
@@ -202,7 +202,17 @@ const WGS84: [u16; 12] = [1, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326];
 
 fn session_only(m: &rustgis_data::io::ZipGeoTiff, sidecar: &str) -> bool {
     let said = format!("{sidecar}: its settings apply to this session only; the project keeps the GeoTIFF as it is in the zip");
-    m.raster.lost.iter().any(|n| n.text.contains(&said))
+    m.raster.lost.iter().any(|n| n.text.contains(&said) && n.loss == Some(LossCode::DroppedArchivedSidecar))
+}
+
+/// A member named with a backslash finds its sidecar named the same way.
+#[test]
+fn a_member_named_with_a_backslash_finds_its_sidecar() {
+    let pam = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>"#;
+    let bytes = zip(&[("d\\m.tif", tiff(7.0)), ("d\\m.tif.aux.xml", pam.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &bytes, "d\\m.tif").unwrap();
+    assert_eq!(m.raster.nodata, Some(7.0));
+    assert!(session_only(&m, "d\\m.tif.aux.xml"), "{:?}", m.raster.lost);
 }
 
 #[test]

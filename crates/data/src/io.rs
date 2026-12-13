@@ -6213,7 +6213,8 @@ impl GroupedColumn {
 
 /// What a read says of a column [`grouped_column`] looked at, if anything.
 fn grouped_note(column: &str, verdict: &GroupedColumn) -> Option<crate::loss::Note> {
-    let column = crate::loss::shown(column);
+    // Quoted as a note about several columns quotes their names, a long one cut.
+    let column = quoted_value(column);
     let count = |n: usize| if n == 1 { "1 value".to_string() } else { format!("{n} values") };
     let text = match verdict {
         GroupedColumn::NotGrouped => return None,
@@ -6908,9 +6909,12 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
             )));
         }
     };
+    // Both sides spelled alike: a member named with a backslash (`a\b.tif`) finds its sidecar
+    // (`a\b.tif.aux.xml`) whichever separator the paths built from it use.
+    let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
     let beside = |paths: Vec<std::path::PathBuf>| -> Vec<String> {
-        let wanted: Vec<String> = paths.iter().map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase()).collect();
-        files.iter().filter(|n| wanted.contains(&n.to_ascii_lowercase())).cloned().collect()
+        let wanted: Vec<String> = paths.iter().map(|p| norm(&p.to_string_lossy())).collect();
+        files.iter().filter(|n| wanted.contains(&norm(n))).cloned().collect()
     };
     // The sidecars there are, in the order GDAL reads them (`x.tif.aux.xml`, then `x.aux.xml`).
     let sidecars: Vec<String> =
@@ -6937,7 +6941,7 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         let mut got = crate::zip::read_matching_each_within(bytes, last, left, each)?;
         got.pop().map(|(_, data)| data).ok_or_else(|| "it couldn't be read".to_string())
     };
-    let data = one(&member, left, usize::MAX).map_err(|e| fail(error_said(&e)))?;
+    let data = one(&member, left, usize::MAX).map_err(|e| fail(zip_geotiff_error(&e)))?;
     left = left.saturating_sub(data.len());
     let pam_most = usize::try_from(crate::raster::pam::MAX_BYTES).unwrap_or(usize::MAX);
     let candidates = sidecars.iter().map(|name| {
@@ -6955,7 +6959,7 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         && (!pam.bands.is_empty() || pam.crs.is_some() || pam.transform.is_some())
     {
         raster.lost.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
+            crate::loss::LossCode::DroppedArchivedSidecar,
             format!("{sidecar}: its settings apply to this session only; the project keeps the GeoTIFF as it is in the zip"),
         ));
     }
@@ -6965,7 +6969,7 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     if !world.is_empty() {
         let (are, them) = if world.len() == 1 { ("is", "it") } else { ("are", "them") };
         raster.lost.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
+            crate::loss::LossCode::DroppedArchivedSidecar,
             format!("{} in the archive {are} not read; unzip it and add the GeoTIFF by itself to use {them}", names_said(&world)),
         ));
     }
@@ -6973,11 +6977,18 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     if !ovr.is_empty() {
         let (are, them) = if ovr.len() == 1 { ("is", "it") } else { ("are", "them") };
         raster.lost.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
+            crate::loss::LossCode::DroppedArchivedSidecar,
             format!("{} in the archive {are} not read; external .tif.ovr overviews aren't read for a GeoTIFF added by itself either, so unzipping won't use {them}", names_said(&ovr)),
         ));
     }
     Ok(ZipGeoTiff { raster, bytes: std::sync::Arc::new(data), file_name })
+}
+
+/// What reading a GeoTIFF member of a zip refused, with the way out when it was too large to
+/// expand from the archive: the GeoTIFF added by itself is read in place when it is tiled.
+fn zip_geotiff_error(e: &str) -> String {
+    let said = error_said(e);
+    if e.contains(" is too large: ") { format!("{said}; unzip the archive and add the GeoTIFF by itself") } else { said }
 }
 
 /// Most layers and standalone tables read together from one zip archive.
