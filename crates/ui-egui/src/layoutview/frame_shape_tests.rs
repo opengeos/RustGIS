@@ -72,7 +72,11 @@ fn a_frame_is_shaped_by_a_layer_from_its_format_pane() {
     h.run_steps(2);
     h.key_press(Key::Enter);
     h.run_steps(3);
-    assert_eq!(shape(&h, li, id), FrameShape::Layer { layer: "Countries".into(), filter: Some("NAME = 'Brazil'".into()) });
+    let brazil = FrameShape::Layer { layer: "Countries".into(), filter: Some("NAME = 'Brazil'".into()) };
+    assert_eq!(shape(&h, li, id), brazil);
+    // Picking its layer again keeps the filter.
+    pick(&mut h, "Polygons of Countries");
+    assert_eq!(shape(&h, li, id), brazil);
     pick(&mut h, "Circle");
     assert_eq!(shape(&h, li, id), FrameShape::Circle);
     pick(&mut h, "Circle");

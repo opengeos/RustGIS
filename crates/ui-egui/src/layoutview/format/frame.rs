@@ -514,7 +514,8 @@ fn shape_rows(
             for layer in &layers {
                 let on = matches!(shape, FrameShape::Layer { layer: l, .. } if l.eq_ignore_ascii_case(layer));
                 let label = crate::i18n::fmt("Polygons of {layer}", &[("layer", layer.as_str())]);
-                if ui.selectable_label(on, label).clicked() {
+                // Its own layer picked again keeps its filter.
+                if ui.selectable_label(on, label).clicked() && !on {
                     update(app, json!({"shape": {"layer": layer}}));
                 }
             }
