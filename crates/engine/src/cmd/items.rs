@@ -831,7 +831,7 @@ pub(super) struct LabelsPut {
     relock: bool,
     /// Each class the labels give on a field the layer doesn't have, said as the field it named
     /// and the field it labels instead (#4382).
-    moved: Vec<String>,
+    moved: Vec<crate::notice_text::NoticeText>,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
@@ -863,15 +863,19 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
         // that named no field labels nothing, but is moved to one all the same, and labels turned
         // off show that field once turned on, so both are said.
         if c.field != was && !by_text(c) {
-            moved.push(format!("{} labels {} instead of {}", crate::clip(&c.name, 80), field_said(&c.field), field_said(&was)));
+            moved.push(crate::notice_text::NoticeText::format(
+                "{class} labels {to} instead of {from}",
+                [("class", crate::clip(&c.name, 80).into()), ("to", field_said(&c.field)), ("from", field_said(&was))],
+            ));
         }
     }
     LabelsPut { foreign, lost, relock, moved }
 }
 
 /// A field name as a label notice says it, or "no field" when a class names none.
-fn field_said(field: &str) -> String {
-    if field.is_empty() { "no field".to_string() } else { format!("'{}'", crate::clip(field, 80)) }
+fn field_said(field: &str) -> crate::notice_text::NoticeText {
+    use crate::notice_text::NoticeText;
+    if field.is_empty() { NoticeText::term("no field") } else { format!("'{}'", crate::clip(field, 80)).into() }
 }
 
 impl LabelsPut {
@@ -905,7 +909,7 @@ impl LabelsPut {
         // A class's labels moved to the layer's own field, or to none: said as the loss it is (#4382).
         if !self.moved.is_empty() {
             use crate::notice_text::NoticeText;
-            let list = ("list", crate::listed(&self.moved).into());
+            let list: (&str, NoticeText) = ("list", NoticeText::list_capped(self.moved.clone()));
             let text = if self.moved.len() == 1 {
                 NoticeText::format(
                     "{what}: 1 label class now labels another field (or none), because the layer doesn't have the field it named, or it named none: {list}",
