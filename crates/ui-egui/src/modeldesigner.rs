@@ -416,7 +416,8 @@ fn copy_as_script(app: &mut RustGisApp, ctx: &egui::Context) {
         app.mb.log(tl!("A model from a file can't become a script.").to_string(), LogKind::Error);
         return;
     }
-    match app.run("model.script", json!({"name": app.mb.name.trim(), "graph": app.mb.graph})) {
+    // No name: the engine would take an unsaved canvas for a file's model of the same name.
+    match app.run("model.script", json!({"graph": app.mb.graph})) {
         Ok(v) => {
             ctx.copy_text(v["text"].as_str().unwrap_or_default().to_string());
             app.mb.log(tl!("Copied the script."), LogKind::Ok);
@@ -2379,6 +2380,10 @@ mod tests {
             })
         };
         assert!(copied(&mut app).unwrap().starts_with("gp.run "));
+        // A canvas of the user's own that shares a file's model's name is still theirs.
+        app.run("model.new", json!({"name": "Theirs", "graph": app.mb.graph, "imported": true})).unwrap();
+        app.mb.name = "Theirs".into();
+        assert!(copied(&mut app).is_some(), "{:?}", app.mb.log);
         app.mb.imported = true;
         assert_eq!(copied(&mut app), None);
         assert!(matches!(app.mb.log.last(), Some((_, LogKind::Error))));
