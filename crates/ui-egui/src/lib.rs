@@ -434,6 +434,16 @@ pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
     )
 }
 
+/// [`bug`] in logical order, for a message that goes into another as one of its values
+/// ([`i18n::fmt`] puts the whole into display form once).
+pub(crate) fn bug_raw(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    let incident = rustgis_engine::data::incident::caught(payload);
+    crate::i18n::fmt_raw(
+        "{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report",
+        &[("what", what), ("id", &incident.id)],
+    )
+}
+
 /// Runs `work` on a thread of its own named `name`, off the frame. When the system refuses one,
 /// `slot` gets the refusal as its error instead and `work` is dropped unrun, so the job ends with
 /// an error rather than the app (AGENTS.md › Use the threads). In the browser, which has no
@@ -4572,8 +4582,11 @@ impl RustGisApp {
 
     fn identify_in_popup(&mut self, params: &Value) -> Result<Value, String> {
         let mark = self.session.notice_mark();
-        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params)
-            .inspect_err(|error| self.command_failed("identify", error, mark))?;
+        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params).inspect_err(|error| {
+            // The last click's answer isn't this one's: it closes, as Explore's does.
+            self.map.popup = None;
+            self.command_failed("identify", error, mark);
+        })?;
         let info = ahead.identify_candidates().cloned().unwrap_or(Value::Null);
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {

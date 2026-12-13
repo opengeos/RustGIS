@@ -19,6 +19,8 @@ mod layout_removed_layer;
 mod drop_shadow;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/shared_raster_files.rs"]
+mod shared_raster_files;
 #[path = "tests/style_apply_notices.rs"]
 mod style_apply_notices;
 #[path = "tests/symbology_copy.rs"]
@@ -28,6 +30,8 @@ mod symbology_copy;
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
 
+#[path = "tests/esri_packages.rs"]
+mod esri_packages;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/grads_url.rs"]
 mod grads_url;
@@ -404,6 +408,7 @@ fn world_samples_are_copies_of_the_one_built() {
     let layer = first.maps.first_mut().and_then(|m| m.layers.iter_mut().find(|l| l.name == "Cities")).unwrap();
     assert!(layer.dataset.features.set_value(0, 0, changed.clone()).is_some());
     assert_eq!(*cities(&first).value(0, 0), changed);
+    assert_eq!(*cities(&second).value(0, 0), built, "a sample copied before the change keeps the built value");
     assert_eq!(*cities(&sample::world_project()).value(0, 0), built);
 }
 
@@ -6412,7 +6417,8 @@ pub(crate) type Panics = std::collections::BTreeMap<(String, String), (usize, St
 pub(crate) fn assert_no_panics(panics: &Panics) {
     let list: Vec<String> =
         panics.iter().map(|((id, caught), (n, first))| format!("{id}: {caught}\n    {n} run(s), first {first}")).collect();
-    assert!(list.is_empty(), "{} panic(s) caught:\n{}", list.len(), list.join("\n"));
+    let runs: usize = panics.values().map(|(n, _)| n).sum();
+    assert!(list.is_empty(), "{runs} panic(s) caught, {} distinct by command and message:\n{}", list.len(), list.join("\n"));
 }
 
 /// Every command with junk parameters returns Ok or Err, never panics, and leaves a usable session.
@@ -14573,7 +14579,15 @@ fn plugin_tools_run_on_an_empty_map() {
             s.run("gp.run", &json!({"tool": tool, "params": {}})).unwrap();
         }
         assert_eq!(s.map().layer_by_name("Made").unwrap().dataset.features.len(), 1);
+        // The first layer on the map is framed, as an added one is: its point at (1, 2).
+        let c = s.map().center_lonlat();
+        assert!((c.x - 1.0).abs() < 1e-6 && (c.y - 2.0).abs() < 1e-6, "background {background}: centred on {c:?}");
     }
+    // On a map that holds something, the view stays where the user put it.
+    let mut s = world();
+    let before = s.map().center_lonlat();
+    s.run("gp.run", &json!({"tool": tool, "params": {}})).unwrap();
+    assert_eq!(s.map().center_lonlat(), before);
     rustgis_plugins::unload("eng-empty-map");
 }
 
@@ -15375,6 +15389,41 @@ fn reports_group_summarise_relate_export_and_reopen() {
     assert_eq!(s.project.reports.len(), before - 1);
     s.undo();
     assert_eq!(s.project.reports.len(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A report's or a presentation's page past the renderer's budget is drawn at a lower dpi than
+/// asked, and says so as the approximation it is (#3463), as a layout's does; a page drawn at
+/// the dpi asked says nothing of it.
+#[test]
+fn report_and_presentation_pages_past_the_budget_say_their_resolution() {
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-page-scale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    s.run("report.new", &json!({"layer": "Cities", "name": "Big", "width": 1000, "height": 1000})).unwrap();
+    let i = s.project.reports.iter().position(|r| r.name == "Big").unwrap();
+    let (doc, pages) = crate::cmd::report::pages(&s, i).unwrap();
+    let note = |dpi: f64, format: &str| {
+        rustgis_render::report::page_scale_notice(&doc, &pages, 0, dpi, &s.project.layouts, &s.project.maps, format)
+    };
+    let png = note(600.0, "PNG").unwrap();
+    assert!(png.starts_with("The PNG is drawn at") && png.contains("not the 600 dpi asked"), "{png}");
+    assert!(note(600.0, "PDF").unwrap().contains("not the 600 dpi asked"));
+    assert_eq!(note(72.0, "PNG"), None);
+    // Exported at a dpi the page holds, nothing is said of its resolution.
+    let mark = s.notice_mark();
+    s.run("report.export", &json!({"report": "Big", "path": dir.join("big.png").to_str().unwrap(), "dpi": 24})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ApproximatedResolution)));
+    s.run("presentation.new", &json!({"name": "Deck"})).unwrap();
+    s.run("presentation.blankPage", &json!({"title": "One"})).unwrap();
+    assert_eq!(crate::cmd::presentation::page_scale(&s, 0, 0, 48.0, "PNG"), None);
+    let mark = s.notice_mark();
+    s.run("presentation.export", &json!({"path": dir.join("deck.png").to_str().unwrap(), "dpi": 48})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ApproximatedResolution)));
+    (s.project.presentations[0].width, s.project.presentations[0].height) = (2000.0, 2000.0);
+    let note = crate::cmd::presentation::page_scale(&s, 0, 0, 300.0, "PDF").unwrap();
+    assert!(note.contains("not the 300 dpi asked"), "{note}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -19349,7 +19398,7 @@ fn geopackage_attribute_tables_are_not_silently_omitted() {
         let notes = skipped(&s);
         assert_eq!(notes.len(), 1, "bytes={bytes}: {notes:?}");
         assert!(notes[0].contains("2 attribute-only table(s)") && notes[0].contains("mixed.gpkg"), "{notes:?}");
-        assert!(s.notices.iter().any(|n| n.text.contains("1 tiles table(s) not added")), "bytes={bytes}: {:?}", s.notices);
+        assert!(s.notices.iter().any(|n| n.text.contains("1 raster table(s) not added: 'imagery'")), "bytes={bytes}: {:?}", s.notices);
     }
     // Selecting one feature table deliberately does not claim to add the whole file.
     let mut selected = Session::new(Project::default());
@@ -19391,6 +19440,263 @@ fn geopackage_attribute_tables_are_not_silently_omitted() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Minimal uncompressed 32-bit float grayscale TIFF for GeoPackage 2D gridded coverage tests.
+#[cfg(not(target_arch = "wasm32"))]
+fn minimal_f32_tiff(w: u32, h: u32, pixels: &[f32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Little-endian TIFF header, IFD at offset 8.
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    let data_bytes = (pixels.len() * 4) as u32;
+    let entries: &[(u16, u16, u32, u32)] = &[
+        (256, 4, 1, w),          // ImageWidth
+        (257, 4, 1, h),          // ImageLength
+        (258, 3, 1, 32),         // BitsPerSample = 32
+        (259, 3, 1, 1),          // Compression = None
+        (262, 3, 1, 1),          // Photometric = MinIsBlack
+        (273, 4, 1, 0),          // StripOffsets (patched below)
+        (277, 3, 1, 1),          // SamplesPerPixel = 1
+        (278, 4, 1, h),          // RowsPerStrip
+        (279, 4, 1, data_bytes), // StripByteCounts
+        (339, 3, 1, 3),          // SampleFormat = IEEEFP (3)
+    ];
+    let strip_offset = 8u32 + 2 + (entries.len() as u32) * 12 + 4;
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for &(tag, ty, count, val) in entries {
+        let val = if tag == 273 { strip_offset } else { val };
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+    for &p in pixels {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn add_relevo_coverage_table(conn: &rusqlite::Connection) {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gpkg_spatial_ref_sys (
+            srs_name TEXT NOT NULL,
+            srs_id INTEGER NOT NULL PRIMARY KEY,
+            organization TEXT NOT NULL,
+            organization_coordsys_id INTEGER NOT NULL,
+            definition TEXT NOT NULL,
+            description TEXT
+         );
+         INSERT OR IGNORE INTO gpkg_spatial_ref_sys VALUES
+            ('WGS 84 / Pseudo-Mercator', 3857, 'EPSG', 3857, 'PROJCS[\"WGS 84 / Pseudo-Mercator\"]', NULL);
+         CREATE TABLE IF NOT EXISTS gpkg_contents (
+            table_name TEXT NOT NULL PRIMARY KEY,
+            data_type TEXT NOT NULL,
+            identifier TEXT,
+            description TEXT DEFAULT '',
+            last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+            min_x DOUBLE,
+            min_y DOUBLE,
+            max_x DOUBLE,
+            max_y DOUBLE,
+            srs_id INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS gpkg_tile_matrix_set (
+            table_name TEXT NOT NULL PRIMARY KEY,
+            srs_id INTEGER NOT NULL,
+            min_x DOUBLE NOT NULL,
+            min_y DOUBLE NOT NULL,
+            max_x DOUBLE NOT NULL,
+            max_y DOUBLE NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS gpkg_tile_matrix (
+            table_name TEXT NOT NULL,
+            zoom_level INTEGER NOT NULL,
+            matrix_width INTEGER NOT NULL,
+            matrix_height INTEGER NOT NULL,
+            tile_width INTEGER NOT NULL,
+            tile_height INTEGER NOT NULL,
+            pixel_x_size DOUBLE NOT NULL,
+            pixel_y_size DOUBLE NOT NULL,
+            PRIMARY KEY (table_name, zoom_level)
+         );
+         CREATE TABLE IF NOT EXISTS gpkg_2d_gridded_coverage_ancillary (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tile_matrix_set_name TEXT NOT NULL UNIQUE,
+            datatype TEXT NOT NULL DEFAULT 'float',
+            scale REAL NOT NULL DEFAULT 1.0,
+            offset REAL NOT NULL DEFAULT 0.0,
+            precision REAL DEFAULT 1.0,
+            data_null REAL,
+            grid_cell_encoding TEXT DEFAULT 'grid-value-is-center'
+         );
+         INSERT INTO gpkg_contents (table_name, data_type, identifier, min_x, min_y, max_x, max_y, srs_id)
+            VALUES ('relevo', '2d-gridded-coverage', 'relevo', 0.0, 0.0, 40.0, 40.0, 3857);
+         INSERT INTO gpkg_tile_matrix_set VALUES ('relevo', 3857, 0.0, 0.0, 40.0, 40.0);
+         INSERT INTO gpkg_tile_matrix VALUES ('relevo', 0, 1, 1, 4, 4, 10.0, 10.0);
+         INSERT INTO gpkg_2d_gridded_coverage_ancillary (tile_matrix_set_name, datatype, scale, offset, precision, data_null, grid_cell_encoding)
+            VALUES ('relevo', 'float', 1.0, 0.0, 1.0, -9999.0, 'grid-value-is-center');
+         CREATE TABLE relevo (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            zoom_level INTEGER NOT NULL,
+            tile_column INTEGER NOT NULL,
+            tile_row INTEGER NOT NULL,
+            tile_data BLOB NOT NULL
+         );",
+    )
+    .unwrap();
+    let mut pixels = vec![250.5f32; 16];
+    pixels[0] = 512.25;
+    pixels[1] = -9999.0;
+    let blob = minimal_f32_tiff(4, 4, &pixels);
+    conn.execute("INSERT INTO relevo (zoom_level, tile_column, tile_row, tile_data) VALUES (0, 0, 0, ?1)", [blob]).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn geopackage_raster_add_list_mixed_raster_only_and_reopen() {
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-raster-engine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Raster-only GeoPackage
+    let raster_only = dir.join("dem.gpkg");
+    {
+        let conn = rusqlite::Connection::open(&raster_only).unwrap();
+        add_relevo_coverage_table(&conn);
+    }
+
+    // info.fileLayers lists the raster table (and link=true succeeds cleanly without failing on raster-only).
+    let mut s = Session::new(Project::default());
+    let listed = s.run("info.fileLayers", &json!({"path": raster_only, "link": true})).unwrap();
+    assert_eq!(listed["count"], json!(1));
+    assert_eq!(listed["layers"], json!(["relevo"]));
+
+    // Selecting "layer": "relevo" adds a raster layer with exact pixels and CRS.
+    let added = s.run("layer.addData", &json!({"path": raster_only, "layer": "relevo", "stream": false, "qgisStyle": false})).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    let layer = s.map().layer(id).unwrap();
+    let rl = layer.raster.as_ref().expect("relevo should open as a raster layer");
+    let r = rl.data.as_ref().unwrap();
+    assert_eq!((r.width, r.height, r.band_count()), (4, 4, 1));
+    assert_eq!(r.value(0, 0, 0), Some(512.25));
+    assert_eq!(r.value(0, 1, 0), None);
+    assert_eq!(rl.subdataset.as_deref(), Some("relevo"));
+
+    // Save project and reopen in a fresh Session: raster layer reloads from the GeoPackage.
+    let saved = serde_json::to_string(&s.project).unwrap();
+    let mut reopened: Project = serde_json::from_str(&saved).unwrap();
+    let reopened_rl = reopened.maps[0].layers[0].raster.as_mut().unwrap();
+    assert!(reopened_rl.data.is_none());
+    reopened_rl.reload().unwrap();
+    let reloaded = reopened_rl.data.as_ref().unwrap();
+    assert_eq!((reloaded.width, reloaded.height), (4, 4));
+    assert_eq!(reloaded.value(0, 0, 0), Some(512.25));
+    assert_eq!(reloaded.value(0, 1, 0), None);
+
+    // Without "layer", a raster-only GeoPackage succeeds (no longer fails with "no feature tables").
+    let mut s_all = Session::new(Project::default());
+    let out = s_all.run("layer.addData", &json!({"path": raster_only, "qgisStyle": false})).unwrap();
+    assert_eq!(out["layers"].as_array().unwrap().len(), 1);
+    assert!(s_all.map().layers[0].raster.is_some());
+
+    // Desktop byte upload (with and without "layer") + embedded reopen.
+    let bytes = std::sync::Arc::new(std::fs::read(&raster_only).unwrap());
+    let mut s_bytes = Session::new(Project::default());
+    crate::cmd::layer::add_source(
+        &mut s_bytes,
+        &json!({"layer": "relevo"}),
+        crate::cmd::layer::Origin::Bytes("dem.gpkg", bytes.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(s_bytes.map().layers.len(), 1);
+    let saved_bytes = serde_json::to_string(&s_bytes.project).unwrap();
+    let mut reopened_bytes: Project = serde_json::from_str(&saved_bytes).unwrap();
+    let emb_rl = reopened_bytes.maps[0].layers[0].raster.as_mut().unwrap();
+    emb_rl.reload().unwrap();
+    assert_eq!(emb_rl.data.as_ref().unwrap().value(0, 0, 0), Some(512.25));
+
+    // 2. Mixed GeoPackage (feature table + raster table)
+    let mixed = dir.join("mixed_raster.gpkg");
+    let mut writer = world();
+    writer.run("share.exportLayer", &json!({"layer": "Cities", "path": mixed, "tableName": "cities"})).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&mixed).unwrap();
+        add_relevo_coverage_table(&conn);
+    }
+    let mut s_mix = Session::new(Project::default());
+    let mix_listed = s_mix.run("info.fileLayers", &json!({"path": mixed})).unwrap();
+    assert_eq!(mix_listed["layers"], json!(["cities", "relevo"]));
+
+    let mix_out = s_mix.run("layer.addData", &json!({"path": mixed, "qgisStyle": false})).unwrap();
+    assert_eq!(mix_out["layers"].as_array().unwrap().len(), 2);
+    assert_eq!(s_mix.map().layers.iter().filter(|l| l.raster.is_some()).count(), 1);
+    assert_eq!(s_mix.map().layers.iter().filter(|l| l.raster.is_none()).count(), 1);
+
+    // Asking for a nonexistent table names both feature and raster tables in the error.
+    let err = s_mix.run("layer.addData", &json!({"path": mixed, "layer": "nope", "qgisStyle": false})).unwrap_err().to_string();
+    assert!(err.contains("cities") && err.contains("relevo"), "error should list both tables: {err}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once() {
+    if isolate_process_test("tests::geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once") {
+        return;
+    }
+    use rustgis_analysis::control::Control;
+    let dir = std::env::temp_dir().join(format!("rustgis-gpkg-raster-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dem.gpkg");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        add_relevo_coverage_table(&conn);
+        // Two raster tables listed in the catalog with no tiles or tile matrix set to read.
+        conn.execute_batch("INSERT INTO gpkg_contents (table_name, data_type) VALUES ('b1', 'tiles'), ('b2', 'tiles');").unwrap();
+    }
+    let p = json!({"path": path.display().to_string(), "zoom": false, "qgisStyle": false});
+
+    // Whole file: the readable table is added, the two others said in one notice with a count.
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let out = s.run("layer.addData", &p).unwrap();
+    assert_eq!(out["layers"].as_array().map(Vec::len), Some(1), "{out}");
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("raster table(s) not added")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.contains("2 raster table(s)") && said[0].loss() == Some(rustgis_data::loss::LossCode::DroppedFeature), "{said:?}");
+
+    // Read ahead on the read thread, and taken by the command (which still looks at the file's
+    // catalog to tell a feature table from a raster table).
+    let mut s = Session::new(Project::default());
+    let selected = json!({"path": path.display().to_string(), "layer": "relevo", "zoom": false, "qgisStyle": false});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &selected).unwrap();
+    assert!(ahead.reads(), "a GeoPackage's raster table is read ahead");
+    let read = ahead.run(&Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.read_ahead.is_none(), "the read was taken");
+    let r = s.map().layers[0].raster.as_ref().and_then(|rl| rl.data.as_ref()).unwrap();
+    assert_eq!(r.value(0, 0, 0), Some(512.25));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A saved project's GeoPackage raster layer (an upload kept in the project, its table as the
+/// subdataset) reopens through the GeoPackage reader.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn geopackage_raster_fixture_reopens() {
+    let mut project = Project::from_json(include_str!("../../../schema/fixtures/geopackage_raster.rgis")).unwrap();
+    let rl = project.maps[0].layers[0].raster.as_mut().unwrap();
+    assert_eq!(rl.subdataset.as_deref(), Some("relevo"));
+    rl.reload().unwrap();
+    let r = rl.data.as_ref().unwrap();
+    assert_eq!((r.width, r.height, r.value(0, 0, 0), r.value(0, 1, 0)), (4, 4, Some(512.25), None));
 }
 
 fn area_review_fixture() -> (Session, u32) {
@@ -37557,9 +37863,16 @@ fn the_rows_of_a_box_keep_their_address_range_and_box() {
     let mut k = Session::new(Project::default());
     let keyed = format!("{url}?api_key=RGSYNTH_rows");
     k.run("layer.addUrl", &json!({"url": keyed, "bytes": [88, 4971], "bbox": bbox})).unwrap();
-    let dir = std::env::temp_dir().join(format!("rustgis-grib-rows-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("rows.rgis");
+    // Removed however the test ends.
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-grib-rows-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("rows.rgis");
     // Copy Path gives it without the key too.
     let copied = k.run("layer.copyPath", &json!({})).unwrap()["text"].as_str().unwrap().to_string();
     assert!(copied.contains("PREC.grb") && !copied.contains("RGSYNTH_rows"), "{copied}");
@@ -37570,10 +37883,9 @@ fn the_rows_of_a_box_keep_their_address_range_and_box() {
     let mut o = Session::new(Project::default());
     o.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
     assert_eq!(rows(&o).map(|g| (g.bytes, g.bbox)), Some(([88, 4971], bbox)));
-    let again = dir.join("again.rgis");
+    let again = dir.0.join("again.rgis");
     o.run("project.saveAs", &json!({"path": again.display().to_string()})).unwrap();
     let file = std::fs::read_to_string(&again).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(file.contains("PREC.grb") && file.contains("grib-rows-source") && !file.contains("RGSYNTH_rows"), "{file}");
 }
 
@@ -41135,6 +41447,15 @@ macro_rules! cancel_shard_tests {
                 cancellation::long_commands(true, $idx, CANCEL_SHARDS);
             }
         )+
+
+        /// Each shard of [`CANCEL_SHARDS`] has its pair of tests, in order: one left out would
+        /// never run its commands, and every test that does run would still pass.
+        #[cfg(not(target_arch = "wasm32"))]
+        #[test]
+        fn cancel_shards_are_all_wired() {
+            let wired: &[usize] = &[$($idx),+];
+            assert_eq!(wired, (0..CANCEL_SHARDS).collect::<Vec<_>>(), "one `_N` pair per shard in cancel_shard_tests!");
+        }
     };
 }
 
@@ -41923,6 +42244,38 @@ fn a_layer_read_from_a_file_says_whether_it_and_the_file_are_in_step() {
     // A layer that wasn't read from such a file has nothing to compare with.
     assert!(s.run("source.syncState", &json!({"layer": "Cities"})).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The rows a Size by Field range or a source state check read ahead still holds are counted in
+/// Undo's memory budget while an edit replaces them and the history is cleared (#4191), as a
+/// chart's are: the budget would otherwise not see them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn size_by_and_sync_state_reads_ahead_count_their_rows() {
+    use crate::cmd::reads::read_ahead;
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-ahead-retained-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    s.undo_memory.memory = None;
+    // Lines, which Size by Field applies to drawn with one symbol (points need classes): a layer
+    // it doesn't apply to has nothing read ahead.
+    let path = dir.join("rivers.shp");
+    s.run("share.exportLayer", &json!({"layer": "Rivers", "path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "streams"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "streams", "name": "n", "type": "double"})).unwrap();
+    s.clear_history();
+    for (command, p) in [("layer.sizeBy", json!({"layer": "streams", "field": "n"})), ("source.syncState", json!({"layer": "streams"}))] {
+        let read = read_ahead(&mut s, command, &p).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
+        // A value of its own each time, so each edit replaces the rows the read holds.
+        s.run("edit.setValue", &json!({"layer": "streams", "row": 0, "field": "name", "value": command.repeat(512)})).unwrap();
+        s.clear_history();
+        let with_read = s.undo_memory.held(&s.project, &[], &[]);
+        drop(read);
+        let without = s.undo_memory.held(&s.project, &[], &[]);
+        assert!(with_read > without, "{command}: the read's rows were counted: {with_read} with it, {without} without");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sheet's footer lines its right column up with a legend at the right of the frame, between
@@ -45116,7 +45469,7 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
         s.run("analysis.viewshed", &json!({"layer": "wall", "lon": eye.get(0), "lat": eye.get(1), "height": 60, "name": "vs"})).unwrap();
     let vs = s.map().layer(vs["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert_eq!(vs.bands.first().unwrap().data.get(10 * 2001 + 2000), Some(&0.0));
-    // 10,000 cells: one more point than Line Of Sight reads; 9,999: as many as it reads.
+    // 10,000 cells: the cap, a point a cell and no more, so the notice; 9,999 cells: none.
     let (eye, far) = add(&mut s, "long", (10_001, 3), None);
     let mark = s.notice_mark();
     let los = s.run("analysis.lineOfSight", &json!({"layer": "long", "from": eye, "to": far, "observerHeight": 1000})).unwrap();
@@ -45125,7 +45478,7 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
     assert_eq!(
         said,
         [(
-            "long: the line is 10000 cells long, but Line Of Sight reads the ground at no more than 10000 points along it: they are 10 m apart, so a ridge narrower than that can be missed".to_string(),
+            "long: the line is 10000 cells long, but Line Of Sight reads the ground at no more than 10000 points along it, one for each 10 m of its length, so a ridge narrower than that can be missed".to_string(),
             Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
         )]
     );
@@ -46123,4 +46476,183 @@ fn a_database_layer_back_with_undo_after_its_open_was_said_waits_for_a_login() {
     let back = t.map().layers.iter().find(|l| l.id == removed).unwrap().source.as_ref().unwrap();
     assert!(back.reconnect_required() && !back.is_pending());
     assert!(t.notices.iter().any(|n| n.text.contains("1 database layer(s)") && n.text.contains("came back with Undo")), "{:?}", t.notices);
+}
+
+#[test]
+fn band_math_functions_conditions_and_other_rasters() {
+    use rustgis_analysis::rasterops::NODATA;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+
+    let utm = Crs::Epsg(32628);
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 3_000_000.0, pixel_width: 1000.0, pixel_height: -1000.0 };
+    let dem = Raster::new(
+        "dem",
+        4,
+        2,
+        vec![vec![-4000.0, -1000.0, -250.0, -10.0, -100.0, -1.0, 5.0, 120.0]],
+        gt,
+        utm,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    let cover =
+        Raster::new("cover", 4, 2, vec![vec![1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 2.0, 3.0]], gt, utm, Some(0.0), ColorHint::Gray, "UInt8")
+            .unwrap();
+    let multi = Raster::new(
+        "multi",
+        4,
+        2,
+        vec![vec![10.0; 8], vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]],
+        gt,
+        utm,
+        Some(-9999.0),
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    // Half-resolution rasters covering the same 4000 × 2000 m footprint.
+    let gt_half = GeoTransform { origin_x: 500_000.0, origin_y: 3_000_000.0, pixel_width: 2000.0, pixel_height: -2000.0 };
+    let cover_coarse =
+        Raster::new("cover_coarse", 2, 1, vec![vec![10.0, 20.0]], gt_half, utm, Some(0.0), ColorHint::Gray, "UInt8").unwrap();
+    let float_coarse =
+        Raster::new("float_coarse", 2, 1, vec![vec![10.0, 20.0]], gt_half, utm, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    // A raster in another CRS (WGS 84 lon/lat) covering the UTM 28N area (~-15° lon, ~27° lat).
+    let ll_gt = GeoTransform { origin_x: -16.0, origin_y: 28.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let ll_cover =
+        Raster::new("ll_cover", 2, 2, vec![vec![5.0, 5.0, 5.0, 5.0]], ll_gt, Crs::LonLat, Some(0.0), ColorHint::Gray, "UInt8").unwrap();
+
+    let mut s = Session::new(Project::default());
+    for (name, r) in [
+        ("dem", dem),
+        ("cover", cover),
+        ("multi", multi),
+        ("cover_coarse", cover_coarse),
+        ("float_coarse", float_coarse),
+        ("ll_cover", ll_cover),
+    ] {
+        s.map_mut().add_raster(name.to_string(), rustgis_map::raster::RasterLayer::from_path(r, format!("{name}.tif")));
+    }
+
+    let pixels = |s: &Session, res: &Value| -> Vec<f32> {
+        let id = res["layer"].as_u64().unwrap() as u32;
+        s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().bands[0].data.clone()
+    };
+    let resampled_notes = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::ApproximatedResampled)).map(|n| n.text.clone()).collect()
+    };
+
+    // Issue #4257: wave speed formula with condition, sqrt, int and quoted primary layer.
+    let mark = s.notice_mark();
+    let res = s
+        .run(
+            "raster.function",
+            &json!({"layer": "dem", "function": "bandMath", "expression": "con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)", "name": "speed"}),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![198.0, 99.0, 49.0, 9.0, 31.0, 3.0, 0.0, 0.0]);
+    assert!(resampled_notes(&s, mark).is_empty(), "{:?}", resampled_notes(&s, mark));
+
+    // Issue #4257: raw sqrt gives sea values and NoData on land.
+    let res = s
+        .run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "sqrt(9.80665 * -b1)", "name": "speed_raw"}))
+        .unwrap();
+    let raw = pixels(&s, &res);
+    let expected_sea = [198.05707f32, 99.028534, 49.514267, 9.902853, 31.31557, 3.131557];
+    for (got, want) in raw.iter().take(6).zip(expected_sea) {
+        assert!((got - want).abs() < 1e-3, "got {got}, want {want}");
+    }
+    assert_eq!(raw[6], NODATA);
+    assert_eq!(raw[7], NODATA);
+
+    // Same grid second layer: read directly, no resampling notice.
+    let mark = s.notice_mark();
+    let res =
+        s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "b1 * 'cover'", "name": "masked"})).unwrap();
+    assert_eq!(pixels(&s, &res), vec![-4000.0, -1000.0, -500.0, -20.0, -100.0, -2.0, 10.0, 360.0]);
+    assert!(resampled_notes(&s, mark).is_empty(), "{:?}", resampled_notes(&s, mark));
+
+    // Multi-band second layer with explicit band (.b2) on same grid: no notice.
+    let mark = s.notice_mark();
+    let res = s
+        .run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "'multi' + 'multi'.b2", "name": "mb"}))
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0]);
+    assert!(resampled_notes(&s, mark).is_empty(), "{:?}", resampled_notes(&s, mark));
+
+    // Different grid (integer): resampled with nearest by default, one LossCode notice even when referenced twice.
+    let mark = s.notice_mark();
+    let res = s
+        .run(
+            "raster.function",
+            &json!({"layer": "dem", "function": "bandMath", "expression": "'cover_coarse' + 'cover_coarse'", "name": "coarse_int"}),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![20.0, 20.0, 40.0, 40.0, 20.0, 20.0, 40.0, 40.0]);
+    assert_eq!(resampled_notes(&s, mark), vec!["cover_coarse resampled onto dem's grid, nearest"]);
+
+    // Different grid (float): resampled with bilinear by default, notice names bilinear.
+    let mark = s.notice_mark();
+    let res = s
+        .run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "'float_coarse'", "name": "coarse_float"}))
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![10.0, 12.5, 17.5, 20.0, 10.0, 12.5, 17.5, 20.0]);
+    assert_eq!(resampled_notes(&s, mark), vec!["float_coarse resampled onto dem's grid, bilinear"]);
+
+    // Explicit resampling override on float raster.
+    let mark = s.notice_mark();
+    let res = s
+        .run(
+            "raster.function",
+            &json!({"layer": "dem", "function": "bandMath", "expression": "'float_coarse'", "resampling": "nearest", "name": "coarse_override"}),
+        )
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![10.0, 10.0, 20.0, 20.0, 10.0, 10.0, 20.0, 20.0]);
+    assert_eq!(resampled_notes(&s, mark), vec!["float_coarse resampled onto dem's grid, nearest"]);
+
+    // Different CRS: projected and resampled onto dem's grid with one notice.
+    let mark = s.notice_mark();
+    let res = s
+        .run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "'ll_cover'", "name": "reprojected"}))
+        .unwrap();
+    assert_eq!(pixels(&s, &res), vec![5.0; 8]);
+    assert_eq!(resampled_notes(&s, mark), vec!["ll_cover resampled onto dem's grid, nearest"]);
+
+    // Two layers resampled: one notice for the kind, naming each.
+    let mark = s.notice_mark();
+    s.run(
+        "raster.function",
+        &json!({"layer": "dem", "function": "bandMath", "expression": "'cover_coarse' + 'float_coarse'", "name": "two"}),
+    )
+    .unwrap();
+    assert_eq!(
+        resampled_notes(&s, mark),
+        vec!["2 layers resampled: cover_coarse resampled onto dem's grid, nearest; float_coarse resampled onto dem's grid, bilinear"]
+    );
+
+    // Error handling: unknown layer, missing band, invalid resampling, unknown function, wrong arity.
+    assert!(
+        s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "'missing'"}))
+            .unwrap_err()
+            .contains("no raster layer 'missing'")
+    );
+    assert!(
+        s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "'cover'.b2"}))
+            .unwrap_err()
+            .contains("has no band 2")
+    );
+    assert!(
+        s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "b1", "resampling": "lanczos"}))
+            .unwrap_err()
+            .contains("resampling is")
+    );
+    let err = s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "unknown_fn(b1)"})).unwrap_err();
+    assert!(err.contains("unknown_fn") && err.contains("sqrt") && err.contains("nodata"), "{err}");
+    assert!(
+        s.run("raster.function", &json!({"layer": "dem", "function": "bandMath", "expression": "pow(b1)"}))
+            .unwrap_err()
+            .contains("2 arguments")
+    );
 }
