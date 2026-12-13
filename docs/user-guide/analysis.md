@@ -2285,8 +2285,9 @@ their name.
   `layer.remove` lines are written commented out). Refused with a reason: a model from a file; a
   model saved as steps, asked for by name; a tool whose result's name isn't known before it runs
   (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools); a tool that
-  reads one that makes no new layer (a selection, a change in place, a table); and a result name
-  over 200 characters. Run the script on a map that doesn't yet have its layers: a taken name gets
+  reads one that makes no new layer (a selection, a change in place, a table), or an output node
+  after one; a tool that writes a file from a result with no output node; and a result name over
+  200 characters. Run the script on a map that doesn't yet have its layers: a taken name gets
   a number, and the next line would read the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported

@@ -943,10 +943,42 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
     // inputs read (a table's name too, which a layer of that name would hide).
     let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
     taken.extend(g.nodes.iter().filter_map(|n| n.layer.as_ref().map(|l| l.to_ascii_lowercase())));
+    // Each named tool's name: what its last output node asks for first, so no result nothing
+    // named takes it, then the rest.
+    let (mut names, mut numbered) = (HashMap::new(), 0);
+    let output = |id: &str| steps().rfind(|m| m.kind == ModelNodeKind::Output && g.edges.iter().any(|e| e.from == id && e.to == m.id));
+    for first in [true, false] {
+        for n in steps() {
+            let Some(tool) = tool_of(n).filter(|t| n.kind == ModelNodeKind::Tool && SCRIPT_NAMED.contains(&t.id)) else {
+                continue;
+            };
+            let output = output(&n.id);
+            if output.is_some() != first {
+                continue;
+            }
+            let asked = match output {
+                Some(o) => Some(o.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output")),
+                None => n.params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()),
+            };
+            let wanted = asked.unwrap_or(tool.name).to_string();
+            let mut name = wanted.clone();
+            let mut k = 1;
+            while !taken.insert(name.to_ascii_lowercase()) {
+                k += 1;
+                name = format!("{wanted} {k}");
+            }
+            // Checked as numbered: a tool that cuts a name would cut the number off.
+            if name.chars().count() > 200 {
+                return Err(format!("{}: the name of its result is over 200 characters", tool.name));
+            }
+            numbered += usize::from(asked.is_some() && name != wanted);
+            names.insert(n.id.as_str(), name);
+        }
+    }
     // What each node hands on.
     let mut value: HashMap<&str, String> = HashMap::new();
     let (mut lines, mut intermediate) = (Vec::new(), Vec::new());
-    let (mut layers, mut numbered) = (serde_json::Map::new(), 0);
+    let mut layers = serde_json::Map::new();
     for n in steps() {
         if n.kind == ModelNodeKind::Input {
             value.insert(n.id.as_str(), n.layer.clone().unwrap_or_default());
@@ -971,24 +1003,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
         }
         let feeds = |kind: ModelNodeKind| g.edges.iter().any(|e| e.from == n.id && g.nodes.iter().any(|m| m.id == e.to && m.kind == kind));
         let read = feeds(ModelNodeKind::Tool);
-        if SCRIPT_NAMED.contains(&tool.id) {
-            // The name a run leaves it with: its last output node's, else its own.
-            let output = steps().filter(|m| m.kind == ModelNodeKind::Output && g.edges.iter().any(|e| e.from == n.id && e.to == m.id));
-            let asked = match output.into_iter().next_back() {
-                Some(o) => Some(o.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output")),
-                None => params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()),
-            };
-            let wanted = asked.unwrap_or(tool.name).to_string();
-            if wanted.chars().count() > 200 {
-                return Err(format!("{}: the name of its result is over 200 characters", tool.name));
-            }
-            let mut name = wanted.clone();
-            let mut k = 1;
-            while !taken.insert(name.to_ascii_lowercase()) {
-                k += 1;
-                name = format!("{wanted} {k}");
-            }
-            numbered += usize::from(asked.is_some() && name != wanted);
+        if let Some(name) = names.remove(n.id.as_str()) {
             if read && !feeds(ModelNodeKind::Output) {
                 intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
             }
@@ -996,8 +1011,17 @@ pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
             layers.insert(n.id.clone(), json!(name));
             value.insert(n.id.as_str(), name);
         } else if SCRIPT_NO_LAYER.contains(&tool.id) || crate::cmd::gp::writes_files(tool) {
-            if read {
-                return Err(format!("{}: it makes no new layer, so a script can't say what the next tool reads", tool.name));
+            // A run fails at an output node with no layer to name.
+            if read || feeds(ModelNodeKind::Output) {
+                return Err(format!("{}: it makes no new layer, so a script can't say what the next node reads", tool.name));
+            }
+            // A file, and what is in it, can be named after the layer read, which the script may
+            // have named otherwise than a run.
+            let renamed = g.edges.iter().any(|e| {
+                e.to == n.id && g.nodes.iter().any(|m| m.id == e.from && m.kind == ModelNodeKind::Tool) && output(&e.from).is_none()
+            });
+            if renamed && crate::cmd::gp::writes_files(tool) {
+                return Err(format!("{}: its file can be named after the result it reads; give that result an output node", tool.name));
             }
         } else {
             return Err(format!("{}: a script can't write it, as the name of its result isn't known before it runs", tool.name));

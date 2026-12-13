@@ -282,3 +282,38 @@ fn a_name_over_200_characters_is_refused() {
     let e = world().run("model.script", &json!({"graph": chain(&"a".repeat(201))})).unwrap_err().to_string();
     assert!(e.contains("over 200"), "{e}");
 }
+
+#[test]
+fn an_output_takes_its_name_before_a_result_nothing_named() {
+    let graph =
+        over_cities(&[("a", "buffer", json!({"distance": 10}), "i"), ("b", "buffer", json!({"distance": 20}), "a")], &[("Buffer", "b")]);
+    let v = world().run("model.script", &json!({"graph": graph})).unwrap();
+    assert_eq!(v["layers"]["b"], "Buffer", "{v}");
+}
+
+#[test]
+fn an_output_of_a_tool_that_makes_no_layer_is_refused_as_a_run_refuses_it() {
+    let graph = over_cities(&[("t", "summaryStatistics", json!({"field": "pop_max"}), "i")], &[("Stats", "t")]);
+    assert!(world().run("model.run", &json!({"graph": graph})).is_err());
+    let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("makes no new layer"), "{e}");
+}
+
+#[test]
+fn a_file_named_after_a_result_nothing_named_is_refused() {
+    let params = json!({"minZoom": 0, "maxZoom": 1});
+    let graph = over_cities(&[("a", "buffer", json!({"distance": 10}), "i"), ("t", "vectorToPmtiles", params, "a")], &[]);
+    let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("file"), "{e}");
+}
+
+#[test]
+fn a_numbered_name_over_200_characters_is_refused() {
+    let long = "a".repeat(200);
+    let graph = over_cities(
+        &[("a", "buffer", json!({"distance": 10}), "i"), ("b", "buffer", json!({"distance": 20}), "i")],
+        &[(&long, "a"), (&long, "b")],
+    );
+    let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("over 200"), "{e}");
+}

@@ -1635,7 +1635,7 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     }
     let script = crate::model::script(s, &g)?;
     if script.numbered > 0 {
-        s.notify(format!("model.script: {} result name(s) taken on the map are written numbered", script.numbered), false);
+        s.notify(format!("model.script: {} result name(s) already taken are written numbered", script.numbered), false);
     }
     note_passed_graph(s, p);
     Ok(json!({"model": name, "text": script.text, "layers": script.layers}))
