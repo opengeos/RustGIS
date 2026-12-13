@@ -21903,11 +21903,11 @@ mod tests {
         l.labels.default.size = 12.0;
         for placement in [rustgis_map::LabelPlacement::Parallel, rustgis_map::LabelPlacement::Curved] {
             m.layer_mut(id).unwrap().labels.default.placement = placement;
-            for (overrun, short, near) in [(None, false, true), (Some(0.0), false, false), (Some(100.0), true, true)] {
+            for (overrun, seestrasse, bergstrasse) in [(None, false, true), (Some(0.0), false, false), (Some(100.0), true, true)] {
                 m.layer_mut(id).unwrap().labels.default.overrun = overrun;
                 let r = render(&mut m, &view).unwrap();
                 let shown = |name| r.labels.iter().any(|l| l.text == name);
-                assert_eq!((shown("Seestrasse"), shown("Bergstrasse")), (short, near), "{placement:?} {overrun:?}");
+                assert_eq!((shown("Seestrasse"), shown("Bergstrasse")), (seestrasse, bergstrasse), "{placement:?} {overrun:?}");
             }
         }
     }

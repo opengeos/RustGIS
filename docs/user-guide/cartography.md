@@ -914,7 +914,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   "aboveRight"}`). Lines can be labelled **along** them (Position › Along lines): **Parallel**
   sets the text straight, turned to the line's direction across it; **Curved** turns each
   character with the line where it bends. Both sit at the middle of the line's longest stretch
-  in view, centred on the line and kept upright, and may run past its ends by a little (or as far as you set below); a
+  in view, centred on the line and kept upright, and may run past its ends (how far: **Past the line's ends**, above); a
   line too short for its text, or (curved) one bending more than 25° from one character to the
   next, is left unlabelled. A text over 200 characters long is set straight rather than
   curved. Points with these placements, and polygons placed parallel, are labelled as automatic
