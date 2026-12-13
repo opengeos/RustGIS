@@ -59,3 +59,20 @@ fn text_with_snapshot(edited: &Value) -> Value {
     file["offline_areas"] = json!([{"name": "Field", "map": "Map", "extent": extent, "created": 0.0, "data": edited["maps"][0].clone()}]);
     file
 }
+
+/// A map file imported on its own says a shared raster file it lacks as `map.import` reads it,
+/// with its loss code; a clean map file says nothing.
+#[test]
+fn a_map_files_lost_shared_raster_file_is_said_on_import() {
+    let (text, second) = saved_pair();
+    let lost_on_import = |map: &Value| {
+        let mut s = super::world();
+        let mark = s.notices.len();
+        s.run("map.import", &json!({"text": map.to_string()})).unwrap();
+        s.notices[mark..].iter().filter(|n| n.text.contains("sharing an embedded file")).map(|n| n.loss()).collect::<Vec<_>>()
+    };
+    assert_eq!(lost_on_import(&text["maps"][0]), []);
+    let mut map = text["maps"][0].clone();
+    map["layers"][second]["raster"]["embedded_same"] = json!(9999);
+    assert_eq!(lost_on_import(&map), [Some(LossCode::DroppedReference)]);
+}
