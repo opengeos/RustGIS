@@ -203,15 +203,17 @@ pub(super) fn rows_in_frame(
     };
     let blocks: Vec<&[bool]> = rows.chunks(ROW_BLOCK).collect();
     let numbered: Vec<usize> = (0..blocks.len()).collect();
-    let seen = crate::tile_mesh::parallel_on(&numbered, rustgis_data::threads::for_items(blocks.len()), |&n| {
+    let block = |n: usize| -> Vec<bool> {
         let drawn = blocks.get(n).copied().unwrap_or_default();
         if stopped() {
             return vec![false; drawn.len()];
         }
         drawn.iter().enumerate().map(|(i, &keep)| keep && shows(n * ROW_BLOCK + i)).collect()
-    });
-    // A block that panicked (hostile data) shows none of its rows.
-    seen.into_iter().zip(&blocks).flat_map(|(shown, drawn)| shown.unwrap_or_else(|| vec![false; drawn.len()])).collect()
+    };
+    let seen = crate::tile_mesh::parallel_on(&numbered, rustgis_data::threads::for_items(blocks.len()), |&n| block(n));
+    // A block whose thread caught a panic is read again here, where it is not swallowed: its rows
+    // never leave the table without a word.
+    seen.into_iter().enumerate().flat_map(|(n, shown)| shown.unwrap_or_else(|| block(n))).collect()
 }
 
 /// The rows [`rows_in_frame`] hands a thread at a time, and between which it looks at Cancel.
