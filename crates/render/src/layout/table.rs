@@ -171,9 +171,10 @@ pub(super) fn rows_in_frame(
     let ds = &layer.dataset;
     let flat = map.flat();
     let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(camera, w, h));
-    let Ok(held) = flat.held(ds.coord_crs()) else { return vec![false; rows.len()] };
-    // Only a globe places a layer by longitude and latitude.
+    // Each places the layer its own way, as drawing does: a globe by longitude and latitude, a flat
+    // map by its own system.
     let to_lonlat = globe.as_ref().and_then(|_| ds.lonlat_conversion().ok());
+    let held = if globe.is_none() { flat.held(ds.coord_crs()).ok() } else { None };
     // A tilted frame draws nothing over its horizon.
     let sky = if globe.is_some() { 0.0 } else { camera.sky_y(h).unwrap_or(0.0) };
     let outline: Vec<Coord> = shape.outline().into_iter().map(|(x, y)| Coord::new(x * w, (y * h).max(sky))).collect();
@@ -200,7 +201,7 @@ pub(super) fn rows_in_frame(
             middle.is_some_and(holds_middle)
                 || match &globe {
                     Some(globe) => to_lonlat.as_ref().is_some_and(|to| reaches(&on_globe(globe, &to.geometry(g)), &outline)),
-                    None => reaches(&held.geometry(g).0, &ground),
+                    None => held.as_ref().is_some_and(|held| reaches(&held.geometry(g).0, &ground)),
                 }
         })
     };
