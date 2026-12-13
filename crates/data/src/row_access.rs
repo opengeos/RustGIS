@@ -431,23 +431,27 @@ impl Features {
     /// New rows holding the rows `rows` lists, in that order, with ids numbered from 1: a tool's
     /// output that keeps some of a layer's rows as they are (Export Features). When `rows` is in
     /// ascending order, each part whose rows are all listed is shared with these rows rather than
-    /// copied, and the rest are copied as compactly as a reader holds them; otherwise each listed
-    /// row is copied. A row past the last is left out.
+    /// copied; any other listed row is copied, as compactly as a reader holds it. A row past the
+    /// last is left out.
     pub fn subset(&self, rows: &[usize]) -> Features {
         if let Some(table) = self.table.subset(rows) {
             let n = table.len() as u64;
             return Features { table: Arc::new(table), shapes: Default::default(), max_id: Some(n), id_floor: 0 };
         }
+        // A part at a time, so no more than a part's rows are held as rows.
+        let mut out = Features::default();
         let mut id = 0u64;
-        let copied: Vec<Feature> = rows
-            .iter()
-            .filter_map(|&r| self.row(r))
-            .map(|row| {
-                id = id.saturating_add(1);
-                Feature::new(id, row.geometry().cloned(), row.values().cloned().collect())
-            })
-            .collect();
-        let mut out = Features::from(copied);
+        for chunk in rows.chunks(crate::columns::PART) {
+            let copied: Vec<Feature> = chunk
+                .iter()
+                .filter_map(|&r| self.row(r))
+                .map(|row| {
+                    id = id.saturating_add(1);
+                    Feature::new(id, row.geometry().cloned(), row.values().cloned().collect())
+                })
+                .collect();
+            out.extend_rows(copied);
+        }
         out.max_id = Some(id);
         out
     }
@@ -696,6 +700,13 @@ mod tests {
         assert_eq!(names(&ds.features.subset(&[0, 2])), [(1, t("a")), (2, t("c"))]);
         // Out of order, as a selection made by clicking can be, and with a row past the last.
         assert_eq!(names(&ds.features.subset(&[2, 0, 9])), [(1, t("c")), (2, t("a"))]);
+        // Out of order across more than one part: built a part at a time, each row where it was listed.
+        let n = crate::columns::PART + 3;
+        let many = Features::from((0..n).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64)])).collect::<Vec<_>>());
+        let reversed: Vec<usize> = (0..n).rev().collect();
+        let back = many.subset(&reversed);
+        assert_eq!(back.len(), n);
+        assert!(back.rows().enumerate().all(|(i, r)| r.id() == i as u64 + 1 && r.value(0) == &Value::Int((n - 1 - i) as i64)));
         // A row added afterwards takes the next id.
         let mut out = Dataset::new("out", GeometryType::Point, ds.fields.clone());
         out.features = ds.features.subset(&[2, 0]);

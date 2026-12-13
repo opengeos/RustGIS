@@ -8945,6 +8945,7 @@ fn export_features(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     // Shares the input's storage where it keeps every row of a part, rather than a second copy of them.
     out.features = ds.features.subset(&rs);
+    // Gives every row its fields' values (a layer with no rows has no columns); nothing when they fit.
     out.features.fit_values(out.fields.len());
     let n = out.features.len();
     result(out, format!("Export Features: {n} features"))

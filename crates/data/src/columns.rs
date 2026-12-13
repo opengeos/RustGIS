@@ -1393,7 +1393,7 @@ impl Table {
         };
         let mut at = 0usize;
         for (part, bounds) in self.parts.iter().zip(self.starts.windows(2)) {
-            let [start, end] = [bounds.first().copied().unwrap_or(0), bounds.get(1).copied().unwrap_or(0)];
+            let (start, end) = (bounds.first().copied().unwrap_or(0), bounds.get(1).copied().unwrap_or(0));
             let from = at;
             while rows.get(at).is_some_and(|&r| r < end) {
                 at += 1;
