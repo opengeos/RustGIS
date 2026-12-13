@@ -2078,7 +2078,8 @@ impl FeatureSource for PostgisSource {
     /// the rows read.
     ///
     /// The statement's timeout is lifted for the walk's own transaction, which runs only it, so a
-    /// walk takes as long as its rows do. Instead, a watcher on a thread of its own ends a walk
+    /// walk takes as long as its rows do; if the system refuses the watcher, the timeout
+    /// ([`STATEMENT_TIMEOUT`]) stays and bounds the whole walk instead. Instead, a watcher on a thread of its own ends a walk
     /// whose server sends nothing for [`WALK_IDLE`] (150 seconds) with an error, as a MySQL
     /// read ends: a table or view the server takes longer than that to start sending, as one
     /// numbered or sorted before its first row, fails so. The watcher stops the statement with a
@@ -2091,6 +2092,8 @@ impl FeatureSource for PostgisSource {
     ///
     /// A connection that died without closing (a half-open socket) ends neither by Cancel nor by
     /// the wait for a row: the walk waits on its own socket, which the server no longer answers.
+    /// Nor does a cancel connection the server accepts but never answers (its TLS handshake has
+    /// no deadline): the walk's end waits for the watcher sending on it.
     /// While the visitor works on the last chunk, after the last row, the transaction is idle, so
     /// a server's `idle_in_transaction_session_timeout` shorter than that visit fails the walk.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
@@ -2172,8 +2175,13 @@ impl FeatureSource for PostgisSource {
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        let from = waiting.load(Ordering::Relaxed);
-                        if from != 0 && since().saturating_sub(from) >= u64::try_from(idle_for.as_millis()).unwrap_or(u64::MAX) {
+                        let from = waiting.load(Ordering::Acquire);
+                        // Only while the same wait still runs: a row that came as the time was
+                        // read ended it.
+                        if from != 0
+                            && since().saturating_sub(from) >= u64::try_from(idle_for.as_millis()).unwrap_or(u64::MAX)
+                            && waiting.load(Ordering::Acquire) == from
+                        {
                             idle.store(true, Ordering::Relaxed);
                         }
                         wanted = wanted || cancelled() || idle.load(Ordering::Relaxed);
@@ -2189,19 +2197,22 @@ impl FeatureSource for PostgisSource {
                 })
                 .is_ok();
             let walked = self.conn.walk(|t, plain| {
-                t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
+                // Without a watcher nothing ends a stalled wait, so the statement timeout stays.
+                if watching {
+                    t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
+                }
                 *token.lock().unwrap_or_else(|e| e.into_inner()) = Some((t.cancel_token(), plain));
                 let read = (|| -> Result<()> {
-                    waiting.store(since(), Ordering::Relaxed);
+                    waiting.store(since(), Ordering::Release);
                     let mut rows = t.query_raw(sql.as_str(), params.iter().copied()).map_err(pg)?;
                     while let Some(r) = rows.next().map_err(pg)? {
-                        waiting.store(0, Ordering::Relaxed);
+                        waiting.store(0, Ordering::Release);
                         out.matched += 1;
                         if let Some(feature) = self.kept(&r, &req, &mut out) {
                             chunks.push(feature)?;
                         }
                         crate::progress::step(1)?;
-                        waiting.store(since(), Ordering::Relaxed);
+                        waiting.store(since(), Ordering::Release);
                     }
                     Ok(())
                 })();
