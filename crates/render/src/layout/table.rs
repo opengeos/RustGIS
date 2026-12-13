@@ -155,7 +155,8 @@ fn named(t: &TableCut) -> String {
 /// The features of `layer` a map frame `w` by `h` points, shaped `shape`, looking at `map` through
 /// `camera` shows, a flag per row: those its filters draw at the frame's scale (`env`) whose shape
 /// reaches into the frame's, whether or not the layer is turned on. A frame shaped by a layer's
-/// polygons counts its box.
+/// polygons counts its box. It looks at Cancel between blocks of rows and counts no progress: it
+/// is part of drawing a page, and an export counts its pages.
 // shortcut: every drawn row is projected on each call, as drawing the map frame projects it; a box
 // test in the layer's own coordinates first, if tables of very large layers prove slow.
 pub(super) fn rows_in_frame(
