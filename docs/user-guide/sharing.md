@@ -195,8 +195,9 @@ place from the GeoPackage it is exported into is read whole first, rather than a
 time, as SQLite can't read and write one file in the same export. Writing into a GeoPackage, as an
 export or as saving a table's edits, is refused while its `-journal` names a super-journal (the
 journal of a transaction over several databases, which RustGIS never writes): SQLite would roll it
-back, reading the file it names and possibly deleting it. Move the journal away once no other
-program is writing the GeoPackage, and write again.
+back, reading the file it names and possibly deleting it. If no program that writes several
+databases at once left the journal there, move it away and write again; if one did, let that
+program recover the GeoPackage first.
 From the command line, `share.exportLayer` and `share.exportTable` take `"mode": "addTable"` or
 `"replaceTable"` and an optional `"tableName"` (default: the layer's or table's name). The name is
 written as a GeoPackage allows: control characters are removed, surrounding spaces trimmed, an
