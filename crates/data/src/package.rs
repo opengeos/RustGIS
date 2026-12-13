@@ -45,6 +45,9 @@ const STAMP: &str = ".rustgis-unpacking.json";
 /// is removed: a backstop beside the stamp.
 const LEFT_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// The largest marker read; one that would be larger is written without the description.
+const MAX_MARKER: u64 = 64 << 10;
+
 /// The marker's version. A marker of a later version is read for the fields this one knows; the
 /// folder is reused when they match and otherwise left as it is.
 const MARKER_VERSION: u64 = 2;
@@ -77,13 +80,17 @@ pub struct Limits {
     pub entries: usize,
     /// The most bytes all files take together, unpacked.
     pub bytes: u64,
+    /// The most bytes the entries' paths take, with every folder they lie in, as the check before
+    /// writing keeps them: what bounds that check's memory and time.
+    pub names: usize,
 }
 
 impl Default for Limits {
     /// 200,000 entries (a package of a hundred geodatabases has a few thousand) and 64 GiB: room
     /// for a national dataset, refusing an archive that would fill the disk on a bogus header.
+    /// 64 MiB of paths: a package of a few thousand entries takes well under one.
     fn default() -> Self {
-        Limits { entries: 200_000, bytes: 64 << 30 }
+        Limits { entries: 200_000, bytes: 64 << 30, names: 64 << 20 }
     }
 }
 
@@ -137,8 +144,9 @@ pub fn unpack(package: &Path) -> Result<Unpacked> {
 
 /// [`unpack`] within `limits`.
 ///
-/// Cancel is looked at between pieces of 64 KiB while the description is read and the entries are
-/// written, and the written bytes are counted for the progress. Two steps run without a look:
+/// Cancel is looked at for each entry while the entries are checked, and between pieces of 64 KiB
+/// while the description is read and the entries are written; the written bytes are counted for
+/// the progress. Two steps run without a look:
 /// reading the archive's header (which may itself be compressed; its decoder's memory is limited
 /// like the others') and removing a folder a killed unpack left behind.
 ///
@@ -322,11 +330,16 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
             bytes, limits.bytes
         )));
     }
-    // Each file's path, and every path a folder takes (one named by an entry, or above an entry).
-    let mut files: HashSet<Vec<String>> = HashSet::new();
-    let mut folders: HashSet<Vec<String>> = HashSet::new();
+    // Each file's path, and every path a folder takes (one named by an entry, or above an entry),
+    // folded and joined with `/` (which no part holds). Each is kept once and its bytes counted,
+    // and a folder's ancestors are added deepest first until one is already there (all above it
+    // are then too): the work and memory grow with the bytes kept, which `limits.names` bounds.
+    let mut files: HashSet<String> = HashSet::new();
+    let mut folders: HashSet<String> = HashSet::new();
+    let mut kept = 0usize;
     let mut pkinfo = None;
     for (index, entry) in entries.iter().enumerate() {
+        progress::check()?;
         let name = entry.name();
         let refused =
             |why: &str| DataError::Format(format!("{shown}: the entry \"{}\" {why}, so nothing was unpacked", name.escape_debug()));
@@ -347,40 +360,56 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
         }
         let key = folded(&relative);
         // At the top, a file or a folder of either name would stand where RustGIS writes its own.
-        if key.first().is_some_and(|first| [MARKER, STAMP].iter().any(|kept| first == &kept.to_lowercase())) {
+        let top = key.split('/').next().unwrap_or_default();
+        if [MARKER, STAMP].iter().any(|own| top == own.to_lowercase()) {
             return Err(refused("has the name RustGIS keeps for itself"));
         }
-        if (1..key.len()).any(|n| key.get(..n).is_some_and(|above| files.contains(above))) {
-            return Err(refused("lies inside a file another entry names, as though it were a folder"));
+        let mut keep = |bytes: usize| {
+            kept = kept.saturating_add(bytes);
+            if kept > limits.names {
+                return Err(DataError::Format(format!(
+                    "{shown}: the package's entries have more or longer names than can be unpacked (over {} MiB of paths)",
+                    limits.names >> 20
+                )));
+            }
+            Ok(())
+        };
+        // The folders it lies in, deepest first.
+        for (at, _) in key.rmatch_indices('/') {
+            let above = key.get(..at).unwrap_or_default();
+            if folders.contains(above) {
+                break;
+            }
+            if files.contains(above) {
+                return Err(refused("lies inside a file another entry names, as though it were a folder"));
+            }
+            keep(above.len())?;
+            folders.insert(above.to_string());
+        }
+        if files.contains(&key) {
+            return Err(refused(if entry.is_directory() {
+                "names as a folder a file another entry names"
+            } else {
+                "names the same file as another entry"
+            }));
         }
         if entry.is_directory() {
-            if files.contains(&key) {
-                return Err(refused("names as a folder a file another entry names"));
+            if folders.insert(key.clone()) {
+                keep(key.len())?;
             }
-        } else {
-            if files.contains(&key) {
-                return Err(refused("names the same file as another entry"));
-            }
-            if folders.contains(&key) {
-                return Err(refused("names as a file a folder another entry names or lies in"));
-            }
+            continue;
         }
-        for n in 1..key.len() {
-            if let Some(above) = key.get(..n) {
-                folders.insert(above.to_vec());
-            }
+        if folders.contains(&key) {
+            return Err(refused("names as a file a folder another entry names or lies in"));
         }
-        if !entry.is_directory() && key.join("/") == PKINFO {
+        if key == PKINFO {
             if entry.size() > MAX_PKINFO {
                 return Err(refused("is too large for a package description"));
             }
             pkinfo = Some(index);
         }
-        if entry.is_directory() {
-            folders.insert(key);
-        } else {
-            files.insert(key);
-        }
+        keep(key.len())?;
+        files.insert(key);
     }
     let pkinfo = pkinfo.ok_or_else(|| {
         DataError::Format(format!(
@@ -461,9 +490,10 @@ fn reserved_on_windows(part: &str) -> bool {
 /// A path's parts in lower case and in one Unicode form (NFC), so two entries that are one file on
 /// a system that ignores case or the form (`é` written as one character or as two) are told apart
 /// from two files.
-fn folded(path: &Path) -> Vec<String> {
+fn folded(path: &Path) -> String {
     use unicode_normalization::UnicodeNormalization;
-    path.iter().map(|p| p.to_string_lossy().nfc().collect::<String>().to_lowercase()).collect()
+    let parts: Vec<String> = path.iter().map(|p| p.to_string_lossy().nfc().collect::<String>().to_lowercase()).collect();
+    parts.join("/")
 }
 
 /// Writes one entry inside `root` (a folder this unpack made, so nothing in it is a link), copying
@@ -543,7 +573,7 @@ impl Marker {
         let path = folder.join(MARKER);
         // A marker is a few hundred bytes; a link or a large file isn't one.
         let meta = fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > 64 << 10 {
+        if !meta.is_file() || meta.len() > MAX_MARKER {
             return None;
         }
         let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
@@ -563,18 +593,28 @@ impl Marker {
     }
 
     fn write(&self, folder: &Path) -> std::io::Result<()> {
+        let mut text = self.json(true);
+        // A description too long for a marker (a name of tens of thousands of characters) is left
+        // out: a reuse then decodes it again, as from a marker of version 1.
+        if text.len() as u64 > MAX_MARKER {
+            text = self.json(false);
+        }
+        let mut out = OpenOptions::new().write(true).create_new(true).open(folder.join(MARKER))?;
+        out.write_all(text.as_bytes())?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn json(&self, with_info: bool) -> String {
         let v = serde_json::json!({
             "version": MARKER_VERSION,
             "length": self.fingerprint.length,
             "startHeader": self.fingerprint.start_header,
             "entries": self.entries,
             "bytes": self.bytes,
-            "info": self.info.as_ref().map(|i| serde_json::json!({"name": i.name, "kind": i.kind, "version": i.version})),
+            "info": self.info.as_ref().filter(|_| with_info).map(|i| serde_json::json!({"name": i.name, "kind": i.kind, "version": i.version})),
         });
-        let mut out = OpenOptions::new().write(true).create_new(true).open(folder.join(MARKER))?;
-        out.write_all(v.to_string().as_bytes())?;
-        out.flush()?;
-        Ok(())
+        v.to_string()
     }
 }
 
@@ -744,10 +784,10 @@ pub fn read_pkinfo(shown: &str, bytes: &[u8]) -> Result<PackageInfo> {
     let field = |name: &str| {
         root.children()
             .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
-            .and_then(|n| n.text())
-            .map(str::trim)
+            // All its text, not only the first piece: a comment or a CDATA section splits it.
+            .map(|n| n.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect::<String>())
+            .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
-            .map(str::to_string)
     };
     let name = field("name").ok_or_else(|| unreadable("has no name"))?;
     let kind = field("type").ok_or_else(|| unreadable("has no type"))?;
@@ -766,6 +806,28 @@ pub fn read_pkinfo(shown: &str, bytes: &[u8]) -> Result<PackageInfo> {
     Ok(PackageInfo { name, kind: kind.to_string(), version })
 }
 
+/// Whether an I/O error is the computer's (from the system, or a disk, permission or network kind)
+/// rather than the archive's: the decoders report damaged data with errors of their own making, of
+/// kinds such as invalid data or input, an early end, "unsupported" or "out of memory" (a size a
+/// damaged header claims).
+fn computer_failure(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    e.raw_os_error().is_some()
+        || matches!(
+            e.kind(),
+            K::PermissionDenied
+                | K::NotFound
+                | K::StorageFull
+                | K::QuotaExceeded
+                | K::ReadOnlyFilesystem
+                | K::ResourceBusy
+                | K::TimedOut
+                | K::StaleNetworkFileHandle
+                | K::Interrupted
+                | K::WouldBlock
+        )
+}
+
 /// A failure of the computer (a disk, a permission) while `doing` something with the package,
 /// naming it; still an I/O error of its kind, so its advice is given.
 fn failed(shown: &str, doing: &str, e: std::io::Error) -> DataError {
@@ -781,9 +843,7 @@ fn not_a_package(shown: &str) -> DataError {
 fn damaged(shown: &str, e: sevenz_rust2::Error) -> DataError {
     use sevenz_rust2::Error as E;
     match e {
-        E::Io(e, _) | E::FileOpen(e, _) if e.kind() != std::io::ErrorKind::UnexpectedEof && e.kind() != std::io::ErrorKind::InvalidData => {
-            failed(shown, "reading the package", e)
-        }
+        E::Io(e, _) | E::FileOpen(e, _) if computer_failure(&e) => failed(shown, "reading the package", e),
         E::BadSignature(_) => not_a_package(shown),
         E::PasswordRequired | E::MaybeBadPassword(_) => {
             DataError::Format(format!("{shown}: the package is protected by a password, which RustGIS can't open"))

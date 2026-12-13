@@ -282,7 +282,64 @@ fn past_the_entry_or_size_limit_is_refused_before_anything_is_written() {
     let bytes: u64 = sample_entries().iter().map(|e| e.data.as_ref().map_or(0, |d| d.len() as u64)).sum();
     refused(&package, Limits { bytes: bytes - 1, ..Limits::default() }, &format!("unpacks to {bytes} bytes"));
     // At the limits exactly, it unpacks.
-    assert!(unpack_within(&package, Limits { entries: count, bytes }).is_ok());
+    assert!(unpack_within(&package, Limits { entries: count, bytes, ..Limits::default() }).is_ok());
+}
+
+#[test]
+fn past_the_bytes_of_names_is_refused_and_cancel_while_checking_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = package_in(dir.path(), sample_entries());
+    // A small bound on the paths kept while checking: refused before anything is written.
+    refused(&package, Limits { names: 100, ..Limits::default() }, "more or longer names than can be unpacked");
+
+    // Many entries deep in one chain: each folder is kept once, so the default bound holds them.
+    let dir = tempfile::tempdir().unwrap();
+    let chain = "d/".repeat(MAX_DEPTH - 2);
+    let mut entries = sample_entries();
+    entries.extend((0..500).map(|i| file(&format!("{chain}f{i}"), "x")));
+    let unpacked = unpack(&package_in(dir.path(), entries)).unwrap();
+    assert!(unpacked.folder.join(format!("{chain}f499")).is_file());
+
+    // Cancel at the first look, which is while the entries are checked.
+    let dir = tempfile::tempdir().unwrap();
+    let package = package_in(dir.path(), sample_entries());
+    let probe = Arc::new(Counted { after_checks: Some(0), ..Default::default() });
+    {
+        let _g = progress::install(Some(probe.clone() as Arc<dyn progress::Probe>));
+        assert!(matches!(unpack(&package), Err(DataError::Cancelled)));
+    }
+    assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 1, "cancelled at the first entry's check");
+    assert_eq!(names(dir.path()), ["Sample.ppkx"]);
+}
+
+#[test]
+fn a_description_split_by_a_comment_or_cdata_reads_whole() {
+    let xml = PKINFO_XML.replace("<name>Sample</name>", "<name>Sam<!-- a note -->ple <![CDATA[& Co]]></name>");
+    assert_eq!(read_pkinfo("x", xml.as_bytes()).unwrap().name, "Sample & Co");
+}
+
+#[test]
+fn a_package_named_at_length_reuses_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "N".repeat(70_000);
+    let mut entries = sample_entries();
+    entries[1] = file("esriinfo/item.pkinfo", PKINFO_XML.replace("<name>Sample</name>", &format!("<name>{long}</name>")));
+    let package = package_in(dir.path(), entries);
+    assert_eq!(unpack(&package).unwrap().info.name, long);
+    let again = unpack(&package).unwrap();
+    assert!(again.reused);
+    assert_eq!(again.info.name, long);
+}
+
+#[test]
+fn damaged_data_is_said_so_whatever_kind_of_error_the_decoder_gives() {
+    use std::io::{Error, ErrorKind as K};
+    for kind in [K::InvalidData, K::InvalidInput, K::UnexpectedEof, K::Other, K::Unsupported, K::OutOfMemory] {
+        let e = damaged("Sample.ppkx", sevenz_rust2::Error::Io(Error::new(kind, "bad"), "".into())).to_string();
+        assert!(e.contains("Sample.ppkx: the package is damaged"), "{kind:?}: {e}");
+    }
+    let e = damaged("Sample.ppkx", sevenz_rust2::Error::Io(Error::from_raw_os_error(5), "".into()));
+    assert!(matches!(e, DataError::Io(_)), "an error from the system is the computer's: {e}");
 }
 
 #[test]
