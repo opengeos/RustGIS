@@ -787,10 +787,13 @@ parameters, adds the layers at once and answers them as it would have (`{"layers
 they are part of the command's own undo step. Cancelled, or failed, the read is that call's error.
 Several in one call are read one after another (in the web app too), and the command runs again once all have landed;
 up to 4 wait at a time, read or landed, and asking for more fails. Their layers are made as the
-read ends and held in memory until the command has run again, which adds those same layers; a
-read that would hold more than the memory there is room for is refused, saying to take a smaller
-area or a coarser cell size. In the web app a read's layers are planned once its search has found
-the cube's files, so it counts toward that room from then on. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
+read ends and held in memory until the command has run again, which adds those same layers. On
+the desktop a read that would hold more than the memory there is room for is refused, saying to
+take a smaller area or a coarser cell size. The web app can't tell how much memory there is: there
+each read is held to its command's own limits instead: a summary's outputs to 8 million values
+and a trend's pairs of dates to 50 million, refused once its cube is found, before its slices are
+read (frequency's classes, met as they are read, once a piece of them is), saying to take a
+smaller area, a coarser cell size or fewer dates. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
 `rustgis-cli`, a script or a task waits for the read.
 
 While a command waits the window answers, so the user can work and the project can change. The

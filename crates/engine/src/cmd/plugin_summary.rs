@@ -370,6 +370,9 @@ impl super::fetch::UrlWaits {
     pub(crate) fn read_summary(&mut self, left: Left, owner: &str) {
         let Left { n, command, work, still, capture } = left;
         let Work { total, dates, bytes, run } = work;
+        // A run on a thread knows its steps (at least one, as the status bar counts them); one with
+        // callbacks, once its cube's files are found (none until then).
+        let total = if matches!(run, Run::Waited(_)) { total.max(1) } else { total };
         let planned = super::super::cube::Planned { total: AtomicUsize::new(total), bytes: AtomicU64::new(bytes) };
         let reading = Reading {
             n,
@@ -417,7 +420,10 @@ impl super::fetch::UrlWaits {
     }
 
     /// Starts the first summary run with callbacks waiting its turn, unless one is under way: they
-    /// read and fold one after another, as the threads' summaries take [`TURN`] in turn.
+    /// read and fold one after another, as the threads' summaries take [`TURN`] in turn, so their
+    /// requests never overlap. A cancelled summary keeps its turn until the read it has under way
+    /// answers, stalls out or fails; that late answer lands nothing (the summary lands as
+    /// cancelled), and the next starts once it has.
     pub(crate) fn start_next_summary(&self) {
         let under_way = |r: &Reading| r.started.load(Ordering::Relaxed) && r.slot.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         if self.summaries.iter().any(under_way) {
@@ -635,6 +641,37 @@ mod tests {
         assert!(landed(1).is_some_and(|a| a.is_ok()) && landed(2).is_some_and(|a| a.is_ok()));
         assert_eq!(landed(3), Some(Err("cube.reduce was cancelled".to_string())));
         assert!(waits.summaries.is_empty());
+        // Cancelled while under way, a summary keeps its turn until its read answers, and that
+        // late answer, made, lands nothing: the summary lands as cancelled, then the next starts.
+        for n in 4..=5 {
+            waits.wait(n, asked("cube.reduce", &json!({"n": n})));
+            waits.read_summary(left(n), "plugin:p/f");
+        }
+        assert_eq!(*started.lock().unwrap(), vec![1, 2, 4]);
+        waits.summaries.iter().find(|r| r.n == 4).unwrap().stop.cancel();
+        waits.summaries_in();
+        assert_eq!(*started.lock().unwrap(), vec![1, 2, 4], "the cancelled one keeps its turn until its read answers");
+        let late = answers.lock().unwrap().pop().unwrap();
+        late(Ok((Vec::new(), 2, Vec::new())));
+        waits.summaries_in();
+        let landed =
+            |n: u64| waits.landed.iter().find(|(m, ..)| *m == n).map(|(_, _, answer, added)| (answer.clone(), added.summary.is_some()));
+        assert_eq!(landed(4), Some((Err("cube.reduce was cancelled".to_string()), false)), "its late answer lands nothing");
+        assert_eq!(*started.lock().unwrap(), vec![1, 2, 4, 5], "the next starts once it has landed");
+    }
+
+    /// A summary run on a thread counts at least one step, as the status bar shows it, whatever its
+    /// work said; one with callbacks none until its cube's files are found.
+    #[test]
+    fn a_summary_on_a_thread_counts_a_step_at_least() {
+        let mut s = Session::new(crate::Project::default());
+        let _turn = hold_turn();
+        let left =
+            |n: u64, work| Left { n, command: "cube.reduce", work, still: None, capture: rustgis_data::diagnostics::Capture::current() };
+        s.url_waits.read_summary(left(1, Work::new(0, 2, 0, |_: &AtomicBool, _: &AtomicUsize| Ok(Vec::new()))), "plugin:p/f");
+        s.url_waits.read_summary(left(2, Work::with_callbacks(|_, _, _, _| {})), "plugin:p/g");
+        let totals: Vec<usize> = s.plugin_summaries().iter().map(|u| u.total).collect();
+        assert_eq!(totals, vec![1, 0]);
     }
 
     /// A summary read off the frame lands for the command waiting for it, a cancelled one as its
