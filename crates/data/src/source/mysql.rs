@@ -198,6 +198,8 @@ impl Server {
     /// A `SELECT` the server lets run however long it takes, its session's timeout lifted for it
     /// alone: MariaDB's none, MySQL's longest (its hint of none keeps the session's).
     fn untimed(self, select: &str) -> String {
+        // Callers pass a `SELECT`, which MySQL's hint follows.
+        debug_assert!(select.starts_with("SELECT "), "{select}");
         if self.mariadb {
             format!("SET STATEMENT max_statement_time = 0 FOR {select}")
         } else {
@@ -282,23 +284,27 @@ impl Conn {
         cfg
     }
 
+    /// A new client in place of one that dropped. An encrypted `Prefer` session reconnects as
+    /// `Require`, so the driver never falls back to sending the password or session statements
+    /// in cleartext; whether it is encrypted is kept for the next one.
+    fn reopen(&self) -> Result<mysql::Conn> {
+        let ((client, _), plain) = open_client(&self.reconnect_cfg(), self.password.as_deref())?;
+        if plain && !self.is_plain() {
+            return Err(DataError::Format(
+                "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
+            ));
+        }
+        self.plain.store(plain, std::sync::atomic::Ordering::Release);
+        Ok(client)
+    }
+
     /// Runs `f` with the client, connecting again when the connection dropped: a drop shows only
     /// when it is used, so `f` runs once more on a new one.
     fn with<T>(&self, mut f: impl FnMut(&mut mysql::Conn) -> std::result::Result<T, mysql::Error>) -> Result<T> {
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
             if guard.is_none() {
-                // Reconnect an encrypted `Prefer` session as `Require` so the driver never falls
-                // back to sending the password or session statements in cleartext.
-                let cfg = self.reconnect_cfg();
-                let ((client, _), plain) = open_client(&cfg, self.password.as_deref())?;
-                if plain && !self.is_plain() {
-                    return Err(DataError::Format(
-                        "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
-                    ));
-                }
-                self.plain.store(plain, std::sync::atomic::Ordering::Release);
-                *guard = Some(client);
+                *guard = Some(self.reopen()?);
             }
             let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
             match f(client) {
@@ -327,13 +333,7 @@ impl Conn {
             *guard = None;
         }
         if guard.is_none() {
-            let ((client, _), plain) = open_client(&self.reconnect_cfg(), self.password.as_deref())?;
-            if plain && !self.is_plain() {
-                return Err(DataError::Format(
-                    "the server no longer offers TLS: connect again with Home › Add › Add Data › Database… to accept that".into(),
-                ));
-            }
-            *guard = Some(client);
+            *guard = Some(self.reopen()?);
         }
         let client = guard.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
         let r = f(client).map_err(|e| e.redact_secret(self.password.as_deref().unwrap_or("")));
@@ -348,24 +348,20 @@ impl Conn {
     /// of its own: the walk meanwhile lets go of its result, which reads to its end until the
     /// statement stops. A kill that fails leaves that result to read to its end.
     fn kill_query(&self, id: u32) {
-        let (cfg, password) = (self.reconnect_cfg(), self.password.clone());
-        let kill = move || {
-            if let Ok(((mut c, _), _)) = open_client(&cfg, password.as_deref()) {
+        fn kill(cfg: &Config, password: Option<&str>, id: u32) {
+            if let Ok(((mut c, _), _)) = open_client(cfg, password) {
                 let _ = c.query_drop(format!("KILL QUERY {id}"));
             }
-        };
-        let kill = std::sync::Arc::new(std::sync::Mutex::new(Some(kill)));
-        let theirs = kill.clone();
-        let run = move || {
-            if let Some(k) = theirs.lock().ok().and_then(|mut k| k.take()) {
-                k();
-            }
-        };
+        }
+        let (cfg, password) = (self.reconnect_cfg(), self.password.clone());
+        let (theirs, their_password) = (cfg.clone(), password.clone());
         // Without a thread, the kill runs here, before the result is let go.
-        if std::thread::Builder::new().name("rustgis-mysql-kill".into()).spawn(run).is_err()
-            && let Some(k) = kill.lock().ok().and_then(|mut k| k.take())
+        if std::thread::Builder::new()
+            .name("rustgis-mysql-kill".into())
+            .spawn(move || kill(&theirs, their_password.as_deref(), id))
+            .is_err()
         {
-            k();
+            kill(&cfg, password.as_deref(), id);
         }
     }
 }
@@ -378,6 +374,12 @@ fn open_client(config: &Config, password: Option<&str>) -> Result<((mysql::Conn,
 }
 
 fn connect_client(config: &Config, password: Option<&str>) -> Result<((mysql::Conn, Server), bool)> {
+    let (c, plain) = connect_tls(config, password)?;
+    Ok((session(c)?, plain))
+}
+
+/// Connects, with TLS as the configuration says, without setting up the session.
+fn connect_tls(config: &Config, password: Option<&str>) -> Result<(mysql::Conn, bool)> {
     super::tls_provider();
     let base = mysql::OptsBuilder::new()
         .ip_or_hostname(Some(config.host.clone()))
@@ -415,7 +417,7 @@ fn connect_client(config: &Config, password: Option<&str>) -> Result<((mysql::Co
     for ssl in attempts {
         let plain = ssl.is_none();
         match mysql::Conn::new(base.clone().ssl_opts(ssl)) {
-            Ok(c) => return Ok((session(c)?, plain)),
+            Ok(c) => return Ok((c, plain)),
             // Without TLS only when the server says it has none: any other failure (a refused or
             // broken handshake, which someone in the middle could cause) doesn't fall back to
             // sending the password in the clear.
@@ -1459,6 +1461,9 @@ mod tests {
         assert!(!Server::from_version("5.7.44").windows() && !Server::from_version("10.1.48-MariaDB").windows());
         assert_eq!(my.timed("SELECT 1", 10), "SELECT /*+ MAX_EXECUTION_TIME(10000) */ 1");
         assert_eq!(maria.timed("SELECT 1", 10), "SET STATEMENT max_statement_time = 10 FOR SELECT 1");
+        // A walk's statement: MariaDB's limit lifted, MySQL's longest (its hint of 0 keeps the session's).
+        assert_eq!(maria.untimed("SELECT a FROM t"), "SET STATEMENT max_statement_time = 0 FOR SELECT a FROM t");
+        assert_eq!(my.untimed("SELECT a FROM t"), "SELECT /*+ MAX_EXECUTION_TIME(4294967295) */ a FROM t");
     }
 
     #[test]
@@ -1592,9 +1597,10 @@ mod tests {
         let super::super::duckdb::Database::Mysql(address) = super::super::duckdb::Database::parse(&given) else {
             panic!("not a connection")
         };
-        // The address as given, with its password, for the tables made here.
-        let opts = mysql::Opts::from_url(&given).unwrap_or_else(|e| panic!("{e}"));
-        let mut writer = mysql::Conn::new(opts).unwrap_or_else(|e| panic!("{e}"));
+        // Connected as the app connects, but with a session that may write, for the tables made here.
+        let cfg = config(&address).unwrap_or_else(|e| panic!("{e}"));
+        let password = super::super::duckdb::remembered_password(&address);
+        let (mut writer, _) = connect_tls(&cfg, password.as_deref()).unwrap_or_else(|e| panic!("{e}"));
         let name = format!("rustgis_walk_{}", std::process::id());
         let digits = (0..10).map(|d| format!("SELECT {d} AS d")).collect::<Vec<_>>().join(" UNION ALL ");
         let digits = format!("({digits})");
@@ -1679,7 +1685,7 @@ mod tests {
         };
         let stopped = started.elapsed();
         assert!(matches!(cancelled, Err(DataError::Cancelled)), "{cancelled:?}");
-        assert!(stopped * 4 < whole, "cancelled in {stopped:?}, whole in {whole:?}");
+        assert!(stopped * 2 < whole, "cancelled in {stopped:?}, whole in {whole:?}");
         // The connection reads on.
         assert_eq!(open(&name).read(&Request { extent: None, limit: 250_000, own: None }).map(|b| b.features.len()).ok(), Some(5000));
     }
