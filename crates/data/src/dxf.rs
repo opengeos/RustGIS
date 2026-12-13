@@ -1486,6 +1486,10 @@ struct Out {
     /// Entities placed that RustGIS doesn't draw, by kind, and that couldn't be read.
     unread: BTreeMap<String, usize>,
     bad: usize,
+    /// INSERTs on the current path placed with a fallback extrusion direction, not yet charged:
+    /// the first feature drawn below them takes them, and a placement that draws nothing leaves
+    /// them uncharged.
+    pending_extrusion: u64,
 }
 
 fn fields() -> Vec<Field> {
@@ -1657,6 +1661,9 @@ fn emit(
             }
             let outer = out.copies;
             out.copies = outer.max(1).saturating_mul(cols * rows);
+            // Its fallback extrusion direction is charged to the first feature it draws.
+            let pending = out.pending_extrusion;
+            out.pending_extrusion = pending.saturating_add(e.loss.assumed_extrusion);
             stack.push(key);
             for r in 0..rows {
                 for c in 0..cols {
@@ -1683,12 +1690,15 @@ fn emit(
                     if out.capped || out.overworked || out.vertex_capped {
                         stack.pop();
                         out.copies = outer;
+                        out.pending_extrusion = out.pending_extrusion.min(pending);
                         return Ok(());
                     }
                 }
             }
             stack.pop();
             out.copies = outer;
+            // Drawn nothing, the placement said nothing either.
+            out.pending_extrusion = out.pending_extrusion.min(pending);
             continue;
         }
         if let Some(want) = opts.layer
@@ -1784,6 +1794,7 @@ fn emit(
                 from.block.unwrap_or("unknown")
             )));
         }
+        loss.assumed_extrusion = loss.assumed_extrusion.saturating_add(std::mem::take(&mut out.pending_extrusion));
         let attrs = vec![
             Value::Text(layer.to_string()),
             Value::Text(e.kind.to_string()),
@@ -1852,6 +1863,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         copies: 1,
         unread: BTreeMap::new(),
         bad: 0,
+        pending_extrusion: 0,
     };
     let none = Inherit {
         layer: None,
@@ -2633,6 +2645,50 @@ mod tests {
         let notes: Vec<_> = layers.iter().flat_map(|(_, r)| r.messages.iter()).filter(|n| n.loss == code).collect();
         assert_eq!(notes.len(), 1, "{layers:?}");
         assert_eq!(notes[0].text, "3 DXF entities used a fallback direction because extrusion Z (group 230) was unreadable");
+    }
+
+    /// The same kinds with a readable extrusion direction say nothing.
+    #[test]
+    fn other_kinds_with_a_readable_extrusion_say_nothing() {
+        let extrusion = [(210, "0"), (220, "0"), (230, "1")];
+        let mut pairs = vec![(0, "SECTION"), (2, "ENTITIES")];
+        pairs.extend([(0, "LWPOLYLINE"), (8, "a"), (90, "2"), (10, "0"), (20, "0"), (10, "1"), (20, "1")]);
+        pairs.extend(extrusion);
+        pairs.extend([(0, "ELLIPSE"), (8, "a"), (10, "0"), (20, "0"), (11, "2"), (21, "0"), (40, "0.5")]);
+        pairs.extend(extrusion);
+        pairs.extend([(0, "TEXT"), (8, "a"), (10, "1"), (20, "1"), (40, "1"), (1, "label")]);
+        pairs.extend(extrusion);
+        pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+        let opts = Options { crs: Some(Crs::LonLat), ..Options::default() };
+        let layers = read("a.dxf", &dxf(&pairs), &opts).unwrap();
+        assert_eq!(layers.iter().map(|(ds, _)| ds.features.len()).sum::<usize>(), 3, "{layers:?}");
+        let code = Some(crate::loss::LossCode::AssumedExtrusionDirection);
+        assert!(layers.iter().flat_map(|(_, r)| r.messages.iter()).all(|n| n.loss != code), "{layers:?}");
+    }
+
+    /// An INSERT placed with an unreadable extrusion Z says so when it draws a feature, once per
+    /// placement; one whose block draws nothing on the layer asked for says nothing.
+    #[test]
+    fn an_insert_with_an_unreadable_extrusion_says_so_when_it_draws() {
+        let pairs = |insert_layer: &'static str| {
+            let mut p = vec![(0, "SECTION"), (2, "BLOCKS"), (0, "BLOCK"), (2, "B"), (10, "0"), (20, "0")];
+            p.extend([(0, "POINT"), (8, "0"), (10, "1"), (20, "1"), (0, "ENDBLK"), (0, "ENDSEC")]);
+            p.extend([(0, "SECTION"), (2, "ENTITIES")]);
+            p.extend([(0, "INSERT"), (8, insert_layer), (2, "B"), (10, "0"), (20, "0"), (210, "0"), (220, "0"), (230, "bad")]);
+            p.extend([(0, "POINT"), (8, "b"), (10, "5"), (20, "5"), (0, "ENDSEC"), (0, "EOF")]);
+            p
+        };
+        let code = Some(crate::loss::LossCode::AssumedExtrusionDirection);
+        let opts = Options { crs: Some(Crs::LonLat), ..Options::default() };
+        let layers = read("a.dxf", &dxf(&pairs("a")), &opts).unwrap();
+        let notes: Vec<_> = layers.iter().flat_map(|(_, r)| r.messages.iter()).filter(|n| n.loss == code).collect();
+        assert_eq!(notes.len(), 1, "{layers:?}");
+        assert_eq!(notes[0].text, "1 DXF entity used a fallback direction because extrusion Z (group 230) was unreadable");
+        // Only layer b asked for: the INSERT on layer a draws nothing, and says nothing.
+        let opts = Options { crs: Some(Crs::LonLat), layer: Some("b"), ..Options::default() };
+        let layers = read("a.dxf", &dxf(&pairs("a")), &opts).unwrap();
+        assert_eq!(layers.iter().map(|(ds, _)| ds.features.len()).sum::<usize>(), 1, "{layers:?}");
+        assert!(layers.iter().flat_map(|(_, r)| r.messages.iter()).all(|n| n.loss != code), "{layers:?}");
     }
 
     /// An unreadable extrusion direction is not the same as defaulting an omitted direction.

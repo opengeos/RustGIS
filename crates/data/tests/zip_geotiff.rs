@@ -215,6 +215,18 @@ fn a_member_named_with_a_backslash_finds_its_sidecar() {
     assert!(session_only(&m, "d\\m.tif.aux.xml"), "{:?}", m.raster.lost);
 }
 
+/// Two GeoTIFF members spelled alike but for the separator each keep their own sidecar.
+#[test]
+fn members_spelled_alike_but_for_the_separator_keep_their_own_sidecars() {
+    let pam = br#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>7</NoDataValue></PAMRasterBand></PAMDataset>"#;
+    let bytes = zip(&[("d/m.tif", tiff(7.0)), ("d\\m.tif", tiff(7.0)), ("d\\m.tif.aux.xml", pam.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
+    assert_eq!(m.raster.nodata, None);
+    assert!(!session_only(&m, "d\\m.tif.aux.xml"), "{:?}", m.raster.lost);
+    let m = read_zip_geotiff("t.zip", &bytes, "d\\m.tif").unwrap();
+    assert_eq!(m.raster.nodata, Some(7.0));
+}
+
 #[test]
 fn the_project_keeps_a_member_as_the_zip_held_it_whatever_its_type_or_system() {
     use tiff::encoder::colortype::{Gray32Float, GrayI16};

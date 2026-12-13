@@ -788,8 +788,12 @@ impl Reader {
                 continue;
             };
             // A key only a schema declares, which no placemark carries, holds nothing: it takes
-            // no column, and leaves the fixed one free for a key that repeats it.
-            if !self.rows.iter().any(|r| r.data.iter().any(|(dk, _)| dk == k)) {
+            // no column, and leaves the fixed one free for a key that repeats it. Only a key that
+            // could stand in for the fixed column (below) is skipped, as it would have been left
+            // out anyway; one that couldn't (a `Description` that isn't `description`) keeps its
+            // empty column, as a key named like no fixed column does, so an all-empty field
+            // written by the KML writer reads back.
+            if (i != 1 || k == "description") && !self.rows.iter().any(|r| r.data.iter().any(|(dk, _)| dk == k)) {
                 continue;
             }
             let repeats = |r: &Row| {
@@ -1632,6 +1636,18 @@ mod tests {
         let names: Vec<&str> = layers[0].dataset.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["name", "description", "folder", "style"]);
         assert!(layers[0].report.messages.iter().all(|m| !m.contains("renamed")), "{:?}", layers[0].report.messages);
+    }
+
+    /// A schema-only `Description`, which can't stand in for the fixed description column, keeps
+    /// its empty column as it did.
+    #[test]
+    fn a_schema_only_description_variant_keeps_its_column() {
+        let doc = r#"<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+            <Schema name="s" id="s"><SimpleField name="Description" type="string"/></Schema>
+            <Placemark><name>Port</name><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"#;
+        let layers = read("places.kml", doc.as_bytes()).unwrap();
+        let names: Vec<&str> = layers[0].dataset.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["name", "description", "folder", "style", "Description_1"]);
     }
 
     /// A schema type written with a prefix keeps its column as text, as `string` does.

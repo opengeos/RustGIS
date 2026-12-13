@@ -6911,10 +6911,14 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     };
     // Both sides spelled alike: a member named with a backslash (`a\b.tif`) finds its sidecar
     // (`a\b.tif.aux.xml`) whichever separator the paths built from it use.
+    // When another GeoTIFF member is spelled alike that way (`d/m.tif` beside `d\m.tif` or
+    // `D/M.tif`), the sidecars are matched exactly as spelled, so neither takes the other's.
     let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
+    let ambiguous = geotiffs.iter().any(|g| *g != member && norm(g) == norm(&member));
+    let spelled = |s: &str| if ambiguous { s.to_string() } else { norm(s) };
     let beside = |paths: Vec<std::path::PathBuf>| -> Vec<String> {
-        let wanted: Vec<String> = paths.iter().map(|p| norm(&p.to_string_lossy())).collect();
-        files.iter().filter(|n| wanted.contains(&norm(n))).cloned().collect()
+        let wanted: Vec<String> = paths.iter().map(|p| spelled(&p.to_string_lossy())).collect();
+        files.iter().filter(|n| wanted.contains(&spelled(n))).cloned().collect()
     };
     // The sidecars there are, in the order GDAL reads them (`x.tif.aux.xml`, then `x.aux.xml`).
     let sidecars: Vec<String> =
