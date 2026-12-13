@@ -1726,6 +1726,15 @@ mod tests {
         assert!(read <= 1001 && handed <= 1001, "read {read} rows, handed on {handed}");
         // How soon the server stopped sending the rest: timed, which a busy machine varies.
         eprintln!("cancelled in {stopped:?}, whole in {whole:?}");
+        // Cancelled before it starts, a walk sends no statement: in an area with no rows, where a
+        // statement sent would end without a row to look at Cancel on, it still stops.
+        let probe = Arc::new(crate::progress::tests::Counted { cancel: true.into(), ..Default::default() });
+        let before = {
+            let _progress = crate::progress::install(Some(probe.clone()));
+            big.visit_chunks(Some(Extent::new(100.0, 0.0, 110.0, 10.0)), 1 << 20, &mut |_| Ok(()))
+        };
+        assert!(matches!(before, Err(DataError::Cancelled)), "{before:?}");
+        assert_eq!(probe.done.load(std::sync::atomic::Ordering::Relaxed), 0);
         // The connection reads on.
         assert_eq!(open(&name).read(&Request { extent: None, limit: 250_000, own: None }).map(|b| b.features.len()).ok(), Some(5000));
     }
