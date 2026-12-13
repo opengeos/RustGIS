@@ -517,6 +517,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-svg", command_uses_north_arrow_svg),
     ("layout-text-halo", command_uses_text_halo),
     ("layout-text-outline", command_uses_text_outline),
+    ("layout-text-hatch", command_uses_text_hatch),
     ("layout-legend-halo", command_uses_legend_halo),
     ("layout-element-rotation", command_uses_element_rotation),
     ("layout-grid-halo", command_uses_grid_halo),
@@ -544,6 +545,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
     ("layout-extent-fill", command_fills_extents),
+    ("layout-frame-layer-shape", command_shapes_frames_by_layer),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
@@ -1436,6 +1438,24 @@ fn extent_fill_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.has_extent_fill()
 }
 
+/// A layout command that shapes a map frame by a layer's polygons (#3457): an older reader
+/// refuses the shape, given as an object, and can't read a frame saved with it.
+fn command_shapes_frames_by_layer(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" => params.get("shape").is_some_and(Value::is_object),
+        // An older `layout.update` takes no shape at all: a string one would be lost too.
+        "layout.update" => params.get("shape").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Layer\""], frame_layer_shape_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shapes_frames_by_layer)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame shaped by a layer's polygons.
+fn frame_layer_shape_features(e: &rustgis_map::layout::Element) -> bool {
+    matches!(e.kind, rustgis_map::layout::ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { .. }, .. })
+}
+
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
 /// legend saved with it, drawing rows. `"rows"` and `null` ask for what it draws.
 fn command_uses_legend_nested_sizes(id: &str, params: &Value) -> bool {
@@ -2228,6 +2248,34 @@ fn command_uses_text_outline(id: &str, params: &Value) -> bool {
         }
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"outline"], texts_with_outline),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_outline)),
+        _ => false,
+    }
+}
+
+fn texts_with_hatch(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_uses_hatch()
+}
+
+/// A layout command that hatches a text's letters (#3459), read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's font.
+fn command_uses_text_hatch(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            let text = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| ["text", "dynamicText"].iter().any(|t| k.trim().eq_ignore_ascii_case(t)));
+            let hatched = match params.get("fill") {
+                Some(Value::Object(fill)) => fill.contains_key("hatch"),
+                Some(Value::String(name)) => {
+                    matches!(rustgis_map::layout::TextFill::from_name(name), Some(rustgis_map::layout::TextFill::Hatch(_)))
+                }
+                _ => false,
+            };
+            text && hatched
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"fill"], texts_with_hatch),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_hatch)),
         _ => false,
     }
 }
@@ -3370,6 +3418,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(north_arrows_with_svg), "layout-north-arrow-svg"),
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(texts_with_outline), "layout-text-outline"),
+        (elements().any(texts_with_hatch), "layout-text-hatch"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
         (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(grids_with_halo), "layout-grid-halo"),
@@ -3398,6 +3447,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
+        (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
@@ -4033,6 +4083,9 @@ mod tests {
             "layout-text-outline" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "text", "outline": {}})).unwrap();
             }
+            "layout-text-hatch" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "text", "fill": {"hatch": {}}})).unwrap();
+            }
             "layout-legend-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "halo": true})).unwrap();
             }
@@ -4088,6 +4141,7 @@ mod tests {
             "layout-north-arrow-svg",
             "layout-text-halo",
             "layout-text-outline",
+            "layout-text-hatch",
             "layout-legend-halo",
             "layout-element-rotation",
             "layout-grid-halo",
@@ -4807,6 +4861,9 @@ mod tests {
                 "layout.addElement",
                 json!({"kind": "extentIndicator", "frame": 1, "of": 2, "fill": "#FF000040"}),
             ),
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area"}})),
+            (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "where": "n = 1"}})),
+            (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": "circle"})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
@@ -4982,6 +5039,8 @@ mod tests {
             ),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-text-outline"], "layout.addElement", json!({"kind": "text", "outline": {"width": 1}, "fill": "none"})),
+            (&["layout-text-hatch"], "layout.addElement", json!({"kind": "text", "fill": {"hatch": {"angle": 45}}})),
+            (&["layout-text-hatch"], "layout.addElement", json!({"kind": "dynamicText", "fill": "hatch"})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
             (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
@@ -7009,6 +7068,52 @@ mod tests {
             document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
             let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
             let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-text-outline")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
+    /// Hatched letters (#3459) require `layout-text-hatch`, in a saved layout, an imported one and
+    /// a saved command that gives a hatch; an outline alone doesn't.
+    #[test]
+    fn text_hatch_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ElementKind, TextFill};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_hatch.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-hatch"]));
+        let mut solid = fixture.clone();
+        for e in &mut solid.layouts[0].elements {
+            if let ElementKind::Text { fill, .. } = &mut e.kind {
+                *fill = TextFill::Solid;
+            }
+        }
+        assert_eq!(serde_json::to_value(&solid).unwrap().get("requires"), None);
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        // A fill named in capitals, which a layout's reader takes as a hatch all the same.
+        let mut shouted = headerless["layouts"][0].clone();
+        for e in shouted["elements"].as_array_mut().unwrap() {
+            if e["kind"]["Text"]["fill"].get("hatch").is_some() {
+                e["kind"]["Text"]["fill"] = json!(" HATCH");
+            }
+        }
+        let shouted = shouted.to_string();
+        assert!(shouted.contains("HATCH") && !shouted.contains("\"hatch"));
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": serde_json::to_value(&solid).unwrap().to_string()}), false),
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": shouted}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": {"hatch": {"angle": 30}}}), true),
+            ("layout.addElement", json!({"kind": " DynamicText", "fill": {"hatch": null}}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": " Hatch"}), true),
+            ("layout.addElement", json!({"kind": "text", "fill": "none", "outline": {}}), false),
+            ("layout.addElement", json!({"kind": "rectangle", "fill": "#445566"}), false),
+            ("layout.update", json!({"element": 2, "fill": {"hatch": {}}}), false),
+        ] {
+            let mut document = serde_json::to_value(&solid).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-text-hatch")));
             assert_eq!(has, required, "{id} {params}");
         }
     }

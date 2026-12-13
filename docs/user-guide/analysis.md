@@ -659,10 +659,15 @@ features a layer's definition query keeps (with the selection cut to them): a Cl
 filtered to one country uses that country, and a Buffer of a filtered layer buffers the features
 the filter keeps. Tools go by the definition query alone: the time slider's window and display
 filters, which follow the map's time and scale, don't change what a tool reads. A feature tool
-refuses a layer whose definition query hides every feature it would read. Selection tools instead
-replace the input's selection with features the map draws, leaving out the ones its definition
-query, time window or display filters hide and saying how many (none, if they hide every match);
-Select Layer By Location honours the selecting layer's selection. Summarize Within counts the
+refuses a layer whose definition query hides every feature it would read. Selection tools apply their matching drawn features to the input's selection, leaving out the ones its definition
+query, time window or display filters hide and saying how many (none, if they hide every match).
+**Select Layer By Location** (`selectByLocation`) honours the selecting layer's selection, takes a
+`relationship` (**Intersects** by default, **Contains**, **Within**, **Have their center in**, or
+**Within a distance**, using the same predicates and ground/projected distance as Spatial Join),
+an optional `invert` (`"No"` or `"Yes"`), and a `mode` (**new** by default, **add**, **remove**,
+or **subset**, as in `select.byAttributes`; the notice and `selected` count report the resulting
+selection, which, as with `select.byAttributes`, keeps and counts a feature selected before the
+layer's definition query hid it under add and remove, and drops it under subset). Summarize Within counts the
 selected points against **all** input polygons, and Calculate Geometry Attributes updates **all**
 rows, including the ones a definition query hides: the run says how many. For tools that create a map layer, `output` is the layer name; `vectorToPmtiles`
 uses it as a file destination.
@@ -691,13 +696,14 @@ batches, in input order. Many small buffers can therefore exceed 2,000,000 verti
 Dissolve All retains the shared 2,000,000-vertex limit before union and checks the dissolved
 result too. Multipoint discs count before their union even when they overlap; for Dissolve All
 their charges also accumulate across features.
-Distance-based Select Layer By Location uses the same per-selector complexity limit and
+Distance-based Select Layer By Location (**Intersects** with a positive `distance`) uses the same per-selector complexity limit and
 memory budget for retained selector geometries, row capacity and a conservative spatial-index
 storage allowance. With more than 16 distance selectors, selection stops with an error after
 50,000,000 actual candidate checks across all target features, on both the grid and fallback
 paths. Early matches stop their scan, so large input counts alone do not refuse a request.
-Smaller selector sets keep their bounded-width linear scan. Selection at zero distance keeps
-its existing behavior without these buffer limits. An excessive request fails with an error, never partial output; select fewer features
+Smaller selector sets keep their bounded-width linear scan. Selection at zero distance, and
+**Within a distance** (which measures nearest-point distance on the WGS 84 ellipsoid, or flat in a
+projected system, as Spatial Join does), run without these buffer limits. An excessive request fails with an error, never partial output; select fewer features
 or split complex features. These budgets cover retained results, not total process memory:
 the input layers, temporary geometry on active workers and polygon-overlay scratch are additional.
 **Calculate Geometry Attributes** measures polygon areas and perimeters, and line lengths,
@@ -1244,11 +1250,25 @@ do Clip and the overlay tools when the layer is their mask or overlay; a Shapefi
 them out, saying how many; and a GeoPackage export keeps them in a column that holds any kind of
 geometry. The tool says how many hulls have no area.
 
-**Dissolve** (`dissolve`) merges the polygons sharing a value of `field` into one feature for
-each value, or all of them into one without a field. Each feature has the value and `count`, the
-polygons merged; records with no value form a feature of their own. A feature with no polygon (no
-geometry, or a point or line in the polygon layer) is left out, with its values, and the tool says
-how many; if none has a polygon, it is an error. **Summarize Within**
+**Dissolve** (`dissolve`) merges polygons or lines sharing a value of `field` into one feature for
+each value, or all of them into one without a field; point layers and tables are refused. Each
+feature has the value and `count`, the features merged; records with no value form a feature of
+their own. A feature with no polygon (in a polygon layer) or no line (in a line layer) — no
+geometry, an empty shape, a non-finite coordinate, or another geometry type — is left out, with its
+values, and the tool says how many; if none remains, it is an error.
+
+For line layers, Dissolve also:
+
+- **Counts repeated segments once:** exact copies, reversed copies, and collinear partial overlaps
+  within a group are split where they overlap so each covered stretch is kept once, and the notice
+  reports how much geodesic length was dropped as repeated.
+- **Adds `length_km`:** the geodesic length of each dissolved feature on the WGS 84 ellipsoid,
+  measured as Calculate Geometry does, placed after `count`.
+- **Takes `unsplit`** (`false` by default, lines only): `false` keeps one multipart feature per
+  group; `true` joins touching parts of each group at degree-two endpoints into longer lines,
+  leaving branches separate. Passing `unsplit: true` on a polygon layer is ignored with a notice.
+
+**Summarize Within**
 (`countPoints`) copies the polygons and adds `point_count`, the points inside each polygon or on
 its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
 point layer, and refuses others (a layer with no geometry at all is taken, and meets nothing): to
@@ -1266,16 +1286,19 @@ gp.run={"tool":"dissolve","params":{"input":"parcels","field":"county","statisti
 gp.run={"tool":"countPoints","params":{"polygons":"districts","points":"schools","statistics":[{"field":"pupils","statistic":"MEAN"}]}}
 ```
 
-The first adds `SUM_pop` and `FIRST_owner` after `county` and `count`; the second adds
-`MEAN_pupils` after the districts' fields and `point_count`. Dissolve's statistics are of the
-input's fields, over exactly the records merged into each feature: a record without a polygon is
-left out of them, as it is of `count`. Summarize Within's are of the point layer's fields, over
-the points `point_count` counts; a polygon with no points (or no geometry) gets a `COUNT`,
+The first adds `SUM_pop` and `FIRST_owner` after `county` and `count` (and `length_km` on line
+layers); the second adds `MEAN_pupils` after the districts' fields and `point_count`. Dissolve's
+statistics are of the input's fields, over exactly the records merged into each feature: a record
+without a polygon or line is left out of them, as it is of `count`. On line layers, statistics run
+over all merged records (so `SUM` of a length field still counts repeated segments — the notice says
+so; use `length_km` for the dissolved length). Summarize Within's are of the point layer's fields,
+over the points `point_count` counts; a polygon with no points (or no geometry) gets a `COUNT`,
 `UNIQUE` and `NULLS` of 0 and empty other statistics. Both use only the selected records or
 points when there is a selection, taken in record order for `FIRST`, `LAST` and `CONCATENATE`. A
 summary field can't share a name, in any case, with another output field: Dissolve's dissolve
-field, a field of Summarize Within's polygons, or another summary field. In the Tools pane, use
-**Add statistic** as in Summary Statistics. Without `statistics`, neither tool adds fields.
+field, `count`, `length_km` (on lines), a field of Summarize Within's polygons, or another summary
+field. In the Tools pane, use **Add statistic** as in Summary Statistics. Without `statistics`,
+neither tool adds fields.
 
 **Pivot Table** (`pivotTable`) turns the values of one field into fields of their own. It makes a
 standalone table with a row for each combination of values of the row `fields` (one field, or

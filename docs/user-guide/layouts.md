@@ -384,8 +384,26 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   paper colour to match a coloured page.
 
 - **Map frames**: rectangle, circle and ellipse frames, or polygon and lasso frames drawn on the
-  page. The credits of a frame's tile layers are written inside its shape, their ends cut only
-  when they are wider than it. Each frame shows a map of the project at its own centre and
+  page. A frame can also take its shape from the polygons of a layer of its map, so a massif,
+  a basin or an island is drawn alone with its outline as the map's edge (#3457):
+  `layout.addFrame` or `layout.update` with `"shape": {"layer": "Massif", "where": "name =
+  'Caparaó'"}` (the `where` is optional; the layer's definition query applies too). The outline
+  is worked out each time the frame is drawn, so it follows a pan, a zoom, a new scale or bearing
+  and edits to the layer; holes are kept, and polygons that overlap are joined into one map,
+  though the border runs along each polygon's own edge. Polygons that reach past the frame are
+  cut to its box, and no border is drawn along the box there. Outside it
+  the page and the elements under the frame show through, and the frame's border runs along it.
+  The outline is thinned as a block diagram's cut is: rings narrower than its spacing are left
+  out, which is said when the shape is set, and it stops at 85.05° north and south. The frame's box
+  stays a rectangle for moving and aligning. A frame whose map has no polygon layer of that name
+  (or more than one), whose layer is read in place, whose filter doesn't read or picks no
+  polygon, whose polygons lie wholly outside it or can't all be placed, or that is on a globe, is
+  drawn as its rectangle, and that is said
+  ([`changed.frame-shape`](loss-codes.md#changed.frame-shape)). Removing the layer says which
+  layout elements named it, as it does for tables and charts, and renaming it renames it in the
+  shape. `"shape": "rectangle"` brings the
+  rectangle back. The credits of a frame's tile layers are written inside its shape, their ends
+  cut only when they are wider than it. Each frame shows a map of the project at its own centre and
   scale. Turn on **Pan/Zoom Map** (Map Frames group, or a frame's properties) to drag inside
   frames to pan their maps and turn the wheel to zoom them about the pointer; Esc turns it off.
   Without it, Shift-drag a frame to pan its map. Double-click a frame to match the map view, or
@@ -458,8 +476,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   and so no labels along its edges. Its labels and MGRS square names have a thin white border, their
   **Halo** (`"halo"`, `"haloColor"` and `"haloWidth"` in a grid's options, on to start with):
   turned off they have none, and given a **Halo color** or **Halo width** (0 to 10 points) they get
-  a halo all round, every one drawn before any label, which moves none of them. PDF and SVG keep it
-  as vector.
+  a halo all round, every one drawn before any label, inside the frame or outside it, which moves
+  none of them. PDF and SVG keep it as vector.
 
   A frame holds up to four grids, drawn in order (a graticule under a measured grid, say). **Add
   Grid** adds one, and each then has its own rows and **Remove Grid**. Every grid's lines are drawn
@@ -1107,6 +1125,20 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   the text's own stroke, so they stay text too. In a PDF set in outlines, letters without a fill are
   only that path. SVG keeps the outline as the `<text>`'s stroke. A
   project with an outlined or unfilled text needs this release or a later one to open.
+  **Fill** can also be **Hatch**, with or without an outline: fine parallel lines in the text's
+  colour inside each letter, as old maps engraved their titles. **Hatch angle** turns the lines
+  counter-clockwise from the baseline (0, level, to start with), **Hatch spacing** sets the
+  points between them and **Hatch width** their width: 0.9 and 0.35 points at 30 points to start
+  with, in step with the text's size until you set them. A spacing under the width would fill the
+  letters, so it is refused, naming the smallest spacing. From a command,
+  `"fill": {"hatch": {"angle": 45, "spacing": 0.9, "width": 0.35}}` (each key kept when left out,
+  `null` for its default) or `"fill": "hatch"`. A PDF keeps the letters as text, invisible, made
+  the clip the lines are drawn in, so they can still be searched and copied; in a PDF set in
+  outlines the lines are clipped to the letters' outlines, which aren't text. SVG fills the `<text>`
+  with a `<pattern>` of the lines. In a PNG or PDF, a line of text that would take more than 50 000
+  lines (very large letters at the closest spacing) is drawn filled instead, and said as the loss
+  [`approximated.text-hatch`](loss-codes.md#approximated.text-hatch). A project with a hatched text
+  needs this release or a later one to open.
   **Vertical alignment** puts a text's block of lines at the **Top** of its box (the default, as
   texts always were), in its **Middle**, or at its **Bottom**, its last line on the box's lower
   edge: a caption under a picture, a note at a panel's foot. A block taller than its box is drawn

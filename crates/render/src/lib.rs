@@ -1972,7 +1972,7 @@ fn emit_run(pb: &mut PathBuilder, pts: impl ExactSizeIterator<Item = (f64, f64)>
 }
 
 /// A ring clipped to a box (Sutherland–Hodgman): the part inside it, closed along its edges.
-fn clip_ring(pts: &[(f64, f64)], b: &Extent) -> Vec<(f64, f64)> {
+pub(crate) fn clip_ring(pts: &[(f64, f64)], b: &Extent) -> Vec<(f64, f64)> {
     let mut cur: Vec<(f64, f64)> = pts.to_vec();
     // Each edge: is a point inside, and where a segment crosses it.
     for edge in 0..4 {
@@ -7968,6 +7968,8 @@ fn render_frame_attempt(
                     {
                         let base = rustgis_map::graphics::text_color(ds_ptr, row);
                         let color = base.with_alpha((base.a() as f32 * opacity).round() as u8);
+                        // Printed in UTC when the computer's time zone can't be read, and said (#4362).
+                        approximations::clock_in_utc(t);
                         fixed_labels.push(PlacedLabel {
                             text: rustgis_map::graphics::expand(t, &tokens),
                             x: x as f32,

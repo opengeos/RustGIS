@@ -137,7 +137,7 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("raster.info", "Raster Information", "Data › Information", info).view().when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#),
         C::new("share.exportRaster", "Export Raster", "Data › Information", |s, p| super::exports::write_here(s, p, "share.exportRaster")).export("Export Raster", export_work).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
-            r#"{"layer"?, "path": "*.tif", "band"?: a whole band number from 1 | "all" (rasters that aren't colour ones: one band, the first by default, or "all" for every band in one file, with their names and the layer's no-data value, not with "cog"; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
+            r#"{"layer"?, "path": "*.tif", "band"?: a whole band number from 1 | "all" (rasters that aren't colour ones: one band, the first by default, or "all" for every band in one file, with their names and the layer's no-data value, not with "cog"; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "dataType"?: "UInt8"|"Int16"|"UInt16"|"Int32"|"Float32"|"Float64" (pixel type of the exported GeoTIFF or COG; integer types round to the nearest whole number, clip to the type's range, report the counts and fit NoData to the type; left out, the writer keeps its default type), "noData"?: number (NoData value to write into the file; must fit the exported pixel type; left out, the layer's NoData is kept when it fits and no valid cell uses it, or an unused value is chosen), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
         ),
     ]
 }
@@ -1260,7 +1260,11 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
         return None;
     }
     let name = super::layer::url_file_name(url, bytes).ok().filter(|n| {
-        (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n) || raster::is_ascii_name(n) || reads_rows(n)
+        (raster::PDF_PAGES && raster::is_pdf_name(n))
+            || raster::grib::is_grib_name(n)
+            || raster::is_ascii_name(n)
+            || reads_rows(n)
+            || (raster::grads::is_descriptor_name(n) && raster::grads::is_pack(bytes))
     })?;
     let page = pdf_page(&name, p).ok()?;
     let scan = wants_scan(p, &name).ok()?;
@@ -1273,6 +1277,9 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
 /// ([`read_download_rows`], #3539), `None` for a GeoParquet read in place.
 pub enum DownloadRead {
     Page(Raster),
+    /// A GrADS descriptor's grid with the GeoTIFF written of it, both made off the frame, so the
+    /// frame only adds them ([`add_grads_pack`]).
+    Written(Raster, Vec<u8>),
     Layers(raster::PdfLayers),
     Rows(Option<Box<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1315,7 +1322,59 @@ pub fn read_download_shared_page(
     if layers {
         return read_shared_pdf(name, bytes, page);
     }
+    // A GrADS descriptor and its data file, fetched by address and held as one.
+    if raster::grads::is_descriptor_name(name) {
+        return read_grads_pack(name, &bytes).and_then(|r| written_grads(name, r)).map(|(r, tiff)| DownloadRead::Written(r, tiff));
+    }
     raster::read_shared_page_with_crs(name, bytes, page, place, crs).map(DownloadRead::Page).map_err(|e| format!("{name}: {e}"))
+}
+
+/// A GrADS descriptor named `name` and the data file fetched beside it ([`raster::grads::pack`]),
+/// read as they are by path: the first variable's first level at the first time.
+pub(crate) fn read_grads_pack(name: &str, pack: &[u8]) -> Result<Raster, String> {
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("grads");
+    raster::grads::read_pack(pack, stem, raster::max_samples()).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Why `"scaled"` does nothing for a GrADS descriptor fetched by address.
+pub(crate) const GRADS_SCALED_IGNORED: &str = "scaled was ignored: a GrADS grid's values are read as stored";
+
+/// A GrADS grid `r` of the descriptor `name` with the GeoTIFF the project keeps of it (the cells
+/// are all it keeps). Off the frame where the app reads the download there, so the frame doesn't
+/// write it.
+fn written_grads(name: &str, r: Raster) -> Result<(Raster, Vec<u8>), String> {
+    let tiff = rustgis_data::raster::geotiff::write_all(&r).map_err(|e| format!("{name}: {e}"))?;
+    Ok((r, tiff))
+}
+
+/// Adds the grid of a GrADS descriptor and its data file fetched by address (`pack`; `drawn` when
+/// the app read it and wrote its GeoTIFF off the frame), named `name`. It is kept in the project
+/// as a GeoTIFF written of the cells: the descriptor and its data file aren't kept, and an older
+/// release reads it as any GeoTIFF. Where the app didn't read it off the frame, the read and the
+/// write run here: the pack is let go once the grid is read, before the file is written. Where it
+/// did, the app's own copies of the pack (the download's, the session's) are held until the layer
+/// is added. The write doesn't look at Cancel.
+fn add_grads_pack(s: &mut Session, p: &Value, name: &str, pack: Vec<u8>, zoom: Option<bool>, drawn: Option<DownloadRead>) -> CmdResult {
+    let (mut r, tiff) = match drawn {
+        Some(DownloadRead::Written(r, tiff)) => {
+            drop(pack);
+            (r, tiff)
+        }
+        // The pack is let go once the grid is read, before the GeoTIFF is written.
+        _ => {
+            let r = read_grads_pack(name, &pack)?;
+            drop(pack);
+            written_grads(name, r)?
+        }
+    };
+    // What a "layer" or "crs" given means for it, said as it is for the descriptor by path.
+    r.lost.extend(raster::elevation_ignores(name, ps(p, "layer"), ps(p, "crs")));
+    r.lost.push(String::from(
+        "the grid read is kept in the project as a GeoTIFF; the .ctl and its data file aren't kept, so they aren't fetched again",
+    ));
+    let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
+    let stem = r.name.clone();
+    add_file_raster(s, &title, RasterLayer::from_written(r, format!("{stem}.tif"), tiff), zoom, None)
 }
 
 /// A PDF's contents named `name` read as [`read_pdf`] reads its file: its page's PDF layers, or
@@ -1960,6 +2019,10 @@ pub(crate) struct ByteRead<'a> {
     pub drawn: Option<DownloadRead>,
     pub asked: Option<rustgis_data::raster::Crs>,
     pub encoding: Option<&'a str>,
+    /// The bytes are what a download of an address built from the files it named (a GrADS
+    /// descriptor with its data file, [`raster::grads::pack`]), never an upload's or a text's: bytes
+    /// that only end as such a pack are a file like any other.
+    pub fetched: bool,
 }
 
 /// Adds a GeoTIFF read out of the zip `zip_name` as a raster layer, named by `"name"` or the
@@ -2010,7 +2073,7 @@ pub(crate) fn add_named_bytes_read(
     name: String,
     bytes: Vec<u8>,
     zoom: Option<bool>,
-    ByteRead { drawn, asked, encoding }: ByteRead<'_>,
+    ByteRead { drawn, asked, encoding, fetched }: ByteRead<'_>,
 ) -> CmdResult {
     if !super::layer::takes_dbf_encoding(&name) {
         super::layer::dbf_encoding_ignored(s, encoding);
@@ -2023,6 +2086,15 @@ pub(crate) fn add_named_bytes_read(
     // A geotagged photo (an upload, a drop): a point in the photo layer, so several uploads
     // gather in one.
     let scan = wants_scan(p, &name)?;
+    // A GrADS descriptor with its data file, fetched by address (#3888): the grid read, kept as a GeoTIFF.
+    // Only a download builds the pack: an upload of a descriptor alone stays refused ([`raster::grads::NEEDS_ITS_DATA`]).
+    if fetched && rustgis_data::raster::grads::is_descriptor_name(&name) && rustgis_data::raster::grads::is_pack(&bytes) {
+        // Its values are read as stored, so `"scaled"` does nothing for it: said, as for other files.
+        if p.get("scaled").is_some_and(|v| !v.is_null()) {
+            s.notify(GRADS_SCALED_IGNORED, false);
+        }
+        return add_grads_pack(s, p, &name, bytes, zoom, drawn);
+    }
     // `"scaled"` is for a raster's bands: said ignored for anything else.
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
     let member = super::layer::zip_member_layer(p, &name).is_some();
@@ -2059,7 +2131,7 @@ pub(crate) fn add_named_bytes_read(
             Some(DownloadRead::Page(r)) => Some(r),
             #[cfg(not(target_arch = "wasm32"))]
             Some(DownloadRead::Cloud(_)) => None,
-            Some(DownloadRead::Rows(_)) | None => None,
+            Some(DownloadRead::Rows(_) | DownloadRead::Written(..)) | None => None,
         };
         let mut r = match drawn {
             Some(r) => r,
@@ -3402,29 +3474,80 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
     }))
 }
 
+/// Parses `dataType` and `noData` for `share.exportRaster`. Both absent/null returns `None` so
+/// the default export path stays byte-identical.
+fn export_options(p: &Value) -> Result<Option<raster::ExportOptions>, String> {
+    let data_type = match p.get("dataType") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) => Some(
+            raster::PixelType::parse(t)
+                .ok_or_else(|| format!("unknown dataType '{t}': choose UInt8, Int16, UInt16, Int32, Float32 or Float64"))?,
+        ),
+        Some(other) => return Err(format!("dataType {other}: choose UInt8, Int16, UInt16, Int32, Float32 or Float64")),
+    };
+    let nodata = match p.get("noData") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(f(p, "noData").ok_or_else(|| format!("noData {v}: must be a finite number"))?),
+    };
+    if let (Some(dt), Some(nd)) = (data_type, nodata)
+        && !dt.holds_nodata(nd)
+    {
+        return Err(dt.nodata_refusal(nd));
+    }
+    Ok((data_type.is_some() || nodata.is_some()).then_some(raster::ExportOptions { data_type, nodata }))
+}
+
 /// GeoTIFF bytes of a raster layer (band is 1-based; RGB rasters keep their colour bands; `cog`
 /// makes it a cloud-optimised one).
 pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), String> {
     let (id, r) = get(s, p)?;
     let cog = b(p, "cog") == Some(true);
+    let options = export_options(p)?;
     let (bi, every) = export_band(p, &r, cog)?;
-    let bytes = match written_export(s, id, &r, bi, cog).filter(|_| !every) {
-        Some(bytes) => bytes.to_vec(),
-        // Every band is held to the room a download has, as `export_pixels`' is (no limit where files are written).
-        None if every => {
-            let name = format!("{}.tif", r.name);
-            super::exports::held_to(s.download_room()?.map(|room| (room, name.as_str())), |limit| {
-                raster::geotiff::write_all_within(&r, limit)
-            })?
+    let (bytes, summary) = match options {
+        Some(opts) => {
+            if every {
+                let name = format!("{}.tif", r.name);
+                let (bytes, summary) = super::exports::held_to(s.download_room()?.map(|room| (room, name.as_str())), |limit| {
+                    raster::geotiff::write_all_as_within(&r, opts, limit)
+                })?;
+                (bytes, Some(summary))
+            } else if cog {
+                let (bytes, summary) = raster::cogwrite::write_as(&r, bi, opts).map_err(|e| e.to_string())?;
+                (bytes, Some(summary))
+            } else {
+                let (bytes, summary) = raster::geotiff::write_as(&r, bi, opts).map_err(|e| e.to_string())?;
+                (bytes, Some(summary))
+            }
         }
-        None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }.map_err(|e| e.to_string())?,
+        None => {
+            let bytes = match written_export(s, id, &r, bi, cog).filter(|_| !every) {
+                Some(bytes) => bytes.to_vec(),
+                // Every band is held to the room a download has, as `export_pixels`' is (no limit where files are written).
+                None if every => {
+                    let name = format!("{}.tif", r.name);
+                    super::exports::held_to(s.download_room()?.map(|room| (room, name.as_str())), |limit| {
+                        raster::geotiff::write_all_within(&r, limit)
+                    })?
+                }
+                None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }.map_err(|e| e.to_string())?,
+            };
+            (bytes, None)
+        }
     };
-    let note = geotiff_note(&r, bi, every, cog, hint_for(cog))?;
-    if !note.is_empty() {
-        s.notify(format!("Exported {}.tif{note}", r.name), false);
-    }
-    if let Some(note) = r.copyright.as_deref().and_then(raster::tag_text_loss) {
-        s.say(note.prefixed(&format!("{}.tif", r.name)));
+    let file_name = format!("{}.tif", r.name);
+    let note = geotiff_note(&r, bi, every, cog, hint_for(cog), summary.as_ref())?;
+    if let Some(summary) = summary.as_ref() {
+        for n in export_notes(&file_name, &r, &note, Some(summary)) {
+            s.say(n);
+        }
+    } else {
+        if !note.is_empty() {
+            s.notify(format!("Exported {file_name}{note}"), false);
+        }
+        if let Some(note) = r.copyright.as_deref().and_then(raster::tag_text_loss) {
+            s.say(note.prefixed(&file_name));
+        }
     }
     Ok((r.name.clone(), bytes))
 }
@@ -3446,6 +3569,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
     {
         return Err(why.replace("a raster layer", "a raster or tile layer"));
     }
+    let options = export_options(p)?;
     // An overview still being read, a preview's or a web address's, is waited for on the worker.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(layer) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).and_then(|l| l.raster.as_ref())
@@ -3461,23 +3585,23 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
         return Ok(Box::new(move || {
             let raster = layer.wait_for_overview()?;
             let (bi, every) = export_band(&params, &raster, cog)?;
-            export_pixels(&raster, bi, every, cog, &path, download)
+            export_pixels(&raster, bi, every, cog, options, &path, download)
         }));
     }
     let (id, r) = get(s, p)?;
     let cog = b(p, "cog") == Some(true);
     let (bi, every) = export_band(p, &r, cog)?;
     let download = s.download_room()?;
-    if let Some(bytes) = written_export(s, id, &r, bi, cog).filter(|_| !every) {
+    if let Some(bytes) = written_export(s, id, &r, bi, cog).filter(|_| !every && options.is_none()) {
         return Ok(Box::new(move || {
             // One write of bytes the layer holds, with no look at Cancel inside it: looked at before.
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let held = super::exports::place(download.is_some(), &path, bytes)?;
-            let wrote = wrote_geotiff(&r, bi, false, &path, None, hint_for(false))?;
+            let wrote = wrote_geotiff(&r, bi, false, &path, None, hint_for(false), None)?;
             Ok(super::exports::Wrote { download: held, ..wrote })
         }));
     }
-    Ok(Box::new(move || export_pixels(&r, bi, every, cog, &path, download)))
+    Ok(Box::new(move || export_pixels(&r, bi, every, cog, options, &path, download)))
 }
 
 fn export_pixels(
@@ -3485,25 +3609,55 @@ fn export_pixels(
     bi: usize,
     every: bool,
     cog: bool,
+    options: Option<raster::ExportOptions>,
     path: &str,
     room: Option<super::exports::Room>,
 ) -> Result<super::exports::Wrote, String> {
     let hint = hint_for(cog);
     if let Some(room) = room {
-        let (bytes, cog) = if every {
-            (room.encode(path, |limit| raster::geotiff::write_all_within(r, limit))?, None)
-        } else if cog {
-            let (bytes, info) = room.encode(path, |limit| raster::cogwrite::write_with_info_within(r, bi, limit))?;
-            (bytes, Some(info))
-        } else {
-            (room.encode(path, |limit| raster::geotiff::write_within(r, bi, limit))?, None)
+        let (bytes, cog_info, summary) = match options {
+            Some(opts) if every => {
+                let (bytes, summary) = room.encode(path, |limit| raster::geotiff::write_all_as_within(r, opts, limit))?;
+                (bytes, None, Some(summary))
+            }
+            Some(opts) if cog => {
+                let (bytes, info, summary) = room.encode(path, |limit| raster::cogwrite::write_with_info_as_within(r, bi, opts, limit))?;
+                (bytes, Some(info), Some(summary))
+            }
+            Some(opts) => {
+                let (bytes, summary) = room.encode(path, |limit| raster::geotiff::write_as_within(r, bi, opts, limit))?;
+                (bytes, None, Some(summary))
+            }
+            None if every => (room.encode(path, |limit| raster::geotiff::write_all_within(r, limit))?, None, None),
+            None if cog => {
+                let (bytes, info) = room.encode(path, |limit| raster::cogwrite::write_with_info_within(r, bi, limit))?;
+                (bytes, Some(info), None)
+            }
+            None => (room.encode(path, |limit| raster::geotiff::write_within(r, bi, limit))?, None, None),
         };
-        let wrote = wrote_geotiff(r, bi, every, path, cog, hint)?;
+        let wrote = wrote_geotiff(r, bi, every, path, cog_info, hint, summary.as_ref())?;
         Ok(super::exports::Wrote { download: Some(Arc::new(bytes)), ..wrote })
     } else if every {
-        let bytes = every_band_bytes(r, path, rustgis_data::memory::planned(256 << 20, usize::MAX, 1))?;
+        let most = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
+        let (bytes, summary) = match options {
+            Some(opts) => {
+                let (bytes, summary) = every_band_bytes_as(r, opts, path, most)?;
+                (bytes, Some(summary))
+            }
+            None => (every_band_bytes(r, path, most)?, None),
+        };
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-        wrote_geotiff(r, bi, true, path, None, hint)
+        wrote_geotiff(r, bi, true, path, None, hint, summary.as_ref())
+    } else if let Some(opts) = options {
+        let (cog_info, summary) = if cog {
+            let (info, summary) = raster::cogwrite::write_file_as(r, bi, opts, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+            (Some(info), summary)
+        } else {
+            let (bytes, summary) = raster::geotiff::write_as(r, bi, opts).map_err(|e| e.to_string())?;
+            rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+            (None, summary)
+        };
+        wrote_geotiff(r, bi, false, path, cog_info, hint, Some(&summary))
     } else {
         write_geotiff(r, bi, cog, path)
     }
@@ -3516,6 +3670,26 @@ fn export_pixels(
 pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Vec<u8>, String> {
     let limit = Limit::new(most);
     raster::geotiff::write_all_within(r, &limit).map_err(|why| {
+        if limit.passed() {
+            format!(
+                "{path}: the file of every band would take more than the {} MiB there is memory for; export one band (give \"band\") or a smaller raster",
+                super::exports::mib(most)
+            )
+        } else {
+            why.to_string()
+        }
+    })
+}
+
+/// [`every_band_bytes`] with explicit pixel-type / NoData options.
+fn every_band_bytes_as(
+    r: &Raster,
+    options: raster::ExportOptions,
+    path: &str,
+    most: usize,
+) -> Result<(Vec<u8>, raster::ExportSummary), String> {
+    let limit = Limit::new(most);
+    raster::geotiff::write_all_as_within(r, options, &limit).map_err(|why| {
         if limit.passed() {
             format!(
                 "{path}: the file of every band would take more than the {} MiB there is memory for; export one band (give \"band\") or a smaller raster",
@@ -3558,7 +3732,7 @@ pub(super) fn write_geotiff_with_guidance(
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
         None
     };
-    wrote_geotiff(r, bi, false, path, cog, band_hint)
+    wrote_geotiff(r, bi, false, path, cog, band_hint, None)
 }
 
 /// The band instruction of a file a tool writes of its result ([`write_geotiff_with_guidance`]).
@@ -3585,7 +3759,7 @@ pub(super) fn write_cog_staged(
     band_hint: &str,
 ) -> Result<(super::exports::Wrote, rustgis_data::io::StagedWrite), String> {
     let (cog, staged) = raster::cogwrite::write_staged(r, bi, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
-    Ok((wrote_geotiff(r, bi, false, path, Some(cog), band_hint)?, staged))
+    Ok((wrote_geotiff(r, bi, false, path, Some(cog), band_hint, None)?, staged))
 }
 
 /// [`write_geotiff_with_guidance`]'s plain GeoTIFF, written beside `path` and put in its place when
@@ -3609,7 +3783,129 @@ pub(super) fn write_plain_staged(
         look()
     })
     .map_err(|e: std::io::Error| format!("{path}: {e}"))?;
-    Ok((wrote_geotiff(r, bi, false, path, None, band_hint)?, staged))
+    Ok((wrote_geotiff(r, bi, false, path, None, band_hint, None)?, staged))
+}
+
+/// Formats an unsigned integer with comma thousands separators (`159101` → `"159,101"`).
+fn grouped_u64(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats the largest rounding delta in an export notice (`0.5`, `0.25`, or `<0.001`).
+fn round_delta(d: f64) -> String {
+    if d > 0.0 && d < 0.0005 {
+        return "<0.001".to_string();
+    }
+    let s = format!("{d:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Formats a NoData value for an export notice (`0`, `-32768`, `-3.4e38`).
+fn nodata_text(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    if v.fract() == 0.0 && v.abs() < 1e16 {
+        return format!("{v:.0}");
+    }
+    if v.abs() >= 1e16 || v.abs() < 1e-5 {
+        return if f64::from(v as f32) == v { format!("{:e}", v as f32) } else { format!("{v:e}") };
+    }
+    twelve(v)
+}
+
+/// Builds the export notices (with loss codes when values were rounded/clipped, NoData was fitted,
+/// or explicit NoData collided with valid cells).
+fn export_notes(path: &str, r: &Raster, note: &str, summary: Option<&raster::ExportSummary>) -> rustgis_data::loss::Notes {
+    use rustgis_data::loss::{LossCode, Note, Notes};
+    let mut notes = Notes::new();
+    if let Some(loss) = r.copyright.as_deref().and_then(raster::tag_text_loss) {
+        notes.push(loss.prefixed(path));
+    }
+    let Some(s) = summary else {
+        notes.push(format!("Exported {path}{note}"));
+        return notes;
+    };
+    let dt = s.data_type.name();
+    let rounding = if s.rounded_cells > 0 {
+        Some(format!(
+            "{} of {} cells rounded (by up to {}), {} clipped",
+            grouped_u64(s.rounded_cells),
+            grouped_u64(s.valid_cells),
+            round_delta(s.max_round),
+            grouped_u64(s.clipped_cells),
+        ))
+    } else if s.clipped_cells > 0 {
+        Some(format!("{} of {} cells clipped to {dt}", grouped_u64(s.clipped_cells), grouped_u64(s.valid_cells)))
+    } else {
+        None
+    };
+    let nodata_change = if s.nodata_fitted {
+        Some(match (s.original_nodata, s.written_nodata) {
+            (Some(old), Some(new)) => format!("NoData {} → {}", nodata_text(old), nodata_text(new)),
+            (None, Some(new)) => format!("NoData NaN → {}", nodata_text(new)),
+            (Some(old), None) if s.empty_cells => format!("NoData {} → NaN (the values tried are all used)", nodata_text(old)),
+            (Some(old), None) => format!("NoData {} dropped (no empty cells)", nodata_text(old)),
+            (None, None) => String::new(),
+        })
+        .filter(|t| !t.is_empty())
+    } else {
+        None
+    };
+    // A `noData` given by hand that replaces the layer's: said, not a loss (it was asked for).
+    let asked = match (s.nodata_explicit, s.original_nodata, s.written_nodata) {
+        (true, old, Some(new)) if old != Some(new) => {
+            format!(" (NoData {} → {}, as asked)", old.map_or_else(|| "NaN".to_string(), nodata_text), nodata_text(new))
+        }
+        _ => String::new(),
+    };
+    let note = format!("{asked}{note}");
+    let note = note.as_str();
+    if s.nodata_as_colour > 0
+        && let Some(nd) = s.original_nodata
+    {
+        notes.push(Note::loss(
+            LossCode::ChangedRepaired,
+            format!(
+                "{path}: {} colour cell(s) equal to NoData {} are written as colours: alpha marks the empty pixels, so no NoData value is written",
+                grouped_u64(s.nodata_as_colour),
+                nodata_text(nd)
+            ),
+        ));
+    }
+    if s.nodata_collisions > 0
+        && let Some(nd) = s.written_nodata
+    {
+        notes.push(Note::loss(
+            LossCode::DroppedValue,
+            format!("{path}: {} valid cell(s) equal NoData {} and will read as NoData", grouped_u64(s.nodata_collisions), nodata_text(nd)),
+        ));
+    }
+    match (rounding, nodata_change) {
+        (Some(rc), Some(nd)) => {
+            notes.push(Note::loss(LossCode::ChangedRepaired, format!("{path}: {nd}")));
+            notes.push(Note::loss(LossCode::ChangedRounded, format!("Exported {path} as {dt}: {rc}{note}")));
+        }
+        (Some(rc), None) => {
+            notes.push(Note::loss(LossCode::ChangedRounded, format!("Exported {path} as {dt}: {rc}{note}")));
+        }
+        (None, Some(nd)) => {
+            notes.push(Note::loss(LossCode::ChangedRepaired, format!("Exported {path} as {dt}: {nd}{note}")));
+        }
+        (None, None) => {
+            notes.push(Note::plain(format!("Exported {path} as {dt}{note}")));
+        }
+    }
+    notes
 }
 
 /// What writing `r`'s band `bi` to `path` says.
@@ -3620,8 +3916,9 @@ fn wrote_geotiff(
     path: &str,
     cog: Option<raster::cogwrite::CogInfo>,
     band_hint: &str,
+    summary: Option<&raster::ExportSummary>,
 ) -> Result<super::exports::Wrote, String> {
-    let note = geotiff_note(r, bi, every, cog.is_some(), band_hint)?;
+    let note = geotiff_note(r, bi, every, cog.is_some(), band_hint, summary)?;
     let mut v = match r.overview {
         Some((fw, fh)) => json!({"path": path, "width": r.width, "height": r.height, "overviewOf": [fw, fh]}),
         None => json!({"path": path}),
@@ -3629,11 +3926,7 @@ fn wrote_geotiff(
     if let (Some(o), Some(c)) = (v.as_object_mut(), cog) {
         o.insert("cog".into(), json!({"overviews": c.levels.len().saturating_sub(1), "bigTiff": c.big, "bytes": c.bytes}));
     }
-    let mut notes = rustgis_data::loss::Notes::new();
-    if let Some(note) = r.copyright.as_deref().and_then(raster::tag_text_loss) {
-        notes.push(note.prefixed(path));
-    }
-    notes.push(format!("Exported {path}{note}"));
+    let notes = export_notes(path, r, &note, summary);
     Ok(super::exports::Wrote {
         answer: v,
         diagnostics: Vec::new(),
@@ -3662,14 +3955,23 @@ pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &st
 }
 
 /// What the selected GeoTIFF writer keeps, changes or leaves out, shared by files and downloads.
-fn geotiff_note(r: &Raster, bi: usize, every: bool, cog: bool, band_hint: &str) -> Result<String, String> {
+fn geotiff_note(
+    r: &Raster,
+    bi: usize,
+    every: bool,
+    cog: bool,
+    band_hint: &str,
+    summary: Option<&raster::ExportSummary>,
+) -> Result<String, String> {
     let mut note = match r.overview {
         Some((fw, fh)) => format!(" (the {} × {} overview of the {fw} × {fh} raster)", r.width, r.height),
         None => String::new(),
     };
     // Values changed when the file was read are written as they are held: those of the bands the
     // writer writes, as it chooses them.
-    let bands = if every {
+    let bands = if let Some(s) = summary {
+        s.bands.clone()
+    } else if every {
         (0..r.bands.len()).collect()
     } else if cog {
         raster::cogwrite::written_bands(r, bi).map_err(|e| e.to_string())?
@@ -3690,7 +3992,9 @@ fn geotiff_note(r: &Raster, bi: usize, every: bool, cog: bool, band_hint: &str) 
     // `band` doesn't change) are said, names and all.
     if every {
         note.push_str(&format!("; all {} bands written", r.bands.len()));
-        if let Some(nodata) = r.nodata.filter(|_| raster::geotiff::all_writes_nodata_as_nan(r)) {
+        if summary.is_none()
+            && let Some(nodata) = r.nodata.filter(|_| raster::geotiff::all_writes_nodata_as_nan(r))
+        {
             // A float file's alpha is scaled to 0–1, so a valid alpha could come to the no-data value: the file marks no-data as NaN.
             note.push_str(&format!(
                 "; no-data {nodata} written as NaN (a valid alpha value scaled to the float file's 0–1 would equal it)"

@@ -28,7 +28,7 @@ Formats](data-formats.md).
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
 | GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
-| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (desktop, command line and Python, by path) | No |
+| GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address) | By address (the same download path; not yet tried in a browser) |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
 | Through GDAL: JPEG 2000, ERDAS Imagine, NetCDF, HDF, ENVI, SAGA… | Yes (desktop, when GDAL is installed) | No |
@@ -2022,6 +2022,11 @@ offline area's map posts the same notice, and one whose model is downloaded whol
 (an S3 or login-protected address) posts it when the cells land. Several such layers that arrive
 together, or whose cells land at the same moment, share one notice, which counts them and names the
 first five with their values; downloads that finish at different moments each post their own.
+
+In the Symbology pane each of a Shaded Relief's settings is a slider with its value beside it, so you
+can see where the value sits between its ends: drag the slider, or type a value in the box. The map
+redraws, and one Undo step is made, when you let go of the slider or leave the box. Z factor and
+Generalise run on a logarithmic scale, so the small values take as much of the track as the large ones.
 
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge

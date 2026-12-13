@@ -389,6 +389,18 @@ loss_codes! {
         "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).",
         "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
     ),
+    ChangedFrameShape => (
+        "changed.frame-shape",
+        Changed,
+        "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.",
+        "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.",
+    ),
+    ApproximatedFrameShape => (
+        "approximated.frame-shape",
+        Approximated,
+        "A map frame shaped by a layer's polygons was cut to a thinned outline of them, as a block diagram cut to polygons is: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides.",
+        "Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons.",
+    ),
     ChangedGridTypeStep => (
         "changed.grid-type-step",
         Changed,
@@ -412,6 +424,12 @@ loss_codes! {
         Approximated,
         "A layout north arrow's own SVG was drawn as a picture of 256 to 700 pixels on its longer side, not as vectors: a PDF or SVG export records the picture, and a page that enlarges it, such as a large arrow in a high-resolution PNG, draws it softer than the built-in vector arrow.",
         "Where a sharp arrow matters, use the built-in arrow, or, in a PNG, make the arrow's box smaller so its picture isn't enlarged.",
+    ),
+    ApproximatedTextHatch => (
+        "approximated.text-hatch",
+        Approximated,
+        "Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.",
+        "Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.",
     ),
     ApproximatedDatum => (
         "approximated.datum",
@@ -491,6 +509,12 @@ loss_codes! {
         "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.",
         "Check the target with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line."
     ),
+    ApproximatedLineOverlap => (
+        "approximated.line-overlap",
+        Approximated,
+        "Dissolve kept two slanted line segments apart that may overlap, because their coordinates are too large, too small or too close together to test exactly whether they lie on one line, so any length they share stays in the result twice.",
+        "Project the layer to a coordinate system whose coordinates are of ordinary size (between 1e-100 and 1e100, and not closer together than 1e-100) before dissolving."
+    ),
     ApproximatedCellScale => (
         "approximated.cell-scale",
         Approximated,
@@ -562,6 +586,12 @@ loss_codes! {
         Assumed,
         "A layer's definition query could not be read, so RustGIS ignored it and read the layer as if it had no query.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
+    ),
+    AssumedTimeZone => (
+        "assumed.time-zone",
+        Assumed,
+        "The computer's time zone could not be read, so {date} and {time} printed the time in UTC.",
+        "Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again."
     ),
 }
 

@@ -5339,6 +5339,7 @@ dependencies = [
  "flatbuffers",
  "flate2",
  "flatgeobuf",
+ "futures-core",
  "geo",
  "geozero",
  "hayro",
@@ -5467,7 +5468,6 @@ version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
- "log",
  "roxmltree",
  "rustgis-data",
  "rustgis-geom",

@@ -417,6 +417,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A new layer (tables and charts) or field (charts) must exist in the frame's map.
     let checked = checked_update(s, p, li, id)?;
+    // A map frame's new shape (#3457): any `layout.addFrame` takes.
+    let new_shape = match (current, p.get("shape").filter(|v| !v.is_null())) {
+        (_, None) => None,
+        (Some(ElementKind::MapFrame { .. }), Some(_)) => Some(super::frame::frame_shape(p)?),
+        (_, Some(_)) => return Err("only map frames have a shape".into()),
+    };
     // Only tables have rows: read before anything changes.
     let new_rows = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Table { .. }) => table_rows(p)?,
@@ -617,7 +623,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // A text's outline and fill, checked before anything changes; a new outline takes the
     // text's colour, the new one when it is given too.
     let new_outline_fill = match kind_now {
-        Some(ElementKind::Text { outline, fill, color, .. }) => Some(text_outline_fill(p, (*outline, *fill), col.unwrap_or(*color))?),
+        Some(ElementKind::Text { outline, fill, color, size, .. }) => {
+            // At the size it will have: a hatch's lines are checked against their spacing there.
+            let fonts = rustgis_map::graphics::FONT_SIZE;
+            let size = f(p, "size").map_or(*size, |v| v.clamp(*fonts.start(), *fonts.end()));
+            Some(text_outline_fill(p, (*outline, *fill), (col.unwrap_or(*color), size))?)
+        }
         _ => None,
     };
     // A legend's font, checked before anything changes.
@@ -927,6 +938,13 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         ElementKind::ScaleBar { color, .. } => col.is_some_and(|c| c.a() > 0) && color.a() == 0,
         _ => false,
     };
+    // A text's outline reaching further past its letters can take their ink off the page (#3459):
+    // measured then, not on a colour alone, which the pane gives at each step of a pick.
+    let reach = |o: Option<rustgis_map::layout::TextOutline>| o.filter(|o| o.color.a() > 0).map_or(0.0, |o| o.in_range().width);
+    let outline_reaches = match (&e.kind, new_outline_fill) {
+        (ElementKind::Text { outline, .. }, Some((o, _))) => reach(o) > reach(*outline),
+        _ => false,
+    };
     let num = |k: &str, lo: f64, hi: f64| f(p, k).map(|v| v.clamp(lo, hi));
     if let Some(v) = num("x", -5000.0, 5000.0) {
         e.x = v;
@@ -1175,7 +1193,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 *reverse = v;
             }
         }
-        ElementKind::MapFrame { map, center, scale, bearing, pitch, border_color, border_width, sections, .. } => {
+        ElementKind::MapFrame { map, center, scale, bearing, pitch, border_color, border_width, sections, shape, .. } => {
+            if let Some(v) = new_shape {
+                *shape = v;
+            }
             if let Some((new, _)) = &new_sections {
                 sections.clone_from(new);
             }
@@ -1389,7 +1410,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);
-    } else if given(&["x", "y", "rotation", "valign", "outline"]) || p.get("anchor").is_some() {
+    } else if given(&["x", "y", "rotation", "valign"]) || p.get("anchor").is_some() || outline_reaches {
         // A move, a turn or a block alignment changes no line a text breaks into, but can take its
         // ink past the page's edge (#2703); a scale bar's labels move with it (#2581). An anchor,
         // given or taken away with `null`, moves where the page draws it (#3925). A text's wider
@@ -1445,6 +1466,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         off.extend(now.filter(|o| !before.as_ref().is_some_and(|b| same_off_page(o, b))));
     }
     say_off_pages(s, &off);
+    // A frame given a layer's polygons as its shape, or another map, says when they can't shape
+    // it (#3457).
+    if gives(p, "shape") || gives(p, "map") {
+        super::frame::say_frame_shape(s, li, id);
+    }
     say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);
     say_svg_arrow_keys_ignored(s, li, id, p, "Element Properties");
