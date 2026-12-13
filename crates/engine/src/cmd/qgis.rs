@@ -630,14 +630,20 @@ fn add_styled_layer(
             if let Some(z) = zmin {
                 q["minZoom"] = json!(z);
             }
+            // Only tile addresses take a zoom range: a TileJSON gives its own, and map.addTiles
+            // says the given one is ignored, so it is passed as is.
+            let takes_range = if *vector { url.contains("{z}") } else { !rustgis_render::rustgis_tiles::template::is_tilejson(url) };
+            // Said once the layer is added, at the level drawn (at most MAX_ZOOM, so map.addTiles
+            // fits nothing more).
+            let mut fitted = None;
             match (zmin, zmax) {
                 // A zmin above its zmax: map.addTiles refuses a range that draws nothing, so the layer
                 // would be lost. Kept at its zmax, as before #4336, and said.
-                (Some(min), Some(z)) if *min > *z => {
-                    q["minZoom"] = json!(z);
-                    q["maxZoom"] = json!(z);
-                    let text = format!("its zmin {min} above its zmax {z}: drawn at level {z} only");
-                    report.lost(name, NoteKind::Approximated, LossCode::ChangedRepaired, text);
+                (Some(min), Some(z)) if takes_range && *min > *z => {
+                    let level = (*z).min(rustgis_map::tiles::MAX_ZOOM);
+                    q["minZoom"] = json!(level);
+                    q["maxZoom"] = json!(level);
+                    fitted = Some(format!("its zmin {min} above its zmax {z}: drawn at level {level} only"));
                 }
                 (_, Some(z)) => q["maxZoom"] = json!(z),
                 // A zmin above the default top level (14 for vector tiles, 19 for pictures), with no
@@ -645,16 +651,21 @@ fn add_styled_layer(
                 // its only level, and said.
                 (Some(min), None) => {
                     let top: u8 = if *vector { 14 } else { 19 };
-                    if *min > top {
-                        q["maxZoom"] = json!(min);
-                        let text = format!("its zmin {min} with no zmax, above the default top level {top}: drawn at level {min} only");
-                        report.lost(name, NoteKind::Approximated, LossCode::ChangedRepaired, text);
+                    if takes_range && *min > top {
+                        let level = (*min).min(rustgis_map::tiles::MAX_ZOOM);
+                        q["minZoom"] = json!(level);
+                        q["maxZoom"] = json!(level);
+                        fitted =
+                            Some(format!("its zmin {min} with no zmax, above the default top level {top}: drawn at level {level} only"));
                     }
                 }
                 (None, None) => {}
             }
             let before = s.active_layer;
             let added = s.run_part("map.addTiles", &q)?;
+            if let Some(text) = fitted {
+                report.lost(name, NoteKind::Approximated, LossCode::ChangedRepaired, text);
+            }
             *tile = landed(s, &added);
             web_settings(s, &added, before, layer, report);
             if *vector {
@@ -3556,6 +3567,9 @@ mod tests {
             (true, 16, None, (16, 16), Some("with no zmax")),
             (false, 20, None, (20, 20), Some("with no zmax")),
             (false, 15, Some(10), (10, 10), Some("above its zmax 10")),
+            // Past the deepest level: kept at it, said once with the level drawn.
+            (false, 30, None, (24, 24), Some("drawn at level 24 only")),
+            (false, 40, Some(30), (24, 24), Some("drawn at level 24 only")),
             (true, 12, None, (12, 14), None),
         ] {
             let layer = qgis::ProjectLayer {
