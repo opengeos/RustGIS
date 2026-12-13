@@ -250,6 +250,16 @@ fn a_bug_that_happens_again_is_the_same_failure_whatever_its_incident() {
     assert_ne!(first, again);
     assert_eq!(super::super::without_incident(&first), super::super::without_incident(&again));
     assert_ne!(super::super::without_incident(&first), super::super::without_incident("another failure"));
+    // The words around the reference may be translated: it goes by the reference alone.
+    let said = |id: &str| format!("La vue de mise en page a échoué (incident n° {id}). Détails dans Messages");
+    assert_eq!(super::super::without_incident(&said("7F3A2C")), super::super::without_incident(&said("91B0D4")));
+}
+
+#[test]
+fn a_bug_drawing_the_page_is_said_in_the_interface_language() {
+    let payload: Box<dyn std::any::Any + Send> = Box::new("a bug in drawing");
+    let said = crate::bug(crate::tl_raw!("Layout view"), payload.as_ref());
+    assert!(said.starts_with("Layout view failed unexpectedly, a bug in RustGIS (incident "), "{said}");
 }
 
 #[test]

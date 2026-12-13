@@ -1451,27 +1451,29 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             } else if purpose == "script" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Script"), &["txt"])
             } else if purpose == "shapefile" {
-                rfd::AsyncFileDialog::new().add_filter("Shapefile", &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"])
+                rfd::AsyncFileDialog::new()
+                    .add_filter(rustgis_ui_egui::tl!("Shapefile"), &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"])
             } else if let Some(exts) = crate::picker::filter_extensions(purpose) {
                 let label = if purpose == "project" {
                     rustgis_ui_egui::tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")
                 } else if purpose == "geolibre" {
                     rustgis_ui_egui::tl!("GeoLibre project")
                 } else {
-                    "RustGIS items"
+                    rustgis_ui_egui::tl!("RustGIS items")
                 };
                 rfd::AsyncFileDialog::new().add_filter(label, exts)
             } else if purpose == "qgisProject" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("QGIS project"), &["qgs", "qgz"])
             } else if purpose == "ramp" {
-                rfd::AsyncFileDialog::new().add_filter("Colour ramps", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"])
+                rfd::AsyncFileDialog::new()
+                    .add_filter(rustgis_ui_egui::tl!("Colour ramps"), &["rgisramp", "xml", "qml", "txt", "clr", "cpt"])
             } else if purpose == "layout" {
-                rfd::AsyncFileDialog::new().add_filter("RustGIS layout", &["rgislayout"])
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS layout"), &["rgislayout"])
             } else if purpose == "plugin" {
-                rfd::AsyncFileDialog::new().add_filter("RustGIS plugin", &["rgplugin"])
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS plugin"), &["rgplugin"])
             } else if delimited.is_some() {
                 rfd::AsyncFileDialog::new().add_filter(
-                    "Delimited text and spreadsheets",
+                    rustgis_ui_egui::tl!("Delimited text and spreadsheets"),
                     &["csv", "tsv", "txt", "dat", "gz", "xlsx", "xlsm", "xlsb", "xls", "ods"],
                 )
             } else if dxf.is_some() {
@@ -1484,7 +1486,7 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             } else if purpose == "picture" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Pictures"), &["png", "jpg", "jpeg"])
             } else {
-                rfd::AsyncFileDialog::new().add_filter("Vector and raster data", &data_extensions())
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Vector and raster data"), &data_extensions())
             };
             // Data may come several files at once (photos gather in one layer), as may the
             // assistant's pictures.

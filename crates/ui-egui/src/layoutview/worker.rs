@@ -198,8 +198,8 @@ fn run(jobs: mpsc::Receiver<Option<Job>>) {
         let done = match drawn {
             Ok(drawn) => Done { drawn, copy: Some(copy), crs_used, stopped },
             Err(payload) => {
-                let incident = rustgis_engine::data::incident::caught(payload.as_ref());
-                let error = rustgis_engine::data::incident::message("Layout view", false, &incident.id);
+                // (In the interface's language: shown on the page and in Messages.)
+                let error = crate::bug(crate::tl_raw!("Layout view"), payload.as_ref());
                 Done { drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }), copy: None, crs_used, stopped }
             }
         };

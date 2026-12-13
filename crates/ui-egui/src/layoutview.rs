@@ -497,13 +497,26 @@ fn page_failed(
     app.layout.page_error = Some(failed.error);
 }
 
-/// `error` without the reference of the incident it names: a bug that happens again is the same
-/// failure, said once, though each time is another incident.
+/// `error` without the reference of the incident it names (six hexadecimal digits, as a word of
+/// their own): a bug that happens again is the same failure, said once, though each time is
+/// another incident. It goes by the reference, not the words around it, which are translated.
 fn without_incident(error: &str) -> String {
-    match error.find("(incident ").and_then(|from| error[from..].find(')').map(|len| (from, from + len + 1))) {
-        Some((from, to)) => format!("{}{}", &error[..from], &error[to..]),
-        None => error.to_string(),
+    let is_id = |w: &str| w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    let mut out = String::with_capacity(error.len());
+    let mut word = String::new();
+    for c in error.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        if !is_id(&word) {
+            out.push_str(&word);
+        }
+        word.clear();
+        out.push(c);
     }
+    out.pop();
+    out
 }
 
 fn set_texture(app: &mut RustGisApp, ctx: &egui::Context, pm: &rustgis_engine::render::Pixmap) {
