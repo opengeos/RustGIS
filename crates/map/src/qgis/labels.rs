@@ -452,14 +452,13 @@ fn repeat(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &st
 /// for a label placed along a line. QGIS's 0, its default, is left unset.
 fn overrun(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &str, report: &mut Report) -> Option<f32> {
     let d = p.attribute("overrunDistance").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)?;
-    // (A polygon's outline is no line here: the setting would do nothing on it. Off lines QGIS
-    // doesn't use it either.)
-    let placed = p.attribute("placement");
-    if (geometry == Some("Polygon") && matches!(placed, Some("2" | "3"))) || placed == Some("7") {
-        report.approximated(layer, "label overrun distances round polygons, left out");
+    // QGIS uses it on line layers only (polygons, their outlines too, and points ignore it), and
+    // not for horizontal labels ("4").
+    if matches!(geometry, Some("Polygon" | "Point")) || p.attribute("placement") == Some("4") {
         return None;
     }
-    if geometry == Some("Polygon") || !placement.along_line() {
+    if !placement.along_line() {
+        report.approximated(layer, "label overrun distances off parallel and curved labels, left out");
         return None;
     }
     let unit = p.attribute("overrunDistanceUnit").unwrap_or("MM");
