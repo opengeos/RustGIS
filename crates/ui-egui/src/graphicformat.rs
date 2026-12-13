@@ -204,7 +204,7 @@ pub(crate) fn save_draft(app: &mut RustGisApp) {
         // typed follows the save path below.
         if app.graphic_format.refused.take().is_some() {
             app.session.notify(
-                tl!("The refused text for the graphic wasn't kept: the Format pane was closed or hidden before it was corrected.")
+                tl!("The refused text for the graphic wasn't kept: the Format pane was closed, hidden or moved to another graphic before it was corrected.")
                     .to_string(),
                 false,
             );
