@@ -35,12 +35,17 @@ pub(crate) fn land(app: &mut RustGisApp) {
                 }
                 continue;
             }
-            Err(e) => Err(e),
+            // The read's own failure: no command ran for it, so it is said here (a failure of
+            // adding it, above, is said by the engine as any command's).
+            Err(e) => {
+                if !in_pane {
+                    app.session.notify(i18n::fmt("{command} failed: {error}", &[("command", &command), ("error", &e)]), true);
+                }
+                Err(e)
+            }
         };
         if in_pane {
             crate::analysispane::trend_landed(app, Some(result));
-        } else if let Err(e) = result {
-            app.session.notify(i18n::fmt("{command} failed: {error}", &[("command", &command), ("error", &e)]), true);
         }
         app.map.invalidate();
     }

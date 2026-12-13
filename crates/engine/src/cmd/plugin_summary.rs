@@ -286,7 +286,8 @@ impl PartialEq for Summary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnderWay {
     pub id: u64,
-    /// The plugin command it is read for (`plugin:<plugin>/<command>`).
+    /// The plugin command it is read for (`plugin:<plugin>/<command>`), or the app's command
+    /// (`cube.reduce`, `cube.trend`) for a summary asked for directly in the web app (#3883).
     pub command: String,
     /// The slices read, and how many there are: 0 for a summary read with callbacks until its
     /// cube's files are found (#3883).
