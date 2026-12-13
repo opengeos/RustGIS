@@ -11701,3 +11701,46 @@ fn a_shaped_tilted_or_globe_frame_shows_what_it_draws() {
     let layer = of(vec![Geometry::Polygon(vec![vec![huge]])]);
     assert_eq!(shown(&globe, &layer, &near, &FrameShape::Rectangle), [true]);
 }
+
+#[test]
+fn the_rows_in_frame_keep_their_order_across_threads() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let camera = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    // Several blocks of rows, every third one at the centre and the rest far off the frame.
+    let mut ds = Dataset::new("g", GeometryType::Point, vec![]);
+    for row in 0..20_000 {
+        ds.push(Some(Geometry::Point(Coord::new(if row % 3 == 0 { 0.0 } else { 90.0 }, 0.0))), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&map, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, (0..20_000).map(|row| row % 3 == 0).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_line_through_a_frames_corners_reaches_into_it() {
+    use rustgis_data::Geometry;
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    let square = [at(0.0, 0.0), at(400.0, 0.0), at(400.0, 400.0), at(0.0, 400.0)];
+    let line = |a: Coord, b: Coord| Geometry::Line(vec![vec![a, b]]);
+    assert!(reaches(&line(at(-10.0, -10.0), at(410.0, 410.0)), &square), "corner to corner");
+    assert!(reaches(&line(at(-10.0, 0.0), at(410.0, 0.0)), &square), "along an edge");
+    assert!(!reaches(&line(at(500.0, 0.0), at(600.0, 0.0)), &square), "further along the edge's line");
+    assert!(!reaches(&line(at(-10.0, 10.0), at(10.0, -10.0 - 1.0)), &square), "past a corner");
+}
+
+#[test]
+fn a_line_running_behind_the_globe_is_shown_up_to_the_horizon() {
+    use rustgis_data::{Dataset, Geometry};
+    let mut globe = Map::new("g");
+    globe.projection = rustgis_map::Projection::Globe;
+    let camera = frame_camera(&globe, Coord::new(0.0, 0.0), 1_000_000.0, 0.0, 0.0);
+    let mut ds = Dataset::new("g", GeometryType::Polyline, vec![]);
+    // Across the frame to behind the horizon, and round the back of the globe.
+    for (from, to) in [(30.0, -120.0), (120.0, -120.0)] {
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(from, 0.0), Coord::new(to, 0.0)]])), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&globe, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, [true, false]);
+}

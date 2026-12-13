@@ -164,7 +164,7 @@ pub(super) fn rows_in_frame(
     shape: &FrameShape,
     env: &Env,
 ) -> Vec<bool> {
-    let mut rows = layer.drawn_rows_with(map.ground_res_at(camera) / rustgis_geom::PIXEL_M, env);
+    let rows = layer.drawn_rows_with(map.ground_res_at(camera) / rustgis_geom::PIXEL_M, env);
     let ds = &layer.dataset;
     let flat = map.flat();
     let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(camera, w, h));
@@ -178,43 +178,71 @@ pub(super) fn rows_in_frame(
         .to_lonlat(camera.center)
         .filter(|_| ring_contains(&outline, Coord::new(w / 2.0, h / 2.0)))
         .and_then(|c| rustgis_data::raster::Crs::LonLat.to(ds.coord_crs()).ok()?.point(c));
-    let off = Coord::new(f64::NAN, f64::NAN);
-    for row in 0..rows.len() {
-        // A stopped draw is thrown away and a cancelled export refuses its page.
-        if row % 4096 == 0 && (crate::cancel::requested() || rustgis_data::progress::check().is_err()) {
-            rows.iter_mut().skip(row).for_each(|r| *r = false);
-            break;
+    // A stopped draw is thrown away and a cancelled export refuses its page. Both are asked of
+    // this thread, so what they watch is handed to the others.
+    let (flag, probe) = (crate::cancel::current(), rustgis_data::progress::current());
+    let stopped =
+        || flag.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) || probe.as_ref().is_some_and(|p| p.cancelled());
+    let shows = |row: usize| {
+        ds.features.geometry(row).is_some_and(|g| {
+            let holds_middle = |p| matches!(g, Geometry::Polygon(polys) if polys.iter().any(|r| polygon_contains(r, p)));
+            middle.is_some_and(holds_middle) || {
+                let seen = match &globe {
+                    Some(globe) => on_globe(globe, &to_lonlat.geometry(g)),
+                    // A place behind a tilted view's camera is put far off, on its own side.
+                    None => held.geometry(g).0.map_coords(&|c| {
+                        let (x, y) = camera.to_screen(c, w, h);
+                        if c.is_finite() { Coord::new(x, y) } else { Coord::new(f64::NAN, f64::NAN) }
+                    }),
+                };
+                reaches(&seen, &outline)
+            }
+        })
+    };
+    let blocks: Vec<&[bool]> = rows.chunks(ROW_BLOCK).collect();
+    let numbered: Vec<usize> = (0..blocks.len()).collect();
+    let seen = crate::tile_mesh::parallel_on(&numbered, rustgis_data::threads::for_items(blocks.len()), |&n| {
+        let drawn = blocks.get(n).copied().unwrap_or_default();
+        if stopped() {
+            return vec![false; drawn.len()];
         }
-        let Some(keep) = rows.get_mut(row) else { break };
-        *keep = *keep
-            && ds.features.geometry(row).is_some_and(|g| {
-                let holds_middle = |p| matches!(g, Geometry::Polygon(polys) if polys.iter().any(|r| polygon_contains(r, p)));
-                middle.is_some_and(holds_middle) || {
-                    let seen = match &globe {
-                        Some(globe) => to_lonlat.geometry(g).map_coords(&|c| globe.forward(c).map_or(off, |(x, y)| Coord::new(x, y))),
-                        // A place behind a tilted view's camera is put far off, on its own side.
-                        None => held.geometry(g).0.map_coords(&|c| {
-                            let (x, y) = camera.to_screen(c, w, h);
-                            if c.is_finite() { Coord::new(x, y) } else { off }
-                        }),
-                    };
-                    reaches(&seen, &outline)
-                }
-            });
+        drawn.iter().enumerate().map(|(i, &keep)| keep && shows(n * ROW_BLOCK + i)).collect()
+    });
+    // A block that panicked (hostile data) shows none of its rows.
+    seen.into_iter().zip(&blocks).flat_map(|(shown, drawn)| shown.unwrap_or_else(|| vec![false; drawn.len()])).collect()
+}
+
+/// The rows [`rows_in_frame`] hands a thread at a time, and between which it looks at Cancel.
+const ROW_BLOCK: usize = 4096;
+
+/// `g`, in longitude/latitude, as `globe` draws it, in its points: what is behind the horizon
+/// cut from a line and laid along the limb of a ring.
+fn on_globe(globe: &rustgis_map::globe::Globe, g: &Geometry) -> Geometry {
+    let on_screen = |run: Vec<[f64; 3]>| run.into_iter().map(|v| globe.project(v)).map(|(x, y)| Coord::new(x, y)).collect();
+    match g {
+        Geometry::Line(parts) => Geometry::Line(parts.iter().flat_map(|part| crate::globe_line_runs(globe, part)).map(on_screen).collect()),
+        Geometry::Polygon(polys) => Geometry::Polygon(
+            polys.iter().map(|rings| rings.iter().map(|ring| on_screen(crate::globe_ring_vectors(globe, ring))).collect()).collect(),
+        ),
+        points => points.map_coords(&|c| globe.forward(c).map_or(Coord::new(f64::NAN, f64::NAN), |(x, y)| Coord::new(x, y))),
     }
-    rows
 }
 
 /// Whether `g` reaches into the ring `outline`, both in a frame's points. A vertex that is no
 /// number isn't drawn: a line breaks there and a ring closes over it.
-fn reaches(g: &Geometry, outline: &[Coord]) -> bool {
+pub(super) fn reaches(g: &Geometry, outline: &[Coord]) -> bool {
     let inside = |p: &Coord| p.is_finite() && ring_contains(outline, *p);
     let side = |a: Coord, b: Coord, p: Coord| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    // Each edge's ends on both sides of the other's line, or on it: a crossing, a corner passed
+    // through or a run along an edge. The boxes tell apart two pieces of one line.
+    let span = |a: f64, b: f64, c: f64, d: f64| a.min(b) <= c.max(d) && c.min(d) <= a.max(b);
     let crosses = |a: Coord, b: Coord| {
-        outline
-            .iter()
-            .zip(outline.iter().cycle().skip(1))
-            .any(|(&c, &d)| side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0)
+        outline.iter().zip(outline.iter().cycle().skip(1)).any(|(&c, &d)| {
+            side(a, b, c) * side(a, b, d) <= 0.0
+                && side(c, d, a) * side(c, d, b) <= 0.0
+                && span(a.x, b.x, c.x, d.x)
+                && span(a.y, b.y, c.y, d.y)
+        })
     };
     let path = |run: &[Coord]| run.iter().any(inside) || run.iter().zip(run.iter().skip(1)).any(|(&a, &b)| crosses(a, b));
     match g {
