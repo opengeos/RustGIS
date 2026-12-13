@@ -1903,7 +1903,12 @@ pub(crate) fn tiled_inputs(
             held_overviews.join("; ")
         ));
     }
-    messages.extend(tiled_read_notes(&said, "the tool's"));
+    for note in tiled_read_notes(&said, "the tool's") {
+        match note.loss {
+            Some(code) => losses.push(LossMessage { code, text: note.text }),
+            None => messages.push(note.text),
+        }
+    }
     losses.extend(tiled_read_losses(&said));
     Ok(read)
 }
@@ -2048,9 +2053,10 @@ pub(crate) fn tiled_read_losses(read: &[ReadNote]) -> Vec<LossMessage> {
 
 /// What a run says of the raster files read in place it read again from their file
 /// ([`read_tiled`]): one notice of each kind, naming each raster. `whose` says whose results are
-/// built on values rounded as they were read.
+/// built on values rounded as they were read; those are a loss ([`LossCode::ChangedRounded`]),
+/// the levels read an ordinary note.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<String> {
+pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<rustgis_data::loss::Note> {
     let (mut rounded, mut overviews) = (Vec::new(), Vec::new());
     for ReadNote { name, rounded: n, overview, part, at_most, some, .. } in read {
         if *some {
@@ -2070,13 +2076,16 @@ pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<String> {
     }
     let mut notes = Vec::new();
     if !rounded.is_empty() {
-        notes.push(format!(
-            "values rounded to 32-bit floats as the file was read for the run, {whose} results built on them: {}",
-            rounded.join("; ")
+        notes.push(rustgis_data::loss::Note::loss(
+            LossCode::ChangedRounded,
+            format!(
+                "values rounded to 32-bit floats as the file was read for the run, {whose} results built on them: {}",
+                rounded.join("; ")
+            ),
         ));
     }
     if !overviews.is_empty() {
-        notes.push(format!("read at the finest level each can hold: {}", overviews.join("; ")));
+        notes.push(rustgis_data::loss::Note::plain(format!("read at the finest level each can hold: {}", overviews.join("; "))));
     }
     notes
 }
@@ -4755,6 +4764,9 @@ fn apply_with(
     // File outputs reach the message publication below only after the native atomic write.
     // Pending browser downloads return above that point and are retained on delivery instead.
     let wrote_file = matches!(&result.output, Output::File { .. });
+    // The first content a tool adds to an empty map (a generator's) is framed, as an added
+    // layer is ([`super::map_is_empty`]).
+    let empty_before = super::map_is_empty(s);
     let out = match result.output {
         Output::File { file_name, bytes } => {
             #[cfg(test)]
@@ -4920,6 +4932,9 @@ fn apply_with(
         (None, Some(Value::Array(v))) => v.iter().filter_map(Value::as_u64).filter_map(|v| u32::try_from(v).ok()).collect(),
         _ => Vec::new(),
     };
+    if empty_before && !ids.is_empty() {
+        s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
+    }
     let outputs = ids.iter().filter_map(|id| s.map().layer(*id).map(|l| l.name.clone())).collect();
     s.push_gp_record(GpRecord { tool: name, id, params, command, at, ok: true, messages: result.messages, millis, outputs });
     if s.project.gp_history.len() > 500 {

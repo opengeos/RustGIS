@@ -14495,7 +14495,15 @@ fn plugin_tools_run_on_an_empty_map() {
             s.run("gp.run", &json!({"tool": tool, "params": {}})).unwrap();
         }
         assert_eq!(s.map().layer_by_name("Made").unwrap().dataset.features.len(), 1);
+        // The first layer on the map is framed, as an added one is: its point at (1, 2).
+        let c = s.map().center_lonlat();
+        assert!((c.x - 1.0).abs() < 1e-6 && (c.y - 2.0).abs() < 1e-6, "background {background}: centred on {c:?}");
     }
+    // On a map that holds something, the view stays where the user put it.
+    let mut s = world();
+    let before = s.map().center_lonlat();
+    s.run("gp.run", &json!({"tool": tool, "params": {}})).unwrap();
+    assert_eq!(s.map().center_lonlat(), before);
     rustgis_plugins::unload("eng-empty-map");
 }
 
@@ -15297,6 +15305,41 @@ fn reports_group_summarise_relate_export_and_reopen() {
     assert_eq!(s.project.reports.len(), before - 1);
     s.undo();
     assert_eq!(s.project.reports.len(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A report's or a presentation's page past the renderer's budget is drawn at a lower dpi than
+/// asked, and says so as the approximation it is (#3463), as a layout's does; a page drawn at
+/// the dpi asked says nothing of it.
+#[test]
+fn report_and_presentation_pages_past_the_budget_say_their_resolution() {
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-page-scale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    s.run("report.new", &json!({"layer": "Cities", "name": "Big", "width": 1000, "height": 1000})).unwrap();
+    let i = s.project.reports.iter().position(|r| r.name == "Big").unwrap();
+    let (doc, pages) = crate::cmd::report::pages(&s, i).unwrap();
+    let note = |dpi: f64, format: &str| {
+        rustgis_render::report::page_scale_notice(&doc, &pages, 0, dpi, &s.project.layouts, &s.project.maps, format)
+    };
+    let png = note(600.0, "PNG").unwrap();
+    assert!(png.starts_with("The PNG is drawn at") && png.contains("not the 600 dpi asked"), "{png}");
+    assert!(note(600.0, "PDF").unwrap().contains("not the 600 dpi asked"));
+    assert_eq!(note(72.0, "PNG"), None);
+    // Exported at a dpi the page holds, nothing is said of its resolution.
+    let mark = s.notice_mark();
+    s.run("report.export", &json!({"report": "Big", "path": dir.join("big.png").to_str().unwrap(), "dpi": 24})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ApproximatedResolution)));
+    s.run("presentation.new", &json!({"name": "Deck"})).unwrap();
+    s.run("presentation.blankPage", &json!({"title": "One"})).unwrap();
+    assert_eq!(crate::cmd::presentation::page_scale(&s, 0, 0, 48.0, "PNG"), None);
+    let mark = s.notice_mark();
+    s.run("presentation.export", &json!({"path": dir.join("deck.png").to_str().unwrap(), "dpi": 48})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ApproximatedResolution)));
+    (s.project.presentations[0].width, s.project.presentations[0].height) = (2000.0, 2000.0);
+    let note = crate::cmd::presentation::page_scale(&s, 0, 0, 300.0, "PDF").unwrap();
+    assert!(note.contains("not the 300 dpi asked"), "{note}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -41835,6 +41878,35 @@ fn a_layer_read_from_a_file_says_whether_it_and_the_file_are_in_step() {
     // A layer that wasn't read from such a file has nothing to compare with.
     assert!(s.run("source.syncState", &json!({"layer": "Cities"})).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The rows a Size by Field range or a source state check read ahead still holds are counted in
+/// Undo's memory budget while an edit replaces them and the history is cleared (#4191), as a
+/// chart's are: the budget would otherwise not see them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn size_by_and_sync_state_reads_ahead_count_their_rows() {
+    use crate::cmd::reads::read_ahead;
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-ahead-retained-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    s.undo_memory.memory = None;
+    let path = dir.join("towns.shp");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": path})).unwrap();
+    s.run("layer.addData", &json!({"path": path, "name": "towns"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "towns", "name": "n", "type": "double"})).unwrap();
+    s.clear_history();
+    for (command, p) in [("layer.sizeBy", json!({"layer": "towns", "field": "n"})), ("source.syncState", json!({"layer": "towns"}))] {
+        let read = read_ahead(&mut s, command, &p).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
+        s.run("edit.setValue", &json!({"layer": "towns", "row": 0, "field": "name", "value": "y".repeat(4096)})).unwrap();
+        s.clear_history();
+        let with_read = s.undo_memory.held(&s.project, &[], &[]);
+        drop(read);
+        let without = s.undo_memory.held(&s.project, &[], &[]);
+        assert!(with_read > without, "{command}: the read's rows were counted: {with_read} with it, {without} without");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sheet's footer lines its right column up with a legend at the right of the frame, between

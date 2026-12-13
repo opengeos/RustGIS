@@ -2345,7 +2345,7 @@ fn resample_in_blocks(
     let _held = rustgis_data::memory::Holding::of(need);
     let note = |rounded: u64| {
         let mut notes = super::gp::tiled_read_notes(&[super::gp::ReadNote::rounded(reading.layer(), rounded)], "its");
-        notes.extend(resample_palette_note(reading.held(), reading.layer()));
+        notes.extend(resample_palette_note(reading.held(), reading.layer()).map(rustgis_data::loss::Note::plain));
         notes
     };
     let Some(folder) = folder else {
@@ -2391,7 +2391,7 @@ fn resample_in_blocks(
         let notes = note(rounded);
         let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
             for note in notes {
-                s.notify(note, false);
+                s.say(note);
             }
         });
         return super::workflows::made_then(res, None, Some(then));
@@ -2449,7 +2449,7 @@ fn resample_in_blocks(
     let made = format!("resampled by {k} from {} at its full {fw} × {fh}", reading.layer());
     let mut notes = note(rounded);
     let source = reading.held();
-    notes.extend(alpha_nodata_note(source, &out));
+    notes.extend(alpha_nodata_note(source, &out).map(rustgis_data::loss::Note::plain));
     let mut made = super::in_blocks::file_layer(out, &dest, staged, overview, &made, notes)?;
     // A byte colour image's resample is drawn on its 0 to 255, as one held is, not stretched as
     // the floats its file holds would be.
