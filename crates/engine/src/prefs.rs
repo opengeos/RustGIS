@@ -281,7 +281,7 @@ pub fn retry_pending(wait: std::time::Duration) -> (Vec<Retried>, Option<Left>) 
 /// lock held, whatever error an earlier pass gave.
 fn retry_pending_why_in(only: Option<&Path>, wait: std::time::Duration) -> (Vec<Retried>, Option<Left>) {
     let (said, left, busy) = retry_passes_in(only, wait);
-    (said, left.then(|| if busy { Left::Busy } else { left_why() }))
+    (said, left.then(|| if busy { Left::Busy } else { left_why(only) }))
 }
 
 /// What a write [`retry_pending`] tried came to.
@@ -313,11 +313,13 @@ pub enum Left {
     Failed,
 }
 
-/// Why what is left to save is left: busy unless every value left failed its last retry.
-fn left_why() -> Left {
+/// Why what is left to save (of the file at `only` alone when given) is left: busy unless every
+/// value left failed its last retry.
+fn left_why(only: Option<&Path>) -> Left {
     let pending = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let failed = FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !pending.is_empty() && pending.keys().all(|id| failed.contains_key(id)) { Left::Failed } else { Left::Busy }
+    let mut left = pending.keys().filter(|(path, _)| only.is_none_or(|o| o == path)).peekable();
+    if left.peek().is_some() && left.all(|id| failed.contains_key(id)) { Left::Failed } else { Left::Busy }
 }
 
 #[cfg(test)]
