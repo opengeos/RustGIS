@@ -1647,6 +1647,8 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
             _ => false,
         }
     }
+    // A connection is split out of a `;` list, which a run of steps takes literally.
+    let joined = |v: &Value| v.as_str().is_some_and(|t| t.contains(';') && t.split(';').any(|p| reference(&Value::from(p.trim()))));
     if steps
         && s.project.models.iter().filter(|m| m.name.eq_ignore_ascii_case(&name)).flat_map(|m| &m.steps).any(|st| {
             let layer_inputs = rustgis_analysis::resolve_published(&st.tool)
@@ -1654,7 +1656,7 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
                 .unwrap_or_default();
             st.params
                 .as_object()
-                .is_some_and(|o| o.iter().any(|(k, v)| reference(v) && !(v.is_string() && layer_inputs.contains(&k.as_str()))))
+                .is_some_and(|o| o.iter().any(|(k, v)| joined(v) || reference(v) && !(v.is_string() && layer_inputs.contains(&k.as_str()))))
         })
     {
         return Err(format!("{name} uses %n outside a layer input, which a script can't keep"));

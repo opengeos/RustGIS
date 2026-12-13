@@ -356,3 +356,37 @@ fn an_unnamed_end_tool_beside_a_named_result_is_said() {
     s.run("model.script", &json!({"graph": graph})).unwrap();
     assert!(s.notices.iter().any(|n| n.text.contains("named differently")));
 }
+
+#[test]
+fn a_step_reference_inside_a_joined_list_is_refused() {
+    let mut s = world();
+    let steps = json!([{"tool": "buffer", "params": {"input": "Cities", "distance": 5}},
+                       {"tool": "merge", "params": {"inputs": "%1;Cities"}}]);
+    s.run("model.new", &json!({"name": "Joined", "steps": steps})).unwrap();
+    let e = s.run("model.script", &json!({"name": "Joined"})).unwrap_err().to_string();
+    assert!(e.contains("%n"), "{e}");
+}
+
+#[test]
+fn a_tables_own_output_name_is_kept() {
+    let mut s = world();
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": 5, "output": "Safe"}})).unwrap();
+    let graph = over_cities(&[("p", "pivotTable", json!({"pivot": "name", "value": "pop_max", "output": "Safe"}), "i")], &[]);
+    let text = s.run("model.script", &json!({"graph": graph})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains(r#""output":"Safe""#), "{text}");
+}
+
+#[test]
+fn a_layer_is_joined_though_a_table_shares_its_name() {
+    let mut s = world();
+    s.run("gp.run", &json!({"tool": "summaryStatistics", "params": {"input": "Cities", "field": "pop_max"}})).unwrap();
+    s.project.tables[0].name = "Cities".into();
+    let params = json!({"joinTable": "Countries", "targetField": "name", "joinField": "name"});
+    let graph = json!({"nodes": [
+        {"id": "i", "kind": "input", "layer": "Cities"},
+        {"id": "t", "kind": "tool", "tool": "joinField", "params": params},
+        {"id": "o", "kind": "output", "name": "Joined"}],
+        "edges": [{"from": "i", "fromPort": "out", "to": "t", "toPort": "target"},
+                  {"from": "t", "fromPort": "out", "to": "o", "toPort": "in"}]});
+    s.run("model.script", &json!({"graph": graph})).unwrap();
+}

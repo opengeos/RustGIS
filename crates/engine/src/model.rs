@@ -898,6 +898,18 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
         matches!(tool.id, "split" | "kriging") || rustgis_analysis::resolve_published(tool.id).is_some_and(|r| r.source().is_some())
     };
     let takes_name = |tool: &ToolSpec| tool.params.iter().any(|p| p.name == "output" && p.kind == ParamKind::Text);
+    // A run renames and removes map layers, never a table.
+    let makes_table = |n: &ModelNode, tool: &ToolSpec| {
+        let target = |port: &str| {
+            let e = g.edges.iter().find(|e| e.to == n.id && e.to_port == port);
+            let from = e.and_then(|e| g.nodes.iter().find(|i| i.id == e.from && i.kind == ModelNodeKind::Input));
+            from.and_then(|i| i.layer.as_deref()).or_else(|| n.params.get(port).and_then(Value::as_str))
+        };
+        // A tool looks for a map layer of the name before a table.
+        let table = |t: &str| s.map().layer_by_name(t).is_none() && crate::project::find_table(&s.project.tables, t).is_some();
+        matches!(tool.id, "pivotTable" | "tabulateArea" | "tabulateIntersection" | "odCostMatrix")
+            || tool.id == "joinField" && target("target").or_else(|| target("input")).is_some_and(table)
+    };
     // The layer names a run has, lowercased as they are matched.
     let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
     // The name each tool's layer ends with, from a replay of the run: a tool's own `output` is
@@ -908,6 +920,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
             && n.kind == ModelNodeKind::Tool
             && takes_name(tool)
             && !names_itself(tool)
+            && !makes_table(n, tool)
             && let Some(own) = n.params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty())
         {
             names.insert(n.id.as_str(), free(&mut taken, own, |k| format!("{own} ({k})")));
@@ -960,17 +973,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
             if names_itself(tool) {
                 return Err(format!("{}: a script can't know what its result will be called", tool.name));
             }
-            // A run renames and removes map layers, never a table.
-            let table_input = || {
-                params
-                    .get("target")
-                    .or_else(|| params.get("input"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| crate::project::find_table(&s.project.tables, t).is_some())
-            };
-            if matches!(tool.id, "pivotTable" | "tabulateArea" | "tabulateIntersection" | "odCostMatrix")
-                || tool.id == "joinField" && table_input()
-            {
+            if makes_table(n, tool) {
                 return Err(format!("{}: it makes a table, which a script can't name as a run does", tool.name));
             }
             if !takes_name(tool) {
@@ -995,7 +998,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
         if !takes_name(tool) || names_itself(tool) {
             lines.append(&mut ends);
         }
-        let own_name = removes && name.is_none() && takes_name(tool);
+        let own_name = removes && name.is_none() && takes_name(tool) && !makes_table(n, tool);
         if let Some(name) = name {
             params.insert("output".into(), json!(name));
             value.insert(n.id.as_str(), name);
