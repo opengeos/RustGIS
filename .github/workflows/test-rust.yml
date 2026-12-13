@@ -1,8 +1,13 @@
 name: Rust tests
 
 # The workspace's tests (or those of the `packages` given) and layering check on each runner in `os`
-# (a JSON list), for CI and CI on label, and the release build of the apps as well for the nightly
-# run.
+# (a JSON list), for CI, CI on label and Nightly, plus the release build of the apps for Nightly
+# and `ci:full`.
+#
+# Linux runs the tests in-place in a single job (`linux`) without sharding: under concurrent PR and
+# merge-queue load, sharding across 2-4 runners added a second queue hop, 1.8 GB artifact upload
+# and 4x download/unpack overhead, and saturated the repository's runner pool. macOS and Windows
+# each run in one job (`test`) on Nightly, releases, manual runs, and `ci:macos`/`ci:windows`/`ci:full`.
 #
 # The tests run under cargo-nextest, which runs a test that fails again, up to twice (the `ci`
 # profile in .config/nextest.toml). A test that passes on a retry is flaky: it is listed in the
@@ -28,6 +33,21 @@ on:
         required: false
         type: string
         default: --workspace
+      programs:
+        description: Run the GDAL and DuckDB second test pass when rustgis-data or rustgis-engine is tested
+        required: false
+        type: boolean
+        default: true
+      overlay:
+        description: Run the GEOS generated polygon overlay comparison when rustgis-analysis is tested
+        required: false
+        type: boolean
+        default: true
+      test-filter:
+        description: Optional cargo-nextest filter expression (-E) to skip nightly-only slow suites on PRs
+        required: false
+        type: string
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,45 +57,42 @@ permissions:
   contents: read
 
 jobs:
+  # macOS and Windows.
   test:
     name: Test (${{ matrix.os }})
+    if: join(fromJSON(inputs.os), ' ') != 'ubuntu-latest'
     runs-on: ${{ matrix.os }}
     # RUSTFLAGS replaces the `rustflags` in .cargo/config.toml, so Windows repeats the static C
-    # runtime the release builds link. Linux uses clang + mold for much faster linking of the
-    # large UI/engine test binaries.
+    # runtime the release builds link.
     env:
-      RUSTFLAGS: >-
-        ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static'
-        || (matrix.os == 'ubuntu-latest' && '-D warnings -C linker=clang -C link-arg=-fuse-ld=mold'
-        || '-D warnings') }}
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
       # Omit debug info in CI test builds (as lint, wasm, and schema already do): speeds up
-      # codegen and linking of the 48 test binaries and shrinks the cross-platform Rust caches.
+      # codegen and linking of the test binaries and shrinks the cross-platform Rust caches.
       CARGO_PROFILE_DEV_DEBUG: 0
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.os) }}
+        # Linux has its own jobs below.
+        exclude:
+          - os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install mold linker
-        if: matrix.os == 'ubuntu-latest' && inputs.packages != 'none'
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: inputs.packages != 'none'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: inputs.packages != 'none'
         with:
-          # Pull requests restore main's cache but don't save their own: saving takes minutes on
-          # Windows, and pull request caches crowd main's out of the repository's cache space. A
-          # run with the release build (the nightly, `ci:full`) restores it too and saves nothing:
-          # its own cache would hold the release build as well, and one used once a night is
-          # evicted before the next.
-          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.release-build }}
+          # Pull requests restore main's cache without saving their own. Because macOS and Windows
+          # run on Nightly (with `release-build: true`) rather than every push to main, Nightly
+          # saves the dev-test cache while `Build release apps` writes to a separate target dir
+          # so release artifacts don't bloat the cache.
+          save-if: ${{ github.ref == 'refs/heads/main' && (!inputs.release-build || github.workflow == 'Nightly') }}
       # Nextest's own checksums are verified by the action, as for the tools the other workflows
       # install; the version is pinned.
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         if: inputs.packages != 'none'
         with:
           tool: cargo-nextest@0.9.151
@@ -83,33 +100,44 @@ jobs:
         if: inputs.packages != 'none'
         shell: bash
         run: rm -f target/nextest/ci/junit.xml
-      # PACKAGES is several words, so it is left unquoted. A pull request that changes only a
-      # package with no tests runs none (`--no-tests=warn`).
+      # Exclude `rustgis-python` from Rust nextest runs: it has no Rust #[test]s (its bindings are
+      # checked by Clippy and tested by pytest in python.yml / nightly.yml).
       - name: Tests
         if: inputs.packages != 'none'
         shell: bash
         env:
           PACKAGES: ${{ inputs.packages }}
-        run: cargo nextest run $PACKAGES --locked --profile ci --no-tests=warn
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          if [ "$PACKAGES" = --workspace ]; then
+            pkg_args=(--workspace --exclude rustgis-python)
+          else
+            read -r -a raw <<<"$PACKAGES"
+            pkg_args=()
+            i=0
+            while [ "$i" -lt "${#raw[@]}" ]; do
+              if [ "${raw[$i]}" = -p ] && [ $((i + 1)) -lt "${#raw[@]}" ] && [ "${raw[$((i + 1))]}" = rustgis-python ]; then
+                i=$((i + 2))
+                continue
+              fi
+              pkg_args+=("${raw[$i]}")
+              i=$((i + 1))
+            done
+          fi
+          [ "${#pkg_args[@]}" -gt 0 ] || exit 0
+          filter_args=()
+          if [ -n "$TEST_FILTER" ]; then
+            filter_args=(-E "$TEST_FILTER")
+          fi
+          cargo nextest run "${pkg_args[@]}" "${filter_args[@]}" --locked --profile ci --no-tests=warn
       - name: Flaky tests
         id: flaky
         if: ${{ !cancelled() && inputs.packages != 'none' }}
         shell: bash
+        run: .github/scripts/flaky-report.sh target/nextest/ci/junit.xml "$RUNNER" "$RUNNER"
         env:
           RUNNER: ${{ matrix.os }}
-        run: |
-          .github/scripts/flaky-tests.sh target/nextest/ci/junit.xml > "flaky-$RUNNER.txt"
-          if [ -s "flaky-$RUNNER.txt" ]; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::Tests that passed only on a retry on $RUNNER: see the job summary."
-            {
-              echo "### Flaky tests ($RUNNER)"
-              echo
-              echo "These failed and then passed on a retry, so the run did not fail. Each is a bug to fix."
-              echo
-              sed 's/^/- `/; s/$/`/' "flaky-$RUNNER.txt"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
       # ci.yml's `flaky` job reads these on a push to main. The nightly run and pull requests only
       # show the summary.
       - name: Keep the flaky tests' names
@@ -133,21 +161,115 @@ jobs:
       - name: Layering check
         if: inputs.packages != 'none'
         run: cargo xtask layers
+      # Separate CARGO_TARGET_DIR so release build artifacts aren't swept into the dev-test cache.
       - name: Build release apps
         if: inputs.release-build
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/release-target
         run: cargo build --release --locked -p rustgis -p rustgis-cli
-      # Last, so a disagreement here doesn't skip the doctests, layering check or release build.
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
-      - name: Compare generated polygon overlays with GEOS
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
-        id: overlay
+
+  # Linux: builds and runs the tests in one job with clang + mold.
+  linux:
+    name: Test (ubuntu-latest)
+    if: contains(fromJSON(inputs.os), 'ubuntu-latest')
+    runs-on: ubuntu-latest
+    # clang + mold link the large UI/engine test binaries much faster.
+    env:
+      RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=mold
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # The tests that run GDAL and DuckDB, after the others (including Nightly, and on PRs when
+      # `preflight` saw GDAL/DuckDB/reload paths change).
+      PROGRAMS: ${{ inputs.programs && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine ')) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install mold linker
+        if: inputs.packages != 'none'
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        if: inputs.packages != 'none'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: inputs.packages != 'none'
+        with:
+          # Keep the `test` shared key so Linux PRs and main share one cache entry.
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.release-build }}
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        if: inputs.packages != 'none'
+        with:
+          tool: cargo-nextest@0.9.151
+      # A pull request that changes only a package with no Rust tests runs none (`--no-tests=warn`).
+      # The restored cache may hold an earlier run's report. Exclude `rustgis-python` because it has
+      # no Rust #[test]s (Clippy checks it in `lint`, pytest tests it in python.yml / nightly.yml).
+      - name: Tests
+        id: tests
+        if: inputs.packages != 'none'
         env:
           PACKAGES: ${{ inputs.packages }}
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          rm -f target/nextest/ci/junit.xml target/nextest/ci/junit-first.xml
+          if [ "$PACKAGES" = --workspace ]; then
+            pkg_args=(--workspace --exclude rustgis-python)
+          else
+            read -r -a raw <<<"$PACKAGES"
+            pkg_args=()
+            i=0
+            while [ "$i" -lt "${#raw[@]}" ]; do
+              if [ "${raw[$i]}" = -p ] && [ $((i + 1)) -lt "${#raw[@]}" ] && [ "${raw[$((i + 1))]}" = rustgis-python ]; then
+                i=$((i + 2))
+                continue
+              fi
+              pkg_args+=("${raw[$i]}")
+              i=$((i + 1))
+            done
+          fi
+          if [ "${#pkg_args[@]}" -eq 0 ]; then
+            echo "ran=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          echo "pkg_args=${pkg_args[*]}" >> "$GITHUB_OUTPUT"
+          filter_args=()
+          if [ -n "$TEST_FILTER" ]; then
+            filter_args=(-E "$TEST_FILTER")
+          fi
+          cargo nextest run "${pkg_args[@]}" "${filter_args[@]}" --locked --profile ci --no-tests=warn
+      - name: Flaky tests
+        id: flaky
+        if: ${{ !cancelled() && steps.tests.outputs.ran == 'true' }}
+        run: .github/scripts/flaky-report.sh target/nextest/ci/junit.xml ubuntu-latest ubuntu-latest
+      - name: Keep the flaky tests' names
+        if: ${{ !cancelled() && steps.flaky.outputs.found == 'true' && github.event_name == 'push' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: flaky-ubuntu-latest
+          path: flaky-ubuntu-latest.txt
+          retention-days: 1
+      # See `test` above.
+      - name: Doctests
+        if: inputs.packages == '--workspace'
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: cargo test --doc $PACKAGES --locked
+      - name: Layering check
+        if: inputs.packages != 'none'
+        run: cargo xtask layers
+      # Last before GDAL/DuckDB, so a disagreement here doesn't skip the doctests or layering check.
+      # Nightly runs its own dedicated 256-case fresh-seed `overlay` job.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: inputs.overlay && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
+      - name: Compare generated polygon overlays with GEOS
+        if: inputs.overlay && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-analysis '))
+        id: overlay
+        env:
+          PKG_ARGS: ${{ steps.tests.outputs.pkg_args || inputs.packages }}
         run: |
           set -euo pipefail
           # Use the test binary already built by nextest with these workspace features.
-          cargo nextest list $PACKAGES --locked --list-type binaries-only --message-format json > "$RUNNER_TEMP/test-binaries.json"
+          cargo nextest list $PKG_ARGS --locked --list-type binaries-only --message-format json > "$RUNNER_TEMP/test-binaries.json"
           runner="$(jq -er '."rust-binaries"["rustgis-analysis::reference"]["binary-path"]' "$RUNNER_TEMP/test-binaries.json")"
           time uv run crates/analysis/tests/reference/generate.py --overlay "$runner" --findings "$RUNNER_TEMP/overlay-findings"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -159,12 +281,11 @@ jobs:
       # The command line's peak memory per workflow, as a multiple of loading alone, against
       # xtask/memory-limits.txt (xtask/src/memory.rs). On Linux (GNU time), when the tests cover
       # rustgis-cli (as they do whenever a package it uses changes) or xtask itself (such as
-      # changes to memory-limits.txt or memory.rs). Reuses the rustgis-cli binary nextest built
-      # when the tests cover it. Otherwise (such as an xtask-only run) it builds rustgis-cli again,
-      # since a cached binary may be stale.
+      # changes to memory-limits.txt or memory.rs). Reuses the rustgis-cli binary built with the
+      # tests when they cover it. Otherwise (such as an xtask-only run) it builds rustgis-cli
+      # again, since a cached binary may be stale.
       - name: Peak memory
-        if: matrix.os == 'ubuntu-latest' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-cli ') || contains(format('{0} ', inputs.packages), '-p xtask '))
-        shell: bash
+        if: inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-cli ') || contains(format('{0} ', inputs.packages), '-p xtask ')
         env:
           PACKAGES: ${{ inputs.packages }}
         run: |
@@ -172,68 +293,31 @@ jobs:
           if [ ! -x target/debug/rustgis-cli ] || { [ "$PACKAGES" != --workspace ] && [[ " $PACKAGES " != *" -p rustgis-cli "* ]]; }; then
             cargo build --locked -p rustgis-cli
           fi
+          # The program's own pages count in its peak as far as the page cache already holds them,
+          # and one just linked is held whole: measured straight after the build, the baseline
+          # read 206 MiB rather than 186 with the cache emptied first. The limits in
+          # xtask/memory-limits.txt are set against the cold reading, which main's runs (188-192 MiB,
+          # with the tests between the build and this step) already matched.
+          sync && echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
           cargo xtask memory --cli target/debug/rustgis-cli
-      # Last in the job so Doctests, overlay comparison, and Peak memory all run without GDAL or
-      # DuckDB on PATH (matching a user without them). Installing them here reuses the exact test
-      # binaries already compiled on disk (0 s recompile, 0 extra runners). Pull requests and the
-      # merge queue run the targeted GDAL/DuckDB filter (~30 s); pushes to main and manual runs run
-      # the full unfiltered rustgis-data + rustgis-engine suite so a misnamed test is still caught.
+      # Last in the job, so the tests above, doctests, overlay comparison and peak memory all run
+      # without GDAL or DuckDB on PATH (matching a user without them).
       - name: Install GDAL and DuckDB
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
-        env:
-          # GDAL comes from the runner's packages (RustGIS needs 3.8 or later; the install step prints
-          # the version). DuckDB's command line program is pinned by checksum.
-          DUCKDB_VERSION: 2.0.1
-          DUCKDB_SHA256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gdal-bin
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/duckdb.tar.gz" \
-            "https://github.com/duckdb/duckdb/releases/download/v$DUCKDB_VERSION/duckdb-cli-linux-amd64.tar.gz"
-          echo "$DUCKDB_SHA256  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/duckdb"
-          tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP/duckdb" duckdb
-          echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
-          # DuckDB Spatial, which every query loads, installed now so a download that fails says so here.
-          "$RUNNER_TEMP/duckdb/duckdb" -c "INSTALL spatial; LOAD spatial;"
-          ogrinfo --version
-          "$RUNNER_TEMP/duckdb/duckdb" --version
+        if: env.PROGRAMS == 'true' && steps.tests.outputs.ran == 'true'
+        run: .github/scripts/install-gdal-duckdb.sh
       - name: GDAL and DuckDB
         id: gdal_duckdb
-        if: matrix.os == 'ubuntu-latest' && github.workflow != 'Nightly' && (inputs.packages == '--workspace' || contains(format('{0} ', inputs.packages), '-p rustgis-data ') || contains(format('{0} ', inputs.packages), '-p rustgis-engine '))
-        shell: bash
+        if: env.PROGRAMS == 'true' && steps.tests.outputs.ran == 'true'
         env:
-          PACKAGES: ${{ inputs.packages }}
+          PKG_ARGS: ${{ steps.tests.outputs.pkg_args || inputs.packages }}
           EVENT: ${{ github.event_name }}
           RUSTGIS_REQUIRE_GDAL: "1"
           RUSTGIS_REQUIRE_DUCKDB: "1"
-        run: |
-          set -euo pipefail
-          rm -f target/nextest/ci/junit.xml
-          if [ "$EVENT" = pull_request ] || [ "$EVENT" = merge_group ]; then
-            filter="$(python3 .github/scripts/gdal-duckdb-filter.py)"
-          else
-            filter='package(rustgis-data) | package(rustgis-engine)'
-          fi
-          cargo nextest run $PACKAGES --locked --profile ci --no-tests=warn -E "$filter"
+        run: .github/scripts/gdal-duckdb-tests.sh $PKG_ARGS --locked
       - name: Flaky tests (GDAL and DuckDB)
         id: flaky_programs
         if: ${{ !cancelled() && steps.gdal_duckdb.outcome != 'skipped' }}
-        shell: bash
-        run: |
-          .github/scripts/flaky-tests.sh target/nextest/ci/junit.xml > flaky-programs.txt
-          if [ -s flaky-programs.txt ]; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::Tests that passed only on a retry with GDAL and DuckDB: see the job summary."
-            {
-              echo "### Flaky tests (GDAL and DuckDB)"
-              echo
-              echo "These failed and then passed on a retry, so the run did not fail. Each is a bug to fix."
-              echo
-              sed 's/^/- `/; s/$/`/' flaky-programs.txt
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: .github/scripts/flaky-report.sh target/nextest/ci/junit.xml programs "GDAL and DuckDB"
       - name: Keep the GDAL and DuckDB flaky tests' names
         if: ${{ !cancelled() && steps.flaky_programs.outputs.found == 'true' && github.event_name == 'push' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -241,3 +325,26 @@ jobs:
           name: flaky-programs
           path: flaky-programs.txt
           retention-days: 1
+      # A warning for each test that took 5 s or longer, so the slowest don't grow unnoticed: they
+      # set how long the tests take, and the merge queue waits for them. Both runs' reports, as the
+      # tests that need GDAL or DuckDB do their work only in the second (slow-tests.sh).
+      - name: Slow tests
+        if: ${{ !cancelled() && steps.tests.outputs.ran == 'true' }}
+        run: .github/scripts/slow-tests.sh 5 target/nextest/ci/junit-first.xml target/nextest/ci/junit.xml
+
+  # The release apps (nightly and `ci:full`), beside the Linux tests.
+  linux-release:
+    name: Release build (ubuntu-latest)
+    if: inputs.release-build && contains(fromJSON(inputs.os), 'ubuntu-latest')
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings -C linker=clang -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Build release apps
+        run: cargo build --release --locked -p rustgis -p rustgis-cli

@@ -64,6 +64,7 @@ mod geolibreui;
 mod geometrycalc;
 mod globe_drape;
 mod graphicformat;
+mod holdwatch;
 pub mod icons;
 mod inuse;
 mod keymap;
@@ -1767,8 +1768,12 @@ enum AppDispatch {
     Prepared(Box<rustgis_engine::policy::PreparedCommand>),
     InPlace(u64),
     Download(u64),
-    Read(Box<rustgis_engine::cmd::reads::Read>),
-    ResolvedTiles { template: String, crossed_origin: bool },
+    /// With the map (its identity) its layer is in, when that need not be the active one.
+    Read(Box<rustgis_engine::cmd::reads::Read>, Option<u64>),
+    ResolvedTiles {
+        template: String,
+        crossed_origin: bool,
+    },
 }
 
 /// The resolution of a layout copied to the clipboard.
@@ -1804,6 +1809,7 @@ impl RustGisApp {
         // The map first: it stops the frames being drawn, which would keep more.
         self.map.release_memory();
         self.session.release_memory();
+        self.layout.release_memory();
         if !std::mem::replace(&mut self.said_low_memory, true) {
             self.session.warn(tl!(
                 "The device is low on memory: RustGIS dropped the map tiles and drawings it kept to draw faster. They are made or downloaded again when needed."
@@ -1944,6 +1950,8 @@ pub struct RustGisApp {
     fonts_frames: u32,
     /// When this frame's `logic` began, for the double-click delay `ui` sets when it ends.
     frame_start: Option<web_time::Instant>,
+    /// What held this thread past a limit, when the app turned the warning on (#1562).
+    holds: holdwatch::HoldWatch,
     applied_theme: Option<(String, bool)>,
     /// A fresh startup project created before the window reported the system theme.
     startup_theme_project: Option<(u64, u64)>,
@@ -1988,6 +1996,10 @@ pub struct RustGisApp {
     /// commands (MCP relay, plugins, file bridge, `run`) never capture an uncommitted preview in
     /// undo history and map switches clean up the preview in its originating map.
     pub(crate) class_color_drag: Option<panes::ClassColorDrag>,
+    /// The Labeling pane's and ribbon's label colour drag, held like `class_color_drag` (#4241).
+    pub(crate) label_color_drag: Option<labelpane::ColorDrag>,
+    /// The ribbon's label size drag, held like `class_color_drag` (#4241).
+    pub(crate) label_size_drag: Option<ribbon::LabelSizeDrag>,
     /// Set when `ui.mcpRelay` started the relay before the first frame, where there is no context
     /// to give its wake callback yet: `logic` installs the wake as soon as a context exists.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2312,6 +2324,7 @@ impl RustGisApp {
             assistant: assistant::AssistantState::default(),
             fonts_frames: 0,
             frame_start: None,
+            holds: holdwatch::HoldWatch::default(),
             applied_theme: None,
             startup_theme_project: None,
             themes: theme::Theme::builtin(),
@@ -2338,6 +2351,8 @@ impl RustGisApp {
             connect: Default::default(),
             frame_ctx: None,
             class_color_drag: None,
+            label_color_drag: None,
+            label_size_drag: None,
             #[cfg(not(target_arch = "wasm32"))]
             relay_wake_pending: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3567,6 +3582,11 @@ impl RustGisApp {
         }
     }
 
+    /// Whether a layout page is being drawn on its own thread.
+    pub fn page_drawing(&self) -> bool {
+        self.layout.page_drawing()
+    }
+
     /// The sample "World Atlas" project.
     pub fn with_sample() -> Self {
         // Tests don't depend on the machine's time zone and locale.
@@ -4246,6 +4266,8 @@ impl RustGisApp {
     fn reset_replaced_project(&mut self) {
         self.ui.web_file = None;
         self.class_color_drag = None;
+        self.label_color_drag = None;
+        self.label_size_drag = None;
         // A deletion asked for in the old project never reaches a namesake in the new one.
         self.map.deleting = None;
         self.map.cancel_sketch();
@@ -4327,7 +4349,38 @@ impl RustGisApp {
 
     /// Runs a command by id: `ui.*` here, everything else in the engine.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        panes::without_class_color_preview(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params))
+        let started = self.holds.start();
+        let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
+        if let Some(text) = self.holds.finish(started, || i18n::fmt_raw("command {id}", &[("id", id)])) {
+            self.say_hold(&text);
+        }
+        out
+    }
+
+    /// Warns of a frame, or a command run on this thread, that holds the interface thread past a
+    /// limit, naming its slowest steps (see `holdwatch`): at 100 ms in a development build, and at
+    /// `RUSTGIS_UI_HOLD_MS` milliseconds when that is set (`0` turns it off). The warnings go to
+    /// the standard error and the Messages pane. For the desktop app; the browser has one thread.
+    pub fn watch_interface_thread(&mut self) {
+        // A value that isn't Unicode is read lossily, so it is refused with a notice, not taken as unset.
+        let value = match std::env::var("RUSTGIS_UI_HOLD_MS") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(raw)) => Some(raw.to_string_lossy().into_owned()),
+        };
+        let (limit, unread) = holdwatch::limit_from(value.as_deref(), cfg!(debug_assertions));
+        self.holds.set_limit(limit);
+        if let Some(text) = unread {
+            self.say_hold(&text);
+        }
+    }
+
+    /// A `holdwatch` warning, where a developer looks.
+    pub(crate) fn say_hold(&self, text: &str) {
+        // The desktop app installs no logger, so `log` would reach no one. A failed write to the
+        // standard error is ignored (`eprintln!` would panic), and the Messages pane still has it.
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("rustgis: {text}\n"));
+        self.session.diagnostics.push(rustgis_engine::data::diagnostics::Severity::Warning, "interface", text, "");
     }
 
     fn run_inner(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
@@ -4379,6 +4432,10 @@ impl RustGisApp {
             }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
+            }
+            // A PostGIS database is connected to and its tables probed off the frame.
+            if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
+                return readjob::run(self, "layer.addDatabase", params);
             }
             // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
@@ -4432,6 +4489,13 @@ impl RustGisApp {
             }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
+            }
+            // Zooming to a layer read in place measures the features its definition query shows
+            // (#4301): the database asked, on a thread of its own.
+            if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
+                && rustgis_engine::cmd::shown::measures(&self.session, command, &params)
+            {
+                return readjob::run(self, command, params);
             }
             // Selecting by radius measures every drawn feature: on a thread of its own (#3241).
             if id == "select.byRadius" {
@@ -4528,20 +4592,22 @@ impl RustGisApp {
     }
 
     /// Lands an admitted read through the same notices, recording and preferences as a command.
-    fn run_read(&mut self, id: &str, params: Value, read: rustgis_engine::cmd::reads::Read) -> Result<Value, String> {
-        self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read)))
+    /// `map` is the map (its identity) its layer is in when that need not be the active one (a Zoom
+    /// Frame's frame map): its recorded step names the layer there.
+    fn run_read(&mut self, id: &str, params: Value, read: rustgis_engine::cmd::reads::Read, map: Option<u64>) -> Result<Value, String> {
+        self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read), map))
     }
 
     /// Keeps direct, prepared and resolved-service dispatch within the same UI lifecycle.
     fn run_with_prepared(&mut self, id: &str, params: Value, dispatch: AppDispatch) -> Result<Value, String> {
-        panes::without_class_color_preview(self, !matches!(id, "edit.undo" | "edit.redo"), |app| {
+        panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| {
             app.run_with_prepared_inner(id, params, dispatch)
         })
     }
 
     fn run_with_prepared_inner(&mut self, id: &str, mut params: Value, dispatch: AppDispatch) -> Result<Value, String> {
         if id == "edit.addPoint"
-            && let AppDispatch::Read(read) = &dispatch
+            && let AppDispatch::Read(read, _) = &dispatch
             && read.creates_point_layer()
             && let Some(params) = params.as_object_mut()
         {
@@ -4554,10 +4620,15 @@ impl RustGisApp {
         // Read before the command runs: removing or renaming the active layer changes it.
         let active = match &dispatch {
             _ if self.ws.recording.is_none() => None,
+            // A Zoom Frame's layer is in its frame's map, kept by its identity, which need not be
+            // the active one (nor the open layout's) when it lands.
+            AppDispatch::Read(_, Some(map)) => {
+                self.session.project.maps.iter().find(|m| m.instance_id() == *map).and_then(|m| Self::layer_named_in(m, &params))
+            }
             // A read on a thread bound to its layer's id (`readjob`): the step names the layer, as
             // every step does, so it replays on that layer by name. One given no layer names the
             // layer it acts on, as a command run here does.
-            AppDispatch::Read(_) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
+            AppDispatch::Read(_, None) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
             _ => self.layer_acted_on(id, &params),
         };
         // A step being edited is known by its place in the task: Undo or Redo of a move or a
@@ -4595,7 +4666,7 @@ impl RustGisApp {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
             AppDispatch::Download(id) => self.session.complete_download(id, &params),
-            AppDispatch::Read(read) => rustgis_engine::cmd::reads::read_land(&mut self.session, *read),
+            AppDispatch::Read(read, _) => rustgis_engine::cmd::reads::read_land(&mut self.session, *read),
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
                 rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
             }
@@ -4812,7 +4883,11 @@ impl RustGisApp {
 
     /// The name of the layer `params` gives by id, and whether another layer shares it.
     fn layer_named(&self, params: &Value) -> Option<(String, bool)> {
-        let map = self.session.map();
+        Self::layer_named_in(self.session.map(), params)
+    }
+
+    /// The name of the layer `params` gives by id in `map`, and whether another layer shares it.
+    fn layer_named_in(map: &rustgis_engine::map::Map, params: &Value) -> Option<(String, bool)> {
         let id = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok())?;
         let name = map.layer(id)?.name.clone();
         let shared = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(&name)).count() > 1;
@@ -8458,6 +8533,17 @@ impl RustGisApp {
 
     /// Per-frame work that doesn't draw (theme, fonts, files that arrived).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // A pass egui asks to repeat is the same frame.
+        if ctx.current_pass_index() == 0
+            && self.holds.on()
+            && let Some(text) = self.holds.begin_frame(web_time::Instant::now())
+        {
+            self.say_hold(&text);
+        }
+        holdwatch::step(self, || tl_raw!("frame logic"), |app| app.frame_logic(ctx));
+    }
+
+    fn frame_logic(&mut self, ctx: &egui::Context) {
         mapview::follow_pixels(self, ctx);
         spectralui::follow(self, ctx);
         if ctx.plugin_opt::<i18n::LogicalOutput>().is_none() {
@@ -8533,7 +8619,13 @@ impl RustGisApp {
                 relay.set_screen(relayshot::map_shown(self, ctx));
                 // Only a request that changed the project ends a label move: a read-only one leaves it.
                 let state = self.session.state();
-                panes::without_class_color_preview(self, true, |app| relay.poll(&mut app.session));
+                holdwatch::step(
+                    self,
+                    || tl_raw!("MCP relay"),
+                    |app| {
+                        panes::without_drag_previews(app, true, |app| relay.poll(&mut app.session));
+                    },
+                );
                 if self.session.state() != state {
                     self.map.cancel_edit_drags();
                 }
@@ -8549,8 +8641,7 @@ impl RustGisApp {
                 self.plugin_wake_set = true;
             }
             let state = self.session.state();
-            if panes::without_class_color_preview(self, true, |app| app.session.poll_plugin_sessions()) > 0 && self.session.state() != state
-            {
+            if panes::without_drag_previews(self, true, |app| app.session.poll_plugin_sessions()) > 0 && self.session.state() != state {
                 self.map.cancel_edit_drags();
             }
             // A program that exits without a last line (something it left running holds its output
@@ -8567,7 +8658,7 @@ impl RustGisApp {
                 // A script may replace the features a label move or a shape drag is for: one that changed
                 // the project ends them; one that only read leaves them alone.
                 let state = self.session.state();
-                let ran = panes::without_class_color_preview(self, true, |app| bridge.poll(&mut app.session));
+                let ran = panes::without_drag_previews(self, true, |app| bridge.poll(&mut app.session));
                 if ran.is_some() && self.session.state() != state {
                     self.map.cancel_edit_drags();
                 }
@@ -8620,8 +8711,16 @@ impl RustGisApp {
         pluginstart::run_again(self, ctx);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
         self.session.read_in_place_again();
+        // Started just now, or by a command since the last frame.
+        if std::mem::take(&mut self.session.in_place_retried) {
+            // A page drawn from a copy of the maps doesn't have the new read.
+            self.layout.redraw();
+        }
         // Rasters read in place whose pixels landed since (the browser) say what they lost.
         self.session.notice_landed_rasters();
+        // A project's database layers opened off the frame say how they opened once landed.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.notice_landed_databases();
         // A frame may not come until the user moves: look again while commands wait.
         if self.session.plugin_retries_waiting() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -8685,7 +8784,7 @@ impl RustGisApp {
         geolibreui::poll(self, ctx);
         pluginsui::poll(self, ctx);
         extensionsui::persist(self);
-        panes::without_class_color_preview(self, true, |app| assistant::poll(app, ctx));
+        panes::without_drag_previews(self, true, |app| assistant::poll(app, ctx));
         // A project the MCP relay, the assistant or a plugin opened or saved this frame (they run
         // on the session directly) becomes Last Project now, not a frame later the app may not
         // reach.
@@ -9042,6 +9141,7 @@ impl RustGisApp {
         if self.fonts_frames < 2 {
             self.fonts_frames += 1;
             ctx.request_repaint();
+            self.end_hold_frame(&ctx);
             return;
         }
         i18n::set_current(self.lang());
@@ -9060,14 +9160,19 @@ impl RustGisApp {
         // backstage too, so a project saved there holds it (all are looked at: `|`, not `||`), and
         // the frames go on while one runs so it's taken when it ends.
         #[cfg(not(target_arch = "wasm32"))]
-        if workspacepanes::land_summary(self)
-            | workspacepanes::land_series(self)
-            | analysispane::land_trend(self)
-            | analysispane::land_job(self)
-            | exportjob::land(self)
-            | readjob::land(self)
-            | publicationwizard::land_left(self)
-        {
+        if holdwatch::step(
+            self,
+            || tl_raw!("background results landed"),
+            |app| {
+                workspacepanes::land_summary(app)
+                    | workspacepanes::land_series(app)
+                    | analysispane::land_trend(app)
+                    | analysispane::land_job(app)
+                    | exportjob::land(app)
+                    | readjob::land(app)
+                    | publicationwizard::land_left(app)
+            },
+        ) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         #[cfg(any(target_arch = "wasm32", test))]
@@ -9076,23 +9181,38 @@ impl RustGisApp {
         }
         dialogs::follow_point(self);
         if self.ui.backstage {
-            backstage::show(self, ui);
+            holdwatch::step(self, || tl_raw!("File menu"), |app| backstage::show(app, ui));
         } else if let Some(chrome) = self.chrome {
-            chrome(self, ui);
+            holdwatch::step(self, || tl_raw!("phone interface"), |app| chrome(app, ui));
         } else {
-            chrome::header(self, ui);
-            ribbon::show(self, ui);
-            chrome::status_bar(self, ui);
-            panes::show(self, ui);
-            table::show(self, ui);
-            timebar::show(self, ui);
+            holdwatch::step(
+                self,
+                || tl_raw!("title bar, ribbon and status bar"),
+                |app| {
+                    chrome::header(app, ui);
+                    ribbon::show(app, ui);
+                    chrome::status_bar(app, ui);
+                },
+            );
+            holdwatch::step(self, || tl_raw!("left and right panes"), |app| panes::show(app, ui));
+            holdwatch::step(self, || tl_raw!("attribute table"), |app| table::show(app, ui));
+            holdwatch::step(self, || tl_raw!("time bar"), |app| timebar::show(app, ui));
+            let view: fn() -> &'static str = if self.mb.shown() {
+                || tl_raw!("Model Designer")
+            } else if self.session.active_layout.is_some() && !layoutview::detached(self) {
+                || tl_raw!("layout page")
+            } else if self.ws.catalog_view {
+                || tl_raw!("catalog view")
+            } else {
+                || tl_raw!("map view")
+            };
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
-                mapview::show(self, ui);
+                holdwatch::step(self, view, |app| mapview::show(app, ui));
             });
         }
         // Text typed into a text graphic's field the Format pane no longer shows.
         graphicformat::save_draft(self);
-        dialogs::show(self, &ctx);
+        holdwatch::step(self, || tl_raw!("dialogs"), |app| dialogs::show(app, &ctx));
         // The Custom formula dialog of a STAC card: its own window, open while its listing is.
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
@@ -9101,10 +9221,10 @@ impl RustGisApp {
             analysispane::script_details(self, &ctx);
         }
         scriptwindow::show(self, &ctx);
-        table::show_window(self, &ctx);
-        layoutview::show_window(self, &ctx);
-        panewindow::show(self, &ctx);
-        splitwindow::show(self, &ctx);
+        holdwatch::step(self, || tl_raw!("attribute table window"), |app| table::show_window(app, &ctx));
+        holdwatch::step(self, || tl_raw!("layout window"), |app| layoutview::show_window(app, &ctx));
+        holdwatch::step(self, || tl_raw!("pane windows"), |app| panewindow::show(app, &ctx));
+        holdwatch::step(self, || tl_raw!("split map window"), |app| splitwindow::show(app, &ctx));
         // After every place the Layer Properties pane is drawn, its window included: a count no
         // pane drew this frame is dropped.
         if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
@@ -9113,6 +9233,7 @@ impl RustGisApp {
         // Text typed into a layout element's field the Format pane no longer shows: after the
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);
+        layoutview::release(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);
@@ -9192,6 +9313,17 @@ impl RustGisApp {
         if let Some(start) = self.frame_start.take() {
             let dt = ctx.input(|i| i.stable_dt).max(start.elapsed().as_secs_f32());
             ctx.options_mut(|o| o.input_options.max_double_click_delay = double_click_delay(dt));
+        }
+        self.end_hold_frame(&ctx);
+    }
+
+    /// The last pass of the frame: what held the thread through it, if that was too long.
+    fn end_hold_frame(&mut self, ctx: &egui::Context) {
+        if self.holds.on()
+            && !ctx.will_discard()
+            && let Some(text) = self.holds.end_frame(web_time::Instant::now())
+        {
+            self.say_hold(&text);
         }
     }
 }
@@ -10297,6 +10429,9 @@ mod record_tests {
             "layout.frameZoom",
             "report.update",
             "share.replaceWebLayer",
+            // The layer selection, as layer.paste's destination: the Layers pane's menus name the
+            // layers they paste on.
+            "layer.pasteSymbology",
         ];
         let mut app = RustGisApp::with_sample();
         // A raster too, for the commands that need one active (a 2×2 ASCII grid).

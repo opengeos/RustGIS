@@ -142,8 +142,18 @@ the table's name beside it (`input_name`). The **XY Table To Point** tool
 ([Geoprocessing](analysis.md), and a table's right-click menu) makes points of a table already in
 the project, from two fields of coordinates and their coordinate system. The points keep the table's
 numbers, held in that system, which exports use by default; a row whose numbers have no place in
-longitude/latitude gets no point. In a text field a single comma is the decimal separator
-(`1,234` is 1.234); thousands separators are not read.
+longitude/latitude gets no point. In a coordinate field of text, XY Table To Point reads a single
+comma as the decimal separator (`1,234` is 1.234) and never reads thousands separators; that is
+separate from how a delimited-text file's columns are read, below.
+
+**Numbers written with thousands separators.** A delimited-text column whose values are all
+plain numbers or grouped numbers (`"12,345"`, `"1,234,567.5"`, or `"1.234.567,5"` with `.` as the
+group mark) is read as a numeric field when the whole column fits one convention and at least one
+value only that convention allows (two or more groups, or both marks). A notice says so:
+`'affected': read as numbers, ',' taken as thousands separator (3 values)`. A column of
+single groups only (`1,234` and `5,678`: 1234 or 1.234) stays text, and so does a column that mixes
+grouped numbers with other text; the notice says why. Columns with no grouped-looking value are
+read as before, without a notice.
 
 **Use a polygon's published interior point.** To place TIGER interior points, run **XY Table
 To Point** with the polygon layer as **Input Table**. Set **X Field** to `INTPTLON` and **Y Field**
@@ -514,6 +524,21 @@ their ids between views: the table's integer primary key, else the row's place i
 rows of a view or a partitioned table without a key are numbered as read, so theirs can change
 between views).
 
+A definition query ([expression](expressions.md)) on a layer read a view at a time is sent to the server with
+each view, for the part of it that means exactly the same there: comparisons of whole-number,
+decimal and text fields with a value, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `IS NULL` and `LIKE`
+(text compared ignoring case, as the expression does, for values in ASCII). Only the rows
+matching what the server takes cross the network, and a sample of a crowded view is a sample of
+those. When it takes all of the query, they are the matches; the layer still checks a `LIKE`
+again, as the expression can answer a very long one differently. The rest of a query (functions,
+arithmetic, dates, `<` and `>` on text, text outside ASCII) is applied to the rows each view reads.
+A crowded view can leave matches out either way, and `layer.definitionQuery` says so.
+
+**Zoom To Layer** on a filtered table asks the server for the extent of the rows the query keeps
+(`ST_Extent`), within the same 10-second limit as the table's other probes. A query the server
+applies only in part, or a server that doesn't answer in time, zooms to the whole table and says
+why.
+
 `date` columns are read as dates, and `timestamp` and `timestamptz` columns as date-times:
 a `timestamp` stays the wall-clock time it holds, and a `timestamptz` is the instant, shown in UTC
 whatever the server's or database's time zone. Values a date field can't hold (`infinity`, a
@@ -724,6 +749,11 @@ becomes a layer per type, points on top. Features keep their ids between views f
 integer primary key; a table without one has its rows numbered as read, so theirs can change
 between views.
 
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE` with a backslash.
+Decimals are compared as the numbers RustGIS reads; a condition on a `FLOAT`, `DOUBLE`,
+`BIGINT UNSIGNED`, `YEAR`, `BIT`, `DATE`, `DATETIME` or `TIMESTAMP` column, or a `TINYINT(1)` flag, stays with the layer.
+
 Passwords are never written to the project and last for the session unless you opt in with
 **Remember on this computer** for a named desktop connection. The same exact-address reconnect,
 chooser and Forget rules in [Named connections](#named-connections) apply. `MYSQL_PWD` can serve when you explicitly
@@ -766,6 +796,8 @@ more rows match than a view draws; small tables are loaded whole. Curves are lin
 coordinates converted to longitude/latitude. Only rows with the first non-null geometry's SRID
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE`, a list of more than 10 texts, a float too small to be normal, more than 2,000 values, and a `BIT`, `DATE`, `DATETIME`, `DATETIME2`, `SMALLDATETIME` or `DATETIMEOFFSET` column, which the layer applies.
 
 `date` columns are read as dates, and `datetime`, `datetime2` and `smalldatetime` columns as
 date-times without a zone. A `datetimeoffset` keeps its offset. RustGIS keeps times to the
@@ -1770,6 +1802,24 @@ exporting it (`layer.addData`, `share.exportRaster`) give the full size as `over
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
 (the desktop app, the browser) answers `"reading": true`, sized by its header when that is in, and
 with `null` for its size and bands until then.
+`raster.info` (Data › Raster Information) also says what is drawn and how the file is stored,
+beside its earlier keys: `stretchSettings` (the stretch's parameters, such as a percent clip's `low`
+and `high`, a standard deviation's `n` or a custom stretch's `min` and `max`, and `dra`);
+`drawnBounds` (the `min` and `max` each drawn band is stretched between, as `"from": "layer"`; with
+DRA on they follow the pixels in view, known only as the map draws, so it says `"from": "view"` with
+`"bands": null`, unless the stretch's bounds are fixed; a layer drawn by classes, a colour table or
+relief has no bands); `extentInCrs` (the extent in the raster's own system, with its `unit`),
+`cellSizeUnit` and `cellSizeText` (the cell size to 12 significant digits, such as `0.2 × 0.2 m`);
+and `file` (`format`, `GeoTIFF` for a TIFF holding GeoTIFF keys and `TIFF` for one placed by a
+world file; `compression`; and `overviews` with the number held `internal`, the images marked as
+reduced-resolution, and an `external` `.ovr` beside the file, named with its levels when its header
+reads and `"read": false`, as its pixels aren't used; a `note` says when a count may be off, as
+past 64 images or at one that couldn't be read, or when the GeoTIFF keys couldn't be read). A GeoTIFF's compression and overviews are read from the header of a file on
+this computer, and only for the app's own commands: for the Assistant, MCP and plugins, as for a web
+address (its query left out) or a layer read in place, `file` gives the format alone with a `note`
+saying why, as it does when the header can't be read. A computed layer's `file` is `null` until the
+project is saved and opened again; after that it is held in the project as a GeoTIFF and reported
+as one.
 `share.exportRaster` writes an untiled GeoTIFF, in strips of rows, with an 8-bit grey band (a
 hillshade, say) as bytes and another single band as 32-bit floats (so is an RGBA raster with a NaN
 colour that isn't see-through); with `"cog": true` it writes a cloud-optimised one: 512-pixel
@@ -1791,6 +1841,13 @@ table can't hold (GDAL drops it too). Either file is classic TIFF when it would 
 uncompressed and BigTIFF when it might not.
 Exported to a file, a cloud-optimised one is written tile by tile, never held whole in memory (the
 browser builds it in memory to download it).
+Which band a plain GeoTIFF holds is the command's `band` (the first by default); `"all"` writes
+every band of a multiband raster that isn't a colour one (a browser download of it is held to the download room):
+
+```
+rustgis-cli run --data Reflectance.tif --cmd 'share.exportRaster={"layer":"Reflectance","path":"reflectance_all.tif","band":"all"}'
+```
+
 GeoTIFFs may be regular or cloud-optimised: grey, RGB(A), palette (coloured by the file's colour
 table, as land cover such as the NLCD is) or multiband, of any pixel type, tiled or striped, and
 compressed with Deflate, LZW, PackBits, JPEG, Zstandard or LERC (alone, or wrapped in Deflate or
@@ -2407,6 +2464,11 @@ RustGIS saves pieces of a project as files you can share and reuse:
 | Task (guided command steps) | `.rgistask` | Analyze › Task, Publish › Save As › Task Item | Analyze › Task › Import Task |
 | Bookmarks (as longitude, latitude and scale) | `.rgisbookmarks` | Home › Navigate › Bookmarks › Export Bookmarks | Home › Navigate › Bookmarks › Import Bookmarks |
 | Layout | `.rgislayout` | Publish › Save Layout File | Home › New Layout › Import Layout |
+
+A style file whose styles use something an older RustGIS would apply them without (picture or
+SVG markers, classes kept in order or switched off, fill levels, label settings such as guide
+lines, weights or stacking) says so in the file: an older release refuses it instead of applying
+the styles without what they use. Other style files are written as before.
 
 Packages are zip files. Project and map packages can newly embed a combined 512 MiB of linked
 raster files on the desktop (128 MiB in the web app); a raster that doesn't fit stays linked.

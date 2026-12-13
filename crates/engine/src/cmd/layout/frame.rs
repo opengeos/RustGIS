@@ -8,7 +8,7 @@ use super::*;
 pub(in crate::cmd::layout) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
     if let Some(o) = p.get("shape").and_then(Value::as_object) {
         let layer = o.get("layer").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
-        let layer = layer.ok_or("a frame shaped by a layer names it: {\"layer\": name, \"where\"?: filter}")?;
+        let layer = layer.ok_or("shape is {\"layer\": name, \"where\"?: filter} when it is an object, and this one names no layer")?;
         let filter = match o.get("where") {
             None | Some(Value::Null) => None,
             Some(Value::String(w)) => Some(w.trim()).filter(|w| !w.is_empty()).map(str::to_string),
@@ -103,6 +103,44 @@ pub(in crate::cmd::layout) fn frame_of(l: &Layout, p: &Value) -> Result<u32, Str
 }
 
 pub(in crate::cmd::layout) const ONLY_GRID_LABEL_SIZE: &str = "only grids take labelSize (a map frame's in its \"grid\" options)";
+
+/// What a change of grid type in `p` cleared of `base`'s steps (#4067), for a notice with its loss
+/// code: none when the type stays or the grid had no step of its own. A step the call gives itself
+/// takes the old one's place, so it isn't lost; a null step is no step given ([`grid_params`]
+/// reads it so), while a null step across asks for the step's.
+pub(in crate::cmd::layout) fn cleared_steps(p: &Value, base: &Grid, new: &Grid) -> Option<crate::notice_text::NoticeText> {
+    use crate::notice_text::NoticeText;
+    if base.kind == new.kind {
+        return None;
+    }
+    // In the old type's units: degrees for a graticule, its system's (map units: metres, feet...)
+    // for a measured grid.
+    let shown = |v: f64| match base.kind {
+        GridKind::Graticule => format!("{v}\u{b0}"),
+        GridKind::Measured => format!("{v} map units"),
+    };
+    let step = (base.step > 0.0 && p.get("step").is_none_or(Value::is_null)).then(|| shown(base.step));
+    let across = base.step_y.filter(|_| p.get("stepY").is_none()).map(shown);
+    let kind = NoticeText::term(match new.kind {
+        GridKind::Graticule => "a graticule",
+        GridKind::Measured => "a measured grid",
+    });
+    Some(match (step, across) {
+        (Some(step), Some(across)) => NoticeText::format(
+            "The grid is now {kind}, so its step of {step} and its step across of {across} are cleared, as degrees and map units don't carry over: it picks its own step",
+            [("kind", kind), ("step", step.into()), ("across", across.into())],
+        ),
+        (Some(step), None) => NoticeText::format(
+            "The grid is now {kind}, so its step of {step} is cleared, as degrees and map units don't carry over: it picks its own step",
+            [("kind", kind), ("step", step.into())],
+        ),
+        (None, Some(across)) => NoticeText::format(
+            "The grid is now {kind}, so its step across of {across} is cleared, as degrees and map units don't carry over: the lines across take its step",
+            [("kind", kind), ("across", across.into())],
+        ),
+        (None, None) => return None,
+    })
+}
 
 /// A grid with the options in `p` over `base`'s; a bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn grid_params(p: &Value, base: Grid) -> Result<Grid, String> {
@@ -427,9 +465,13 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     let newly = l
         .elements
         .iter()
-        .filter(|e| PLACED_OVER_MAP.contains(&e.name.as_str()) && e.visible)
-        .find(|e| covers((x, w), e) && !covers((boxed.x, boxed.w), e))
-        .map(|e| e.name.to_lowercase().replace(" box", ""));
+        // A north arrow under any name: one added again is numbered (#4352).
+        .filter_map(|e| match &e.kind {
+            ElementKind::NorthArrow { .. } => Some((e, "north arrow".to_string())),
+            _ => PLACED_OVER_MAP.contains(&e.name.as_str()).then(|| (e, e.name.to_lowercase().replace(" box", ""))),
+        })
+        .find(|(e, _)| e.visible && covers((x, w), e) && !covers((boxed.x, boxed.w), e))
+        .map(|(_, what)| what);
     if let Some(what) = newly {
         s.notify(
             format!("the scale bar's box would now cover the {what}, so it is left as it was: move or widen it by hand, or make the layout again with layout.publication"),
@@ -464,8 +506,43 @@ pub(in crate::cmd::layout) fn set_frame(s: &mut Session, li: usize, frame: u32, 
     Ok(())
 }
 
-pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResult {
+/// The map (its position) and layers a frame zoom fits to ("full" or "layer"), whose shown
+/// extent a layer read in place measures ([`crate::cmd::shown`]). `None` for any other zoom, or
+/// one the command refuses.
+pub(crate) fn frame_zoom_layers(s: &Session, p: &Value) -> Option<(usize, Vec<u32>)> {
+    let l = s.project.layouts.get(index(s, p).ok()?)?;
+    let frame = zoom_frame(l, p).ok()?;
+    unlocked(l, frame).ok()?;
+    let m = frame_map(s, l, frame).ok()?;
+    let ids = match ps(p, "to").unwrap_or("view") {
+        "full" => m.layers.iter().filter(|x| m.shows(x)).map(|x| x.id).collect(),
+        "layer" => vec![crate::cmd::given_layer(m, p, "layer")?.ok()?.id],
+        _ => return None,
+    };
+    Some((s.project.maps.iter().position(|x| std::ptr::eq(x, m))?, ids))
+}
+
+/// The map (its identity) the frame Zoom Frame with `p` zooms shows.
+pub(crate) fn frame_zoom_map(s: &Session, p: &Value) -> Option<u64> {
+    let (li, frame) = frame_zoom_target(s, p).ok()?;
+    let l = s.project.layouts.get(li)?;
+    frame_map(s, l, frame).ok().map(rustgis_map::Map::instance_id)
+}
+
+/// The layout (its index) and the map frame Zoom Frame with `p` zooms, to pin them while it
+/// measures off the window thread.
+pub(crate) fn frame_zoom_target(s: &Session, p: &Value) -> Result<(usize, u32), String> {
     let li = index(s, p)?;
+    let l = s.project.layouts.get(li).ok_or("no layout")?;
+    Ok((li, zoom_frame(l, p)?))
+}
+
+pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResult {
+    // Measured ahead, the layout it was asked for, found by its identity.
+    let li = match crate::cmd::shown::measure(s, "layout.frameZoom", p)? {
+        Some(li) => li,
+        None => index(s, p)?,
+    };
     let basis = scale_box_basis(s, li);
     let l = s.project.layouts.get(li).ok_or("no layout")?;
     let frame = zoom_frame(l, p)?;
@@ -508,8 +585,10 @@ pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResul
 
 /// An element key overrides frame even when null, using frame_of's existing fallback semantics.
 pub(in crate::cmd::layout) fn zoom_frame(l: &Layout, p: &Value) -> Result<u32, String> {
-    match p.get("element") {
-        Some(_) => frame_of(l, &json!({"frame":p.get("element")})),
+    let key = p.get("element").or_else(|| p.get("frame"));
+    match key {
+        Some(Value::String(name)) => frame_of(l, &json!({"frame": element_named(l, name)?})),
+        Some(_) => frame_of(l, &json!({"frame": key})),
         None => frame_of(l, p),
     }
 }

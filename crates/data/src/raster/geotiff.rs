@@ -1994,6 +1994,95 @@ fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial
     out.map(|r| Partial::Done(Box::new(r)))
 }
 
+/// How a TIFF stores its image, from its tags alone (no pixels are read): what `raster.info` says
+/// of the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// The first image's compression, by name (`LZW`, `Deflate`, `None`, …), `unknown` when its
+    /// tag is there but can't be read.
+    pub compression: String,
+    /// Whether the first image holds GeoTIFF keys (a GeoKeyDirectory tag): a GeoTIFF, not a TIFF
+    /// placed by a world file. `None` when the tag is there but can't be read.
+    pub geo: Option<bool>,
+    /// The images after the first that are marked reduced-resolution (NewSubfileType bit 1) and
+    /// are smaller than it, mask images left out: its internal overviews. The smaller pages of a
+    /// multi-page TIFF aren't overviews.
+    pub overviews: usize,
+    /// Every image in the file, mask images left out (an external `.ovr`'s overview levels).
+    pub images: usize,
+    /// Whether every image was looked at and its kind read: false when the file holds more than
+    /// [`MAX_IFDS`], or an image, its kind or its size couldn't be read, so the counts may be off.
+    pub complete: bool,
+}
+
+/// The name of a TIFF Compression tag value.
+fn compression_name(code: u16) -> String {
+    match code {
+        1 => "None".into(),
+        5 => "LZW".into(),
+        6 | 7 => "JPEG".into(),
+        8 | 32946 => "Deflate".into(),
+        32773 => "PackBits".into(),
+        34887 => "LERC".into(),
+        34925 => "LZMA".into(),
+        50000 => "ZSTD".into(),
+        50001 => "WebP".into(),
+        other => format!("compression {other}"),
+    }
+}
+
+/// How the TIFF `input` is stored ([`Stored`]), or `None` for anything that isn't a TIFF whose
+/// first image's header reads. Looks at most [`MAX_IFDS`] images deep, so a file of thousands of
+/// pages costs a bounded read.
+pub fn stored_as<R: Read + Seek>(input: R) -> Option<Stored> {
+    let mut dec = Decoder::new(input).ok()?.with_limits(limits());
+    // No tag means none, as the TIFF specification says; a tag that can't be read is unknown.
+    let compression = match dec.find_tag_unsigned::<u16>(Tag::Compression) {
+        Ok(code) => compression_name(code.unwrap_or(1)),
+        Err(_) => "unknown".into(),
+    };
+    let geo = dec.find_tag(Tag::GeoKeyDirectoryTag).map(|keys| keys.is_some()).ok();
+    let (w, h) = dec.dimensions().ok()?;
+    let (mut images, mut overviews, mut failed) = (1, 0, false);
+    for _ in 1..MAX_IFDS {
+        if !dec.more_images() {
+            break;
+        }
+        if dec.next_image().is_err() {
+            failed = true;
+            break;
+        }
+        // An image whose kind or size can't be read is counted as a page, and the counts said to
+        // be incomplete.
+        let subfile = dec.find_tag_unsigned::<u32>(Tag::NewSubfileType).unwrap_or_else(|_| {
+            failed = true;
+            None
+        });
+        let subfile = subfile.unwrap_or(0);
+        // A transparency mask is no image of its own.
+        if subfile & 4 != 0 {
+            continue;
+        }
+        images += 1;
+        if subfile & 1 != 0 {
+            match dec.dimensions() {
+                Ok((ow, oh)) if ow < w && oh < h => overviews += 1,
+                Ok(_) => {}
+                Err(_) => failed = true,
+            }
+        }
+    }
+    // Every image was looked at when none failed and none is left past the last one allowed.
+    let complete = !failed && !dec.more_images();
+    Some(Stored { compression, geo, overviews, images, complete })
+}
+
+/// [`stored_as`] of a file (opened as every read of a file is, so a run's guard applies).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stored_at(path: &std::path::Path) -> Option<Stored> {
+    stored_as(std::io::BufReader::new(crate::provenance::open(path).ok()?))
+}
+
 /// [`read`] from a file, decoding its strips or tiles on several threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &std::path::Path, name: &str) -> Result<Raster> {
@@ -2754,6 +2843,42 @@ pub fn write_all(r: &Raster) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// [`write_all`] within `limit`: refused as soon as the file would pass it.
+pub fn write_all_within(r: &Raster, limit: &Limit) -> Result<Vec<u8>> {
+    let mut out = limit.buffer();
+    let made = encode(r, 0, true, &mut out);
+    limit.whole(made.map(|()| out.into_inner()))
+}
+
+/// Whether [`write_all`] writes `r`'s bands as bytes: an 8-bit raster whose every valid value is a
+/// whole number in 0–255, with an empty cell only where no-data can mark it. Only an 8-bit raster:
+/// a float one holding byte-range values keeps its type and range. One pass over every cell of
+/// every band (only for a `UInt8` raster whose bands fit bytes), with no look at Cancel inside it;
+/// [`all_writes_nodata_as_nan`] makes it again for the export's note.
+fn every_in_bytes(r: &Raster) -> bool {
+    let in_bytes = |v: &f32| !r.is_valid(*v) || (v.fract() == 0.0 && (0.0..=255.0).contains(v));
+    let marked = |v: &f32| r.nodata.is_some() || r.is_valid(*v);
+    r.data_type == "UInt8"
+        && (0..r.bands.len()).all(|b| fits_bytes(r, b))
+        && r.bands.iter().all(|b| b.data.iter().all(|v| in_bytes(v) && marked(v)))
+}
+
+/// Whether [`write_all`] writes `r`'s no-data as NaN (tagged `nan`) where the layer's is a number:
+/// a raster with an integer alpha band past what [`write`] keeps, written as floats, whose valid
+/// alpha divided by its opaque value would come to its no-data value ([`alpha_hits_no_data`]), so
+/// the file can't keep that number as its marker. For the export to say so, of a raster that isn't
+/// a colour one.
+pub fn all_writes_nodata_as_nan(r: &Raster) -> bool {
+    if r.nodata.is_none() || written_bands(r, 0).len() >= r.bands.len() {
+        return false;
+    }
+    // Only a grey raster's alpha: `share.exportRaster` writes every band of a raster that isn't a
+    // colour one, so a colour raster's alpha never reaches this.
+    let alpha_band = matches!(r.color, ColorHint::GrayAlpha).then_some(1);
+    let opaque = super::alpha_max(&r.data_type);
+    alpha_band.and_then(|a| r.bands.get(a)).is_some_and(|b| alpha_hits_no_data(r, opaque, &b.data)) && !every_in_bytes(r)
+}
+
 /// Writes `data` (samples interleaved as `img` lays them out, a row after another) as `img`'s
 /// strips, at the end of `out`.
 fn put<T: Copy + Sync, const N: usize>(
@@ -2875,12 +3000,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // Decided from the values, not the statistics (a raster read in part has none): every
         // valid value a whole number in 0–255, and an empty cell only where no-data can mark it.
         // An 8-bit raster can hold fractions after resampling; those stay floats.
-        let in_bytes = |v: &f32| !r.is_valid(*v) || (v.fract() == 0.0 && (0.0..=255.0).contains(v));
-        let marked = |v: &f32| r.nodata.is_some() || r.is_valid(*v);
-        // Only an 8-bit raster: a float one holding byte-range values keeps its type and range.
-        let as_bytes = r.data_type == "UInt8"
-            && all.iter().all(|b| fits_bytes(r, *b))
-            && r.bands.iter().all(|b| b.data.iter().all(|v| in_bytes(v) && marked(v)));
+        let as_bytes = every_in_bytes(r);
         macro_rules! wide {
             ($sample:expr, $kind:expr, $le:expr) => {{
                 super::cogwrite::write_strips(image(&all, $kind, extras)?, out, |rows, buf| {
@@ -6396,6 +6516,58 @@ mod tests {
         assert_ne!(f32::from(luma), red);
         layout.nodata = Some(f64::from(luma));
         assert_eq!(chunk(&layout, 1, 0)[0][16 * 64 + 16], red);
+    }
+
+    /// #4229: how a TIFF is stored comes from its tags: the first image's compression, the smaller
+    /// images after it as overviews, a transparency mask as none.
+    #[test]
+    fn a_tiff_says_its_compression_and_how_many_overviews_it_holds() {
+        use tiff::encoder::{Compression, TiffEncoder, colortype};
+        // Each image by its width and its NewSubfileType (1 an overview, 4 a mask, 0 a page).
+        let stored = |compression: Compression, images: &[(u32, u32)]| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            {
+                let mut enc = TiffEncoder::new(&mut out).unwrap().with_compression(compression);
+                for &(w, kind) in images {
+                    let mut image = enc.new_image::<colortype::Gray8>(w, w).unwrap();
+                    image.encoder().write_tag(Tag::NewSubfileType, kind).unwrap();
+                    image.write_data(&vec![7u8; (w * w) as usize]).unwrap();
+                }
+            }
+            out.set_position(0);
+            stored_as(out)
+        };
+        let lzw = stored(Compression::Lzw, &[(16, 0), (8, 1), (4, 1)]).unwrap();
+        assert_eq!((lzw.compression.as_str(), lzw.overviews, lzw.images, lzw.complete), ("LZW", 2, 3, true));
+        assert_eq!(lzw.geo, Some(false), "no GeoTIFF keys");
+        let plain = stored(Compression::Uncompressed, &[(16, 0)]).unwrap();
+        assert_eq!((plain.compression.as_str(), plain.overviews, plain.images), ("None", 0, 1));
+        let deflate = stored(Compression::Deflate(Default::default()), &[(16, 0), (8, 1), (16, 4)]).unwrap();
+        assert_eq!((deflate.compression.as_str(), deflate.overviews, deflate.images), ("Deflate", 1, 2));
+        // Smaller pages of a multi-page TIFF, not marked reduced-resolution, are no overviews.
+        let pages = stored(Compression::Uncompressed, &[(16, 0), (8, 0), (4, 0)]).unwrap();
+        assert_eq!((pages.overviews, pages.images), (0, 3));
+        // More images than are looked at: the counts say they are incomplete.
+        let many: Vec<(u32, u32)> = std::iter::once((16, 0)).chain(std::iter::repeat_n((8, 1), MAX_IFDS + 5)).collect();
+        let many = stored(Compression::Uncompressed, &many).unwrap();
+        assert_eq!((many.overviews, many.images, many.complete), (MAX_IFDS - 1, MAX_IFDS, false));
+        // An image whose NewSubfileType can't be read as a number: counted, and said to be unsure.
+        let unsure = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            {
+                let mut enc = TiffEncoder::new(&mut out).unwrap();
+                enc.write_image::<colortype::Gray8>(16, 16, &[7u8; 256]).unwrap();
+                let mut image = enc.new_image::<colortype::Gray8>(8, 8).unwrap();
+                image.encoder().write_tag(Tag::NewSubfileType, "reduced").unwrap();
+                image.write_data(&[7u8; 64]).unwrap();
+            }
+            out.set_position(0);
+            stored_as(out).unwrap()
+        };
+        assert_eq!((unsure.overviews, unsure.images, unsure.complete), (0, 2, false));
+        // Not a TIFF: nothing to say.
+        assert_eq!(stored_as(std::io::Cursor::new(b"not a tiff at all".to_vec())), None);
+        assert_eq!(stored_as(std::io::Cursor::new(Vec::new())), None);
     }
 
     #[test]

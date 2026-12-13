@@ -2140,6 +2140,97 @@ fn a_north_arrow_takes_a_halo_in_the_format_pane() {
     assert_eq!(halo(&h), TextHalo::default());
 }
 
+/// A north arrow's SVG (#4391) is chosen and removed in the Format pane, one undo step each, and
+/// while it is drawn the rows it doesn't use (Style, Font, halo) are dimmed, Fill and Outline not.
+#[test]
+fn a_north_arrows_svg_is_chosen_and_removed_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::layout::ElementKind;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    let (arrow_file, note) = (at("north.svg"), at("note.svg"));
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M5 0L10 10H0Z"/></svg>"#;
+    std::fs::write(&arrow_file, text).unwrap();
+    std::fs::write(&note, "a note, not an SVG").unwrap();
+    crate::dialogs::PICKED.with(|p| *p.borrow_mut() = None);
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Arrow", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let id = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::NorthArrow { .. })).unwrap().id;
+    app.run("layout.update", json!({"layout": li, "element": id, "halo": true})).unwrap();
+    app.layout.selected = Some(id);
+    let svg = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(id).unwrap().kind {
+        ElementKind::NorthArrow { svg, .. } => svg.as_deref().map(String::from),
+        kind => panic!("{kind:?}"),
+    };
+    // Whether the rows the SVG doesn't use are dimmed, all alike.
+    let dimmed = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+        let rows = [(Role::ComboBox, "Style"), (Role::ComboBox, "Font"), (Role::CheckBox, "Halo"), (Role::SpinButton, "Halo width")];
+        let off = rows.map(|(role, label)| h.get_by_role_and_label(role, label).accesskit_node().is_disabled());
+        assert!(off.iter().all(|d| *d == off[0]), "{off:?}");
+        let colours: Vec<bool> = h.query_all_by_role(Role::ColorWell).map(|n| n.accesskit_node().is_disabled()).collect();
+        assert_eq!(colours, [false, false], "Fill and Outline stay usable");
+        off[0]
+    };
+    let mut h = format_harness(app);
+    let depth = h.state().session.undo_depth();
+    h.run_steps(3);
+    assert_eq!(h.state().session.undo_depth(), depth, "opening the pane changed nothing");
+    assert!(h.query_by_label("Remove").is_none() && h.query_by_label("Custom").is_none());
+    h.get_by_label("None");
+    assert!(!dimmed(&h));
+    choose_file(&mut h, None);
+    assert_eq!(h.state().session.undo_depth(), depth, "a cancelled dialog sends nothing");
+    let mark = h.state().session.notice_mark();
+    choose_file(&mut h, Some(&note));
+    assert_eq!((svg(&h), h.state().session.undo_depth()), (None, depth), "a file that isn't an SVG changes nothing");
+    assert!(h.state().session.notices_since(mark).iter().any(|n| n.error && n.text.contains("north arrow's image")), "it says why");
+    choose_file(&mut h, Some(&arrow_file));
+    assert_eq!((svg(&h).as_deref(), h.state().session.undo_depth()), (Some(text), depth + 1));
+    h.get_by_label("Custom");
+    assert!(dimmed(&h));
+    h.get_by_label("Remove").click();
+    h.run_steps(3);
+    assert_eq!((svg(&h), h.state().session.undo_depth()), (None, depth + 2));
+    assert!(h.query_by_label("Custom").is_none() && !dimmed(&h));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(svg(&h).is_some() && dimmed(&h), "the rows follow undo");
+}
+
+/// A saved SVG that can't be drawn leaves the built-in arrow (#4391): its rows stay usable and
+/// Remove takes the SVG away.
+#[test]
+fn a_north_arrows_undrawable_svg_keeps_its_rows_and_can_be_removed() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::layout::{ElementKind, Layout};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Arrow", "template": "map"})).unwrap();
+    let mut broken: Layout = app.session.project.layouts[app.session.active_layout.unwrap()].clone();
+    broken.name = "Broken".to_string();
+    for e in &mut broken.elements {
+        if let ElementKind::NorthArrow { svg, .. } = &mut e.kind {
+            *svg = Some("not an svg".into());
+        }
+    }
+    app.run("layout.import", json!({"text": serde_json::to_string(&broken).unwrap()})).unwrap();
+    let li = app.session.project.layouts.iter().position(|l| l.name == "Broken").unwrap();
+    app.session.active_layout = Some(li);
+    let id = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::NorthArrow { .. })).unwrap().id;
+    app.layout.selected = Some(id);
+    let mut h = format_harness(app);
+    h.run_steps(3);
+    h.get_by_label("Custom");
+    assert!(!h.get_by_role_and_label(Role::ComboBox, "Style").accesskit_node().is_disabled());
+    assert!(!h.get_by_role_and_label(Role::ComboBox, "Font").accesskit_node().is_disabled());
+    h.get_by_label("Remove").click();
+    h.run_steps(3);
+    let kind = &h.state().session.project.layouts[li].element(id).unwrap().kind;
+    assert!(matches!(kind, ElementKind::NorthArrow { svg: None, .. }), "{kind:?}");
+}
+
 /// A legend's halo (#3722) is set in the Format pane through layout.update.
 #[test]
 fn a_legend_takes_a_halo_in_the_format_pane() {
@@ -2212,6 +2303,53 @@ fn a_text_takes_a_halo_in_the_format_pane() {
     h.get_by_label("Automatic");
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(halo(&h), TextHalo::default());
+}
+
+/// A text's outline (#3459) is set in the Format pane: its colour, width and fill shown once on,
+/// and turned off, its letters filled again.
+#[test]
+fn a_text_takes_an_outline_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, TextFill, TextOutline};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Text", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let text = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Text { .. })).unwrap().id;
+    app.layout.selected = Some(text);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let look = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(text).unwrap().kind {
+        ElementKind::Text { outline, fill, color, .. } => (*outline, *fill, *color),
+        _ => panic!("a text"),
+    };
+    let ink = look(&h).2;
+    assert!(h.query_by_label("Outline width").is_none() && h.query_by_label("Fill").is_none());
+    h.get_by_label("Outline").click();
+    h.run_steps(3);
+    assert_eq!(look(&h).0, Some(TextOutline::new(ink, 0.5)));
+    assert!(h.query_by_label("Outline width").is_some() && h.query_by_label("Outline color").is_some());
+    h.get_by_label("Fill").click();
+    h.run_steps(3);
+    h.get_by_label("None").click();
+    h.run_steps(3);
+    assert_eq!(look(&h).1, TextFill::None);
+    // Off, the outline goes and the letters are filled again, in one step.
+    h.get_by_label("Outline").click();
+    h.run_steps(3);
+    assert_eq!((look(&h).0, look(&h).1), (None, TextFill::Solid));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(look(&h).1, TextFill::None);
 }
 
 /// A scale bar's details are set in the Format pane through layout.update, each one undo step.
@@ -3955,6 +4093,52 @@ fn with_format(app: &mut RustGisApp, ui: &mut egui::Ui) {
     super::save_drafts(app);
 }
 
+/// The grid's Type picked in the Format pane goes through `layout.update`, so the step a type
+/// change clears is said with its loss code, once (#4067).
+#[test]
+fn the_format_panes_grid_type_says_the_step_it_cleared() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::data::loss::LossCode;
+    use rustgis_engine::map::layout::{ElementKind, GridKind};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Hike"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| e.kind.code() == "mapFrame").unwrap().id;
+    app.run("layout.addElement", json!({"kind": "grid", "step": 10})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mark = app.session.notice_mark();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Type").click();
+    h.run_steps(2);
+    h.get_by_label("Measured grid").click();
+    h.run_steps(3);
+    let kind = &h.state().session.project.layouts[li].element(frame).unwrap().kind;
+    assert!(matches!(kind, ElementKind::MapFrame { grid: Some(g), .. } if g.kind == GridKind::Measured && g.step == 0.0), "{kind:?}");
+    let said: Vec<_> = h
+        .state()
+        .session
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(LossCode::ChangedGridTypeStep))
+        .map(|n| n.text.clone())
+        .collect();
+    assert!(said.len() == 1 && said[0].contains("step of 10\u{b0}"), "{said:?}");
+}
+
 /// A frame's grid in the Format pane: a graticule's degree rows, or a measured grid's
 /// coordinate system (typed, set once left), short labels and MGRS labels.
 #[test]
@@ -4191,9 +4375,11 @@ fn stack_by_stacks_a_charts_bars() {
     assert_eq!(stack(&h), None);
     h.get_by_role_and_label(Role::ComboBox, "Stack by").click();
     h.run_steps(2);
-    h.get_by_label("income_grp").click();
+    // One near the top of the list: the countries' fields come in their file's order (#4196),
+    // and the last is past the list's height.
+    h.get_by_label("region_un").click();
     h.run_steps(3);
-    assert_eq!(stack(&h).as_deref(), Some("income_grp"));
+    assert_eq!(stack(&h).as_deref(), Some("region_un"));
     // Taking a mean lets the stack go, and the row with it.
     h.state_mut().run("layout.update", json!({"layout": li, "element": id, "statistic": "mean"})).unwrap();
     h.run_steps(2);
@@ -4701,6 +4887,15 @@ fn format_harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp>
     )
 }
 
+/// Clicks Choose File… with the dialog answering `picked` (cancelled when `None`).
+fn choose_file(h: &mut egui_kittest::Harness<'_, RustGisApp>, picked: Option<&str>) {
+    use egui_kittest::kittest::Queryable;
+    crate::dialogs::PICKED.with(|p| *p.borrow_mut() = picked.map(String::from));
+    h.get_by_label("Choose File…").click();
+    h.run_steps(3);
+    assert!(crate::dialogs::PICKED.with(|p| p.borrow().is_none()), "the dialog was asked");
+}
+
 /// A picture's file in the Format pane: its name shown (the folders never in the label's text, only
 /// on hover and as its description for screen readers), opening sends nothing, Choose File…
 /// cancelled sends nothing, a file picked is read and remembered in one undo step, and a file
@@ -4735,17 +4930,10 @@ fn a_pictures_file_is_shown_and_chosen_again_in_one_undo_step() {
     assert_eq!(source.as_deref(), Some(first.as_str()));
     h.get_by_label("first.png");
     assert!(h.query_by_label(&first).is_none(), "the folders are never the label's text");
-    // Choose File… once the dialog has answered `picked` (cancelled when `None`).
-    let choose = |h: &mut egui_kittest::Harness<'_, RustGisApp>, picked: Option<&str>| {
-        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = picked.map(String::from));
-        h.get_by_label("Choose File…").click();
-        h.run_steps(3);
-        assert!(crate::dialogs::PICKED.with(|p| p.borrow().is_none()), "the dialog was asked");
-    };
-    choose(&mut h, None);
+    choose_file(&mut h, None);
     assert_eq!(h.state().session.undo_depth(), depth, "a cancelled dialog sends nothing");
     assert_eq!(picture(h.state()), (Some(first.clone()), first_image.clone()));
-    choose(&mut h, Some(&second));
+    choose_file(&mut h, Some(&second));
     let (source, second_image) = picture(h.state());
     assert_eq!(source.as_deref(), Some(second.as_str()));
     assert_ne!(second_image, first_image, "the picked file is read");
@@ -4753,7 +4941,7 @@ fn a_pictures_file_is_shown_and_chosen_again_in_one_undo_step() {
     h.get_by_label("second.png");
     assert!(h.query_by_label("first.png").is_none());
     let mark = h.state().session.notice_mark();
-    choose(&mut h, Some(&note));
+    choose_file(&mut h, Some(&note));
     assert_eq!(picture(h.state()), (Some(second.clone()), second_image), "a file that isn't a picture changes nothing");
     assert_eq!(h.state().session.undo_depth(), depth + 1, "a refused file is no step");
     let refused: Vec<String> = h.state().session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
@@ -5671,4 +5859,128 @@ fn a_grids_halo_is_set_in_the_format_pane() {
     assert!(h.query_by_label("Halo width").is_none());
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(halo(&h), GRID_HALO);
+}
+
+/// A map frame's grids each have rows of their own (#4019): added, changed and removed there.
+#[test]
+fn several_grids_are_set_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grids"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"step": 40}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let steps = |app: &RustGisApp| {
+        app.session.project.layouts[li].element(frame).unwrap().kind.grid_list().map(|g| (g.step, g.labels)).collect::<Vec<_>>()
+    };
+    h.get_by_label("Add Grid").click();
+    h.run_steps(5);
+    assert_eq!(steps(h.state()), [(40.0, true), (0.0, true)]);
+    // The second grid's own Labels box changes it alone.
+    h.get_all_by_role_and_label(egui::accesskit::Role::CheckBox, "Labels").nth(1).unwrap().click();
+    h.run_steps(3);
+    assert_eq!(steps(h.state()), [(40.0, true), (0.0, false)]);
+    h.get_by_label("Remove Grid 1").click();
+    h.run_steps(3);
+    assert_eq!(steps(h.state()), [(0.0, false)]);
+}
+
+/// A coordinate system the command refused stays with its grid, to be corrected, when an earlier
+/// grid is removed (#4019), whether it was refused just now or frames ago.
+#[test]
+fn removing_a_grid_keeps_a_refused_coordinate_system_for_the_next() {
+    for earlier in [false, true] {
+        a_refused_coordinate_system_after_a_removal(earlier);
+    }
+}
+
+fn a_refused_coordinate_system_after_a_removal(refused_frames_ago: bool) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grids"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"type": "measured", "step": 1000}})).unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"index": 1, "type": "measured", "step": 500}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().focus();
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().type_text("not a coordinate system");
+    h.run_steps(3);
+    if refused_frames_ago {
+        // Focus moves to the first box: the second one's text is sent, refused and kept.
+        h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").next().unwrap().focus();
+        h.run_steps(5);
+    }
+    h.get_by_label("Remove Grid 1").click();
+    h.run_steps(5);
+    let shown = h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").next().unwrap().value();
+    assert_eq!(shown.as_deref(), Some("not a coordinate system"));
+}
+
+/// A coordinate system being typed goes to its own grid when another one is removed (#4019).
+#[test]
+fn removing_a_grid_keeps_what_is_typed_for_another() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grids"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"type": "measured", "step": 1000}})).unwrap();
+    app.run("layout.update", json!({"element": frame, "grid": {"index": 1, "type": "measured", "step": 500}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().focus();
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().type_text("EPSG:25832");
+    h.run_steps(3);
+    h.get_by_label("Remove Grid 1").click();
+    h.run_steps(5);
+    let grids: Vec<_> =
+        h.state().session.project.layouts[li].element(frame).unwrap().kind.grid_list().map(|g| (g.step, g.crs.clone())).collect();
+    assert_eq!(grids, [(500.0, Some("EPSG:25832".to_string()))]);
 }

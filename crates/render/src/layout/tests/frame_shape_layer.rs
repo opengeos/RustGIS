@@ -51,6 +51,7 @@ fn page(map: Map, center: Coord, shape: FrameShape, (border_color, border_width)
         scale: SCALE,
         shape,
         grid: None,
+        grids: Vec::new(),
         sections: Vec::new(),
         extent_of: None,
         extent_color: INDICATOR_COLOR,

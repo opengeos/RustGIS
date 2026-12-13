@@ -15,6 +15,12 @@ with your own text for a title that stays. The command
 Both `layout.new` and each layout in `info` include an `elements` array with each element's
 `element` ID, `name` and `kind`, ready to use in `layout.update` or `layout.removeElement`.
 The existing layout index, name and `info` map-frame summaries keep their meanings.
+
+A name is an element's own within its layout, ignoring ASCII case: a new or duplicated element whose
+name is taken is numbered (`Text 2`), and a rename to a name in use is refused. The `element` of every
+`layout.*` command takes the ID or the name, `"element": "Title"`. A project saved with repeated names keeps
+them, and such a name asks for the ID. To visit a family of elements, filter `info`'s list by name.
+
 Layouts open as tabs next to the maps; while one is open, its groups lead the Publish tab:
 
 - **Publication layouts**: Home › New Layout › **Publication Layout** builds a finished sheet or
@@ -457,8 +463,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names; `"stepY"` spaces the lines across, latitudes
   or northings, apart from `"step"`, which then spaces the ones up; 0 or null makes it the same as
-  `"step"` again, and a negative one is refused. A graticule draws at most 200 lines up and 400 across with a `"stepY"` (without one, the two share a budget of 400, and one step serves both); a step that would take more is widened to about 50 lines, each way over its own side of the frame with a `"stepY"` and over the longer side without, and a notice (`changed.grid-step`) says so, rather than the lines covering only the first part of the frame. A step that fits is left as it is. A change of grid type clears both steps, as degrees and metres don't carry
-  over. An MGRS grid has one step: a stored step across is kept for when MGRS is off and not drawn
+  `"step"` again, and a negative one is refused. A graticule draws at most 200 lines up and 400 across with a `"stepY"` (without one, the two share a budget of 400, and one step serves both); a step that would take more is widened to about 50 lines, each way over its own side of the frame with a `"stepY"` and over the longer side without, and a notice (`changed.grid-step`) says so, rather than the lines covering only the first part of the frame. A step that fits is left as it is. A change of grid type clears both steps, as degrees and map units don't carry
+  over, and a notice (`changed.grid-type-step`) names the ones it cleared; a step given with the
+  type takes the old one's place. An MGRS grid has one step: a stored step across is kept for when MGRS is off and not drawn
   while it is on, and giving `"stepY"` with MGRS is refused), or `layout.update` with
   `"grid": {…}` (`false` removes the grid). On a map on the globe the lines are drawn on the
   globe, and stop at its horizon. A frame that shows the whole globe has nothing beyond its rim,
@@ -467,6 +474,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   turned off they have none, and given a **Halo color** or **Halo width** (0 to 10 points) they get
   a halo all round, every one drawn before any label, which moves none of them. PDF and SVG keep it
   as vector.
+
+  A frame holds up to four grids, drawn in order (a graticule under a measured grid, say). **Add
+  Grid** adds one, and each then has its own rows and **Remove Grid**. Every grid's lines are drawn
+  before any label; a later grid's edge label that would touch an earlier one's, on the same edge
+  and the same side of the frame, is left out. From a command, `"index"` (0 to 3, the first without
+  it) says which grid is changed; an index equal to the number of grids the frame has adds one:
+  `layout.addElement={"kind":"grid","index":1,"type":"measured","labelPosition":"outside"}`
+  (`"off": true` removes that one, the later ones moving up, and `layout.update` with
+  `"grid": false` removes them all). A publication takes one grid.
 - **Section lines**: the **Section Lines** section of a frame's properties draws the traces of
   cross-sections over its map, up to 26 a frame. **Add Horizontal** and **Add Vertical** add one
   across the whole frame, straight on the page, through the place at the frame's centre, its name in
@@ -526,7 +542,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   colour, width, edges and side label orientation are as for a graticule. A system that isn't
   projected (a latitude/longitude one) is refused: that is a graticule's job. From a command:
   `layout.update={"element":1,"grid":{"type":"measured","crs":"EPSG:25832","step":1000,"short":true}}`;
-  a change of type without a step picks one, as degrees and metres don't carry over.
+  a change of type without a step picks one, as degrees and map units don't carry over.
 - **MGRS labels**: a measured grid's **MGRS labels** name each 100 km square that shows with
   its grid zone designation and square letters (`32T MT`), in the middle of what shows of it, and
   label the lines by their kilometres' last two digits (`05`; whole, at an interval of 100 km or
@@ -555,6 +571,26 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a dark N, dark behind a light one) unless picked, and its **Halo width** is how far it reaches
   beyond the letter (0 to 10 points, 1 by default). From a command, `"halo":true`, `"haloColor"`
   and `"haloWidth"`; turned off, the colour and width are kept. PDF and SVG keep the halo as text.
+  To use your own north symbol, click **Choose File…** under **SVG** (desktop only) or give the
+  north arrow an SVG from a command (`"svg"` with its text, or `"path"` with a file on this
+  computer). **Remove**, or `"svg":null`, brings the arrow back. While the SVG is drawn, **Style**,
+  **Font** and the halo are dimmed. The SVG replaces the whole box, the N too, which the SVG
+  draws itself as paths, with **Fill** and **Outline** set
+  where the SVG has `param(fill)` and `param(outline)`, and turns with the map, N included. It is
+  read as a marker's SVG is: one with filters, text, images, links to other files or animation, or
+  with more to draw than a marker's may, or over 256 KiB of text, is refused and the layout left
+  as it was. The arrow's `"style"`, `"font"`, `"fallback"` and halo are kept but have no
+  effect while it has an SVG, and a command that gives them says so. A saved SVG that can't be
+  drawn (a file written by another version, or damaged) leaves the built-in arrow, and the view and
+  every export say so, naming the arrow, as the loss
+  [`dropped.north-svg`](loss-codes.md#dropped.north-svg); **Remove** or `"svg":null` takes it away. A colour
+  (`"fill"`, `"outline"`) reaches the SVG only through its `param(fill)` and `param(outline)`, and
+  its opacity only through `param(fill-opacity)` and `param(outline-opacity)`; a command that gives
+  a colour the SVG takes in none or in part says which part isn't applied. PDF and SVG exports carry it as an
+  image, said as the loss [`approximated.north-svg`](loss-codes.md#approximated.north-svg), drawn at
+  256 to 700 pixels on its longer side whatever the export's resolution, so a large arrow in a
+  high-resolution print is softer than the built-in vector one; a page that enlarges the picture,
+  a PNG too, says so the same way.
   A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
@@ -992,7 +1028,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   with the loss code [`dropped.off-page`](loss-codes.md#dropped.off-page), which `--strict`
   refuses.
 - **Text** and **Dynamic Text**: `{date}`, `{time}`, `{scale}`, `{map}`, `{crs}`, `{page}`,
-  `{pages}`, `{pageName}` and `{layout}` fill in when the page is drawn; the Format pane's
+  `{pages}`, `{pageName}` and `{layout}` fill in when the page is drawn, the date and time as the
+  computer's clock shows them, in its time zone (in the web app, the browser's); the Format pane's
   **Insert Dynamic Text** menu, under the text, lists each with what it shows. A layer's figures
   fill in too (#2853): `{count:Cities}` is how many features the layer has, and `{sum:Cities:pop}`,
   `{mean:Cities:pop}`, `{min:Cities:pop}` and `{max:Cities:pop}` add up, average or pick the least
@@ -1041,11 +1078,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Serif, so a figure can match the typeface a journal or a series names (Times New Roman, Arial,
   Garamond, a condensed face for long names). Type part of a name to find one. Its bold and italic
   come from the family's own faces, as for the serif, and characters it lacks from the sans. A
-  named family keeps a **Fallback**, Sans-serif or Serif, for a computer that doesn't have it (a
-  project opened elsewhere, the web app): there the text is drawn in the fallback, and the pane
-  and the commands say so. A family that is installed but whose file can't be read (too large,
-  damaged) is drawn in the fallback too, and the command that names it says so. The fallback
-  starts as the family's own class (a serif's is Serif).
+  family with faces of more than one width draws its normal-width ones. On Windows, Arial Narrow
+  is part of the family Arial, so `Arial` draws Arial, and `Arial Narrow`, listed on its own,
+  draws the narrow faces. A named family keeps a **Fallback**, Sans-serif or Serif, for a
+  computer that doesn't have it (a project opened elsewhere, the web app): there the text is
+  drawn in the fallback, and the pane and the commands say so. A family that is installed but
+  whose file can't be read (too large, damaged) is drawn in the fallback too, and the command that
+  names it says so. The fallback starts as the family's own class (a serif's is Serif).
   **Wrap to the box** breaks a text into lines at spaces to fit the width of its box, for a note,
   a source line or a caption: the lines follow the box when it is resized and the text when it is
   edited or its size changes, so there are no line breaks to put in by hand. It is off by default,
@@ -1068,6 +1107,20 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   with the text. From a command, `"halo":true`, `"haloColor"` and `"haloWidth"`; turned off, the
   colour and width are kept. PDF keeps the halo as a copy of the text, and SVG as a stroked copy
   under the text, which stays editable.
+  Tick **Outline** to draw a line along the edge of each letter, centred on it with round joins:
+  its **Outline color** starts as the text's own colour, and its **Outline width** is 0.1 to 5
+  points (0.5 to start with). With an outline, **Fill** can be **None**, which leaves the letters
+  empty, as atlases set big region names over the relief; **Solid**, the default, fills them in
+  the text's colour, and a thin outline in another colour holds the letters over a busy map. A
+  text without an outline is always filled, and taking the outline away fills it again. A halo
+  still spreads behind letters without a fill, so their inside shows the halo's colour, not the
+  map: turn the halo off to see through them. From a
+  command, `"outline": {"color": "#1B1815", "width": 0.6}` (either key kept when left out, `null`
+  for none) and `"fill": "solid"` or `"none"`. In a PDF, an outline over filled letters is a path
+  drawn over them, as the picture draws it, and the letters stay text that can be searched and copied; letters without a fill keep the outline as
+  the text's own stroke, so they stay text too. In a PDF set in outlines, letters without a fill are
+  only that path. SVG keeps the outline as the `<text>`'s stroke. A
+  project with an outlined or unfilled text needs this release or a later one to open.
   **Vertical alignment** puts a text's block of lines at the **Top** of its box (the default, as
   texts always were), in its **Middle**, or at its **Bottom**, its last line on the box's lower
   edge: a caption under a picture, a note at a panel's foot. A block taller than its box is drawn
@@ -1162,6 +1215,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update={"element":4,"background":{"fill":"#FFFFFFCC","radius":1,"padding":1.5}}`; the keys
   not given keep theirs, and `"background":null` removes it. `layout.addElement` takes it too. A
   map frame draws its own map and paper, so a background on one is refused.
+- **Shadow**: a rectangle or an ellipse can cast a soft shadow on what is under it, to lift a box,
+  a card or a badge off the page. The shadow is the shape's fill and outline (an ellipse's is
+  round), moved right and down, blurred, and drawn just under the shape, over what is lower on the
+  page; it moves, resizes, hides and turns with the shape, and still falls right and down on the
+  page when the shape is turned. Set it by command (there is no Shadow section in the Format pane yet):
+  `layout.update={"element":4,"shadow":{"dx":1.5,"dy":2,"blur":3,"color":"#000000","opacity":0.35}}`,
+  in millimetres (offsets -25 to 25, blur 0 to 12) and an opacity of 0 to 1; those are the defaults,
+  which `"shadow":{}` gives a new shadow (one already there keeps its values), the keys not given
+  keep theirs, and `"shadow":null` removes it. A PNG export draws it at the export's resolution;
+  in a PDF or SVG it is a picture of up to 300 dpi under the shape, which stays a vector shape.
+  Other kinds refuse a shadow so far.
 - **Ink**: a legend, a colorbar, a table and a chart draw their text and lines in dark grey; turn on
   **Ink** in the Format pane and pick its colour to read them on a dark page or over imagery. It
   starts white when the colour shown at the element's centre is dark, and dark grey otherwise: that
@@ -1335,9 +1399,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 - **Pages still loading**: the Layout view does not wait for web tiles or cast shadows. It draws
   the page with what has arrived, with a busy mark in the view's corner while something is still
   on its way, then draws it again as the rest lands, less often the longer the page takes to
-  draw, and not during a drag. On the desktop it still waits for a streamed layer's reads.
-  Desktop exports wait for all of it. A page that can't be drawn keeps the picture drawn before
-  and says why in Messages, once; it is drawn again when it changes or something more lands.
+  draw, and not during a drag. In the desktop and mobile apps the page is drawn on a thread of
+  its own, on a copy of the maps: the window stays usable and shows the picture drawn before
+  until the new one is ready. A streamed layer's reads are waited for there, and its rows are held
+  besides the map's only while a page is drawn: each new drawing reads them again. Desktop
+  exports wait for all of it. A page that can't be drawn keeps the picture drawn before and says why in
+  Messages, once; it is drawn again when it changes or something more lands.
 - **Rulers and guides**: rulers start on along the top and left and show millimetres from the page's corner.
   Drag out of a ruler to add a guide, drag a guide to move it, and drag it back onto a ruler to
   remove it. Guides are saved with the layout but never printed or exported. **Clear Guides**

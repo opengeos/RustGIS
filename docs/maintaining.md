@@ -76,6 +76,8 @@ same files. New and changed code follows these rules; not every existing reader 
   writes it.
 - A project, map or layer file, a model or a web tool lists in `requires` each capability it needs
   that an older reader would lose or misread: a reader refuses one it doesn't know, naming it.
+  A style file does too: it stays a bare list of styles unless one uses a capability, and is then
+  `{"format", "requires", "styles"}`, which a release reading only the list refuses.
   A task file does too (#2818): `task.save` lists what its steps need, a `model.run` step's inline
   graph included, and `task.import` refuses one it doesn't know. Presentation and notebook readers
   don't check `requires` yet. A release reads
@@ -426,10 +428,23 @@ Projects with a layout north arrow whose halo is on (`halo.on` on a north arrow)
 saving the arrow again without (#3645). Saved commands require it as for a scale bar's halo, and a
 saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a layout north arrow drawn from an SVG (`svg` on a north arrow) require
+`layout-north-arrow-svg`, so an older reader refuses them instead of drawing the built-in arrow and
+saving it again without the SVG (#4308). Saved commands require it as for a north arrow's font,
+and so does a saved `layout.update` with an `svg` text; one with a `path` doesn't, since it doesn't
+say what kind of element it changes.
+
 Projects with a layout text whose halo is on (`halo.on` on a text) require `layout-text-halo`, so
 an older reader refuses them instead of drawing the text bare and saving it again without
 (#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
 for the reason given for a north arrow's font.
+
+Projects with a layout text that has an outline or a fill other than solid (`outline`, or `fill`
+`"none"`, on a text) require `layout-text-outline`, so an older reader refuses them instead of
+drawing the letters solid and saving them again so (#3459). Saved `layout.addElement` commands
+for a text or dynamic text that give an outline or `"fill": "none"` require it, and imported
+layouts as for a text's halo; a saved `layout.update` doesn't, for the reason given for a north
+arrow's font.
 
 Projects with a layout legend whose halo is on (`halo.on` on a legend) require
 `layout-legend-halo`, so an older reader refuses them instead of drawing its texts bare and
@@ -441,6 +456,16 @@ Projects with a layout element anchored to a place on a map frame (`anchor` on t
 it was saved with, which the map no longer shows it at (#3925). Saved commands require it as for a
 scale bar's halo, and a saved `layout.update` that gives an anchor does too (`null` doesn't), as it
 does for a background.
+
+Projects with a soft shadow on a layout element (`shadow` on a rectangle or an ellipse) require
+`layout-element-shadow`, so an older reader refuses them instead of drawing the layout without
+the shadow and saving it again without (#3458). So does a saved `layout.update` that gives one
+(`null` doesn't), and a saved `layout.import`, `report.existingTemplate` or script step whose
+layout has one on a rectangle or an ellipse. A shadow on another kind needs nothing, as the read
+drops it. One on an ellipse also requires `layout-ellipse-shadow`, in a project and in such an
+import, since a reader whose rectangles alone cast one would drop it. A saved `layout.update`
+doesn't say which kind it changes, and needs no more: that reader refuses the shadow there, saying
+so.
 
 Projects with a layout element other than a text turned (`rotation` on the element) require
 `layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
@@ -469,6 +494,13 @@ and saving the grid again without it (#4019). A saved `layout.addElement` for a 
 `layout.update` or `layout.publication` with a `"grid"` object, require it when they give `stepY`
 (`null` doesn't); a saved `layout.import` or `report.existingTemplate` requires it when the layout
 text it carries inline holds `"step_y"`.
+
+Projects with a map frame holding more than one grid (`grids`, written only then) require
+`layout-multi-grid`, so an older reader refuses them instead of drawing the first alone and saving
+the others away (#4019). A saved `layout.addElement` for a grid, and a saved `layout.update` with a
+`"grid"` object, require it when they give `index` (`null` doesn't); a saved `layout.import` or
+`report.existingTemplate` requires it when the layout text it carries inline has a map frame with a
+non-empty `"grids"` array, even one holding a single grid (an empty array doesn't).
 
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the

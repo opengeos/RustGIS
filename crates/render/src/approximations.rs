@@ -26,13 +26,23 @@ const KEPT: usize = 64;
 const EXTRA_GLYPHS: &str = "\0more-missing-glyphs";
 /// The kind of the one notice of grid labels cut by the page ([`grid_labels_cut`]).
 const GRID_LABELS_CUT: &str = "\0grid labels cut";
+/// The kind of the one notice of layout elements drawn without their drop shadow
+/// ([`element_shadow_left_out`]).
+const ELEMENT_SHADOWS_LEFT_OUT: &str = "\0element shadows left out";
+/// Starts the kind of the one notice of north arrows drawn from their SVG as a picture, one for
+/// those a PDF or SVG records and one for those a page enlarges ([`north_svg_pictures`]).
+const NORTH_SVG_PICTURES: &str = "\0north svg pictures\0";
 /// Starts the key of the extra notice for the losses of one code past [`KEPT`] kinds; the code's
 /// id follows.
 const MORE_LOSSES: &str = "\0more-losses\0";
 
 /// Whether `key` is that of a notice kept past the [`KEPT`] ones, after them.
 fn is_summary(key: &str) -> bool {
-    key == EXTRA_GLYPHS || key == GRID_LABELS_CUT || key.starts_with(MORE_LOSSES)
+    key == EXTRA_GLYPHS
+        || key == GRID_LABELS_CUT
+        || key == ELEMENT_SHADOWS_LEFT_OUT
+        || key.starts_with(NORTH_SVG_PICTURES)
+        || key.starts_with(MORE_LOSSES)
 }
 
 /// One thing approximated: its kind (the layer and what), and what to say of it.
@@ -49,6 +59,14 @@ pub(crate) enum Detail {
     },
     /// The map frames whose grid labels outside them run off the page, as each is named (#3847).
     GridLabelsCut(BTreeSet<String>),
+    /// The layout elements drawn without their drop shadow, as each is named (#3458).
+    ElementShadowsLeftOut(BTreeSet<String>),
+    /// The north arrows drawn from their SVG as a picture, as each is named (#4308): `enlarged` for
+    /// those a page enlarges, else those a PDF or SVG records.
+    NorthSvgPictures {
+        arrows: BTreeSet<String>,
+        enlarged: bool,
+    },
     /// Losses of `code` past [`KEPT`] kinds (#4117): the first one's text, and the kinds they are,
     /// at most [`KEPT`] of them (`more`: there were others).
     MoreLosses {
@@ -75,6 +93,33 @@ impl Detail {
                         frames.len()
                     ),
                 )
+            }
+            Self::ElementShadowsLeftOut(elements) => {
+                let named = elements.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+                let more = elements.len().saturating_sub(10);
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                Note::loss(
+                    LossCode::DroppedEffect,
+                    format!(
+                        "the drop shadows of {} layout element(s) aren't drawn, as there isn't memory for the pictures they are cast with: {named}{more}; a smaller export or view may draw them",
+                        elements.len()
+                    ),
+                )
+            }
+            Self::NorthSvgPictures { arrows, enlarged } => {
+                let named = arrows.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+                let more = arrows.len().saturating_sub(10);
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                let how = if enlarged {
+                    "a picture this page enlarges, so each is softer than the built-in arrow".to_string()
+                } else {
+                    format!(
+                        "a picture of {} to {} pixels on its longer side, not vectors: a large arrow in a high-resolution print is softer than the built-in one",
+                        crate::picture::SVG_SIDE as u32,
+                        crate::picture::MARKER_SIDE
+                    )
+                };
+                Note::loss(LossCode::ApproximatedNorthSvg, format!("{} north-arrow SVG(s) are drawn as {how}: {named}{more}", arrows.len()))
             }
             Self::MoreLosses { code, first, kinds, more } => {
                 // (`more` with no kind left: those held were all said apart by the store it merged into.)
@@ -151,6 +196,9 @@ thread_local! {
     /// Whether a selected feature's highlight is being drawn ([`Highlighting`]): its redraws of a
     /// line already drawn aren't counted again.
     static HIGHLIGHTING: Cell<bool> = const { Cell::new(false) };
+    /// Within one line drawn in several passes ([`OneLine`]): whether a pass has counted it drawn
+    /// solid already. `None` outside one.
+    static ONE_LINE: Cell<Option<bool>> = const { Cell::new(None) };
     /// How many kinds [`SAID`] turned away, full ([`KEPT`]): said when it is taken.
     static TURNED_AWAY: Cell<usize> = const { Cell::new(0) };
 }
@@ -231,9 +279,9 @@ impl Relay {
 }
 
 /// Adds or merges an entry. Past [`KEPT`] kinds, glyph losses share a coded summary at the end
-/// of `to`, grid labels cut by the page keep their own coded notice there, and other losses share
-/// one coded summary for each loss code (#4117); entries without a loss are turned away (returns
-/// `false`).
+/// of `to`, grid labels cut by the page and layout elements' drop shadows left out keep their own
+/// coded notices there, and other losses share one coded summary for each loss code (#4117);
+/// entries without a loss are turned away (returns `false`).
 fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
     EVENTS.set(EVENTS.get().wrapping_add(1));
     // Another store's summary counts only the kinds this one doesn't say apart already.
@@ -247,6 +295,8 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
         match (detail, entry.1) {
             (Detail::Glyphs { missing, .. }, Detail::Glyphs { missing: other, .. }) => missing.merge(other),
             (Detail::GridLabelsCut(frames), Detail::GridLabelsCut(other)) => frames.extend(other),
+            (Detail::ElementShadowsLeftOut(elements), Detail::ElementShadowsLeftOut(other)) => elements.extend(other),
+            (Detail::NorthSvgPictures { arrows, .. }, Detail::NorthSvgPictures { arrows: other, .. }) => arrows.extend(other),
             (Detail::MoreLosses { kinds, more, .. }, Detail::MoreLosses { kinds: other, more: other_more, .. }) => {
                 *more |= other_more;
                 for kind in other {
@@ -272,8 +322,10 @@ fn add(to: &mut Vec<Entry>, mut entry: Entry) -> bool {
             }
         }
         // Another store's summary, of a code this one has none of yet, or the one notice of grid
-        // labels cut, which names every frame already.
-        Detail::MoreLosses { .. } | Detail::GridLabelsCut(_) => to.push((key, detail)),
+        // labels cut or of elements' shadows left out, which names every frame or element already.
+        Detail::MoreLosses { .. } | Detail::GridLabelsCut(_) | Detail::ElementShadowsLeftOut(_) | Detail::NorthSvgPictures { .. } => {
+            to.push((key, detail));
+        }
         Detail::Loss(code, text) => more_losses(to, key, code, text),
         Detail::Text(_) => return false,
     }
@@ -326,6 +378,25 @@ pub(crate) fn note_loss(key: String, code: LossCode, text: String) {
 /// every such frame, counting them (#3847).
 pub(crate) fn grid_labels_cut(named: String) {
     let entry = (GRID_LABELS_CUT.to_string(), Detail::GridLabelsCut(BTreeSet::from([named])));
+    if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
+        turn_away(1);
+    }
+}
+
+/// Notes layout element `named` as drawn without its drop shadow, as the pictures it is cast with
+/// couldn't be allocated: one loss for every such element, counting them (#3458).
+pub(crate) fn element_shadow_left_out(named: String) {
+    let entry = (ELEMENT_SHADOWS_LEFT_OUT.to_string(), Detail::ElementShadowsLeftOut(BTreeSet::from([named])));
+    if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
+        turn_away(1);
+    }
+}
+
+/// Notes the north arrow `named` as drawn from its SVG as a picture, `enlarged` by the page or
+/// recorded as one by a PDF or SVG: one loss for every such arrow of each, counting them (#4308).
+pub(crate) fn north_svg_picture(named: String, enlarged: bool) {
+    let key = format!("{NORTH_SVG_PICTURES}{enlarged}");
+    let entry = (key, Detail::NorthSvgPictures { arrows: BTreeSet::from([named]), enlarged });
     if !SAID.with(|s| add(&mut s.borrow_mut(), entry)) {
         turn_away(1);
     }
@@ -564,7 +635,29 @@ pub(crate) fn dashes_drawn_solid() {
     if HIGHLIGHTING.with(Cell::get) {
         return;
     }
+    // A pass of a line another pass has counted already.
+    if ONE_LINE.with(|o| o.replace(o.get().map(|_| true))) == Some(true) {
+        return;
+    }
     SOLID_DASHES.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// Held while one line is drawn in several passes, at scales that may differ: a layout shape's
+/// outline for its soft shadow and for itself (#3458). Drawn solid in any of them, it is counted
+/// once ([`dashes_drawn_solid`]).
+pub(crate) struct OneLine(Option<bool>);
+
+impl OneLine {
+    pub(crate) fn start() -> Self {
+        Self(ONE_LINE.with(|o| o.replace(Some(false))))
+    }
+}
+
+impl Drop for OneLine {
+    fn drop(&mut self) {
+        let was = self.0;
+        ONE_LINE.with(|o| o.set(was));
+    }
 }
 
 /// Held while a selected feature's highlight is drawn (its halo and its strokes again over the
@@ -682,6 +775,16 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
         format!(" legend shadow {name}"),
         LossCode::DroppedEffect,
         format!("{name}: its {what} {isnt} drawn in its legend rows, as there isn't memory for the pictures cast under their swatches"),
+    );
+}
+
+/// Layer `name`'s legend swatch isn't drawn (#4127): the picture it is composited in couldn't be
+/// allocated.
+pub(crate) fn legend_swatch_left_out(name: &str) {
+    note_loss(
+        format!("\0legend swatch\0{name}"),
+        LossCode::DroppedLegendSwatch,
+        format!("{name}: its legend swatch isn't drawn, as there isn't memory for its picture"),
     );
 }
 
@@ -907,6 +1010,35 @@ pub(crate) fn ground_without_height_text(share: f64) -> String {
     format!(
         "Block diagram: {said} of the ground in it has no height (off the DEM, the DEM's nodata, or elevation tiles that failed), so it is taken as 0 m and the base goes below that"
     )
+}
+
+/// What to say of `n` elevation tiles in a 3D terrain's view that couldn't be read, with no
+/// coarser tile to stand in for them ([`crate::terrain::Ground::failed_tiles_notice`]).
+pub(crate) fn terrain_tiles_failed_text(n: usize) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!("3D terrain: {tiles} in view couldn't be read, so the ground they cover has no height and is drawn at 0 m")
+}
+
+/// Notes [`terrain_tiles_failed_text`] as a loss (the ground is drawn at 0 m): one notice of the
+/// kind, so panning over other failing tiles is not a new notice each frame; it keeps the count
+/// it was first noted with.
+pub(crate) fn terrain_tiles_failed(text: String) {
+    note_loss(TERRAIN_TILES.to_string(), LossCode::ApproximatedTerrainTiles, text);
+}
+
+/// The kind of the one notice of elevation tiles that couldn't be read ([`terrain_tiles_failed`]).
+const TERRAIN_TILES: &str = "\0terrain tiles";
+
+/// Whether this thread keeps the notice of elevation tiles that couldn't be read already.
+pub(crate) fn terrain_tiles_kept() -> bool {
+    SAID.with_borrow(|s| s.iter().any(|(key, _)| key == TERRAIN_TILES))
+}
+
+/// Forgets the notice of elevation tiles that couldn't be read, for a frame drawn again until its
+/// tiles have come: its last pass says the count it drew (`complete_passes`), not its first, which
+/// had tiles still on their way that may fail too.
+pub(crate) fn forget_terrain_tiles() {
+    SAID.with_borrow_mut(|s| s.retain(|(key, _)| key != TERRAIN_TILES));
 }
 
 /// Notes [`ground_without_height_text`].

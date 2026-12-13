@@ -13,7 +13,8 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 - Input from files and command parameters is hostile: `get()` over indexing, clamp sizes,
   bound recursion. `Session::run` and `analysis::run` catch escaped panics as a last resort.
 - `crates/engine/src/tests.rs::hostile_params_never_panic` and the analysis equivalent run every
-  command/tool with junk parameters. Keep them green; every crash fix gets a regression test.
+  command/tool with junk parameters, failing on a panic `Session::run` or `analysis::run` caught too.
+  Keep them green; every crash fix gets a regression test.
 
 ## Never silent
 - A reader, writer, tool or command that drops, truncates or approximates data says what, how
@@ -121,8 +122,15 @@ measures.
   dead code in the browser build and fails it: put it behind `#[cfg(not(target_arch = "wasm32"))]`
   and check as CI does, with
   `RUSTFLAGS='-D warnings' cargo build --locked --target wasm32-unknown-unknown -p rustgis-web`.
-  The same CI job then runs that build in Chrome (`apps/rustgis-web/smoke/run.mjs`, steps in its
-  header), failing on any page error, console error or panic, such as `std::time` in the browser.
+  The same CI job runs that build in Chrome (`apps/rustgis-web/smoke/run.mjs`, steps in its
+  header) on PRs touching `apps/rustgis-web/`, on every push to `main` (before `web-deploy.yml`
+  publishes `web.rustgis.app`), on `ci:full`, and daily in `nightly.yml` (other PRs run
+  `cargo check --locked --target wasm32-unknown-unknown -p rustgis-web`), failing on any page error,
+  console error or panic, such as `std::time` in the browser.
+  The same smoke step runs the production Fetch-body reader in Chrome (`smoke/ranges.mjs`),
+  checking range and budget boundaries, decoded gzip length and failed or pending cancellations;
+  both runners share `smoke/chrome.mjs` for Chrome control.
+  Runner argument and shutdown failures are checked with `node --test apps/rustgis-web/smoke/chrome.test.mjs`.
 - **Interface text is translatable**: wrap user-visible literals in `tl!("…")`, use
   `i18n::fmt("… {name} …", &[("name", …)])` instead of `format!` for messages, and pass labels to
   the ribbon widgets (they translate). Pull requests don't need to add the new strings to the
@@ -167,14 +175,16 @@ the pull request which of these it reaches and why the rest don't apply:
 `cargo xtask test-hygiene` (also in CI) requires `// test-wait: reason` on timer waits in tests and
 `#[ignore = "reason"]` on ignored tests, and refuses an `assert_eq!` or `assert_ne!` (or `debug_assert_*`)
 whose two sides are the same tokens; prefer completion or progress signals, and a fixed expected value.
+CI's Linux tests warn of each test that takes 5 s or longer (`.github/scripts/slow-tests.sh`; the threshold
+is set in `test-rust.yml`).
 A test that needs GDAL or DuckDB skips with `if !gdal::test_runs().unwrap() { return; }` (`duckdb::`,
 `raster::gdal::`), never on `available()` or `usable()`: CI's `GDAL and DuckDB` step (in
 `Test (ubuntu-latest)`) installs both and sets `RUSTGIS_REQUIRE_GDAL` and `RUSTGIS_REQUIRE_DUCKDB`,
 so only then does a missing program fail it. On pull requests and in the merge queue, when
-`rustgis-data` or `rustgis-engine` is selected, it runs every `test_runs()` caller in the selected
-packages (found by `.github/scripts/gdal-duckdb-filter.py`), while pushes to `main` run the full
-`rustgis-data` and `rustgis-engine` suites (including fallback paths reached without calling
-`test_runs()`).
+GDAL, DuckDB, external/filegdb, reload, engine command/test, or `test_runs()` paths change, it runs
+every `test_runs()` caller in the selected packages (found by `.github/scripts/gdal-duckdb-filter.py`),
+while pushes to `main` and the daily nightly run execute the full `rustgis-data` and `rustgis-engine`
+suites (including fallback paths reached without calling `test_runs()`).
 `clippy.toml` refuses the four sphere measures in `rustgis-geom` (`haversine_m`, `geodesic_length_m`,
 `geodesic_ring_perimeter_m`, `geodesic_ring_area_m2`): the Earth measures on the WGS 84 ellipsoid
 (`wgs84_distance_m`, `wgs84_length_m`, `wgs84_step_m`, `wgs84_ring_perimeter_area_m2`), and a call kept on
@@ -221,11 +231,13 @@ changed file such as `Cargo.lock` is outside every package and nothing includes 
 A new dependency must have a licence `deny.toml` allows (CI runs `cargo deny check licenses`); after
 changing dependencies, run `cargo xtask notices` to refresh the `THIRD-PARTY-LICENSES.txt` files the
 packages ship (the release build fails on stale ones).
-Pull requests run CI on Linux (plus the Android and iOS builds when they touch
-`apps/rustgis-mobile`); pushes to `main` test every platform. When a pull request touches
-platform-specific code, paths or file dialogs, label it `ci:windows` or `ci:macos` to test there,
-or `ci:full` for every platform and the release build. Label-triggered runs start the tests
-immediately; label-gated build jobs in `ci.yml` start from the next push.
+Pull requests and pushes to `main` run CI on Linux (plus the Android and iOS builds when a pull
+request touches `apps/rustgis-mobile`); the daily `nightly.yml` run tests every platform (Linux,
+macOS, Windows x64 and ARM64), builds the mobile and release apps, runs the full multi-platform
+Python matrix and sdist check, and runs the full browser smoke test and exhaustive suites. When a
+pull request touches platform-specific code, paths or file dialogs, label it `ci:windows` or
+`ci:macos` to test there, or `ci:full` for every platform and the release build. Label-triggered
+runs start the tests immediately; label-gated build jobs in `ci.yml` start from the next push.
 
 ## Review comments
 - Fix in the pull request what a review shows wrong with a failing test or a trace through the
