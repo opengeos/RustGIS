@@ -127,6 +127,7 @@ fn a_package_unpacks_beside_itself_and_its_data_reads() {
     assert!(!unpacked.reused);
     assert_eq!(unpacked.entries, sample_entries().len());
     assert_eq!(names(dir.path()), ["Sample", "Sample.ppkx"], "no unpacking folder is left");
+    assert!(!unpacked.folder.join(STAMP).exists(), "nor its stamp");
     let p20 = unpacked.folder.join("p20");
     assert_eq!(names(&p20), ["dem.tif", "sample.aprx", "sample.gdb"]);
     let gdb = crate::filegdb::read_dir(&p20.join("sample.gdb"), None).unwrap();
@@ -136,6 +137,19 @@ fn a_package_unpacks_beside_itself_and_its_data_reads() {
     assert_eq!(tif, geotiff());
     let r = crate::raster::read_tiff_with_sidecar("dem.tif", &tif, None).unwrap();
     assert_eq!((r.width, r.height), (4, 4));
+}
+
+#[test]
+fn empty_files_and_folders_unpack() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entries = sample_entries();
+    entries.push(file("p20/empty.txt", Vec::new()));
+    entries.push(folder("p20/empty"));
+    entries.push(file("p20/z_last_empty.txt", Vec::new()));
+    let unpacked = unpack(&package_in(dir.path(), entries)).unwrap();
+    assert_eq!(fs::read(unpacked.folder.join("p20/empty.txt")).unwrap(), b"");
+    assert_eq!(fs::read(unpacked.folder.join("p20/z_last_empty.txt")).unwrap(), b"");
+    assert!(unpacked.folder.join("p20/empty").is_dir());
 }
 
 #[test]
@@ -195,6 +209,9 @@ fn entries_leading_out_of_the_folder_are_refused_and_nothing_is_written() {
         ("p20/a|b", "Windows doesn't allow"),
         ("p20/*", "Windows doesn't allow"),
         (MARKER, "RustGIS keeps"),
+        (STAMP, "RustGIS keeps"),
+        (".rustgis-package.json/inside.txt", "RustGIS keeps"),
+        (".RUSTGIS-UNPACKING.JSON/inside.txt", "RustGIS keeps"),
     ] {
         let outer = tempfile::tempdir().unwrap();
         let dir = outer.path().join("inner");
@@ -231,6 +248,12 @@ fn two_entries_on_one_file_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut entries = sample_entries();
     entries.push(file("p20/DEM.tif", "again, in other letters"));
+    refused(&package_in(dir.path(), entries), Limits::default(), "same file as another");
+    // One name in its two Unicode forms: `é` as one character, and as `e` and an accent.
+    let dir = tempfile::tempdir().unwrap();
+    let mut entries = sample_entries();
+    entries.push(file("p20/caf\u{e9}.txt", "one"));
+    entries.push(file("p20/cafe\u{301}.txt", "two"));
     refused(&package_in(dir.path(), entries), Limits::default(), "same file as another");
 }
 
@@ -347,27 +370,159 @@ fn a_description_after_a_large_entry_in_a_solid_block_reads_and_cancels() {
     assert_eq!(fs::read(unpacked.folder.join("p20/large.bin")).unwrap(), large);
 }
 
+/// A stage of an unpack to `dir/Sample` by process `pid` that ended without cleaning up: made as
+/// an unpack makes it, with half its data written.
+fn abandoned(dir: &Path, pid: u32) -> PathBuf {
+    let staging = Staging::create_as("Sample.ppkx", &dir.join("Sample"), pid).unwrap();
+    let folder = staging.path.clone();
+    std::mem::forget(staging);
+    fs::create_dir_all(folder.join("p20")).unwrap();
+    fs::write(folder.join("p20/half.bin"), "half").unwrap();
+    folder
+}
+
+/// Sets `folder`'s and its stamp's times two hours back.
+#[cfg(unix)]
+fn age(folder: &Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    for p in [folder.join(STAMP), folder.to_path_buf()] {
+        File::open(&p).unwrap().set_modified(then).unwrap();
+    }
+}
+
 #[test]
-fn a_folder_a_killed_unpack_left_is_removed_and_a_live_ones_kept() {
+fn only_a_stage_provably_left_by_a_dead_process_here_is_removed() {
+    let host = sysinfo::System::host_name().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("Sample");
+    // No process has the largest id; this one is running, as is the one that started the tests.
+    let dead = u32::MAX;
+    let ours_dead = abandoned(dir.path(), dead);
+    let own = abandoned(dir.path(), std::process::id());
+    #[cfg(unix)]
+    let parent = abandoned(dir.path(), std::os::unix::process::parent_id());
+    // Stamped for another computer, for another package, and not at all.
+    let restamped = |pid: u32, stamp: Option<serde_json::Value>| {
+        let folder = dir.path().join(format!(".Sample.unpacking-{pid}-9"));
+        fs::create_dir_all(&folder).unwrap();
+        if let Some(stamp) = stamp {
+            fs::write(folder.join(STAMP), stamp.to_string()).unwrap();
+        }
+        folder
+    };
+    let elsewhere = restamped(dead - 1, Some(serde_json::json!({"host": "another-computer", "pid": dead - 1, "package": "Sample"})));
+    let other_package = restamped(dead - 2, Some(serde_json::json!({"host": host, "pid": dead - 2, "package": "Other"})));
+    let unstamped = restamped(dead - 3, None);
+
+    Staging::remove_left_behind(&target, LEFT_FOR);
+    assert!(ours_dead.exists(), "a stage changed within the hour is kept");
+
+    Staging::remove_left_behind(&target, std::time::Duration::ZERO);
+    assert!(!ours_dead.exists(), "this computer's, of a process gone, is removed");
+    assert!(own.exists(), "a running process's is kept");
+    #[cfg(unix)]
+    assert!(parent.exists(), "a running process's is kept");
+    assert!(elsewhere.exists(), "another computer's is kept");
+    assert!(other_package.exists(), "another package's is kept");
+    assert!(unstamped.exists(), "one without a stamp is kept");
+}
+
+#[test]
+fn a_finished_folder_named_like_a_stage_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    // A package whose name is a stage's of `Sample`: its folder is finished, with its marker.
+    let odd = dir.path().join(format!(".Sample.unpacking-{}-0.ppkx", u32::MAX));
+    fs::write(&odd, archive(sample_entries())).unwrap();
+    let finished = unpack(&odd).unwrap().folder;
+    fs::write(finished.join("p20/edits.txt"), "the user's").unwrap();
+    Staging::remove_left_behind(&dir.path().join("Sample"), std::time::Duration::ZERO);
+    let package = package_in(dir.path(), sample_entries());
+    unpack(&package).unwrap();
+    assert!(finished.join("p20/edits.txt").exists(), "a finished folder is never a stage");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reuse_removes_a_stage_left_behind_too() {
     let dir = tempfile::tempdir().unwrap();
     let package = package_in(dir.path(), sample_entries());
-    // No process has the largest id; this one is running.
-    let dead = dir.path().join(format!(".Sample.unpacking-{}-0", u32::MAX));
-    let live = dir.path().join(format!(".Sample.unpacking-{}-7", std::process::id()));
-    let other = dir.path().join(".Other.unpacking-4294967295-0");
-    // Another running process: the one that started these tests.
-    #[cfg(unix)]
-    let parent = dir.path().join(format!(".Sample.unpacking-{}-0", std::os::unix::process::parent_id()));
-    #[cfg(not(unix))]
-    let parent = live.clone();
-    for folder in [&dead, &live, &other, &parent] {
-        fs::create_dir_all(folder.join("p20")).unwrap();
-        fs::write(folder.join("p20/half.bin"), "half").unwrap();
-    }
     unpack(&package).unwrap();
-    assert!(!dead.exists(), "a dead process's unpack is removed");
-    assert!(live.exists() && parent.exists(), "a running process's unpack is kept");
-    assert!(other.exists(), "another package's is not this unpack's to remove");
+    let left = abandoned(dir.path(), u32::MAX);
+    age(&left);
+    assert!(unpack(&package).unwrap().reused);
+    assert!(!left.exists());
+}
+
+#[test]
+fn a_package_with_a_long_name_unpacks() {
+    let dir = tempfile::tempdir().unwrap();
+    // 250 bytes before the extension: a stage named after it all wouldn't fit in a file name.
+    let package = dir.path().join(format!("{}.ppkx", "é".repeat(125)));
+    fs::write(&package, archive(sample_entries())).unwrap();
+    let unpacked = unpack(&package).unwrap();
+    assert!(unpacked.folder.join("p20/dem.tif").is_file());
+    let prefix = Staging::prefix(&unpacked.folder);
+    assert!(prefix.len() + format!("{}-999", u32::MAX).len() <= 255, "{prefix}");
+    assert_ne!(Staging::prefix(&dir.path().join("é".repeat(126))), prefix, "the hash tells long names apart");
+}
+
+#[test]
+fn too_deep_or_too_long_a_path_is_refused() {
+    for name in ["a/".repeat(MAX_DEPTH) + "x", format!("p20/{}", "a".repeat(MAX_PATH_BYTES))] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = sample_entries();
+        entries.push(file(&name, "deep"));
+        refused(&package_in(dir.path(), entries), Limits::default(), "deeper than 64 folders or longer than 4096 bytes");
+    }
+}
+
+#[test]
+fn a_computer_failure_names_the_package() {
+    let e = damaged("Sample.ppkx", sevenz_rust2::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"), "".into()));
+    assert!(matches!(&e, DataError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied));
+    let text = e.to_string();
+    assert!(text.contains("Sample.ppkx: reading the package failed"), "{text}");
+    assert!(text.contains("isn't allowed"), "the advice for its kind is kept: {text}");
+}
+
+#[test]
+fn a_package_without_an_extension_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("Sample");
+    fs::write(&package, archive(sample_entries())).unwrap();
+    let e = unpack(&package).unwrap_err().to_string();
+    assert!(e.contains("extension"), "{e:?}");
+    assert_eq!(names(dir.path()), ["Sample"]);
+}
+
+#[test]
+fn a_second_open_takes_the_description_from_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = package_in(dir.path(), sample_entries());
+    let first = unpack(&package).unwrap();
+    // Damage the description's compressed data, the archive's first, just past the start header:
+    // a reuse that decoded it would fail.
+    let good = fs::read(&package).unwrap();
+    let mut bytes = good.clone();
+    bytes[40] ^= 0xFF;
+    fs::write(&package, &bytes).unwrap();
+    let second = unpack(&package).unwrap();
+    assert!(second.reused);
+    assert_eq!(second.info, first.info);
+
+    // A marker without the description (this change's first format) decodes it again: here, the
+    // damage shows; on the intact package, the folder is reused.
+    let marker = first.folder.join(MARKER);
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    v["version"] = 1.into();
+    v.as_object_mut().unwrap().remove("info");
+    fs::write(&marker, v.to_string()).unwrap();
+    let e = unpack(&package).unwrap_err().to_string();
+    assert!(e.contains("damaged"), "{e:?}");
+    fs::write(&package, &good).unwrap();
+    let third = unpack(&package).unwrap();
+    assert!(third.reused);
+    assert_eq!(third.info, first.info);
 }
 
 #[test]

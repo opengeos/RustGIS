@@ -36,15 +36,33 @@ use crate::{DataError, Result, memory, progress};
 /// [`Fingerprint`]). No entry of a package may have this name.
 pub const MARKER: &str = ".rustgis-package.json";
 
+/// The file a hidden unpacking folder holds while it is written, naming the computer and the
+/// process writing it, so that one left by a killed process can be told from one still in use.
+/// No entry of a package may have this name either.
+const STAMP: &str = ".rustgis-unpacking.json";
+
+/// How long a hidden unpacking folder must have gone unchanged before one left by a killed process
+/// is removed: a backstop beside the stamp.
+const LEFT_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// The marker's version. A marker of a later version is read for the fields this one knows; the
 /// folder is reused when they match and otherwise left as it is.
-const MARKER_VERSION: u64 = 1;
+const MARKER_VERSION: u64 = 2;
 
 /// The entry holding the package's description.
 const PKINFO: &str = "esriinfo/item.pkinfo";
 
 /// The largest `item.pkinfo` read (it is a few hundred bytes).
 const MAX_PKINFO: u64 = 1 << 20;
+
+/// The most parts an entry's path may have, and the most bytes: deeper or longer than any
+/// package's own, and more than some systems can hold.
+const MAX_DEPTH: usize = 64;
+const MAX_PATH_BYTES: usize = 4096;
+
+/// The most bytes of the package's name a hidden unpacking folder's name keeps, so that it stays
+/// within what a file name may be (255 bytes) whatever the package is called.
+const MAX_STAGING_STEM: usize = 64;
 
 /// The most characters of an unknown package type an error shows.
 const MAX_SHOWN_KIND: usize = 80;
@@ -96,6 +114,14 @@ pub struct Unpacked {
 
 /// The folder `package` unpacks to: beside it, named after it without its extension.
 pub fn folder_for(package: &Path) -> Result<PathBuf> {
+    // Without an extension, the folder would have the package's own name.
+    if package.extension().is_none_or(|e| e.is_empty()) {
+        return Err(DataError::Format(format!(
+            "{}: a package's name ends in its extension (.ppkx, .mpkx, .lpkx, .mpk or .lpk), which names \
+             the folder it unpacks to; rename the file with its extension",
+            package.display()
+        )));
+    }
     let stem = package
         .file_stem()
         .filter(|s| !s.is_empty())
@@ -117,18 +143,31 @@ pub fn unpack(package: &Path) -> Result<Unpacked> {
 /// like the others') and removing a folder a killed unpack left behind.
 ///
 /// An unpack ended by a crash or a power loss, rather than an error or Cancel, can leave its hidden
-/// folder (`.Name.unpacking-<process>-<n>`) beside the package; the next unpack of that package
-/// removes it once the process that made it is gone.
+/// folder (`.Name.unpacking-<process>-<n>`) beside the package. The next unpack of that package on
+/// the same computer removes it once the process that made it is gone and the folder has gone an
+/// hour unchanged. One it can't prove left behind is kept for the user to remove: from another
+/// computer (on a shared folder), without a readable stamp, or with no way to see the process.
+///
+/// A second unpack of a package whose folder is there already takes what it needs from the folder's
+/// marker and doesn't decode the archive.
 pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
     let shown = package.file_name().map_or_else(|| package.display().to_string(), |n| n.to_string_lossy().into_owned());
     let in_words = |e: sevenz_rust2::Error| damaged(&shown, e);
     let target = folder_for(package)?;
     crate::open_guard::check(package)?;
-    let mut file = File::open(package)?;
-    let fingerprint = Fingerprint::of(&mut file).map_err(|e| match e {
-        DataError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => not_a_package(&shown),
-        e => e,
+    let mut file = File::open(package).map_err(|e| failed(&shown, "opening the package", e))?;
+    let fingerprint = Fingerprint::of(&mut file).map_err(|e| match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => not_a_package(&shown),
+        _ => failed(&shown, "reading the package", e),
     })?;
+    // A folder this package was unpacked to, whose marker holds the description: nothing to decode.
+    if fs::symlink_metadata(&target).is_ok()
+        && let Some(Marker { fingerprint: found, entries, bytes, info: Some(info) }) = Marker::read(&target)
+        && found == fingerprint
+    {
+        Staging::remove_left_behind(&target, LEFT_FOR);
+        return Ok(Unpacked { folder: target, info, reused: true, entries, bytes });
+    }
     // The header and each decoder's dictionary within what the computer has room for.
     // Decoding stays on this thread: with a memory limit set, sevenz-rust2 0.28 always builds the
     // single-threaded LZMA2 reader, never its multi-threaded one (which starts threads with
@@ -136,7 +175,7 @@ pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
     // so if that choice changes. The crate exposes nothing to assert on, so no test pins it: check
     // `ArchiveReader`'s decoder choice again when updating the crate.
     let memory_kb = memory::planned(256 << 20, usize::try_from(4_u64 << 30).unwrap_or(usize::MAX), 1) / 1024;
-    let mut description = file.try_clone()?;
+    let mut description = file.try_clone().map_err(|e| failed(&shown, "reading the package", e))?;
     let mut reader = ArchiveReader::new_with_memory_limit(file, Password::empty(), memory_kb).map_err(in_words)?;
     reader.set_thread_count(1);
     let plan = plan(&shown, reader.archive().files.as_slice(), limits)?;
@@ -146,6 +185,7 @@ pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
     if fs::symlink_metadata(&target).is_ok() {
         return match Marker::read(&target) {
             Some(marker) if marker.fingerprint == fingerprint => {
+                Staging::remove_left_behind(&target, LEFT_FOR);
                 Ok(Unpacked { folder: target, info, reused: true, entries: marker.entries, bytes: marker.bytes })
             }
             Some(_) => Err(DataError::Format(format!(
@@ -161,8 +201,8 @@ pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
         };
     }
 
-    Staging::remove_left_behind(&target);
-    let staging = Staging::create(&target)?;
+    Staging::remove_left_behind(&target, LEFT_FOR);
+    let staging = Staging::create(&shown, &target)?;
     progress::begin(usize::try_from(plan.bytes).unwrap_or(usize::MAX));
     let mut stopped: Option<DataError> = None;
     let mut written = 0usize;
@@ -194,9 +234,9 @@ pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
         return Err(inconsistent(&shown));
     }
     progress::check()?;
-    let marker = Marker { fingerprint, entries: plan.entries, bytes: plan.bytes };
-    marker.write(&staging.path)?;
-    staging.finish(&target)?;
+    let marker = Marker { fingerprint, entries: plan.entries, bytes: plan.bytes, info: Some(info.clone()) };
+    marker.write(&staging.path).map_err(|e| failed(&shown, "writing the unpacked folder", e))?;
+    staging.finish(&shown, &target)?;
     Ok(Unpacked { folder: target, info, reused: false, entries: marker.entries, bytes: marker.bytes })
 }
 
@@ -302,8 +342,12 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
             }
             return Err(refused("has no name"));
         };
+        if relative.iter().count() > MAX_DEPTH || name.len() > MAX_PATH_BYTES {
+            return Err(refused(&format!("is deeper than {MAX_DEPTH} folders or longer than {MAX_PATH_BYTES} bytes")));
+        }
         let key = folded(&relative);
-        if key.first().is_some_and(|first| first == &MARKER.to_lowercase()) && key.len() == 1 {
+        // At the top, a file or a folder of either name would stand where RustGIS writes its own.
+        if key.first().is_some_and(|first| [MARKER, STAMP].iter().any(|kept| first == &kept.to_lowercase())) {
             return Err(refused("has the name RustGIS keeps for itself"));
         }
         if (1..key.len()).any(|n| key.get(..n).is_some_and(|above| files.contains(above))) {
@@ -414,10 +458,12 @@ fn reserved_on_windows(part: &str) -> bool {
             && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)))
 }
 
-/// A path's parts in lower case, so two entries that are one file on a system that ignores case
-/// are told apart from two files.
+/// A path's parts in lower case and in one Unicode form (NFC), so two entries that are one file on
+/// a system that ignores case or the form (`é` written as one character or as two) are told apart
+/// from two files.
 fn folded(path: &Path) -> Vec<String> {
-    path.iter().map(|p| p.to_string_lossy().to_lowercase()).collect()
+    use unicode_normalization::UnicodeNormalization;
+    path.iter().map(|p| p.to_string_lossy().nfc().collect::<String>().to_lowercase()).collect()
 }
 
 /// Writes one entry inside `root` (a folder this unpack made, so nothing in it is a link), copying
@@ -425,14 +471,27 @@ fn folded(path: &Path) -> Vec<String> {
 fn write_entry(shown: &str, root: &Path, relative: &Path, entry: &ArchiveEntry, data: &mut dyn Read) -> Result<()> {
     progress::check()?;
     let path = root.join(relative);
+    let writing = format!("writing {}", relative.display());
+    let failed = |e: std::io::Error| failed(shown, &writing, e);
     if entry.is_directory() {
-        fs::create_dir_all(&path)?;
+        fs::create_dir_all(&path).map_err(failed)?;
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(failed)?;
     }
-    let mut out = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let mut out = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(out) => out,
+        // The plan let no two entries name one file; a system that holds two names as one still
+        // can (another Unicode form it folds, say).
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(DataError::Format(format!(
+                "{shown}: the entry \"{}\" names the same file as another entry on this system, so it can't be unpacked",
+                entry.name().escape_debug()
+            )));
+        }
+        Err(e) => return Err(failed(e)),
+    };
     let mut buf = vec![0u8; 64 << 10];
     loop {
         let n = match data.read(&mut buf) {
@@ -442,10 +501,10 @@ fn write_entry(shown: &str, root: &Path, relative: &Path, entry: &ArchiveEntry, 
             // The decoder's own failures (a damaged block, a checksum) come back as I/O errors.
             Err(e) => return Err(DataError::Format(format!("{shown}: the package is damaged: {e}"))),
         };
-        out.write_all(buf.get(..n).unwrap_or_default())?;
+        out.write_all(buf.get(..n).unwrap_or_default()).map_err(failed)?;
         progress::step(n)?;
     }
-    out.flush()?;
+    out.flush().map_err(failed)?;
     Ok(())
 }
 
@@ -458,7 +517,7 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
-    fn of(file: &mut File) -> Result<Self> {
+    fn of(file: &mut File) -> std::io::Result<Self> {
         let length = file.seek(SeekFrom::End(0))?;
         file.seek(SeekFrom::Start(0))?;
         let mut header = [0u8; 32];
@@ -474,6 +533,8 @@ struct Marker {
     fingerprint: Fingerprint,
     entries: usize,
     bytes: u64,
+    /// The package's description; a marker of version 1 has none.
+    info: Option<PackageInfo>,
 }
 
 impl Marker {
@@ -491,16 +552,24 @@ impl Marker {
             fingerprint: Fingerprint { length: v.get("length")?.as_u64()?, start_header: v.get("startHeader")?.as_str()?.to_string() },
             entries: usize::try_from(v.get("entries")?.as_u64()?).ok()?,
             bytes: v.get("bytes")?.as_u64()?,
+            info: v.get("info").and_then(|i| {
+                let field = |name: &str| i.get(name)?.as_str().map(str::to_string);
+                let kind = field("kind")?;
+                // Only a type this version opens; another is decoded and refused as usual.
+                let kind = KINDS.iter().find(|k| **k == kind)?.to_string();
+                Some(PackageInfo { name: field("name")?, kind, version: field("version")? })
+            }),
         })
     }
 
-    fn write(&self, folder: &Path) -> Result<()> {
+    fn write(&self, folder: &Path) -> std::io::Result<()> {
         let v = serde_json::json!({
             "version": MARKER_VERSION,
             "length": self.fingerprint.length,
             "startHeader": self.fingerprint.start_header,
             "entries": self.entries,
             "bytes": self.bytes,
+            "info": self.info.as_ref().map(|i| serde_json::json!({"name": i.name, "kind": i.kind, "version": i.version})),
         });
         let mut out = OpenOptions::new().write(true).create_new(true).open(folder.join(MARKER))?;
         out.write_all(v.to_string().as_bytes())?;
@@ -518,27 +587,69 @@ struct Staging {
 }
 
 impl Staging {
-    fn create(target: &Path) -> Result<Staging> {
-        let stem = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let pid = std::process::id();
-        for n in 0..1000u32 {
-            let path = target.with_file_name(format!(".{stem}.unpacking-{pid}-{n}"));
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Staging { path, done: false }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(DataError::Format(format!("{}: no free name for a folder to unpack to beside it", target.display())))
+    fn create(shown: &str, target: &Path) -> Result<Staging> {
+        Self::create_as(shown, target, std::process::id())
     }
 
-    /// Removes the hidden folders beside `target` that unpacks of it left when their process ended
-    /// without cleaning up (killed, or the computer lost power): those named for a process that is
-    /// no longer running. A folder that isn't plainly one (a link, a name that doesn't parse) is
-    /// left alone, as is one of a running process, which may still be unpacking.
-    fn remove_left_behind(target: &Path) {
-        let (Some(dir), Some(stem)) = (target.parent(), target.file_name()) else { return };
-        let prefix = format!(".{}.unpacking-", stem.to_string_lossy());
+    /// [`create`] for process `pid`, which the stamp names.
+    ///
+    /// [`create`]: Staging::create
+    fn create_as(shown: &str, target: &Path, pid: u32) -> Result<Staging> {
+        let making = |e| failed(shown, "making a folder beside it to unpack to", e);
+        let prefix = Self::prefix(target);
+        for n in 0..1000u32 {
+            let path = target.with_file_name(format!("{prefix}{pid}-{n}"));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    let staging = Staging { path, done: false };
+                    let stamp = serde_json::json!({
+                        "host": sysinfo::System::host_name().ok(),
+                        "pid": pid,
+                        "package": Self::stem(target),
+                    });
+                    let mut out = OpenOptions::new().write(true).create_new(true).open(staging.path.join(STAMP)).map_err(making)?;
+                    out.write_all(stamp.to_string().as_bytes()).map_err(making)?;
+                    return Ok(staging);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(making(e)),
+            }
+        }
+        Err(DataError::Format(format!("{shown}: no free name for a folder to unpack to beside it")))
+    }
+
+    /// The name of `target` (the folder unpacked to), which a stamp records.
+    fn stem(target: &Path) -> String {
+        target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// How the hidden folders unpacking to `target` are named, before the process and a count:
+    /// `.Name.unpacking-`, with a long name cut short and told apart by a hash of the whole.
+    fn prefix(target: &Path) -> String {
+        let stem = Self::stem(target);
+        if stem.len() <= MAX_STAGING_STEM {
+            return format!(".{stem}.unpacking-");
+        }
+        let mut cut = MAX_STAGING_STEM - 17;
+        while !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        // FNV-1a: the same on every computer and in every version, unlike the standard hasher.
+        let hash = stem.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        format!(".{}~{hash:016x}.unpacking-", stem.get(..cut).unwrap_or_default())
+    }
+
+    /// Removes the hidden folders beside `target` that unpacks of it on this computer left when
+    /// their process ended without cleaning up (killed, or the computer lost power). It removes
+    /// only a folder it can prove was left: its stamp names this computer and a process that is no
+    /// longer running, and it has gone `left_for` unchanged ([`LEFT_FOR`]). Any other is kept: one from another
+    /// computer (on a shared folder), one without a readable stamp, a link, a young one, and one
+    /// whose process this one can't see.
+    fn remove_left_behind(target: &Path, left_for: std::time::Duration) {
+        let Some(dir) = target.parent() else { return };
+        let Ok(host) = sysinfo::System::host_name() else { return };
+        let stem = Self::stem(target);
+        let prefix = Self::prefix(target);
         let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
         let Ok(listing) = fs::read_dir(dir) else { return };
         let own = std::process::id();
@@ -551,26 +662,62 @@ impl Staging {
             if pid == own || !item.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
+            let folder = item.path();
+            // A finished folder is never a stage, whatever its name (another package's, say).
+            if fs::symlink_metadata(folder.join(MARKER)).is_ok()
+                || !Self::stamped_by(&folder, &host, pid, &stem)
+                || !Self::unchanged_for(&folder, left_for)
+            {
+                continue;
+            }
             let system = system.get_or_insert_with(|| sysinfo::System::new().ok());
             let Some(system) = system.as_mut() else { return };
             let process = sysinfo::Pid::from_u32(pid);
             system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[process]), true, sysinfo::ProcessRefreshKind::nothing());
             if system.process(process).is_none() {
                 // `remove_dir_all` doesn't follow links. A failure leaves it for the next unpack.
-                let _ = fs::remove_dir_all(item.path());
+                let _ = fs::remove_dir_all(&folder);
             }
         }
     }
 
+    /// Whether `folder`'s stamp says this computer's process `pid` made it to unpack to `stem`.
+    fn stamped_by(folder: &Path, host: &str, pid: u32, stem: &str) -> bool {
+        let path = folder.join(STAMP);
+        let Ok(meta) = fs::symlink_metadata(&path) else { return false };
+        if !meta.is_file() || meta.len() > 4 << 10 {
+            return false;
+        }
+        let Some(stamp) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+            return false;
+        };
+        stamp.get("host").and_then(|h| h.as_str()) == Some(host)
+            && stamp.get("pid").and_then(|p| p.as_u64()) == Some(u64::from(pid))
+            && stamp.get("package").and_then(|p| p.as_str()) == Some(stem)
+    }
+
+    /// Whether `folder` and its stamp have gone `age` unchanged (a clock that can't say keeps it).
+    fn unchanged_for(folder: &Path, age: std::time::Duration) -> bool {
+        [folder.to_path_buf(), folder.join(STAMP)].iter().all(|p| {
+            fs::symlink_metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|elapsed| elapsed >= age)
+        })
+    }
+
     /// Moves the finished unpack to `target`.
-    fn finish(mut self, target: &Path) -> Result<()> {
+    ///
+    /// The standard library has no rename that refuses to replace, so another program that makes
+    /// an empty folder at `target` between the look just before the rename and the rename itself
+    /// has it replaced (a folder with anything in it is never replaced: the rename fails).
+    fn finish(mut self, shown: &str, target: &Path) -> Result<()> {
+        let finishing = |e| failed(shown, "finishing the unpacked folder", e);
+        fs::remove_file(self.path.join(STAMP)).map_err(finishing)?;
         if fs::symlink_metadata(target).is_ok() {
             return Err(DataError::Format(format!(
-                "{}: the folder appeared while the package was unpacked; open the package again",
+                "{shown}: the folder {} appeared while the package was unpacked; open the package again",
                 target.display()
             )));
         }
-        fs::rename(&self.path, target)?;
+        fs::rename(&self.path, target).map_err(finishing)?;
         self.done = true;
         Ok(())
     }
@@ -619,6 +766,12 @@ pub fn read_pkinfo(shown: &str, bytes: &[u8]) -> Result<PackageInfo> {
     Ok(PackageInfo { name, kind: kind.to_string(), version })
 }
 
+/// A failure of the computer (a disk, a permission) while `doing` something with the package,
+/// naming it; still an I/O error of its kind, so its advice is given.
+fn failed(shown: &str, doing: &str, e: std::io::Error) -> DataError {
+    DataError::Io(std::io::Error::new(e.kind(), format!("{shown}: {doing} failed: {e}")))
+}
+
 fn not_a_package(shown: &str) -> DataError {
     DataError::Format(format!("{shown}: not an ArcGIS package (a 7z archive), or a damaged one"))
 }
@@ -629,7 +782,7 @@ fn damaged(shown: &str, e: sevenz_rust2::Error) -> DataError {
     use sevenz_rust2::Error as E;
     match e {
         E::Io(e, _) | E::FileOpen(e, _) if e.kind() != std::io::ErrorKind::UnexpectedEof && e.kind() != std::io::ErrorKind::InvalidData => {
-            DataError::Io(e)
+            failed(shown, "reading the package", e)
         }
         E::BadSignature(_) => not_a_package(shown),
         E::PasswordRequired | E::MaybeBadPassword(_) => {
