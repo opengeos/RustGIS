@@ -904,25 +904,29 @@ mod tests {
     #[test]
     fn a_hatch_charges_its_lines_to_the_drawing() {
         let font = crate::text::label_font().unwrap();
+        let run = |hatch: Option<GlyphHatch>| GlyphRun {
+            font,
+            size: 60.0,
+            color: Color::BLACK,
+            transform: Transform::from_translate(4.0, 56.0),
+            glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+            halo: None,
+            decorative: false,
+            outline: None,
+            hatch,
+        };
         let cost = |hatch: Option<GlyphHatch>| {
             let mut d = Drawing::new(100.0, 100.0);
-            d.glyphs(GlyphRun {
-                font,
-                size: 60.0,
-                color: Color::BLACK,
-                transform: Transform::from_translate(4.0, 56.0),
-                glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
-                halo: None,
-                decorative: false,
-                outline: None,
-                hatch,
-            });
+            d.glyphs(run(hatch));
             d.cost()
         };
         let upright = GlyphHatch { angle: std::f32::consts::FRAC_PI_2, spacing: 0.5, width: 0.1, slant: 0.0 };
         let (plain, hatched) = (cost(None), cost(Some(upright)));
-        // About a hundred lines across a 60-pixel H, half a pixel apart.
-        assert!(hatched > plain + 80 * HATCH_LINE_COST, "{plain} {hatched}");
+        // Some sixty lines across a 60-pixel H, half a pixel apart: as many as the label font's H
+        // is wide: the system's interface face, which differs by platform.
+        let lines = run(None).outline().and_then(|p| GlyphRun::hatch_count(&p, upright)).unwrap();
+        assert!(lines > 50, "{lines}");
+        assert!(hatched >= plain + lines * HATCH_LINE_COST, "{plain} {hatched} {lines}");
         // Past the cap it is filled, and charged as filled letters are.
         assert!(cost(Some(GlyphHatch { spacing: 1e-4, ..upright })) < hatched);
         crate::approximations::take();
