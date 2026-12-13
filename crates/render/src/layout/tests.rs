@@ -11744,3 +11744,23 @@ fn a_line_running_behind_the_globe_is_shown_up_to_the_horizon() {
     let shown = rows_in_frame(&globe, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
     assert_eq!(shown, [true, false]);
 }
+
+/// A vertex behind a tilted camera has no place on the screen: the frame's outline is taken to
+/// the ground instead.
+#[test]
+fn a_tilted_frame_takes_a_line_running_behind_its_camera_where_it_lies() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let camera = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 60.0);
+    // Mercator places, `x` and `y` points of the ground at the centre from it.
+    let res = (camera.to_map(201.0, 200.0, 400.0, 400.0).x - camera.center.x).abs();
+    let at = |x: f64, y: f64| map.to_lonlat(Coord::new(camera.center.x + x * res, camera.center.y + y * res)).unwrap();
+    let mut ds = Dataset::new("g", GeometryType::Polyline, vec![]);
+    // One passing behind the frame, and one running from its middle to far behind the camera.
+    for [from, to] in [[at(-900.0, 250.0), at(1200.0, -1200.0)], [at(0.0, 0.0), at(0.0, -5000.0)]] {
+        ds.push(Some(Geometry::Line(vec![vec![from, to]])), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&map, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, [false, true]);
+}

@@ -450,6 +450,7 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
 /// a text; nothing of another element. With a definition query on the table's layer, the count
 /// reads it over every feature, once, on the command's thread and without a look at Cancel, as
 /// drawing the table does on every draw of the page.
+///
 /// Of a table listing only what its frame shows it says no rows: finding them projects the layer,
 /// which an export and a report do as they draw the page.
 pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {

@@ -180,6 +180,12 @@ pub(super) fn rows_in_frame(
         .to_lonlat(camera.center)
         .filter(|_| ring_contains(&outline, Coord::new(w / 2.0, h / 2.0)))
         .and_then(|c| rustgis_data::raster::Crs::LonLat.to(ds.coord_crs()).ok()?.point(c));
+    // A flat map's features are met on its ground, the frame's outline taken there: a tilted view
+    // has no screen place for a vertex behind its camera.
+    let ground: Vec<Coord> = match &globe {
+        Some(_) => Vec::new(),
+        None => outline.iter().map(|p| camera.to_map(p.x, p.y, w, h)).collect(),
+    };
     // A stopped draw is thrown away and a cancelled export refuses its page. Both are asked of
     // this thread, so what they watch is handed to the others.
     let (flag, probe) = (crate::cancel::current(), rustgis_data::progress::current());
@@ -188,17 +194,11 @@ pub(super) fn rows_in_frame(
     let shows = |row: usize| {
         ds.features.geometry(row).is_some_and(|g| {
             let holds_middle = |p| matches!(g, Geometry::Polygon(polys) if polys.iter().any(|r| polygon_contains(r, p)));
-            middle.is_some_and(holds_middle) || {
-                let seen = match &globe {
-                    Some(globe) => on_globe(globe, &to_lonlat.geometry(g)),
-                    // A place behind a tilted view's camera is put far off, on its own side.
-                    None => held.geometry(g).0.map_coords(&|c| {
-                        let (x, y) = camera.to_screen(c, w, h);
-                        if c.is_finite() { Coord::new(x, y) } else { Coord::new(f64::NAN, f64::NAN) }
-                    }),
-                };
-                reaches(&seen, &outline)
-            }
+            middle.is_some_and(holds_middle)
+                || match &globe {
+                    Some(globe) => reaches(&on_globe(globe, &to_lonlat.geometry(g)), &outline),
+                    None => reaches(&held.geometry(g).0, &ground),
+                }
         })
     };
     let blocks: Vec<&[bool]> = rows.chunks(ROW_BLOCK).collect();
@@ -230,7 +230,7 @@ fn on_globe(globe: &rustgis_map::globe::Globe, g: &Geometry) -> Geometry {
     }
 }
 
-/// Whether `g` reaches into the ring `outline`, both in a frame's points. A vertex that is no
+/// Whether `g` reaches into the ring `outline`, both in a frame's points or both on its map. A vertex that is no
 /// number isn't drawn: a line breaks there and a ring closes over it.
 pub(super) fn reaches(g: &Geometry, outline: &[Coord]) -> bool {
     let inside = |p: &Coord| p.is_finite() && ring_contains(outline, *p);
