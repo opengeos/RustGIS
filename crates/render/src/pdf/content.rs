@@ -288,7 +288,7 @@ impl Writer<'_, '_> {
         if !clip && let Some(h) = run.drawn_hatch() {
             let path = run.outline();
             let real = self.fonts.is_real(run.font);
-            let lines = path.as_ref().and_then(|p| GlyphRun::hatch_lines(p, h, &run.reads()));
+            let lines = path.as_ref().and_then(|p| GlyphRun::hatch_lines(p, h));
             // In outlines, the clip is the letters' outlines where the page has them.
             let outlines_clip = if real { None } else { path.clone().and_then(|p| p.transform(run.transform)) };
             let letters = GlyphRun { outline: None, hatch: None, glyphs: run.glyphs.clone(), ..*run };

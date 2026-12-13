@@ -248,7 +248,7 @@ fn glyphs(out: &mut String, defs: &mut Defs, run: &GlyphRun) {
     // A hatch (#3459): its lines in the run's colour, clipped to the glyphs' outlines, under the
     // glyphs (unfilled, so their outline and label stay); not read, the glyphs being. One whose
     // lines can't be made is a fill, so the letters never vanish.
-    let hatch = run.drawn_hatch().and_then(|h| run.outline().and_then(|p| GlyphRun::hatch_lines(&p, h, &run.reads()).map(|l| (h, p, l))));
+    let hatch = run.drawn_hatch().and_then(|h| run.outline().and_then(|p| GlyphRun::hatch_lines(&p, h).map(|l| (h, p, l))));
     let filled = run.filled() || (run.drawn_hatch().is_some() && hatch.is_none());
     let fill = if filled { paint("fill", run.color) } else { r#" fill="none""#.to_string() };
     if let Some((h, path, lines)) = hatch {

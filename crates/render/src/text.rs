@@ -1496,7 +1496,7 @@ pub fn styled_outlined_at(
         // The lines level however the run leans, as a recording keeps them.
         let size = (pm.width(), pm.height());
         let lean = |h| crate::vector::GlyphHatch { slant: run.transform.kx, ..h };
-        match hatch.map(|h| crate::vector::hatch_pixels((&path, text), lean(h), &paint_of(color), run.transform, size)) {
+        match hatch.map(|h| crate::vector::hatch_pixels(&path, lean(h), &paint_of(color), run.transform, size)) {
             Some(Some((x, y, pic))) => pm.draw_pixmap(x, y, pic.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None),
             // Lines that can't be drawn: the letters filled, never left blank.
             Some(None) => pm.fill_path(&path, &paint_of(color), tiny_skia::FillRule::Winding, run.transform, None),
