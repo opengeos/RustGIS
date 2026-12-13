@@ -34,6 +34,28 @@ use crate::{CmdResult, Session};
 /// holds its layers until its command has run again.
 pub const MAX_SUMMARIES: usize = 4;
 
+/// The most the layers of the summaries plugin commands have left can hold together in the
+/// browser, read or landed, each counted at the most its command can make
+/// ([`most_output_bytes`](super::super::cube::most_output_bytes)): the browser can't tell how much
+/// memory there is, so this stands in for the room the desktop measures. 512 MB, in a page that
+/// can address 4 GB: two trends at their cap (about 254 MB each), or eight summaries (61 MB each).
+pub const BROWSER_SUMMARY_BYTES: u64 = 512 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`BROWSER_SUMMARY_BYTES`] and each command's most, set smaller.
+    pub(crate) static BROWSER_ROOM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The browser's room for summaries' layers, and the most `command`'s can hold.
+fn browser_room(command: &str) -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(room) = BROWSER_ROOM.with(std::cell::Cell::get) {
+        return room;
+    }
+    (BROWSER_SUMMARY_BYTES, super::super::cube::most_output_bytes(command))
+}
+
 /// The key a summary's request names its command by (`{"summary": "cube.reduce", "params": …}`),
 /// which no download's request has with no address.
 const SUMMARY: &str = "summary";
@@ -137,6 +159,11 @@ impl Reading {
     /// Its steps (at least one; a run with callbacks' known once its cube is built).
     fn total(&self) -> usize {
         self.planned.total.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Whether it is a run with callbacks that has started and not yet answered.
+    fn under_way_with_callbacks(&self) -> bool {
+        self.started.load(Ordering::Relaxed) && self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 }
 
@@ -288,6 +315,22 @@ impl Session {
                         "{MAX_SUMMARIES} data cube summaries are already being read for plugin commands; try again when they have come"
                     ));
                 }
+                // In the browser, which can't tell how much memory there is: those read or landed and
+                // this one, each at the most its command can make, within its room for them.
+                if self.cubes_with_callbacks {
+                    let (room, most) = browser_room(command);
+                    let held = self.url_waits.landed_summaries().map(browser_room).map(|(_, b)| b).sum::<u64>()
+                        + self.url_waits.summaries.iter().map(|r| browser_room(r.command).1).sum::<u64>()
+                        + self.call_summaries.iter().map(|l| browser_room(l.command).1).sum::<u64>();
+                    if held.saturating_add(most) > room {
+                        let mb = |b: u64| b.div_ceil(1 << 20);
+                        return Err(format!(
+                            "{command}: with the data cube summaries plugin commands have read or are reading, which are held until their commands run again, this one could hold up to about {} MB, more than the {} MB the web app keeps for them: run the plugin commands waiting for their summaries first (their layers are then added), or try again once the reads under way have come",
+                            mb(held.saturating_add(most)),
+                            mb(room)
+                        ));
+                    }
+                }
                 let work = start(self)?;
                 // What those still being read will hold, with this one: those made or landed are
                 // counted in what the app holds already.
@@ -421,12 +464,13 @@ impl super::fetch::UrlWaits {
 
     /// Starts the first summary run with callbacks waiting its turn, unless one is under way: they
     /// read and fold one after another, as the threads' summaries take [`TURN`] in turn, so their
-    /// requests never overlap. A cancelled summary keeps its turn until the read it has under way
-    /// answers, stalls out or fails; that late answer lands nothing (the summary lands as
-    /// cancelled), and the next starts once it has.
+    /// requests never overlap. A summary stopped, whatever stopped it (Cancel, or no command
+    /// waiting for it any more: its command given up, or run again with other parameters), keeps
+    /// its turn until the read it has under way answers, stalls out or fails ([`UrlWaits::draining`]
+    /// holds one no command waits for); that late answer lands nothing (a cancelled one lands as
+    /// cancelled, a forgotten one not at all), and the next starts once it has.
     pub(crate) fn start_next_summary(&self) {
-        let under_way = |r: &Reading| r.started.load(Ordering::Relaxed) && r.slot.lock().unwrap_or_else(|e| e.into_inner()).is_none();
-        if self.summaries.iter().any(under_way) {
+        if self.summaries.iter().chain(&self.draining).any(Reading::under_way_with_callbacks) {
             return;
         }
         let Some(r) = self.summaries.iter().find(|r| r.waiting.lock().unwrap_or_else(|e| e.into_inner()).is_some()) else {
@@ -457,8 +501,10 @@ impl super::fetch::UrlWaits {
         self.start_next_summary();
     }
 
-    /// Lands the summaries read by now.
+    /// Lands the summaries read by now; those no command waits for any more are let go once they
+    /// have answered, landing nothing.
     fn summaries_landed(&mut self) {
+        self.draining.retain(Reading::under_way_with_callbacks);
         for r in std::mem::take(&mut self.summaries) {
             let out = r.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             let Some(out) = out else {
@@ -495,6 +541,18 @@ impl super::fetch::UrlWaits {
         self.landed.iter().filter(|(.., added)| added.summary.is_some()).count()
     }
 
+    /// The commands of the summaries landed whose commands haven't run again.
+    fn landed_summaries(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.landed.iter().filter_map(|(_, asked, _, added)| {
+            added.summary.as_ref()?;
+            match asked.get(SUMMARY).and_then(Value::as_str) {
+                Some("cube.trend") => Some("cube.trend"),
+                Some(_) => Some("cube.reduce"),
+                None => None,
+            }
+        })
+    }
+
     /// Stops every summary being read: their project is gone (replaced, or closed).
     pub(crate) fn stop_every_summary(&self) {
         for r in &self.summaries {
@@ -516,14 +574,21 @@ impl super::fetch::UrlWaits {
     }
 
     /// Stops and forgets the summaries no command waits for any more (`wanted`).
+    /// One run with callbacks whose read is under way keeps its turn until it answers
+    /// ([`UrlWaits::start_next_summary`]), landing nothing.
     pub(super) fn stop_summaries(&mut self, wanted: impl Fn(u64) -> bool) {
+        let mut draining = Vec::new();
         self.summaries.retain(|r| {
             let keep = wanted(r.n);
             if !keep {
                 r.stop.cancel();
+                if r.under_way_with_callbacks() {
+                    draining.push(r.clone());
+                }
             }
             keep
         });
+        self.draining.extend(draining);
     }
 }
 
@@ -658,6 +723,48 @@ mod tests {
             |n: u64| waits.landed.iter().find(|(m, ..)| *m == n).map(|(_, _, answer, added)| (answer.clone(), added.summary.is_some()));
         assert_eq!(landed(4), Some((Err("cube.reduce was cancelled".to_string()), false)), "its late answer lands nothing");
         assert_eq!(*started.lock().unwrap(), vec![1, 2, 4, 5], "the next starts once it has landed");
+    }
+
+    /// A summary run with callbacks that no command waits for any more, stopped or given up while
+    /// its read is under way, keeps its turn until that read answers, so the next one's requests
+    /// never overlap its own; its late answer lands nothing (#4465). Both ways a summary is let go:
+    /// stopped as no command waits for it (`stop_summaries`), and given up as its command is run
+    /// again with other parameters (`give_up`).
+    #[test]
+    fn a_summary_let_go_keeps_its_turn_until_its_read_answers() {
+        type Answer = super::super::super::cube::Then<super::super::super::cube::Ran>;
+        for given_up in [false, true] {
+            let mut waits = super::super::fetch::UrlWaits::default();
+            let started: Arc<Mutex<Vec<u64>>> = Arc::default();
+            let answers: Arc<Mutex<Vec<Answer>>> = Arc::default();
+            let left = |n: u64| {
+                let (started, answers) = (started.clone(), answers.clone());
+                let work = Work::with_callbacks(move |_, _, _, done| {
+                    started.lock().unwrap().push(n);
+                    answers.lock().unwrap().push(done);
+                });
+                Left { n, command: "cube.reduce", work, still: None, capture: rustgis_data::diagnostics::Capture::current() }
+            };
+            for n in 1..=2 {
+                waits.wait(n, asked("cube.reduce", &json!({"n": n})));
+                waits.read_summary(left(n), "plugin:p/f");
+            }
+            assert_eq!(*started.lock().unwrap(), vec![1]);
+            if given_up {
+                waits.give_up(1, true);
+            } else {
+                waits.stop_summaries(|n| n != 1);
+            }
+            assert!(waits.summaries.iter().all(|r| r.n != 1), "let go: {given_up}");
+            waits.summaries_in();
+            assert_eq!(*started.lock().unwrap(), vec![1], "the one let go keeps its turn while its read is under way: {given_up}");
+            let late = answers.lock().unwrap().pop().unwrap();
+            late(Ok((Vec::new(), 2, Vec::new())));
+            waits.summaries_in();
+            assert_eq!(*started.lock().unwrap(), vec![1, 2], "the next starts once it has answered: {given_up}");
+            assert!(waits.landed.iter().all(|(m, ..)| *m != 1), "its late answer lands nothing: {given_up}");
+            assert!(waits.draining.is_empty());
+        }
     }
 
     /// A summary run on a thread counts at least one step, as the status bar shows it, whatever its

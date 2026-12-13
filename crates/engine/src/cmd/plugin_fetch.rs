@@ -896,6 +896,9 @@ pub(crate) struct UrlWaits {
     reading: Vec<(u64, String, Arc<Mutex<Option<Result<Vec<u8>, String>>>>)>,
     /// Data cubes' summaries being read off the frame ([`super::summary`]).
     pub(super) summaries: Vec<super::summary::Reading>,
+    /// Summaries run with callbacks no command waits for any more, whose read under way hasn't
+    /// answered yet: they keep their turn until it does, and land nothing.
+    pub(super) draining: Vec<super::summary::Reading>,
 }
 
 /// What adding a landed download added, to tell when its command runs again whether it is still
@@ -1144,7 +1147,7 @@ impl UrlWaits {
     /// Request `n`, no command waiting for it any more, is given up: forgotten, and remembered
     /// so a late landing is refused.
     /// `taken`: whether the front end took it (it may still land); one it didn't is just forgotten.
-    fn give_up(&mut self, n: u64, taken: bool) {
+    pub(super) fn give_up(&mut self, n: u64, taken: bool) {
         // A summary being read is stopped, and never lands: there is nothing to refuse later.
         let taken = taken && !self.summarising(n);
         self.stop_summaries(|m| m != n);

@@ -789,11 +789,15 @@ Several in one call are read one after another (in the web app too), and the com
 up to 4 wait at a time, read or landed, and asking for more fails. Their layers are made as the
 read ends and held in memory until the command has run again, which adds those same layers. On
 the desktop a read that would hold more than the memory there is room for is refused, saying to
-take a smaller area or a coarser cell size. The web app can't tell how much memory there is: there
-each read is held to its command's own limits instead: a summary's outputs to 8 million values
-and a trend's pairs of dates to 50 million, refused once its cube is found, before its slices are
-read (frequency's classes, met as they are read, once a piece of them is), saying to take a
-smaller area, a coarser cell size or fewer dates. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
+take a smaller area or a coarser cell size. The web app can't tell how much memory there is. There
+each read is held to its command's own limits: a summary's outputs to 8 million values and a
+trend's pairs of dates to 50 million, refused once its cube is found, before its slices are read;
+and a categorical summary's classes, met as each slice is placed, to 8 million cells × classes for
+frequency and 16 million for the others. Past one, the read fails, saying to take a smaller area,
+a coarser cell size or fewer dates. The summaries read or landed are also held together to 512 MB,
+each counted at the most its command can make (a trend's four outputs at its cap count for about
+254 MB, a summary's for 61 MB): a call that would take them past it is refused, saying to run the
+plugin commands waiting for their summaries first, which adds their layers and lets them go. A project opened meanwhile stops the reads of the one before. A cube of layers, bands or a Zarr store is read in the call, as before, and
 `rustgis-cli`, a script or a task waits for the read.
 
 While a command waits the window answers, so the user can work and the project can change. The

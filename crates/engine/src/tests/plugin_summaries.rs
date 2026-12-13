@@ -459,3 +459,43 @@ fn two_summaries_in_the_browser_run_one_after_the_other() {
     assert_eq!((s.undo.len(), s.map().layers.len()), (undo + 1, layers + 2));
     rustgis_plugins::unload(id);
 }
+
+/// In the browser, which can't tell how much memory there is, the summaries plugin commands have
+/// left, read or landed, are held to a room for them together (#4465): each counted at the most
+/// its command can make, the one past the room is refused, saying to run the commands waiting for
+/// theirs first, and those before it are kept and land. The desktop measures its room instead.
+#[test]
+fn the_browsers_summaries_are_held_to_its_room_for_them() {
+    let mut s = world();
+    s.set_cubes_with_callbacks(true);
+    fetch_mode(true, true);
+    let api = collection(3);
+    // Room for two summaries' most.
+    crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(Some((2_500, 1_000))));
+    let ids = ["eng-summary-room-a", "eng-summary-room-b", "eng-summary-room-c"];
+    for id in ids {
+        plugin(id, &["edit", "files", "network"]);
+    }
+    let p = |stat: &str| json!({"op": "cube.reduce", "params": reduce(&api, stat)});
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{}/f", ids[0]), &p("min")).unwrap()["pending"], true);
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{}/f", ids[1]), &p("max")).unwrap()["pending"], true);
+    let e = s.run_leaving_downloads(&format!("plugin:{}/f", ids[2]), &p("mean")).unwrap_err();
+    assert!(e.contains("more than the 1 MB the web app keeps for them") && e.contains("run the plugin commands waiting"), "{e}");
+    let kept: Vec<String> = s.plugin_summaries().into_iter().map(|u| u.command).collect();
+    assert_eq!(kept, vec![format!("plugin:{}/f", ids[0]), format!("plugin:{}/f", ids[1])], "those before it are kept");
+    // They land, their commands run again with their layers; then there is room again.
+    let mut ran = Vec::new();
+    while ran.len() < 2 {
+        let now = ran_again(&mut s);
+        assert!(!now.is_empty(), "{ran:?}");
+        ran.extend(now);
+    }
+    assert!(ran.iter().all(|(_, r)| r.as_ref().is_ok_and(|a| a["layers"].as_array().is_some_and(|l| l.len() == 1))), "{ran:?}");
+    assert_eq!(s.run_leaving_downloads(&format!("plugin:{}/f", ids[2]), &p("mean")).unwrap()["pending"], true);
+    // Back to the defaults for the tests after it on this thread.
+    s.set_cubes_with_callbacks(false);
+    crate::cmd::plugins::summary::BROWSER_ROOM.with(|r| r.set(None));
+    for id in ids {
+        rustgis_plugins::unload(id);
+    }
+}

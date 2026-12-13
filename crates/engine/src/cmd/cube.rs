@@ -40,14 +40,18 @@ pub fn commands() -> Vec<C> {
 /// on 16 threads; more threads are taken only as the threads' scratch budget holds them), freed
 /// cell by cell; and its
 /// four outputs, four values a cell, made once the block is dropped.
-pub const MAX_VALUES: u64 = if cfg!(target_arch = "wasm32") { 16_000_000 } else { 64_000_000 };
+pub const MAX_VALUES: u64 = if cfg!(target_arch = "wasm32") { WEB_MAX_VALUES } else { 64_000_000 };
+/// [`MAX_VALUES`] in the browser.
+const WEB_MAX_VALUES: u64 = 16_000_000;
 /// The most pairs of dates a trend compares in all (cells × dates² ⁄ 2), which bounds the time
 /// Sen's slope takes: far fewer in the browser, which works them out on one thread. At the cap a
 /// run can take minutes on the desktop, which the app runs on threads with progress and Cancel;
 /// `cube.trend` called directly (a script, the assistant, an MCP client) takes
 /// [`MAX_WAITED_PAIRS`], but where only a shell waits on it (`rustgis-cli run`:
 /// [`Session::long_runs`](crate::Session::long_runs)) it takes this.
-pub const MAX_PAIRS: u64 = if cfg!(target_arch = "wasm32") { 50_000_000 } else { 20_000_000_000 };
+pub const MAX_PAIRS: u64 = if cfg!(target_arch = "wasm32") { WEB_MAX_PAIRS } else { 20_000_000_000 };
+/// [`MAX_PAIRS`] in the browser.
+const WEB_MAX_PAIRS: u64 = 50_000_000;
 /// The most pairs a trend worked out where it's called compares (`cube.trend` without `ran`: a
 /// script, the assistant, an MCP client), which waits for it with no Cancel: a tenth of the app's
 /// on the desktop. The browser works every trend out where it's called, within its own lower cap.
@@ -345,6 +349,19 @@ impl CubeAsked {
 /// What a run with callbacks made: its outputs, how many dates it read, and what building its
 /// cube had to say, a warning or not each.
 pub(crate) type Ran = (Vec<Raster>, usize, Vec<(String, bool)>);
+
+/// The most bytes a run of `command` with callbacks can make its layers hold in the browser,
+/// known before its cube is, at the browser's caps (whichever build asks, as tests take the
+/// browser's path natively): a summary's outputs within half its [`MAX_VALUES`] (its
+/// [`MAX_REDUCED`]), a trend's four within the cells its fewest dates' pairs (4 dates, 6 pairs a
+/// cell) allow under its [`MAX_PAIRS`].
+pub(crate) fn most_output_bytes(command: &str) -> u64 {
+    if command == "cube.trend" {
+        output_bytes((WEB_MAX_PAIRS / 6).saturating_mul(OUTPUTS as u64))
+    } else {
+        output_bytes(WEB_MAX_VALUES / 2)
+    }
+}
 
 /// A run with callbacks' plan, known once its cube is built: its steps, for a progress bar, and
 /// about the bytes its layers will hold (0 until then).
