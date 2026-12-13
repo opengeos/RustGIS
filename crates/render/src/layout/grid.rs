@@ -43,10 +43,10 @@ pub(super) fn graticule_lines(g: &Grid, ext: Extent, comma: bool, lines: &mut Ve
     // The lines across keep the same step unless a Y step is given.
     let step_y = own_y.map_or(step, |y| if across(y) > MAX_ACROSS_LINES as f64 { wider(y, ext.height()) } else { y });
     if step > asked {
-        crate::approximations::grid_step_widened(asked, step, MAX_UP_LINES);
+        crate::approximations::grid_step_widened(asked, step, MAX_UP_LINES, false);
     }
     if let Some(y) = own_y.filter(|y| step_y > *y) {
-        crate::approximations::grid_step_widened(y, step_y, MAX_ACROSS_LINES);
+        crate::approximations::grid_step_widened(y, step_y, MAX_ACROSS_LINES, true);
     }
     // Lines run a little past the frame so they cross its edges rather than end on them.
     let pad = span * 0.02;
@@ -131,12 +131,12 @@ pub(crate) fn measured_lines_saying(
     };
     // Said of a step asked for, not of one picked for the frame (`step` 0).
     if say && given > 0.0 && step > asked {
-        crate::approximations::measured_step_widened(asked, step, MAX_MEASURED_LINES as usize);
+        crate::approximations::measured_step_widened(asked, step, MAX_MEASURED_LINES as usize, false);
     }
     if let Some(y) = asked_y.filter(|y| say && *y > 0.0).map(|y| y.max(rustgis_map::layout::MIN_MEASURED_STEP))
         && step_y > y
     {
-        crate::approximations::measured_step_widened(y, step_y, MAX_MEASURED_LINES as usize);
+        crate::approximations::measured_step_widened(y, step_y, MAX_MEASURED_LINES as usize, true);
     }
     let pad = span * 0.02;
     let (x0, x1, y0, y1) = (ext.min_x - pad, ext.max_x + pad, ext.min_y - pad, ext.max_y + pad);

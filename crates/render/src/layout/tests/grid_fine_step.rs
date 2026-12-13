@@ -134,14 +134,34 @@ fn a_measured_step_too_fine_for_its_frame_is_said_as_widened() {
     draw(&Grid { step: 500.0, step_y: Some(1000.0), ..utm.clone() });
     assert!(crate::approximations::take().is_empty(), "steps that fit say nothing");
     // A step too fine is widened and said; so is a step across of its own.
-    for g in [Grid { step: 1.0, ..utm.clone() }, Grid { step: 500.0, step_y: Some(1.0), ..utm.clone() }] {
+    for (g, text) in [
+        (Grid { step: 1.0, ..utm.clone() }, "measured grid's step of 1 is too fine"),
+        (Grid { step: 500.0, step_y: Some(1.0), ..utm.clone() }, "measured grid's step across of 1 is too fine"),
+    ] {
         draw(&g);
         let said = crate::approximations::take();
         assert_eq!(said.len(), 1, "{g:?}: {said:?}");
         assert_eq!(said[0].loss, Some(LossCode::ChangedGridStep));
-        assert!(said[0].text.contains("measured grid's step of 1 is too fine"), "{}", said[0].text);
+        assert!(said[0].text.contains(text), "{}", said[0].text);
     }
+    // Both ways too fine at once: each is said.
+    draw(&Grid { step: 1.0, step_y: Some(2.0), ..utm.clone() });
+    let said = crate::approximations::take();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("step of 1 is too fine")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("step across of 2 is too fine")), "{said:?}");
     // The map view's grid picks its own step and says nothing.
     measured_lines_saying(&Grid { step: 1.0, ..utm }, &tr, &frame, false, &mut Vec::new(), false);
     assert!(crate::approximations::take().is_empty());
+}
+
+#[test]
+fn a_graticule_widened_both_ways_says_each() {
+    crate::approximations::take();
+    let ext = Extent { min_x: 0.0, min_y: 0.0, max_x: 100.0, max_y: 80.0 };
+    over(&Grid { step: 0.01, step_y: Some(0.02), ..Grid::default() }, ext);
+    let said = crate::approximations::take();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("step of 0.01°")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("step of 0.02°")), "{said:?}");
 }
