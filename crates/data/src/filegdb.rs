@@ -1523,4 +1523,4 @@ fn footprint(parts: &[Vec<P3>], kinds: &[u64], budget: &mut usize) -> (Option<Ge
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

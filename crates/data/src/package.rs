@@ -1,0 +1,516 @@
+//! ArcGIS packages (#4159): a project package (`.ppkx`), map package (`.mpkx`) or layer package
+//! (`.lpkx`), and ArcMap's `.mpk` and `.lpk`, are 7z archives holding `esriinfo/item.pkinfo` (the
+//! package's name, type and version) and a version folder (`p20/`, `v10x/`) with the project, map
+//! or layer and its data: file geodatabases, shapefiles, rasters, point clouds.
+//!
+//! A file geodatabase is a folder of many files, so [`unpack`] writes the package out to a folder
+//! beside it named after it (`Chile.ppkx` → `Chile/`), and the readers open what is inside. A
+//! second unpack of the same package finds the folder it made ([`MARKER`]) and reuses it.
+//!
+//! The archive is hostile input. Before anything is written, every entry's name is checked to
+//! stay inside the folder (no `..`, no absolute or drive paths, no links or other special files,
+//! no two entries on one path), and the entry count and the unpacked size the archive declares
+//! are checked against [`Limits`]; the decoder never hands out more than an entry declares. The
+//! decoders' memory (the header and each dictionary) is limited with [`memory::planned`]. Entries
+//! are streamed to their files; the archive isn't held in memory.
+//!
+//! The unpack is written to a hidden folder beside the package first and renamed into place only
+//! once complete, with its marker. A failed or cancelled unpack (Cancel is looked at between
+//! pieces of 64 KiB, with the bytes counted for the progress) removes that folder, so nothing is
+//! left that a later unpack would take for a finished one.
+//!
+//! Native only: the browser has no folder to unpack to (it can follow later, reading the archive's
+//! entries in memory). The 7z reading is `sevenz-rust2` (Apache-2.0), decoding only.
+
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+
+use sevenz_rust2::{ArchiveEntry, ArchiveReader, EntryDecision, Password};
+
+use crate::{DataError, Result, memory, progress};
+
+/// The file an unpacked folder holds to say which package it was unpacked from (see
+/// [`Fingerprint`]). No entry of a package may have this name.
+pub const MARKER: &str = ".rustgis-package.json";
+
+/// The marker's version. A marker of a later version is read for the fields this one knows; the
+/// folder is reused when they match and otherwise left as it is.
+const MARKER_VERSION: u64 = 1;
+
+/// The entry holding the package's description.
+const PKINFO: &str = "esriinfo/item.pkinfo";
+
+/// The largest `item.pkinfo` read (it is a few hundred bytes).
+const MAX_PKINFO: u64 = 1 << 20;
+
+/// The package types [`unpack`] opens, as `item.pkinfo` names them.
+pub const KINDS: [&str; 3] = ["Project Package", "Map Package", "Layer Package"];
+
+/// What may be unpacked from one package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The most entries (files and folders).
+    pub entries: usize,
+    /// The most bytes all files take together, unpacked.
+    pub bytes: u64,
+}
+
+impl Default for Limits {
+    /// 200,000 entries (a package of a hundred geodatabases has a few thousand) and 64 GiB: room
+    /// for a national dataset, refusing an archive that would fill the disk on a bogus header.
+    fn default() -> Self {
+        Limits { entries: 200_000, bytes: 64 << 30 }
+    }
+}
+
+/// What `item.pkinfo` says of the package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageInfo {
+    /// The package's name, for the group its layers go in.
+    pub name: String,
+    /// Its type: one of [`KINDS`].
+    pub kind: String,
+    /// The ArcGIS version that made it, as written (`2.6`, `3.1`, `10.8`).
+    pub version: String,
+}
+
+/// A package unpacked, or found unpacked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unpacked {
+    /// The folder holding its contents, beside the package.
+    pub folder: PathBuf,
+    pub info: PackageInfo,
+    /// Whether the folder was there already, from an earlier unpack of the same package.
+    pub reused: bool,
+    /// Its files and folders.
+    pub entries: usize,
+    /// Its files' bytes.
+    pub bytes: u64,
+}
+
+/// The folder `package` unpacks to: beside it, named after it without its extension.
+pub fn folder_for(package: &Path) -> Result<PathBuf> {
+    let stem = package
+        .file_stem()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DataError::Format(format!("{}: a package needs a file name to name the folder it unpacks to", package.display())))?;
+    Ok(package.with_file_name(stem))
+}
+
+/// Unpacks the package at `package` to [`folder_for`] it within the default [`Limits`], or reuses
+/// the folder an earlier unpack of the same package made.
+pub fn unpack(package: &Path) -> Result<Unpacked> {
+    unpack_within(package, Limits::default())
+}
+
+/// [`unpack`] within `limits`.
+pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
+    let shown = package.file_name().map_or_else(|| package.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let damaged = |e: sevenz_rust2::Error| damaged(&shown, e);
+    let target = folder_for(package)?;
+    crate::open_guard::check(package)?;
+    let mut file = File::open(package)?;
+    let fingerprint = Fingerprint::of(&mut file).map_err(|e| match e {
+        DataError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => not_a_package(&shown),
+        e => e,
+    })?;
+    // The header and each decoder's dictionary within what the computer has room for.
+    // Decoding stays on this thread: with a memory limit set, sevenz-rust2 0.28 always builds the
+    // single-threaded LZMA2 reader, never its multi-threaded one (which starts threads with
+    // `std::thread::spawn`, past `threads` and the user's setting); `set_thread_count(1)` keeps it
+    // so if that choice changes. The crate exposes nothing to assert on, so no test pins it: check
+    // `ArchiveReader`'s decoder choice again when updating the crate.
+    let memory_kb = memory::planned(256 << 20, usize::try_from(4_u64 << 30).unwrap_or(usize::MAX), 1) / 1024;
+    let mut reader = ArchiveReader::new_with_memory_limit(file, Password::empty(), memory_kb).map_err(damaged)?;
+    reader.set_thread_count(1);
+    let plan = plan(&shown, reader.archive().files.as_slice(), limits)?;
+    let pkinfo = reader.read_file(&plan.pkinfo).map_err(damaged)?;
+    let info = read_pkinfo(&shown, &pkinfo)?;
+
+    if fs::symlink_metadata(&target).is_ok() {
+        return match Marker::read(&target) {
+            Some(marker) if marker.fingerprint == fingerprint => {
+                Ok(Unpacked { folder: target, info, reused: true, entries: marker.entries, bytes: marker.bytes })
+            }
+            Some(_) => Err(DataError::Format(format!(
+                "{shown}: the folder {} beside it was unpacked from a different package of that name; \
+                 move or rename the folder to unpack this one",
+                target.display()
+            ))),
+            None => Err(DataError::Format(format!(
+                "{shown}: a folder or file named {} is already beside it, so the package can't be unpacked \
+                 there; move or rename it",
+                target.display()
+            ))),
+        };
+    }
+
+    let staging = Staging::create(&target)?;
+    progress::begin(usize::try_from(plan.bytes).unwrap_or(usize::MAX));
+    let mut stopped: Option<DataError> = None;
+    let mut written = 0usize;
+    let result = reader.for_each_entries_with_decision(|entry, data| {
+        written += 1;
+        // Every name was checked by the plan; a folder entry naming the folder itself (`.`) has
+        // nothing to write.
+        let relative = match relative_path(entry.name()) {
+            Ok(Some(relative)) => relative,
+            Ok(None) if entry.is_directory() => return Ok(EntryDecision::Continue),
+            _ => {
+                stopped = Some(DataError::Format(format!("{shown}: the archive lists its entries inconsistently")));
+                return Ok(EntryDecision::Stop);
+            }
+        };
+        match write_entry(&shown, &staging.path, &relative, entry, data) {
+            Ok(()) => Ok(EntryDecision::Continue),
+            Err(e) => {
+                stopped = Some(e);
+                Ok(EntryDecision::Stop)
+            }
+        }
+    });
+    if let Some(e) = stopped {
+        return Err(e);
+    }
+    result.map_err(damaged)?;
+    if written != plan.entries {
+        return Err(DataError::Format(format!("{shown}: the archive lists its entries inconsistently")));
+    }
+    progress::check()?;
+    let marker = Marker { fingerprint, entries: plan.entries, bytes: plan.bytes };
+    marker.write(&staging.path)?;
+    staging.finish(&target)?;
+    Ok(Unpacked { folder: target, info, reused: false, entries: marker.entries, bytes: marker.bytes })
+}
+
+/// A package's entries, checked before anything is written.
+struct Plan {
+    /// How many there are.
+    entries: usize,
+    /// The name `item.pkinfo` has in the archive.
+    pkinfo: String,
+    /// The files' bytes together.
+    bytes: u64,
+}
+
+/// Checks every entry of the archive: its count, the bytes they declare, and that each one is an
+/// ordinary file or folder whose name stays inside the folder, on a path of its own.
+fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
+    if entries.len() > limits.entries {
+        return Err(DataError::Format(format!(
+            "{shown}: the package holds {} entries; at most {} can be unpacked",
+            entries.len(),
+            limits.entries
+        )));
+    }
+    let bytes = entries.iter().try_fold(0u64, |sum, e| sum.checked_add(e.size())).unwrap_or(u64::MAX);
+    if bytes > limits.bytes {
+        return Err(DataError::Format(format!(
+            "{shown}: the package unpacks to {} bytes; at most {} can be unpacked",
+            bytes, limits.bytes
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut pkinfo = None;
+    for entry in entries {
+        let name = entry.name();
+        let refused =
+            |why: &str| DataError::Format(format!("{shown}: the entry \"{}\" {why}, so nothing was unpacked", name.escape_debug()));
+        if entry.is_anti_item() {
+            return Err(refused("is a deletion marker, which a package doesn't hold"));
+        }
+        if is_link_or_special(entry) {
+            return Err(refused("is a link or a special file"));
+        }
+        let Some(relative) = relative_path(name).map_err(refused)? else {
+            if entry.is_directory() {
+                continue;
+            }
+            return Err(refused("has no name"));
+        };
+        let key = folded(&relative);
+        if key.first().is_some_and(|first| first == &MARKER.to_lowercase()) && key.len() == 1 {
+            return Err(refused("has the name RustGIS keeps for itself"));
+        }
+        if !seen.insert(key.clone()) && !entry.is_directory() {
+            return Err(refused("names the same file as another entry"));
+        }
+        if !entry.is_directory() && key.join("/") == PKINFO {
+            if entry.size() > MAX_PKINFO {
+                return Err(refused("is too large for a package description"));
+            }
+            pkinfo = Some(name.to_string());
+        }
+    }
+    let pkinfo = pkinfo.ok_or_else(|| {
+        DataError::Format(format!(
+            "{shown}: not an ArcGIS package: the archive has no {PKINFO}, which a project, map or layer package holds"
+        ))
+    })?;
+    Ok(Plan { entries: entries.len(), pkinfo, bytes })
+}
+
+/// Whether an entry is a link (a Unix symbolic link, a Windows reparse point) or a device, pipe or
+/// socket, by the attributes 7-Zip stores: the Windows ones, and in the high 16 bits (flagged by
+/// 0x8000) the Unix mode.
+fn is_link_or_special(entry: &ArchiveEntry) -> bool {
+    if !entry.has_windows_attributes {
+        return false;
+    }
+    let attributes = entry.windows_attributes();
+    const REPARSE_POINT: u32 = 0x400;
+    const DEVICE: u32 = 0x40;
+    if attributes & (REPARSE_POINT | DEVICE) != 0 {
+        return true;
+    }
+    if attributes & 0x8000 != 0 {
+        let kind = (attributes >> 16) & 0o170_000;
+        return kind != 0 && kind != 0o100_000 && kind != 0o040_000;
+    }
+    false
+}
+
+/// An entry's name as a path inside the folder: `None` for a name of no parts (`""`, `.`), and
+/// why not for one that would leave the folder or can't be a file name on every system. `/` and
+/// `\` both separate parts, on every system.
+fn relative_path(name: &str) -> std::result::Result<Option<PathBuf>, &'static str> {
+    if name.starts_with(['/', '\\']) {
+        return Err("is an absolute path");
+    }
+    let mut path = PathBuf::new();
+    for part in name.split(['/', '\\']) {
+        match part {
+            "" | "." => continue,
+            ".." => return Err("leads out of the folder (\"..\")"),
+            _ => {}
+        }
+        if part.contains(':') {
+            return Err("names a drive or a stream (\":\")");
+        }
+        if part.chars().any(|c| c.is_control()) {
+            return Err("holds a control character");
+        }
+        if part.ends_with(['.', ' ']) || reserved_on_windows(part) {
+            return Err("can't be a file name on Windows");
+        }
+        path.push(part);
+        // `push` of a plain part never makes a root or a parent; say so rather than trust it.
+        if !matches!(path.components().next_back(), Some(Component::Normal(_))) {
+            return Err("leads out of the folder");
+        }
+    }
+    if path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+/// Whether `part` is a device name Windows keeps (`CON`, `aux.txt`, `COM1`…), in any case.
+fn reserved_on_windows(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)))
+}
+
+/// A path's parts in lower case, so two entries that are one file on a system that ignores case
+/// are told apart from two files.
+fn folded(path: &Path) -> Vec<String> {
+    path.iter().map(|p| p.to_string_lossy().to_lowercase()).collect()
+}
+
+/// Writes one entry inside `root` (a folder this unpack made, so nothing in it is a link), copying
+/// its data in pieces and counting them for the progress.
+fn write_entry(shown: &str, root: &Path, relative: &Path, entry: &ArchiveEntry, data: &mut dyn Read) -> Result<()> {
+    progress::check()?;
+    let path = root.join(relative);
+    if entry.is_directory() {
+        fs::create_dir_all(&path)?;
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = match data.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // The decoder's own failures (a damaged block, a checksum) come back as I/O errors.
+            Err(e) => return Err(DataError::Format(format!("{shown}: the package is damaged: {e}"))),
+        };
+        out.write_all(buf.get(..n).unwrap_or_default())?;
+        progress::step(n)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// What tells one package from another: its length, and its 7z start header, which holds the
+/// offset, length and checksum of the header listing every entry with its size and checksum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    length: u64,
+    start_header: String,
+}
+
+impl Fingerprint {
+    fn of(file: &mut File) -> Result<Self> {
+        let length = file.seek(SeekFrom::End(0))?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut header = [0u8; 32];
+        file.read_exact(&mut header)?;
+        file.seek(SeekFrom::Start(0))?;
+        let start_header = header.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Fingerprint { length, start_header })
+    }
+}
+
+/// The marker an unpacked folder holds ([`MARKER`]).
+struct Marker {
+    fingerprint: Fingerprint,
+    entries: usize,
+    bytes: u64,
+}
+
+impl Marker {
+    /// The marker in `folder`, if it holds one this version can read.
+    fn read(folder: &Path) -> Option<Marker> {
+        let path = folder.join(MARKER);
+        // A marker is a few hundred bytes; a link or a large file isn't one.
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 64 << 10 {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        v.get("version")?.as_u64().filter(|&n| n >= 1)?;
+        Some(Marker {
+            fingerprint: Fingerprint { length: v.get("length")?.as_u64()?, start_header: v.get("startHeader")?.as_str()?.to_string() },
+            entries: usize::try_from(v.get("entries")?.as_u64()?).ok()?,
+            bytes: v.get("bytes")?.as_u64()?,
+        })
+    }
+
+    fn write(&self, folder: &Path) -> Result<()> {
+        let v = serde_json::json!({
+            "version": MARKER_VERSION,
+            "length": self.fingerprint.length,
+            "startHeader": self.fingerprint.start_header,
+            "entries": self.entries,
+            "bytes": self.bytes,
+        });
+        let mut out = OpenOptions::new().write(true).create_new(true).open(folder.join(MARKER))?;
+        out.write_all(v.to_string().as_bytes())?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
+/// The hidden folder an unpack is written to, beside its target; removed unless [`finish`]ed.
+///
+/// [`finish`]: Staging::finish
+struct Staging {
+    path: PathBuf,
+    done: bool,
+}
+
+impl Staging {
+    fn create(target: &Path) -> Result<Staging> {
+        let stem = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let pid = std::process::id();
+        for n in 0..1000u32 {
+            let path = target.with_file_name(format!(".{stem}.unpacking-{pid}-{n}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Staging { path, done: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(DataError::Format(format!("{}: no free name for a folder to unpack to beside it", target.display())))
+    }
+
+    /// Moves the finished unpack to `target`.
+    fn finish(mut self, target: &Path) -> Result<()> {
+        if fs::symlink_metadata(target).is_ok() {
+            return Err(DataError::Format(format!(
+                "{}: the folder appeared while the package was unpacked; open the package again",
+                target.display()
+            )));
+        }
+        fs::rename(&self.path, target)?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.done {
+            // Ours alone, made by this unpack; `remove_dir_all` doesn't follow links.
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Reads `item.pkinfo`: its root `pkinfo` with a `name`, a `type` of [`KINDS`] and a `version`.
+pub fn read_pkinfo(shown: &str, bytes: &[u8]) -> Result<PackageInfo> {
+    let unreadable = |why: &str| DataError::Format(format!("{shown}: its package description ({PKINFO}) {why}"));
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).map_err(|_| unreadable("isn't UTF-8 text"))?;
+    let doc = roxmltree::Document::parse(text).map_err(|e| unreadable(&format!("isn't XML: {e}")))?;
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("pkinfo") {
+        return Err(unreadable("isn't a package description"));
+    }
+    let field = |name: &str| {
+        root.children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    };
+    let name = field("name").ok_or_else(|| unreadable("has no name"))?;
+    let kind = field("type").ok_or_else(|| unreadable("has no type"))?;
+    let version = field("version").ok_or_else(|| unreadable("has no version"))?;
+    let Some(kind) = KINDS.iter().find(|k| k.eq_ignore_ascii_case(&kind)) else {
+        return Err(DataError::Format(format!(
+            "{shown}: a package of type \"{kind}\", which can't be opened; RustGIS opens project, map and layer packages"
+        )));
+    };
+    Ok(PackageInfo { name, kind: kind.to_string(), version })
+}
+
+fn not_a_package(shown: &str) -> DataError {
+    DataError::Format(format!("{shown}: not an ArcGIS package (a 7z archive), or a damaged one"))
+}
+
+/// The reader's error in words: a damaged or foreign archive, a package that needs a password or
+/// a method that can't be read, or more memory than there is room for.
+fn damaged(shown: &str, e: sevenz_rust2::Error) -> DataError {
+    use sevenz_rust2::Error as E;
+    match e {
+        E::Io(e, _) | E::FileOpen(e, _) if e.kind() != std::io::ErrorKind::UnexpectedEof && e.kind() != std::io::ErrorKind::InvalidData => {
+            DataError::Io(e)
+        }
+        E::BadSignature(_) => not_a_package(shown),
+        E::PasswordRequired | E::MaybeBadPassword(_) => {
+            DataError::Format(format!("{shown}: the package is protected by a password, which RustGIS can't open"))
+        }
+        E::UnsupportedCompressionMethod(m) => {
+            DataError::Format(format!("{shown}: the package is compressed with {m}, which RustGIS can't read"))
+        }
+        E::MaxMemLimited { actaul_kb, .. } => DataError::Format(format!(
+            "{shown}: unpacking the package needs {} MiB of memory, more than there is room for now",
+            actaul_kb.div_ceil(1024)
+        )),
+        e => DataError::Format(format!("{shown}: the package is damaged: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests;
