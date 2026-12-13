@@ -815,3 +815,28 @@ fn a_lost_sort_field_is_said_by_changes_exports_and_reports() {
     assert!(unsorted_said(&mut s, "layout.update", json!({"element": other, "sort": null})).is_empty());
     assert!(export(&mut s, "png").is_empty());
 }
+
+/// "In map frame only" lists what the table's frame shows, and nothing else (#3409).
+#[test]
+fn a_table_lists_only_what_its_map_frame_shows() {
+    let (mut s, id) = tabled();
+    let layer = s.map().layer_by_name("Countries").unwrap();
+    let all = layer.dataset.features.len();
+    let frame = table(&s, id)["frame"].as_u64().unwrap();
+    // Over western Europe at a scale that leaves most of the world outside the frame.
+    update(&mut s, frame, json!({"center": [2.0, 47.0], "scale": 20_000_000})).unwrap();
+    update(&mut s, id, json!({"rows": 1000, "inFrameOnly": true})).unwrap();
+    assert_eq!(table(&s, id)["in_frame_only"], json!(true));
+    let listed = |s: &Session| {
+        let cut = rustgis_render::layout::table_cut(&s.project.layouts[0], id as u32, &s.project.maps, 300.0).unwrap();
+        cut.rows.1
+    };
+    let seen = listed(&s);
+    assert!(seen > 0 && seen < all / 2, "{seen} of {all}");
+    update(&mut s, id, json!({"inFrameOnly": false})).unwrap();
+    assert!(table(&s, id).get("in_frame_only").is_none());
+    assert_eq!(listed(&s), all);
+    for (value, said) in [(json!("some"), "inFrameOnly must be"), (json!([]), "inFrameOnly must be")] {
+        refused(&mut s, "layout.update", json!({"element": id, "inFrameOnly": value}), said);
+    }
+}

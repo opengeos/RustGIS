@@ -11615,3 +11615,51 @@ fn a_clock_printed_in_utc_for_want_of_a_time_zone_is_said() {
     assert_eq!(utc.len(), 1, "{utc:?}");
     assert!(said(&framed, std::slice::from_mut(&mut map), false).is_empty());
 }
+
+/// What a frame shows of a layer: shapes reaching into its box, turned with the map, that its
+/// filters draw, whether or not the layer is on (#3409).
+#[test]
+fn a_frame_shows_the_features_reaching_into_its_box() {
+    use rustgis_data::{Dataset, Geometry};
+    let mut ds = Dataset::new("shapes", GeometryType::Polygon, vec![]);
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    let square = |d: f64| vec![at(-d, -d), at(d, -d), at(d, d), at(-d, d), at(-d, -d)];
+    for g in [
+        Some(Geometry::Point(at(0.0, 0.0))),
+        Some(Geometry::Point(at(60.0, 0.0))),
+        // Crosses the frame with no corner in it.
+        Some(Geometry::Line(vec![vec![at(-60.0, 0.0), at(60.0, 0.0)]])),
+        // Holds the whole frame.
+        Some(Geometry::Polygon(vec![vec![square(50.0)]])),
+        None,
+    ] {
+        ds.push(g, vec![]);
+    }
+    let mut layer = rustgis_map::Layer::new(1, ds);
+    let map = Map::new("m");
+    let camera = frame_camera(&map, at(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let shown = |layer: &rustgis_map::Layer, map: &Map, camera: &rustgis_map::Camera| {
+        rows_in_frame(map, layer, camera, (400.0, 400.0), &Env::default())
+    };
+    assert_eq!(shown(&layer, &map, &camera), [true, false, true, true, false]);
+    layer.visible = false;
+    assert_eq!(shown(&layer, &map, &camera), [true, false, true, true, false], "a layer turned off");
+    layer.definition_query = Some("1 = 0".into());
+    assert_eq!(shown(&layer, &map, &camera), [false; 5]);
+}
+
+/// A turned frame's box is turned too: a place in the north-up box around it, not in it, is out.
+#[test]
+fn a_turned_frame_shows_what_its_turned_box_holds() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let straight = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let turned = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 45.0, 0.0);
+    // Near the straight frame's corner: past the turned frame's side.
+    let corner = map.to_lonlat(straight.to_map(390.0, 10.0, 400.0, 400.0)).unwrap();
+    let mut ds = Dataset::new("p", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(corner)), vec![]);
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = |camera| rows_in_frame(&map, &layer, camera, (400.0, 400.0), &Env::default());
+    assert_eq!((shown(&straight), shown(&turned)), (vec![true], vec![false]));
+}

@@ -108,7 +108,8 @@ fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: 
     if !e.visible || !on_page(layout, e) {
         return None;
     }
-    let ElementKind::Table { frame, layer, rows, fields, text_size, header, sort, descending, selected_only, .. } = &e.kind else {
+    let ElementKind::Table { frame, layer, rows, fields, text_size, header, sort, descending, selected_only, in_frame_only, .. } = &e.kind
+    else {
         return None;
     };
     let k = page_geometry(layout, dpi).2;
@@ -118,7 +119,15 @@ fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: 
     let ds = &shown.dataset;
     // At least a pixel each way, as the page draws it.
     let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
-    let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
+    let in_frame = if *in_frame_only {
+        let f = layout.element(*frame)?;
+        let ElementKind::MapFrame { center, scale, bearing, pitch, .. } = &f.kind else { return None };
+        let camera = frame_camera(map, *center, *scale, *bearing, *pitch);
+        Some(rows_in_frame(map, shown, &camera, (f.w * PT_PER_MM, f.h * PT_PER_MM), &env))
+    } else {
+        None
+    };
+    let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only, shown: in_frame.as_deref() };
     let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
     let listable = table_listing(shown, listed, &env).count();
     let fit = table_fit(r, look, ds.fields.len(), listable, ppp);
@@ -137,6 +146,43 @@ fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: 
 fn named(t: &TableCut) -> String {
     let layout = t.layout.as_ref().map(|l| format!(" in \"{}\"", notice_cut(l))).unwrap_or_default();
     format!("\"{}\" ({}){layout}", notice_cut(&t.name), t.id)
+}
+
+/// The features of `layer` a frame `w` by `h` points looking at `map` through `camera` shows, a flag
+/// a row: those its filters draw at the frame's scale (`env`) whose shape reaches into the frame's
+/// box, whether or not the layer is turned on.
+pub(super) fn rows_in_frame(
+    map: &Map,
+    layer: &rustgis_map::Layer,
+    camera: &rustgis_map::Camera,
+    (w, h): (f64, f64),
+    env: &Env,
+) -> Vec<bool> {
+    let mut rows = layer.drawn_rows_with(map.ground_res_at(camera) / rustgis_geom::PIXEL_M, env);
+    let ds = &layer.dataset;
+    let Ok(to_lonlat) = ds.lonlat_conversion() else { return vec![false; rows.len()] };
+    let flat = map.flat();
+    let globe = map.projection.is_globe().then(|| rustgis_map::globe::Globe::new(camera, w, h));
+    let held = flat.held(ds.coord_crs());
+    let off = Coord::new(f64::NAN, f64::NAN);
+    let view = rustgis_geom::Extent::new(0.0, 0.0, w, h);
+    let place = |at: Option<(f64, f64)>| at.map_or(off, |(x, y)| Coord::new(x, y));
+    for (row, keep) in rows.iter_mut().enumerate() {
+        // A cancelled export refuses its page, so what is left unread doesn't matter.
+        if row % 4096 == 4095 && rustgis_data::progress::check().is_err() {
+            break;
+        }
+        *keep = *keep
+            && ds.features.geometry(row).is_some_and(|g| {
+                let seen = match (&globe, &held) {
+                    (Some(globe), _) => Some(to_lonlat.geometry(g).map_coords(&|c| place(globe.forward(c)))),
+                    (None, Ok(held)) => Some(held.geometry(g).0.map_coords(&|c| place(camera.try_to_screen(c, w, h)))),
+                    (None, Err(_)) => None,
+                };
+                seen.is_some_and(|g| g.intersects_extent(&view))
+            });
+    }
+    rows
 }
 
 /// The first ten of `tables`, each as `said` says it, and how many more.
