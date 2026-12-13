@@ -432,7 +432,8 @@ impl Features {
     /// output that keeps some of a layer's rows as they are (Export Features). When `rows` is in
     /// ascending order, each part whose rows are all listed is shared with these rows rather than
     /// copied; any other listed row is copied, as compactly as a reader holds it. A row past the
-    /// last is left out.
+    /// last is left out. It doesn't look at Cancel: one step, about a second for 130,000 rows of
+    /// 121 fields.
     pub fn subset(&self, rows: &[usize]) -> Features {
         if let Some(table) = self.table.subset(rows) {
             let n = table.len() as u64;
