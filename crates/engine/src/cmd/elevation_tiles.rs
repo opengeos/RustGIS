@@ -22,7 +22,7 @@ pub fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .raster("Elevation From Tiles", elevation_work)
             .params(
-                r#"{"bbox"?: [west, south, east, north] in degrees | "view" (default), "zoom"?: a whole number from 0 to 18 (default: the finest zoom the source has, 15 for the default one, that keeps the box to at most 256 tiles), "tiles"?: an elevation tile address with {z}, {x} and {y} (default: the Terrarium tiles of the source catalogue's Elevation group), "encoding"?: "terrarium"|"mapbox" (tiles; default terrarium), "crs"?: EPSG code or "EPSG:n" of the output (default: the WGS 84 UTM zone of the box's centre; Web Mercator cells are larger than the ground they cover, so slope and viewshed read too low there), "cellSize"?: a number in the output's units (default: about a tile cell's size on the ground at the box's centre), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band: heights in metres, with no value where a tile couldn't be read"#,
+                r#"{"bbox"?: [west, south, east, north] in degrees | "view" (default), "zoom"?: a whole number from 0 to 18 (default: the finest zoom the source has, 15 for the default one, that keeps the box to at most 240 tiles), "tiles"?: an elevation tile address with {z}, {x} and {y} (default: the Terrarium tiles of the source catalogue's Elevation group), "encoding"?: "terrarium"|"mapbox" (tiles; default terrarium), "crs"?: EPSG code or "EPSG:n" of the output (default: the WGS 84 UTM zone of the box's centre; Web Mercator cells are larger than the ground they cover, so slope and viewshed read too low there), "cellSize"?: a number in the output's units (default: about a tile cell's size on the ground at the box's centre), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band: heights in metres, with no value where a tile couldn't be read"#,
             ),
     ]
 }
@@ -62,8 +62,15 @@ mod desktop {
     use crate::render::rustgis_tiles::cache::{self, Payload, State, Want};
     use crate::render::rustgis_tiles::template::{self, TileId};
 
-    /// The most tiles one run reads. A tile's 256 × 256 cells make a 4,096 × 4,096 grid of 16 × 16.
-    const MAX_TILES: usize = 256;
+    /// The most tiles one run reads: 240 tiles of up to 516 cells a side (the largest Terrarium variant)
+    /// stay within [`MAX_CELLS`], as 256 of 512 would not.
+    const MAX_TILES: usize = 240;
+
+    /// The fewest and most cells a side a tile may have to be read as heights. A picture outside
+    /// them is not an elevation tile (the shared decoder accepts up to 4,096 a side), and one
+    /// is never kept: each tile's heights go into the mosaic as it arrives.
+    const SIDE_MIN: u32 = 16;
+    const SIDE_MAX: u32 = 1024;
 
     /// How long the tiles are waited for before the raster is made with what has come.
     const TILE_WAIT: web_time::Duration = web_time::Duration::from_secs(120);
@@ -122,6 +129,9 @@ mod desktop {
 
     /// The box, source, zoom and output grid the parameters give, or why they can't.
     fn plan(s: &Session, p: &Value) -> Result<Plan, String> {
+        if !(p.is_object() || p.is_null()) {
+            return Err("the parameters are an object, such as {\"bbox\": [west, south, east, north]}".into());
+        }
         let mut asked = p.clone();
         if asked.get("bbox").is_none_or(Value::is_null) {
             asked["bbox"] = json!("view");
@@ -290,6 +300,63 @@ mod desktop {
         mosaic.width / (plan.columns.1 - plan.columns.0 + 1).max(1)
     }
 
+    /// What became of one tile of the run.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tile {
+        /// Not read yet: asked for, on its way.
+        Waiting,
+        /// Its heights are in the mosaic.
+        Read,
+        /// The fetch failed (a server that errors or has none there).
+        Failed,
+        /// It came, but isn't a picture of heights: not square, or not 16 to 1,024 cells a side, or
+        /// another size than the first tile read.
+        NotHeights,
+    }
+
+    /// Puts the heights of tile `i` (of `columns` across) into the mosaic, made from the first
+    /// tile's size, and keeps nothing of the picture: a source answering with huge pictures can't
+    /// make a run hold them all.
+    fn place(
+        payload: &Payload,
+        i: usize,
+        (columns, rows): (usize, usize),
+        encoding: TerrainEncoding,
+        mosaic: &mut Option<(usize, Vec<f32>)>,
+    ) -> Result<Tile, String> {
+        let Payload::Image(pm) = payload else { return Ok(Tile::NotHeights) };
+        let (w, h) = (pm.width(), pm.height());
+        if w != h || !(SIDE_MIN..=SIDE_MAX).contains(&w) {
+            return Ok(Tile::NotHeights);
+        }
+        let side = w as usize;
+        if mosaic.is_none() {
+            let (width, height) = (columns.saturating_mul(side), rows.saturating_mul(side));
+            if (width as u64).saturating_mul(height as u64) > MAX_CELLS {
+                return Err(format!("{width} × {height} cells are more than a run joins: give a lower zoom or a smaller bbox"));
+            }
+            *mosaic = Some((side, vec![f32::NAN; width * height]));
+        }
+        let Some((mosaic_side, band)) = mosaic.as_mut() else { return Ok(Tile::NotHeights) };
+        if *mosaic_side != side {
+            return Ok(Tile::NotHeights);
+        }
+        let width = columns * side;
+        let (col, row) = (i % columns, i / columns);
+        for (k, px) in pm.pixels().iter().enumerate() {
+            let (tx, ty) = (k % side, k / side);
+            let c = px.demultiply();
+            // A pixel that isn't opaque has no height.
+            if c.alpha() < 255 {
+                continue;
+            }
+            if let Some(cell) = band.get_mut((row * side + ty) * width + col * side + tx) {
+                *cell = encoding.height(c.red(), c.green(), c.blue()) as f32;
+            }
+        }
+        Ok(Tile::Read)
+    }
+
     /// Reads the tiles, waiting for those on their way, and joins their heights into one raster in
     /// Web Mercator: NaN where a tile wasn't read. With the notices for tiles that couldn't be.
     fn read_tiles(plan: &Plan) -> Result<(Raster, Vec<Note>), String> {
@@ -297,20 +364,21 @@ mod desktop {
             .flat_map(|y| (plan.columns.0..=plan.columns.1).map(move |x| TileId { z: plan.zoom, x, y }))
             .collect();
         let urls: Vec<String> = ids.iter().map(|id| template::expand(&plan.tiles, *id, 256, false, &[])).collect();
+        let shape = ((plan.columns.1 - plan.columns.0 + 1) as usize, (plan.rows.1 - plan.rows.0 + 1) as usize);
         let start = web_time::Instant::now();
-        let mut got: Vec<Option<std::sync::Arc<Payload>>> = vec![None; ids.len()];
-        let mut failed = vec![false; ids.len()];
+        let mut state = vec![Tile::Waiting; ids.len()];
+        let mut mosaic: Option<(usize, Vec<f32>)> = None;
         loop {
             let seen = cache::generation();
             let mut pending = 0usize;
             for (i, url) in urls.iter().enumerate() {
-                if got[i].is_some() || failed[i] {
+                if state[i] != Tile::Waiting {
                     continue;
                 }
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 match cache::get_tile(url, Want::Image) {
-                    State::Ready(payload) => got[i] = Some(payload),
-                    State::Failed(_) => failed[i] = true,
+                    State::Ready(payload) => state[i] = place(&payload, i, shape, plan.encoding, &mut mosaic)?,
+                    State::Failed(_) => state[i] = Tile::Failed,
                     State::Pending => pending += 1,
                 }
             }
@@ -328,66 +396,32 @@ mod desktop {
                 }
             }
         }
-        // The pixels of one tile: the first read tile's size, which the others must have.
-        let size = got
-            .iter()
-            .flatten()
-            .find_map(|p| match &**p {
-                Payload::Image(pm) if pm.width() == pm.height() && pm.width() > 0 => Some(pm.width()),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                format!(
-                    "no elevation tile could be read ({} asked for at zoom {}): check the tiles address and the connection, and that the \
-                     source has tiles here",
-                    ids.len(),
-                    plan.zoom
-                )
-            })?;
-        let (columns, rows) = ((plan.columns.1 - plan.columns.0 + 1) as usize, (plan.rows.1 - plan.rows.0 + 1) as usize);
-        let side = size as usize;
-        let (width, height) = (columns.saturating_mul(side), rows.saturating_mul(side));
-        let cells = (width as u64).saturating_mul(height as u64);
-        if cells > MAX_CELLS {
-            return Err(format!("{width} × {height} cells are more than a run joins: give a lower zoom or a smaller bbox"));
-        }
-        let mut band = vec![f32::NAN; width * height];
-        let (mut read, mut missing, mut unreadable) = (0usize, 0usize, 0usize);
-        for (i, payload) in got.iter().enumerate() {
-            let (col, row) = (i % columns, i / columns);
-            let Some(payload) = payload else {
-                missing += 1;
-                continue;
+        let count = |what: Tile| state.iter().filter(|t| **t == what).count();
+        // Failed, or still on its way when the wait ran out.
+        let missing = count(Tile::Failed) + count(Tile::Waiting);
+        let not_heights = count(Tile::NotHeights);
+        let Some((side, band)) = mosaic else {
+            let odd = if not_heights > 0 {
+                format!("; {not_heights} came but were not square pictures of {SIDE_MIN} to {SIDE_MAX} cells a side")
+            } else {
+                String::new()
             };
-            let Payload::Image(pm) = &**payload else {
-                unreadable += 1;
-                continue;
-            };
-            if pm.width() != size || pm.height() != size {
-                unreadable += 1;
-                continue;
-            }
-            read += 1;
-            for (k, px) in pm.pixels().iter().enumerate() {
-                let (tx, ty) = (k % side, k / side);
-                let c = px.demultiply();
-                // A pixel that isn't opaque has no height.
-                if c.alpha() < 255 {
-                    continue;
-                }
-                let h = plan.encoding.height(c.red(), c.green(), c.blue());
-                if let Some(cell) = band.get_mut((row * side + ty) * width + col * side + tx) {
-                    *cell = h as f32;
-                }
-            }
-        }
+            return Err(format!(
+                "no elevation tile could be read ({} asked for at zoom {}{odd}): check the tiles address and the connection, and that the \
+                 source has tiles here",
+                ids.len(),
+                plan.zoom
+            ));
+        };
         let mut notes = Vec::new();
-        let lost = missing + unreadable;
+        let lost = missing + not_heights;
         if lost > 0 {
-            let why = match (missing, unreadable) {
+            let why = match (missing, not_heights) {
                 (m, 0) => format!("{m} could not be read or didn't arrive in time"),
-                (0, u) => format!("{u} were not heights (a picture of another size or a document)"),
-                (m, u) => format!("{m} could not be read or didn't arrive in time, {u} were not heights"),
+                (0, n) => format!(
+                    "{n} were not heights (not square pictures of {SIDE_MIN} to {SIDE_MAX} cells a side, or another size than the first)"
+                ),
+                (m, n) => format!("{m} could not be read or didn't arrive in time, {n} were not heights"),
             };
             notes.push(Note::loss(
                 LossCode::DroppedElevationTiles,
@@ -399,14 +433,14 @@ mod desktop {
                 ),
             ));
         }
-        let _ = read;
         let tile_m = 2.0 * HALF / f64::from(1u32 << plan.zoom.min(30));
         let transform = GeoTransform {
             origin_x: -HALF + f64::from(plan.columns.0) * tile_m,
             origin_y: HALF - f64::from(plan.rows.0) * tile_m,
-            pixel_width: tile_m / f64::from(size),
-            pixel_height: -(tile_m / f64::from(size)),
+            pixel_width: tile_m / side as f64,
+            pixel_height: -(tile_m / side as f64),
         };
+        let (width, height) = (shape.0 * side, shape.1 * side);
         let mosaic = Raster::new(
             plan.name.clone(),
             u32::try_from(width).map_err(|_| "the tiles are too wide")?,

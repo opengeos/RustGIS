@@ -14,6 +14,13 @@ fn tile_png(height: f64) -> Vec<u8> {
     pm.encode_png().unwrap()
 }
 
+/// A tile picture `side` cells across, all one colour (a size a source may answer with, or not).
+fn picture(side: u32) -> Vec<u8> {
+    let mut pm = tiny_skia::Pixmap::new(side, side).unwrap();
+    pm.fill(tiny_skia::Color::from_rgba8(131, 232, 0, 255));
+    pm.encode_png().unwrap()
+}
+
 /// A tile's column and row from its address.
 fn xy(url: &str) -> (u32, u32) {
     let mut parts = url.strip_prefix("https://dem.example/").unwrap().trim_end_matches(".png").split('/').skip(1);
@@ -140,4 +147,48 @@ fn bad_parameters_are_refused_with_a_way_out() {
     // Near the pole there is no UTM zone to default to: say to give a crs.
     let e = run(&mut s, json!({"bbox": [0.0, 84.5, 1.0, 85.0], "tiles": TILES, "zoom": 6}));
     assert!(e.contains("give a crs"), "{e}");
+}
+
+/// A source answering with pictures too large to be elevation tiles gives no raster, and the run
+/// keeps none of them: each is dropped as it is read, never joined.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pictures_of_the_wrong_size_are_not_heights() {
+    if isolate_process_test("tests::elevation_tiles::pictures_of_the_wrong_size_are_not_heights") {
+        return;
+    }
+    let big = picture(2048);
+    crate::render::rustgis_tiles::cache::set_fetcher(move |_, done| done(Ok(big.clone())));
+    let mut s = Session::new(Project::default());
+    let e = s.run("raster.elevationFromTiles", &params()).unwrap_err().to_string();
+    assert!(e.contains("no elevation tile could be read") && e.contains("not square pictures of 16 to 1024"), "{e}");
+    assert!(s.map().layer_by_name("dem").is_none());
+}
+
+/// One odd tile (the first in the box, a tiny picture) doesn't decide the size of the rest: it is
+/// the one counted as not heights, and the raster is made from the others.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn one_odd_tile_does_not_decide_the_size() {
+    if isolate_process_test("tests::elevation_tiles::one_odd_tile_does_not_decide_the_size") {
+        return;
+    }
+    let ((x0, _), (y0, _)) = range();
+    crate::render::rustgis_tiles::cache::set_fetcher(move |url, done| {
+        let (x, y) = xy(&url);
+        done(Ok(if (x, y) == (x0, y0) { picture(8) } else { tile_png(height(x, y)) }));
+    });
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("raster.elevationFromTiles", &params()).unwrap();
+    let r = s.map().layer_by_name("dem").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().clone();
+    assert!(r.bands[0].data.iter().any(|v| v.is_finite()), "the other tiles are kept");
+    let said: Vec<_> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedElevationTiles))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("1 of") && said[0].contains("were not heights"), "{}", said[0]);
 }
