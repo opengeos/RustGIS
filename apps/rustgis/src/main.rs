@@ -76,6 +76,11 @@ mod prefs {
     static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
     /// Repeated equivalent failures stay quiet; changed recovery details must reach the window.
     static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+    /// Settings another copy saved over this one's changes, waiting for a read of the file that
+    /// succeeds before the window reads them again.
+    static RELOAD_HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Those the file could be read for since: the window reads them again (`overtaken_prefs`).
+    static RELOAD_READY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     /// The waiting notices; a panic while one was added doesn't lose the others.
     fn notices() -> std::sync::MutexGuard<'static, Vec<Notice>> {
@@ -147,6 +152,21 @@ mod prefs {
         }
         if overtaken > 0 {
             notices().push(Notice::Overtaken(overtaken));
+        }
+        // The window reads the overtaken settings again only once the file can be read: read
+        // while it can't, they would become the defaults. Until then they wait, and the retry
+        // keeps going.
+        let mut held = RELOAD_HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.extend(rustgis_engine::prefs::take_overtaken());
+        if !held.is_empty() {
+            match rustgis_engine::prefs::read() {
+                Ok(_) => RELOAD_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&mut held),
+                Err(error) => {
+                    drop(held);
+                    saved(Err(error));
+                    return Some(rustgis_ui_egui::PrefsLeft::Failed);
+                }
+            }
         }
         left.map(|why| match why {
             rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,
@@ -224,7 +244,7 @@ mod prefs {
                 Err(error) => saved(Err(error)),
             })),
             retry_prefs: Some(Box::new(retry_saves)),
-            overtaken_prefs: Some(Box::new(rustgis_engine::prefs::take_overtaken)),
+            overtaken_prefs: Some(Box::new(|| std::mem::take(&mut *RELOAD_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())))),
             update_pref: Some(Box::new(|key: &str, value: &mut dyn FnMut(Option<&str>) -> Option<String>| {
                 use rustgis_engine::prefs::Updated;
                 use rustgis_ui_egui::PrefUpdate;

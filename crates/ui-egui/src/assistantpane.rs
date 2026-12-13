@@ -2572,6 +2572,27 @@ pub(crate) mod tests {
         assert!(prefs.lock().unwrap().contains(&("assistant_pause_custom".into(), "off".into())), "another choice is saved");
     }
 
+    /// A saved pause this version doesn't read is said once as the Assistant starts; one it reads
+    /// says nothing.
+    #[test]
+    fn an_unread_saved_pause_is_said() {
+        use std::sync::{Arc, Mutex};
+        let said = |pause: &str| {
+            let mut app = RustGisApp::with_sample();
+            let prefs = Arc::new(Mutex::new(vec![
+                (provider::PROVIDER_PREF.to_string(), "custom".to_string()),
+                ("assistant_pause_custom".to_string(), pause.to_string()),
+            ]));
+            let read = prefs.clone();
+            app.services.load_pref = Some(Box::new(move |k| read.lock().unwrap().iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())));
+            app.services.save_pref = Some(Box::new(|_, _| {}));
+            ensure_loaded(&mut app, &egui::Context::default());
+            app.session.notices.iter().filter(|n| n.text.contains("isn't one this version reads")).count()
+        };
+        assert_eq!(said("by-cost:5"), 1);
+        assert_eq!(said("20"), 0);
+    }
+
     /// A pause chosen in so many words stays chosen while the settings are drawn, even when it is
     /// the default's number: it doesn't turn back into the default.
     #[test]

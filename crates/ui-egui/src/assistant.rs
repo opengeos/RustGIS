@@ -547,6 +547,17 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
         .or_else(|| provider::first_keyed(Config::from_env).map(str::to_string))
         .unwrap_or_else(|| "anthropic".into());
     let mut cfg = load_config(app, &provider, ctx);
+    // A saved pause this version doesn't read (a newer one's) is said: the default is used,
+    // and the saved value stays until another is chosen (`save_config`).
+    if let Some(stored) = pref(app, &pause_pref(&provider)).filter(|v| !v.trim().is_empty() && !provider::Pause::understood(v)) {
+        app.session.notify(
+            crate::i18n::fmt(
+                "The saved pause for {provider}, {value}, isn't one this version reads: the default is used, and the saved value is kept until you choose another.",
+                &[("provider", &provider), ("value", &stored)],
+            ),
+            false,
+        );
+    }
     #[cfg(not(target_arch = "wasm32"))]
     migrate_keys(app, ctx);
     if let Ok(m) = std::env::var("RUSTGIS_ASSISTANT_MODEL")
