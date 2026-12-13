@@ -2238,12 +2238,12 @@ mod tests {
         let edits = crate::source::edits::Edits { updates: vec![(changed, read.versions[0].1)], ..Default::default() };
         let saved = table.save(&edits, &table.info().fields, std::iter::empty(), &read.revision, table.coord_crs());
         assert!(super_journal.exists(), "SQLite deleted the super-journal the planted journal names");
-        let error = saved.err().expect("the edits are refused").to_string();
+        let error = saved.expect_err("the edits are refused").to_string();
         assert!(error.contains("names a super-journal"), "{error}");
         let more = crate::io::GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some("more".into()) };
         let added = super::write_table_in(&points, &db, crate::raster::Crs::LonLat, &more);
         assert!(super_journal.exists(), "SQLite deleted the super-journal the planted journal names");
-        let error = added.err().expect("the table is refused").to_string();
+        let error = added.expect_err("the table is refused").to_string();
         assert!(error.contains("names a super-journal"), "{error}");
         assert!(journal.exists(), "the journal is left for the user");
         // Moved away, the file is as it was: one point, still numbered 1.
