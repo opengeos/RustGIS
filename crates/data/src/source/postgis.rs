@@ -197,6 +197,20 @@ impl Conn {
         self.plain.load(Ordering::Acquire)
     }
 
+    /// Asks the server to stop the statement `token`'s client is running, over a connection of
+    /// its own, encrypted as the connection is. A request that fails leaves the statement to run
+    /// to its end.
+    fn cancel(&self, token: &postgres::CancelToken) {
+        let _ = if self.is_plain() {
+            token.cancel_query(postgres::NoTls)
+        } else {
+            match rustls_config(&self.tls) {
+                Ok(c) => token.cancel_query(tokio_postgres_rustls::MakeRustlsConnect::new(c)),
+                Err(_) => return,
+            }
+        };
+    }
+
     /// Takes a new client's encryption into the connection's: an encrypted one makes the
     /// connection encrypted for good; an unencrypted one is refused once it is. One store, never
     /// back to unencrypted, so clients connecting at once can't undo it.
@@ -314,23 +328,31 @@ impl Conn {
     /// ran, running it again would hand on rows twice.
     ///
     /// The walk holds its client from the pool until it ends, as one long read does: on an
-    /// editable connection (a pool of one) another read or an edit waits for it. Its transaction is
-    /// idle between fetches while the visitor runs, so a server's `idle_in_transaction_session_timeout`
-    /// shorter than one chunk's work ends the walk with an error, and its snapshot holds back vacuum
-    /// of the rows it can see until it ends.
+    /// editable connection (a pool of one) another read or an edit waits for it. Its snapshot
+    /// holds back vacuum of the rows it can see until it ends. A client whose walk failed isn't
+    /// given back: a cancel request sent for it may still reach its next statement.
     fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut lease = self.lease()?;
         for attempt in 0..2 {
-            let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
-            let e = match client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
-                Ok(mut t) => {
-                    let r = f(&mut t)?;
-                    t.commit().map_err(|e| redacted(&self.config, err(e)))?;
-                    return Ok(r);
+            let ran = {
+                let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
+                match client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
+                    // A walk that failed is rolled back as `t` goes, before its client is let go.
+                    Ok(mut t) => Ok(f(&mut t).and_then(|r| t.commit().map(|()| r).map_err(|e| redacted(&self.config, err(e))))),
+                    Err(e) => Err(e),
+                }
+            };
+            let e = match ran {
+                Ok(r) => {
+                    if r.is_err() {
+                        lease.client = None;
+                    }
+                    return r;
                 }
                 Err(e) => e,
             };
-            if attempt == 1 || !client.is_closed() {
+            let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
+            if attempt == 1 || !closed {
                 return Err(redacted(&self.config, err(e)));
             }
             // The closed client isn't given back; the next is taken like any other.
@@ -2042,12 +2064,19 @@ impl FeatureSource for PostgisSource {
         false
     }
 
-    /// Every row a complete read gives (in `extent`, when given), in one statement and so one
-    /// snapshot, fetched [`FETCH_FIRST`] rows first and then as many as about half of `bytes`
-    /// holds, and handed on as chunks fill. A table without a key is numbered in that statement,
-    /// as a complete read numbers it. Checks Cancel before each fetch; a fetch is a step without
-    /// a check, which the statement timeout bounds. Counts the rows fetched.
+    /// Every row a complete read gives (in `extent`, when given), streamed in one statement and so
+    /// one snapshot, a row at a time, and handed on as chunks fill: it holds one row and one chunk.
+    /// A table without a key is numbered in that statement, as a complete read numbers it. Counts
+    /// the rows read.
+    ///
+    /// With a progress probe installed, the statement's timeout is lifted (for the walk's own
+    /// transaction, which runs only it), and a watcher on a thread of its own sends the server a
+    /// cancel request once Cancel is set or the walk fails, also while the walk waits for a row:
+    /// a server that stalls is then bounded by Cancel alone. Without one, as from a script,
+    /// nothing could cancel it, so the session's statement timeout ([`STATEMENT_TIMEOUT`]) bounds
+    /// the whole walk, which ends with an error past it.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        use postgres::fallible_iterator::FallibleIterator;
         let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
         let req = Request { extent, limit: usize::MAX, own: None };
         let native = extent.map(|e| self.lonlat_to_native(&e)).transpose()?;
@@ -2057,71 +2086,64 @@ impl FeatureSource for PostgisSource {
         let sql = format!("SELECT {} FROM {} WHERE {filter}", cols.join(", "), self.table.sql_from());
         let mut out = Batch { complete: true, ..Batch::default() };
         let pg = |e| redacted(&self.conn.config, err(e));
-        self.conn.walk(|t| {
-            let portal = t.bind(sql.as_str(), &params).map_err(pg)?;
-            let mut fetch = FETCH_FIRST;
-            loop {
-                crate::progress::check()?;
-                let rows = t.query_portal(&portal, fetch).map_err(pg)?;
-                let mut fetched = 0usize;
-                for r in &rows {
-                    fetched = fetched.saturating_add(raw_bytes(r));
-                    if let Some(feature) = self.kept(r, &req, &mut out) {
-                        chunks.push(feature)?;
-                    }
-                }
-                out.matched = out.matched.saturating_add(rows.len() as u64);
-                crate::progress::step(rows.len())?;
-                if rows.len() < usize::try_from(fetch).unwrap_or(0) {
-                    break;
-                }
-                fetch = next_fetch(bytes, fetched, rows.len());
+        let probe = crate::progress::current();
+        let cancelled = || probe.as_ref().is_some_and(|p| p.cancelled());
+        crate::progress::check()?;
+        let walked = self.conn.walk(|t| {
+            if probe.is_some() {
+                t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
             }
+            let token = t.cancel_token();
+            // Says the walk ended, and whether it failed.
+            let (ended, end) = std::sync::mpsc::channel::<bool>();
+            let read = std::thread::scope(|scope| {
+                let (token, cancelled) = (&token, &cancelled);
+                let watcher = std::thread::Builder::new()
+                    .name("rustgis-postgis-cancel".into())
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            match end.recv_timeout(std::time::Duration::from_millis(100)) {
+                                Ok(failed) => {
+                                    if failed {
+                                        self.conn.cancel(token);
+                                    }
+                                    return;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancelled() => return self.conn.cancel(token),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                            }
+                        }
+                    })
+                    .is_ok();
+                let read = (|| -> Result<()> {
+                    let mut rows = t.query_raw(sql.as_str(), params.iter().copied()).map_err(pg)?;
+                    while let Some(r) = rows.next().map_err(pg)? {
+                        out.matched += 1;
+                        if let Some(feature) = self.kept(&r, &req, &mut out) {
+                            chunks.push(feature)?;
+                        }
+                        crate::progress::step(1)?;
+                    }
+                    Ok(())
+                })();
+                // Without a watcher, the request is sent here, before the rest of the result
+                // would be read as the transaction rolls back.
+                if !watcher && read.is_err() {
+                    self.conn.cancel(token);
+                }
+                let _ = ended.send(read.is_err());
+                read
+            });
+            read?;
             chunks.flush()
-        })?;
-        Ok(out)
-    }
-}
-
-/// The rows a walk ([`PostgisSource::visit_chunks`]) fetches first, before it knows their size:
-/// one, as a row of a large boundary can run to megabytes.
-const FETCH_FIRST: i32 = 1;
-
-/// The most rows a walk fetches at once, however small they are.
-const FETCH_MOST: i32 = 16_384;
-
-/// The rows a walk fetches next: as many as about half of `bytes` holds, at the size the server
-/// sent the last fetch's `rows` in (`fetched` bytes), kept or not, the rows fetched being held
-/// beside the chunk being filled; [`FETCH_FIRST`] after a fetch of none. It is at most twice the
-/// last fetch's rows, so rows larger than those before are seen in a fetch at most twice as long
-/// before the next is sized from them. A fetch can't be bounded in bytes before it is read: the
-/// server sends whole rows.
-fn next_fetch(bytes: usize, fetched: usize, rows: usize) -> i32 {
-    if rows == 0 {
-        return FETCH_FIRST;
-    }
-    let each = (fetched / rows).max(1);
-    let most = i32::try_from(rows.saturating_mul(2)).unwrap_or(FETCH_MOST).min(FETCH_MOST);
-    i32::try_from((bytes / 2) / each).unwrap_or(FETCH_MOST).clamp(1, most)
-}
-
-/// The bytes the server sent a row's values in.
-fn raw_bytes(r: &postgres::Row) -> usize {
-    (0..r.len()).filter_map(|i| r.try_get::<_, Sent>(i).ok()).map(|s| s.0).sum()
-}
-
-/// The length of a value as the server sent it, whatever its type: none for a null.
-struct Sent(usize);
-
-impl<'a> postgres::types::FromSql<'a> for Sent {
-    fn from_sql(_: &postgres::types::Type, raw: &'a [u8]) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(Sent(raw.len()))
-    }
-    fn from_sql_null(_: &postgres::types::Type) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(Sent(0))
-    }
-    fn accepts(_: &postgres::types::Type) -> bool {
-        true
+        });
+        match walked {
+            // A statement the watcher stopped fails as the server's error: it was Cancel.
+            Err(_) if cancelled() => Err(DataError::Cancelled),
+            Err(e) => Err(e),
+            Ok(()) => Ok(out),
+        }
     }
 }
 
@@ -2331,27 +2353,10 @@ mod tests {
         assert!(format!("rustgis id{tag}").len() <= 63);
     }
 
-    /// A walk fetches what about half its budget holds, at the size the server sent the last
-    /// fetch's rows in, between one row and twice the last fetch's rows or [`FETCH_MOST`];
-    /// [`FETCH_FIRST`] after a fetch of none.
-    #[test]
-    fn a_walk_sizes_its_fetches_to_its_budget() {
-        assert_eq!(next_fetch(1 << 20, 0, 0), FETCH_FIRST);
-        assert_eq!(next_fetch(1 << 20, 256 * 1024, 256), 512);
-        assert_eq!(next_fetch(1 << 30, 256, 256), 512);
-        assert_eq!(next_fetch(1 << 30, 16_384, 16_384), FETCH_MOST);
-        // Small rows first grow the fetches by doubling, so larger rows after them are seen in
-        // a fetch at most twice as long: a first row of 100 bytes, then two rows.
-        assert_eq!(next_fetch(64 << 10, 100, 1), 2);
-        // Rows of large boundaries, 4 MB each, past half the budget: one at a time.
-        assert_eq!(next_fetch(1 << 20, 16 * (4 << 20), 16), 1);
-        // A fetch that kept none (every row outside the box) still sizes from its rows.
-        assert_eq!(next_fetch(64 << 20, 16 * (4 << 20), 16), 8);
-    }
-
     /// A walk of a table or a view without a key hands on every row a complete read gives, with
     /// the same ids, in chunks within its budget; by area, those in the area; and loads the
-    /// table whole.
+    /// table whole. Cancelled, it stops, also partway through a large result and while it waits
+    /// on the server before its first row, and the connection reads on.
     #[test]
     #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
     fn postgis_live_walks_a_table_in_chunks() {
@@ -2360,17 +2365,20 @@ mod tests {
         let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
         let name = format!("{SCRATCH}walk_{}", std::process::id());
         let setup = format!(
-            "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}; \
+            "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}, {name}_big; \
              CREATE TABLE {name} (id integer PRIMARY KEY, label text, geom geometry(Point, 4326)); \
              INSERT INTO {name} SELECT i, repeat('x', i % 50), ST_SetSRID(ST_MakePoint(i % 100, i / 100), 4326) \
              FROM generate_series(1, 5000) i; \
-             CREATE VIEW {name}_v AS SELECT label, geom FROM {name};"
+             CREATE VIEW {name}_v AS SELECT label, geom FROM {name}; \
+             CREATE TABLE {name}_big (id integer PRIMARY KEY, geom geometry(Point, 4326)); \
+             INSERT INTO {name}_big SELECT i, ST_SetSRID(ST_MakePoint(i % 360 - 180, (i / 360) % 180 - 90), 4326) \
+             FROM generate_series(1, 2000000) i;"
         );
         struct Dropped<'a>(&'a Conn, &'a str);
         impl Drop for Dropped<'_> {
             fn drop(&mut self) {
                 // A failed drop leaves a table behind, which the next run drops first.
-                let _ = self.0.with(|c| c.batch_execute(&format!("DROP VIEW IF EXISTS {0}_v; DROP TABLE IF EXISTS {0}", self.1)));
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP VIEW IF EXISTS {0}_v; DROP TABLE IF EXISTS {0}, {0}_big", self.1)));
             }
         }
         let _dropped = Dropped(&writer, &name);
@@ -2404,15 +2412,68 @@ mod tests {
             assert_eq!(below, 2499, "{relation}");
             let (ds, _) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(ds.features.len(), 5000, "{relation}");
-            // Cancelled at its second fetch, it stops, and the connection reads on.
-            let probe = Arc::new(crate::progress::tests::Counted { after_checks: Some(1), ..Default::default() });
+            // Cancelled partway, it stops, and the connection reads on.
             let cancelled = {
-                let _progress = crate::progress::install(Some(probe));
+                let _progress = crate::progress::install(Some(crate::progress::tests::Counted::cancelling_after(1000)));
                 src.visit_chunks(None, 64 * 1024, &mut |_| Ok(()))
             };
             assert!(matches!(cancelled, Err(DataError::Cancelled)), "{relation}: {cancelled:?}");
             assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000, "{relation}");
         }
+
+        // Cancelled early in a large result, the statement is stopped on the server rather than
+        // read to its end, so the cancelled walk ends long before a whole one would.
+        let big = find_table(&conn, &format!("{name}_big")).unwrap_or_else(|e| panic!("{e}"));
+        let big = PostgisSource::open(conn.clone(), big, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let started = std::time::Instant::now();
+        let mut rows = 0;
+        let whole = {
+            let _progress = crate::progress::install(Some(Arc::new(crate::progress::tests::Counted::default())));
+            big.visit_chunks(None, 1 << 20, &mut |chunk| {
+                rows += chunk.len();
+                Ok(())
+            })
+        };
+        assert_eq!((whole.map(|b| b.matched).unwrap_or_else(|e| panic!("{e}")), rows), (2_000_000, 2_000_000));
+        let whole = started.elapsed();
+        let started = std::time::Instant::now();
+        let cancelled = {
+            let _progress = crate::progress::install(Some(crate::progress::tests::Counted::cancelling_after(1000)));
+            big.visit_chunks(None, 1 << 20, &mut |_| Ok(()))
+        };
+        let stopped = started.elapsed();
+        assert!(matches!(cancelled, Err(DataError::Cancelled)), "{cancelled:?}");
+        assert!(stopped * 2 < whole, "cancelled in {stopped:?}, whole in {whole:?}");
+
+        // Waiting on a lock another session holds, before its first row and without a statement
+        // timeout, a walk stops once cancelled: the cancel request reaches the server.
+        let table = find_table(&conn, &name).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn.clone(), table, None, None).unwrap_or_else(|e| panic!("{e}"));
+        let started = std::time::Instant::now();
+        let waited = writer.with(|c| {
+            let mut held = c.transaction()?;
+            // Should the cancel fail, the lock goes after 30 s, and the time below fails the test.
+            held.batch_execute(&format!(
+                "SET LOCAL idle_in_transaction_session_timeout = '30s'; LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE"
+            ))?;
+            let probe = Arc::new(crate::progress::tests::Counted::default());
+            let waited = std::thread::scope(|s| {
+                let cancel = probe.clone();
+                s.spawn(move || {
+                    // The walk is waiting on the lock by the time Cancel is set.
+                    std::thread::sleep(std::time::Duration::from_secs(1)); // test-wait: Cancel must come while the walk waits on the lock
+                    cancel.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                let _progress = crate::progress::install(Some(probe.clone()));
+                src.visit_chunks(None, 64 * 1024, &mut |_| Ok(()))
+            });
+            held.rollback()?;
+            Ok(waited)
+        });
+        let waited = waited.unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(waited, Err(DataError::Cancelled)), "{waited:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "cancelled in {:?}", started.elapsed());
+        assert_eq!(src.read(&Request::all()).unwrap_or_else(|e| panic!("{e}")).features.len(), 5000);
     }
 
     /// A definition query sent to a live server keeps the rows the expression keeps, no more and no
