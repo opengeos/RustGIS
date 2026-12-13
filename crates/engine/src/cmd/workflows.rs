@@ -1629,6 +1629,11 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     let steps = p.get("graph").is_none_or(Value::is_null)
         && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name) && m.graph.is_none());
     let text = crate::model::script(s, &g, !steps)?;
+    // A tool names its result after its input, which the script may have named otherwise.
+    let tool = |id: &str| g.nodes.iter().any(|n| n.id == id && n.kind == crate::project::ModelNodeKind::Tool);
+    if g.edges.iter().any(|e| tool(&e.from) && tool(&e.to) && !g.edges.iter().any(|next| next.from == e.to)) {
+        s.notify("model.script: a result with no output node may be named differently than a model run names it", false);
+    }
     note_passed_graph(s, p);
     Ok(json!({"model": name, "text": text}))
 }

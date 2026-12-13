@@ -83,6 +83,19 @@ fn output_names_go_to_the_nodes_a_run_gives_them_to() {
 }
 
 #[test]
+fn a_result_that_may_be_named_otherwise_is_said() {
+    let mut s = world();
+    let said = |s: &crate::Session| s.notices.iter().any(|n| n.text.contains("named differently"));
+    s.run("model.script", &json!({"graph": chain("Out")})).unwrap();
+    assert!(!said(&s));
+    let mut graph = chain("Out");
+    graph["nodes"].as_array_mut().unwrap().pop();
+    graph["edges"].as_array_mut().unwrap().pop();
+    s.run("model.script", &json!({"graph": graph})).unwrap();
+    assert!(said(&s));
+}
+
+#[test]
 fn a_model_saved_as_steps_has_no_layers_to_remove() {
     let mut s = world();
     let steps = json!([{"tool": "buffer", "params": {"input": "Cities", "distance": 10}},

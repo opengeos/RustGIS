@@ -2364,6 +2364,26 @@ mod tests {
         assert_eq!(app.mb.log, shown);
     }
 
+    #[test]
+    fn copy_as_script_copies_lines_and_refuses_a_model_from_a_file() {
+        let mut app = RustGisApp::with_sample();
+        app.run("model.new", json!({"name": "M", "steps": [{"tool": "buffer", "params": {"input": "Cities", "distance": 5}}]})).unwrap();
+        app.run("ui.modelDesigner", json!({"name": "M"})).unwrap();
+        let ctx = egui::Context::default();
+        let copied = |app: &mut RustGisApp| {
+            let mut out = ctx.run_ui(Default::default(), |ui| copy_as_script(app, ui.ctx()));
+            out.textures_delta.clear();
+            out.platform_output.commands.into_iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+        };
+        assert!(copied(&mut app).unwrap().starts_with("gp.run "));
+        app.mb.imported = true;
+        assert_eq!(copied(&mut app), None);
+        assert!(matches!(app.mb.log.last(), Some((_, LogKind::Error))));
+    }
+
     /// Old models (steps with `%n`) open on the canvas as graphs.
     #[test]
     fn step_models_open_as_graphs() {
