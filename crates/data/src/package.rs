@@ -276,7 +276,7 @@ fn read_description(shown: &str, reader: &ArchiveReader<File>, plan: &Plan, memo
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    stopped = Some(DataError::Format(format!("{shown}: the package is damaged: {e}")));
+                    stopped = Some(read_failed(shown, e));
                     return Ok(false);
                 }
             };
@@ -528,8 +528,7 @@ fn write_entry(shown: &str, root: &Path, relative: &Path, entry: &ArchiveEntry, 
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            // The decoder's own failures (a damaged block, a checksum) come back as I/O errors.
-            Err(e) => return Err(DataError::Format(format!("{shown}: the package is damaged: {e}"))),
+            Err(e) => return Err(read_failed(shown, e)),
         };
         out.write_all(buf.get(..n).unwrap_or_default()).map_err(failed)?;
         progress::step(n)?;
@@ -826,6 +825,15 @@ fn computer_failure(e: &std::io::Error) -> bool {
                 | K::Interrupted
                 | K::WouldBlock
         )
+}
+
+/// A failure reading an entry's data: the computer's (a disk, a permission) as such, and the
+/// decoder's own (a damaged block, a checksum), which come back as I/O errors too, as damage.
+fn read_failed(shown: &str, e: std::io::Error) -> DataError {
+    if computer_failure(&e) {
+        return failed(shown, "reading the package", e);
+    }
+    DataError::Format(format!("{shown}: the package is damaged: {e}"))
 }
 
 /// A failure of the computer (a disk, a permission) while `doing` something with the package,

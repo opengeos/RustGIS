@@ -534,6 +534,40 @@ fn too_deep_or_too_long_a_path_is_refused() {
 }
 
 #[test]
+fn a_disk_failure_while_an_entry_is_read_is_the_computers() {
+    /// Hands out some data, then fails as `error` says.
+    struct Failing(u8, fn() -> std::io::Error);
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err((self.1)());
+            }
+            self.0 -= 1;
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let entry = ArchiveEntry::new_file("p20/data.bin");
+    let relative = Path::new("p20/data.bin");
+    let e = write_entry("Sample.ppkx", dir.path(), relative, &entry, &mut Failing(3, || std::io::Error::from_raw_os_error(5))).unwrap_err();
+    assert!(
+        matches!(&e, DataError::Io(io) if io.raw_os_error().is_none() && io.to_string().contains("Sample.ppkx: reading the package failed")),
+        "{e}"
+    );
+    fs::remove_file(dir.path().join(relative)).unwrap();
+    let e = write_entry(
+        "Sample.ppkx",
+        dir.path(),
+        relative,
+        &entry,
+        &mut Failing(3, || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad block")),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("Sample.ppkx: the package is damaged: bad block"), "{e}");
+}
+
+#[test]
 fn a_computer_failure_names_the_package() {
     let e = damaged("Sample.ppkx", sevenz_rust2::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"), "".into()));
     assert!(matches!(&e, DataError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied));
