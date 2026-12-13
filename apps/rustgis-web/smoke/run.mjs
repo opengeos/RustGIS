@@ -154,7 +154,7 @@ listeners.add(({ method, params }) => {
 let session;
 const js = async (expression) => {
   const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, session);
-  if (r.exceptionDetails) throw new Error(`${expression}: ${r.exceptionDetails.text}`);
+  if (r.exceptionDetails) throw new Error(`${expression}: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
   return r.result.value;
 };
 // Two animation frames: the app has handled the input before and drawn the result.

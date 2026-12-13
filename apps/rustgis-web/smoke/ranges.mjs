@@ -51,7 +51,7 @@ try {
   const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
   await send('Page.enable', {}, sessionId);
   listeners.add(msg => {
-    if (msg.method === 'Runtime.exceptionThrown') exceptions.push(msg.params.exceptionDetails.text);
+    if (msg.method === 'Runtime.exceptionThrown') exceptions.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
     if (msg.method === 'Runtime.consoleAPICalled' && ['error', 'assert'].includes(msg.params.type)) {
       exceptions.push(msg.params.args.map(arg => arg.value ?? arg.description ?? '').join(' '));
     }
