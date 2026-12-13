@@ -253,3 +253,36 @@ fn an_output_name_cut_to_length_is_said() {
     s.run("model.script", &json!({"graph": chain(&"a".repeat(201))})).unwrap();
     assert!(said(&s));
 }
+
+#[test]
+fn a_step_reference_inside_a_list_is_refused() {
+    let mut s = world();
+    let steps = json!([{"tool": "buffer", "params": {"input": "Cities", "distance": 5, "output": "B"}},
+                       {"tool": "merge", "params": {"inputs": ["%1", "%1"]}}]);
+    s.run("model.new", &json!({"name": "List", "steps": steps})).unwrap();
+    let e = s.run("model.script", &json!({"name": "List"})).unwrap_err().to_string();
+    assert!(e.contains("%n"), "{e}");
+}
+
+#[test]
+fn a_connected_table_is_refused() {
+    let params = json!({"pivot": "name", "value": "pop_max", "output": "Safe"});
+    let graph = over_cities(&[("t", "pivotTable", params, "i")], &[("Important", "t")]);
+    let e = world().run("model.script", &json!({"graph": graph})).unwrap_err().to_string();
+    assert!(e.contains("table"), "{e}");
+}
+
+#[test]
+fn tools_keep_their_order_around_one_that_changes_the_selection() {
+    // The selection comes first on the canvas, and the buffer reads it.
+    let graph = over_cities(
+        &[
+            ("a", "selectByAttributes", json!({"where": "pop_max > 1"}), "i"),
+            ("b", "buffer", json!({"distance": 10}), "i"),
+            ("c", "dissolve", json!({}), "b"),
+        ],
+        &[],
+    );
+    let text = world().run("model.script", &json!({"graph": graph})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.find("selectByAttributes").unwrap() < text.find("buffer").unwrap(), "{text}");
+}

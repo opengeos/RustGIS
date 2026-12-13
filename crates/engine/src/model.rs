@@ -931,6 +931,9 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
     // none a connection reads.
     let mut ends = Vec::new();
     let mut intermediate = Vec::new();
+    // A tool that makes no layer of its own may change what the next one reads (a selection), so
+    // then nothing moves.
+    let may_move = steps().filter(|n| n.kind == ModelNodeKind::Tool).all(|n| tool_of(n).is_some_and(takes_name));
     for n in steps() {
         if n.kind == ModelNodeKind::Input {
             value.insert(n.id.as_str(), n.layer.clone().unwrap_or_default());
@@ -959,6 +962,14 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
             if names_itself(tool) {
                 return Err(format!("{}: a script can't know what its result will be called", tool.name));
             }
+            // A run renames and removes map layers, never a table.
+            let table_input =
+                || params.get("input").and_then(Value::as_str).is_some_and(|t| crate::project::find_table(&s.project.tables, t).is_some());
+            if matches!(tool.id, "pivotTable" | "tabulateArea" | "tabulateIntersection" | "odCostMatrix")
+                || tool.id == "joinField" && table_input()
+            {
+                return Err(format!("{}: it makes a table, which a script can't name as a run does", tool.name));
+            }
             if !takes_name(tool) {
                 return Err(format!("{}: it takes no output name, so a script can't name its result", tool.name));
             }
@@ -976,7 +987,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
         {
             intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
         }
-        let own_name = name.is_none();
+        let own_name = may_move && name.is_none();
         if let Some(name) = name {
             params.insert("output".into(), json!(name));
             value.insert(n.id.as_str(), name);
