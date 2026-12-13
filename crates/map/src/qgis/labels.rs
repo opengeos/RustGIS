@@ -475,7 +475,8 @@ fn overrun(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &s
     if d > *crate::symbology::LABEL_OVERRUN.end() {
         report.approximated(layer, "label overrun distances past 200 points, held to 200");
     }
-    crate::symbology::label_overrun(d)
+    // (A huge value can overflow to infinity in the conversion, which would read as unset.)
+    crate::symbology::label_overrun(d.min(*crate::symbology::LABEL_OVERRUN.end()))
 }
 
 /// A label's background as RustGIS's rectangle: QGIS's rectangle (its square, ellipse and circle

@@ -734,6 +734,10 @@ fn a_labels_wrapping_and_repeat_carry_over() {
     let mut report = Report::default();
     assert!(read_style(qml, "Towns", &mut report).unwrap().labels.is_some());
     assert!(!report.notes.iter().any(|n| n.text.contains("overrun")), "{:?}", report.notes);
+    // A distance that overflows when turned into points is held like any other past 200.
+    let (c, report) = read(r#"<placement placement="2" overrunDistance="1e308"/>"#);
+    assert_eq!(c.overrun, Some(200.0));
+    assert!(report.notes.iter().any(|n| n.text.contains("held to 200")), "{:?}", report.notes);
     let (c, report) = read(r#"<placement placement="4" overrunDistance="5"/>"#);
     assert_eq!(c.overrun, None);
     assert!(!report.notes.iter().any(|n| n.text.contains("overrun")), "{:?}", report.notes);
