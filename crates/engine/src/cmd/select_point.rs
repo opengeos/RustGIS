@@ -100,12 +100,12 @@ impl Prepared {
         // the notices and not the answer.
         let failed = values.iter().filter(|v| v["pixelState"] == "failed").filter_map(|v| v["layer"].as_str()).collect::<Vec<_>>();
         if !failed.is_empty() {
-            s.notify_text(
+            s.notify_loss(
+                rustgis_data::loss::LossCode::DroppedValue,
                 NoticeText::format(
                     "{count} full-resolution pixel read(s) failed at the identified point in {layers}",
                     [("count", failed.len().to_string().into()), ("layers", failed.join(", ").into())],
                 ),
-                true,
             );
         }
         Ok(self.info)
@@ -378,6 +378,9 @@ pub(crate) mod tests {
         assert!(answer.get("attributes").is_none());
         let failed = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("pixel read(s) failed")).count();
         assert_eq!(failed(&s, mark), 1, "{:?}", s.notices_since(mark));
+        // A loss, so `--strict`, Python and MCP see it.
+        let codes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("pixel read(s) failed")).map(|n| n.loss()).collect();
+        assert_eq!(codes, [Some(rustgis_data::loss::LossCode::DroppedValue)]);
         // A good read: nothing said.
         let (mut s, _, _file) = fixture().unwrap();
         let mark = s.notice_mark();

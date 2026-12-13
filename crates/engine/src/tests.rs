@@ -5478,6 +5478,13 @@ fn shaded_relief_keeps_its_rock_on_steep_slopes() {
         assert!(s.run("raster.symbology", &json!({"type": "shadedRelief", "rock": bad})).is_err(), "{bad}");
         assert_eq!(rock(&s), Some(want), "{bad}: refused, the rock kept");
     }
+    // Angles out of 0 to 90 are refused by name, not clamped without a word.
+    for bad in [json!({"from": -10, "to": 50}), json!({"from": 25, "to": 120})] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "rock": bad})).unwrap_err();
+        assert!(e.contains("rock's") && e.contains("0 to 90 degrees"), "{bad}: {e}");
+        assert!(s.run("raster.symbology", &json!({"type": "shadedRelief", "rock": bad})).is_err(), "{bad}");
+        assert_eq!(rock(&s), Some(want), "{bad}: refused, the rock kept");
+    }
     s.run("raster.symbology", &json!({"type": "shadedRelief", "rock": false})).unwrap();
     assert_eq!(rock(&s), None);
     assert_eq!(rocks_saved(&mut s), before, "not saved once removed");
