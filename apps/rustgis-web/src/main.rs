@@ -35,6 +35,8 @@ mod parts;
 mod picker;
 #[cfg(any(target_arch = "wasm32", test))]
 mod request;
+#[cfg(any(target_arch = "wasm32", test))]
+mod signin_text;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
