@@ -6994,7 +6994,11 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
 /// expand from the archive: the GeoTIFF added by itself is read in place when it is tiled.
 fn zip_geotiff_error(e: &str) -> String {
     let said = error_said(e);
-    if e.contains(" is too large: ") { format!("{said}; unzip the archive and add the GeoTIFF by itself") } else { said }
+    if e.contains(" is too large: ") {
+        format!("{said}; unzip the archive and add the GeoTIFF by itself, which is read in place when it is tiled")
+    } else {
+        said
+    }
 }
 
 /// Most layers and standalone tables read together from one zip archive.
