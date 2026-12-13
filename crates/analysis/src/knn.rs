@@ -306,6 +306,11 @@ impl KnnIndex {
     /// `((p.x - query.x) * kx)^2 + (p.y - query.y)^2`, writing them into `out` sorted ascending
     /// by `(d2, index)`. Returns the number of points and tree nodes visited (at least 1).
     pub(crate) fn nearest(&self, query: Coord, kx: f64, k: usize, out: &mut Vec<Candidate>) -> usize {
+        self.nearest_in::<MAX_DEPTH>(query, kx, k, out)
+    }
+
+    /// [`Self::nearest`] with a stack of `STACK` frames, so tests can make one overflow.
+    fn nearest_in<const STACK: usize>(&self, query: Coord, kx: f64, k: usize, out: &mut Vec<Candidate>) -> usize {
         out.clear();
         let k = k.min(self.entries.len());
         if k == 0 || self.nodes.is_empty() {
@@ -323,7 +328,7 @@ impl KnnIndex {
         // A node at depth d leaves at most d pending far frames and itself; splits stop at depth
         // MAX_DEPTH - 2, so at most MAX_DEPTH frames are ever held. Should that bound move, a frame
         // that doesn't fit is not skipped: the query scans every point instead.
-        let mut stack = [Frame { node: 0, dx_min: 0.0, dy_min: 0.0, lower_d2: 0.0 }; MAX_DEPTH];
+        let mut stack = [Frame { node: 0, dx_min: 0.0, dy_min: 0.0, lower_d2: 0.0 }; STACK];
         let mut sp = 1usize;
         let mut visited = 0usize;
         let mut overflowed = false;
@@ -526,6 +531,19 @@ mod tests {
         let mut got = Vec::new();
         for (q, k) in [(Coord::new(3.1, 4.2), 1), (Coord::new(-5.0, 20.0), 7), (Coord::new(6.0, 6.0), 200), (Coord::new(0.0, 0.0), 500)] {
             index.scan_all(q, 0.8, k.min(points.len()), &mut got);
+            assert_eq!(got, brute_force(&points, q, 0.8, k), "q={q:?} k={k}");
+        }
+    }
+
+    /// A query whose stack overflows falls back on the full scan and still gives brute force's answer.
+    #[test]
+    fn a_query_past_its_stack_matches_brute_force() {
+        let points: Vec<(Coord, f64)> = (0..200).map(|i| (Coord::new(f64::from(i % 17) * 0.7, f64::from(i / 17) * 1.3), 0.0)).collect();
+        let index = KnnIndex::build_with_budget(&points, usize::MAX).unwrap();
+        let mut got = Vec::new();
+        for (q, k) in [(Coord::new(3.1, 4.2), 1), (Coord::new(-5.0, 20.0), 7), (Coord::new(6.0, 6.0), 200)] {
+            let visited = index.nearest_in::<2>(q, 0.8, k, &mut got);
+            assert_eq!(visited, points.len(), "the scan ran: q={q:?} k={k}");
             assert_eq!(got, brute_force(&points, q, 0.8, k), "q={q:?} k={k}");
         }
     }

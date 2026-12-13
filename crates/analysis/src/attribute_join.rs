@@ -376,7 +376,8 @@ fn written(v: &Value) -> String {
     JoinKey::from_value(v).map(|k| k.display()).unwrap_or_default()
 }
 
-/// A key value as a note lists it: the text itself, a number written out, "" for no key.
+/// A key value as a note lists it: the text itself (cut by [`sample_key`] past
+/// [`SAMPLE_KEY_CHARS`]), a number written out, "" for no key.
 fn key_label(v: &Value) -> String {
     if let Value::Text(text) = v {
         return sample_key(text);
