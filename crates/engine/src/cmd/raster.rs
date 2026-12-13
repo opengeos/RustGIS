@@ -3287,12 +3287,19 @@ fn drawn_bounds(rl: &RasterLayer, r: &Raster) -> Value {
         return json!({"from": "view", "bands": null, "note": "DRA draws between the bounds of the pixels in view, known only as the map draws"});
     }
     let drawn = rl.style.renderer.bands();
+    // A channel whose band the raster hasn't, or has no statistics for, keeps its place with no
+    // bounds, rather than leaving the list one short without a word.
     let bands: Vec<Value> = channels
         .iter()
         .enumerate()
-        .filter_map(|(i, channel)| {
-            let (min, max) = channel_range(rl, r, i)?;
-            Some(json!({"band": drawn.get(i)? + 1, "channel": channel, "min": min, "max": max}))
+        .map(|(i, channel)| {
+            let range = channel_range(rl, r, i);
+            json!({
+                "band": drawn.get(i).map(|b| b + 1),
+                "channel": channel,
+                "min": range.map(|(lo, _)| lo),
+                "max": range.map(|(_, hi)| hi),
+            })
         })
         .collect();
     json!({"from": "layer", "bands": bands})
