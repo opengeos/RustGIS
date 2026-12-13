@@ -828,6 +828,23 @@ fn a_bug_in_drawing_a_pan_is_said_once_and_the_page_slides() {
 }
 
 #[test]
+fn a_bug_drawing_a_pan_is_said_in_the_interface_language() {
+    crate::i18n::set_current(crate::i18n::Lang::from_code("fr").unwrap());
+    let mut h = view(app());
+    settle(&mut h);
+    h.state_mut().layout.worker.pan_panic = true;
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+    h.step();
+    settle_pan(&mut h);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let notice = h.state().session.notices.iter().find(|n| n.text.contains("(incident ")).map(|n| n.text.clone());
+    let incident = notice.as_deref().and_then(rustgis_engine::data::incident::named);
+    assert!(incident.is_some_and(|i| i.message.ends_with("said in fr")), "{notice:?}");
+}
+
+#[test]
 fn a_frame_of_a_missing_map_makes_no_copy_of_the_maps() {
     let mut h = view(app());
     settle(&mut h);

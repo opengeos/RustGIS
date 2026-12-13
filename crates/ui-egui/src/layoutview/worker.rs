@@ -52,6 +52,8 @@ struct PanJob {
     ctx: egui::Context,
     reply: mpsc::Sender<PanDone>,
     stop: Arc<AtomicBool>,
+    /// The interface's language, as a page's [`Job`] has it.
+    language: crate::i18n::Lang,
     /// A test's drawing that panics.
     #[cfg(test)]
     panic: bool,
@@ -293,11 +295,13 @@ fn pan(job: PanJob) {
         ctx,
         reply,
         stop,
+        language,
         #[cfg(test)]
         panic,
         #[cfg(test)]
         hold,
     } = job;
+    crate::i18n::set_current(language);
     let _diagnostics = diagnostics.enter();
     let _frames = rustgis_engine::render::cancel::install(stop.clone());
     let _reads = rustgis_engine::data::progress::also_stop_when(stop);
@@ -307,7 +311,7 @@ fn pan(job: PanJob) {
             if let Some((hold, _)) = hold {
                 let _ = hold.recv();
             }
-            assert!(!panic, "a bug in drawing a pan");
+            assert!(!panic, "a bug in drawing a pan, said in {}", crate::i18n::current().code());
         }
         pan_pixmap(&layout, copy.maps_mut(), id, size)
     }));
@@ -317,8 +321,8 @@ fn pan(job: PanJob) {
         Ok(pixmap) => PanDone { pixmap, error: None, copy: Some(copy), crs_used },
         Err(payload) => {
             // The page slides instead, and the bug is said with its incident, as a page's is.
-            let incident = rustgis_engine::data::incident::caught(payload.as_ref());
-            let error = rustgis_engine::data::incident::message("Layout view", false, &incident.id);
+            // In the interface's language and in logical order, as a page's ([`run`]).
+            let error = crate::bug_raw(crate::tl_raw!("Layout view"), payload.as_ref());
             PanDone { pixmap: None, error: Some(error), copy: None, crs_used }
         }
     };
@@ -346,6 +350,7 @@ pub(super) fn start_pan(app: &mut RustGisApp, ctx: &egui::Context, layout: &Arc<
         ctx: ctx.clone(),
         reply,
         stop: stop.clone(),
+        language: crate::i18n::current(),
         #[cfg(test)]
         panic: app.layout.worker.pan_panic,
         #[cfg(test)]
