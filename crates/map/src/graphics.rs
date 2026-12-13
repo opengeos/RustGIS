@@ -375,7 +375,8 @@ fn unix_zone_read(
         const LINKED: [&str; 4] = ["/usr/share/zoneinfo/", "../usr/share/zoneinfo/", "/etc/zoneinfo/", "../etc/zoneinfo/"];
         let linked = link("/etc/localtime").and_then(|l| LINKED.iter().find_map(|p| l.strip_prefix(p).map(str::to_string)));
         let named = linked.or_else(|| text("/etc/timezone").map(|t| t.trim_end().to_string()));
-        named.is_some_and(|n| !n.is_empty() && (tz_file(&format!("/usr/share/zoneinfo/{n}")) || utc_named(&n)))
+        // Named UTC, it prints as named only when `TZ` named no other zone.
+        named.is_some_and(|n| !n.is_empty() && (tz_file(&format!("/usr/share/zoneinfo/{n}")) || (tz.is_none() && utc_named(&n))))
     }
 }
 
@@ -736,6 +737,11 @@ mod tests {
             assert!(read(Some(utc), &[], None, None), "{utc}");
         }
         assert!(read(None, &[], None, Some("Etc/UTC\n")));
+        assert!(read(None, &[], Some("/usr/share/zoneinfo/Etc/UTC"), None));
+        // A zone `TZ` names unread, and the system's named UTC but unread too: UTC, though
+        // another zone was asked.
+        assert!(!read(Some("Europe/Atlantis"), &[], Some("/usr/share/zoneinfo/Etc/UTC"), None));
+        assert!(!read(Some("Europe/Atlantis"), &[], None, Some("Etc/UTC\n")));
         // TZ naming a zone with no tz file: chrono falls back to the system's, else UTC.
         assert!(!read(Some("Europe/Atlantis"), &[], None, None));
         assert!(!read(Some(":Europe/Berlin"), &[], None, None));
