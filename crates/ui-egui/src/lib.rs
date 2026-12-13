@@ -4872,6 +4872,14 @@ impl RustGisApp {
         {
             return None;
         }
+        // A data cube's trend or summary reads the active layer only when nothing else names its
+        // data: a catalogue's entry (`cube`, which refuses a `layer` beside it when it runs again),
+        // layers, a STAC collection or a Zarr store (#4510).
+        if matches!(id, "cube.trend" | "cube.reduce")
+            && ["cube", "layers", "collection", "path", "url"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
         // An edit of a standalone table acts on the table, not the active layer: a step naming
         // both would be refused when it runs again.
         if id.starts_with("edit.") && params.get("table").is_some_and(|t| !t.is_null()) {
@@ -10426,6 +10434,28 @@ mod record_tests {
         let layers: Vec<Option<&serde_json::Value>> =
             steps.iter().filter(|s| s.command == "map.terrain").map(|s| s.params.get("layer")).collect();
         assert_eq!(layers, [Some(&json!(dem.1)), None]);
+    }
+
+    /// A data cube's trend or summary records the active layer only when nothing else names its
+    /// data (#4510): a step naming a catalogue's entry and a layer would be refused when it runs
+    /// again, and one naming a collection, layers or a store doesn't read the layer.
+    #[test]
+    fn a_cube_step_names_the_active_layer_only_when_it_reads_it() {
+        let mut app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.first().map(|l| l.id);
+        app.session.active_layer = layer;
+        for id in ["cube.reduce", "cube.trend"] {
+            for (params, names) in [
+                (json!({"cube": "bdc-mod13q1-ndvi", "bbox": "view", "start": "2024", "end": "2024"}), false),
+                (json!({"collection": "s2", "url": "https://example.org/v1"}), false),
+                (json!({"layers": ["a", "b"]}), false),
+                (json!({"path": "air.zarr", "variable": "t2m"}), false),
+                (json!({"stat": "mean"}), true),
+                (json!({"cube": null, "test": "original"}), true),
+            ] {
+                assert_eq!(app.layer_acted_on(id, &params).is_some(), names, "{id} {params}");
+            }
+        }
     }
 
     /// A STAC search records the active layer only when its search area is that layer's selection.
