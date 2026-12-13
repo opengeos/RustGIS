@@ -1301,9 +1301,11 @@ impl FeatureSource for MysqlSource {
         }
         let window = native_window(&req, self.info.extent, &self.reproject)?;
         let sql = self.walk_sql(&self.filter(window.as_deref()));
+        // Before the client is taken: a Cancel then neither waits for a reconnect nor lets go of
+        // a healthy client, as an error from inside the walk would.
+        crate::progress::check()?;
         self.conn.walk(|c| {
             let id = c.connection_id();
-            crate::progress::check()?;
             let mut result = c.query_iter(sql.as_str()).map_err(err)?;
             if let Some(set) = result.iter() {
                 // The rows left are read to their end as `set` is let go, so the statement is
