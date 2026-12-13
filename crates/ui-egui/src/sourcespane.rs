@@ -279,14 +279,12 @@ pub fn save_prefs_at_exit(app: &mut RustGisApp, wait: std::time::Duration) {
     // The windows of their own: only busy keeps them, as anything else isn't tried again.
     let windows_left = crate::detach::save_at_exit(app, deadline).then_some(crate::PrefsLeft::Busy);
     let left = app.services.retry_prefs.as_ref().and_then(|retry| retry(deadline.saturating_duration_since(web_time::Instant::now())));
-    // A reload still waiting leaves nothing unsaved: the dropped changes were said as they were.
-    let left = left.filter(|left| *left != crate::PrefsLeft::Reload);
     if let Some(left) = left.or(windows_left) {
         let (why, said) = match left {
             crate::PrefsLeft::Busy => {
                 ("another copy of RustGIS kept its preferences busy", crate::tl!("another copy of RustGIS kept its preferences busy"))
             }
-            crate::PrefsLeft::Failed | crate::PrefsLeft::Reload => ("they couldn't be written", crate::tl!("they couldn't be written")),
+            crate::PrefsLeft::Failed => ("they couldn't be written", crate::tl!("they couldn't be written")),
         };
         log::warn!("some settings changed in this session weren't saved: {why}");
         app.session

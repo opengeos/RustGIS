@@ -2988,23 +2988,6 @@ fn refusals_after_a_save_and_why_at_exit_are_said() {
     );
 }
 
-/// A reload still waiting for the settings file to be read leaves nothing unsaved: closing then
-/// doesn't say settings went unsaved, though the frames keep trying it.
-#[test]
-fn a_waiting_reload_is_not_an_unsaved_setting_at_exit() {
-    use std::sync::{Arc, Mutex};
-    let store: PrefStore = Arc::new(Mutex::new(std::collections::HashMap::new()));
-    let mut app = window_over(&store, &PrefOutcomes::default());
-    app.services.retry_prefs = Some(Box::new(|_| Some(rustgis_ui_egui::PrefsLeft::Reload)));
-    app.save_prefs_at_exit(std::time::Duration::from_millis(100));
-    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
-    assert!(!said.iter().any(|t| t.contains("weren't saved as RustGIS closed")), "{said:?}");
-    app.services.retry_prefs = Some(Box::new(|_| Some(rustgis_ui_egui::PrefsLeft::Failed)));
-    app.save_prefs_at_exit(std::time::Duration::from_millis(100));
-    let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|t| t.contains("weren't saved as RustGIS closed: they couldn't be written")), "{said:?}");
-}
-
 /// A setting left to save by a save during `ui` (a pane's toggle, while another copy saves) is
 /// tried again in that frame's `ui`, not only at the next frame's `logic`, which an idle window
 /// might never draw; then not again until its backoff has passed.

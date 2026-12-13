@@ -70,22 +70,12 @@ mod prefs {
         /// Changes of this many settings, left to save, were dropped in one retry: another copy
         /// saved them since (the engine logs which).
         Overtaken(usize),
-        /// The file couldn't be read, so settings another copy saved over this one's changes
-        /// aren't read again yet: the window keeps its own values until it can be.
-        ReloadWaits(String),
     }
 
     static PREFS_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
     static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
     /// Repeated equivalent failures stay quiet; changed recovery details must reach the window.
     static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
-    /// Settings another copy saved over this one's changes, waiting for a read of the file that
-    /// succeeds before the window reads them again.
-    static RELOAD_HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    /// Those the file could be read for since: the window reads them again (`overtaken_prefs`).
-    static RELOAD_READY: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    /// The read failure last said for a waiting reload: the same one isn't said again.
-    static RELOAD_FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
     /// The waiting notices; a panic while one was added doesn't lose the others.
     fn notices() -> std::sync::MutexGuard<'static, Vec<Notice>> {
@@ -139,45 +129,9 @@ mod prefs {
         }
     }
 
-    /// Drops a reload waiting for `key`: a choice made here since is newer than what another copy
-    /// saved, even when saving it fails.
-    pub(super) fn forget_reload(key: &str) {
-        RELOAD_HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|k| k != key);
-        RELOAD_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|k| k != key);
-    }
-
-    /// The notice for a read that failed while a reload waits, unless the same failure was said
-    /// last.
-    pub(super) fn reload_unreadable(error: String) -> Option<Notice> {
-        log::warn!("{error}");
-        let mut last = RELOAD_FAILURE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if last.as_deref() == Some(error.as_str()) {
-            return None;
-        }
-        *last = Some(error.clone());
-        Some(Notice::ReloadWaits(error))
-    }
-
-    /// Adds keys to the held and ready reloads, for a test.
-    #[cfg(test)]
-    pub(super) fn hold_reload_for_test(held: &[&str], ready: &[&str]) {
-        RELOAD_HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend(held.iter().map(|k| k.to_string()));
-        RELOAD_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend(ready.iter().map(|k| k.to_string()));
-    }
-
-    /// The held and ready reloads, for a test.
-    #[cfg(test)]
-    pub(super) fn reloads_for_test() -> (Vec<String>, Vec<String>) {
-        (
-            RELOAD_HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
-            RELOAD_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
-        )
-    }
-
     /// Writes again the settings left to save while another copy of RustGIS saved its own,
     /// waiting up to `wait` for it (none on the UI thread); what they came to is kept as
-    /// [`saved`] keeps it. Whether any is still left to save, or else a reload still waits for a
-    /// read of the file (`PrefsLeft::Reload`).
+    /// [`saved`] keeps it. Whether any is still left.
     pub fn retry_saves(wait: std::time::Duration) -> Option<rustgis_ui_egui::PrefsLeft> {
         use rustgis_engine::prefs::Retried;
         let (results, left) = rustgis_engine::prefs::retry_pending(wait);
@@ -194,33 +148,10 @@ mod prefs {
         if overtaken > 0 {
             notices().push(Notice::Overtaken(overtaken));
         }
-        // The window reads the overtaken settings again only once the file can be read: read
-        // while it can't, they would become the defaults. Until then they wait, and the retry
-        // keeps going.
-        let left = left.map(|why| match why {
+        left.map(|why| match why {
             rustgis_engine::prefs::Left::Busy => rustgis_ui_egui::PrefsLeft::Busy,
             rustgis_engine::prefs::Left::Failed => rustgis_ui_egui::PrefsLeft::Failed,
-        });
-        let mut held = RELOAD_HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.extend(rustgis_engine::prefs::take_overtaken());
-        if !held.is_empty() {
-            match rustgis_engine::prefs::read() {
-                Ok(_) => {
-                    *RELOAD_FAILURE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                    RELOAD_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&mut held);
-                }
-                Err(error) => {
-                    drop(held);
-                    // Nothing failed to save: what waits is the read.
-                    PREFS_UNAVAILABLE.store(true, Ordering::Relaxed);
-                    if let Some(notice) = reload_unreadable(error) {
-                        notices().push(notice);
-                    }
-                    return left.or(Some(rustgis_ui_egui::PrefsLeft::Reload));
-                }
-            }
-        }
-        left
+        })
     }
 
     /// The problems since the last call, oldest first.
@@ -256,10 +187,6 @@ mod prefs {
                 "{count} settings changed here weren't saved: another copy of RustGIS saved them since, so that copy's values are kept.",
                 &[("count", &count.to_string())],
             ),
-            Notice::ReloadWaits(error) => fmt(
-                "Your settings couldn't be read ({error}), so the settings another copy of RustGIS saved are read again once they can be; until then this window keeps its own.",
-                &[("error", error)],
-            ),
             Notice::Unlocked(why) => fmt(
                 "Settings are saved without a lock ({why}), so two copies of RustGIS open at once can overwrite each other's saved settings, data sources included.",
                 &[("why", why)],
@@ -281,30 +208,26 @@ mod prefs {
             })),
             // While another copy of RustGIS saves its preferences, a value is kept to save and
             // `retry_prefs` writes it on a later frame (and `on_exit` at the end).
-            save_pref: Some(Box::new(|key: &str, value: &str| {
-                forget_reload(key);
-                match rustgis_engine::prefs::write(key, value) {
-                    Ok(rustgis_engine::prefs::Updated::Saved(set_aside)) => saved(Ok(set_aside)),
-                    Ok(rustgis_engine::prefs::Updated::Unchanged) => saved(Ok(None)),
-                    // Never written over, nor tried again this session; said once for the key.
-                    Ok(rustgis_engine::prefs::Updated::Newer) => {
-                        if let Some(notice) = rustgis_engine::prefs::newer_notice_once(key) {
-                            saved(Err(notice));
-                        }
+            save_pref: Some(Box::new(|key: &str, value: &str| match rustgis_engine::prefs::write(key, value) {
+                Ok(rustgis_engine::prefs::Updated::Saved(set_aside)) => saved(Ok(set_aside)),
+                Ok(rustgis_engine::prefs::Updated::Unchanged) => saved(Ok(None)),
+                // Never written over, nor tried again this session; said once for the key.
+                Ok(rustgis_engine::prefs::Updated::Newer) => {
+                    if let Some(notice) = rustgis_engine::prefs::newer_notice_once(key) {
+                        saved(Err(notice));
                     }
-                    Ok(rustgis_engine::prefs::Updated::Busy) if key == rustgis_engine::READ_BUDGET_KEY => {
-                        notices().push(Notice::ReadBudgetPending);
-                    }
-                    Ok(_) => {}
-                    Err(error) => saved(Err(error)),
                 }
+                Ok(rustgis_engine::prefs::Updated::Busy) if key == rustgis_engine::READ_BUDGET_KEY => {
+                    notices().push(Notice::ReadBudgetPending);
+                }
+                Ok(_) => {}
+                Err(error) => saved(Err(error)),
             })),
             retry_prefs: Some(Box::new(retry_saves)),
-            overtaken_prefs: Some(Box::new(|| std::mem::take(&mut *RELOAD_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())))),
+            overtaken_prefs: Some(Box::new(rustgis_engine::prefs::take_overtaken)),
             update_pref: Some(Box::new(|key: &str, value: &mut dyn FnMut(Option<&str>) -> Option<String>| {
                 use rustgis_engine::prefs::Updated;
                 use rustgis_ui_egui::PrefUpdate;
-                forget_reload(key);
                 match rustgis_engine::prefs::update(key, value) {
                     Ok(Updated::Saved(set_aside)) => {
                         saved(Ok(set_aside));
@@ -1181,30 +1104,6 @@ mod tests {
             .unwrap();
         let out = String::from_utf8_lossy(&result.stdout);
         assert!(result.status.success() && out.contains("1 passed"), "{out}");
-    }
-
-    /// A choice made here since another copy's save drops the reload waiting for its key, so a
-    /// later read of the file doesn't put the other copy's value back over it; other keys wait on.
-    #[test]
-    fn a_newer_choice_drops_the_waiting_reload() {
-        prefs::hold_reload_for_test(&["rustgis-test-a", "rustgis-test-b"], &["rustgis-test-a", "rustgis-test-c"]);
-        prefs::forget_reload("rustgis-test-a");
-        let (held, ready) = prefs::reloads_for_test();
-        assert!(!held.iter().chain(&ready).any(|k| k == "rustgis-test-a"));
-        assert!(held.iter().any(|k| k == "rustgis-test-b") && ready.iter().any(|k| k == "rustgis-test-c"));
-        prefs::forget_reload("rustgis-test-b");
-        prefs::forget_reload("rustgis-test-c");
-    }
-
-    /// A read failing while a reload waits is said as a read, not as a failed save, and once
-    /// while the same failure goes on.
-    #[test]
-    fn a_waiting_reload_says_the_read_failed_once() {
-        let error = "rustgis-test: permission denied".to_string();
-        let notice = prefs::reload_unreadable(error.clone());
-        assert_eq!(notice, Some(prefs::Notice::ReloadWaits(error.clone())));
-        assert!(prefs::text(&prefs::Notice::ReloadWaits(error.clone())).starts_with("Your settings couldn't be read"));
-        assert_eq!(prefs::reload_unreadable(error), None);
     }
 
     #[test]
