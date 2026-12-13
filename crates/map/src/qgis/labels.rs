@@ -451,13 +451,23 @@ fn repeat(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &st
 /// How far a label may run past its line's ends, in points: QGIS's overrun distance in its units,
 /// for a label placed along a line. QGIS's 0, its default, is left unset.
 fn overrun(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &str, report: &mut Report) -> Option<f32> {
-    // (A polygon's outline is no line here: the setting would do nothing on it.)
+    let d = p.attribute("overrunDistance").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)?;
+    // (A polygon's outline is no line here: the setting would do nothing on it. Off lines QGIS
+    // doesn't use it either.)
+    let placed = p.attribute("placement");
+    if (geometry == Some("Polygon") && matches!(placed, Some("2" | "3"))) || placed == Some("7") {
+        report.approximated(layer, "label overrun distances round polygons, left out");
+        return None;
+    }
     if geometry == Some("Polygon") || !placement.along_line() {
         return None;
     }
-    let d = p.attribute("overrunDistance").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)?;
     let unit = p.attribute("overrunDistanceUnit").unwrap_or("MM");
-    crate::symbology::label_overrun(points(d, unit, "label overrun distances", layer, report))
+    let d = points(d, unit, "label overrun distances", layer, report);
+    if d > *crate::symbology::LABEL_OVERRUN.end() {
+        report.approximated(layer, "label overrun distances past 200 points, held to 200");
+    }
+    crate::symbology::label_overrun(d)
 }
 
 /// A label's background as RustGIS's rectangle: QGIS's rectangle (its square, ellipse and circle
