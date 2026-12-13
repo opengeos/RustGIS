@@ -1384,7 +1384,12 @@ fn load(url: String, ceiling: crate::address::Reach, source: HeaderSource, done:
         &url,
         ceiling,
         Box::new(move |h| {
-            let h = h.unwrap_or_default();
+            // A `HEAD` that failed is read anyway, as if nothing was known, but not one given up
+            // at a summary's time limit: the limit is reached, and the read says so (#3883).
+            let h = match h {
+                Err(e) if crate::cache::is_past_read_limit(&e) => return done(Err(e)),
+                h => h.unwrap_or_default(),
+            };
             if h.content_type.as_deref().is_some_and(not_tiff_type) && !h.accepts_ranges && h.tiff_header_length.is_none() {
                 return done(Err(message_with_address(&u, "not a GeoTIFF")));
             }
@@ -5670,6 +5675,31 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         with_info(url, Box::new(move |r| tx.send(r).unwrap()));
         assert!(rx.recv().unwrap().is_ok(), "the map's read was refused with the summary's error");
+        crate::cache::clear_fetcher();
+        super::infos().lock().unwrap().remove(url);
+    }
+
+    /// A `HEAD` given up at a summary's time limit (#3883) ends the header's read with that error:
+    /// the file isn't read anyway, as after another failed `HEAD`.
+    #[test]
+    fn a_head_past_a_summarys_limit_ends_the_headers_read() {
+        let _turn = crate::cache::turn();
+        let fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = fetched.clone();
+        crate::cache::set_fetcher(move |_, done| {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            done(Err("HTTP 500".into()));
+        });
+        crate::cache::set_header(|url, _, done| {
+            done(Err(format!("{url}: {}", crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT))))
+        });
+        let url = "https://cog-summary-head.example/geotiff?id=1";
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::cache::with_summary_read_limit(|| with_info(url, Box::new(move |r| tx.send(r).unwrap())));
+        let e = rx.recv().unwrap().err().unwrap_or_default();
+        assert!(e.contains("5 minutes"), "{e}");
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0, "the file was read anyway");
+        crate::cache::clear_header();
         crate::cache::clear_fetcher();
         super::infos().lock().unwrap().remove(url);
     }

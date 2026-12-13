@@ -795,8 +795,8 @@ trend's pairs of dates to 50 million, refused once its cube is found, before its
 and a categorical summary's classes, met as each slice is placed, to 8 million cells × classes for
 frequency and 16 million for the others. Past one, the read fails, saying to take a smaller area,
 a coarser cell size or fewer dates. In the web app each of the read's requests (a search page, a
-file's header or window) is also given up after 30 seconds with nothing coming in, and held to 5
-minutes in all from when it is sent, however steadily its answer comes in: the reads take one turn
+file's header or window) is also given up when nothing comes in for 30 seconds (for the answer of
+NASA's Harmony, which makes its file first, 3 minutes), and held to 5 minutes in all from when it is sent, however steadily its answer comes in: the reads take one turn
 there, and a server that answers slowly would otherwise hold every other summary back. Past
 either, the read fails, naming the file and the limit, keeps nothing of what came in, and the next
 summary starts. The summaries read or landed are also held together to 512 MB,

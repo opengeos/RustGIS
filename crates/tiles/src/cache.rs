@@ -148,7 +148,14 @@ fn current_progress() -> Option<Arc<Progress>> {
 /// that limit is the summary's, not the file's, so a read without it (the map's) isn't refused
 /// with the summary's error for a cooldown (#3883).
 pub(crate) fn keep_failure(message: &str, still: &Option<Still>) -> bool {
-    message != DROPPED && !(read_time_limit(still).is_some() && message.contains(PAST_READ_LIMIT)) && check_still(still).is_ok()
+    message != DROPPED && !(read_time_limit(still).is_some() && is_past_read_limit(message)) && check_still(still).is_ok()
+}
+
+/// Whether `message` is a read's failure at its overall time limit ([`past_read_limit`]): one the
+/// readers that go on past a failed document (counting it unread) or a failed `HEAD` (reading
+/// the file anyway) give as the read's error instead, as the summary's limit is reached (#3883).
+pub(crate) fn is_past_read_limit(message: &str) -> bool {
+    message.contains(PAST_READ_LIMIT)
 }
 
 /// Shared cache callbacks retain their caller across ready hits and loading waiters. A loader

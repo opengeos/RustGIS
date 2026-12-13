@@ -1118,6 +1118,17 @@ async fn head(
                 let init = web_sys::RequestInit::new();
                 init.set_method("HEAD");
                 init.set_redirect(redirect_mode(redirects));
+                // A read held to an overall time limit (a data cube summary's, #3883) can be
+                // stopped at it, as `fetch_reached` does; refused when the browser can't.
+                let abort = match cache::read_time_limit(&still) {
+                    Some(_) => Some(web_sys::AbortController::new().map_err(
+                        |_| "the browser couldn't make a request it can stop, so this read, which is held to a time limit, isn't sent",
+                    )?),
+                    None => None,
+                };
+                if let Some(a) = &abort {
+                    init.set_signal(Some(&a.signal()));
+                }
                 let login_header = login.as_ref().and_then(|applied| applied.header.as_ref());
                 if !prepared.headers.is_empty() || login_header.is_some() || earthdata.is_some() {
                     let headers = web_sys::Headers::new().map_err(err)?;
@@ -1140,22 +1151,35 @@ async fn head(
                     init.set_credentials(web_sys::RequestCredentials::Omit);
                 }
                 let follows = redirects == crate::request::Redirects::Follow;
-                Ok(Some((window, request, init, destination, authenticated, follows, !prepared.anonymous && login.is_none())))
+                Ok(Some((window, request, init, abort, destination, authenticated, follows, !prepared.anonymous && login.is_none())))
             },
             |request| {
-                request.map(|(window, request, init, url, authenticated, follows, carries)| {
-                    (window.fetch_with_str_and_init(&request, &init), url, authenticated, follows, carries)
+                request.map(|(window, request, init, abort, url, authenticated, follows, carries)| {
+                    (window.fetch_with_str_and_init(&request, &init), abort, url, authenticated, follows, carries)
                 })
             },
         )
         .await?;
-        let Some((promise, reached, authenticated, follows, carries)) = sent else { return Ok(cache::Head::default()) };
+        let Some((promise, abort, reached, authenticated, follows, carries)) = sent else { return Ok(cache::Head::default()) };
+        // Held to the read's overall time limit from when it is sent: past it, aborted and failed,
+        // naming the file and the limit, as `fetch_reached` does.
+        let limit = cache::read_time_limit(&still);
+        let deadline = limit.map(|limit| web_time::Instant::now() + limit);
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
         let result = async {
-            let resp: web_sys::Response = wasm_bindgen_futures::JsFuture::from(promise)
-                .await
+            let answered = match (limit, deadline) {
+                (Some(limit), Some(deadline)) => {
+                    let (wait, _) = body::step_ms(i32::MAX, Some(deadline), web_time::Instant::now()).unwrap_or((1, true));
+                    unless_stalled(promise, abort.as_ref(), wait).await.ok_or_else(|| {
+                        diagnostics.timed_out();
+                        message_with_address(url, &cache::past_read_limit(limit))
+                    })?
+                }
+                _ => wasm_bindgen_futures::JsFuture::from(promise).await,
+            };
+            let resp: web_sys::Response = answered
                 .map_err(|_| {
                     // A NASA file server that refuses every web page: where to read it instead.
                     crate::request::page_refused(&reached)
