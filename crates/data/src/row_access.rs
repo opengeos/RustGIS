@@ -428,6 +428,30 @@ impl Features {
         Ok(Features { table: Arc::new(table), shapes: Default::default(), max_id: Some(n as u64), id_floor: 0 })
     }
 
+    /// New rows holding the rows `rows` lists, in that order, with ids numbered from 1: a tool's
+    /// output that keeps some of a layer's rows as they are (Export Features). When `rows` is in
+    /// ascending order, each part whose rows are all listed is shared with these rows rather than
+    /// copied, and the rest are copied as compactly as a reader holds them; otherwise each listed
+    /// row is copied. A row past the last is left out.
+    pub fn subset(&self, rows: &[usize]) -> Features {
+        if let Some(table) = self.table.subset(rows) {
+            let n = table.len() as u64;
+            return Features { table: Arc::new(table), shapes: Default::default(), max_id: Some(n), id_floor: 0 };
+        }
+        let mut id = 0u64;
+        let copied: Vec<Feature> = rows
+            .iter()
+            .filter_map(|&r| self.row(r))
+            .map(|row| {
+                id = id.saturating_add(1);
+                Feature::new(id, row.geometry().cloned(), row.values().cloned().collect())
+            })
+            .collect();
+        let mut out = Features::from(copied);
+        out.max_id = Some(id);
+        out
+    }
+
     /// Adds a column after the last holding `values`, one per row in order; gives `values` back,
     /// and nothing changes, when there isn't one per row (Join Field's new columns).
     pub fn push_column(&mut self, values: Vec<Value>) -> Result<(), Vec<Value>> {
@@ -662,6 +686,46 @@ mod tests {
         ds.push(None, vec![Value::Text("b".into()), Value::Int(2)]);
         ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(3.0, 4.0))), vec![Value::Text("c".into())]);
         ds
+    }
+
+    #[test]
+    fn a_subset_keeps_the_order_it_is_given_and_numbers_its_rows() {
+        let ds = layer();
+        let names = |f: &Features| f.rows().map(|r| (r.id(), r.value(0).clone())).collect::<Vec<_>>();
+        let t = |s: &str| Value::Text(s.into());
+        assert_eq!(names(&ds.features.subset(&[0, 2])), [(1, t("a")), (2, t("c"))]);
+        // Out of order, as a selection made by clicking can be, and with a row past the last.
+        assert_eq!(names(&ds.features.subset(&[2, 0, 9])), [(1, t("c")), (2, t("a"))]);
+        // A row added afterwards takes the next id.
+        let mut out = Dataset::new("out", GeometryType::Point, ds.fields.clone());
+        out.features = ds.features.subset(&[2, 0]);
+        out.push(None, vec![]);
+        assert_eq!(out.features.row(2).map(RowRef::id), Some(3));
+    }
+
+    #[test]
+    fn a_subset_and_its_source_change_apart() {
+        let point = |x: f64| Some(Geometry::Point(rustgis_geom::Coord::new(x, 0.0)));
+        let n = crate::columns::PART + 10;
+        let mut source =
+            Features::from((0..n).map(|i| Feature::new(i as u64 + 1, point(i as f64), vec![Value::Int(i as i64)])).collect::<Vec<_>>());
+        // The first part whole, so it is shared, and two rows of the second.
+        let listed: Vec<usize> = (0..crate::columns::PART).chain([n - 5, n - 1]).collect();
+        let mut subset = source.subset(&listed);
+        let other = source.subset(&listed);
+        assert_eq!(subset.geometry(listed.len() - 1), point((n - 1) as f64).as_ref());
+        // A change to either copies the shared part first, telling the hook, and leaves the others as they were.
+        let ((), fired) = crate::before_rows_copy(Box::new(|| {}), || {
+            subset.set_value(2, 0, Value::Int(-2));
+        });
+        assert!(fired);
+        assert_eq!((source.value(2, 0), other.value(2, 0)), (&Value::Int(2), &Value::Int(2)));
+        let ((), fired) = crate::before_rows_copy(Box::new(|| {}), || {
+            source.set_value(0, 0, Value::Int(-1));
+            source.set_geometry(1, None);
+        });
+        assert!(fired);
+        assert_eq!((other.value(0, 0), other.geometry(1)), (&Value::Int(0), point(1.0).as_ref()));
     }
 
     #[test]
