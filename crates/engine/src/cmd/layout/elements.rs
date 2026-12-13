@@ -5,7 +5,7 @@ use rustgis_map::layout::LINE_BOX_MM;
 
 /// Copies an element, offset a little so the copy shows, on top of the others.
 pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> CmdResult {
-    let id = element_id(p)?;
+    let id = element_id(s, p)?;
     let (dx, dy) = (f(p, "dx").unwrap_or(5.0), f(p, "dy").unwrap_or(5.0));
     if dx.abs() > 5000.0 || dy.abs() > 5000.0 {
         return Err("the copy's offset is up to 5000 mm".into());
@@ -13,7 +13,7 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     let li = index(s, p)?;
     let l = active(s, p)?;
     let e = l.element(id).cloned().ok_or_else(|| format!("no element {id}"))?;
-    let name = numbered(&e.name, |n| l.elements.iter().any(|x| x.name == n));
+    let name = numbered(&e.name, |n| l.named(n).next().is_some());
     let profile = e.kind.is_profile();
     let copy = l.add(name.clone(), (e.x + dx, e.y + dy, e.w, e.h), e.kind);
     if let Some(c) = l.element_mut(copy) {
@@ -260,7 +260,7 @@ pub(in crate::cmd::layout) enum ShadowParam {
 }
 
 /// Said when a shadow is given to a kind that doesn't draw one yet.
-pub(in crate::cmd::layout) const NO_SHADOW: &str = "only a rectangle casts a shadow so far";
+pub(in crate::cmd::layout) const NO_SHADOW: &str = "only a rectangle or an ellipse casts a shadow so far";
 
 /// An element's `shadow` from `p` (#3458): `null` for none, else `{"dx"?, "dy"?, "blur"?, "color"?,
 /// "opacity"?}` over `current`, the keys it doesn't give keeping theirs (a new one is 1.5 mm right,
@@ -1122,6 +1122,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         held.extend(held_rows(p));
     }
     say_held(s, "Add Element", held);
+    if kind == "northArrow" {
+        update::say_svg_arrow_keys_ignored(s, i, id, p, "Add Element");
+    }
     if kind == "chart"
         && let Some(v) = p.get("barOutline")
         && let Some(said) = nested_ignored_keys("layout.addElement barOutline", v, OUTLINE_STYLE_KEYS)
@@ -1510,6 +1513,8 @@ const ADD_NORTH_ARROW_KEYS: &[&str] = &[
     "halo",
     "haloColor",
     "haloWidth",
+    "svg",
+    "path",
 ];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
@@ -2093,7 +2098,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "northArrow", "bold": true})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, rotation, style, fill, outline, font, fallback, halo, haloColor, haloWidth)"
+            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, rotation, style, fill, outline, font, fallback, halo, haloColor, haloWidth, svg, path)"
         );
 
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();

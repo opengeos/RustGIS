@@ -749,6 +749,11 @@ becomes a layer per type, points on top. Features keep their ids between views f
 integer primary key; a table without one has its rows numbered as read, so theirs can change
 between views.
 
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE` with a backslash.
+Decimals are compared as the numbers RustGIS reads; a condition on a `FLOAT`, `DOUBLE`,
+`BIGINT UNSIGNED`, `YEAR`, `BIT`, `DATE`, `DATETIME` or `TIMESTAMP` column, or a `TINYINT(1)` flag, stays with the layer.
+
 Passwords are never written to the project and last for the session unless you opt in with
 **Remember on this computer** for a named desktop connection. The same exact-address reconnect,
 chooser and Forget rules in [Named connections](#named-connections) apply. `MYSQL_PWD` can serve when you explicitly
@@ -791,6 +796,8 @@ more rows match than a view draws; small tables are loaded whole. Curves are lin
 coordinates converted to longitude/latitude. Only rows with the first non-null geometry's SRID
 are read; give `"crs"` for SRID 0. Mixed geometry families become separate layers. An integer
 primary key provides stable feature ids; without one (including views), ids are numbered as read.
+A definition query on a layer read a view at a time is sent to the server as it is for
+[PostgreSQL](#postgresql-and-postgis), for the same part of it, except a `LIKE`, a list of more than 10 texts, a float too small to be normal, more than 2,000 values, and a `BIT`, `DATE`, `DATETIME`, `DATETIME2`, `SMALLDATETIME` or `DATETIMEOFFSET` column, which the layer applies.
 
 `date` columns are read as dates, and `datetime`, `datetime2` and `smalldatetime` columns as
 date-times without a zone. A `datetimeoffset` keeps its offset. RustGIS keeps times to the
@@ -1795,6 +1802,24 @@ exporting it (`layer.addData`, `share.exportRaster`) give the full size as `over
 and the MCP server see it too. A GeoTIFF read in place that is added before its overview is in
 (the desktop app, the browser) answers `"reading": true`, sized by its header when that is in, and
 with `null` for its size and bands until then.
+`raster.info` (Data › Raster Information) also says what is drawn and how the file is stored,
+beside its earlier keys: `stretchSettings` (the stretch's parameters, such as a percent clip's `low`
+and `high`, a standard deviation's `n` or a custom stretch's `min` and `max`, and `dra`);
+`drawnBounds` (the `min` and `max` each drawn band is stretched between, as `"from": "layer"`; with
+DRA on they follow the pixels in view, known only as the map draws, so it says `"from": "view"` with
+`"bands": null`, unless the stretch's bounds are fixed; a layer drawn by classes, a colour table or
+relief has no bands); `extentInCrs` (the extent in the raster's own system, with its `unit`),
+`cellSizeUnit` and `cellSizeText` (the cell size to 12 significant digits, such as `0.2 × 0.2 m`);
+and `file` (`format`, `GeoTIFF` for a TIFF holding GeoTIFF keys and `TIFF` for one placed by a
+world file; `compression`; and `overviews` with the number held `internal`, the images marked as
+reduced-resolution, and an `external` `.ovr` beside the file, named with its levels when its header
+reads and `"read": false`, as its pixels aren't used; a `note` says when a count may be off, as
+past 64 images or at one that couldn't be read, or when the GeoTIFF keys couldn't be read). A GeoTIFF's compression and overviews are read from the header of a file on
+this computer, and only for the app's own commands: for the Assistant, MCP and plugins, as for a web
+address (its query left out) or a layer read in place, `file` gives the format alone with a `note`
+saying why, as it does when the header can't be read. A computed layer's `file` is `null` until the
+project is saved and opened again; after that it is held in the project as a GeoTIFF and reported
+as one.
 `share.exportRaster` writes an untiled GeoTIFF, in strips of rows, with an 8-bit grey band (a
 hillshade, say) as bytes and another single band as 32-bit floats (so is an RGBA raster with a NaN
 colour that isn't see-through); with `"cog": true` it writes a cloud-optimised one: 512-pixel
@@ -1908,6 +1933,17 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+**Classify** draws one band in classes, worked out by the same methods as Graduated Colors, or
+typed by hand with **Manual** (`raster.symbology` with `"method": "manual", "breaks": [5, 10, 15]`):
+each number is a class's upper bound, the band's largest value closes the last class, and at most
+32 classes are made. Fixed bounds keep the classes the same on two rasters, or on a raster and the
+points it was interpolated from. The first manual class's legend row reads "≤ 5", as the band's
+smallest value may lie on either side of its bound. Manual with no `breaks` keeps the layer's
+current Classify breaks on the same band, and changing the mask keeps manual breaks as they are.
+Moving a manual bound keeps the class labels and colours set by hand while there are as many
+classes; with more or fewer, they are dropped and RustGIS says how many. Another colour scheme
+replaces the colours set by hand, and that is said too.
 
 Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
 position on the stretch without rounding that position to a 256-step grid. Continuous ramps

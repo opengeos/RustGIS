@@ -630,6 +630,11 @@ pub trait FeatureSource: Send + Sync {
     fn measured_extent(&self) -> Option<Result<Extent>> {
         None
     }
+    /// Whether its ids are the rows' numbers as a read gives them (a table without a key), so a
+    /// read of other rows, as under another definition query, can give a feature another's id.
+    fn numbers_rows(&self) -> bool {
+        false
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -641,6 +646,13 @@ pub trait FeatureSource: Send + Sync {
     /// leaves drawing alone.
     fn visits_chunks(&self) -> bool {
         self.streams_chunks()
+    }
+    /// Whether a view the source reads only a sample of, under a definition query the source
+    /// doesn't apply whole, is walked ([`FeatureSource::visit_chunks`]) for the matches. A view's
+    /// read has no Cancel, so a source whose walk would go on after the view moved on (a
+    /// database) draws its sample instead.
+    fn walks_views(&self) -> bool {
+        self.visits_chunks()
     }
     /// Whether a read by area ([`FeatureSource::visit_chunks`] with an extent) gives every
     /// feature of a whole read whose shape meets the area: false where some can't be placed by

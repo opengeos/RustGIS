@@ -241,6 +241,15 @@ impl Session {
             // The layout itself is kept by its identity with what is measured (`cmd::shown`).
             let (_, frame) = crate::cmd::layout::frame_zoom_target(self, &Value::Object(params.clone()))?;
             params.insert("element".into(), json!(frame));
+            // And the layer it zooms to by its id, as the other zooms are: a name is looked up
+            // again when it lands, after layers may have been renamed.
+            let given = Value::Object(params.clone());
+            if crate::cmd::ps(&given, "to") == Some("layer")
+                && let Some((_, ids)) = crate::cmd::layout::frame_zoom_layers(self, &given)
+                && let Some(id) = ids.first()
+            {
+                params.insert("layer".into(), json!(id));
+            }
         }
         // A QGIS project's import runs on a copy that borrows the logins its services need: they
         // are opened here, before its approval and its read record the accounts they are checked
@@ -1312,9 +1321,10 @@ impl Session {
         self.policy.epoch.store(self.opened, std::sync::atomic::Ordering::SeqCst);
     }
     /// Carries the complete admitted predicate, including enclosing scopes and reach marks,
-    /// into the assigned point cloud opens of the project this command is about to install.
+    /// into the opens off the frame of the project this command is about to install (its assigned
+    /// point clouds and its saved database layers).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn replacement_point_cloud_still(&self) -> rustgis_data::source::remote::Still {
+    pub(crate) fn replacement_still(&self) -> rustgis_data::source::remote::Still {
         use rustgis_data::source::remote;
 
         let mut still = super::scope::replacement_still(

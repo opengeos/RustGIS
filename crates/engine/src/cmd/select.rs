@@ -805,7 +805,9 @@ fn tile_features(
         if !data || !t.draws() || t.opacity <= 0.0 || !keep(i) {
             continue;
         }
-        let picked = draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len());
+        // Its tiles read under the open guard the layer kept, as when it is drawn (#4005).
+        let picked =
+            t.open_guard.with(|| draw::pick(&rustgis_render::tile_spec(t), at.x, at.y, m_per_px, tol_px as f32, limit - out.len()));
         for p in &picked {
             let attrs: serde_json::Map<String, Value> = p
                 .props

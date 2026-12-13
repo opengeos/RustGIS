@@ -41,7 +41,7 @@ mod frame;
 #[cfg(test)]
 pub(crate) use frame::scale_box_auto;
 use frame::*;
-pub(crate) use frame::{frame_zoom_layers, frame_zoom_target};
+pub(crate) use frame::{frame_zoom_layers, frame_zoom_map, frame_zoom_target};
 #[cfg(test)]
 pub(crate) use text::text_fit_losses;
 mod inputs;
@@ -266,7 +266,8 @@ pub fn commands() -> Vec<C> {
                 r##""angle"?: degrees anticlockwise from pointing right, centred on the page unless x or y is given (line, arrow; it sets the box and the direction, so w, h and dir are not used with it), "##,
                 r##""length"?: mm (line, arrow: how long it is, 0.1 to 5000; along angle with an angle, else along dir (horizontal by default), and without angle not given with w or h; a length under 1.3 that an angle can't draw within 0.025 mm of it, as it draws lines under 0.25 mm across level or upright, is refused; default, with neither, 40% of the page's shorter side and at least 10 mm, which a falling or rising line takes as its box's width, so the line is about 17% longer), "##,
                 r##""image"?: base64, "##,
-                r##""path"?: picture file (picture: read, and remembered as its file, so a picture whose image goes missing names it and layout.update can read it again; an address is refused, and image and path together; refused in the browser, which has no file paths: give its image; refused for other kinds), "##,
+                r##""svg"?: SVG text (northArrow: drawn in place of the arrow and its N, which the SVG draws itself as paths, in fill and outline where it has param(fill) and param(outline), and turned with the map; refused when it has filters, text, images, links to other files or animation, or more than a marker's SVG may, or over 256 KiB of text; the style, font, fallback and halo are kept and have no effect while it has one, and giving them says so; refused for other kinds), "##,
+                r##""path"?: picture file (picture: read, and remembered as its file, so a picture whose image goes missing names it and layout.update can read it again; an address is refused, and image and path together; northArrow: an SVG file, read as svg is, not remembered, svg and path together refused; refused in the browser, which has no file paths: give its image or svg; refused for other kinds), "##,
                 r##""layer"?: name|id (table, chart; colorbar: a raster layer, default the top visible raster with a colour scale, not drawn by classes, which a legend lists; profile: a raster layer held whole, not read in place, default the top one shown), "##,
                 r##""field"?: (chart: a numeric field, default the layer's first; any field when it groups and counts, default then the field it groups by), "##,
                 r##""label"?: a field (chart: each bar's label when not grouped), "##,
@@ -342,7 +343,7 @@ pub fn commands() -> Vec<C> {
         C::new("layout.update", "Element Properties", "Publish › Element", update).inputs(update_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             concat!(
                 r##"{"layout"?, "##,
-                r##""element": id, "##,
+                r##""element": id|name (a name is matched ignoring ASCII case; one that several elements of an older project share asks for the id), "##,
                 r##""x"?, "##,
                 r##""y"?, "##,
                 r##""w"?, "##,
@@ -455,9 +456,10 @@ pub fn commands() -> Vec<C> {
                 r##""sort"?: field|null (table, as in layout.addElement, of the layer it will show; null returns to the layer's order; another "layer" without it drops it), "##,
                 r##""descending"?: bool, "selectedOnly"?: bool (table, as in layout.addElement; null leaves each as it is), "##,
                 r##""image"?: base64 (picture: its new image, its file no longer remembered, which is said when it had one), "##,
-                r##""path"?: a PNG or JPEG file (picture: read again, its image replacing the one it has, and remembered as its file; a file missing, over 16 MB, not a PNG or JPEG, or one that can't be drawn is refused and the picture left as it was; image and path together are refused; refused in the browser, which has no file paths: give its image; null leaves each as it is; refused for other elements), "##,
+                r##""svg"?: SVG text (northArrow: as in layout.addElement; null or blank removes it and brings the arrow back; refused for other elements), "##,
+                r##""path"?: a PNG or JPEG file (picture: read again, its image replacing the one it has, and remembered as its file; a file missing, over 16 MB, not a PNG or JPEG, or one that can't be drawn is refused and the picture left as it was; image and path together are refused; refused in the browser, which has no file paths: give its image; northArrow: an SVG file read as svg is, svg and path together refused; null leaves each as it is; refused for other elements), "##,
                 r##""background"?: {"fill"?, "outline"?, "width"?, "radius"?, "padding"?, as in layout.addElement, the keys not given keeping theirs} | null (removes it); a map frame takes none, "##,
-                r##""shadow"?: {"dx"?: mm right, "dy"?: mm down (each -25 to 25; default 1.5 and 2), "blur"?: mm the edge spreads (0 to 12, default 3), "color"?: "#RRGGBB"|"#RRGGBBAA" (default black), "opacity"?: 0 to 1 (default 0.35)}, the keys not given keeping theirs | null (removes it) (a soft shadow drawn just under the element, cast by its fill and outline and turned with it; in PNG at the export's resolution, in PDF and SVG as a picture of up to 300 dpi under its vectors; only a rectangle casts one so far)}"##,
+                r##""shadow"?: {"dx"?: mm right, "dy"?: mm down (each -25 to 25; default 1.5 and 2), "blur"?: mm the edge spreads (0 to 12, default 3), "color"?: "#RRGGBB"|"#RRGGBBAA" (default black), "opacity"?: 0 to 1 (default 0.35)}, the keys not given keeping theirs | null (removes it) (a soft shadow drawn just under the element, cast by its fill and outline and turned with it; in PNG at the export's resolution, in PDF and SVG as a picture of up to 300 dpi under its vectors; only a rectangle or an ellipse casts one so far)}"##,
             ),
 
         ),
@@ -465,13 +467,13 @@ pub fn commands() -> Vec<C> {
             r#"{"layout"?, "x"?: [mm] (vertical guides, from the page's left edge), "y"?: [mm] (horizontal guides, from its top edge), "clear"?: bool (remove every guide first)}"#,
         ),
         C::new("layout.duplicateElement", "Duplicate Element", "Publish › Element", duplicate_element).inputs(object_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layout"?, "element": id, "dx"?, "dy"?: mm (offset of the copy, default 5)}"#,
+            r#"{"layout"?, "element": id|name, "dx"?, "dy"?: mm (offset of the copy, default 5)}"#,
         ),
         C::new("layout.arrange", "Arrange Element", "Publish › Element", arrange).inputs(object_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layout"?, "element": id, "to": "front"|"forward"|"backward"|"back" (later elements are drawn over earlier ones: front puts it over every other, forward over the one above it, backward under the one below, back under every other)}"#,
+            r#"{"layout"?, "element": id|name, "to": "front"|"forward"|"backward"|"back" (later elements are drawn over earlier ones: front puts it over every other, forward over the one above it, backward under the one below, back under every other)}"#,
         ),
         C::new("layout.removeElement", "Delete Element", "Publish › Element", |s, p| {
-            let id = element_id(p)?;
+            let id = element_id(s, p)?;
             let named = maps_layouts_name(&s.project);
             let l = active(s, p)?;
             // A frame's surrounds go with it: a locked one keeps the frame too.
@@ -498,9 +500,9 @@ pub fn commands() -> Vec<C> {
             say_map_texts(s, &named);
             Ok(Value::Null)
         }).inputs(object_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
-        .params(r#"{"layout"?, "element": id}"#),
+        .params(r#"{"layout"?, "element": id|name}"#),
         C::new("layout.frameZoom", "Zoom Frame", "Publish › Map Frame", frame_zoom).inputs(frame_zoom_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layout"?, "element"?: frame id, "frame"?: (as element), "to"?: "view" (the map view's extent, bearing and pitch; the default)|"full"|"selection"|"layer", "layer"?: name|id}"#,
+            r#"{"layout"?, "element"?: frame id|name, "frame"?: (as element), "to"?: "view" (the map view's extent, bearing and pitch; the default)|"full"|"selection"|"layer", "layer"?: name|id}"#,
         )
         // A layer read in place measures the features its definition query shows.
         .read_ahead("Zoom Frame", true, |s, p, _| {
@@ -574,14 +576,45 @@ fn active<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut Layout, String> {
     s.project.layouts.get_mut(i).ok_or_else(|| "open a layout first".to_string())
 }
 
-fn element_id(p: &Value) -> Result<u32, String> {
+/// The command's `element`: its id, or its name in the command's layout.
+fn element_id(input: &impl super::InputSource, p: &Value) -> Result<u32, String> {
+    if let Some(Value::String(name)) = p.get("element") {
+        let i = index(input, p)?;
+        let l = input.input_context().project.layouts.get(i).ok_or("open a layout first")?;
+        return element_named(l, name);
+    }
     p.get("element").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| "element is required".to_string())
+}
+
+fn element_named(l: &Layout, name: &str) -> Result<u32, String> {
+    // As given: a loaded file's name keeps the spaces at its ends.
+    let ids: Vec<u32> = l.named(name).collect();
+    let shown = crate::project::short_name(name);
+    match ids.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(format!("no element '{shown}'")),
+        _ => {
+            let list = ids.iter().take(10).map(u32::to_string).collect::<Vec<_>>().join(", ");
+            let more = if ids.len() > 10 { ", …" } else { "" };
+            Err(format!("{} elements are named '{shown}': give the id ({list}{more})", ids.len()))
+        }
+    }
+}
+
+/// Refuses to rename element `id` to a name another element of its layout has. Its own name, ignoring
+/// ASCII case, is its own, also where a saved project repeats it.
+fn name_free(l: &Layout, id: u32, name: &str) -> Result<(), String> {
+    let own = l.element(id).is_some_and(|e| e.name.eq_ignore_ascii_case(name));
+    if !own && l.named(name).next().is_some() {
+        return Err(format!("another element is named '{}'", crate::project::short_name(name)));
+    }
+    Ok(())
 }
 
 /// Moves an element in the layout's drawing order: a legend brought to the front is drawn over
 /// the map frame under it, and is the one a click there picks.
 fn arrange(s: &mut Session, p: &Value) -> CmdResult {
-    let id = element_id(p)?;
+    let id = element_id(s, p)?;
     let to = ps(p, "to").and_then(Arrange::from_name).ok_or("to is front, forward, backward or back")?;
     let named = maps_layouts_name(&s.project);
     let l = active(s, p)?;

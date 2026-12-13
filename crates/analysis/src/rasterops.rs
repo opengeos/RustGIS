@@ -468,19 +468,50 @@ pub fn band_math(r: &Raster, expr: &str) -> Result<Vec<f32>, String> {
 /// [`band_math`], with how many cells came out finite but past the range of 32-bit floats and
 /// were stored as no-data ([`past_f32_note`]).
 pub fn band_math_reported(r: &Raster, expr: &str) -> Result<(Vec<f32>, usize), String> {
-    band_math_on(None, r, expr)
+    band_math_on(None, r, expr, &[]).map(|(cells, past, _)| (cells, past))
 }
 
-/// [`band_math_reported`] on `threads` threads (none: as many as pay off): each cell on its own,
+/// Where an expression can't be worked out: the cells where it holds are no-data, and are counted
+/// so the caller says so. A cell with no value in the band is not counted (it has none anyway).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Undefined {
+    /// The band (from 1, as in the expression) is at or below the limit.
+    AtMost(usize, f64),
+    /// The band (from 1, as in the expression) is at or above the limit.
+    AtLeast(usize, f64),
+    /// The two bands (from 1, as in the expression) add up to exactly the value.
+    SumIs(usize, usize, f64),
+}
+
+impl Undefined {
+    fn holds(self, vals: &[f64]) -> bool {
+        let band = |b: usize| b.checked_sub(1).and_then(|i| vals.get(i)).copied();
+        match self {
+            Undefined::AtMost(b, limit) => band(b).is_some_and(|v| v <= limit),
+            Undefined::AtLeast(b, limit) => band(b).is_some_and(|v| v >= limit),
+            Undefined::SumIs(a, b, sum) => band(a).zip(band(b)).is_some_and(|(x, y)| x + y == sum),
+        }
+    }
+}
+
+/// [`band_math_reported`] for an expression that is undefined where any of `undefined` holds (an
+/// index that divides by a band, say): those cells are no-data, and their number is the third of
+/// the answer.
+pub fn band_math_guarded(r: &Raster, expr: &str, undefined: &[Undefined]) -> Result<(Vec<f32>, usize, usize), String> {
+    band_math_on(None, r, expr, undefined)
+}
+
+/// [`band_math_guarded`] on `threads` threads (none: as many as pay off): each cell on its own,
 /// so rows go on several threads (#1252), each with its own band values.
-fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str) -> Result<(Vec<f32>, usize), String> {
+fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str, undefined: &[Undefined]) -> Result<(Vec<f32>, usize, usize), String> {
     let e = Expr::parse(expr, r.band_count())?;
     let (w, h) = (r.width as usize, r.height as usize);
     let mut out = new_band(w, h, NODATA)?;
     if w == 0 {
-        return Ok((out, 0));
+        return Ok((out, 0, 0));
     }
     let past = std::sync::atomic::AtomicUsize::new(0);
+    let skipped = std::sync::atomic::AtomicUsize::new(0);
     // A cell reads every band and evaluates the expression: about a unit a band.
     let work = w.saturating_mul(h).saturating_mul(r.band_count().max(1));
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(h, work, 0));
@@ -498,11 +529,15 @@ fn band_math_on(threads: Option<usize>, r: &Raster, expr: &str) -> Result<(Vec<f
                         *val = if r.is_valid(v) { f64::from(v) } else { f64::NAN };
                     }
                 }
+                if undefined.iter().any(|u| u.holds(vals)) {
+                    skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 *slot = stored_counting(e.eval(vals), &past);
             }
         },
     )?;
-    Ok((out, past.into_inner()))
+    Ok((out, past.into_inner(), skipped.into_inner()))
 }
 
 /// A remap's cells, its ranges whose low end isn't below the high end, which match nothing, and
@@ -3662,9 +3697,9 @@ mod tests {
                 .unwrap();
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for expr in ["(b1 - b2) / (b1 + b2)", "b3 * 2 + 1 / b1"] {
-            let one = band_math_on(Some(1), &r, expr).unwrap().0;
+            let one = band_math_on(Some(1), &r, expr, &[]).unwrap().0;
             for threads in [2, 7, 16] {
-                assert_eq!(bits(&band_math_on(Some(threads), &r, expr).unwrap().0), bits(&one), "{expr}, {threads} threads");
+                assert_eq!(bits(&band_math_on(Some(threads), &r, expr, &[]).unwrap().0), bits(&one), "{expr}, {threads} threads");
             }
         }
         let f = |c: i64, row: i64| (c % 5 != 0).then(|| r.value(1, c, row).map(|v| f64::from(v) / ((c - row) as f64))).flatten();
@@ -4794,6 +4829,24 @@ mod tests {
         assert_eq!(out, vec![20.0, NODATA, 60.0, 80.0]);
         let both = band_math(&r, "b1 + b2").unwrap();
         assert_eq!(both, vec![NODATA, NODATA, NODATA, 44.0]);
+    }
+
+    #[test]
+    fn band_math_guarded_leaves_undefined_cells_without_a_value_and_counts_them() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let b1 = vec![1.0, 2.0, 3.0, 4.0];
+        let b2 = vec![0.5, 0.0, -1.0, NODATA];
+        let r = Raster::new("g", 2, 2, vec![b1, b2], gt, Crs::LonLat, Some(NODATA as f64), ColorHint::Gray, "Float32").unwrap();
+        // Band 2 at or below 0 is undefined: two cells; the cell with no value in it isn't counted.
+        let (cells, past, skipped) = band_math_guarded(&r, "b1 / b2", &[Undefined::AtMost(2, 0.0)]).unwrap();
+        assert_eq!((cells, past, skipped), (vec![2.0, NODATA, NODATA, NODATA], 0, 2));
+        let (cells, _, skipped) = band_math_guarded(&r, "b1 + b2", &[Undefined::AtLeast(1, 3.0)]).unwrap();
+        assert_eq!((cells, skipped), (vec![1.5, 2.0, NODATA, NODATA], 2));
+        // Nothing undefined: nothing counted.
+        assert_eq!(band_math_guarded(&r, "b1", &[Undefined::AtMost(2, -5.0)]).unwrap().2, 0);
+        // Any of several conditions: 1 + 0.5 is the sum, and band 1 is 3.5 or more in the last cell.
+        let either = [Undefined::SumIs(1, 2, 1.5), Undefined::AtLeast(1, 3.5)];
+        assert_eq!(band_math_guarded(&r, "b1 + b2", &either).unwrap(), (vec![NODATA, 2.0, 2.0, NODATA], 0, 2));
     }
 
     #[test]
