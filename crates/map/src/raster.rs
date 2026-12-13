@@ -58,6 +58,11 @@ pub struct RasterLayer {
     /// instead of the file again (see [`shared_files`]). Reading gives it that file and clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_same: Option<u32>,
+    /// Set when reading found `embedded_same` naming no file it could share (a hand edit: no such
+    /// layer, one without a file, or an id two layers have), for the project reader to say as a
+    /// loss and clear. Never saved.
+    #[serde(skip)]
+    pub embedded_lost: bool,
     /// For a raster GDAL reads: the subdataset added (a NetCDF variable), so it is read again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subdataset: Option<String>,
@@ -565,6 +570,7 @@ impl RasterLayer {
             file_name: None,
             embedded: None,
             embedded_same: None,
+            embedded_lost: false,
             subdataset: sub.filter(|_| !elevation).map(String::from),
             crs: self.crs.clone().filter(|_| !elevation),
             time_zarr: None,
@@ -633,6 +639,7 @@ impl RasterLayer {
             file_name: None,
             embedded: None,
             embedded_same: None,
+            embedded_lost: false,
             subdataset: None,
             crs: None,
             time_zarr: None,
@@ -701,6 +708,7 @@ impl RasterLayer {
             file_name: Some(file_name.into()),
             embedded: Some(bytes),
             embedded_same: None,
+            embedded_lost: false,
             subdataset: None,
             crs: None,
             time_zarr: None,
@@ -776,6 +784,7 @@ impl RasterLayer {
             file_name: None,
             embedded: None,
             embedded_same: None,
+            embedded_lost: false,
             subdataset: None,
             crs: None,
             time_zarr: None,
@@ -1390,6 +1399,7 @@ impl RasterLayer {
             file_name: _,
             embedded: _,
             embedded_same: _,
+            embedded_lost: _,
             subdataset,
             crs,
             time_zarr,
@@ -2474,11 +2484,12 @@ pub(crate) mod shared_files {
             .collect();
         for r in layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
             // One naming a layer without a file, or an id two layers have (a hand edit), is left
-            // without data, as a corrupt embedded file is.
+            // without data, as a corrupt embedded file is, and marked for the project reader to say.
             if let Some(id) = r.embedded_same.take()
                 && r.embedded.is_none()
             {
                 r.embedded = files.get(&id).cloned();
+                r.embedded_lost = r.embedded.is_none();
             }
         }
         Ok(layers)
@@ -4436,6 +4447,7 @@ impl RasterLayer {
             file_name: _,
             embedded,
             embedded_same: _,
+            embedded_lost: _,
             subdataset: _,
             crs: _,
             time_zarr,
@@ -5243,6 +5255,8 @@ mod tests {
         let files: Vec<Option<&[u8]>> =
             read.layers.iter().map(|l| l.raster.as_ref().unwrap().embedded.as_ref().map(|f| f.as_slice())).collect();
         assert_eq!(files, [Some(b"first".as_slice()), Some(b"second"), None, Some(b"third"), Some(b"third")]);
+        let lost: Vec<bool> = read.layers.iter().map(|l| l.raster.as_ref().unwrap().embedded_lost).collect();
+        assert_eq!(lost, [false, false, true, false, false]);
     }
 
     /// What reading the pixels lost is said once; a look applied after that (bands the file
