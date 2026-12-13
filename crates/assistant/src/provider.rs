@@ -1248,7 +1248,7 @@ fn gemini_assembled(events: &[Value]) -> Value {
     let mut parts: Vec<Value> = Vec::new();
     let mut finish = Value::Null;
     let mut feedback = Value::Null;
-    let usage = events.iter().rev().find_map(|e| e.get("usageMetadata"));
+    let usage = events.iter().rev().find_map(|e| e.get("usageMetadata").filter(|u| u.is_object()));
     for e in events {
         if let Some(f) = e.get("promptFeedback") {
             feedback = f.clone();
