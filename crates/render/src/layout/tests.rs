@@ -11621,6 +11621,7 @@ fn a_clock_printed_in_utc_for_want_of_a_time_zone_is_said() {
 #[test]
 fn a_frame_shows_the_features_reaching_into_its_box() {
     use rustgis_data::{Dataset, Geometry};
+    // `push` takes any shape: one layer, whatever its type says, holds a row of each kind tried.
     let mut ds = Dataset::new("shapes", GeometryType::Polygon, vec![]);
     let at = |x: f64, y: f64| Coord::new(x, y);
     let square = |d: f64| vec![at(-d, -d), at(d, -d), at(d, d), at(-d, d), at(-d, -d)];
@@ -11671,6 +11672,7 @@ fn a_shaped_tilted_or_globe_frame_shows_what_it_draws() {
     use rustgis_data::{Dataset, Geometry};
     use rustgis_map::layout::FrameShape;
     let at = |x: f64, y: f64| Coord::new(x, y);
+    // `push` takes any shape, so points go in too, whatever the layer's type says.
     let of = |geometry: Vec<Geometry>| {
         let mut ds = Dataset::new("g", GeometryType::Polygon, vec![]);
         for g in geometry {
