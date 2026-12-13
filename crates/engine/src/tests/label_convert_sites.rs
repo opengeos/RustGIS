@@ -584,3 +584,93 @@ fn a_conversion_prepared_tilted_and_landing_straight_down_is_refused() {
     assert!(error.contains("changed while the labels were placed"), "{error}");
     assert!(s.map().layer_by_name("Cities Annotation").is_none());
 }
+
+/// Each label of the layer in the command's view: its text, centre and drawn size.
+fn shown_labels(s: &Session, layer: &str) -> Vec<(String, (f32, f32), f32)> {
+    let mut map = s.map().detached();
+    let id = map.layer_by_name(layer).unwrap().id;
+    map.layer_mut(id).unwrap().labels.enabled = true;
+    let (width, height) = s.view_size;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let frame = rustgis_render::render_offscreen(&mut map, &view).expect("a frame");
+    frame.keyed_labels().filter(|(k, _)| k.0 == id).map(|(_, l)| (l.text.clone(), (l.center_x(), l.y), l.size)).collect()
+}
+
+/// Converts Countries with stacking and a smallest size; returns its labels as they were drawn.
+fn convert_reshaped(s: &mut Session, stack: bool, min_size: Value) -> Vec<(String, (f32, f32), f32)> {
+    s.run("labels.placement", &json!({"layer": "Countries", "stack": stack, "minSize": min_size})).unwrap();
+    let before = shown_labels(s, "Countries");
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    before
+}
+
+/// Every label has a point at its place with its text, and its size in SIZE, times `factor`
+/// (the layer's reference scale's), or else the class's.
+fn assert_same_form(s: &Session, before: &[(String, (f32, f32), f32)], factor: f32) {
+    let layer = s.map().layer_by_name("Countries Annotation").unwrap();
+    let (ds, class) = (&layer.dataset, layer.labels.default.size);
+    let points = points(s, "Countries Annotation");
+    let size = ds.field_index("SIZE");
+    for (text, at, drawn) in before {
+        let row = points.iter().position(|(t, p)| t == text && near(*p, *at));
+        let row = row.unwrap_or_else(|| panic!("{text:?}: no point with its text at {at:?}"));
+        let kept = size.and_then(|f| ds.value(row, f).as_f64()).map_or(class, |v| v as f32);
+        assert!((kept * factor - drawn).abs() < 0.01, "{text:?}: {kept} for a label drawn at {drawn}");
+    }
+}
+
+fn class_size(s: &Session) -> f32 {
+    s.map().layer_by_name("Countries").unwrap().labels.default.size
+}
+
+#[test]
+fn a_shrunk_and_a_stacked_label_convert_as_drawn() {
+    let mut s = world();
+    let full = class_size(&s);
+    let before = convert_reshaped(&mut s, true, json!(4));
+    assert!(before.iter().any(|(t, ..)| t.contains('\n')), "the sample stacks some");
+    assert!(before.iter().any(|(.., z)| *z < full), "and shrinks some");
+    assert_same_form(&s, &before, 1.0);
+    // And the annotation draws them so (one the layer didn't place is at its label point).
+    let (mut smaller, mut broken) = (false, false);
+    for (text, at, size) in shown_labels(&s, "Countries Annotation") {
+        if let Some((.., was)) = before.iter().find(|(t, a, _)| *t == text && near(*a, at)) {
+            assert!((was - size).abs() < 0.01, "{text:?}: {size}, was {was}");
+            (smaller, broken) = (smaller || size < full, broken || text.contains('\n'));
+        }
+    }
+    assert!(smaller && broken, "some of each are drawn");
+}
+
+#[test]
+fn stacking_alone_adds_no_size_field() {
+    let mut s = world();
+    let before = convert_reshaped(&mut s, true, Value::Null);
+    assert!(before.iter().any(|(t, ..)| t.contains('\n')));
+    assert_same_form(&s, &before, 1.0);
+    assert!(s.map().layer_by_name("Countries Annotation").unwrap().dataset.field_index("SIZE").is_none());
+}
+
+#[test]
+fn a_shrunk_label_by_size_expression_keeps_the_smaller_size() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().labels.default.by.size = Some("14".into());
+    let before = convert_reshaped(&mut s, false, json!(4));
+    assert!(before.iter().any(|(.., z)| *z < 14.0) && before.iter().any(|(.., z)| *z == 14.0));
+    assert_same_form(&s, &before, 1.0);
+}
+
+/// The annotation takes no reference scale, so SIZE is the size before the layer's.
+#[test]
+fn a_shrunk_label_under_a_reference_scale_keeps_its_unscaled_size() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let scale = s.map().scale();
+    s.map_mut().layer_mut(id).unwrap().reference_scale = Some(scale * 1.5);
+    let full = class_size(&s);
+    let before = convert_reshaped(&mut s, false, json!(4));
+    assert!(before.iter().any(|(.., z)| *z < full * 1.5));
+    let shrunk: Vec<_> = before.into_iter().filter(|(.., z)| *z < full * 1.5 - 0.01).collect();
+    assert_same_form(&s, &shrunk, 1.5);
+}
