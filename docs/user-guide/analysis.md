@@ -2277,7 +2277,11 @@ their name.
 - **Save** keeps the model in the project; **Export** writes it as a `*.model.json` file, which
   **Import** (or dropping the file on the window) opens again. A model from a file may not read
   or write files, use the network or run other software, including plugin and GeoLibre tools. **Copy Command** copies a `model.run` command that runs the model from the
-  Script pane, the command line or Python.
+  Script pane, the command line or Python. **Copy as Script** (or `model.script`) copies the
+  model as script lines instead, one `gp.run` per tool in run order, to carry on from there.
+  Connections become layer names, intermediate layers are kept (their `layer.remove` lines are
+  written commented out), and a model from a file is refused, as is a tool whose result must be
+  named but takes no output name, or that makes several layers.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step

@@ -66,6 +66,9 @@ pub fn commands() -> Vec<C> {
         }).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"name"?: model (default: the last), "graph"?: graph}"#),
+        C::new("model.script", "Model to Script", "Analyze › Geoprocessing", model_script).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE)
+            .view()
+            .params(r#"{"name"?: model (default: the last), "graph"?: write this graph instead}: the model as Script pane lines (one gp.run per tool), run nothing; refused for a model from a file"#),
         C::new("model.export", "Export Model", "Analyze › Geoprocessing", export_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"name"?: model (default: the last), "graph"?: export this graph instead, "path"?: "*.model.json" (else the file's text is returned)}"#),
@@ -1613,6 +1616,18 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
     s.trusted_models.remove(&name.to_ascii_lowercase());
     notify_graph_dropped(s, dropped);
     Ok(json!({"model": new_name}))
+}
+
+/// A model as Script pane lines ([`crate::model::script`]).
+fn model_script(s: &mut Session, p: &Value) -> CmdResult {
+    let (name, g, trusted) = model_graph(s, p)?;
+    // A script is the user's own and may touch files, which a model from a file may not.
+    if !trusted {
+        return Err(format!("{name} came in a file, so it can't become a script; make a new model with its steps"));
+    }
+    let text = crate::model::script(s, &g)?;
+    note_passed_graph(s, p);
+    Ok(json!({"model": name, "text": text}))
 }
 
 /// A model as a `*.model.json` file: written to `path`, or its text returned.

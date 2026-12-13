@@ -409,6 +409,24 @@ fn save(app: &mut RustGisApp) -> bool {
     }
 }
 
+/// Copies the canvas as script lines (`model.script`), saying why when it can't.
+fn copy_as_script(app: &mut RustGisApp, ctx: &egui::Context) {
+    let mut p = json!({"name": app.mb.name.trim(), "graph": app.mb.graph});
+    // By name for a model from a file, so the engine holds it to its rules.
+    if app.mb.imported
+        && let Some(saved) = &app.mb.saved_as
+    {
+        p = json!({"name": saved});
+    }
+    match app.run("model.script", p) {
+        Ok(v) => {
+            ctx.copy_text(v["text"].as_str().unwrap_or_default().to_string());
+            app.mb.log(tl!("Copied the script."), LogKind::Ok);
+        }
+        Err(e) => app.mb.log(e, LogKind::Error),
+    }
+}
+
 /// Runs the model on the canvas: on the desktop its tools on a thread of their own ([`readjob`]),
 /// the status bar showing it and Cancel; [`landed`] puts what it did in the canvas once it lands.
 fn run_model(app: &mut RustGisApp) {
@@ -814,6 +832,9 @@ fn toolbar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, problems: &[model::Pro
                         };
                         ui.ctx().copy_text(text);
                         app.mb.log(tl!("Copied the command."), LogKind::Ok);
+                    }
+                    if ui.button(tl!("Copy as Script")).on_hover_text(tl!("Copy the model as Script pane lines, one per tool")).clicked() {
+                        copy_as_script(app, ui.ctx());
                     }
                 });
             });

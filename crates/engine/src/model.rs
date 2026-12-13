@@ -868,6 +868,85 @@ fn rename(s: &mut Session, id: u32, wanted: &str) -> Option<String> {
     Some(name)
 }
 
+/// The graph as Script pane lines, one `gp.run` per tool in run order, without running anything.
+/// Connections become layer names, so a tool whose result is read by another, or has an output
+/// node, takes a name of its own in `output`. The intermediate results `run` removes are kept,
+/// their `layer.remove` lines commented out.
+pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<String, String> {
+    if let Some(p) = validate(s, g).first() {
+        return Err(p.message.clone());
+    }
+    let order = topological_order(g).ok_or("The model contains a loop.")?;
+    // Lowercased, as layer names are matched.
+    let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_lowercase()).collect();
+    taken.extend(s.project.tables.iter().map(|t| t.name.to_lowercase()));
+    let mut unique = |wanted: &str| {
+        let mut name = wanted.to_string();
+        let mut k = 1;
+        while !taken.insert(name.to_lowercase()) {
+            k += 1;
+            name = format!("{wanted} {k}");
+        }
+        name
+    };
+    // The layer name each node hands on.
+    let mut value: HashMap<&str, String> = HashMap::new();
+    let mut lines = Vec::new();
+    let mut intermediate = Vec::new();
+    for n in order.iter().filter_map(|&i| g.nodes.get(i)) {
+        if n.kind == ModelNodeKind::Input {
+            value.insert(n.id.as_str(), n.layer.clone().unwrap_or_default());
+            continue;
+        }
+        // An output's name went into its tool's line; an input passed straight through keeps its own.
+        let Some(tool) = tool_of(n).filter(|_| n.kind == ModelNodeKind::Tool) else { continue };
+        let mut params = match &n.params {
+            Value::Object(o) => o.clone(),
+            _ => serde_json::Map::new(),
+        };
+        for port in input_ports(n) {
+            let from: Vec<&str> = g
+                .edges
+                .iter()
+                .filter(|e| e.to == n.id && e.to_port == port.id)
+                .filter_map(|e| value.get(e.from.as_str()).map(String::as_str))
+                .collect();
+            if !from.is_empty() {
+                params.insert(port.id.into(), json!(from.join(";")));
+            }
+        }
+        let to: Vec<&ModelNode> = g.edges.iter().filter(|e| e.from == n.id).filter_map(|e| g.nodes.iter().find(|m| m.id == e.to)).collect();
+        if !to.is_empty() {
+            // Split and Kriging make several layers, so the one a connection carries has no name
+            // to write before the run.
+            if matches!(tool.id, "split" | "kriging") {
+                return Err(format!("{}: it makes several layers, so a script can't name the one connected to it", tool.name));
+            }
+            if !tool.params.iter().any(|p| p.name == "output" && p.kind == ParamKind::Text) {
+                return Err(format!("{}: it takes no output name, so a script can't name its result", tool.name));
+            }
+            let output = to.iter().find(|m| m.kind == ModelNodeKind::Output);
+            let given = match output {
+                Some(o) => Some(o.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output")),
+                None => params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()),
+            };
+            let wanted: String = given.unwrap_or(tool.name).chars().take(200).collect();
+            let name = unique(&wanted);
+            params.insert("output".into(), json!(name));
+            if output.is_none() {
+                intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
+            }
+            value.insert(n.id.as_str(), name);
+        }
+        lines.push(format!("gp.run {}", json!({"tool": tool.id, "params": params})));
+    }
+    if !intermediate.is_empty() {
+        lines.push("# Intermediate layers, which Run Model removes:".into());
+        lines.append(&mut intermediate);
+    }
+    Ok(lines.join("\n"))
+}
+
 /// The JSON a model file holds (`*.model.json`).
 pub const SCHEMA: &str = "https://rustgis.app/schemas/model-graph-v1.json";
 
