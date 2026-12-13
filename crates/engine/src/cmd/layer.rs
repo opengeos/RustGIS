@@ -2565,6 +2565,10 @@ pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::Read
 /// DBF picks with geometry follow the full Shapefile import path.
 fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
+    // An Esri package is refused by name, saying how to get at its data (#4159).
+    if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)) {
+        return Err(format!("{path}: {refused}"));
+    }
     let encoding = dbf_encoding(p)?;
     if !takes_dbf_encoding(path) {
         dbf_encoding_ignored(s, encoding.as_deref());
