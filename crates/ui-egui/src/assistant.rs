@@ -849,6 +849,10 @@ pub(crate) fn poll_keys(app: &mut RustGisApp, ctx: &egui::Context) {
         app.assistant.settings_pending = None;
         if let Some(cfg) = cfg {
             init_settings(app, &cfg);
+            // Not under the connect view: Back shows the conversation (`connectui::open_view`).
+            if app.connect.view {
+                app.assistant.settings = false;
+            }
         }
     }
 }
