@@ -217,7 +217,10 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         let bytes = self.bytes;
-        let _ = self.count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(bytes)));
+        let mut n = self.count.load(Ordering::Relaxed);
+        while let Err(now) = self.count.compare_exchange_weak(n, n.saturating_sub(bytes), Ordering::Relaxed, Ordering::Relaxed) {
+            n = now;
+        }
     }
 }
 
