@@ -805,8 +805,6 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
                 };
                 let wanted = n.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output");
                 let wanted: String = wanted.chars().take(200).collect();
-                // As the tool that would take the name trims it.
-                let wanted = wanted.trim_end().to_string();
                 // A tool's own layer is renamed; an input passed straight through (or a tool's
                 // table) stays as it is.
                 let source = g.edges.iter().find(|e| e.to == n.id && e.to_port == IN).and_then(|e| handed.get(e.from.as_str()).copied());
@@ -870,87 +868,90 @@ fn rename(s: &mut Session, id: u32, wanted: &str) -> Option<String> {
     Some(name)
 }
 
-/// `wanted`, or `numbered(2)`, `numbered(3)`, …, whichever first is not in `taken`, which it joins.
-fn free(taken: &mut HashSet<String>, wanted: &str, numbered: impl Fn(usize) -> String) -> String {
-    let mut name = wanted.to_string();
-    let mut k = 1;
-    while !taken.insert(name.to_ascii_lowercase()) {
-        k += 1;
-        name = numbered(k);
-    }
-    name
+/// Tools whose result is one new layer named as `output` says (a test runs each), so a script can
+/// name it and read it.
+pub(crate) const SCRIPT_NAMED: &[&str] = &[
+    "a5Aggregate",
+    "a5Grid",
+    "buffer",
+    "checkGeometry",
+    "clip",
+    "contour",
+    "convexHull",
+    "countPoints",
+    "dissolve",
+    "erase",
+    "featureEnvelopeToPolygon",
+    "featureToPoint",
+    "featureVerticesToPoints",
+    "identity",
+    "idwInterpolation",
+    "intersect",
+    "kernelDensity",
+    "merge",
+    "near",
+    "pointsAlongLines",
+    "polygonToLine",
+    "repairGeometry",
+    "serviceArea",
+    "simplify",
+    "spatialJoin",
+    "splitLineAtVertices",
+    "symmetricalDifference",
+    "textureShading",
+    "tissot",
+    "union",
+    "unsplitLine",
+    "update",
+    "xyTableToPoint",
+    "zonalStats",
+];
+
+/// Tools that add no layer (a selection, a change in place, a table): written as they are, and
+/// refused when another tool reads them.
+pub(crate) const SCRIPT_NO_LAYER: &[&str] = &[
+    "calculateGeometry",
+    "odCostMatrix",
+    "pivotTable",
+    "selectByAttributes",
+    "selectByLocation",
+    "summaryStatistics",
+    "tabulateArea",
+    "tabulateIntersection",
+];
+
+/// A graph written as Script pane lines.
+pub(crate) struct Script {
+    pub text: String,
+    /// The layer each tool node's line makes, by node id.
+    pub layers: serde_json::Map<String, Value>,
+    /// How many names asked for were taken, and so written numbered.
+    pub numbered: usize,
 }
 
 /// The graph as Script pane lines, one `gp.run` per tool in run order, without running anything.
-/// Connections become layer names, so a tool whose result is read by another, or has an output
-/// node, takes a name of its own in `output`. The intermediate results `run` removes are kept,
-/// their `layer.remove` lines commented out when `removes` (a model saved as steps removes none).
-pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<String, String> {
+/// Every layer a line makes is named by the line, a name free on the map, so what reads it is
+/// certain; what a script can't be certain of is refused. The intermediate results a run removes
+/// are kept, their `layer.remove` lines commented out.
+pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
     if let Some(p) = validate(s, g).first() {
         return Err(p.message.clone());
     }
-    // A model saved as steps runs step by step, the order its graph's nodes are built in.
-    let order = if removes { topological_order(g).ok_or("The model contains a loop.")? } else { (0..g.nodes.len()).collect() };
+    let order = topological_order(g).ok_or("The model contains a loop.")?;
     let steps = || order.iter().filter_map(|&i| g.nodes.get(i));
-    // Split and Kriging, GeoLibre's and plugins' tools may name their layers after `output` rather
-    // than as it, which a connection can't know before the run.
-    let names_itself = |tool: &ToolSpec| {
-        matches!(tool.id, "split" | "kriging") || rustgis_analysis::resolve_published(tool.id).is_some_and(|r| r.source().is_some())
-    };
-    let takes_name = |tool: &ToolSpec| tool.params.iter().any(|p| p.name == "output" && p.kind == ParamKind::Text);
-    // A run renames and removes map layers, never a table.
-    let makes_table = |n: &ModelNode, tool: &ToolSpec| {
-        let target = |port: &str| {
-            let e = g.edges.iter().find(|e| e.to == n.id && e.to_port == port);
-            let from = e.and_then(|e| g.nodes.iter().find(|i| i.id == e.from && i.kind == ModelNodeKind::Input));
-            from.and_then(|i| i.layer.as_deref()).or_else(|| n.params.get(port).and_then(Value::as_str))
-        };
-        // A tool looks for a map layer of the name before a table.
-        let table = |t: &str| s.map().layer_by_name(t).is_none() && crate::project::find_table(&s.project.tables, t).is_some();
-        matches!(tool.id, "pivotTable" | "tabulateArea" | "tabulateIntersection" | "odCostMatrix")
-            || tool.id == "joinField" && target("target").or_else(|| target("input")).is_some_and(table)
-    };
-    // The layer names a run has, lowercased as they are matched.
+    // Names no line may take, lowercased as they are matched: the map's layers, and what the
+    // inputs read (a table's name too, which a layer of that name would hide).
     let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
-    // The name each tool's layer ends with, from a replay of the run: a tool's own `output` is
-    // taken when it runs (numbered as a new layer is), until an output node renames it.
-    let mut names: HashMap<&str, String> = HashMap::new();
-    for n in steps() {
-        if let Some(tool) = tool_of(n)
-            && n.kind == ModelNodeKind::Tool
-            && takes_name(tool)
-            && !names_itself(tool)
-            && !makes_table(n, tool)
-            && let Some(own) = n.params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty())
-        {
-            names.insert(n.id.as_str(), free(&mut taken, own, |k| format!("{own} ({k})")));
-        } else if n.kind == ModelNodeKind::Output
-            && let Some(e) = g.edges.iter().find(|e| e.to == n.id && e.to_port == IN)
-            && g.nodes.iter().any(|t| t.id == e.from && t.kind == ModelNodeKind::Tool)
-        {
-            if let Some(before) = names.get(e.from.as_str()) {
-                taken.remove(&before.to_ascii_lowercase());
-            }
-            let wanted = n.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output");
-            let wanted: String = wanted.chars().take(200).collect();
-            // A tool trims the name it is given.
-            let wanted = wanted.trim_end();
-            names.insert(e.from.as_str(), free(&mut taken, wanted, |k| format!("{wanted} {k}")));
-        }
-    }
-    // The layer name each node hands on.
+    taken.extend(g.nodes.iter().filter_map(|n| n.layer.as_ref().map(|l| l.to_ascii_lowercase())));
+    // What each node hands on.
     let mut value: HashMap<&str, String> = HashMap::new();
-    let mut lines = Vec::new();
-    // Tools given no name, which nothing reads: run last, so the name each takes by default is
-    // none a connection reads.
-    let mut ends = Vec::new();
-    let mut intermediate = Vec::new();
+    let (mut lines, mut intermediate) = (Vec::new(), Vec::new());
+    let (mut layers, mut numbered) = (serde_json::Map::new(), 0);
     for n in steps() {
         if n.kind == ModelNodeKind::Input {
             value.insert(n.id.as_str(), n.layer.clone().unwrap_or_default());
             continue;
         }
-        // An output's name went into its tool's line; an input passed straight through keeps its own.
         let Some(tool) = tool_of(n).filter(|_| n.kind == ModelNodeKind::Tool) else { continue };
         let mut params = match &n.params {
             Value::Object(o) => o.clone(),
@@ -968,45 +969,41 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
                 params.insert(port.id.into(), if port.many { json!(from) } else { json!(from.join(";")) });
             }
         }
-        let read = g.edges.iter().any(|e| e.from == n.id);
-        if read {
-            if names_itself(tool) {
-                return Err(format!("{}: a script can't know what its result will be called", tool.name));
+        let feeds = |kind: ModelNodeKind| g.edges.iter().any(|e| e.from == n.id && g.nodes.iter().any(|m| m.id == e.to && m.kind == kind));
+        let read = feeds(ModelNodeKind::Tool);
+        if SCRIPT_NAMED.contains(&tool.id) {
+            // The name a run leaves it with: its last output node's, else its own.
+            let output = steps().filter(|m| m.kind == ModelNodeKind::Output && g.edges.iter().any(|e| e.from == n.id && e.to == m.id));
+            let asked = match output.into_iter().next_back() {
+                Some(o) => Some(o.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output")),
+                None => params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()),
+            };
+            let wanted = asked.unwrap_or(tool.name).to_string();
+            if wanted.chars().count() > 200 {
+                return Err(format!("{}: the name of its result is over 200 characters", tool.name));
             }
-            if makes_table(n, tool) {
-                return Err(format!("{}: it makes a table, which a script can't name as a run does", tool.name));
+            let mut name = wanted.clone();
+            let mut k = 1;
+            while !taken.insert(name.to_ascii_lowercase()) {
+                k += 1;
+                name = format!("{wanted} {k}");
             }
-            if !takes_name(tool) {
-                return Err(format!("{}: it takes no output name, so a script can't name its result", tool.name));
+            numbered += usize::from(asked.is_some() && name != wanted);
+            if read && !feeds(ModelNodeKind::Output) {
+                intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
             }
-        }
-        let mut name = names.get(n.id.as_str()).cloned();
-        if read && name.is_none() {
-            let name_of = tool.name;
-            let new = free(&mut taken, name_of, |k| format!("{name_of} {k}"));
-            name = Some(new);
-        }
-        if read
-            && removes
-            && let Some(name) = &name
-            && !g.edges.iter().any(|e| e.from == n.id && g.nodes.iter().any(|m| m.id == e.to && m.kind == ModelNodeKind::Output))
-        {
-            intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
-        }
-        // A tool that makes no layer of its own, or a plugin's or GeoLibre's, may change what a
-        // later one reads (a selection): the tools waiting go before it.
-        if !takes_name(tool) || names_itself(tool) {
-            lines.append(&mut ends);
-        }
-        let own_name = removes && name.is_none() && takes_name(tool) && !makes_table(n, tool);
-        if let Some(name) = name {
             params.insert("output".into(), json!(name));
+            layers.insert(n.id.clone(), json!(name));
             value.insert(n.id.as_str(), name);
+        } else if SCRIPT_NO_LAYER.contains(&tool.id) || crate::cmd::gp::writes_files(tool) {
+            if read {
+                return Err(format!("{}: it makes no new layer, so a script can't say what the next tool reads", tool.name));
+            }
+        } else {
+            return Err(format!("{}: a script can't write it, as the name of its result isn't known before it runs", tool.name));
         }
-        let line = format!("gp.run {}", json!({"tool": tool.id, "params": params}));
-        if own_name { ends.push(line) } else { lines.push(line) }
+        lines.push(format!("gp.run {}", json!({"tool": tool.id, "params": params})));
     }
-    lines.append(&mut ends);
     if !intermediate.is_empty() {
         lines.push("# Intermediate layers, which Run Model removes:".into());
         lines.append(&mut intermediate);
@@ -1015,7 +1012,7 @@ pub(crate) fn script(s: &Session, g: &ModelGraph, removes: bool) -> Result<Strin
     if g.edges.iter().any(|e| tool(&e.from) && tool(&e.to)) {
         lines.insert(0, "# Lines read each other's layers by name: on a map that already has them, rename or remove those first.".into());
     }
-    Ok(lines.join("\n"))
+    Ok(Script { text: lines.join("\n"), layers, numbered })
 }
 
 /// The JSON a model file holds (`*.model.json`).

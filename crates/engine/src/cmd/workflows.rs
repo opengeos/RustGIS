@@ -68,7 +68,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"name"?: model (default: the last), "graph"?: graph}"#),
         C::new("model.script", "Model to Script", "Analyze › Geoprocessing", model_script).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"name"?: model to write as Script pane lines, one gp.run per tool, running nothing; not a model from a file (default: the last), "graph"?: write this graph instead}"#),
+            .params(r#"{"name"?: model to write as Script pane lines, one gp.run per tool, running nothing; not one saved as steps or from a file (default: the last), "graph"?: write this graph instead}"#),
         C::new("model.export", "Export Model", "Analyze › Geoprocessing", export_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"name"?: model (default: the last), "graph"?: export this graph instead, "path"?: "*.model.json" (else the file's text is returned)}"#),
@@ -1622,61 +1622,23 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
 fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     let (name, g, trusted) = model_graph(s, p)?;
     // A script is the user's own and may touch files, which a model from a file may not.
-    // A graph passed under the name of a model from a file is taken for that model's.
+    // A graph passed is the caller's own, as `model.run` takes it, unless it goes by the name of
+    // a model from a file.
     let from_file = |n: &str| s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(n)) && !s.item_trusted("model", n);
-    // So is one passed with no name that is such a model's graph.
-    // Positions aside: a passed graph with none is laid out.
-    let bare = |g: &crate::project::ModelGraph| {
-        let mut g = g.clone();
-        g.nodes.iter_mut().for_each(|n| (n.x, n.y) = Default::default());
-        g
-    };
-    let theirs = s.project.models.iter().any(|m| m.graph.as_ref().is_some_and(|x| bare(x) == bare(&g)) && from_file(&m.name));
-    if !trusted || theirs || ps(p, "name").is_some_and(from_file) {
+    if !trusted || ps(p, "name").is_some_and(from_file) {
         return Err(format!("{name} came in a file, so it can't become a script; make a new model with its steps"));
     }
-    // A model saved as steps runs as steps, which remove nothing.
-    let steps = p.get("graph").is_none_or(Value::is_null)
-        && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name) && m.graph.is_none());
-    // A run of steps puts `%n` anywhere; a connection carries it only into a layer input.
-    fn reference(v: &Value) -> bool {
-        match v {
-            Value::String(t) => t.strip_prefix('%').is_some_and(|n| n.parse::<usize>().is_ok()),
-            Value::Array(a) => a.iter().any(reference),
-            Value::Object(o) => o.values().any(reference),
-            _ => false,
-        }
-    }
-    // A connection is split out of a `;` list, which a run of steps takes literally.
-    let joined = |v: &Value| v.as_str().is_some_and(|t| t.contains(';') && t.split(';').any(|p| reference(&Value::from(p.trim()))));
-    if steps
-        && s.project.models.iter().filter(|m| m.name.eq_ignore_ascii_case(&name)).flat_map(|m| &m.steps).any(|st| {
-            let layer_inputs = rustgis_analysis::resolve_published(&st.tool)
-                .map(|r| r.spec().params.iter().filter(|p| crate::model::port_kind(p.kind).is_some()).map(|p| p.name).collect::<Vec<_>>())
-                .unwrap_or_default();
-            st.params
-                .as_object()
-                .is_some_and(|o| o.iter().any(|(k, v)| joined(v) || reference(v) && !(v.is_string() && layer_inputs.contains(&k.as_str()))))
-        })
+    // A run of steps reads `%n` and layers otherwise than a graph's connections do.
+    if p.get("graph").is_none_or(Value::is_null) && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name) && m.graph.is_none())
     {
-        return Err(format!("{name} uses %n outside a layer input, which a script can't keep"));
+        return Err(format!("{name} is saved as steps; open it in Model Designer and copy it from there"));
     }
-    let text = crate::model::script(s, &g, !steps)?;
-    let tool = |id: &str| g.nodes.iter().any(|n| n.id == id && n.kind == crate::project::ModelNodeKind::Tool);
-    // A tool with nothing after it takes its default name, which the run may give another of them.
-    if g.nodes.iter().any(|n| tool(&n.id) && !g.edges.iter().any(|e| e.from == n.id)) {
-        s.notify("model.script: a result with no output node may be named differently than a model run names it", false);
-    }
-    // Only an output fed by a tool renames its result.
-    let cut =
-        g.nodes.iter().filter(|n| n.kind == crate::project::ModelNodeKind::Output && g.edges.iter().any(|e| e.to == n.id && tool(&e.from)));
-    let cut = cut.filter(|n| n.name.as_deref().is_some_and(|x| x.trim().chars().count() > 200)).count();
-    if cut > 0 {
-        let said = format!("model.script: {cut} output name(s) cut to 200 characters");
-        s.notify_loss(rustgis_data::loss::LossCode::ChangedCut, said.into());
+    let script = crate::model::script(s, &g)?;
+    if script.numbered > 0 {
+        s.notify(format!("model.script: {} result name(s) taken on the map are written numbered", script.numbered), false);
     }
     note_passed_graph(s, p);
-    Ok(json!({"model": name, "text": text}))
+    Ok(json!({"model": name, "text": script.text, "layers": script.layers}))
 }
 
 /// A model as a `*.model.json` file: written to `path`, or its text returned.

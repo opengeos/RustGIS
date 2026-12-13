@@ -2279,13 +2279,15 @@ their name.
   or write files, use the network or run other software, including plugin and GeoLibre tools. **Copy Command** copies a `model.run` command that runs the model from the
   Script pane, the command line or Python. **Copy as Script** (or `model.script`) copies the
   model as script lines instead, one `gp.run` per tool in run order, to carry on from there.
-  Connections become layer names, intermediate layers are kept (their `layer.remove` lines are
-  written commented out), and a model from a file is refused, as is a connected tool whose result
-  the script can't name: Split, Kriging, a GeoLibre or plugin tool, one that makes a table, or one
-  that takes no output name. So is a model saved as steps that uses `%n` outside a layer input. A
-  result without an output node may be named differently than a run names it. Run the script on a
-  map that doesn't yet have its layers: a taken name gets a number, and the next line would read
-  the old layer.
+  Every layer a line makes is named by the line, a name not yet on the map: an output node's, the
+  tool's own output name, or the tool's. The layers and feature counts are those of a run; results
+  without an output node may be named differently. Intermediate layers are kept (their
+  `layer.remove` lines are written commented out). Refused with a reason: a model from a file; a
+  model saved as steps, asked for by name; a tool whose result's name isn't known before it runs
+  (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools); a tool that
+  reads one that makes no new layer (a selection, a change in place, a table); and a result name
+  over 200 characters. Run the script on a map that doesn't yet have its layers: a taken name gets
+  a number, and the next line would read the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step
