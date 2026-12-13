@@ -454,7 +454,16 @@ fn overrun(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &s
     let d = p.attribute("overrunDistance").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)?;
     // QGIS uses it on line layers only (polygons, their outlines too, and points ignore it), and
     // not for horizontal labels ("4").
-    if matches!(geometry, Some("Polygon" | "Point")) || p.attribute("placement") == Some("4") {
+    // (A style file names it in `<layerGeometryType>`, not on its root.)
+    let of_style = || {
+        let kind = p.document().root_element().children().find(|c| c.has_tag_name("layerGeometryType"))?;
+        match kind.text()?.trim() {
+            "0" => Some("Point"),
+            "2" => Some("Polygon"),
+            _ => None,
+        }
+    };
+    if matches!(geometry.or_else(of_style), Some("Polygon" | "Point")) || p.attribute("placement") == Some("4") {
         return None;
     }
     if !placement.along_line() {

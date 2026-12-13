@@ -728,6 +728,11 @@ fn a_labels_wrapping_and_repeat_carry_over() {
     let (c, report) = read(r#"<placement placement="1" overrunDistance="5"/>"#);
     assert_eq!(c.overrun, None);
     assert!(report.notes.iter().any(|n| n.text.contains("overrun distances off parallel and curved")), "{:?}", report.notes);
+    // A style file names its geometry apart: a point's (0) uses none, so nothing is said.
+    let (_, report) = read(
+        r#"<placement placement="1" overrunDistance="5"/></settings></labeling><layerGeometryType>0</layerGeometryType><labeling><settings>"#,
+    );
+    assert!(!report.notes.iter().any(|n| n.text.contains("overrun")), "{:?}", report.notes);
     let (c, report) = read(r#"<placement placement="4" overrunDistance="5"/>"#);
     assert_eq!(c.overrun, None);
     assert!(!report.notes.iter().any(|n| n.text.contains("overrun")), "{:?}", report.notes);
