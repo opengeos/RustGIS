@@ -135,3 +135,31 @@ fn a_service_refresh_says_which_label_classes_moved_off_a_dropped_field() {
     assert!(notes[0].contains("refreshed service layer Places") && notes[0].contains("Named labels"), "{notes:?}");
     assert!(notes[0].ends_with("in place of 'dropped'"), "{notes:?}");
 }
+
+/// Many classes on missing fields, with long names, are said in a notice of bounded size that the
+/// redactor keeps whole: the first five named, the rest counted. A class that named no field says
+/// so rather than quoting a blank name.
+#[test]
+fn a_style_moving_many_label_classes_says_them_in_a_bounded_notice() {
+    let mut s = super::world();
+    s.run("style.new", &json!({"layer": "Countries", "name": "own"})).unwrap();
+    let mut style = s.project.styles[0].clone();
+    style.name = "many".into();
+    let mut blank = style.labels.default.clone();
+    (blank.name, blank.field) = ("Blank".into(), String::new());
+    style.labels.classes = vec![blank];
+    for i in 0..60 {
+        let mut c = style.labels.default.clone();
+        (c.name, c.field) = (format!("{i:02}{}", "\u{754c}".repeat(98)), format!("gone{i}"));
+        style.labels.classes.push(c);
+    }
+    s.project.styles.push(style);
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": "Countries", "name": "many"})).unwrap();
+    let notes = coded(&s, mark, LossCode::ChangedLabelField);
+    assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
+    let note = &notes[0];
+    assert!(note.starts_with("61 label class(es)") && note.ends_with("; and 56 more"), "{note}");
+    assert!(note.contains("Blank labels '") && note.contains("in place of no field"), "{note}");
+    assert!(note.len() < 4096, "{}", note.len());
+}

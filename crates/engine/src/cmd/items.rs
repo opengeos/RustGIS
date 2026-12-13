@@ -868,21 +868,28 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
 }
 
 /// The notice, coded [`LossCode::ChangedLabelField`](rustgis_data::loss::LossCode::ChangedLabelField),
-/// for label classes in `what` ("style Roads") on a field the layer doesn't have: each class, the
-/// field it named and the field it labels now (blank: none). Names are said with their angle
-/// brackets turned, as the redactor reads `<Null>` as the start of a body and cuts a notice there
-/// (#4220).
+/// for label classes in `what` ("style Roads") on a field the layer doesn't have (or on none):
+/// each class, the field it named and the field it labels now (blank: none). Names are said with
+/// their angle brackets turned, as the redactor reads `<Null>` as the start of a body and cuts a
+/// notice there (#4220); the first [`CLASSES_SAID`] classes are named, each name cut to 60
+/// characters, and the rest counted, so the notice stays within what a notice keeps.
 pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, String)]) -> String {
-    let safe = |t: &str| t.replace('<', "\u{2039}").replace('>', "\u{203a}");
-    let classes: Vec<String> = repointed
+    let safe = |t: &str| crate::clip(t, 60).replace('<', "\u{2039}").replace('>', "\u{203a}");
+    let field = |f: &str| if f.is_empty() { "no field".to_string() } else { format!("'{}'", safe(f)) };
+    let mut classes: Vec<String> = repointed
         .iter()
-        .map(|(class, named, now)| {
-            let now = if now.is_empty() { "no field".to_string() } else { format!("'{}'", safe(now)) };
-            format!("{} labels {now} in place of '{}'", safe(class), safe(named))
-        })
+        .take(CLASSES_SAID)
+        .map(|(class, named, now)| format!("{} labels {} in place of {}", safe(class), field(now), field(named)))
         .collect();
-    format!("{} label class(es) in {} name a field the layer doesn't have: {}", repointed.len(), safe(what), classes.join("; "))
+    let more = repointed.len().saturating_sub(CLASSES_SAID);
+    if more > 0 {
+        classes.push(format!("and {more} more"));
+    }
+    format!("{} label class(es) in {} name a field the layer doesn't have, or none: {}", repointed.len(), safe(what), classes.join("; "))
 }
+
+/// The most label classes [`label_field_notice`] names.
+const CLASSES_SAID: usize = 5;
 
 impl LabelsPut {
     /// Put back on the layer they were copied from: the moves left out name its own features,
