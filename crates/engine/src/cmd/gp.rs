@@ -4963,10 +4963,18 @@ fn apply_with(
     Ok((out, messages))
 }
 
-/// Says what reading a plugin tool's inputs lost, each as a loss with its code, under the tool's name.
+/// Says what reading a tool's inputs lost, as losses with their codes under the tool's name: one
+/// notice of each kind, what the inputs said of it joined, whichever input or read gave it.
 fn say_input_losses(s: &mut Session, tool: &str, lost: Vec<LossMessage>) {
+    let mut by: Vec<(LossCode, Vec<String>)> = Vec::new();
     for loss in lost {
-        publish_tool_loss(s, loss.code, &format!("{tool}: {}", loss.text), false);
+        match by.iter_mut().find(|(c, _)| *c == loss.code) {
+            Some((_, all)) => all.push(loss.text),
+            None => by.push((loss.code, vec![loss.text])),
+        }
+    }
+    for (code, all) in by {
+        publish_tool_loss(s, code, &format!("{tool}: {}", all.join("; ")), false);
     }
 }
 
@@ -5013,6 +5021,24 @@ mod file_tests {
                 (Some(LossCode::DroppedFeature), "Make Points: Sites: 2 rows couldn't be read and were left out".to_string()),
                 (Some(LossCode::DroppedValue), "Make Points: Sites: 1 value isn't a date and was read as empty, in 'day'".to_string()),
             ]
+        );
+        // One kind from two inputs (a streamed one and a raster read in place): one notice.
+        let mark = s.notice_mark();
+        let lost = vec![
+            LossMessage { code: LossCode::ChangedRounded, text: "Sites: 3 values rounded".into() },
+            LossMessage {
+                code: LossCode::ChangedRounded,
+                text: "as the file was read for the run: dem 2 nonzero value(s) scaled to 0".into(),
+            },
+        ];
+        say_input_losses(&mut s, "Zonal", lost);
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect();
+        assert_eq!(
+            said,
+            [(
+                Some(LossCode::ChangedRounded),
+                "Zonal: Sites: 3 values rounded; as the file was read for the run: dem 2 nonzero value(s) scaled to 0".to_string()
+            )]
         );
     }
 
