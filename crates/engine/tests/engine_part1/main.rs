@@ -5570,6 +5570,9 @@ fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
         assert!(s.run("labels.move", &p).is_err(), "{bad}");
     }
     assert_eq!(moved(&s)[0].at, [1.0, 3.0]);
+    // A row of a layer that isn't there: the layer's error, not the row's.
+    let error = s.run("labels.move", &json!({"layer": "No Such Layer", "row": 3, "to": [1, 1]})).unwrap_err();
+    assert!(error.contains("No Such Layer") && !error.contains("loaded rows"), "{error}");
     // Left out by the definition query: moved, and said.
     s.run("layer.definitionQuery", &json!({"layer": id, "where": others})).unwrap();
     let mark = s.notice_mark();
@@ -5885,6 +5888,47 @@ fn labels_take_wrapping_and_a_repeat_along_lines() {
     let text = serde_json::to_string(&s.project).unwrap();
     let reopened = new_session(serde_json::from_str(&text).unwrap());
     assert_eq!(class(&reopened), class(&s));
+}
+
+/// A line's label class takes an overrun: held to its range, null unsets it, junk is refused and
+/// an out of range one in a project is said on opening.
+#[test]
+fn labels_take_an_overrun() {
+    let mut s = world();
+    let overrun = |s: &Session| s.map().layer_by_name("Rivers").unwrap().labels.default.overrun;
+    for (given, kept) in [(json!(40), Some(40.0)), (json!(0), Some(0.0)), (json!(1e9), Some(200.0)), (json!(null), None)] {
+        s.run("labels.placement", &json!({"layer": "Rivers", "position": "curved", "overrun": given})).unwrap();
+        assert_eq!(overrun(&s), kept, "{given}");
+    }
+    assert!(s.notices.iter().any(|n| n.text.starts_with("Rivers: overrun 1e9 points adjusted to 200")), "{:?}", s.notices);
+    assert!(s.run("labels.placement", &json!({"layer": "Rivers", "overrun": "far"})).is_err());
+    s.run("labels.placement", &json!({"layer": "Rivers", "overrun": 30})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.placement", &json!({"layer": "Cities", "overrun": 5})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.starts_with("Cities: overrun kept, but it does nothing")), "{said:?}");
+    s.run("labels.placement", &json!({"layer": "Cities", "overrun": null})).unwrap();
+    // Kept with the project, which requires `label-overrun`; the fixture reads back as saved.
+    assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["label-overrun"]));
+    let fixture = new_session(Project::from_json(include_str!("../../../../schema/fixtures/label_overrun.rgis")).unwrap());
+    assert!(!fixture.notices.iter().any(|n| n.text.contains("overrun")), "{:?}", fixture.notices);
+    assert_eq!(fixture.map().layer_by_name("rios").unwrap().labels.default.overrun, Some(30.0));
+    let saved = serde_json::to_string(&s.project).unwrap();
+    assert_eq!(overrun(&new_session(Project::from_json(&saved).unwrap())), Some(30.0));
+    let damaged = saved.replace("\"overrun\":30.0", "\"overrun\":900.0");
+    let opened = new_session(Project::from_json(&damaged).unwrap());
+    assert!(opened.notices.iter().any(|n| n.text.contains("1 label overrun(s) out of range")), "{:?}", opened.notices);
+    assert_eq!(overrun(&opened), Some(200.0));
+    // An annotation's labels aren't along a line: they keep none.
+    let r = s.run("labels.convert", &json!({"layer": "Rivers"})).unwrap();
+    let id = u32::try_from(r["layer"].as_u64().unwrap()).unwrap();
+    assert!(s.map().layers.iter().any(|l| l.id == id && l.labels.in_order().all(|c| c.overrun.is_none())), "{r}");
+    s.run("edit.undo", &Value::Null).unwrap();
+    // Unset, the project needs nothing again; undo brings it back.
+    s.run("labels.placement", &json!({"layer": "Rivers", "overrun": null})).unwrap();
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(overrun(&s), Some(30.0));
 }
 
 /// A line's label class takes a distance from the line (#1187): alone it keeps the position, it is
@@ -11282,7 +11326,8 @@ fn contingent_values_refuse_more_combinations_than_they_hold() {
     let combos: Vec<Value> = (0..100_001).map(|i| json!([i, "paved"])).collect();
     let p = json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos});
     let err = s.run("data.contingentValues", &p).unwrap_err();
-    assert_eq!(err, "contingent values hold at most 100000 combinations, not 100001");
+    assert!(err.starts_with("contingent values hold at most 100000 combinations, not 100001; "), "{err}");
+    assert!(err.contains("data.attributeRule"), "{err}");
     assert!(s.map().layer_by_name("Roads").unwrap().design.contingent.is_empty(), "nothing is kept, not the first 100000");
     // At the limit, every combination is kept.
     let combos: Vec<Value> = (0..100_000).map(|i| json!([i, "paved"])).collect();

@@ -68,7 +68,7 @@ pub fn commands() -> Vec<C> {
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .read_ahead("Read Spectral Points", true, |s, p, _| spectral_ahead(s, p).map(Into::into))
             .view()
-            .params(r#"{"layer": raster name|id, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: full-resolution pixels for in-place rasters; a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer name|id (the mean of the full-resolution pixels for in-place rasters, in every part of its selected or first polygon)}"#),
+            .params(r#"{"layer": raster name|id, "lon"?, "lat"?, "points"?: [[lon, lat], …] (up to 1000: full-resolution pixels for in-place rasters; a profile each, in "profiles"; one off the raster has a null pixel and values, and is said), "zone"?: polygon layer name|id (the mean of the full-resolution pixels for in-place rasters, in every part of its selected or first polygon); a synchronous browser script without a prepared read uses the held overview of an in-place raster for points and zone, and says so}"#),
         C::new("raster.classify", "Classification Wizard", "Imagery › Image Classification", |s, p| {
             super::workflows::made_or_ran(s, p, "raster.classify")
         }).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -1865,21 +1865,24 @@ pub(crate) fn index_undefined_note(idx: &str, n: usize) -> Option<rustgis_data::
     Some(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text))
 }
 
-/// What to say once an index is made: a band left aside (`aside`), the cells past the range of
-/// 32-bit floats (a loss, as `stac.addIndex` says it) and those left without a value where it is
-/// undefined, the losses by the output's name.
+/// The cells of index `idx` left without a value, as one `dropped.value` loss (one notice per
+/// kind): those `past` the range of 32-bit floats, then the `undefined` ones where the index can't
+/// be worked out ([`index_undefined_note`]). `None` when there are neither.
+pub(crate) fn index_value_loss(idx: &str, past: usize, undefined: usize) -> Option<rustgis_data::loss::Note> {
+    let texts: Vec<String> =
+        rasterops::past_f32_note(past).into_iter().chain(index_undefined_note(idx, undefined).map(|n| n.text)).collect();
+    (!texts.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, texts.join("; ")))
+}
+
+/// What to say once an index is made: a band left aside (`aside`), and the cells left without a
+/// value ([`index_value_loss`]: a loss, as `stac.addIndex` says it), by the output's name.
 fn index_notes(idx: &str, out: &str, aside: Option<String>, past: usize, undefined: usize) -> super::workflows::Then {
-    use rustgis_data::loss::{LossCode, Note};
-    let notes: Vec<Note> = rasterops::past_f32_note(past)
-        .map(|n| Note::loss(LossCode::DroppedValue, n).prefixed(out))
-        .into_iter()
-        .chain(index_undefined_note(idx, undefined).map(|n| n.prefixed(out)))
-        .collect();
+    let loss = index_value_loss(idx, past, undefined).map(|n| n.prefixed(out));
     Box::new(move |s: &mut Session, _: &mut Value| {
         if let Some(a) = aside {
             s.notify(a, false);
         }
-        for note in notes {
+        if let Some(note) = loss {
             s.say(note);
         }
     })

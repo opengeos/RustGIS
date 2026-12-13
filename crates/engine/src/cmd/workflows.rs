@@ -66,6 +66,9 @@ pub fn commands() -> Vec<C> {
         }).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"name"?: model (default: the last), "graph"?: graph}"#),
+        C::new("model.script", "Model to Script", "Analyze › Geoprocessing", model_script).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE)
+            .view()
+            .params(r#"{"name"?: model to write as Script pane lines, one gp.run per tool, running nothing; not one saved as steps or from a file (default: the last), "graph"?: write this graph instead}"#),
         C::new("model.export", "Export Model", "Analyze › Geoprocessing", export_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"name"?: model (default: the last), "graph"?: export this graph instead, "path"?: "*.model.json" (else the file's text is returned)}"#),
@@ -1615,6 +1618,29 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"model": new_name}))
 }
 
+/// A model as Script pane lines ([`crate::model::script`]).
+fn model_script(s: &mut Session, p: &Value) -> CmdResult {
+    let (name, g, trusted) = model_graph(s, p)?;
+    // A script is the user's own and may touch files, which a model from a file may not.
+    // A graph passed is the caller's own, as `model.run` takes it, unless it goes by the name of
+    // a model from a file.
+    let from_file = |n: &str| s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(n)) && !s.item_trusted("model", n);
+    if !trusted || ps(p, "name").is_some_and(from_file) {
+        return Err(format!("{name} came in a file, so it can't become a script; make a new model with its steps"));
+    }
+    // A run of steps reads `%n` and layers otherwise than a graph's connections do.
+    if p.get("graph").is_none_or(Value::is_null) && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name) && m.graph.is_none())
+    {
+        return Err(format!("{name} is saved as steps; open it in Model Designer and copy it from there"));
+    }
+    let script = crate::model::script(s, &g)?;
+    if script.numbered > 0 {
+        s.notify(format!("model.script: {} result name(s) already taken are written numbered", script.numbered), false);
+    }
+    note_passed_graph(s, p);
+    Ok(json!({"model": name, "text": script.text, "layers": script.layers}))
+}
+
 /// A model as a `*.model.json` file: written to `path`, or its text returned.
 fn export_model(s: &mut Session, p: &Value) -> CmdResult {
     if ps(p, "path").is_some() {
@@ -2444,6 +2470,23 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
     }))
 }
 
+/// A spacing in metres as a notice gives it: whole metres from 10, a tenth from 1, and two
+/// significant digits below, so a sub-metre spacing isn't said as 0. The bands are taken where
+/// the value rounds, so a spacing a hair under 10 m reads "10", not "10.0". Zero, a negative and
+/// NaN read "0"; infinity reads "inf".
+fn metres_apart(m: f64) -> String {
+    if m >= 9.95 {
+        format!("{m:.0}")
+    } else if m >= 0.995 {
+        format!("{m:.1}")
+    } else if m > 0.0 {
+        let decimals = ((-m.log10().floor()) as usize + 1).min(9);
+        format!("{m:.decimals$}")
+    } else {
+        "0".into()
+    }
+}
+
 /// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster's held pixels,
 /// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
 /// in place from a file is read from the overview it holds.
@@ -2474,7 +2517,8 @@ fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
         if cells >= cap as u64 {
             let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
             Some(format!(
-                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it: they are {apart:.0} m apart on average, so a ridge narrower than that can be missed"
+                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it: they are {} m apart on average, so a ridge narrower than that can be missed",
+                metres_apart(apart)
             ))
         } else {
             (widest > 1.01).then(|| {
@@ -3264,4 +3308,15 @@ fn suitability_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<supe
         .map(|c| criterion_layer(s.map(), c))
         .collect::<Result<Vec<_>, _>>()?;
     super::Inputs::named(s.map(), names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::metres_apart;
+
+    #[test]
+    fn a_spacing_below_a_metre_is_not_said_as_zero() {
+        let said: Vec<String> = [0.012, 0.5, 0.999, 2.54, 9.999_999, 10.0, 123.4, 0.0].into_iter().map(metres_apart).collect();
+        assert_eq!(said, ["0.012", "0.50", "1.0", "2.5", "10", "10", "123", "0"]);
+    }
 }

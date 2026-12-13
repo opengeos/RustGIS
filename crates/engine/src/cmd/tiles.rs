@@ -114,8 +114,9 @@ pub(crate) fn list(s: &Session, redact: bool) -> Value {
                 let mut o = json!({"index": i, "name": t.name, "id": t.id, "kind": t.kind.code(), "url": url, "visible": t.visible, "error": t.error,
                     "opacity": t.opacity, "blend": t.blend.code(), "resampling": sampling_code(t.resampling), "overlay": t.overlay, "attribution": t.attribution, "minZoom": t.min_zoom, "maxZoom": t.max_zoom});
                 // Non-blocking fetch failure when every recent visible tile failed (#4086), always
-                // redacted so error text never leaks query keys or tokens.
-                if t.error.is_none()
+                // redacted so error text never leaks query keys or tokens. Only for a layer that
+                // draws now: a hidden one fetches nothing, so its last failure would stay stale.
+                if t.draws()
                     && let Some(fe) = rustgis_render::tile_fetch_error(t)
                 {
                     o["fetchError"] = json!(Session::redacted(&fe).as_str());
@@ -410,8 +411,8 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
         s.notify_loss(
             rustgis_data::loss::LossCode::ChangedRepaired,
             crate::notice_text::NoticeText::format(
-                "'{layer}': took {fitted} (zoom levels are whole numbers from 0 to 24)",
-                [("layer", repaired_name.clone().into()), ("fitted", fitted.into())],
+                "'{layer}': took {fitted} (zoom levels are whole numbers from 0 to {max})",
+                [("layer", repaired_name.clone().into()), ("fitted", fitted.into()), ("max", MAX_ZOOM.to_string().into())],
             ),
         );
     }

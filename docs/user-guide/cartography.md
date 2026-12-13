@@ -20,7 +20,9 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   expression keeps the number chosen. By command, `maxClasses` takes any number up to 1,000
   (`layer.symbology={"type": "unique", "field": "UnidMapFin", "maxClasses": 1000}`); other
   symbologies refuse it. The Symbology pane lists up to 1,000 classes, and says how many more an
-  imported style has. Past the colour scheme's own colours (Harbour has ten), a qualitative
+  imported style has. With more than 200 classes, only the rows in view are built, so Tab moves
+  through those and then on past the list: scroll to reach a class below them. Past the colour
+  scheme's own colours (Harbour has ten), a qualitative
   scheme gives the next classes its colours again, lighter or darker (by 12 % and then 24 % in
   OKLab lightness) and then with the hue turned, so a class and the one a round of colours later
   never share a colour. A field with hundreds of values, such as a soil map's units, often reads
@@ -793,6 +795,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   them where they were found along the line, and the distance grows with the labels at a reference
   scale (`labels.placement={"layer": "Rivers", "lineOffset": 4}`; negative is below, `0` or `null`
   on the line).
+- **Past the line's ends**: a label along a line (Parallel or Curved) may run past each end of it,
+  by about three quarters of its text size unless you set how far (Labeling pane › Position › **Set how far
+  past the line's ends**, 0 to 200 points). More of it labels lines shorter than their names; 0
+  keeps every label within its line (`labels.placement={"layer": "Rivers", "overrun": 30}`; `null`
+  goes back to that).
 - **Show all labels** (Labeling pane › Position): the view's first 20,000 label candidates, by
   weight, then priority, are drawn, over the others where they crowd, rather than some left out
   (`labels.placement={"layer": "Cities", "showAll": true}`).
@@ -909,7 +916,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   "aboveRight"}`). Lines can be labelled **along** them (Position › Along lines): **Parallel**
   sets the text straight, turned to the line's direction across it; **Curved** turns each
   character with the line where it bends. Both sit at the middle of the line's longest stretch
-  in view, centred on the line and kept upright, and may run past its ends by about a letter; a
+  in view, centred on the line and kept upright, and may run past its ends (how far: **Past the line's ends**, above); a
   line too short for its text, or (curved) one bending more than 25° from one character to the
   next, is left unlabelled. A text over 200 characters long is set straight rather than
   curved. Points with these placements, and polygons placed parallel, are labelled as automatic
