@@ -185,6 +185,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-duplicates",
     "label-stack",
     "label-shrink",
+    "label-overrun",
     "layer-raster-mask",
     "layer-shadow",
     "layer-glow",
@@ -2376,6 +2377,11 @@ impl Project {
         let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none() && !styles_only).map(|a| &a.data);
         let shadows = label_losses::effect_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
         p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
+        // The snapshots' too as the project opens; not when only its maps or styles are imported.
+        let snapshots = p.offline_areas.iter_mut().filter(|_| map_limit.is_none() && !styles_only).map(|a| &mut a.data);
+        if let Some(text) = shared_files_lost(p.maps.iter_mut().chain(snapshots)) {
+            p.read_notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, text)));
+        }
         p.read_notices.extend(repair_notices);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system
         // in degrees or geocentric (its cell size would be read in the wrong units) or one this
@@ -2907,6 +2913,8 @@ pub(crate) const ALL_PARTS: [ReadPart; 7] = [
 
 /// The most layouts a project keeps (`layout.*` commands refuse to make more).
 pub(crate) const MAX_LAYOUTS: usize = 200;
+// A QGIS import makes at most as many layouts as a project holds.
+const _: () = assert!(rustgis_map::qgis::MAX_LAYOUTS == MAX_LAYOUTS);
 
 /// A name cut to 100 characters for a notice, so a long one can't crowd out the count (a
 /// notice too long is withheld whole).
@@ -3192,6 +3200,27 @@ impl Repaired {
     }
 }
 
+/// The raster layers of `maps` whose shared embedded file the read couldn't find
+/// (`embedded_same` naming no layer with one, or an id two layers have: a hand edit), left
+/// without data: marks cleared, one counted notice by map, said as a `dropped.reference` loss.
+/// `None` when there are none.
+pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> Option<NoticeText> {
+    let mut lost = Tally::default();
+    for m in maps {
+        let mut n = 0;
+        for r in m.layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
+            n += usize::from(std::mem::take(&mut r.embedded_lost));
+        }
+        lost.add(n, &m.name);
+    }
+    (lost.count > 0).then(|| {
+        NoticeText::format(
+            "{n} raster layer(s) sharing an embedded file the project doesn't hold for them were left without data (in {places})",
+            [("n", lost.count.to_string().into()), ("places", lost.places())],
+        )
+    })
+}
+
 /// The loss said for legends whose levels a read left unset (#3676), counted.
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
@@ -3256,7 +3285,7 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(
