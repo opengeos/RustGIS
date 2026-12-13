@@ -177,7 +177,11 @@ pub(super) fn rows_in_frame(
     let held = if globe.is_none() { flat.held(ds.coord_crs()).ok() } else { None };
     // A tilted frame draws nothing over its horizon.
     let sky = if globe.is_some() { 0.0 } else { camera.sky_y(h).unwrap_or(0.0) };
-    let outline: Vec<Coord> = shape.outline().into_iter().map(|(x, y)| Coord::new(x * w, (y * h).max(sky))).collect();
+    // A circle is the round one in the middle of its box, as it is drawn.
+    let (bw, bh) = if matches!(shape, FrameShape::Circle) { (w.min(h), w.min(h)) } else { (w, h) };
+    let boxed: Vec<Coord> =
+        shape.outline().into_iter().map(|(x, y)| Coord::new((w - bw) / 2.0 + x * bw, (h - bh) / 2.0 + y * bh)).collect();
+    let outline = below(&boxed, sky);
     // The frame's middle in the layer's own coordinates: a polygon holding it is shown, even with
     // corners the map can't place (behind the globe, past a projection's area of use).
     let middle = map
@@ -215,24 +219,40 @@ pub(super) fn rows_in_frame(
         drawn.iter().enumerate().map(|(i, &keep)| keep && shows(n * ROW_BLOCK + i)).collect()
     };
     let drawn = rows.iter().enumerate().filter(|(_, keep)| **keep).filter_map(|(row, _)| ds.features.geometry(row));
-    let (total, biggest) = drawn.fold((0usize, 0usize), |(t, b), g| {
-        (t.saturating_add(rustgis_map::lod::vertices(g)), b.max(rustgis_map::lod::row_scratch(g).saturating_mul(2)))
-    });
-    let seen = crate::tile_mesh::parallel_on(&numbered, threads_for(total, biggest, blocks.len()), |&n| block(n));
+    let (total, biggest) = drawn
+        .fold((0usize, 0usize), |(t, b), g| (t.saturating_add(rustgis_map::lod::vertices(g)), b.max(rustgis_map::lod::row_scratch(g))));
+    let seen = crate::tile_mesh::parallel_on(&numbered, threads_for(total, biggest, blocks.len(), globe.is_some()), |&n| block(n));
     // A block whose thread caught a panic is read again here, where it is not swallowed: its rows
     // never leave the table without a word.
     seen.into_iter().enumerate().flat_map(|(n, shown)| shown.unwrap_or_else(|| block(n))).collect()
 }
 
+/// What of the ring `outline` lies at `top` or under it: cut there, its edges keep their slope.
+fn below(outline: &[Coord], top: f64) -> Vec<Coord> {
+    let mut kept = Vec::with_capacity(outline.len() + 2);
+    for (a, b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+        if a.y >= top {
+            kept.push(*a);
+        }
+        if (a.y >= top) != (b.y >= top) {
+            kept.push(Coord::new(a.x + (b.x - a.x) * (top - a.y) / (b.y - a.y), top));
+        }
+    }
+    kept
+}
+
 /// The rows [`rows_in_frame`] hands a thread at a time, and between which it looks at Cancel.
 const ROW_BLOCK: usize = 4096;
 
-/// The threads to place rows of `total` vertices on, the biggest row taking `biggest` bytes (its
-/// vertices and parts by [`rustgis_map::lod::row_scratch`], twice over for the copies a globe
-/// makes), by [`rustgis_map::lod::threads_for`]: one for little work, else no more than there are
-/// `blocks` and than [`rustgis_data::memory::thread_scratch`] holds, each thread placing the
-/// biggest row.
-pub(super) fn threads_for(total: usize, biggest: usize, blocks: usize) -> usize {
+/// The threads to place rows of `total` vertices on, the biggest row taking `biggest` bytes
+/// ([`rustgis_map::lod::row_scratch`]), by [`rustgis_map::lod::threads_for`]: one for little work,
+/// else no more than there are `blocks` and than [`rustgis_data::memory::thread_scratch`] holds,
+/// each thread placing the biggest row. One on a globe, which cuts a long edge into many, so a
+/// row's vertices don't say what placing it takes.
+pub(super) fn threads_for(total: usize, biggest: usize, blocks: usize, globe: bool) -> usize {
+    if globe {
+        return 1;
+    }
     let most = rustgis_data::threads::for_items(blocks);
     rustgis_map::lod::threads_for(total, biggest, most, rustgis_data::memory::thread_scratch())
 }

@@ -11695,6 +11695,16 @@ fn a_shaped_tilted_or_globe_frame_shows_what_it_draws() {
     assert!(tilted.sky_y(400.0).is_some());
     let far = of(vec![Geometry::Point(at(0.0, 30.0)), Geometry::Point(at(0.0, 0.0))]);
     assert_eq!(shown(&flat, &far, &tilted, &FrameShape::Rectangle), [false, true]);
+    // A circle in a wide box is the round one in its middle, as it is drawn.
+    let beside = flat.to_lonlat(straight.to_map(100.0, 200.0, 800.0, 400.0)).unwrap();
+    let wide = of(vec![Geometry::Point(beside), Geometry::Point(at(0.0, 0.0))]);
+    let in_wide = rows_in_frame(&flat, &wide, &straight, (800.0, 400.0), &FrameShape::Circle, &Env::default());
+    assert_eq!(in_wide, [false, true]);
+    // A triangle whose tip is over the sky is cut at the sky line, not bent down to it.
+    let sky = tilted.sky_y(400.0).unwrap();
+    let under = flat.to_lonlat(tilted.to_map(200.0 - sky / 4.0, sky + 5.0, 400.0, 400.0)).unwrap();
+    let triangle = FrameShape::Polygon(vec![(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+    assert_eq!(shown(&flat, &of(vec![Geometry::Point(under)]), &tilted, &triangle), [true]);
     // On a globe, a polygon over the view with every corner behind the horizon.
     let mut globe = Map::new("g");
     globe.projection = rustgis_map::Projection::Globe;
@@ -11723,8 +11733,9 @@ fn the_rows_in_frame_keep_their_order_across_threads() {
 
 #[test]
 fn little_work_or_a_huge_row_is_placed_on_one_thread() {
-    assert_eq!(threads_for(10, 10, 8), 1, "little work");
-    assert_eq!(threads_for(usize::MAX, usize::MAX, 8), 1, "a row no second thread has room for");
+    assert_eq!(threads_for(10, 10, 8, false), 1, "little work");
+    assert_eq!(threads_for(usize::MAX, usize::MAX, 8, false), 1, "a row no second thread has room for");
+    assert_eq!(threads_for(usize::MAX, 1, 8, true), 1, "a globe");
 }
 
 #[test]
