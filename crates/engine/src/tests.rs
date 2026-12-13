@@ -19,6 +19,8 @@ mod layout_removed_layer;
 mod drop_shadow;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/style_apply_notices.rs"]
+mod style_apply_notices;
 #[path = "tests/symbology_copy.rs"]
 mod symbology_copy;
 
@@ -54,6 +56,7 @@ mod unplaced_read_coded;
 #[path = "tests/wfs_cut_answers.rs"]
 mod wfs_cut_answers;
 
+mod model_script;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/said_not_silent.rs"]
 mod said_not_silent;
