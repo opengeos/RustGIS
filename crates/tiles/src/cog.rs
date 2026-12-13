@@ -5645,6 +5645,35 @@ mod tests {
         super::infos().lock().unwrap().remove(file);
     }
 
+    /// A header read past a data cube summary's overall time limit (#3883) fails that read only:
+    /// it isn't kept for the cooldown a resource failure gets, so the same file read without the
+    /// limit (the map's) is read again, and isn't refused with the summary's error.
+    #[test]
+    fn a_header_read_past_a_summarys_limit_isnt_kept_as_failed() {
+        let _turn = crate::cache::turn();
+        let file = Arc::new(cog::example(32, 16));
+        let limited = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (bytes, slow) = (file.clone(), limited.clone());
+        crate::cache::set_fetcher(move |url, done| {
+            if slow.load(std::sync::atomic::Ordering::SeqCst) {
+                return done(Err(format!("{url}: {}", crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT))));
+            }
+            let (a, b) = crate::cache::split_range(&url).1.unwrap();
+            done(Ok(bytes[a as usize..((b + 1) as usize).min(bytes.len())].to_vec()));
+        });
+        let url = "https://cog-summary-limit.example/a.tif";
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::cache::with_summary_read_limit(|| with_info(url, Box::new(move |r| tx.send(r).unwrap())));
+        assert!(rx.recv().unwrap().is_err_and(|e| e.contains("5 minutes")));
+        assert!(!matches!(super::infos().lock().unwrap().get(url), Some(super::State::Failed(..))), "kept as failed");
+        limited.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_info(url, Box::new(move |r| tx.send(r).unwrap()));
+        assert!(rx.recv().unwrap().is_ok(), "the map's read was refused with the summary's error");
+        crate::cache::clear_fetcher();
+        super::infos().lock().unwrap().remove(url);
+    }
+
     #[test]
     fn public_restriction_rejects_an_in_flight_local_header_and_allows_retry() {
         let _turn = crate::cache::turn();

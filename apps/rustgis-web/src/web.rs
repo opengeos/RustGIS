@@ -799,7 +799,14 @@ async fn fetch_reached(
                 // A tile, document or picture that stalls is given up (see `STALL_MS`), and so is a
                 // read held to an overall time limit (a data cube summary's) past it.
                 let limited = cache::read_time_limit(&still).is_some();
-                let abort = if gives_up || limited { web_sys::AbortController::new().ok() } else { None };
+                // A limited read can't be held to its limit without one: refused, not read unlimited.
+                let abort = match (limited, gives_up) {
+                    (true, _) => Some(
+                        web_sys::AbortController::new().map_err(|_| "the browser couldn't make a request it can stop, so this read, which is held to a time limit, isn't sent")?,
+                    ),
+                    (false, true) => web_sys::AbortController::new().ok(),
+                    (false, false) => None,
+                };
                 if let Some(a) = &abort {
                     init.set_signal(Some(&a.signal()));
                 }

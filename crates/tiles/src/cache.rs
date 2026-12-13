@@ -144,8 +144,11 @@ fn current_progress() -> Option<Arc<Progress>> {
 
 /// Only a live request's failure describes the shared resource. A dropped or retired read
 /// must let the next caller retry immediately under its own authority, without classifying cancellation by error text.
+/// So must a read given up at a data cube summary's overall time limit ([`past_read_limit`]):
+/// that limit is the summary's, not the file's, so a read without it (the map's) isn't refused
+/// with the summary's error for a cooldown (#3883).
 pub(crate) fn keep_failure(message: &str, still: &Option<Still>) -> bool {
-    message != DROPPED && check_still(still).is_ok()
+    message != DROPPED && !(read_time_limit(still).is_some() && message.contains(PAST_READ_LIMIT)) && check_still(still).is_ok()
 }
 
 /// Shared cache callbacks retain their caller across ready hits and loading waiters. A loader
@@ -653,13 +656,16 @@ pub fn read_time_limit(still: &Option<Still>) -> Option<Duration> {
     rustgis_data::source::remote::is_time_limited(still).then_some(SUMMARY_READ_LIMIT)
 }
 
+/// How [`past_read_limit`] begins, which [`keep_failure`] knows it by.
+const PAST_READ_LIMIT: &str = "not read in full within";
+
 /// Why a read past its overall time `limit` ([`read_time_limit`]) failed, saying the limit: the
 /// fetcher names the file in front ([`rustgis_data::diagnostics::message_with_address`]).
 pub fn past_read_limit(limit: Duration) -> String {
     let secs = limit.as_secs();
     let limit = if secs >= 60 && secs.is_multiple_of(60) { format!("{} minutes", secs / 60) } else { format!("{secs} seconds") };
     format!(
-        "not read in full within {limit}, the most one read of a data cube summary may take in the browser; the server answers too slowly from here: try again later, or use the desktop app"
+        "{PAST_READ_LIMIT} {limit}, the most one read of a data cube summary may take in the browser; the server answers too slowly from here: try again later, or use the desktop app"
     )
 }
 
