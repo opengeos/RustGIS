@@ -446,12 +446,22 @@ mod tests {
     }
 
     /// The clean fixture's sheet with one more record, a cell in column C (`note`) of row 2, put
-    /// after the last cell and before the end of the sheet's data (`BrtEndSheetData`, bytes 92 01 00).
-    fn with_note_cell(record: &[u8]) -> Vec<u8> {
+    /// after the last cell and before the end of the sheet's data (`BrtEndSheetData`).
+    fn with_note_cell(cell: &[u8]) -> Vec<u8> {
         let mut entries = crate::zip::read(include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")).unwrap();
         let sheet = &mut entries.iter_mut().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
-        let end = sheet.windows(3).position(|w| w == [0x92, 0x01, 0x00]).unwrap();
-        sheet.splice(end..end, record.iter().copied());
+        // Walk the record boundaries, as `check_sheet` does: the same bytes inside a payload don't count.
+        let (mut rest, mut end) = (sheet.as_slice(), None);
+        while let Some((kind, _)) = record(&mut rest).unwrap() {
+            if kind == 0x92 {
+                // `rest` now starts after the record: its header is the three bytes before.
+                end = Some(sheet.len() - rest.len() - 3);
+                break;
+            }
+        }
+        let end = end.unwrap();
+        assert_eq!(sheet[end..end + 3], [0x92, 0x01, 0x00]);
+        sheet.splice(end..end, cell.iter().copied());
         crate::zip::write(&entries).unwrap()
     }
 
