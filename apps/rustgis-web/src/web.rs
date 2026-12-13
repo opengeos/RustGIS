@@ -724,6 +724,8 @@ async fn fetch_reached(
     use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache::RequestDiagnostics, failure::Failure};
     let mut diagnostics = RequestDiagnostics::with_capture(url, "GET", capture);
     diagnostics.omit_statuses(omit);
+    // Whether it failed at its read's overall time limit: what it answers is then recorded as such.
+    let past = std::cell::Cell::new(false);
     let answer = async {
         use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{address, cache, copernicus, earthdata, logins};
         let (promise, abort, range, tail, max, url, bound, authenticated, follows, carries) = crate::request::prepare_and_send(
@@ -859,7 +861,10 @@ async fn fetch_reached(
         // the limit, and nothing of it is kept.
         let limit = cache::read_time_limit(&still);
         let deadline = limit.map(|limit| web_time::Instant::now() + limit);
-        let past_limit = || limit.map_or_else(String::new, |limit| message_with_address(&url, &cache::past_read_limit(limit)));
+        let past_limit = || {
+            past.set(true);
+            limit.map_or_else(String::new, |limit| message_with_address(&url, &cache::past_read_limit(limit)))
+        };
         let result = async {
             // A refused fetch is an opaque TypeError ("Failed to fetch") by design. Keep its message
             // only on requests without a login: even a browser's error may repeat credentials.
@@ -956,7 +961,12 @@ async fn fetch_reached(
         result.map_err(|error| crate::request::fetch_error(&url, error, authenticated))
     }
     .await;
-    diagnostics.record(answer.map_err(|e| Failure::new(url, e))).map_err(|failure| failure.message)
+    let answer = diagnostics.record(answer.map_err(|e| Failure::new(url, e))).map_err(|failure| failure.message);
+    // Recorded as it is answered, so a reader knows it by what it is (`cache::is_past_read_limit`).
+    if let (true, Err(message)) = (past.get(), &answer) {
+        rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::note_past_read_limit(message);
+    }
+    answer
 }
 
 /// POSTs a request body as its content type and reads the answer (at most the request's
@@ -1086,6 +1096,8 @@ async fn head(
 ) -> Result<rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::Head, String> {
     use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache::RequestDiagnostics, failure::Failure};
     let mut diagnostics = RequestDiagnostics::with_capture(url, "HEAD", capture);
+    // Whether it failed at its read's overall time limit, as `fetch_reached` records it.
+    let past = std::cell::Cell::new(false);
     let answer = async {
         use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache, earthdata, logins, s3};
         let sent = crate::request::prepare_and_send(
@@ -1174,6 +1186,7 @@ async fn head(
                     let (wait, _) = body::step_ms(i32::MAX, Some(deadline), web_time::Instant::now()).unwrap_or((1, true));
                     unless_stalled(promise, abort.as_ref(), wait).await.ok_or_else(|| {
                         diagnostics.timed_out();
+                        past.set(true);
                         message_with_address(url, &cache::past_read_limit(limit))
                     })?
                 }
@@ -1226,7 +1239,11 @@ async fn head(
         result.map_err(|error| crate::request::fetch_error(&reached, error, authenticated))
     }
     .await;
-    diagnostics.record(answer.map_err(|e| Failure::new(url, e))).map_err(|failure| failure.message)
+    let answer = diagnostics.record(answer.map_err(|e| Failure::new(url, e))).map_err(|failure| failure.message);
+    if let (true, Err(message)) = (past.get(), &answer) {
+        rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::note_past_read_limit(message);
+    }
+    answer
 }
 
 /// Checks the URL as the browser parses it, before any request or login renewal is sent.

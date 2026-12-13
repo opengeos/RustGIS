@@ -611,7 +611,9 @@ mod tests {
             let filter = Filter { bbox: Some([-50.0, -20.0, -40.0, -10.0]), ..Default::default() };
             search(ROOT, &filter, period, 100, &|u| {
                 if u == late {
-                    return Err(format!("{u}: {}", crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT)));
+                    let e = format!("{u}: {}", crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT));
+                    crate::cache::note_past_read_limit(&e);
+                    return Err(e);
                 }
                 docs.get(u).cloned().ok_or_else(|| format!("{u}: 404"))
             })

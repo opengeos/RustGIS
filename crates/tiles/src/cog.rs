@@ -1061,7 +1061,22 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
                 return (Next::Ready(info.clone(), then), false);
             }
             Some(State::Loading(waiting, reach, _)) => {
-                if *reach == started_reach {
+                // A read held to no time limit that joins a load given up at a summary's limit
+                // (#3883) reads the header again under its own authority, as the limit isn't its own.
+                let unlimited = crate::cache::read_time_limit(&crate::cache::current_still()).is_none();
+                if *reach == started_reach && unlimited {
+                    let url = url.to_string();
+                    let source = source.clone();
+                    // Only the read again runs in its own request context; another answer is
+                    // given as to any waiter, in the loader's.
+                    let own = crate::cache::current_still();
+                    waiting.push(Box::new(move |r| match r {
+                        Err(e) if crate::cache::is_past_read_limit(&e) => {
+                            rustgis_data::source::remote::with_captured_still(own, || with_info_from(&url, started_reach, source, then))
+                        }
+                        r => then(r),
+                    }));
+                } else if *reach == started_reach {
                     waiting.push(then);
                 } else {
                     let url = url.to_string();
@@ -5661,7 +5676,10 @@ mod tests {
         let (bytes, slow) = (file.clone(), limited.clone());
         crate::cache::set_fetcher(move |url, done| {
             if slow.load(std::sync::atomic::Ordering::SeqCst) {
-                return done(Err(format!("{url}: {}", crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT))));
+                let e =
+                    format!("{}: {}", crate::cache::split_range(&url).0, crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT));
+                crate::cache::note_past_read_limit(&e);
+                return done(Err(e));
             }
             let (a, b) = crate::cache::split_range(&url).1.unwrap();
             done(Ok(bytes[a as usize..((b + 1) as usize).min(bytes.len())].to_vec()));
@@ -5669,12 +5687,66 @@ mod tests {
         let url = "https://cog-summary-limit.example/a.tif";
         let (tx, rx) = std::sync::mpsc::channel();
         crate::cache::with_summary_read_limit(|| with_info(url, Box::new(move |r| tx.send(r).unwrap())));
-        assert!(rx.recv().unwrap().is_err_and(|e| e.contains("5 minutes")));
+        let got = rx.recv().unwrap().err().unwrap_or_default();
+        eprintln!("GOT {got}");
+        assert!(got.contains("5 minutes"));
         assert!(!matches!(super::infos().lock().unwrap().get(url), Some(super::State::Failed(..))), "kept as failed");
         limited.store(false, std::sync::atomic::Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         with_info(url, Box::new(move |r| tx.send(r).unwrap()));
         assert!(rx.recv().unwrap().is_ok(), "the map's read was refused with the summary's error");
+        crate::cache::clear_fetcher();
+        super::infos().lock().unwrap().remove(url);
+    }
+
+    /// A map's read that joins a summary's header load given up at the summary's time limit
+    /// (#3883) reads the header again under its own authority, and gets it, rather than the
+    /// summary's error. A summary's read that joins one gets the error.
+    #[test]
+    fn a_read_joining_a_summarys_load_past_its_limit_reads_again() {
+        let _turn = crate::cache::turn();
+        let file = Arc::new(cog::example(32, 16));
+        let held = Arc::new(Mutex::new(Vec::<(String, Done)>::new()));
+        let hold = held.clone();
+        crate::cache::set_fetcher(move |url, done| hold.lock().unwrap().push((url, done)));
+        // The requests asked for so far failed at the limit (once), or answered until none is left.
+        let answer = |past: bool| {
+            for _ in 0..if past { 1 } else { 100 } {
+                let pending = std::mem::take(&mut *held.lock().unwrap());
+                if pending.is_empty() {
+                    return;
+                }
+                for (url, done) in pending {
+                    if past {
+                        let e = format!(
+                            "{}: {}",
+                            crate::cache::split_range(&url).0,
+                            crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT)
+                        );
+                        crate::cache::note_past_read_limit(&e);
+                        done(Err(e));
+                        continue;
+                    }
+                    let (a, b) = crate::cache::split_range(&url).1.unwrap();
+                    done(Ok(file[a as usize..((b + 1) as usize).min(file.len())].to_vec()));
+                }
+            }
+            assert!(past, "bounded COG fixture");
+        };
+        let url = "https://cog-summary-joined.example/a.tif";
+        let (summary, summary_rx) = std::sync::mpsc::channel();
+        crate::cache::with_summary_read_limit(|| with_info(url, Box::new(move |r| summary.send(r.is_ok()).unwrap())));
+        let (map, map_rx) = std::sync::mpsc::channel();
+        with_info(url, Box::new(move |r| map.send(r.is_ok()).unwrap()));
+        let (other, other_rx) = std::sync::mpsc::channel();
+        crate::cache::with_summary_read_limit(|| with_info(url, Box::new(move |r| other.send(r.is_ok()).unwrap())));
+        // Only the summary's load was asked for; it is given up at the limit.
+        answer(true);
+        assert_eq!((summary_rx.recv().unwrap(), other_rx.recv().unwrap()), (false, false));
+        assert!(map_rx.try_recv().is_err(), "the map's read took the summary's error");
+        // The map's read, made again, is answered.
+        answer(false);
+        assert!(map_rx.recv().unwrap(), "the map's read again failed");
         crate::cache::clear_fetcher();
         super::infos().lock().unwrap().remove(url);
     }
@@ -5691,7 +5763,9 @@ mod tests {
             done(Err("HTTP 500".into()));
         });
         crate::cache::set_header(|url, _, done| {
-            done(Err(format!("{url}: {}", crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT))))
+            let e = format!("{url}: {}", crate::cache::past_read_limit(crate::cache::SUMMARY_READ_LIMIT));
+            crate::cache::note_past_read_limit(&e);
+            done(Err(e))
         });
         let url = "https://cog-summary-head.example/geotiff?id=1";
         let (tx, rx) = std::sync::mpsc::channel();
