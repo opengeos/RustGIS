@@ -2096,8 +2096,18 @@ mod tests {
         let source = super::GpkgSource::open(&path, Some("points")).unwrap();
         let (loaded, _) = super::super::materialize_up_to(&source, 4 << 20, "row budget").unwrap();
         assert_eq!(loaded.features.len(), 1);
-        // The REAL column's 256 KiB value is what a smaller budget refuses.
-        assert!(super::super::materialize_up_to(&source, 64 << 10, "row budget").is_err());
+        // The REAL column's 256 KiB value is what a smaller budget refuses: one that leaves the
+        // SQLite workspace room, as a small value in its place shows.
+        let budget = 160 << 10;
+        let refused = super::super::materialize_up_to(&source, budget, "row budget").err().map(|e| e.to_string());
+        assert!(refused.is_some(), "the 256 KiB value fits {budget} bytes");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false).unwrap();
+        writer.execute_batch("UPDATE points SET measure = 1.5;").unwrap();
+        drop(writer);
+        let source = super::GpkgSource::open(&path, Some("points")).unwrap();
+        let small = super::super::materialize_up_to(&source, budget, "row budget").map(|(ds, _)| ds.features.len());
+        assert_eq!(small.map_err(|e| e.to_string()), Ok(1), "a small value refused where the large one was: {refused:?}");
     }
 
     /// Inspection, opening and later traversal all retain the one uploaded database.

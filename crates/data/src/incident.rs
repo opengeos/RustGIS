@@ -192,9 +192,7 @@ mod tests {
     #[test]
     fn an_evicted_incident_is_told_from_an_echo_of_its_reference() {
         let evicted = message("Buffer", false, "0BADF0");
-        if named(&evicted).is_none() {
-            assert_eq!(caught_in(&evicted).as_deref(), Some("a panic (incident 0BADF0) whose details were no longer kept"));
-        }
+        assert_eq!(caught_in(&evicted).as_deref(), Some("a panic (incident 0BADF0) whose details were no longer kept"));
         assert_eq!(caught_in("no layer named 'x (incident 0BADF0)'"), None);
     }
 

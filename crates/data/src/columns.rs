@@ -1286,14 +1286,15 @@ impl Table {
         step: &mut dyn FnMut() -> Result<(), E>,
     ) -> Result<Vec<Vec<Arc<Col>>>, E> {
         let mut built = Vec::new();
-        // The metadata is charged once, before the parts are reserved for.
-        if !self.parts.is_empty() {
-            crate::rows_copy::allocate(self.column_build_metadata_bytes(n));
-            built.reserve_exact(self.parts.len());
-        }
         for p in &self.parts {
             let len = p.len();
             step()?;
+            // The metadata is charged once, before the parts are reserved for, and after the first
+            // look at Cancel: a cancel before the first row charges nothing.
+            if built.capacity() == 0 {
+                crate::rows_copy::allocate(self.column_build_metadata_bytes(n));
+                built.reserve_exact(self.parts.len());
+            }
             let bytes = column_buffer_bytes(len).saturating_add(len.saturating_mul(value.heap_bytes(&allocation_block)));
             crate::rows_copy::allocate(n.saturating_mul(bytes));
             let mut cols: Vec<Vec<Value>> = (0..n).map(|_| Vec::with_capacity(len)).collect();

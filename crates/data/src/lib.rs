@@ -2151,6 +2151,17 @@ mod tests {
         assert!(!fired);
     }
 
+    /// Columns cancelled before their first row charge nothing: a room too small for them doesn't
+    /// call the hook, which may let go of what it set aside.
+    #[test]
+    fn columns_cancelled_before_their_first_row_charge_nothing() {
+        let mut features = Features::from(vec![Feature::new(1, None, vec![])]);
+        let (result, fired) =
+            before_rows_copy_past(0, Box::new(|| panic!("nothing was charged")), || features.try_add_columns(1, Value::Null, || Err(())));
+        assert_eq!(result, Err(()));
+        assert!(!fired);
+    }
+
     #[test]
     fn cancellation_reaches_restoring_attributes_to_unplaced_rows() {
         let mut ds = Dataset::new("held", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
