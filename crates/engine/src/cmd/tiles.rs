@@ -429,9 +429,15 @@ pub(crate) fn add_with_metadata_wait(s: &mut Session, p: &Value, metadata_wait: 
 /// theirs from what they read: a vector TileJSON's source is made from its address alone, and a
 /// raster one's range replaces the layer's when it is read.
 pub fn takes_zoom_range(t: &TileLayer) -> bool {
-    match t.kind {
-        TileKind::Raster => !rustgis_render::rustgis_tiles::template::is_tilejson(&t.url),
-        TileKind::Vector => t.url.contains("{z}"),
+    takes_zoom_range_at(t.kind, &t.url)
+}
+
+/// [`takes_zoom_range`] for a layer of `kind` at `url` (its placeholders already decoded, as
+/// map.addTiles decodes them), before the layer is made: a QGIS import fits its range by it.
+pub fn takes_zoom_range_at(kind: TileKind, url: &str) -> bool {
+    match kind {
+        TileKind::Raster => !rustgis_render::rustgis_tiles::template::is_tilejson(url),
+        TileKind::Vector => url.contains("{z}"),
         TileKind::Style | TileKind::PmTiles | TileKind::MbTiles | TileKind::Cog => false,
     }
 }

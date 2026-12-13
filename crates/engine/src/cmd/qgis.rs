@@ -632,7 +632,10 @@ fn add_styled_layer(
             }
             // Only tile addresses take a zoom range: a TileJSON gives its own, and map.addTiles
             // says the given one is ignored, so it is passed as is.
-            let takes_range = if *vector { url.contains("{z}") } else { !rustgis_render::rustgis_tiles::template::is_tilejson(url) };
+            // (Its placeholders read as map.addTiles reads them: `%7Bz%7D` as `{z}`.)
+            let decoded = rustgis_render::rustgis_tiles::template::decode_placeholders(url).map(|d| d.url);
+            let kind = if *vector { rustgis_map::tiles::TileKind::Vector } else { rustgis_map::tiles::TileKind::Raster };
+            let takes_range = super::tiles::takes_zoom_range_at(kind, decoded.as_deref().unwrap_or(url));
             // Said once the layer is added, at the level drawn (at most MAX_ZOOM, so map.addTiles
             // fits nothing more).
             let mut fitted = None;
@@ -3563,20 +3566,24 @@ mod tests {
     /// that draws nothing.
     #[test]
     fn an_xyz_zmin_above_its_zmax_or_the_default_top_level_keeps_the_layer() {
-        for (vector, zmin, zmax, kept, said) in [
-            (true, 16, None, (16, 16), Some("with no zmax")),
-            (false, 20, None, (20, 20), Some("with no zmax")),
-            (false, 15, Some(10), (10, 10), Some("above its zmax 10")),
+        let url = "https://e.org/{z}/{x}/{y}.pbf";
+        // Placeholders written %7Bz%7D, read as {z} as map.addTiles reads them.
+        let encoded = "https://e.org/%7Bz%7D/%7Bx%7D/%7By%7D.pbf";
+        for (url, vector, zmin, zmax, kept, said) in [
+            (url, true, 16, None, (16, 16), Some("with no zmax")),
+            (url, false, 20, None, (20, 20), Some("with no zmax")),
+            (url, false, 15, Some(10), (10, 10), Some("above its zmax 10")),
+            (encoded, true, 16, Some(15), (15, 15), Some("above its zmax 15")),
             // Past the deepest level: kept at it, said once with the level drawn.
-            (false, 30, None, (24, 24), Some("drawn at level 24 only")),
-            (false, 40, Some(30), (24, 24), Some("drawn at level 24 only")),
-            (true, 12, None, (12, 14), None),
+            (url, false, 30, None, (24, 24), Some("drawn at level 24 only")),
+            (url, false, 40, Some(30), (24, 24), Some("drawn at level 24 only")),
+            (url, true, 12, None, (12, 14), None),
         ] {
             let layer = qgis::ProjectLayer {
                 id: "l".into(),
                 name: "deep".into(),
                 provider: "wms".into(),
-                source: qgis::Source::Xyz { url: "https://e.org/{z}/{x}/{y}.pbf".into(), zmin: Some(zmin), zmax, vector, style: None },
+                source: qgis::Source::Xyz { url: url.into(), zmin: Some(zmin), zmax, vector, style: None },
                 crs: None,
                 kind: if vector { "vector" } else { "raster" }.into(),
                 vector: false,
