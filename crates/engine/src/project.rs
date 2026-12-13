@@ -162,6 +162,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-extent-indicators",
     "layout-extent-numbers",
     "layout-extent-fill",
+    "layout-frame-layer-shape",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",

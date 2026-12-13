@@ -449,6 +449,15 @@ A map frame's graticule was drawn at a wider step than asked, because its step w
 
 **What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
 
+### `changed.frame-shape` { #changed.frame-shape }
+
+A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon), or the frame is on a globe.
+
+**Where you see it:** drawing or exporting a layout whose map frame takes its shape from a layer
+(`"shape": {"layer": …}`). The notice names the frame and the reason.
+
+**What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.
+
 ### `changed.overlay-grid` { #changed.overlay-grid }
 
 Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.

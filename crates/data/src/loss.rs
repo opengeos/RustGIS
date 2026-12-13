@@ -347,6 +347,12 @@ loss_codes! {
         "A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).",
         "Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.",
     ),
+    ChangedFrameShape => (
+        "changed.frame-shape",
+        Changed,
+        "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon), or the frame is on a globe.",
+        "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.",
+    ),
     ChangedOverlayGrid => (
         "changed.overlay-grid",
         Changed,

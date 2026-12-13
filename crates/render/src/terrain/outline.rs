@@ -294,6 +294,12 @@ impl Outline {
         &self.sides
     }
 
+    /// Each ring's corners in order (Web Mercator; outer rings anticlockwise, holes clockwise), as
+    /// a map frame shaped by the polygons draws them (#3457).
+    pub(crate) fn rings(&self) -> impl Iterator<Item = impl Iterator<Item = Coord> + '_> + '_ {
+        self.rings.iter().map(|&(first, count, _)| self.sides[first..first + count].iter().map(|s| s.a))
+    }
+
     /// The sides before and after side `k` round its ring.
     pub(crate) fn neighbours(&self, k: usize) -> (usize, usize) {
         let Some(s) = self.sides.get(k) else { return (k, k) };

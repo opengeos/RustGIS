@@ -2974,3 +2974,17 @@ fn legend_hidden_classes_save_only_when_set_and_load_into_range() {
     let (saved, _, cut) = load(&json!({"a": many}));
     assert_eq!((saved["a"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
 }
+
+/// A frame shaped by a layer's polygons (#3457) is saved by the layer's name and its filter, left
+/// out when it has none, and its outline is its box until it is drawn.
+#[test]
+fn a_frame_shape_from_a_layer_is_saved_by_name_and_filter() {
+    let shape = FrameShape::Layer { layer: "Maciço".into(), filter: Some("nome = 'Caparaó'".into()) };
+    let text = serde_json::to_string(&shape).unwrap();
+    assert_eq!(text, r#"{"Layer":{"layer":"Maciço","where":"nome = 'Caparaó'"}}"#);
+    assert_eq!(serde_json::from_str::<FrameShape>(&text).unwrap(), shape);
+    let all = FrameShape::Layer { layer: "Maciço".into(), filter: None };
+    assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"Layer":{"layer":"Maciço"}}"#);
+    assert_eq!(serde_json::from_str::<FrameShape>(r#"{"Layer":{"layer":"Maciço"}}"#).unwrap(), all);
+    assert_eq!(all.outline(), FrameShape::Rectangle.outline());
+}
