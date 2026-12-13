@@ -2282,9 +2282,10 @@ their name.
   Connections become layer names, intermediate layers are kept (their `layer.remove` lines are
   written commented out), and a model from a file is refused, as is a connected tool whose result
   the script can't name: Split, Kriging, a GeoLibre or plugin tool, one that makes a table, or one
-  that takes no output name. So is a model saved as steps that uses `%n` outside a layer input. A result without an
-  output node may be named differently than a run names it. Run the script on a map that doesn't
-  yet have its layers: a taken name gets a number, and the next line would read the old layer.
+  that takes no output name. So is a model saved as steps that uses `%n` outside a layer input. A
+  result without an output node may be named differently than a run names it. Run the script on a
+  map that doesn't yet have its layers: a taken name gets a number, and the next line would read
+  the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step

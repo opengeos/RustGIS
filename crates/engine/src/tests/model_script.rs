@@ -338,3 +338,21 @@ fn a_long_name_on_an_output_nothing_renames_is_not_said() {
     s.run("model.script", &json!({"graph": graph})).unwrap();
     assert!(!s.notices.iter().any(|n| n.text.contains("cut to 200")));
 }
+
+#[test]
+fn a_nameless_graph_of_a_files_model_is_refused() {
+    let mut s = world();
+    let model: crate::project::Model = serde_json::from_value(json!({"name": "Theirs", "graph": chain("Out")})).unwrap();
+    s.project.models.push(model);
+    let e = s.run("model.script", &json!({"graph": chain("Out")})).unwrap_err().to_string();
+    assert!(e.contains("came in a file"), "{e}");
+}
+
+#[test]
+fn an_unnamed_end_tool_beside_a_named_result_is_said() {
+    let graph =
+        over_cities(&[("x", "buffer", json!({"distance": 10}), "i"), ("z", "buffer", json!({"distance": 20}), "i")], &[("Buffer", "z")]);
+    let mut s = world();
+    s.run("model.script", &json!({"graph": graph})).unwrap();
+    assert!(s.notices.iter().any(|n| n.text.contains("named differently")));
+}

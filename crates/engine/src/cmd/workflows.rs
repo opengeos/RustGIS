@@ -68,7 +68,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"name"?: model (default: the last), "graph"?: graph}"#),
         C::new("model.script", "Model to Script", "Analyze › Geoprocessing", model_script).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"name"?: model (default: the last), "graph"?: write this graph instead}: the model as Script pane lines (one gp.run per tool), run nothing; refused for a model from a file"#),
+            .params(r#"{"name"?: model to write as Script pane lines, one gp.run per tool, running nothing; not a model from a file (default: the last), "graph"?: write this graph instead}"#),
         C::new("model.export", "Export Model", "Analyze › Geoprocessing", export_model).roles(&[crate::ParamRole { key: "graph", role: crate::Role::ModelGraph }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"name"?: model (default: the last), "graph"?: export this graph instead, "path"?: "*.model.json" (else the file's text is returned)}"#),
@@ -1624,7 +1624,15 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     // A script is the user's own and may touch files, which a model from a file may not.
     // A graph passed under the name of a model from a file is taken for that model's.
     let from_file = |n: &str| s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(n)) && !s.item_trusted("model", n);
-    if !trusted || ps(p, "name").is_some_and(from_file) {
+    // So is one passed with no name that is such a model's graph.
+    // Positions aside: a passed graph with none is laid out.
+    let bare = |g: &crate::project::ModelGraph| {
+        let mut g = g.clone();
+        g.nodes.iter_mut().for_each(|n| (n.x, n.y) = Default::default());
+        g
+    };
+    let theirs = s.project.models.iter().any(|m| m.graph.as_ref().is_some_and(|x| bare(x) == bare(&g)) && from_file(&m.name));
+    if !trusted || theirs || ps(p, "name").is_some_and(from_file) {
         return Err(format!("{name} came in a file, so it can't become a script; make a new model with its steps"));
     }
     // A model saved as steps runs as steps, which remove nothing.
@@ -1652,9 +1660,9 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
         return Err(format!("{name} uses %n outside a layer input, which a script can't keep"));
     }
     let text = crate::model::script(s, &g, !steps)?;
-    // A tool names its result after its input, which the script may have named otherwise.
     let tool = |id: &str| g.nodes.iter().any(|n| n.id == id && n.kind == crate::project::ModelNodeKind::Tool);
-    if g.edges.iter().any(|e| tool(&e.from) && tool(&e.to) && !g.edges.iter().any(|next| next.from == e.to)) {
+    // A tool with nothing after it takes its default name, which the run may give another of them.
+    if g.nodes.iter().any(|n| tool(&n.id) && !g.edges.iter().any(|e| e.from == n.id)) {
         s.notify("model.script: a result with no output node may be named differently than a model run names it", false);
     }
     // Only an output fed by a tool renames its result.
