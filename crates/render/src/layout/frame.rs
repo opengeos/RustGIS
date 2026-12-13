@@ -78,10 +78,23 @@ fn placed_rings(map: &Map, view: &View, layer: &str, filter: Option<&str>) -> Re
     let mut rings = Vec::new();
     // What the rings hold of the box: outer rings one way round, holes the other.
     let mut held = 0.0;
+    // A world projection's map draws a polygon across its edge in pieces at its two sides; placed
+    // whole, the ring would join them across the map, so it is refused.
+    let edge = match &map.flat() {
+        rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
+        rustgis_map::projection::Flat::Mercator => None,
+    };
     for ring in outline.rings() {
-        let placed = ring
-            .map(|m| {
-                let at = map.to_map(rustgis_geom::merc_to_lonlat(m)).and_then(|c| view.camera.try_to_screen(c, w, h));
+        let lonlat: Vec<Coord> = ring.map(rustgis_geom::merc_to_lonlat).collect();
+        if let Some(edge) = edge
+            && crosses_edge(&lonlat, &edge)
+        {
+            return Err(format!("a polygon of '{layer}' crosses the edge of the frame's map, which draws it in two pieces"));
+        }
+        let placed = lonlat
+            .iter()
+            .map(|c| {
+                let at = map.to_map(*c).and_then(|c| view.camera.try_to_screen(c, w, h));
                 at.map(|(x, y)| (x / w, y / h))
             })
             .collect::<Option<Vec<_>>>()
@@ -101,6 +114,22 @@ fn placed_rings(map: &Map, view: &View, layer: &str, filter: Option<&str>) -> Re
     Ok(rings)
 }
 
+/// Whether the closed ring `lonlat` crosses the `edge` where a world projection's map is cut, each
+/// side taken the short way round. A corner on the edge (within how far it strays there), as
+/// polygons split along the antimeridian have, doesn't cross it.
+pub(super) fn crosses_edge(lonlat: &[Coord], edge: &rustgis_map::projection::Edge) -> bool {
+    // Longitude east of the edge, 0 to 360: a side crossing the edge jumps across 0 / 360.
+    let east = |c: &Coord| (c.x - edge.lon).rem_euclid(360.0);
+    let on = |c: &Coord| {
+        let tolerance = edge.stray_at(c.y) + 1e-9;
+        east(c) <= tolerance || east(c) >= 360.0 - tolerance
+    };
+    lonlat.iter().zip(lonlat.iter().cycle().skip(1)).any(|(a, b)| {
+        let step = (b.x - a.x + 180.0).rem_euclid(360.0) - 180.0;
+        !on(a) && !on(b) && !(0.0..360.0).contains(&(east(a) + step))
+    })
+}
+
 /// Why `map` gives no polygons of `layer` that `filter` picks to shape a frame (#3457): as
 /// [`crate::terrain::walls_layer`] and [`crate::terrain::Outline::of`] take them.
 pub fn unshaped_reason(map: &Map, layer: &str, filter: Option<&str>) -> String {
@@ -109,6 +138,7 @@ pub fn unshaped_reason(map: &Map, layer: &str, filter: Option<&str>) -> String {
         [] => format!("the frame's map has no layer named '{layer}'"),
         [l] if l.geometry_type() != rustgis_data::GeometryType::Polygon => format!("'{layer}' isn't a polygon layer"),
         [l] if l.is_streamed() => format!("'{layer}' is read in place, so not all its polygons are loaded"),
+        [l] if l.dataset.shown_conversion().is_err() => format!("'{layer}''s coordinates can't be given in longitude/latitude"),
         [l] => match filter.map(|f| rustgis_data::rows::Query::compile(Some(f), &l.dataset)) {
             Some(Err(e)) => format!("the filter on '{layer}' doesn't read: {e}"),
             Some(Ok(_)) => format!("the filter picks no polygon of '{layer}' with an area"),
@@ -409,8 +439,11 @@ pub(super) fn rings_border(rings: &[Vec<(f64, f64)>], r: Rect) -> Option<tiny_sk
             pb.close();
             continue;
         }
+        // Started after a side along the box, so a run of sides across the ring's first corner
+        // is drawn as one line, its corners joined.
+        let start = sides().position(|(a, b)| on_box(a, b)).map_or(0, |i| i + 1);
         let mut open = false;
-        for (a, b) in sides() {
+        for (a, b) in sides().cycle().skip(start).take(ring.len()) {
             if on_box(a, b) {
                 open = false;
                 continue;

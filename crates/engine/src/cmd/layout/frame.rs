@@ -46,6 +46,10 @@ pub(in crate::cmd::layout) fn frame_shape(p: &Value) -> Result<FrameShape, Strin
 /// as its rectangle, when its map gives it none to take, as a draw of it notes
 /// ([`rustgis_render::layout::unshaped_reason`]); else what thinning their outline left out, as
 /// for a block cut to them. Polygons that lie outside the frame are said as it is drawn.
+///
+/// Runs on the UI thread with the command, as `map.terrain` reads a block's polygons: one pass
+/// over the layer's rows and each picked ring's corners once, with no progress or Cancel, kept
+/// (`Outline::of`) for the draws that follow, which read it again only after the layer is edited.
 pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u32) {
     let Some(e) = s.project.layouts.get(li).and_then(|l| l.element(id)) else { return };
     let ElementKind::MapFrame { map, shape: FrameShape::Layer { layer, filter }, .. } = &e.kind else { return };
@@ -59,12 +63,15 @@ pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u3
             None => Err(rustgis_render::layout::unshaped_reason(m, layer, filter.as_deref())),
         }
     };
-    let said = match said {
-        Err(why) => format!("{name}: the map frame is drawn as its rectangle, not shaped by the layer's polygons: {why}"),
-        Ok(Some(lost)) => format!("{name}: {lost}"),
+    let (code, said) = match said {
+        Err(why) => (
+            rustgis_data::loss::LossCode::ChangedFrameShape,
+            format!("{name}: the map frame is drawn as its rectangle, not shaped by the layer's polygons: {why}"),
+        ),
+        Ok(Some(lost)) => (rustgis_data::loss::LossCode::ApproximatedFrameShape, format!("{name}: {lost}")),
         Ok(None) => return,
     };
-    s.warn(said);
+    s.notify_loss(code, said.into());
 }
 
 pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult {

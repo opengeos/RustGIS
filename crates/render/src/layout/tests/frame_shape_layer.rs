@@ -222,3 +222,42 @@ fn a_frame_shaped_by_a_layer_writes_its_credit_inside_the_polygons() {
         .count();
     assert!(dark > 20, "{dark} dark pixels of the credit in the square");
 }
+
+/// A ring cut to the frame's box draws its border as one line from one side along the box to the
+/// next, though the run crosses its first corner, so that corner is joined as the others are.
+#[test]
+fn a_cut_rings_border_is_one_line_across_its_first_corner() {
+    use tiny_skia::PathSegment;
+    let ring = vec![(0.25, 0.75), (1.0, 0.75), (1.0, 0.25), (0.25, 0.25)];
+    let r = tiny_skia::Rect::from_xywh(0.0, 0.0, 100.0, 100.0).unwrap();
+    let path = crate::layout::frame::rings_border(&[ring], r).unwrap();
+    let starts = path.segments().filter(|s| matches!(s, PathSegment::MoveTo(_))).count();
+    assert_eq!(starts, 1);
+}
+
+/// A polygon across the edge of a world projection's map is drawn there in two pieces, so it
+/// can't shape a frame; one with a corner on the edge, as polygons split along the antimeridian
+/// have, can.
+#[test]
+fn a_polygon_across_a_world_maps_edge_is_told_apart_from_one_along_it() {
+    let mut robinson = Map::new("m");
+    robinson.set_projection(rustgis_map::Projection::Custom("ESRI:54030".into()));
+    let rustgis_map::projection::Flat::Custom(p) = robinson.flat() else { panic!("Robinson is a projection") };
+    let edge = *p.edge().unwrap();
+    let crosses = |ring: Vec<Coord>| crate::layout::frame::crosses_edge(&ring, &edge);
+    assert!(crosses(square((180.0, 0.0), 1.0)));
+    assert!(crosses(square((-180.0, 10.0), 2.0)));
+    assert!(!crosses(square((179.0, 0.0), 1.0)));
+    assert!(!crosses(square((-179.0, 0.0), 1.0)));
+    assert!(!crosses(square((0.0, 0.0), 30.0)));
+    // A frame on the map over such a polygon is drawn as its rectangle, and says why.
+    let mut map = area_map(vec![vec![square((180.0, 0.0), 1.0)]]);
+    map.set_projection(rustgis_map::Projection::Custom("ESRI:54030".into()));
+    crate::approximations::take();
+    page(map, Coord::new(179.5, 0.0), shaped(None), NO_BORDER);
+    let said = crate::approximations::take();
+    assert!(
+        said.iter().any(|s| s.loss == Some(LossCode::ChangedFrameShape) && s.text.contains("crosses the edge of the frame's map")),
+        "{said:?}"
+    );
+}

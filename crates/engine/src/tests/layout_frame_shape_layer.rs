@@ -60,9 +60,11 @@ fn a_frame_shape_its_layer_cant_give_is_said() {
     ] {
         let mark = s.notice_mark();
         s.run("layout.update", &json!({"element": id, "shape": shape})).unwrap();
-        let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
         assert!(
-            said.iter().any(|t| t.starts_with("Map Frame: the map frame is drawn as its rectangle") && t.ends_with(why)),
+            said.iter().any(|(t, loss)| t.starts_with("Map Frame: the map frame is drawn as its rectangle")
+                && t.ends_with(why)
+                && *loss == Some(rustgis_data::loss::LossCode::ChangedFrameShape)),
             "{why}: {said:?}"
         );
     }
@@ -106,8 +108,12 @@ fn rings_left_out_of_a_frames_shape_are_said() {
     s.run("layer.addDataBytes", &json!({"fileName": "patches.geojson", "data": data})).unwrap();
     let mark = s.notice_mark();
     s.run("layout.addFrame", &json!({"shape": {"layer": "patches"}})).unwrap();
-    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|t| t.starts_with("Map Frame: 1 ring(s) of 'patches' were left out of the map frame")), "{said:?}");
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert!(
+        said.iter().any(|(t, loss)| t.starts_with("Map Frame: 1 ring(s) of 'patches' were left out of the map frame")
+            && *loss == Some(rustgis_data::loss::LossCode::ApproximatedFrameShape)),
+        "{said:?}"
+    );
 }
 
 #[test]
