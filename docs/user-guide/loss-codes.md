@@ -122,9 +122,9 @@ Cells of a raster inside the area asked for were left out, because they could no
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
-A calculation gave no result for some rows, so the field was left empty there. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.
+A calculation gave no result for some rows, so the field was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.
 
-**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Profile Along Selected Lines; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
+**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; Profile Along Selected Lines; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
 
 **What to do:** Check the rows the notice names (or its expression, for a calculated field).
 
@@ -538,11 +538,11 @@ A number or time was rounded to what the format or the field holds.
 
 ### `changed.grid-step` { #changed.grid-step }
 
-A map frame's graticule was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a step across of its own).
+A map frame's graticule or measured grid was drawn at a wider step than asked, because its step was too fine for the frame: it would have taken more than about 200 lines (400 across, for a graticule's step across of its own), or 100 lines each way for a measured grid.
 
-**Where you see it:** drawing or exporting a layout whose map frame has a graticule with a fine **Interval** (`step`, or `stepY`) over a large extent.
+**Where you see it:** drawing or exporting a layout whose map frame has a graticule or measured grid with a fine **Interval** (`step`, or `stepY`) over a large extent.
 
-**What to do:** Give the graticule a larger step, or draw it over a smaller frame, to keep the step asked.
+**What to do:** Give the grid a larger step, or draw it over a smaller frame, to keep the step asked.
 
 ### `changed.frame-shape` { #changed.frame-shape }
 
@@ -698,7 +698,7 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 
 A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.
 
-**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest, or one part of which has no place in the raster's coordinate system (read as hidden, the points along it unmeasured). The notice gives the spacing, or how many points were read.
+**Where you see it:** a line of sight (`analysis.lineOfSight`, Exploratory 3D Analysis in the Workflows pane) 10,000 cells of its elevation raster long or more, counted along its longer axis on the grid as its points run, or one on a grid whose scale changes so much along it (Web Mercator toward a pole) that its 10,000 points are more than a cell apart where its cells are smallest, or one part of which has no place in the raster's coordinate system (read as hidden, the points along it unmeasured). The notice gives the line's length for each point read; for a grid whose scale changes along the line, how many cells apart the points are at most; or, for a line partly outside the raster's coordinate system, how many points were read.
 
 **What to do:** For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line.
 
@@ -725,6 +725,14 @@ A terrain result measured a Mercator elevation model's cells as they are stored,
 **Where you see it:** slope, percent slope or hillshade (`raster.function`, `raster.functionChain`, the Function Editor) on an elevation model in Web Mercator (EPSG:3857) or another Mercator system (World Mercator EPSG:3395, ESRI:54004), whose cells are shorter on the ground by about the cosine of the latitude (or longer, in a custom definition with a `+lat_ts` farther from the equator than the model, or a `+k_0` below the cosine of the model's latitude). One notice lists each raster and function with that factor at the raster's centre latitude, and how many steps it covers. Aspect isn't affected, and a geographic or other projected model gets no notice.
 
 **What to do:** Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it.
+
+### `approximated.resampled` { #approximated.resampled }
+
+A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.
+
+**Where you see it:** Band Math (`raster.function` with `"function": "bandMath"`) when an expression quotes another raster layer (`'cover'`, `'cover'.b2`) whose grid or coordinate system differs from the primary `layer`. One notice names each resampled layer, the primary raster and the resampling method used (`nearest` by default for integer rasters, `bilinear` otherwise, or the explicit `resampling` parameter). Layers already on the same grid get no notice.
+
+**What to do:** Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled.
 
 ### `approximated.staging-scale` { #approximated.staging-scale }
 

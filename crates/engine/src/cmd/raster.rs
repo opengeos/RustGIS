@@ -752,7 +752,9 @@ pub(crate) fn take_read_notices(
     let mut notices = Vec::new();
     let lost = layer.lost_unsaid();
     let pixels = layer.pixels_unsaid();
-    if let Some(r) = pixels.as_deref()
+    let has_overview_loss = lost.iter().any(|note| note.loss == Some(LossCode::ApproximatedOverview));
+    if !has_overview_loss
+        && let Some(r) = pixels.as_deref()
         && let Some((fw, fh)) = r.overview.filter(|_| !layer.reads_in_place())
     {
         let overview = NoticeText::format(
@@ -1677,7 +1679,7 @@ pub(crate) fn read_key(path: &str, page: Option<&str>, scan: bool, scaled: bool,
 
 /// A raster GDAL converts and the conversion it read.
 #[cfg(not(target_arch = "wasm32"))]
-type GdalRead = Result<(rustgis_data::raster::gdal::Converted, Raster), String>;
+pub(crate) type GdalRead = Result<(rustgis_data::raster::gdal::Converted, Raster), String>;
 
 /// The raster GDAL converts from `path` (`layer` its subdataset, `crs` a coordinate system the
 /// file doesn't say), with the conversion.
@@ -1696,16 +1698,17 @@ pub(crate) fn gdal_key(path: &str, scaled: bool) -> String {
     if scaled { format!("gdal:{path}") } else { format!("gdal:{path}#stored") }
 }
 
-/// Adds a raster GDAL reads (converted once to a GeoTIFF in the cache): `"layer"` picks a
-/// subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
+/// Adds a raster already converted and read by GDAL ([`read_gdal`]), without running GDAL again.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult {
+pub(crate) fn add_gdal_read(
+    s: &mut Session,
+    p: &Value,
+    path: &str,
+    scaled: bool,
+    c: rustgis_data::raster::gdal::Converted,
+    r: Raster,
+) -> CmdResult {
     let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
-    let scaled = super::layer::scaled(p);
-    let (c, r) = match super::reads::take::<GdalRead>(s, &gdal_key(path, scaled)) {
-        Some(read) => read,
-        None => read_gdal(path, text("layer"), text("crs"), scaled),
-    }?;
     // What converting found (a system GDAL assumed, variables not added) is in `r.lost`
     // ([`raster::read_converted`]), said once with the layer's other losses by `read_notices`.
     let name = text("name").map(str::to_string).unwrap_or_else(|| r.name.clone());
@@ -1716,6 +1719,19 @@ pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult
     rl.subdataset = c.subdataset.clone();
     rl.crs = text("crs").map(str::to_string);
     add_file_raster(s, &name, rl, None, None)
+}
+
+/// Adds a raster GDAL reads (converted once to a GeoTIFF in the cache): `"layer"` picks a
+/// subdataset (a NetCDF variable) and `"crs"` gives a coordinate system the file doesn't say.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_gdal_path(s: &mut Session, p: &Value, path: &str) -> CmdResult {
+    let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty());
+    let scaled = super::layer::scaled(p);
+    let (c, r) = match super::reads::take::<GdalRead>(s, &gdal_key(path, scaled)) {
+        Some(read) => read,
+        None => read_gdal(path, text("layer"), text("crs"), scaled),
+    }?;
+    add_gdal_read(s, p, path, scaled, c, r)
 }
 
 /// Adds an uploaded or downloaded JPEG 2000 raster, converted by GDAL to a GeoTIFF that the project
@@ -1760,6 +1776,10 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     let encoding = super::layer::dbf_encoding(p)?;
     let raw_name = ps(p, "fileName").ok_or("fileName is required")?;
     let name = bytes_file_name(raw_name).ok_or("fileName is required")?.to_string();
+    // An Esri package is refused by name before its bytes are decoded (#4159).
+    if let Some(refused) = rustgis_data::formats::package_refusal(std::path::Path::new(&name)) {
+        return Err(format!("{name}: {refused}"));
+    }
     ascii_crs(p, &name)?;
     let data = ps(p, "data").ok_or("data is required")?;
     // Base64 is 4 characters per 3 bytes; refuse files past the upload limit before decoding.
