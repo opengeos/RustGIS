@@ -608,13 +608,14 @@ fn convert_reshaped(s: &mut Session, stack: bool, min_size: Value) -> Vec<(Strin
 /// (the layer's reference scale's), or else the class's.
 fn assert_same_form(s: &Session, before: &[(String, (f32, f32), f32)], factor: f32) {
     let layer = s.map().layer_by_name("Countries Annotation").unwrap();
-    let (ds, class) = (&layer.dataset, layer.labels.default.size);
+    let (ds, labels) = (&layer.dataset, &layer.labels);
     let points = points(s, "Countries Annotation");
-    let size = ds.field_index("SIZE");
+    let (size, class) = (ds.field_index("SIZE"), ds.field_index("CLASS"));
     for (text, at, drawn) in before {
         let row = points.iter().position(|(t, p)| t == text && near(*p, *at));
         let row = row.unwrap_or_else(|| panic!("{text:?}: no point with its text at {at:?}"));
-        let kept = size.and_then(|f| ds.value(row, f).as_f64()).map_or(class, |v| v as f32);
+        let of = class.and_then(|f| labels.classes.iter().find(|c| c.name == ds.value(row, f).to_string()));
+        let kept = size.and_then(|f| ds.value(row, f).as_f64()).map_or(of.unwrap_or(&labels.default).size, |v| v as f32);
         assert!((kept * factor - drawn).abs() < 0.01, "{text:?}: {kept} for a label drawn at {drawn}");
     }
 }
@@ -671,6 +672,42 @@ fn a_shrunk_label_under_a_reference_scale_keeps_its_unscaled_size() {
     let full = class_size(&s);
     let before = convert_reshaped(&mut s, false, json!(4));
     assert!(before.iter().any(|(.., z)| *z < full * 1.5));
-    let shrunk: Vec<_> = before.into_iter().filter(|(.., z)| *z < full * 1.5 - 0.01).collect();
-    assert_same_form(&s, &shrunk, 1.5);
+    assert!(before.iter().any(|(.., z)| (*z - full * 1.5).abs() < 0.01), "and some aren't shrunk");
+    assert_same_form(&s, &before, 1.5);
+}
+
+#[test]
+fn each_class_keeps_its_own_labels_sizes() {
+    let mut s = world();
+    s.run("labels.class.add", &json!({"layer": "Countries", "name": "Big", "where": "pop_est > 20000000"})).unwrap();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let labels = &mut s.map_mut().layer_mut(id).unwrap().labels;
+    (labels.classes[0].size, labels.classes[0].by.size) = (20.0, Some("18".into()));
+    for c in std::iter::once(&mut labels.default).chain(labels.classes.iter_mut()) {
+        c.min_size = Some(4.0);
+    }
+    let full = labels.default.size;
+    let before = shown_labels(&s, "Countries");
+    assert!(before.iter().any(|(.., z)| *z == full) && before.iter().any(|(.., z)| *z == 18.0));
+    assert!(before.iter().any(|(.., z)| *z < full));
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    assert_same_form(&s, &before, 1.0);
+}
+
+/// Wrapping that leaves a name on one line keeps the stacking's break in TEXT; wrapping that breaks
+/// it is the annotation class's to do again, so TEXT stays whole.
+#[test]
+fn a_wrapped_label_keeps_its_text_whole() {
+    for (length, broken_in_text) in [(60, true), (5, false)] {
+        let mut s = world();
+        let id = s.map().layer_by_name("Countries").unwrap().id;
+        s.map_mut().layer_mut(id).unwrap().labels.default.wrap_length = length;
+        let before = convert_reshaped(&mut s, true, Value::Null);
+        assert!(before.iter().any(|(t, ..)| t.contains('\n')), "{length}");
+        let ds = &s.map().layer_by_name("Countries Annotation").unwrap().dataset;
+        let text = ds.field_index("TEXT").unwrap();
+        let broken = (0..ds.features.len()).any(|row| ds.value(row, text).to_string().contains('\n'));
+        assert_eq!(broken, broken_in_text, "{length}");
+        assert!(shown_labels(&s, "Countries Annotation").iter().any(|(t, ..)| t.contains('\n')), "{length}: drawn broken");
+    }
 }
