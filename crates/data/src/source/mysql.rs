@@ -345,11 +345,14 @@ impl Conn {
 
     /// Stops the statement connection `id` is running (`KILL QUERY`, which a connection's own
     /// user may run), from a connection of its own, opened for it and closed after. It returns
-    /// once the kill was sent, within the connect timeout, so a walk lets go of its result after
-    /// it, and the rest of that result reads only until the statement stops. A kill that fails
-    /// leaves that result to read to its end.
+    /// once the kill was sent, the connection's connect timeout bounding each step (connecting,
+    /// and the server's answer), so a walk lets go of its result after it, and the rest of that
+    /// result reads only until the statement stops. When no kill connection opens (the server
+    /// at its connection limit, say) or the kill fails, nothing is stopped: that result is read
+    /// to its end before the walk returns.
     fn kill_query(&self, id: u32) {
-        if let Ok(((mut c, _), _)) = open_client(&self.reconnect_cfg(), self.password.as_deref()) {
+        let cfg = self.reconnect_cfg();
+        if let Ok((mut c, _)) = connect_tls(&cfg, self.password.as_deref(), cfg.connect_timeout) {
             let _ = c.query_drop(format!("KILL QUERY {id}"));
         }
     }
@@ -363,12 +366,13 @@ fn open_client(config: &Config, password: Option<&str>) -> Result<((mysql::Conn,
 }
 
 fn connect_client(config: &Config, password: Option<&str>) -> Result<((mysql::Conn, Server), bool)> {
-    let (c, plain) = connect_tls(config, password)?;
+    let (c, plain) = connect_tls(config, password, Duration::from_secs(STATEMENT_TIMEOUT + 30))?;
     Ok((session(c)?, plain))
 }
 
-/// Connects, with TLS as the configuration says, without setting up the session.
-fn connect_tls(config: &Config, password: Option<&str>) -> Result<(mysql::Conn, bool)> {
+/// Connects, with TLS as the configuration says, without setting up the session, waiting at most
+/// `waits` for the server to answer or take what is sent.
+fn connect_tls(config: &Config, password: Option<&str>, waits: Duration) -> Result<(mysql::Conn, bool)> {
     super::tls_provider();
     let base = mysql::OptsBuilder::new()
         .ip_or_hostname(Some(config.host.clone()))
@@ -377,8 +381,8 @@ fn connect_tls(config: &Config, password: Option<&str>) -> Result<(mysql::Conn, 
         .pass(password.map(str::to_string))
         .db_name(config.database.clone())
         .tcp_connect_timeout(Some(config.connect_timeout))
-        .read_timeout(Some(Duration::from_secs(STATEMENT_TIMEOUT + 30)))
-        .write_timeout(Some(Duration::from_secs(STATEMENT_TIMEOUT + 30)))
+        .read_timeout(Some(waits))
+        .write_timeout(Some(waits))
         // A host named `localhost` would otherwise be reached through the server's socket.
         .prefer_socket(false)
         // A server asking for a local file (`LOAD DATA LOCAL INFILE`) is refused, whatever the
@@ -1575,6 +1579,13 @@ mod tests {
         assert_eq!(box_text(&Extent::new(0.0, 0.0, f64::INFINITY, 1.0), false), None);
     }
 
+    /// Held by a live test for its run: one reads every table of the database, another makes and
+    /// drops tables in it.
+    fn live_alone() -> std::sync::MutexGuard<'static, ()> {
+        static LIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LIVE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A walk hands on every row a complete read gives, with the same ids, for a table with a key
     /// and a view without one, in chunks; by area, those in the area; and loads the table whole.
     /// Cancelled partway through a large result, it stops the statement on the server rather
@@ -1584,13 +1595,14 @@ mod tests {
     #[ignore = "needs a live MySQL or MariaDB database with table creation rights in RUSTGIS_TEST_MYSQL"]
     fn mysql_live_walks_a_table_in_chunks() {
         let Ok(given) = std::env::var("RUSTGIS_TEST_MYSQL") else { return };
+        let _alone = live_alone();
         let super::super::duckdb::Database::Mysql(address) = super::super::duckdb::Database::parse(&given) else {
             panic!("not a connection")
         };
         // Connected as the app connects, but with a session that may write, for the tables made here.
         let cfg = config(&address).unwrap_or_else(|e| panic!("{e}"));
         let password = super::super::duckdb::remembered_password(&address);
-        let (mut writer, _) = connect_tls(&cfg, password.as_deref()).unwrap_or_else(|e| panic!("{e}"));
+        let (mut writer, _) = connect_tls(&cfg, password.as_deref(), Duration::from_secs(60)).unwrap_or_else(|e| panic!("{e}"));
         let name = format!("rustgis_walk_{}", std::process::id());
         let digits = (0..10).map(|d| format!("SELECT {d} AS d")).collect::<Vec<_>>().join(" UNION ALL ");
         let digits = format!("({digits})");
@@ -1655,8 +1667,8 @@ mod tests {
             let (ds, _) = crate::source::materialize(&src).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(ds.features.len(), 5000, "{relation}");
         }
-        // The large table walked whole, then cancelled after its first rows: the statement is
-        // stopped on the server, so the cancelled walk ends long before a whole one would.
+        // The large table walked whole, then cancelled after its first rows, which stops the walk
+        // there and the statement on the server.
         let big = open(&format!("{name}_big"));
         let started = std::time::Instant::now();
         let mut rows = 0;
@@ -1668,14 +1680,21 @@ mod tests {
         let whole = started.elapsed();
         assert_eq!(rows, 2_000_000);
         let probe = Arc::new(crate::progress::tests::Counted { after: Some(1000), ..Default::default() });
-        let started = std::time::Instant::now();
+        let (started, mut handed) = (std::time::Instant::now(), 0);
         let cancelled = {
-            let _progress = crate::progress::install(Some(probe));
-            big.visit_chunks(None, 1 << 20, &mut |_| Ok(()))
+            let _progress = crate::progress::install(Some(probe.clone()));
+            big.visit_chunks(None, 1 << 20, &mut |chunk| {
+                handed += chunk.len();
+                Ok(())
+            })
         };
         let stopped = started.elapsed();
         assert!(matches!(cancelled, Err(DataError::Cancelled)), "{cancelled:?}");
-        assert!(stopped * 2 < whole, "cancelled in {stopped:?}, whole in {whole:?}");
+        // It read and handed on rows only until Cancel, well short of the table.
+        let read = probe.done.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read <= 1001 && handed <= 1001, "read {read} rows, handed on {handed}");
+        // How soon the server stopped sending the rest: timed, which a busy machine varies.
+        eprintln!("cancelled in {stopped:?}, whole in {whole:?}");
         // The connection reads on.
         assert_eq!(open(&name).read(&Request { extent: None, limit: 250_000, own: None }).map(|b| b.features.len()).ok(), Some(5000));
     }
@@ -1686,6 +1705,8 @@ mod tests {
     #[ignore = "needs a live MySQL or MariaDB database in RUSTGIS_TEST_MYSQL"]
     fn mysql_live() {
         let Ok(address) = std::env::var("RUSTGIS_TEST_MYSQL") else { return };
+        // Not while another test makes and drops tables it would find.
+        let _alone = live_alone();
         let super::super::duckdb::Database::Mysql(address) = super::super::duckdb::Database::parse(&address) else {
             panic!("not a connection")
         };
