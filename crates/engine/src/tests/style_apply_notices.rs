@@ -68,7 +68,9 @@ fn a_style_on_a_layer_without_its_label_field_says_the_class_labels_none() {
     style.labels.default.field = "NAME_EN".into();
     let mut odd = style.labels.default.clone();
     (odd.name, odd.field) = ("<Null>".into(), "POP_RANK".into());
-    style.labels.classes = vec![odd];
+    let mut json_like = odd.clone();
+    (json_like.name, json_like.field) = (r#"{"x":1}"#.into(), "POP_RANK2".into());
+    style.labels.classes = vec![json_like, odd];
     s.project.styles.push(style);
     // The layer's own label field names a field it doesn't have (one deleted under it).
     let id = s.map().layer_by_name("Countries").unwrap().id;
@@ -80,6 +82,7 @@ fn a_style_on_a_layer_without_its_label_field_says_the_class_labels_none() {
     assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
     let note = &notes[0];
     assert!(note.contains("Default labels no field in place of 'NAME_EN'"), "{note}");
+    assert!(note.contains("\u{ff5b}\"x\":1\u{ff5d} labels '"), "{note}");
     // Another class takes the first field that looks like a name.
     assert!(note.contains("\u{2039}Null\u{203a} labels '") && note.ends_with("' in place of 'POP_RANK'"), "{note}");
 }
@@ -132,7 +135,7 @@ fn a_service_refresh_says_which_label_classes_moved_off_a_dropped_field() {
     s.run("service.refresh", &json!({"layer": id})).unwrap();
     let notes = coded(&s, mark, LossCode::ChangedLabelField);
     assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
-    assert!(notes[0].contains("refreshed service layer Places") && notes[0].contains("Named labels"), "{notes:?}");
+    assert!(notes[0].contains("the refreshed service layers") && notes[0].contains("Places \u{203a} Named labels"), "{notes:?}");
     assert!(notes[0].ends_with("in place of 'dropped'"), "{notes:?}");
 }
 
@@ -159,7 +162,7 @@ fn a_style_moving_many_label_classes_says_them_in_a_bounded_notice() {
     let notes = coded(&s, mark, LossCode::ChangedLabelField);
     assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
     let note = &notes[0];
-    assert!(note.starts_with("61 label class(es)") && note.ends_with("; and 56 more"), "{note}");
+    assert!(note.starts_with("61 label class(es)") && note.ends_with("; and 57 more"), "{note}");
     assert!(note.contains("Blank labels '") && note.contains("in place of no field"), "{note}");
     assert!(note.len() < 4096, "{}", note.len());
 }

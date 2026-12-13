@@ -2481,11 +2481,9 @@ impl Layer {
     /// kept until its rows, revision or system change. A ring is ambiguous only through both
     /// poles, so a layer whose box in longitude/latitude ([`Layer::extent`], kept for a layer in
     /// another system) doesn't reach both has none, found without reading its rings. Its own rows:
-    /// a streamed layer's counts come from its source.
+    /// a streamed layer's counts come from its source. Any layer's: one of mixed shapes can hold
+    /// polygons whatever kind it is declared.
     pub fn ambiguous_areas(&self) -> source::AmbiguousAreas {
-        if self.dataset.geometry_type != GeometryType::Polygon {
-            return source::AmbiguousAreas::default();
-        }
         let (rev, shapes, len, crs) =
             (self.geometry_rev, self.dataset.features.geometry_key(), self.dataset.features.len(), self.dataset.coord_crs());
         let mut kept = self.areas_cache.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -7473,5 +7471,10 @@ mod tests {
         let l = Layer::new(0, ds);
         assert_eq!(l.ambiguous_areas(), source::AmbiguousAreas::default());
         assert!(l.areas_cache.0.lock().unwrap().is_some());
+        // A layer of mixed shapes declared points still counts its polygons.
+        let mut ds = Dataset::new("Mixed", GeometryType::Point, vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+        ds.push(Some(ring(&[(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)])), vec![]);
+        assert_eq!(Layer::new(0, ds).ambiguous_areas(), one);
     }
 }

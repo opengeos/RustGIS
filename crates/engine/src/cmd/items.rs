@@ -870,16 +870,30 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
 /// The notice, coded [`LossCode::ChangedLabelField`](rustgis_data::loss::LossCode::ChangedLabelField),
 /// for label classes in `what` ("style Roads") on a field the layer doesn't have (or on none):
 /// each class, the field it named and the field it labels now (blank: none). Names are said with
-/// their angle brackets turned, as the redactor reads `<Null>` as the start of a body and cuts a
-/// notice there (#4220); the first [`CLASSES_SAID`] classes are named, each name cut to 60
-/// characters, and the rest counted, so the notice stays within what a notice keeps.
+/// their brackets turned, as the redactor reads `<Null>` or `{"a":1}` as the start of a body and
+/// cuts a notice there (#4220); the first [`CLASSES_SAID`] classes are named, each name cut to 180
+/// characters (a class) or 100 (a field, longer than any a layer gets), and the rest counted, so
+/// the notice stays within what a notice keeps.
 pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, String)]) -> String {
-    let safe = |t: &str| crate::clip(t, 60).replace('<', "\u{2039}").replace('>', "\u{203a}");
+    let turned = |t: String| {
+        t.chars()
+            .map(|c| match c {
+                '<' => '\u{2039}',
+                '>' => '\u{203a}',
+                '{' => '\u{ff5b}',
+                '}' => '\u{ff5d}',
+                '[' => '\u{ff3b}',
+                ']' => '\u{ff3d}',
+                c => c,
+            })
+            .collect::<String>()
+    };
+    let safe = |t: &str| turned(crate::clip(t, 100));
     let field = |f: &str| if f.is_empty() { "no field".to_string() } else { format!("'{}'", safe(f)) };
     let mut classes: Vec<String> = repointed
         .iter()
         .take(CLASSES_SAID)
-        .map(|(class, named, now)| format!("{} labels {} in place of {}", safe(class), field(now), field(named)))
+        .map(|(class, named, now)| format!("{} labels {} in place of {}", turned(crate::clip(class, 180)), field(now), field(named)))
         .collect();
     let more = repointed.len().saturating_sub(CLASSES_SAID);
     if more > 0 {
@@ -889,7 +903,7 @@ pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, Strin
 }
 
 /// The most label classes [`label_field_notice`] names.
-const CLASSES_SAID: usize = 5;
+const CLASSES_SAID: usize = 4;
 
 impl LabelsPut {
     /// Put back on the layer they were copied from: the moves left out name its own features,
