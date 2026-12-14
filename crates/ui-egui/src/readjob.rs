@@ -132,7 +132,7 @@ struct Asked {
     retried_overview: bool,
     /// The open project's state and its changes outside Undo
     /// ([`rustgis_engine::Session::recovery_unsaved_marks`]) when a project was asked to replace it
-    /// (`project.open`): one changed since, unsaved, isn't replaced by it ([`Gone::Edited`]).
+    /// (`project.open`): one changed since, saved or not, isn't replaced by it ([`Gone::Edited`]).
     replaces: Option<(u64, u64)>,
 }
 
@@ -597,9 +597,8 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if app.session.opened != asked.opened {
         return Err(Gone::Project);
     }
-    if asked.replaces.is_some_and(|(state, marks)| {
-        (state != app.session.state() && app.session.dirty()) || marks != app.session.recovery_unsaved_marks()
-    }) {
+    // Changed since, saved or not: what was read may be older than what the change saved.
+    if asked.replaces.is_some_and(|(state, marks)| state != app.session.state() || marks != app.session.recovery_unsaved_marks()) {
         return Err(Gone::Edited);
     }
     // A project's import makes a map of its own, and an open replaces them all: neither needs the
@@ -2640,11 +2639,26 @@ mod tests {
         let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("was changed while it was read")).count();
         assert_eq!(said(&app), 1, "{:?}", app.session.notices);
         // So does one changed outside Undo (a published layer's new sync record), its state the same.
-        app.run("project.open", params).unwrap();
+        app.run("project.open", params.clone()).unwrap();
         app.session.mark_unsaved();
         landed(&mut app, 60);
         assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
         assert_eq!(said(&app), 2, "{:?}", app.session.notices);
+        // And one changed and saved while its own file is read again: the read may be older.
+        let path = std::path::PathBuf::from(params["path"].as_str().unwrap());
+        app.reads_off_frame = false;
+        app.run("project.open", params.clone()).unwrap();
+        app.reads_off_frame = true;
+        app.run("project.open", params).unwrap();
+        app.run("layer.rename", json!({"layer": "Towns", "name": "Saved towns"})).unwrap();
+        app.reads_off_frame = false;
+        app.run("project.save", Value::Null).unwrap();
+        app.reads_off_frame = true;
+        assert!(!app.session.dirty());
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Saved towns").is_some(), "the saved change stays");
+        assert!(std::fs::read_to_string(path).unwrap().contains("Saved towns"));
+        assert_eq!(said(&app), 3, "{:?}", app.session.notices);
     }
 
     /// An open whose thread the system refuses isn't read on the window: it says so, and the open
