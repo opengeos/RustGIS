@@ -314,3 +314,29 @@ fn a_reload_of_a_file_that_now_names_its_system_drops_the_crs_given() {
     layer.reload().unwrap();
     assert_eq!(layer.crs.as_deref(), Some("EPSG:32633"));
 }
+
+/// A `.prj` beside a TIFF the `"crs"` given places, naming another system, is set aside for the
+/// one given, and said (plain), whether a world file is beside it or not; the same system says
+/// nothing (#4500).
+#[test]
+fn a_prj_beside_a_tiff_placed_by_the_crs_given_is_said_set_aside() {
+    let file = TiffFile::new("prj", System::None);
+    let prj = file.0.with_extension("prj");
+    let utm = r#"PROJCS["WGS 84 / UTM zone 33N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",15],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32633"]]"#;
+    std::fs::write(&prj, utm).unwrap();
+    for world in [false, true] {
+        if world {
+            std::fs::write(file.0.with_extension("tfw"), "0.64\n0\n0\n-0.64\n23500.32\n269499.68\n").unwrap();
+        }
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:31255"})).unwrap();
+        assert_eq!(shown(&s).crs, Crs::parse("EPSG:31255").unwrap(), "world file: {world}");
+        let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("the .prj file's coordinate system")).collect();
+        assert_eq!(said.len(), 1, "world file: {world}: {:?}", s.notices);
+        assert!(said[0].text.contains("is set aside for the one given (EPSG:31255)"), "{}", said[0].text);
+        assert_eq!(said[0].loss(), None);
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:32633"})).unwrap();
+        assert!(!s.notices.iter().any(|n| n.text.contains(".prj")), "{:?}", s.notices);
+    }
+}

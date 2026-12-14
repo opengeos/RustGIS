@@ -2121,6 +2121,11 @@ fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Rast
             #[cfg(target_arch = "wasm32")]
             let mut r = geotiff::read_asked_with_pam(std::io::BufReader::new(crate::provenance::open(path)?), &name, pam, asked)?;
             r.lost.extend(given.as_ref().and_then(|_| untagged_ignores_crs(&r, UNTAGGED_FILE)));
+            // The system given places it: a `.prj` beside it naming another is set aside, and said,
+            // as for an ASCII grid (the world file beside it isn't read for a file with tags).
+            if r.crs_given {
+                r.lost.extend(prj_set_aside(path, r.crs)?);
+            }
             // What reading the system given approximated, when it is the one used.
             if let Some((c, note)) = given
                 && r.crs == c
@@ -2912,6 +2917,21 @@ pub fn given_crs_set_aside(text: &str, own: Crs) -> Result<Option<String>> {
     }
     let (given, _) = ascii_crs(text)?;
     Ok((given != own).then(|| crs_set_aside(given, own)))
+}
+
+/// What a `.prj` beside a file placed by the `"crs"` given (`given`) says when it names another
+/// system, which is set aside; nothing when there is none, it names the same, or it can't be read
+/// (a refusal of the run's guard stops the read).
+fn prj_set_aside(path: &Path, given: Crs) -> Result<Option<crate::loss::Note>> {
+    match sidecar_crs(path) {
+        Ok((Some(prj), _)) if prj != given => Ok(Some(crate::loss::Note::plain(format!(
+            "the .prj file's coordinate system ({}) is set aside for the one given ({})",
+            prj.label(),
+            given.label()
+        )))),
+        Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => Err(DataError::Io(e)),
+        _ => Ok(None),
+    }
 }
 
 /// What a TIFF with no GeoTIFF tags (read without coordinates) says of a `"crs"` given: there is
