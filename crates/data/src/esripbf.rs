@@ -428,6 +428,7 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
     // The layer's box in longitude/latitude, from the same pass, and the datum grids it began with.
     let (mut all_lonlat, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
     for (n, bytes) in features.into_iter().enumerate() {
+        crate::progress::check()?;
         let (values, geometry) = feature(bytes, &columns, width, &shape, &mut tally).map_err(|e| match e {
             DataError::Format(m) => invalid(format!("feature {}: {}", n + 1, m.strip_prefix(PREFIX).unwrap_or(&m))),
             e => e,

@@ -358,6 +358,7 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
             let (mut lost, mut placed, mut beyond) = (0usize, 0usize, 0usize);
             let (mut all, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
             for g in ds.features.rows().filter_map(|f| f.geometry()) {
+                crate::progress::check()?;
                 let (e, ok) = crate::io::places_lonlat(g, t);
                 all = all.union(&e);
                 if ok {

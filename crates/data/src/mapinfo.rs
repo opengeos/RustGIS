@@ -462,6 +462,7 @@ pub fn read(mif: &str, mid: Option<&str>, name: &str) -> Result<(Dataset, ReadRe
     let (mut lost, mut placed, mut beyond, mut null_text) = (0usize, 0usize, 0usize, Vec::new());
     let (mut all, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
     for (k, g) in geoms.into_iter().enumerate() {
+        crate::progress::check()?;
         // Kept as the file holds it; counted when it has no place in longitude/latitude.
         if let (Some(t), Some(g)) = (&t, &g) {
             let (e, ok) = crate::io::places_lonlat(g, t);
