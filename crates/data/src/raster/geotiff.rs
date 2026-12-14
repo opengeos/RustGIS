@@ -425,6 +425,23 @@ pub const GIVE_CRS: &str = "give \"crs\" (such as EPSG:32633)";
 /// The way out a TIFF has that a file converted through GDAL doesn't.
 pub const OR_SCAN: &str = " or open it with \"as\": \"scan\"";
 
+/// A refusal for a file whose coordinate system doesn't place it, read where neither `"crs"` nor
+/// `"as": "scan"` reaches (a zip's member, the parts of a large upload): the ways out are `instead`,
+/// what works there. Other errors are as they are.
+pub(crate) fn ways_out_instead(e: DataError, instead: &str) -> DataError {
+    match e {
+        DataError::Format(m) if m.ends_with(&format!("{GIVE_CRS}{OR_SCAN}")) => {
+            DataError::Format(format!("{}{instead}", m.trim_end_matches(&format!("{GIVE_CRS}{OR_SCAN}"))))
+        }
+        e => e,
+    }
+}
+
+/// What opens a zip's GeoTIFF member whose coordinate system doesn't place it.
+pub const IN_A_ZIP: &str = "take it out of the zip and add it by itself, with \"crs\" (such as EPSG:32633) or \"as\": \"scan\" (neither applies to a zip's member)";
+/// What opens a large upload the browser reads in parts whose coordinate system doesn't place it.
+pub const IN_PARTS: &str = "open it in the desktop app or with the command line, with \"crs\" (such as EPSG:32633) or \"as\": \"scan\" (a GeoTIFF this large is read in the browser in parts, which take neither)";
+
 impl Geo {
     /// Why the file's coordinate system doesn't place it, without a way out.
     fn why_unplaced(&self) -> String {
@@ -446,10 +463,24 @@ impl Geo {
     fn unplaced(&self) -> DataError {
         let what = match (&self.local, &self.custom_error) {
             (Some(_), _) => self.why_unplaced(),
-            (None, Some(e)) => e.clone(),
+            (None, Some(e)) => e.strip_prefix("GeoTIFF: ").unwrap_or(e).to_string(),
             (None, None) => "it has a georeference but no coordinate system".to_string(),
         };
         DataError::Format(format!("{what}: {GIVE_CRS}{OR_SCAN}"))
+    }
+
+    /// Whether its grid places pixels somewhere: finite, with pixels of some size (a turned grid's
+    /// matrix doesn't fold it flat).
+    fn placeable(&self) -> bool {
+        let t = &self.transform;
+        let axes = [t.origin_x, t.origin_y, t.pixel_width, t.pixel_height].iter().all(|v| v.is_finite())
+            && t.pixel_width != 0.0
+            && t.pixel_height != 0.0;
+        let turned = self.affine.is_none_or(|[x, xc, xr, y, yc, yr]| {
+            let det = xc * yr - xr * yc;
+            [x, xc, xr, y, yc, yr].iter().all(|v| v.is_finite()) && det.is_finite() && det != 0.0
+        });
+        if self.affine.is_some() { turned && [t.origin_x, t.origin_y].iter().all(|v| v.is_finite()) } else { axes }
     }
 
     /// A stand-in for a TIFF opened as a scan whose GeoTIFF tags can't be read: no coordinates.
@@ -2074,7 +2105,8 @@ pub fn read_saved_parts(parts: &Sparse, name: &str) -> Result<Partial> {
 fn read_sparse_limited(parts: &Sparse, name: &str, max: usize) -> Result<Partial> {
     let r = parts.reader();
     let watch = r.clone();
-    let out = reader(r).map_err(err).and_then(|r| read_limited(r, name, max, None));
+    // Neither `"crs"` nor `"as": "scan"` reaches the parts: what does is said (#4500).
+    let out = reader(r).map_err(err).and_then(|r| read_limited(r, name, max, None)).map_err(|e| ways_out_instead(e, IN_PARTS));
     // A part missing anywhere (a palette walk that gave up, say) is read before trusting the rest.
     if let Some((a, b)) = watch.missing() {
         return Ok(Partial::Need(a, b));
@@ -2357,9 +2389,12 @@ fn read_image(
         geo => geo?,
     };
     let pam_override = geo.apply_pam_grid(pam);
-    if scan && geo.crs.is_none() {
+    // Nor do its coordinates stop a scan when they place it nowhere (a zero or non-finite pixel
+    // size, a matrix that folds the grid): it gets a scan's stand-in grid.
+    if scan && (geo.crs.is_none() || !geo.placeable()) {
         geo.referenced = false;
         geo.affine = None;
+        geo.transform = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 1.0, pixel_height: -1.0 };
     }
     // A turned image is resampled north up whole, and one without coordinates may be placed by a
     // world file: neither is read by part.
@@ -2697,8 +2732,9 @@ fn read_image(
     };
     // What makes a system the file doesn't give one read as WGS 84, said once.
     let mut assumed = None;
-    // What became of a `"crs"` given (#4500), said once.
+    // What became of a `"crs"` given (#4500), said once, and whether it placed the file.
     let mut given = None;
+    let mut placed_by_given = false;
     let crs = match (geo.crs, asked) {
         (Some(own), Some(Asked::Given(asked))) => {
             if own != asked {
@@ -2713,6 +2749,7 @@ fn read_image(
             if matches!(asked, Some(Asked::Given(_))) {
                 given = Some(Note::plain(format!("{}: read in {}, the coordinate system given", geo.why_unplaced(), chosen.label())));
             }
+            placed_by_given = true;
             chosen
         }
         (None, asked) => {
@@ -2783,6 +2820,7 @@ fn read_image(
     r.crs_assumed = assumed.is_some();
     r.lost.extend(assumed);
     r.lost.extend(given);
+    r.crs_given = placed_by_given;
     r.lost.extend(turned);
     r.lost.extend(table_lost);
     r.lost.extend(mask_lost);
@@ -4008,6 +4046,7 @@ mod tests {
         for (local, why) in [(false, "it has a georeference but no coordinate system"), (true, "LOCAL_CS \"Drawing\"")] {
             let r = read_4500(&issue_4500_tiff(local), Some(Asked::Given(mgi))).unwrap();
             assert_eq!((r.crs, r.transform.origin_x, r.transform.origin_y, r.crs_assumed), (mgi, 23_500.0, 269_500.0, false));
+            assert!(r.crs_given);
             assert_eq!(r.lost.len(), 1, "{:?}", r.lost);
             assert!(
                 r.lost[0].text.contains(why) && r.lost[0].text.ends_with("read in EPSG:31255, the coordinate system given"),
@@ -4022,7 +4061,7 @@ mod tests {
         let named = placed_tiff((600_000.0, 5_200_000.0), 10.0, Some(&[1, 1, 0, 1, 3072, 0, 1, 25832]));
         let own = Crs::from_epsg(25832).unwrap();
         let r = read_4500(&named, Some(Asked::Given(Crs::from_epsg(3857).unwrap()))).unwrap();
-        assert_eq!(r.crs, own);
+        assert_eq!((r.crs, r.crs_given), (own, false));
         let texts: Vec<&str> = r.lost.iter().map(|n| n.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -4034,6 +4073,48 @@ mod tests {
         // The same system given, or none: nothing to say.
         assert!(read_4500(&named, Some(Asked::Given(own))).unwrap().lost.is_empty());
         assert!(read_4500(&named, None).unwrap().lost.is_empty());
+    }
+
+    /// A projection that can't be read is refused with its reason, without the `GeoTIFF:` its
+    /// reader puts first, and both ways out (#4500).
+    #[test]
+    fn an_unreadable_projection_is_refused_with_its_reason_and_the_ways_out() {
+        // A user-defined projected model whose keys describe nothing.
+        let unread = placed_tiff((600_000.0, 5_200_000.0), 10.0, Some(&[1, 1, 0, 1, 1024, 0, 1, 32767]));
+        let e = read_4500(&unread, None).unwrap_err().to_string();
+        assert!(!e.contains("GeoTIFF:") && e.contains("the file's own projection") && e.ends_with(&format!("{GIVE_CRS}{OR_SCAN}")), "{e}");
+        // The system given places it, and says why.
+        let mgi = Crs::from_epsg(31255).unwrap();
+        let r = read_4500(&unread, Some(Asked::Given(mgi))).unwrap();
+        assert_eq!((r.crs, r.crs_given), (mgi, true));
+        assert!(
+            r.lost.iter().any(|n| n.text.starts_with("its own coordinate system can't be read (the file's own projection")),
+            "{:?}",
+            r.lost
+        );
+    }
+
+    /// Where neither `"crs"` nor `"as": "scan"` reaches, the refusal names what works there: a zip's
+    /// member, and the parts of a large upload the browser reads (#4500).
+    #[test]
+    fn where_crs_and_scan_dont_reach_the_refusal_says_what_works() {
+        let local = issue_4500_tiff(true);
+        let zipped = super::super::read_tiff_with_sidecar("local.tif", &local, None).unwrap_err().to_string();
+        assert!(zipped.starts_with("it names a local coordinate system (LOCAL_CS \"Drawing\")") && zipped.ends_with(IN_A_ZIP), "{zipped}");
+        let parts = Sparse::default().with_len(local.len() as u64).with(0, local);
+        let e = read_sparse(&parts, "local").err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.starts_with("it names a local coordinate system") && e.ends_with(IN_PARTS), "{e}");
+    }
+
+    /// A scan of a file whose usable system comes with a grid that places nothing (a zero pixel
+    /// scale) opens on a scan's stand-in grid, its pixels as stored (#4500).
+    #[test]
+    fn a_scan_with_a_grid_that_places_nothing_opens() {
+        let flat = placed_tiff((600_000.0, 5_200_000.0), 0.0, Some(&[1, 1, 0, 1, 3072, 0, 1, 25832]));
+        assert!(read_4500(&flat, None).is_err());
+        let r = read_4500(&flat, Some(Asked::Scan)).unwrap();
+        assert_eq!((r.width, r.height, r.georeferenced), (2, 2, false));
+        assert_eq!(r.bands[0].data, [1.0, 2.0, 3.0, 4.0]);
     }
 
     /// A scan is the file's pixels whatever its GeoTIFF tags say (#4500): one with no system, or

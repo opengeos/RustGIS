@@ -1140,6 +1140,10 @@ pub struct Raster {
     /// that it is in degrees (a GeoTIFF's geographic model with no EPSG code, its datum unread):
     /// it names no system to give (a project taking its system from the first layer added).
     pub crs_assumed: bool,
+    /// Whether `crs` is the `"crs"` given with it, which placed a file whose own system doesn't
+    /// (a GeoTIFF with none, or a `LOCAL_CS`, #4500): what a layer keeps to read it so again. A
+    /// system given that the file's own set aside isn't.
+    pub crs_given: bool,
     /// What reading it left out or cut (a colour table, names), one line a kind with a count,
     /// for whoever adds it to the map to say (AGENTS.md, Never silent). Empty when nothing was
     /// left out.
@@ -1376,6 +1380,7 @@ impl Raster {
             posts: false,
             georeferenced: true,
             crs_assumed: false,
+            crs_given: false,
             lost: Default::default(),
             rounded: Vec::new(),
             rounded_some: Vec::new(),
@@ -2043,7 +2048,9 @@ pub fn read_path_unplaced(path: &Path, subdataset: Option<&str>, crs: Option<&st
 /// its band names and statistics are applied. For a GeoTIFF taken out of an archive.
 pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::Pam>) -> Result<Raster> {
     let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-    let mut r = geotiff::read_with_pam(std::io::Cursor::new(bytes), name, pam)?;
+    // Neither `"crs"` nor `"as": "scan"` reaches a member: what does is said (#4500).
+    let mut r =
+        geotiff::read_with_pam(std::io::Cursor::new(bytes), name, pam).map_err(|e| geotiff::ways_out_instead(e, geotiff::IN_A_ZIP))?;
     if let Some(p) = pam {
         r.apply_tiff_pam(p);
     }

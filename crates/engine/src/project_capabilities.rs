@@ -655,10 +655,19 @@ fn command_gives_geotiff_crs(id: &str, params: &Value) -> bool {
         "layer.addUrl" | "layer.addDownload" => params.get("url"),
         _ => None,
     };
-    let Some(raw) = raw.and_then(Value::as_str) else { return false };
-    let name = if id == "layer.addDataBytes" { crate::cmd::raster::bytes_file_name(raw) } else { Some(raw) };
-    // An address's name, without its query.
-    name.map(|n| n.split(['?', '#']).next().unwrap_or(n)).is_some_and(rustgis_data::raster::is_tiff_name)
+    // A plain download without an address is read as `layer.addDownload` reads it: named "data",
+    // whose contents are sniffed, so it may be a TIFF.
+    let raw = match (id, raw.and_then(Value::as_str)) {
+        (_, Some(raw)) => raw,
+        ("layer.addDownload", None) => "data",
+        _ => return false,
+    };
+    match id {
+        // An address whose name doesn't say its format may serve a TIFF (named by its contents).
+        "layer.addUrl" | "layer.addDownload" => crate::cmd::layer::url_may_be_tiff(raw),
+        "layer.addDataBytes" => crate::cmd::raster::bytes_file_name(raw).is_some_and(rustgis_data::raster::is_tiff_name),
+        _ => rustgis_data::raster::is_tiff_name(raw),
+    }
 }
 
 /// A saved `raster.symbology` that colours a Shaded Relief's light (#3772): an older reader runs it
@@ -3784,8 +3793,12 @@ mod tests {
             ("layer.addDataBytes", json!({"fileName": "local.tif", "data": "", "crs": "EPSG:31255"})),
             ("layer.addUrl", json!({"url": "https://example.org/local.tif?x=1", "crs": "EPSG:31255"})),
             ("script.run", json!({"script": "layer.addData {\"path\":\"local.tif\",\"crs\":\"EPSG:31255\"}"})),
+            // An address whose name doesn't say its format may serve a TIFF, named by its contents.
+            ("layer.addUrl", json!({"url": "https://example.org/coverage?id=1", "whole": true, "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"url": "https://example.org/download", "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"id": 1, "crs": "EPSG:31255"})),
         ] {
-            assert!(requires("geotiff-crs", id, params), "{id}");
+            assert!(requires("geotiff-crs", id, params.clone()), "{id} {params}");
         }
         for (id, params) in [
             ("layer.addData", json!({"path": "local.tif"})),
@@ -3793,8 +3806,11 @@ mod tests {
             ("layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255", "as": "scan"})),
             ("layer.addData", json!({"path": "grid.asc", "crs": "EPSG:31255"})),
             ("layer.addUrl", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"url": "https://example.org/grid.asc", "crs": "EPSG:31255"})),
+            ("layer.addUrl", json!({"url": "https://example.org/coverage?id=1", "as": "scan", "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"id": 1})),
         ] {
-            assert!(!requires("geotiff-crs", id, params), "{id}");
+            assert!(!requires("geotiff-crs", id, params.clone()), "{id} {params}");
         }
     }
 

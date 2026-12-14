@@ -162,8 +162,20 @@ fn a_tiff_naming_its_own_system_keeps_it_and_says_the_given_one_is_set_aside() {
     assert_eq!(aside.len(), 1, "{:?}", s.notices);
     assert!(aside[0].text.contains("the \"crs\" given (EPSG:3857) is set aside: the file names its own coordinate system, EPSG:31255"));
     assert_eq!(aside[0].loss(), None);
+    // The system set aside isn't kept: the project reopens in the file's own and needs no reader
+    // that takes it, and a file put in its place later that names none is refused, not placed by it.
+    assert_eq!(s.map().layers.last().unwrap().raster.as_ref().unwrap().crs, None);
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert!(!saved["requires"].as_array().is_some_and(|r| r.contains(&json!("geotiff-crs"))), "{saved}");
+    let mut restored: Project = serde_json::from_value(saved).unwrap();
+    restored.maps[0].layers.last_mut().unwrap().raster.as_mut().unwrap().reload().unwrap();
+    assert_eq!(shown(&Session::new(restored.clone())).crs, Crs::parse("EPSG:31255").unwrap());
+    std::fs::write(&file.0, tiff(System::None)).unwrap();
+    let error = restored.maps[0].layers.last_mut().unwrap().raster.as_mut().unwrap().reload().unwrap_err().to_string();
+    assert!(error.contains("no coordinate system"), "{error}");
 
     let mut s = Session::new(Project::default());
+    std::fs::write(&file.0, tiff(System::Mgi)).unwrap();
     s.run("layer.addData", &json!({"path": file.0})).unwrap();
     assert_eq!(shown(&s).crs, Crs::parse("EPSG:31255").unwrap());
     assert!(!s.notices.iter().any(|n| n.text.contains("crs")), "{:?}", s.notices);

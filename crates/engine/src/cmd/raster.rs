@@ -1028,6 +1028,7 @@ fn add_path_read(
     scaled: bool,
 ) -> CmdResult {
     let ReadRaster { raster: mut r, admission } = read?;
+    let keep_crs = keeps_crs(path, scan, &r);
     #[cfg(not(target_arch = "wasm32"))]
     let preview = matches!(&admission, RasterAdmission::Preview(_));
     // Read in place, a file naming its own system takes it from its header: a `"crs"` given that
@@ -1103,8 +1104,7 @@ fn add_path_read(
     };
     // A PDF's page, kept so the project opens the same page again.
     rl.subdataset = page.map(str::to_string);
-    // A scan has no coordinates: the system given isn't kept for it.
-    rl.crs = crs.filter(|_| !scan).map(str::to_string);
+    rl.crs = crs.filter(|_| keep_crs).map(str::to_string);
     add_file_raster(s, &name, rl, None, reason)
 }
 
@@ -1123,6 +1123,13 @@ pub fn given_crs<'a>(p: &'a Value, name: &str, scan: bool) -> Result<Option<&'a 
         return crs_text(p);
     }
     ascii_crs(p, name)
+}
+
+/// Whether a layer keeps the `"crs"` it was added with to read its file again: not a scan's, which
+/// has no coordinates, nor a TIFF's that the file's own system set aside (#4500), which would
+/// otherwise place a file put in its place later.
+fn keeps_crs(name: &str, scan: bool, read: &Raster) -> bool {
+    !scan && (!raster::is_tiff_name(name) || read.crs_given)
 }
 
 /// What a scan says of a `"crs"` given: a picture opened as a scan has no coordinates.
@@ -2225,9 +2232,10 @@ pub(crate) fn add_named_bytes_read(
         let scaled = super::layer::scaled(p);
         rustgis_map::raster::physical_units(&mut r, scaled);
         let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
+        let keep_crs = keeps_crs(&name, scan, &r);
         let mut rl = RasterLayer::from_shared(r, name, bytes).with_scaled(scaled);
         rl.subdataset = page;
-        rl.crs = crs.map(str::to_string);
+        rl.crs = crs.filter(|_| keep_crs).map(str::to_string);
         return add_file_raster(s, &title, rl, zoom, None);
     }
     // An MBTiles archive: held in memory and drawn as a tile layer.

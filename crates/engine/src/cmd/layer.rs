@@ -6979,6 +6979,11 @@ fn url_names_format(name: &str, ext: &str) -> bool {
 
 /// A saved URL import with a CRS might read ASCII: its suffix names a grid, or the reader will
 /// sniff its contents (an ambiguous `.json` included). Kept beside the reader's format rules.
+/// An address whose name doesn't say its format may serve a TIFF too, as `url_may_be_ascii`.
+pub(crate) fn url_may_be_tiff(url: &str) -> bool {
+    url_may_supply(url, rustgis_data::raster::is_tiff_name)
+}
+
 pub(crate) fn url_may_be_ascii(url: &str) -> bool {
     // The name the reader takes ([`url_file_name_parts`]), a long one cut as it cuts it.
     url_may_supply(url, rustgis_data::raster::is_ascii_name)
