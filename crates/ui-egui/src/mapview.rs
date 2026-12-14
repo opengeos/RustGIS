@@ -226,14 +226,15 @@ pub(crate) fn start_pixel_read(app: &mut RustGisApp, ahead: rustgis_engine::cmd:
     popup.pixel_read = Some(slot);
 }
 
-fn fail_pixels(info: &mut Value, error: &str) {
+/// Ends the pending pixel reads in `info` as `state`, `failed` (with `error`) or `cancelled`.
+fn fail_pixels(info: &mut Value, error: &str, state: &str) {
     if info["pixelState"] == "pending" && info["overviewPending"] != true {
-        info["pixelState"] = json!("failed");
+        info["pixelState"] = json!(state);
         info["pixelError"] = json!(error);
     }
     if let Some(results) = info.get_mut("results").and_then(Value::as_array_mut) {
         for value in results {
-            fail_pixels(value, error);
+            fail_pixels(value, error, state);
         }
     }
 }
@@ -283,7 +284,11 @@ pub(crate) fn follow_pixels(app: &mut RustGisApp, ctx: &egui::Context) {
                 }
             }
         }
-        Err(error) => fail_pixels(&mut popup.info, &error),
+        // The popup's Cancel ends the read with an error: it says it was cancelled, not failed.
+        Err(error) => {
+            let state = if popup.pixel_control.is_cancelled() { "cancelled" } else { "failed" };
+            fail_pixels(&mut popup.info, &error, state);
+        }
     }
 }
 
@@ -5115,6 +5120,9 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         Some("failed") => {
             attrs.insert(tl!("Read failed").into(), json!(info["pixelError"].as_str().unwrap_or(tl!("The pixel could not be read"))));
         }
+        Some("cancelled") => {
+            attrs.insert(tl!("Status").into(), json!(tl!("Pixel read cancelled")));
+        }
         Some("no-data") => {
             attrs.insert(tl!("Status").into(), json!(tl!("NoData at full resolution")));
         }
@@ -5236,8 +5244,11 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                             }
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.add(egui::Label::new(egui::RichText::new(&title).font(semibold(14.0))).truncate()).on_hover_text(&title);
-                                ui.add(egui::Label::new(egui::RichText::new(&layer).size(11.0).color(t.text_dim)).truncate())
-                                    .on_hover_text(&layer);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(crate::i18n::shaped(&layer)).size(11.0).color(t.text_dim))
+                                        .truncate(),
+                                )
+                                .on_hover_text(crate::i18n::shaped(&layer));
                             });
                         });
                     });
@@ -6942,8 +6953,11 @@ mod tests {
     #[test]
     fn generic_identify_preparation_errors_are_reported_once() {
         let mut app = pixel_app();
+        // The last click's popup closes: it isn't this click's answer.
+        app.map.popup = Some(Popup::new(json!({"layer": "x"}), Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened));
         let mark = app.session.notice_mark();
         let error = app.identify_in_popup(&json!({})).unwrap_err();
+        assert!(app.map.popup.is_none());
         assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
         app.command_failed("ui.identify", &error, mark);
         assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
@@ -7072,6 +7086,23 @@ mod tests {
             assert_eq!(popup.info["pixelState"], "failed");
             assert_eq!(popup.info["pixelError"], "pixel read completed");
         }
+    }
+
+    /// A read the popup's Cancel stopped says it was cancelled, not that it failed.
+    #[test]
+    fn a_cancelled_pixel_read_says_cancelled() {
+        let mut app = pixel_app();
+        let mut popup =
+            Popup::new(json!({"pixelState":"pending"}), Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+        let slot = crate::Slot::default();
+        popup.pixel_read = Some(slot.clone());
+        popup.pixel_control.cancel();
+        app.map.popup = Some(popup);
+        *slot.lock().unwrap() = Some(Err("cancelled".into()));
+        follow_pixels(&mut app, &egui::Context::default());
+        let popup = app.map.popup.as_ref().unwrap();
+        assert!(popup.pixel_read.is_none());
+        assert_eq!(popup.info["pixelState"], "cancelled");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -8039,7 +8070,9 @@ mod tests {
         let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, escape: bool| {
             // A press while a frame still settles on the worker for an older revision is dropped,
             // as it is for a user, so a slow runner waits for that frame to land first. Landing, it
-            // can be followed by one for the current revision, so wait on each in turn.
+            // can be followed by one for the current revision, so wait on each in turn. At most two
+            // (the older revision's frame, then one for the current revision, which isn't replaced
+            // once its key matches), so five is slack.
             for _ in 0..5 {
                 if !h.state().map.tilt_settle.busy() {
                     break;

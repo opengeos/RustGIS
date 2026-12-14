@@ -114,10 +114,13 @@ pub(crate) fn display_area_messages<'a>(layers: impl Iterator<Item = &'a rustgis
     let (mut rings, mut features, mut names, mut windowed) = (0usize, 0usize, Vec::new(), false);
     for layer in layers.filter(|layer| has_area_display(layer)) {
         let before = features;
-        let counts =
-            layer.source.as_ref().and_then(|source| source.unavailable_areas(&layer.dataset.features)).unwrap_or_else(|| {
-                rustgis_map::source::AmbiguousAreas::from_features_in(&layer.dataset.features, layer.dataset.coord_crs())
-            });
+        // Kept with the layer, and found without reading its rings when it doesn't reach both
+        // poles (#4381): applying or pasting a symbology doesn't read every feature again.
+        let counts = layer
+            .source
+            .as_ref()
+            .and_then(|source| source.unavailable_areas(&layer.dataset.features))
+            .unwrap_or_else(|| layer.ambiguous_areas());
         rings = rings.saturating_add(counts.rings);
         features = features.saturating_add(counts.features);
         if features > before {
@@ -2673,7 +2676,10 @@ fn contingent(s: &mut Session, p: &Json) -> CmdResult {
     let combos = p.get("combos").and_then(Json::as_array).ok_or("combos is required")?;
     // Refused rather than cut: a set missing combinations would reject valid edits.
     if combos.len() > MAX_COMBOS {
-        return Err(format!("contingent values hold at most {MAX_COMBOS} combinations, not {}", combos.len()));
+        return Err(format!(
+            "contingent values hold at most {MAX_COMBOS} combinations, not {}; splitting them into sets isn't the same, as an edit must satisfy every set, but a rule a condition can state (such as a range of values) can be a constraint attribute rule (data.attributeRule)",
+            combos.len()
+        ));
     }
     let combos: Vec<Vec<Value>> = combos
         .iter()

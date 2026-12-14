@@ -33,6 +33,23 @@ pub(super) struct FrameOver<'a> {
     pub(super) fills: &'a [ExtentFill<'a>],
     /// The frame's shape, which the attribution stays inside; none for its whole box.
     pub(super) shape: Option<Drawn<'a>>,
+    /// Its map's own graticule is left out (#3261).
+    pub(super) hide_graticule: bool,
+}
+
+/// `draw` on `map` with its graticule off when `hide`, for a frame that leaves it out (#3261); put
+/// back after, a panic in the drawing included.
+pub fn without_graticule<T>(map: &mut Map, hide: bool, draw: impl FnOnce(&mut Map) -> T) -> T {
+    struct Aside<'a>(&'a mut Map, bool);
+    impl Drop for Aside<'_> {
+        fn drop(&mut self) {
+            self.0.graticule = self.1;
+        }
+    }
+    let was = map.graticule;
+    map.graticule &= !hide;
+    let aside = Aside(map, was);
+    draw(aside.0)
 }
 
 /// A frame's shape as it is drawn: its own, or the rings of the polygons it takes its shape from,
@@ -170,15 +187,12 @@ pub(super) fn frame_canvas(
 ) -> Result<Option<Canvas>, String> {
     // Why its layers were drawn without their cast shadows is kept for the page's caller (see
     // `crate::shadows_said`).
-    let (img, shadows) = crate::frame_with_shadows_to_come(|| crate::complete(map, view, record, failed_source, env));
+    let (img, shadows) = without_graticule(map, over.hide_graticule, |map| {
+        crate::frame_with_shadows_to_come(|| crate::complete(map, view, record, failed_source, env))
+    });
     let Some(img) = img else { return Ok(None) };
     if !crate::NO_SHADOW_WAIT.with(std::cell::Cell::get) {
-        if let Some((_, why)) = img.partial.first() {
-            return Err(format!("{why}, so the map frame isn't written"));
-        }
-        if let Some(l) = img.pending_in_place.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
-            return Err(format!("{}: its tiles are still on their way: export again once the map has drawn it", l.name));
-        }
+        crate::refuse_incomplete(map, (&img.partial, &img.pending_in_place), "map frame")?;
     }
     *pending |= img.tiles_pending || img.data_pending || shadows;
     let grids = (!over.grids.is_empty()).then_some((&*map, view, over.grids, over.comma));

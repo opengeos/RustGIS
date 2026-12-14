@@ -533,7 +533,7 @@ fn staging_note(crs: Crs, e: &Extent, tf: &Transformer) -> Option<Note> {
             "{said}; the zone's scale where the data reach farthest from its central meridian couldn't be measured, so a tool that measures on the plane may measure them too large"
         )));
     };
-    let (semi_major, ecc2) = (6_378_137.0, 0.006_694_379_990_14);
+    let (semi_major, ecc2) = (rustgis_geom::body::EARTH.a, rustgis_geom::body::EARTH.e2());
     let along = semi_major / (1.0 - ecc2 * lat.to_radians().sin().powi(2)).sqrt() * lat.to_radians().cos() * (2.0 * step).to_radians();
     let k = (b.x - a.x).hypot(b.y - a.y) / along;
     if k - 1.0 <= STAGING_SCALE_WARN {
@@ -672,7 +672,7 @@ pub fn arg_text(v: &Value) -> String {
 /// Whether [`stage`] writes layer `ds`, given as `data`, as a table (CSV, in longitude/latitude)
 /// rather than as features in the working system.
 fn as_table(ds: &Dataset, data: Data) -> bool {
-    data == Data::Table || (ds.features.rows().all(|f| f.geometry().is_none()) && data != Data::Vector)
+    data == Data::Table || (data != Data::Vector && ds.features.rows().all(|f| f.geometry().is_none()))
 }
 
 /// Stages one input (a layer by name, or a file path) for `job`.
@@ -861,6 +861,17 @@ fn table_as_geojson(id: &str, name: &str) -> bool {
     )
 }
 
+/// CSV outputs the 1.8.3 manifest calls generic files (#4525), confirmed by that runner's
+/// manifests. Keep this keyed by tool and parameter: neither the category nor description text
+/// determines a file format. Only a `file` declaration uses it; explicit kinds still win.
+fn file_as_csv(id: &str, name: &str) -> bool {
+    matches!(
+        (id, name),
+        ("calculate_distance_band" | "band_collection_statistics" | "extract_spectra_from_image" | "storage_capacity", "output")
+            | ("presence_only_prediction", "report")
+    )
+}
+
 /// The extension an output of tool `id` is written with.
 fn output_ext(id: &str, p: &MetaParam, meta: &Meta) -> &'static str {
     let has_raster_input = meta.params.iter().any(|q| q.role == Role::Input && q.data == Data::Raster);
@@ -872,6 +883,7 @@ fn output_ext(id: &str, p: &MetaParam, meta: &Meta) -> &'static str {
         Data::Lidar => "las",
         Data::Text => "txt",
         Data::Json => "json",
+        Data::File if file_as_csv(id, &p.name) => "csv",
         _ if p.name.contains("html") => "html",
         _ if p.name.contains("csv") => "csv",
         _ if p.name.contains("json") => "json",

@@ -267,6 +267,13 @@ pub(super) fn outline_rows(
 /// screen: in its own window, or in the view unless Model Designer is there. Otherwise it waits
 /// for a selection.
 pub fn format(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    // Not changed while another project is read to open: what changed would keep it from landing,
+    // and an edit refused meanwhile would be left only in the field.
+    let frozen = crate::reading_a_project(app);
+    ui.add_enabled_ui(!frozen, |ui| element_format(app, ui, t));
+}
+
+fn element_format(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let on_screen = app.session.active_layout.filter(|_| !app.mb.shown() || super::window::detached(app));
     let layout = on_screen.and_then(|li| Some((li, shown_layout(app, li)?)));
     let selected = layout.as_ref().and_then(|(li, l)| Some((*li, app.layout.selected.filter(|id| l.element(*id).is_some())?)));
@@ -548,10 +555,10 @@ pub(super) fn dash_picked(ui: &mut Ui, salt: (&str, u32), dash: Option<Dash>, wi
 pub(super) fn choice(ui: &mut Ui, salt: (&str, u32), label: egui::Id, current: &str, items: &[(String, bool, Value)]) -> Option<Value> {
     let mut picked = None;
     egui::ComboBox::from_id_salt(salt)
-        .selected_text(current)
+        .selected_text(crate::i18n::shaped(current))
         .show_ui(ui, |ui| {
             for (text, set, value) in items {
-                if ui.selectable_label(*set, text.as_str()).clicked() && !*set {
+                if ui.selectable_label(*set, crate::i18n::shaped(text)).clicked() && !*set {
                     picked = Some(value.clone());
                 }
             }

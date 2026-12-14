@@ -70,11 +70,12 @@ fills the window rather than a strip under the map, with the same layer or table
 current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
 on the map at once, and the other way round. **Attach**, or closing the window, puts it back under
 the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached": false}`; the other
-of the two without it; with no table open, it only puts the window back). Closing the table (**×**) closes its window too, and the next table opened
-(++ctrl+t++) opens in a window again until it is attached. In the desktop window the shortcuts with
-Ctrl (⌘) work as in the app, acting on the table (++ctrl+a++ selects all its rows), the arrow keys
-and Enter move and open the current cell, and other keys stay in the window. A modal dialog, a
-question or the command search comes up in the main window, which comes forward; the table waits,
+of the two without it; with no table open, it only puts the window back). Closing the table (**×**)
+closes its window too, and the next table opened (++ctrl+t++) opens in a window again until it is
+attached. In the desktop window the shortcuts with Ctrl (⌘) work as in the app, acting on the
+table (++ctrl+a++ selects all its rows), the arrow keys and Enter move and open the current cell,
+and other keys stay in the window. A modal dialog, a question or the command search comes up in
+the main window, which comes forward; the table waits,
 greyed, and says why. Whether the table is in its window, and where the desktop window was and how
 large, are kept in your settings (not the project, as the monitors belong to the computer) and come
 back the next time the app starts; a window whose place is on a monitor no longer there opens over
@@ -109,9 +110,9 @@ Undo takes the rename back. Scripts and the Assistant rename a column with `edit
 deviation of a number column in a small window, without making a table. With **Selected only** on
 it covers the selected rows, otherwise every row; the window says which. Rows the layer's
 definition query hides are left out, of the selection too, as the tools read a layer; the window
-and a notice say how many. A query that hides every row gives no numbers rather than an error, and
-a query that no longer reads isn't applied, with a notice. Empty values are counted
-apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
+and a notice say how many. A query that hides every row gives a count and sum of 0, with no
+mean, minimum, maximum or standard deviation, rather than an error, and a query that no longer
+reads isn't applied, with a notice. Empty values are counted apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
 standard deviation is the population one (divided by n), as in Summary Statistics. A column of
 whole numbers is added up exactly, so a sum, minimum or maximum past 2^53 keeps all its digits;
 when a column mixes whole numbers past 2^53 with decimals, a notice says how many were rounded. A
@@ -1327,9 +1328,11 @@ saying so); for point input, `weighted: false` is ignored with a notice. A polyg
 only the selected records or summary features when there is a selection, taken in record order for
 `FIRST`, `LAST` and `CONCATENATE`. A summary field can't share a name, in any case, with another
 output field: Dissolve's dissolve field, `count`, `length_km` (on lines), a field of Summarize
-Within's polygons (or its count and area/length fields), or another summary field. In the Tools
-pane, use **Add statistic** as in Summary Statistics. Without `statistics`, neither tool adds
-summary fields.
+Within's polygons (or its count and area/length fields), or another summary field. Summarize
+Within's own count and area/length fields (`point_count`, `line_count`, `polygon_count`,
+`length_<unit>`, `area_<unit>`) get a `_2`, `_3`, … suffix when `polygons` already has a field of
+that name, keeping the existing field and noting the rename in the result. In the Tools pane, use
+**Add statistic** as in Summary Statistics. Without `statistics`, neither tool adds summary fields.
 
 **Pivot Table** (`pivotTable`) turns the values of one field into fields of their own. It makes a
 standalone table with a row for each combination of values of the row `fields` (one field, or
@@ -1896,7 +1899,7 @@ click them on the map:
 
 | Workflow | What it does |
 | --- | --- |
-| Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (`(b4-b3)/(b4+b3)`), remapping, thresholds, resampling |
+| Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (functions, conditions and other raster layers, e.g. `con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)`), remapping, thresholds, resampling |
 | Function Editor | Chains raster functions, each on the previous output |
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
@@ -1990,6 +1993,37 @@ from its low end up to, but not including, its high end: `[21, 22, 1]` maps clas
 `[21, 21, 1]` matches nothing. The first range that matches a cell wins. One notice lists the
 ranges that can match nothing, and another says when a remap, or a suitability whose criteria
 score no cell in common, leaves no cells with values.
+
+**Band Math** (`raster.function` with `"function": "bandMath"`) evaluates a cell-by-cell expression
+on the primary raster (`layer`), whose grid sets the output grid:
+
+- **Variables:** `b1`, `b2`, … for bands of `layer`, or a quoted raster layer name (`'cover'` for
+  band 1, `'cover'.b2` for band 2; write `''` inside single quotes for a literal apostrophe).
+  `nodata` is a NoData literal.
+- **Arithmetic & power:** `+`, `-`, `*`, `/`, unary `-`/`+`, parentheses, and `^` (right-associative,
+  binding tighter than unary minus on its left: `-2^2 = -4`, `2^3^2 = 512`, `2^-3 = 0.125`).
+- **Functions** (case-insensitive): `sqrt(x)`, `pow(a, b)`, `abs(x)`, `exp(x)`, `ln(x)`, `log10(x)`,
+  `round(x)` (half away from zero), `floor(x)`, `ceil(x)`, `int(x)` (truncate toward zero),
+  `min(a, b, …)`, `max(a, b, …)`.
+- **Comparisons & logic** (case-insensitive, returning `1` for true and `0` for false):
+  `<`, `<=`, `>`, `>=`, `==`, `!=`, and `not`, `and`, `or`, with precedence
+  arithmetic > comparison > `not` > `and` > `or`.
+- **Conditions & NoData:** `con(cond, a, b)` (where `b` is optional and defaults to NoData when
+  `cond` is false), `setnull(cond, a)` (NoData when `cond` is true, else `a`), and `isnull(x)` (`1`
+  when `x` is NoData, else `0`). Any NoData operand makes the result NoData, except `isnull` (which
+  tests for it) and `con`/`setnull` (which only evaluate the chosen branch; a NoData condition
+  produces NoData). Non-finite results (division by zero, `sqrt` of a negative number, `ln` of zero)
+  become NoData, and finite results past the 32-bit float range are stored as NoData with a notice.
+  Unknown names are refused before running with the list of known functions and variables.
+- **Other raster layers:** Another layer already on `layer`'s grid (same size, transform and
+  coordinate system) is read directly with no notice. A layer on another grid or coordinate system
+  is resampled onto `layer`'s grid using the same projection code as `raster.project` (`nearest` by
+  default for integer rasters, `bilinear` otherwise, or an explicit `"resampling"` parameter:
+  `nearest`, `bilinear`, `cubic`, `average`, or `mode`), with one
+  [`approximated.resampled`](loss-codes.md#approximated.resampled) notice naming each resampled
+  layer (for example, `"cover resampled onto dem's grid, nearest"`). Cells outside a resampled
+  layer are NoData. Resampled bands and the output must fit within this computer's `rasterSamples`
+  memory budget, and a `layer` too large to read whole at its full size is refused: clip it first.
 
 Network routing solves each edge length on WGS 84 and reuses the most recent network graph
 across repeated routes, including command, model and script loops. Editing the network, changing
@@ -2306,9 +2340,22 @@ their name.
   out in the background with the script; one run from the command line or the assistant runs
   where the command runs.
 - **Save** keeps the model in the project; **Export** writes it as a `*.model.json` file, which
-  **Import** (or dropping the file on the window) opens again. A model from a file may not read
-  or write files, use the network or run other software, including plugin and GeoLibre tools. **Copy Command** copies a `model.run` command that runs the model from the
-  Script pane, the command line or Python.
+  **Import** (or dropping the file on the window) opens again. A model from a file may not read or
+  write files, use the network or run other software, including plugin and GeoLibre tools. **Copy
+  Command** copies a `model.run` command that runs the model from the Script pane, the command line
+  or Python. **Copy as Script** (or `model.script`) copies the model as script lines instead, one
+  `gp.run` per tool in run order, to carry on from there. Every layer a line makes is named by the
+  line, a name not yet on the map: an output node's, the tool's own output name, or the tool's. The
+  layers and feature counts are those of a run; results without an output node may be named
+  differently. An output keeps the name it asks for even where a run would number it, because a
+  temporary result took that name by default. Intermediate layers are kept (their `layer.remove`
+  lines are written commented out). Refused with a reason: a model from a file; a model saved as
+  steps, asked for by name; a tool that writes a file; a tool whose result's name isn't known before
+  it runs (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools); a tool
+  that reads one that makes no new layer (a selection, a change in place, a table), or an output
+  node after one; a layer typed into a tool that isn't on the map; and a result name over 200
+  characters. Run the script on a map that doesn't yet have its layers: a taken name gets a number,
+  and the next line would read the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step
@@ -2583,7 +2630,7 @@ and a **Mann–Kendall** test of whether the trend is significant.
   - a raster of several bands, a date each, as Earth Engine and openEO export, dated by the bands'
     names (the descriptions GDAL writes in the file, or in an `.aux.xml` next to it: `NDVI
     2024-06-01`) or `dates`: `{"layer": "ndvi_2015_2024", "dates": ["2015", "2016", …]}`;
-  - a STAC collection's band (desktop), read in place from its cloud-optimised GeoTIFFs over an
+  - a STAC collection's band, read in place from its cloud-optimised GeoTIFFs over an
     area, as Add as Time Series finds them (see [Web data](web-data.md)): `{"url":
     "https://data.inpe.br/bdc/stac/v1", "collection": "mod13q1-6.1", "asset": "NDVI", "bbox": [-46,
     -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`. Each date's files (a grid tile each,
@@ -2599,9 +2646,10 @@ and a **Mann–Kendall** test of whether the trend is significant.
     (`raster:bands` `nodata`). Where two tiles' files overlap on a date (items without a tile
     name are told apart by footprint), a cell is the mean of their values, while the data cube on
     the map shows one of them. This source is given as parameters (a script, the assistant, the
-    command line); `cube.trend` waits for the search and the reads with no Cancel, the app with
-    it, as for a Zarr store's address, so keep the area and period small there, or run a large
-    one from the command line (see **Long runs** below).
+    command line); on the desktop, `cube.trend` waits for the search and the reads with no Cancel,
+    the app with it, as for a Zarr store's address, so keep the area and period small there, or
+    run a large one from the command line (see **Long runs** below). The web app reads it too
+    (see **In the web app** below).
   - an entry of the catalog of data cubes (see [Web data](web-data.md)), by its id: `{"cube":
     "bdc-mod13q1-ndvi", "bbox": [-46, -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`
     fills in the collection's API, band, cell size and cloud cap, or a Zarr entry's store and
@@ -2637,7 +2685,21 @@ and a **Mann–Kendall** test of whether the trend is significant.
   16-day composites (645 × 984 cells × 576 dates) is six pieces. Its area is up to 25 million
   cells. The seasonal test compares only pairs within a season, so its time limit counts those.
   It runs in the background with progress and Cancel.
-- **Long runs:** in the app, a trend run from the Script pane or the assistant waits with no
+- **In the web app:** a STAC collection's trend or summary (`cube.trend`, `cube.reduce`) runs in
+  the browser too, from Trend Analysis, Command Search, a script or the assistant. The call
+  answers `{"pending": true, "summary": n}` at once, the dates are read one after another while
+  the status bar shows the progress and Cancel, and the layers are added once read, as one step of
+  Undo (a script's later lines run before they are added; a failure or a Cancel is said). They are
+  added to the map they were asked for on: with another map shown when they land, nothing is
+  added and that is said, and so is a caller (the assistant, a plugin) stopped since. Items
+  whose files are reached through signed addresses (the Planetary Computer's) are refused, as on
+  the desktop. A public bucket's region isn't probed there: an `s3://` file is read at the region
+  its address names, else at AWS's global endpoint, and a bucket that endpoint doesn't reach
+  (Digital Earth Africa's) fails when its file is read, naming it. The browser's limits apply (16
+  million values a piece, 50 million pairs of dates for a trend), the summaries waiting to be
+  added hold at most 512 MB together, and the files' servers have to allow the browser's requests
+  (CORS). A layer, a raster's bands or a Zarr variable is worked out in the call, as before.
+- **Long runs:** in the desktop app, a trend run from the Script pane or the assistant waits with no
   Cancel, so it takes a tenth of the panes' limit on pairs compared (2 billion), as Python does.
   `rustgis-cli run`, where nothing but a shell waits on it, takes the panes' limit (20 billion):
   Piauí's 576 composites at about 1 km with the seasonal test (about 4.4 billion pairs)
@@ -2743,7 +2805,8 @@ and firstDate is the data cube summary's only.
   **modeCount**, **variety**, **changes**, **longestRunLength** and **frequency** give 0 where a cell
   never had a value, and **mode** and **longestRun** give none.
 - **Size:** the slices are folded into running totals as they are read, so a long period takes no
-  more memory than a short one; a STAC collection's area is read in pieces, as for a trend. The
+  more memory than a short one; a STAC collection's area is read in pieces, as for a trend (the
+  web app reads it as it reads a trend's: see **In the web app** under Trend analysis). The
   outputs hold up to 32 million values (cells times groups; 8 million in the web app). A summary by
   month keeps every month's totals while it reads, up to five times the outputs' memory for
   **std** (three for mean, min, max, sum and countAbove), so a large area by month may need a

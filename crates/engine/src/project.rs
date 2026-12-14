@@ -122,6 +122,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-chart-percent",
     "layout-table-look",
     "layout-table-rows",
+    "layout-table-in-frame",
     "layout-colorbar-labels",
     "layout-north-arrow-font",
     "layout-scale-bar-font",
@@ -166,6 +167,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
+    "layout-map-graticule",
     "layout-extent-fill",
     "layout-frame-layer-shape",
     "layout-legend-order",
@@ -193,6 +195,7 @@ pub const CAPABILITIES: &[&str] = &[
     "unique-keep-order",
     CLASSES_OFF,
     FILL_LEVELS,
+    LINE_ARROWS,
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -254,6 +257,9 @@ pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
 /// A polygon layer's fills or outlines kept at levels of their own (`FillLayer::level`,
 /// `Layer::fill_outline_level`, #882 piece 16b): an older reader would save the project without them.
 pub(crate) const FILL_LEVELS: &str = "fill-levels";
+/// A line drawn with an arrow along it (`LineStroke::arrow`, #882 piece 9b): an older reader
+/// would draw the stroke as a plain line and save the project without the arrow.
+pub(crate) const LINE_ARROWS: &str = "line-arrows";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
@@ -2371,12 +2377,20 @@ impl Project {
             // A map import defers only its database layers.
             (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds),
         };
+        // The label audit reads the text again, whole, with no check inside it: Cancel is looked at
+        // before it starts.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         p.read_notices = label_losses::notices_for_maps(text, &p, map_limit.is_some(), styles_only)?;
         // Drop shadows and outer glows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
         // reads them, the offline snapshots' (not when only the maps or styles are imported).
         let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none() && !styles_only).map(|a| &a.data);
         let shadows = label_losses::effect_notices(p.maps.iter().chain(snapshots).flat_map(|m| &m.layers));
         p.read_notices.extend(shadows.into_iter().map(|(code, text)| (ReadPart::Maps, ReadNotice::loss(code, text))));
+        // The snapshots' too as the project opens; not when only its maps or styles are imported.
+        let snapshots = p.offline_areas.iter_mut().filter(|_| map_limit.is_none() && !styles_only).map(|a| &mut a.data);
+        if let Some(text) = shared_files_lost(p.maps.iter_mut().chain(snapshots)) {
+            p.read_notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, text)));
+        }
         p.read_notices.extend(repair_notices);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system
         // in degrees or geocentric (its cell size would be read in the wrong units) or one this
@@ -2461,7 +2475,10 @@ impl Project {
     /// [`Project::load`], holding what the file names within `held`, as
     /// [`Project::from_json_within`].
     pub(crate) fn load_within(path: &Path, held: Option<Reach>, defer_point_clouds: bool) -> Result<(Project, Named), String> {
-        Self::load_with_reader(path, held, defer_point_clouds, read_file)
+        Self::load_with_reader(path, held, defer_point_clouds, |path, max| {
+            use std::io::Read;
+            read_file_and_handle(path, max, |reader, bytes, size| Counted::of(reader, size).read_to_end(bytes)).map(|(bytes, _, _)| bytes)
+        })
     }
 
     /// Opens as usual, hashing the bytes being read for desktop recovery when the file
@@ -2481,7 +2498,7 @@ impl Project {
                 // EOF check so reading an unchanged file doesn't grow the parser buffer.
                 let capacity = usize::try_from(size.saturating_add(1)).map_err(|_| io::ErrorKind::OutOfMemory)?;
                 bytes.try_reserve_exact(capacity).map_err(io::Error::other)?;
-                hash.track(reader).read_to_end(bytes)
+                hash.track(Counted::of(reader, size)).read_to_end(bytes)
             })?;
             if read_revision_matches(&file, &before, bytes.len() as u64) {
                 stamp = hash.stamp(&before);
@@ -2525,6 +2542,10 @@ impl Project {
             ));
         }
         let bytes = read(path, max)?;
+        // Parsing counts nothing it can measure: the progress shows it busy, and Cancel still
+        // stops it between a layer's rows (`rustgis_data::Features`) and before the label audit,
+        // which reads the text a second time without a check of its own ([`Project::read_json`]).
+        rustgis_data::progress::begin(0);
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
         Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds, false)
@@ -2574,6 +2595,31 @@ pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 fn read_revision_matches(file: &std::fs::File, before: &std::fs::Metadata, size: u64) -> bool {
     use crate::observe::FileRevision;
     before.len() == size && FileRevision::of(before).is_some_and(|before| before.matches_handle(file))
+}
+
+/// A project file's reader that reads at most [`Counted::CHUNK`] bytes at a time, counting them
+/// for the progress and stopping once the run was cancelled ([`rustgis_data::progress`]): a
+/// project file can be a gigabyte, which the desktop reads on a thread of its own as it opens.
+struct Counted<R>(R);
+
+impl<R> Counted<R> {
+    const CHUNK: usize = 8 << 20;
+
+    /// Counts the reading of a file of `size` bytes.
+    fn of(reader: R, size: u64) -> Self {
+        rustgis_data::progress::begin(usize::try_from(size).unwrap_or(usize::MAX));
+        Self(reader)
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let end = buf.len().min(Self::CHUNK);
+        let n = self.0.read(buf.get_mut(..end).unwrap_or_default())?;
+        // Not `Interrupted`, which `read_to_end` would retry.
+        rustgis_data::progress::step(n).map_err(std::io::Error::other)?;
+        Ok(n)
+    }
 }
 
 fn read_file_and_handle(
@@ -2908,6 +2954,8 @@ pub(crate) const ALL_PARTS: [ReadPart; 7] = [
 
 /// The most layouts a project keeps (`layout.*` commands refuse to make more).
 pub(crate) const MAX_LAYOUTS: usize = 200;
+// A QGIS import makes at most as many layouts as a project holds.
+const _: () = assert!(rustgis_map::qgis::MAX_LAYOUTS == MAX_LAYOUTS);
 
 /// A name cut to 100 characters for a notice, so a long one can't crowd out the count (a
 /// notice too long is withheld whole).
@@ -3193,6 +3241,27 @@ impl Repaired {
     }
 }
 
+/// The raster layers of `maps` whose shared embedded file the read couldn't find
+/// (`embedded_same` naming no layer with one, or an id two layers have: a hand edit), left
+/// without data: marks cleared, one counted notice by map, said as a `dropped.reference` loss.
+/// `None` when there are none.
+pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> Option<NoticeText> {
+    let mut lost = Tally::default();
+    for m in maps {
+        let mut n = 0;
+        for r in m.layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
+            n += usize::from(std::mem::take(&mut r.embedded_lost));
+        }
+        lost.add(n, &m.name);
+    }
+    (lost.count > 0).then(|| {
+        NoticeText::format(
+            "{n} raster layer(s) sharing an embedded file the project doesn't hold for them were left without data (in {places})",
+            [("n", lost.count.to_string().into()), ("places", lost.places())],
+        )
+    })
+}
+
 /// The loss said for legends whose levels a read left unset (#3676), counted.
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
@@ -3257,7 +3326,7 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(

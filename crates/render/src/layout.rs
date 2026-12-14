@@ -351,7 +351,9 @@ fn render_drawing_inner(
 /// Page pixel dimensions and the shared millimetre scale, capped to the renderer's budget.
 pub(crate) fn page_geometry(layout: &Layout, dpi: f64) -> (u32, u32, f64) {
     let k = asked_scale(dpi);
-    let k = k.min((MAX_PIXELS / (layout.width * layout.height).max(1.0)).sqrt());
+    // Both limits cut the scale, so a page past the side limit is drawn as tall as its scale says,
+    // not at the taller one the pixel budget alone leaves (#3672).
+    let k = k.min((MAX_PIXELS / (layout.width * layout.height).max(1.0)).sqrt()).min(MAX_SIDE / layout.width.max(layout.height).max(1e-6));
     let (w, h) = ((layout.width * k).clamp(1.0, MAX_SIDE), (layout.height * k).clamp(1.0, MAX_SIDE));
     (w as u32, h as u32, k.min(w / layout.width).min(h / layout.height))
 }
@@ -414,8 +416,8 @@ pub(crate) fn inks_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bo
 }
 
 /// Whether turned element `e` may ink `area` of `layout`'s page, in millimetres: it inks the page,
-/// and the first drawing of its picture reaches the area. That reaches [`picture_margin`] past its
-/// box, which turned reaches at most √2 times as far past the turned one.
+/// and the first drawing of its picture reaches the area. That drawing reaches [`picture_margin`]
+/// past the upright box, so past the turned box by at most √2 times as much.
 fn near_area(layout: &Layout, e: &rustgis_map::layout::Element, area: [f64; 4]) -> bool {
     let reach = f64::from(picture_margin(e, 1.0)) * std::f64::consts::SQRT_2;
     inks_page(layout, e) && meets(e, area, reach)
@@ -749,6 +751,9 @@ fn draw_page(
     (pending, wait_legends): (&mut PagePending, bool),
     source_error: &mut Option<String>,
 ) -> Option<Canvas> {
+    // Map frames show their own extents, not the map's view: what their tiles do says nothing of
+    // the layer's status in `map.tiles` (#4201).
+    let _off_view = rustgis_tiles::status::off_view();
     let ppp = k / PT_PER_MM;
     let mut pm =
         if record.is_some() { Canvas::recording(bounds.width(), bounds.height())? } else { Canvas::new(bounds.width(), bounds.height())? };
@@ -888,8 +893,14 @@ fn draw_page(
                 let grids: Vec<Grid> = drawn_grids(e).cloned().collect();
                 let sections: Vec<_> =
                     sections.iter().filter_map(|s| Some((s, section_ends(map, &cam, (fw, fh), shape, s.line).ok()?))).collect();
-                let over =
-                    FrameOver { grids: &grids, comma: layout.decimal_comma, sections: &sections, fills: &fills, shape: Some(outline) };
+                let over = FrameOver {
+                    grids: &grids,
+                    comma: layout.decimal_comma,
+                    sections: &sections,
+                    fills: &fills,
+                    shape: Some(outline),
+                    hide_graticule: e.kind.hides_graticule(),
+                };
                 let mut failed_source = None;
                 let mut cut_here = false;
                 let drawn = match frame_canvas(
@@ -1271,15 +1282,40 @@ fn draw_page(
                 }
                 None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
             },
-            ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header, sort, descending, selected_only } => {
+            ElementKind::Table {
+                frame: f,
+                layer,
+                rows,
+                color,
+                fields,
+                text_size,
+                header,
+                sort,
+                descending,
+                selected_only,
+                in_frame_only,
+            } => {
                 // Its rows are read at the frame's scale and on this page, as the frame draws them.
-                let shown = frame(*f).and_then(|&(_, mi, cam, _, _)| {
+                let shown = frame(*f).and_then(|&(_, mi, cam, fw, fh)| {
                     let m = maps.get(mi)?;
-                    Some((m.layer_by_name(layer)?, frame_style_env(m, &cam, env)))
+                    let shown = m.layer_by_name(layer)?;
+                    let on_frame = frame_style_env(m, &cam, env);
+                    let in_frame = match layout.element(*f).map(|e| &e.kind) {
+                        Some(ElementKind::MapFrame { shape, .. }) if *in_frame_only => {
+                            Some(rows_in_frame(m, shown, &cam, (fw, fh), shape, &on_frame))
+                        }
+                        _ => None,
+                    };
+                    Some((shown, on_frame, in_frame))
                 });
                 match shown {
-                    Some((shown, on_frame)) => {
-                        let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
+                    Some((shown, on_frame, in_frame)) => {
+                        let listed = TableRows {
+                            sort: sort.as_deref(),
+                            descending: *descending,
+                            selected_only: *selected_only,
+                            shown: in_frame.as_deref(),
+                        };
                         let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
                         table(&mut pm, r, (shown, &on_frame), look, *color, ppp)
                     }

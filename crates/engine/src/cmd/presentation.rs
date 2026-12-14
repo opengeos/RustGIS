@@ -417,6 +417,7 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                     extent_fill: None,
                     more_extents: Vec::new(),
                     extent_numbers: false,
+                    hide_graticule: false,
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                     border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                     bearing: 0.0,
@@ -478,6 +479,23 @@ pub fn draw_page(s: &mut Session, i: usize, k: usize, dpi: f64) -> Result<rustgi
     let layout = page_layout(s, pres, page);
     let info = rustgis_render::layout::PageInfo { page: k + 1, pages: n, page_name: page.title.clone() };
     rustgis_render::layout::render(&layout, &mut s.project.maps, dpi, &info)
+}
+
+/// What the page budget does to page `k` of presentation `i` drawn at `dpi` for an export of
+/// `format` ([`rustgis_render::layout::page_scale_notice`]): `None` when it is drawn at the
+/// resolution asked.
+pub(crate) fn page_scale(s: &Session, i: usize, k: usize, dpi: f64, format: &str) -> Option<String> {
+    let pres = s.project.presentations.get(i)?;
+    let layout = page_layout(s, pres, pres.pages.get(k)?);
+    rustgis_render::layout::page_scale_notice(&rustgis_render::layout::anchored_page(&layout, &s.project.maps), dpi, format)
+}
+
+/// Says that pages past the renderer's budget are drawn at a lower dpi than asked (#3463), as the
+/// approximation it is: one notice, each different page note in it once, whatever the pages.
+fn say_page_scale(s: &mut Session, notes: Vec<String>) {
+    if !notes.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResolution, format!("The presentation: {}", notes.join("; ")).into());
+    }
 }
 
 /// Page `k` of presentation `i` as a vector PDF page at `dpi` (see
@@ -584,6 +602,7 @@ fn export_bytes_inner(
     }
     if format == "png" {
         let img = page_credited(s, i, 0, credits, |s| draw_page(s, i, 0, dpi))?;
+        say_page_scale(s, page_scale(s, i, 0, dpi, "PNG").into_iter().collect());
         return Ok((out.held_to(|limit| rustgis_render::png::within(&img, limit))?, 1));
     }
     let mut pdf_pages = Vec::new();
@@ -591,7 +610,14 @@ fn export_bytes_inner(
     let mut output_report = crate::durable::Report::default();
     let mut held = 0usize;
     let (mut frames_pictured, mut pages_pictured) = (Vec::new(), Vec::new());
+    // What the page budget does to its pages' resolution, each said once (#3463).
+    let mut scale_notes = Vec::<String>::new();
     for k in 0..n {
+        if let Some(note) = page_scale(s, i, k, dpi, if format == "pdf" { "PDF" } else { "PNG" })
+            && !scale_notes.contains(&note)
+        {
+            scale_notes.push(note);
+        }
         if format == "pdf" {
             let (page, pictured) = page_credited(s, i, k, credits, |s| pdf_page(s, i, k, dpi, (width, height)))?;
             if page.overflowed() {
@@ -646,6 +672,7 @@ fn export_bytes_inner(
         }
     }
     crate::durable::notify(s, &output_report);
+    say_page_scale(s, scale_notes);
     if format == "pdf" {
         super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
         return Ok((out.held_to(|limit| rustgis_render::pdf::write_within(&pdf_pages, &name, limit))?, n));

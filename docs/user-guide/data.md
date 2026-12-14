@@ -101,6 +101,10 @@ members that do not resemble tables, including single-column `README.txt` docume
 skipped with a notice. Give `"crs"` when the archive's text tables use projected coordinates.
 A zipped File Geodatabase must be unzipped first: on the desktop, add the
 `.gdb` folder. The archive reader says this when it finds one, including beside readable files.
+An ArcGIS Pro package (a project package `.ppkx`, map package `.mpkx` or layer package `.lpkx`)
+is a 7z archive, and ArcMap's `.mpk` and `.lpk` are archives 7-Zip opens too. RustGIS doesn't read
+them yet: unpack the package, with 7-Zip for one, and add the data inside, such as its `.gdb` folder. Add Data, Open Project and the
+command line say this when given one.
 
 **Home › Add › Add Data › Delimited Text…** asks for a CSV or a spreadsheet first, then lists its columns to pick the x and y (or WKT)
 ones from, with the coordinate system (such as `EPSG:2263`) and the separator (changing it reads
@@ -149,11 +153,13 @@ separate from how a delimited-text file's columns are read, below.
 **Numbers written with thousands separators.** A delimited-text column whose values are all
 plain numbers or grouped numbers (`"12,345"`, `"1,234,567.5"`, or `"1.234.567,5"` with `.` as the
 group mark) is read as a numeric field when the whole column fits one convention and at least one
-value only that convention allows (two or more groups, or both marks). A notice says so:
-`'affected': read as numbers, ',' taken as thousands separator (3 values)`. A column of
+value only that convention allows: two or more groups, both marks, or a value the other
+convention can't read (`1.5` beside `1,234` makes the comma the thousands separator). A notice
+says so: `'affected': read as numbers, ',' taken as thousands separator (3 values)`. A column of
 single groups only (`1,234` and `5,678`: 1234 or 1.234) stays text, and so does a column that mixes
-grouped numbers with other text; the notice says why. Columns with no grouped-looking value are
-read as before, without a notice.
+grouped numbers with other text; the notice says why. A column grouped with `.` and holding no
+decimal comma (`100.200.300`, more often a code than a number) stays text without a notice, as do
+columns with no grouped-looking value.
 
 **Use a polygon's published interior point.** To place TIGER interior points, run **XY Table
 To Point** with the polygon layer as **Input Table**. Set **X Field** to `INTPTLON` and **Y Field**
@@ -534,10 +540,10 @@ again, as the expression can answer a very long one differently. The rest of a q
 arithmetic, dates, `<` and `>` on text, text outside ASCII) is applied to the rows each view reads.
 A crowded view can leave matches out either way, and `layer.definitionQuery` says so.
 
-**Zoom To Layer** on a filtered table asks the server for the extent of the rows the query keeps
-(`ST_Extent`), within the same 10-second limit as the table's other probes. A query the server
-applies only in part, or a server that doesn't answer in time, zooms to the whole table and says
-why.
+**Zoom To Layer**, **Full Extent** and a layout's **Zoom Frame** on a filtered table ask the server
+for the extent of the rows the query keeps (`ST_Extent`), within the same 10-second limit as the
+table's other probes. A query the server applies only in part, or a server that doesn't answer in
+time, zooms to the whole table and says why.
 
 `date` columns are read as dates, and `timestamp` and `timestamptz` columns as date-times:
 a `timestamp` stays the wall-clock time it holds, and a `timestamptz` is the instant, shown in UTC
@@ -1805,7 +1811,9 @@ with `null` for its size and bands until then.
 `raster.info` (Data › Raster Information) also says what is drawn and how the file is stored,
 beside its earlier keys: `stretchSettings` (the stretch's parameters, such as a percent clip's `low`
 and `high`, a standard deviation's `n` or a custom stretch's `min` and `max`, and `dra`);
-`drawnBounds` (the `min` and `max` each drawn band is stretched between, as `"from": "layer"`; with
+`drawnBounds` (the `min` and `max` each drawn band is stretched between, as `"from": "layer"`; for
+a histogram equalization, the range its lookup spans, the values between drawn by their rank rather
+than evenly; with
 DRA on they follow the pixels in view, known only as the map draws, so it says `"from": "view"` with
 `"bands": null`, unless the stretch's bounds are fixed; a layer drawn by classes, a colour table or
 relief has no bands); `extentInCrs` (the extent in the raster's own system, with its `unit`),
@@ -1963,7 +1971,9 @@ out from its sun alone, so it is close to the drawn one, not equal; with dynamic
 the map stretches the pixels in view, while the histogram reads the whole raster): drag a point to move it,
 double-click to add one, right-click a point to remove it. **Channel** picks the composite (**All**,
 every colour channel) or **Red**, **Green** or **Blue** alone; each channel's own curve applies
-first, then the composite. **Reset** puts the channel back to a straight line, **Reset All** every
+first, then the composite. **All** plots each colour's brightness (its luma), while **Red**,
+**Green** and **Blue** plot the values their own curves take: a pure red shows at 76 under **All**,
+though the composite curve takes its red at 255 and its green and blue at 0. **Reset** puts the channel back to a straight line, **Reset All** every
 channel.
 
 The points are joined by a monotone cubic (Fritsch and Carlson, 1980), so between two points the
@@ -2023,10 +2033,12 @@ offline area's map posts the same notice, and one whose model is downloaded whol
 together, or whose cells land at the same moment, share one notice, which counts them and names the
 first five with their values; downloads that finish at different moments each post their own.
 
-In the Symbology pane each of a Shaded Relief's settings is a slider with its value beside it, so you
-can see where the value sits between its ends: drag the slider, or type a value in the box. The map
-redraws, and one Undo step is made, when you let go of the slider or leave the box. Z factor and
-Generalise run on a logarithmic scale, so the small values take as much of the track as the large ones.
+In the Symbology pane each of a Shaded Relief's numeric lighting settings is a slider with its value
+beside it, so you can see where the value sits between its ends: drag the slider, or type a value in
+the box. The map redraws, and one Undo step is made, when you let go of the slider or leave the box.
+Z factor and Generalise run on a logarithmic scale, so the small values take as much of the track as
+the large ones. Balanced light and Coloured light are check boxes, and the Rock on steep slopes
+limits keep their number boxes.
 
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge
@@ -2098,7 +2110,7 @@ cast shadows leave of the sun (1 without them); the fill light is added to that.
 share a slope turned fully from the sun keeps: lower draws deeper shadows. With the balanced light,
 `h` is divided by its value on flat ground (`sin altitude`), and the sum is held to at most 1.3
 before the fill light is added: flat ground that sees the whole sky is drawn in the ramp's own colour, the colour the legend
-shows, slopes turned to the sun brighten (each channel clamped to 255) and slopes turned away fall
+shows (with no coloured light; a coloured sun or shadow tints it), slopes turned to the sun brighten (each channel clamped to 255) and slopes turned away fall
 toward `ambient`. A sun within about 0.1° of the horizon lights no flat ground, so there the
 balanced light is drawn as the plain one, with its own ambient; below about 1° the picture changes
 sharply with small changes of altitude, so keep the sun higher with the balanced light. A layout's colour bar shows the
@@ -2183,8 +2195,8 @@ where a channel would be lit past white, the colour is brought back toward the g
 luminance, not clipped alone, so it keeps its brightness. Where the light is brightest, a strongly
 coloured sun washes out to white for the same reason: brightness is kept before hue. On a coloured
 ramp each channel is lit by its own factor, so a light colour far from the ramp's (a blue sun on a
-red ramp) does change its brightness. Each channel is the ramp's colour times *ambient × shadow +
-direct × sun + fill × shadow*.
+red ramp) does change its brightness. Before that pull toward grey, each channel is the ramp's
+colour times *ambient × shadow + direct × sun + fill × shadow*.
 
 The **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a
 shadow of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The
@@ -2238,8 +2250,8 @@ with its texture as one more light: the drainage network and the ridges between 
 every scale at once and with no light direction, as [Texture Shading](analysis.md#texture-shading) draws
 them. The layer's texture is the tool's with its defaults (an exponent of 0.5, stretched between
 the 0.5 and 99.5 percentiles of its cells). Its value `t` at each cell is 0 in the deepest valleys
-and 1 on the highest ridges, and the sun's direct light is multiplied by `1 − texture × (1 − t)`, as it is by the light
-its cast shadows leave: the ridges keep the sun, the valleys lose up to the strength of it, and the
+and 1 on the highest ridges, and the sun's direct light is multiplied by `1 − texture × (1 − t)`,
+as it is by the light its cast shadows leave: the ridges keep the sun, the valleys lose up to the strength of it, and the
 ambient light is left as it is. It is of the cells' own heights, so the mask, the Z factor and
 Generalise don't change it, and neither does the sun: moving the sun or changing the strength draws
 at once. It is worked out once for the layer's band, off the map's frame on the desktop, and the
@@ -2256,8 +2268,7 @@ none. When the texture is turned on, moved to another band, or opened with a pro
 map, a layer file or an offline area's map, a notice says how many cells of the band have no value,
 naming the layer (one notice for several layers, with the first five and their counts); a model
 downloaded whole after it opens, from an S3 or login-protected address, says it as its cells
-arrive. A
-value outside 0 to 1 is refused; in a file written by hand it is set to the nearest (past 1, 1;
+arrive. A value outside 0 to 1 is refused; in a file written by hand it is set to the nearest (past 1, 1;
 below 0 or not a number, none) and said as it opens. In a script, `"texture": 0.6` sets it, and
 `null` or 0 removes it; a saved step that sets it needs a RustGIS that draws it
 (`shaded-relief-texture`). It is saved with the project only when set.
@@ -2267,8 +2278,8 @@ degrees), turns the light locally so the major landforms are lit across, as manu
 the Swiss school do. A ridge or scarp running along the light is lit equally on both sides and
 vanishes; with this setting the light turns toward its face, or its back, whichever is nearer the
 sun's azimuth, by at most that many degrees, so one flank comes out lit and the other shaded. The
-landforms are read from the heights generalised with a Gaussian of 8 cells, so gullies don't turn
-the light. Each cell's landform axis is weighted by its generalised slope (fully from 10°, not at
+landforms are read from the heights generalised with a Gaussian of 8 cells, so small gullies barely
+turn the light (a gully tens of cells wide still can). Each cell's landform axis is weighted by its generalised slope (fully from 10°, not at
 all on flat ground) and the axes are smoothed with that weight, so gentle ground follows the slopes
 around it; the turn is worked out from them, at most the setting where a landform runs along the
 light, and smoothed over 4 cells, so the light changes gradually. On

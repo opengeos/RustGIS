@@ -36,6 +36,7 @@ mod copernicusui;
 mod crsexplorer;
 mod crspicker;
 mod cswui;
+mod cubeland;
 mod cubesui;
 mod detach;
 mod diagnosticlog;
@@ -70,6 +71,7 @@ mod inuse;
 mod keymap;
 mod labelfonts;
 mod labelpane;
+mod labelweights;
 mod layerchooser;
 mod layerprops;
 mod layoutview;
@@ -221,6 +223,27 @@ fn complete_gp_file(result: Result<Value, String>, id: u64, completed: &Result<V
 /// Another shell's interface around the map ([`RustGisApp::chrome`]): it lays out its own panels
 /// in the window's `Ui` and draws the map with [`RustGisApp::map_view`] in what is left.
 pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
+
+/// Whether running `spec` changes the open project in place: an edit, Undo or Redo. A command that
+/// replaces the project is not one.
+fn changes_project(spec: &rustgis_engine::CommandSpec) -> bool {
+    use rustgis_engine::policy::Effect;
+    !spec.effects.contains(Effect::Replaces)
+        && (spec.mutates || spec.effects.contains(Effect::Edits) || spec.effects.contains(Effect::History))
+}
+
+/// Whether a project is being read to open on its own thread (the desktop's read queue).
+fn reading_a_project(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        readjob::opening(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
 
 /// Whether opening file `name` replaces the open project (a project, a package or a template),
 /// so a batch opens it before the data that came with it.
@@ -430,6 +453,16 @@ pub type Slot<T> = std::sync::Arc<std::sync::Mutex<Option<T>>>;
 pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
     let incident = rustgis_engine::data::incident::caught(payload);
     crate::i18n::fmt(
+        "{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report",
+        &[("what", what), ("id", &incident.id)],
+    )
+}
+
+/// [`bug`] in logical order, for a message that goes into another as one of its values
+/// ([`i18n::fmt`] puts the whole into display form once).
+pub(crate) fn bug_raw(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    let incident = rustgis_engine::data::incident::caught(payload);
+    crate::i18n::fmt_raw(
         "{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report",
         &[("what", what), ("id", &incident.id)],
     )
@@ -1327,6 +1360,8 @@ pub struct UiState {
     /// The keyboard shortcuts.
     pub keymap: keymap::Keymap,
     pub(crate) shortcut_editor: shortcutui::Editor,
+    /// Whether the Label Weights window is open.
+    pub(crate) label_weights: bool,
     /// Preserve unreadable saved shortcuts until the user explicitly resets them.
     pub(crate) shortcut_preferences_blocked: bool,
     /// The shortcut changes are too many to save: they apply only to this session.
@@ -1508,6 +1543,9 @@ pub struct UiState {
     pub plugin_dialog: plugindialog::State,
     /// Plugin commands the user asked for, waiting for the window to show they started.
     plugin_start: pluginstart::State,
+    /// A data cube summary the web app read is being added (#3883): its starting call is the
+    /// task's step, so adding it records none.
+    landing_summary: bool,
     /// The search box at the foot of the left pane.
     pub search: searchbox::State,
     /// The Data Sources pane's boxes, and the sources' generation last kept in the preferences.
@@ -1527,6 +1565,9 @@ pub struct UiState {
     pub layout_arrangements_unreadable: bool,
     /// The relief presets as last kept with the preferences (#3150).
     pub relief_presets_saved: serde_json::Map<String, Value>,
+    /// The entries passed over as last kept with them: a removal can promote one, leaving the
+    /// kept presets as they were, and the preference must still be written again.
+    pub relief_presets_unread_saved: serde_json::Map<String, Value>,
     /// The saved relief presets couldn't be read: never saved over this session.
     pub relief_presets_unreadable: bool,
     /// Home › Add › Add Data › Zarr…: its store, choices and fetches.
@@ -1658,6 +1699,7 @@ impl Default for UiState {
             shortcuts: false,
             keymap: keymap::Keymap::default(),
             shortcut_editor: shortcutui::Editor::default(),
+            label_weights: false,
             shortcut_preferences_blocked: false,
             shortcut_preferences_full: false,
             tab_strip_rect: None,
@@ -1729,6 +1771,7 @@ impl Default for UiState {
             plugin_panel: Default::default(),
             plugin_dialog: Default::default(),
             plugin_start: Default::default(),
+            landing_summary: false,
             search: Default::default(),
             sources: Default::default(),
             sources_saved: 0,
@@ -1739,6 +1782,7 @@ impl Default for UiState {
             layout_arrangements_unread: Default::default(),
             layout_arrangements_unreadable: false,
             relief_presets_saved: Default::default(),
+            relief_presets_unread_saved: Default::default(),
             relief_presets_unreadable: false,
             zarr: Default::default(),
             geolibre_zarr: Vec::new(),
@@ -2268,6 +2312,7 @@ impl RustGisApp {
             layout_favourite_saved: s.layout_favourite.clone(),
             layout_arrangements_saved: s.layout_arrangements.clone(),
             relief_presets_saved: s.relief_presets.clone(),
+            relief_presets_unread_saved: s.relief_presets_unread.clone(),
             // The project open now: reads registered before the first frame are for it.
             reads_opened: s.opened,
             ..UiState::default()
@@ -2537,6 +2582,7 @@ impl RustGisApp {
             }
         }
         self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
         // The favourite arrangement of publication layouts; one no longer valid is passed over,
         // said, and classic used.
         if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_FAVOURITE_PREF)) {
@@ -3468,7 +3514,7 @@ impl RustGisApp {
     /// what is said once the host has taken it, else that it was offered.
     pub(crate) fn run_offering(&mut self, command: &str, name: &str, mut params: Value, offered: Option<String>) -> Result<Value, String> {
         // The file's name is offered in logical order; the parameters are a command's, as in `run`.
-        i18n::unmark_params(&mut params);
+        i18n::logical_params(&mut params);
         // A name is one file's: a `/` in a layer's isn't a folder.
         let name = i18n::outgoing(name).replace(['/', '\\'], "_");
         // Of something without a name: an extension alone isn't read as one.
@@ -3948,21 +3994,60 @@ impl RustGisApp {
                 self.session.notify(text, true);
                 false
             }
-            (None, StartWith::Last) => match self.ui.last_project.clone() {
-                Some(path) => self.open_start_project(&path),
-                None => false,
-            },
-            (None, StartWith::File(path)) => self.open_start_project(&path),
+            (None, StartWith::Last) => self.ui.last_project.clone().is_some_and(|path| self.start_project(&path)),
+            (None, StartWith::File(path)) => self.start_project(&path),
         };
+        // Read on its own thread once the window shows, the start-up project's view and history set
+        // first: anything that changed it after the open was asked for would leave the open. The
+        // shell's own view is for the project opened, so it is set as that one lands. Read here
+        // (tests, the browser), it is opened first, as before.
+        let start_path = match (&self.ui.start_with, opened) {
+            (StartWith::Last, true) => self.ui.last_project.clone(),
+            (StartWith::File(path), true) => Some(path.clone()),
+            _ => None,
+        };
+        let queued = start_path.is_some() && self.reads_off_frame;
+        let opened = match &start_path {
+            Some(path) if !queued => self.open_start_project(path),
+            _ => opened,
+        };
+        let (mut result, deferred) = self.start_view(overrides, opened, queued);
+        if queued && let Some(path) = &start_path {
+            if self.open_start_project(path) {
+                #[cfg(not(target_arch = "wasm32"))]
+                for (command, p) in deferred {
+                    readjob::start_view_after_open(self, command, p);
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = deferred;
+            } else {
+                // Refused as it was asked (moved, deleted): the start-up project's own view, then.
+                result = self.start_view(overrides, false, false).0;
+            }
+        }
+        result
+    }
+
+    /// Sets the start's projection and extent, those for a project `opened` at start or the
+    /// Start-up ones, and clears the history: the start is not an edit to undo. A shell's view
+    /// for a project still being read (`queued`) is given back to be set once it lands.
+    fn start_view(&mut self, overrides: &Start, opened: bool, queued: bool) -> (Result<(), String>, Vec<(&'static str, Value)>) {
+        let mut deferred: Vec<(&'static str, Value)> = Vec::new();
         // A project opened at start keeps its own projection and view: the Start-up projection and
         // extent are for the sample and a blank map. A shell's own still apply.
         let code = overrides.projection.clone().unwrap_or_else(|| if opened { String::new() } else { self.ui.start_projection.clone() });
         let mut result = Ok(());
         let mut projected = false;
         if !code.trim().is_empty() {
-            match self.run("map.projection", serde_json::json!({"type": code})) {
-                Ok(_) => projected = true,
-                Err(e) => result = Err(e),
+            let p = serde_json::json!({"type": code});
+            if queued {
+                deferred.push(("map.projection", p));
+                projected = true;
+            } else {
+                match self.run("map.projection", p) {
+                    Ok(_) => projected = true,
+                    Err(e) => result = Err(e),
+                }
             }
         }
         let extent = match &overrides.extent {
@@ -3977,25 +4062,41 @@ impl RustGisApp {
             None => self.ui.start_extent,
         };
         if let Some(e) = extent {
-            let _ = self.run("map.zoomToExtent", serde_json::json!({"extent": e}));
-            self.ui.start_view = Some(e);
+            deferred.push(("map.zoomToExtent", serde_json::json!({"extent": e})));
+            // The map view fits it to its size on its first draw: only for the project shown now,
+            // not one still being read, whose view is set as it lands.
+            if !queued {
+                self.ui.start_view = Some(e);
+            }
         } else if projected {
-            let _ = self.run("map.zoomFull", Value::Null);
+            deferred.push(("map.zoomFull", Value::Null));
+        }
+        if !queued {
+            for (command, p) in deferred.drain(..) {
+                let _ = self.run(command, p);
+            }
         }
         self.session.clear_history();
         self.map.invalidate();
-        result
+        (result, deferred)
+    }
+
+    /// Whether the Start With project at `path` is one to open: only a project file is (a
+    /// preference edited by hand can name anything), and one that isn't is said.
+    fn start_project(&mut self, path: &str) -> bool {
+        if rustgis_engine::project::is_project_file(path) {
+            return true;
+        }
+        let text = i18n::fmt("The start-up project {path} isn't a RustGIS project file.", &[("path", path)]);
+        self.session.notify(text, true);
+        false
     }
 
     /// Opens the Start With project. One that doesn't open (moved, deleted, unreadable) leaves
     /// what the app started with and says why; the next start tries again.
     fn open_start_project(&mut self, path: &str) -> bool {
-        // A preference edited by hand can name anything: only a project file is opened.
-        if !rustgis_engine::project::is_project_file(path) {
-            let text = i18n::fmt("The start-up project {path} isn't a RustGIS project file.", &[("path", path)]);
-            self.session.notify(text, true);
-            return false;
-        }
+        // Read on its own thread once the window shows, with progress and Cancel; a failure is said
+        // as it lands.
         match self.run("project.open", serde_json::json!({"path": path})) {
             Ok(_) => true,
             Err(e) => {
@@ -4131,7 +4232,7 @@ impl RustGisApp {
         mut params: Value,
         completed: Slot<Landed>,
     ) -> Result<Value, String> {
-        i18n::unmark_params(&mut params);
+        i18n::logical_params(&mut params);
         if !rustgis_engine::cmd::surface::COMMANDS.contains(&command) {
             let error = tl!("This completion path needs a map feature creation command.").to_string();
             *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::NotRun(error.clone()));
@@ -4229,8 +4330,8 @@ impl RustGisApp {
     /// Asks for plugin command `id`, which may wait for a server: the window says so first
     /// (#1319). Errors before it starts are notices too.
     pub(crate) fn ask_plugin(&mut self, id: &str, mut params: Value) -> Result<(), String> {
-        // Kept and run later, past `run`: its parameters lose the marks here.
-        i18n::unmark_params(&mut params);
+        // Kept and run later, past `run`: its parameters are put back in logical order here.
+        i18n::logical_params(&mut params);
         let notice_mark = self.session.notice_mark();
         pluginstart::ask(self, id, params).inspect_err(|e| self.command_failed(id, e, notice_mark))
     }
@@ -4389,7 +4490,7 @@ impl RustGisApp {
 
     fn run_inner(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // Names and values made from interface text are data from here on.
-        i18n::unmark_params(&mut params);
+        i18n::logical_params(&mut params);
         // Opened again while it is in a window of its own, the table's window comes forward.
         if id == "table.open" {
             self.table.window.forward = true;
@@ -4425,6 +4526,22 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
+            // Data asked for while a project opens waits for it, to go into it. Repairing a source,
+            // adding a service's layer or importing a QGIS project changes the project the open
+            // replaces: refused.
+            if readjob::opening(self) {
+                if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase") {
+                    return readjob::hold_for_open(self, id, params);
+                }
+                // Before the routes below start them (an export, a queued read or table edit, a
+                // workflow tool): each would change the project the open replaces. Selecting by
+                // radius is declared to change it but only selects, which is fine meanwhile.
+                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis")
+                    || (id != "select.byRadius" && rustgis_engine::cmd::spec(id).is_some_and(changes_project))
+                {
+                    return Err(self.refused_while_opening(id));
+                }
+            }
             if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
                 return spectralui::start(self, params, None);
             }
@@ -4514,6 +4631,11 @@ impl RustGisApp {
             if id == "project.importQgis" {
                 return readjob::run(self, "project.importQgis", params);
             }
+            // Opening a project reads and parses its file, up to a gigabyte, on a thread of its own,
+            // with progress and Cancel; the project is put in place as it lands.
+            if id == "project.open" {
+                return readjob::run(self, "project.open", params);
+            }
             // Publishing hashes, reads and writes the whole file: on a thread of its own, with
             // progress and Cancel, as an export is.
             if id == "source.publish" {
@@ -4552,6 +4674,12 @@ impl RustGisApp {
                 return readjob::run(self, "labels.convert", params);
             }
         }
+        // While a project is read to open, the one it replaces doesn't change: what changed would
+        // be lost, or keep the open from landing. Looking around, Add Data (which waits for the
+        // open and goes into its project) and replacing it again are fine.
+        if reading_a_project(self) && rustgis_engine::cmd::spec(id).is_some_and(changes_project) {
+            return Err(self.refused_while_opening(id));
+        }
         self.run_with_prepared(id, params, AppDispatch::Direct)
     }
 
@@ -4567,8 +4695,11 @@ impl RustGisApp {
 
     fn identify_in_popup(&mut self, params: &Value) -> Result<Value, String> {
         let mark = self.session.notice_mark();
-        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params)
-            .inspect_err(|error| self.command_failed("identify", error, mark))?;
+        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params).inspect_err(|error| {
+            // The last click's answer isn't this one's: it closes, as Explore's does.
+            self.map.popup = None;
+            self.command_failed("identify", error, mark);
+        })?;
         let info = ahead.identify_candidates().cloned().unwrap_or(Value::Null);
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {
@@ -4579,6 +4710,15 @@ impl RustGisApp {
             self.map.popup = None;
         }
         Ok(info)
+    }
+
+    /// `id` refused as it would change the project another replaces as it opens: said, as the
+    /// controls that ask for it (the Format pane's) don't say what they're answered.
+    fn refused_while_opening(&mut self, id: &str) -> String {
+        let error = tl!("A project is opening: wait for it, or cancel it, then try again.").to_string();
+        let mark = self.session.notice_mark();
+        self.command_failed(id, &error, mark);
+        error
     }
 
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
@@ -4849,6 +4989,14 @@ impl RustGisApp {
         {
             return None;
         }
+        // A data cube's trend or summary reads the active layer only when nothing else names its
+        // data: a catalogue's entry (`cube`, which refuses a `layer` beside it when it runs again),
+        // layers, a STAC collection or a Zarr store (#4510).
+        if matches!(id, "cube.trend" | "cube.reduce")
+            && ["cube", "layers", "collection", "path", "url"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
         // An edit of a standalone table acts on the table, not the active layer: a step naming
         // both would be refused when it runs again.
         if id.starts_with("edit.") && params.get("table").is_some_and(|t| !t.is_null()) {
@@ -4946,32 +5094,29 @@ impl RustGisApp {
             }
             finished = again;
             (id, &finished)
-        } else if id == "raster.reliefPreset" {
-            // A preset is named: a saved one lives in this app's preferences, and a built-in one
-            // may change between versions. The step holds the settings it applied (those given
-            // with it, as they are), so a replay elsewhere lights the layer the same.
+        } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
+            // A relief preset is named: a saved one lives in this app's preferences, and a
+            // built-in one may change between versions. The step holds the settings it applied (those
+            // given with it, as they are), so a replay elsewhere lights the layer the same.
             let mut again = params.clone();
-            if params.get("settings").is_none_or(Value::is_null) {
+            if id == "raster.reliefPreset" && params.get("settings").is_none_or(Value::is_null) {
                 let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
                 let settings = rustgis_engine::cmd::relief_presets::settings_of(&self.session, name);
                 if let (Some(o), Some(settings)) = (again.as_object_mut(), settings) {
                     o.insert("settings".into(), Value::Object(settings));
                 }
             }
-            // The pane names the layer by its id, which another map's layer can have: the step
-            // names it by its name, unless another layer of the map shares that name (case aside).
-            // Then a name would replay on the first of them, so the id is kept and that is said,
-            // once a recording for each name (on another map the id may be another layer's).
-            let map = self.session.map();
-            let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
-            let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() > 1);
-            match (named.map(|l| l.name.clone()), shared.is_some()) {
-                (Some(name), false) => {
+            // The Label Weights window names its layer by id, which another map's layer can have: the
+            // step names it by its name, unless another layer of the map shares that name (case aside).
+            // Then a name would replay on the first of them, so the id is kept and that is said, once a
+            // recording for each name (on another map the id may be another layer's).
+            match Self::layer_named_in(self.session.map(), params) {
+                Some((name, false)) => {
                     if let Some(o) = again.as_object_mut() {
                         o.insert("layer".into(), json!(name));
                     }
                 }
-                (Some(name), true) if !self.ws.recording_shared_said.contains(&name) => {
+                Some((name, true)) if !self.ws.recording_shared_said.contains(&name) => {
                     let text = crate::i18n::fmt(
                         "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
                         &[("name", &name)],
@@ -5040,11 +5185,19 @@ impl RustGisApp {
             self.session.notify(tl!("Shape conversion isn't recorded: its preview belongs to this session. Convert the polygon explicitly after reopening the project."), false);
             return;
         }
+        // A summary the web app read, added once it landed (#3883): the call that started it is
+        // the step (when it was made here), and a replay reads it again, so adding it records
+        // nothing and says nothing.
+        if self.ui.landing_summary && matches!(id, "cube.trend" | "cube.reduce") {
+            return;
+        }
         // Downloaded data is kept for this session only, and adding it uses it up: a task
         // couldn't add it again.
         // A result handed over by the app (`ran`: a summary worked out on a thread) is used up
         // the same way.
-        if id == "layer.addDownload" || (matches!(id, "layer.addZarr" | "cube.trend") && params.get("ran").is_some_and(|r| !r.is_null())) {
+        if id == "layer.addDownload"
+            || (matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()))
+        {
             let text = crate::i18n::fmt(
                 "{command} isn't recorded: the downloaded data is kept for this session only, so a task couldn't add it again.",
                 &[("command", tl_raw!(spec.label))],
@@ -5189,13 +5342,16 @@ impl RustGisApp {
     /// changed them (#3150), with the entries this version passed over as they were. Not for an
     /// embedded session, which leaves the host's preferences alone.
     fn save_relief_presets(&mut self) {
-        if self.session.relief_presets == self.ui.relief_presets_saved {
+        if self.session.relief_presets == self.ui.relief_presets_saved
+            && self.session.relief_presets_unread == self.ui.relief_presets_unread_saved
+        {
             return;
         }
         // The preference couldn't be read, so it is never written over: a preset saved or removed
         // now lasts until the app closes, and that is said as it happens, not only at launch.
         if self.ui.relief_presets_unreadable {
             self.ui.relief_presets_saved = self.session.relief_presets.clone();
+            self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
             self.session.notify(
                 tl!("The saved relief presets couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.").to_string(),
                 false,
@@ -5205,6 +5361,7 @@ impl RustGisApp {
         // Entries passed over are written back as they were: `raster.saveReliefPreset` refuses a
         // name one holds and a save past the limit, so none is replaced or dropped here.
         self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
         let text = rustgis_engine::cmd::relief_presets::to_saved(&self.session);
         self.save_pref(RELIEF_PRESETS_PREF, &text);
     }
@@ -5820,6 +5977,7 @@ impl RustGisApp {
             }
             "ui.shortcuts" => self.ui.shortcuts = true,
             "ui.customizeShortcuts" => self.ui.shortcut_editor.open = true,
+            "ui.labelWeights" => self.ui.label_weights = true,
             // Copy, cut and copy path also put their text on the system clipboard.
             "ui.copy" | "ui.cut" | "ui.copyPath" => {
                 let cmd = match id {
@@ -8714,6 +8872,8 @@ impl RustGisApp {
         // Plugin commands that waited for `host.fetch` answers (the browser) run again once
         // they are in; their errors are notices already.
         pluginstart::run_again(self, ctx);
+        // Data cube summaries asked for directly in the browser add their layers once read.
+        cubeland::land(self);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
         self.session.read_in_place_again();
         // Started just now, or by a command since the last frame.
@@ -9055,6 +9215,8 @@ impl RustGisApp {
                     }
                     continue;
                 }
+                // A project is read on its own thread; the files dropped with it wait for it and go
+                // into it.
                 let _ = layerchooser::add_file(self, &p);
                 self.map.invalidate();
             }
@@ -9222,6 +9384,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
+        labelweights::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
         }
@@ -10391,6 +10554,28 @@ mod record_tests {
         assert_eq!(layers, [Some(&json!(dem.1)), None]);
     }
 
+    /// A data cube's trend or summary records the active layer only when nothing else names its
+    /// data (#4510): a step naming a catalogue's entry and a layer would be refused when it runs
+    /// again, and one naming a collection, layers or a store doesn't read the layer.
+    #[test]
+    fn a_cube_step_names_the_active_layer_only_when_it_reads_it() {
+        let mut app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.first().map(|l| l.id);
+        app.session.active_layer = layer;
+        for id in ["cube.reduce", "cube.trend"] {
+            for (params, names) in [
+                (json!({"cube": "bdc-mod13q1-ndvi", "bbox": "view", "start": "2024", "end": "2024"}), false),
+                (json!({"collection": "s2", "url": "https://example.org/v1"}), false),
+                (json!({"layers": ["a", "b"]}), false),
+                (json!({"path": "air.zarr", "variable": "t2m"}), false),
+                (json!({"stat": "mean"}), true),
+                (json!({"cube": null, "test": "original"}), true),
+            ] {
+                assert_eq!(app.layer_acted_on(id, &params).is_some(), names, "{id} {params}");
+            }
+        }
+    }
+
     /// A STAC search records the active layer only when its search area is that layer's selection.
     #[test]
     fn a_stac_search_names_the_active_layer_only_for_its_selection() {
@@ -10563,6 +10748,49 @@ mod record_tests {
         broken.save_relief_presets();
         assert!(broken.session.notices[mark..].iter().any(|n| n.text.contains("lasts until the app closes")));
         assert_eq!(prefs.lock().ok().and_then(|p| p.get(crate::RELIEF_PRESETS_PREF).cloned()), Some("[1]".to_string()), "left as it was");
+    }
+
+    /// A removal that promotes a preset passed over at the limit changes only the entries passed
+    /// over once the kept presets are back as they were: the preference is written again all the
+    /// same, so a preset removed doesn't return at the next start.
+    #[test]
+    fn relief_presets_passed_over_alone_changed_are_saved() {
+        use std::sync::{Arc, Mutex};
+        let mut saved: serde_json::Map<String, serde_json::Value> =
+            (0..50).map(|i| (format!("p{i:02}"), json!({"altitude": 30 + i}))).collect();
+        saved.insert("zOver".into(), json!({"altitude": 20, "glow": 1}));
+        let prefs = Arc::new(Mutex::new(std::collections::BTreeMap::from([(
+            crate::RELIEF_PRESETS_PREF.to_string(),
+            serde_json::Value::Object(saved).to_string(),
+        )])));
+        let (read, write) = (prefs.clone(), prefs.clone());
+        let services = crate::Services {
+            load_pref: Some(Box::new(move |key| read.lock().ok().and_then(|p| p.get(key).cloned()))),
+            save_pref: Some(Box::new(move |key, value| {
+                if let Ok(mut p) = write.lock() {
+                    p.insert(key.into(), value.into());
+                }
+            })),
+            ..crate::Services::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        let written = || prefs.lock().ok().and_then(|p| p.get(crate::RELIEF_PRESETS_PREF).cloned()).unwrap_or_default();
+        // Nothing changed: nothing written.
+        if let Ok(mut p) = prefs.lock() {
+            p.insert(crate::RELIEF_PRESETS_PREF.to_string(), "untouched".into());
+        }
+        app.save_relief_presets();
+        assert_eq!(written(), "untouched");
+        let first = app.session.relief_presets.get("p00").cloned().unwrap_or_default();
+        // Run as one script would: the window saves once, after them all.
+        app.session.run("raster.saveReliefPreset", &json!({"remove": "p00"})).unwrap();
+        assert!(app.session.relief_presets.contains_key("zOver"), "the one past the limit takes the room");
+        app.session.run("raster.saveReliefPreset", &json!({"remove": "zOver"})).unwrap();
+        app.session.relief_presets.insert("p00".into(), first);
+        assert_eq!(app.session.relief_presets, app.ui.relief_presets_saved, "the kept presets are as they were");
+        app.save_relief_presets();
+        let text = written();
+        assert!(text.contains("p00") && !text.contains("zOver"), "{text}");
     }
 
     /// A relief preset is recorded with the settings it applied (#3150), so a replay doesn't
@@ -14223,6 +14451,23 @@ mod look_tests {
         app.services.save_pref =
             Some(Box::new(move |key: &str, value: &str| sink.lock().expect("the log").push((key.to_string(), value.to_string()))));
         log
+    }
+
+    /// Recent Projects is kept with the preferences, except in an embedded app, which writes no
+    /// preference of the host's.
+    #[test]
+    fn recent_projects_are_saved_except_when_embedded() {
+        let mut app = RustGisApp::with_sample();
+        let log = saved_by(&mut app);
+        app.ui.recent_projects = vec!["a.rgis".into(), "b.rgis".into()];
+        app.save_recent_projects();
+        let recent = |log: &std::sync::Mutex<Vec<(String, String)>>| {
+            log.lock().expect("the log").iter().filter(|(k, _)| k == crate::backstage::RECENT_PREF).count()
+        };
+        assert_eq!(recent(&log), 1);
+        app.embedded = true;
+        app.save_recent_projects();
+        assert_eq!(recent(&log), 1, "an embedded app saved Recent Projects");
     }
 
     #[test]

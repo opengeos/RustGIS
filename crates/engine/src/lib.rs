@@ -918,7 +918,7 @@ struct PutAside {
     style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
     #[cfg(not(target_arch = "wasm32"))]
     sql_results: Vec<(u64, String, Option<String>, rustgis_data::source::duckdb::Output)>,
-    trend_results: Vec<(u64, Vec<rustgis_data::raster::Raster>, usize)>,
+    trend_results: Vec<(u64, &'static str, cmd::cube::Kept)>,
     raster_results: Vec<(u64, cmd::workflows::Made)>,
     raster_runs: Vec<(u64, policy::Continuation)>,
     edit_counts: std::collections::HashMap<u32, cmd::design::EditCounts>,
@@ -1337,6 +1337,10 @@ pub struct Session {
     /// Set by [`Session::run_leaving_downloads`]: `layer.addUrl` leaves what it would wait for
     /// to the front end ([`Session::request_url`]), as in the browser.
     leave_downloads: bool,
+    /// Whether `cube.reduce` and `cube.trend` on a STAC collection run with callbacks where they
+    /// leave their read to the app (#3883): in the browser, which has no thread to wait on; tests
+    /// set it to take that path natively ([`Session::set_cubes_with_callbacks`]).
+    pub(crate) cubes_with_callbacks: bool,
     /// This session is attached to an app that completes vector area downloads off the frame.
     pub vector_area_off_frame: bool,
     /// Set by [`Session::receiving`]: the files the commands run now open were downloaded from an
@@ -1381,9 +1385,10 @@ pub struct Session {
     /// the id, the query and database (label) they came from, and the result.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) sql_results: Vec<(u64, String, Option<String>, rustgis_data::source::duckdb::Output)>,
-    /// Trends the app worked out on a thread, waiting for `cube.trend {"ran"}`: the id, the
-    /// layers and how many dates (see [`cmd::cube::land`]).
-    pub(crate) trend_results: Vec<(u64, Vec<rustgis_data::raster::Raster>, usize)>,
+    /// Trends and summaries the app worked out off the frame, waiting for `cube.trend {"ran"}` or
+    /// `cube.reduce {"ran"}`: the id, the command, the layers and how many dates (see
+    /// [`cmd::cube::land_for`]).
+    pub(crate) trend_results: Vec<(u64, &'static str, cmd::cube::Kept)>,
     /// Rasters the app made on a thread for an Analysis workflow, waiting for its command with
     /// `{"ran"}` (see [`cmd::workflows::raster_land`]).
     pub(crate) raster_results: Vec<(u64, cmd::workflows::Made)>,
@@ -1882,6 +1887,7 @@ impl Session {
             request_only: false,
             shared_steps: StepTally::default(),
             leave_downloads: false,
+            cubes_with_callbacks: cfg!(target_arch = "wasm32"),
             vector_area_off_frame: false,
             received: None,
             saved_secrets_opted_in: false,
@@ -2087,6 +2093,14 @@ impl Session {
             .flat_map(|m| &m.tiles)
             .filter(|t| t.kind == rustgis_map::TileKind::MbTiles)
             .filter_map(|t| t.archive_file())
+    }
+
+    /// Tests in other crates: `cube.reduce` and `cube.trend` on a STAC collection, left to the app,
+    /// run with callbacks as in the browser (#3883). Only in a test build.
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
+    #[doc(hidden)]
+    pub fn set_cubes_with_callbacks(&mut self, on: bool) {
+        self.cubes_with_callbacks = on;
     }
 
     /// Runs a command as [`Session::run`] does, except that the downloads `layer.addUrl` would
@@ -2971,7 +2985,7 @@ impl Session {
         self.quiet_failure = false;
         // Requests a failed command left for the front end go with its other changes.
         let requests = self.url_request_checkpoint();
-        let retry_state = (self.plugin_retries.clone(), self.url_waits.clone());
+        let mut retry_state = (self.plugin_retries.clone(), self.url_waits.clone());
         let file_outputs: Vec<_> = self.file_outputs.iter().map(|file| file.id).collect();
         let said = self.notices_given;
         // The reliefs waiting to land, and those said as they landed: its own account, added to
@@ -3155,8 +3169,18 @@ impl Session {
         if res.is_err() {
             self.restore_url_request_checkpoint(requests);
             // The summaries it started stop: those before it are kept, and nothing waits for the others.
-            self.url_waits.stop_summaries_beside(&retry_state.1);
+            let stopped = self.url_waits.stop_summaries_beside(&mut retry_state.1);
             (self.plugin_retries, self.url_waits) = retry_state;
+            // Those asked for directly answered pending: their status rows go, and this says why.
+            match stopped {
+                0 => {}
+                1 => self
+                    .notify("1 data cube summary asked for by the command was stopped as the command failed, so it adds no layers", true),
+                n => self.notify(
+                    format!("{n} data cube summaries asked for by the command were stopped as the command failed, so they add no layers"),
+                    true,
+                ),
+            }
             // Keep only still-present old identities: drained bytes and terminal refusals stay consumed.
             let (kept, mut dropped): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut self.file_outputs).into_iter().partition(|file| file_outputs.contains(&file.id));
@@ -4692,6 +4716,12 @@ impl Session {
     /// front end compares it to tell whether the project changed since it last looked.
     pub fn state(&self) -> u64 {
         self.state
+    }
+
+    /// The state last saved ([`Self::state`]), if the project was saved and not marked unsaved
+    /// since: a save changes it even where undo then returns to the state it had before.
+    pub fn saved_state(&self) -> Option<u64> {
+        self.saved
     }
 
     /// The project as it is now is saved: written to its file. A browser download doesn't

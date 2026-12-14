@@ -400,6 +400,12 @@ instead of drawing the layer's first rows and saving it again without (#3409). S
 one, require it too; `null` needs nothing. A saved `layout.import` whose `text` has such a table
 requires it as well.
 
+Projects with a layout table that lists only what its map frame shows (`in_frame_only`) require
+`layout-table-in-frame`, so an older reader refuses them instead of listing every row and saving it
+again without (#3409). Saved `layout.addElement` commands with `inFrameOnly` on, and
+`layout.update` commands that give it, require it too, as does a saved `layout.import` whose `text`
+has such a table.
+
 Projects with a layout colorbar whose labels aren't 8 points (`text_size`) or have their decimals
 chosen (`decimals`) require `layout-colorbar-labels`, so an older reader refuses them instead of
 drawing the default labels and saving the colorbar again without (#3437). In a hand-edited file, a
@@ -656,6 +662,14 @@ outlines without their numbers and saving the frame again without the setting (#
 nothing. A saved `layout.import` or `report.existingTemplate` carrying such a frame requires it as
 well, as does a saved `project.openText` whose project has one, and a layout file (`.rgislayout`)
 with one lists it in its header.
+
+Projects with a map frame that leaves out its map's graticule (`hide_graticule` on a map frame
+element) require `layout-map-graticule`, so an older reader refuses them instead of drawing the
+graticule and saving the frame again without the setting (#3261). Saved `layout.addFrame`,
+`layout.update` and `layout.publication` commands whose `mapGraticule` is `false` require it too;
+`true` and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
+frame requires it as well, as does a saved `project.openText` whose project has one, and a layout
+file (`.rgislayout`) with one lists it in its header.
 
 Projects with a map frame whose extent indicator is filled (`extent_fill` on a map frame element, or
 `fill` on one of its `more_extents`) require `layout-extent-fill`, so an older reader refuses them

@@ -746,7 +746,7 @@ fn note_capped_marks(name: Option<&str>, n: u32) {
     note(
         key,
         format!(
-            "{name}: {n} line(s) have more marks than are drawn, as a stroke draws at most {},{:03} marks on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all",
+            "{name}: {n} line(s) have more marks or arrows than are drawn, as a stroke draws at most {},{:03} of them on a line (fewer arrows along huge curves), those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all",
             max / 1000,
             max % 1000
         ),
@@ -814,19 +814,40 @@ pub(crate) fn legend_swatch_left_out(name: &str) {
 
 /// A map frame's graticule step of `asked` degrees was too fine for the frame, which it would have
 /// taken more than `most` lines to cover, so it was drawn at `drawn` (#4068). One notice for each
-/// layout frame, named as the element drawing it, with the first step it was said for.
-pub(crate) fn grid_step_widened(asked: f64, drawn: f64, most: usize) {
+/// layout frame and way (the step, and a step `across` of its own), named as the element drawing
+/// it, with the first step it was said for.
+pub(crate) fn grid_step_widened(asked: f64, drawn: f64, most: usize, across: bool) {
     // (Whole degrees, or up to four decimals: a step is at least 0.001°.)
     let degrees = |d: f64| format!("{d:.4}").trim_end_matches('0').trim_end_matches('.').to_string();
     let frame = ELEMENT.with_borrow(Clone::clone);
     note_loss(
-        format!("\0graticule step widened {}", frame.as_deref().unwrap_or_default()),
+        format!("\0graticule step widened {across} {}", frame.as_deref().unwrap_or_default()),
         LossCode::ChangedGridStep,
         format!(
-            "{}a graticule's step of {}° is too fine for its map frame (it would take more than about {most} lines), so it was drawn at {}°; a larger step, or a smaller frame, keeps the step asked",
+            "{}a graticule's step {}of {}° is too fine for its map frame (it would take more than about {most} lines), so it was drawn at {}°; a larger step, or a smaller frame, keeps the step asked",
             frame.map_or_else(String::new, |f| format!("{f}: ")),
+            if across { "across " } else { "" },
             degrees(asked),
             degrees(drawn)
+        ),
+    );
+}
+
+/// A measured grid's step (`asked`, in its system's units, metres for UTM and MGRS) was drawn at
+/// `drawn`, being too fine for its frame: more than `most` lines. One notice for each frame and way
+/// (the step `across`, its Y step, has its own), named as the element drawing it.
+pub(crate) fn measured_step_widened(asked: f64, drawn: f64, most: usize, across: bool) {
+    let units = |d: f64| format!("{d:.3}").trim_end_matches('0').trim_end_matches('.').to_string();
+    let frame = ELEMENT.with_borrow(Clone::clone);
+    note_loss(
+        format!("\0measured step{} widened {}", if across { " across" } else { "" }, frame.as_deref().unwrap_or_default()),
+        LossCode::ChangedGridStep,
+        format!(
+            "{}a measured grid's step{} of {} is too fine for its map frame (at that step, the frame's longer side would take more than {most} lines), so it was drawn at {}; a larger step, or a smaller frame, keeps the step asked",
+            frame.map_or_else(String::new, |f| format!("{f}: ")),
+            if across { " across" } else { "" },
+            units(asked),
+            units(drawn)
         ),
     );
 }

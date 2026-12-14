@@ -14,9 +14,9 @@
 //! Compressed tables, tables with standalone raster fields and the newer sparse row layouts aren't
 //! read: they give [`DataError::Unsupported`], and the caller can read them through GDAL's vector
 //! driver instead. Raster datasets (a catalog entry accompanied by its internal `fras_ras_`,
-//! `fras_aux_`, `fras_blk_` and `fras_bnd_` storage tables) aren't read either — this reader
-//! doesn't decode raster pixel blocks and GDAL's vector route can't read them — so their `fras_*`
-//! storage tables are left out and their dataset names are returned in [`Read::rasters`].
+//! `fras_aux_`, `fras_blk_` and `fras_bnd_` storage tables) aren't decoded natively — GDAL's raster
+//! route reads them when GDAL 3.7+ is installed — so their `fras_*` storage tables are left out
+//! and their dataset names are returned in [`Read::rasters`].
 //!
 //! Files are hostile input: every count and offset is checked, rows that can't be read are skipped
 //! and counted.
@@ -48,12 +48,29 @@ pub fn is_geodatabase(dir: &Path) -> bool {
 
 /// What a geodatabase gave: its layers, the tables that couldn't be read (by name, with why)
 /// which GDAL may read instead, and its raster datasets (by name, in catalog order), which
-/// RustGIS doesn't read.
+/// the caller can read through GDAL's raster route.
 #[derive(Debug, Default)]
 pub struct Read {
     pub layers: Vec<(Dataset, ReadReport)>,
     pub unread: Vec<(String, String)>,
     pub rasters: Vec<String>,
+}
+
+/// One dataset in a File Geodatabase's catalog: its name and whether it is a raster dataset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerEntry {
+    pub name: String,
+    pub raster: bool,
+}
+
+/// A raster dataset in a File Geodatabase: its catalog name, the table file names
+/// (`aXXXXXXXX.gdbtable` and `aXXXXXXXX.gdbtablx`, sorted) belonging to it (its own table and
+/// its `fras_*` storage tables), and the other raster datasets in the catalog (in catalog order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RasterFiles {
+    pub name: String,
+    pub files: Vec<String>,
+    pub others: Vec<String>,
 }
 
 /// Reads the feature classes and tables of a geodatabase folder; `layer` picks one by name
@@ -67,15 +84,74 @@ pub fn read_dir(dir: &Path, layer: Option<&str>) -> Result<Read> {
     Ok(out)
 }
 
-/// The names of a geodatabase folder's feature classes, tables and raster datasets, from its
-/// catalog alone (leaving out `GDB_…` bookkeeping and raster datasets' internal `fras_…` storage
-/// tables).
-pub fn layers(dir: &Path) -> Result<Vec<String>> {
+/// Reads a geodatabase folder's system catalog (`a00000001.gdbtable` and `.gdbtablx`).
+fn read_catalog(dir: &Path) -> Result<Vec<(u64, String, Option<f64>, usize)>> {
     let name = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("geodatabase");
     let read = |file: &str| -> Result<Vec<u8>> {
         read_file(dir, file)?.ok_or_else(|| DataError::Format(format!("{name}: not a File Geodatabase (no {file})")))
     };
-    Ok(own_tables(catalog(name, &read("a00000001.gdbtable")?, &read("a00000001.gdbtablx")?)?).into_iter().map(|t| t.name).collect())
+    catalog(name, &read("a00000001.gdbtable")?, &read("a00000001.gdbtablx")?)
+}
+
+/// The feature classes, tables and raster datasets of a geodatabase folder, from its catalog alone
+/// (leaving out `GDB_…` bookkeeping and raster datasets' internal `fras_…` storage tables).
+pub fn list(dir: &Path) -> Result<Vec<LayerEntry>> {
+    Ok(own_tables(read_catalog(dir)?).into_iter().map(|t| LayerEntry { name: t.name, raster: t.raster }).collect())
+}
+
+/// The names of a geodatabase folder's feature classes, tables and raster datasets, from its
+/// catalog alone (leaving out `GDB_…` bookkeeping and raster datasets' internal `fras_…` storage
+/// tables).
+pub fn layers(dir: &Path) -> Result<Vec<String>> {
+    Ok(list(dir)?.into_iter().map(|e| e.name).collect())
+}
+
+/// Resolves a raster dataset in a geodatabase folder (`layer` by name, ignoring case, or by one of
+/// its `fras_*` storage tables; the first raster when `None`) and returns its catalog name and the
+/// sorted `aXXXXXXXX.gdbtable` / `aXXXXXXXX.gdbtablx` file names belonging to that raster.
+pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
+    let listed = read_catalog(dir)?;
+    let tables = own_tables(listed.clone());
+    let rasters: Vec<&OwnTable> = tables.iter().filter(|t| t.raster).collect();
+    let chosen = match layer {
+        Some(l) => rasters
+            .iter()
+            .find(|r| r.name == l)
+            .or_else(|| {
+                rasters
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(l) || raster_companion_suffix(l).is_some_and(|s| s.eq_ignore_ascii_case(&r.name)))
+            })
+            .copied()
+            .ok_or_else(|| {
+                if rasters.is_empty() {
+                    DataError::Format(format!("no raster dataset '{l}'"))
+                } else {
+                    let names: Vec<&str> = rasters.iter().map(|r| r.name.as_str()).collect();
+                    DataError::Format(format!("no raster dataset '{l}' (it has: {})", names.join(", ")))
+                }
+            })?,
+        None => rasters.first().copied().ok_or_else(|| DataError::Format("no raster datasets in this File Geodatabase".into()))?,
+    };
+    let others: Vec<String> = rasters.iter().filter(|r| r.row != chosen.row).map(|r| r.name.clone()).collect();
+    let mut rows: Vec<u64> = listed
+        .into_iter()
+        .filter(|(_, n, format, _)| {
+            !n.starts_with("GDB_")
+                && matches!(format, None | Some(0.0) | Some(1.0))
+                && (n.eq_ignore_ascii_case(&chosen.name)
+                    || raster_companion_suffix(n).is_some_and(|s| s.eq_ignore_ascii_case(&chosen.name)))
+        })
+        .map(|(row, _, _, _)| row)
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let mut files = Vec::with_capacity(rows.len() * 2);
+    for row in rows {
+        files.push(format!("a{row:08x}.gdbtable"));
+        files.push(format!("a{row:08x}.gdbtablx"));
+    }
+    Ok(RasterFiles { name: chosen.name.clone(), files, others })
 }
 
 /// One file of a geodatabase folder, `None` when it isn't there; one past [`MAX_TABLE_BYTES`] is
@@ -293,6 +369,29 @@ struct Item {
     measures: Option<Vec<String>>,
 }
 
+/// The local name of an XML definition's root element, past its prolog and any comments before
+/// it: `DEFeatureClassInfo` for `<typens:DEFeatureClassInfo …>`. Empty when there is none.
+fn root_name(def: &str) -> &str {
+    let mut rest = def.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    loop {
+        let close = if rest.starts_with("<?") {
+            "?>"
+        } else if rest.starts_with("<!--") {
+            "-->"
+        } else if rest.starts_with("<!") {
+            ">"
+        } else {
+            break;
+        };
+        let skipped = rest.find(close).map(|end| end + close.len());
+        let Some(after) = skipped.and_then(|at| rest.get(at..)) else { return "" };
+        rest = after.trim_start();
+    }
+    let Some(tag) = rest.strip_prefix('<') else { return "" };
+    let name = tag.split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or("");
+    name.rsplit(':').next().unwrap_or(name)
+}
+
 /// Each item `GDB_Items` defines.
 fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
     let (Ok(table), Ok(rows)) = (Table::parse(t), row_offsets(x)) else { return Vec::new() };
@@ -310,8 +409,7 @@ fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
             let code = |tag: &str| text(def, tag)?.parse::<u32>().ok();
             // `<AreaFieldName></AreaFieldName>`, `<AreaFieldName/>` or no tag: a class with no such field.
             // ArcGIS writes the root `<DEFeatureClassInfo …>`, GDAL `<typens:DEFeatureClassInfo …>`.
-            let measures = def
-                .contains("DEFeatureClassInfo")
+            let measures = (root_name(def) == "DEFeatureClassInfo")
                 .then(|| ["AreaFieldName", "LengthFieldName"].iter().filter_map(|tag| text(def, tag)).filter(|n| !n.is_empty()).collect());
             Some(Item { name, wkid: code("LatestWKID").or_else(|| code("WKID")), measures })
         })
@@ -451,11 +549,7 @@ pub(crate) fn arcgis_codes(reference: &serde_json::Value) -> impl Iterator<Item 
     [code("latestWkid"), code("wkid")].into_iter().flatten()
 }
 
-/// One table as a dataset: `None` for a table with no rows and no fields worth showing. `wkid` is
-/// its coordinate system's code, when the item definitions give one; `measures` the fields its
-/// definition names for its shapes' areas and lengths (none when it names none), or `None` when
-/// the table has no feature class definition.
-/// Reads a table and its row index, keeping typed attributes and reporting invalid or rounded dates.
+/// Test helper: [`read_table_sharing`] without the notes it shares, for a table read on its own.
 #[cfg(test)]
 fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>, measures: Option<&[String]>) -> Result<Option<(Dataset, ReadReport)>> {
     Ok(read_table_sharing(name, t, x, wkid, measures)?.map(|(ds, report, _)| (ds, report)))
@@ -464,7 +558,9 @@ fn read_table(name: &str, t: &[u8], x: &[u8], wkid: Option<u32>, measures: Optio
 /// One table as a dataset, as [`read`] reads each (`None` for a table with no rows and no fields
 /// worth showing), and the notes of its report it may share with other tables: what reading its
 /// coordinate system says, and how multipatches are drawn. Every other note is the table's own,
-/// said by its name.
+/// said by its name. `wkid` is its coordinate system's code, when the item definitions give one;
+/// `measures` the fields its definition names for its shapes' areas and lengths (none when it
+/// names none), or `None` when the table has no feature class definition.
 fn read_table_sharing(
     name: &str,
     t: &[u8],
@@ -606,6 +702,8 @@ fn read_table_sharing(
     let (mut curves, mut wall_hulls, mut unmerged, mut unprojected, mut beyond) = (0usize, 0usize, 0usize, 0usize, 0usize);
     // Features with a place in longitude/latitude.
     let mut placed = 0usize;
+    // The layer's box in longitude/latitude, from the same pass, and the datum grids it began with.
+    let (mut all_lonlat, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
     // Multipatches with points but no footprint: too few, all on one line, or not finite numbers.
     let mut no_footprint = 0usize;
     // Shapes decoded, a multipatch's too (its M values go even when it has no footprint).
@@ -669,12 +767,13 @@ fn read_table_sharing(
         // Kept as the file holds it, in its own system; counted when it has no place in
         // longitude/latitude.
         if let (Some(g), Some(t)) = (&geometry, &to_lonlat) {
-            match crate::io::places_lonlat_extent(g, t) {
-                Some(e) => {
-                    placed += 1;
-                    beyond += usize::from(e.beyond_lonlat());
-                }
-                None => unprojected += 1,
+            let (e, ok) = crate::io::places_lonlat(g, t);
+            all_lonlat = all_lonlat.union(&e);
+            if ok {
+                placed += 1;
+                beyond += usize::from(e.beyond_lonlat());
+            } else {
+                unprojected += 1;
             }
         }
         ds.push_next(geometry, attrs);
@@ -696,6 +795,7 @@ fn read_table_sharing(
         report.messages.extend(crate::io::beyond_lonlat_note("features", beyond, c).map(|n| format!("{name}: {n}")));
     }
     if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
+        ds.features.keep_lonlat_extent(c, generation, all_lonlat);
         report.messages.extend(crate::io::kept_unplaced_note("features", unprojected, placed == 0, c).map(|n| n.prefixed(name)));
     }
     if zm {
@@ -987,9 +1087,11 @@ impl Table {
         let mut fields = Vec::with_capacity(count);
         let mut geometry = None;
         for _ in 0..count {
-            let field = (|| -> Option<(FieldDef, Option<GeomDef>)> {
-                let n = usize::from(c.u8()?);
-                let (name, name_unreadable) = crate::io::utf16_text(c.bytes(n * 2)?, false);
+            let Some((name, name_unreadable)) = c.u8().and_then(|n| c.bytes(usize::from(n) * 2)).map(|b| crate::io::utf16_text(b, false))
+            else {
+                return Err(DataError::Unsupported("a field this reader doesn't know (a raster field?)".into()));
+            };
+            let field = (|| -> Option<(String, usize, Kind, bool, Option<GeomDef>)> {
                 let n = usize::from(c.u8()?);
                 let (alias, alias_unreadable) = crate::io::utf16_text(c.bytes(n * 2)?, false);
                 let code = c.u8()?;
@@ -999,10 +1101,9 @@ impl Table {
                     Kind::Text => {
                         c.skip(4)?;
                         let flag = c.u8()?;
+                        // Default bytes follow whenever length > 0, even without the editable bit (0x04).
                         let default = usize::try_from(c.varuint()?).ok()?;
-                        if flag & 4 != 0 {
-                            c.skip(default)?;
-                        }
+                        c.skip(default)?;
                         flag
                     }
                     Kind::ObjectId => {
@@ -1050,24 +1151,27 @@ impl Table {
                     _ => {
                         c.skip(1)?;
                         let flag = c.u8()?;
+                        // Default bytes follow whenever length > 0, even without the editable bit (0x04).
                         let default = usize::from(c.u8()?);
-                        if flag & 4 != 0 {
-                            c.skip(default)?;
-                        }
+                        c.skip(default)?;
                         flag
                     }
                 };
                 let nullable = kind != Kind::ObjectId && flag & 1 != 0;
-                let def = FieldDef { name, alias, kind, null_bit: nullable.then_some(0), name_unreadable, alias_unreadable };
-                Some((def, geom))
+                Some((alias, alias_unreadable, kind, nullable, geom))
             })();
-            let Some((f, g)) = field else {
-                return Err(DataError::Unsupported("a field this reader doesn't know (a raster field?)".into()));
+            let Some((alias, alias_unreadable, kind, nullable, g)) = field else {
+                let why = if name.is_empty() {
+                    "a field this reader doesn't know (a raster field?)".into()
+                } else {
+                    format!("a field this reader doesn't know ('{}'; a raster field?)", crate::loss::shown(&name))
+                };
+                return Err(DataError::Unsupported(why));
             };
             if g.is_some() && geometry.is_none() {
                 geometry = g;
             }
-            fields.push(f);
+            fields.push(FieldDef { name, alias, kind, null_bit: nullable.then_some(0), name_unreadable, alias_unreadable });
         }
         // The null flags have a bit for each field that can be null, in order.
         let mut nullable = 0usize;
@@ -1525,4 +1629,4 @@ fn footprint(parts: &[Vec<P3>], kinds: &[u64], budget: &mut usize) -> (Option<Ge
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -50,6 +50,10 @@ pub enum ElementKind {
         /// Left out when not, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extent_numbers: bool,
+        /// Whether the frame leaves out its map's own graticule (#3261), the map view keeping it.
+        /// Left out when not, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hide_graticule: bool,
         /// The outline drawn round the frame, along its shape: its colour and width (points), 0
         /// for none (#2557). Dark grey and 0.8 unless set, and left out then, so layouts saved
         /// before keep their bytes.
@@ -410,6 +414,10 @@ pub enum ElementKind {
         /// Only the layer's selected features: with none selected, no rows.
         #[serde(default, skip_serializing_if = "is_false")]
         selected_only: bool,
+        /// Only the features the frame shows: those inside it that its filters draw, whether or
+        /// not the layer is turned on.
+        #[serde(default, skip_serializing_if = "is_false")]
+        in_frame_only: bool,
     },
     /// A bar chart of a numeric field of a layer in a frame's map: one bar per feature, or one
     /// per value of a `group` field ([`ElementKind::chart_data_of`], #2487).
@@ -566,6 +574,9 @@ pub struct TableRows<'a> {
     pub descending: bool,
     /// Only the layer's selected features.
     pub selected_only: bool,
+    /// Only these rows, a flag per row: those the table's frame shows, its filters applied. None,
+    /// every row the definition query keeps.
+    pub shown: Option<&'a [bool]>,
 }
 
 /// Whether a definition query's answer `kept` ([`crate::Layer::query_rows_with`]) keeps `row`; none
@@ -594,7 +605,8 @@ pub struct TableListing<'a> {
 /// query that doesn't read keeps every row, as the map draws it; `layer.definitionQuery` refuses to
 /// set one.
 pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>, env: &rustgis_data::query::Env) -> TableListing<'a> {
-    let kept = layer.query_rows_with(&layer.dataset, env);
+    // The frame's rows have passed the definition query already.
+    let kept = look.shown.map(<[bool]>::to_vec).or_else(|| layer.query_rows_with(&layer.dataset, env));
     let selected = look.selected_only.then(|| {
         let listed = |r: &usize| *r < layer.dataset.features.len() && is_kept(kept.as_deref(), *r);
         let mut rows: Vec<usize> = layer.selection.iter().copied().filter(listed).collect();
@@ -1104,6 +1116,11 @@ impl ElementKind {
         matches!(self, ElementKind::MapFrame { more_extents, .. } if !more_extents.is_empty())
     }
 
+    /// Whether a map frame leaves out its map's own graticule (#3261).
+    pub fn hides_graticule(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { hide_graticule: true, .. })
+    }
+
     /// Whether it is a map frame that numbers its extent indicators (#3394).
     pub fn numbers_extents(&self) -> bool {
         matches!(self, ElementKind::MapFrame { extent_numbers: true, .. })
@@ -1240,6 +1257,12 @@ impl ElementKind {
     pub fn table_uses_rows(&self) -> bool {
         matches!(self, ElementKind::Table { sort, descending, selected_only, .. }
             if sort.is_some() || *descending || *selected_only)
+    }
+
+    /// Whether this is a table listing only what its frame shows (#3409): an older reader would
+    /// list every row and save it again without.
+    pub fn table_uses_in_frame(&self) -> bool {
+        matches!(self, ElementKind::Table { in_frame_only: true, .. })
     }
 
     /// Whether this is a colorbar with its labels sized or their decimals chosen (#3437): an

@@ -144,11 +144,12 @@ pub(crate) fn running(app: &RustGisApp) -> Option<String> {
     Some(i18n::fmt("Running {command}…", &[("command", &title(app, id))]))
 }
 
-/// A plugin command as the user knows it: `BrasilData: Solos`.
+/// A plugin command as the user knows it: `BrasilData: Solos`; another command by its label.
 pub(crate) fn title(app: &RustGisApp, id: &str) -> String {
     let plugin = rustgis_engine::plugins::split_id(id).and_then(|(plugin, item)| Some((rustgis_engine::plugins::get(plugin)?, item)));
     plugin.map_or_else(
-        || id.to_string(),
+        // A command of the app's own (a data cube summary asked for directly, #3883): its label.
+        || app.session.registry.get(id).map_or_else(|| id.to_string(), |c| tl_raw!(c.label).to_string()),
         |(p, item)| {
             let m = &p.manifest;
             let label = m.commands.iter().find(|c| c.id == item).map_or(item, |c| m.translate(app.lang().code(), &c.label));
@@ -276,19 +277,16 @@ mod tests {
         plugins::unload("ui-queued-url");
     }
 
-    /// A queued plugin command's parameters lose the display marks, as any command's do.
+    /// A queued plugin command's parameters are put back in logical order, as any command's are.
     #[test]
-    fn a_queued_command_keeps_no_display_mark() {
+    fn a_queued_command_keeps_logical_order() {
         let mut h = launch("ui-pinned-marks");
         // No Persian font is needed to read the layer's name.
         h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
         let shown = crate::i18n::display("رود Streams");
         h.state_mut().run_by_user("plugin:ui-pinned-marks/f", rename("Rivers", &shown)).unwrap();
         h.run();
-        // Kept as painted, without the marks: storing names in logical order is #3329.
-        let kept = shown.replace(rustgis_engine::data::display_marks::MARKS, "");
-        assert_ne!(kept, shown);
-        assert!(h.state().session.map().layer_by_name(&kept).is_some());
+        assert!(h.state().session.map().layer_by_name("رود Streams").is_some());
         plugins::unload("ui-pinned-marks");
     }
 

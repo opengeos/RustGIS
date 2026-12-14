@@ -35,6 +35,10 @@ fn utf16_bytes(s: &str) -> Vec<u8> {
 enum F {
     Oid,
     Text(&'static str),
+    /// A text field with explicit flags and default bytes.
+    TextDefault(&'static str, u8, &'static [u8]),
+    /// A 16-bit integer field with explicit flags and default bytes.
+    Short(&'static str, u8, &'static [u8]),
     Int(&'static str),
     /// A 64-bit floating point field.
     Double(&'static str),
@@ -56,6 +60,7 @@ enum F {
 /// One row's stored values (the object ID stores nothing): `None` is null.
 enum V {
     Text(Option<&'static str>),
+    Short(Option<i16>),
     Int(Option<i32>),
     Double(Option<f64>),
     Single(Option<f32>),
@@ -114,6 +119,19 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                 f.extend(255i32.to_le_bytes());
                 f.extend([5, 0]);
             }
+            F::TextDefault(n, flag, default) => {
+                name(&mut f, n);
+                f.push(4);
+                f.extend(255i32.to_le_bytes());
+                f.push(*flag);
+                f.extend(varuint(default.len() as u64));
+                f.extend(*default);
+            }
+            F::Short(n, flag, default) => {
+                name(&mut f, n);
+                f.extend([0, 2, *flag, default.len() as u8]);
+                f.extend(*default);
+            }
             F::Int(n) => {
                 name(&mut f, n);
                 f.extend([1, 4, 5, 0]);
@@ -142,9 +160,14 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
             }
         }
     }
-    // Every field but the object ID can be null here (the shape's flag 7 says so), so each has a
-    // bit in the null flags.
-    let nullable = fields.iter().filter(|f| !matches!(f, F::Oid)).count();
+    // Every field but the object ID can be null here (unless explicit flags clear bit 0), so each
+    // nullable field has a bit in the null flags.
+    let nullable_field = |f: &F| match f {
+        F::Oid => false,
+        F::TextDefault(_, flag, _) | F::Short(_, flag, _) => flag & 1 != 0,
+        _ => true,
+    };
+    let nullable = fields.iter().filter(|f| nullable_field(f)).count();
     let mut t = vec![0u8; 40];
     t.extend((f.len() as i32).to_le_bytes());
     t.extend(&f);
@@ -152,10 +175,12 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
     for row in rows {
         let mut nulls = vec![0u8; nullable.div_ceil(8)];
         let mut body = Vec::new();
-        for (bit, v) in row.iter().enumerate() {
+        let mut bit = 0usize;
+        for (field, v) in fields.iter().filter(|f| !matches!(f, F::Oid)).zip(row.iter()) {
+            let is_nullable = nullable_field(field);
             match v {
-                V::Text(None) | V::Int(None) | V::Double(None) | V::Single(None) | V::Date(None) => {
-                    if let Some(b) = nulls.get_mut(bit / 8) {
+                V::Text(None) | V::Short(None) | V::Int(None) | V::Double(None) | V::Single(None) | V::Date(None) => {
+                    if is_nullable && let Some(b) = nulls.get_mut(bit / 8) {
                         *b |= 1 << (bit % 8);
                     }
                 }
@@ -163,6 +188,7 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                     body.extend(varuint(s.len() as u64));
                     body.extend(s.as_bytes());
                 }
+                V::Short(Some(i)) => body.extend(i.to_le_bytes()),
                 V::Int(Some(i)) => body.extend(i.to_le_bytes()),
                 V::Double(Some(d)) => body.extend(d.to_le_bytes()),
                 V::Single(Some(d)) => body.extend(d.to_le_bytes()),
@@ -176,6 +202,9 @@ fn table(layer_flags: u32, fields: &[F], rows: &[Vec<V>]) -> (Vec<u8>, Vec<u8>) 
                     body.extend(varuint(b.len() as u64));
                     body.extend(b);
                 }
+            }
+            if is_nullable {
+                bit += 1;
             }
         }
         offsets.push(t.len() as u32);
@@ -265,6 +294,14 @@ fn geodatabase(tables: Vec<(&'static str, (Vec<u8>, Vec<u8>))>) -> Vec<(String, 
         files.push((format!("a{:08x}.gdbtablx", i + 2), x));
     }
     files
+}
+
+/// The files of a geodatabase holding one polygon feature class, `Parcels`, for tests elsewhere in
+/// the crate (an ArcGIS package's, #4159).
+pub(crate) fn one_layer_geodatabase() -> Vec<(String, Vec<u8>)> {
+    let fields = [F::Oid, F::Shape { z: false, wkt: LONLAT }, F::Text("name")];
+    let rows = vec![vec![V::Blob(polygon(&square(0.0, 0.0, 1.0))), V::Text(Some("a"))]];
+    geodatabase(vec![("Parcels", table(4, &fields, &rows))])
 }
 
 fn read_files(files: &[(String, Vec<u8>)]) -> Result<Vec<(Dataset, ReadReport)>> {
@@ -1402,7 +1439,8 @@ fn shape_area_and_length_are_left_out_and_said() {
     let domain = |name: &str| format!("<GPCodedValueDomain2><DomainName>{name}</DomainName></GPCodedValueDomain2>");
     let items: Vec<Vec<V>> = [
         ("zones", domain("zones")),
-        ("Roads", domain("Roads")),
+        // One whose text names a feature class definition is still a domain: only the root counts.
+        ("Roads", domain("Roads").replace("</DomainName>", "</DomainName><Description>not a DEFeatureClassInfo</Description>")),
         ("Zones", defined("Shape_Area", "Shape_Length")),
         ("Parcels", defined("Area_Geo", "")),
         ("Lakes", lakes),
@@ -1480,6 +1518,23 @@ fn shape_area_and_length_are_left_out_and_said() {
     assert_eq!(fields("Roads"), ["OBJECTID", "Shape_Area"]);
     assert_eq!(layer("Roads").0.features.iter().next().unwrap().attrs, [Value::Int(1), Value::Float(3.5)]);
     assert!(said("Roads").is_some_and(|n| n.starts_with("Roads: Shape_Length was left out")), "{:?}", said("Roads"));
+}
+
+/// A definition is a feature class's by its root element's name, past a prolog and comments, and
+/// whatever its prefix; a mention of the name below another root doesn't count.
+#[test]
+fn a_definition_is_known_by_its_root_element() {
+    for (def, root) in [
+        ("<DEFeatureClassInfo><A/></DEFeatureClassInfo>", "DEFeatureClassInfo"),
+        ("<?xml version=\"1.0\"?>\n<!-- c --><typens:DEFeatureClassInfo xmlns:typens=\"x\">", "DEFeatureClassInfo"),
+        ("<GPCodedValueDomain2><Description>DEFeatureClassInfo</Description></GPCodedValueDomain2>", "GPCodedValueDomain2"),
+        ("<DEFeatureClassInfo/>", "DEFeatureClassInfo"),
+        ("", ""),
+        ("<?xml", ""),
+        ("text", ""),
+    ] {
+        assert_eq!(super::root_name(def), root, "{def}");
+    }
 }
 
 /// A File Geodatabase raster dataset (`X` with `fras_ras_X`/`fras_bnd_X`/`fras_blk_X`) is
@@ -1560,9 +1615,125 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
     assert_eq!(r.rasters, ["int8", "dem"]);
     assert_eq!(r.unread.len(), 1, "{:?}", r.unread);
     assert_eq!(r.unread[0].0, "solo_raster_field");
-    assert!(r.unread[0].1.contains("raster field"), "{:?}", r.unread);
+    assert!(r.unread[0].1.contains("raster field") && r.unread[0].1.contains("'RASTER'"), "{:?}", r.unread);
     // Picking the feature class skips the rasters cleanly.
     let picked = read_dir(&mixed, Some("Roads")).unwrap();
     assert_eq!(picked.layers.len(), 1);
     assert!(picked.rasters.is_empty() && picked.unread.is_empty());
+
+    // `list` marks raster datasets explicitly while keeping `fras_*` storage tables hidden.
+    assert_eq!(
+        list(&mixed).unwrap(),
+        vec![
+            LayerEntry { name: "Roads".into(), raster: false },
+            LayerEntry { name: "int8".into(), raster: true },
+            LayerEntry { name: "dem".into(), raster: true },
+            LayerEntry { name: "fras_notes".into(), raster: false },
+            LayerEntry { name: "fras_ras_orphan".into(), raster: false },
+            LayerEntry { name: "solo_raster_field".into(), raster: false },
+        ]
+    );
+    // `raster_files` resolves canonical names (case-insensitively and via `fras_*` companions),
+    // returns only the raster's own table and its `fras_*` storage files (never unrelated tables),
+    // and lists the other raster datasets in catalog order.
+    assert!(raster_files(&raster_only, None).unwrap().others.is_empty());
+    let int8_files = raster_files(&mixed, Some("INT8")).unwrap();
+    assert_eq!(int8_files.name, "int8");
+    assert_eq!(int8_files.others, vec!["dem"]);
+    // Catalog rows: 2=Roads, 3=int8, 4=FRAS_RAS_INT8, 5=Fras_Aux_int8, 6=fras_blk_Int8, 7=fras_bnd_int8.
+    assert_eq!(
+        int8_files.files,
+        vec![
+            "a00000003.gdbtable",
+            "a00000003.gdbtablx",
+            "a00000004.gdbtable",
+            "a00000004.gdbtablx",
+            "a00000005.gdbtable",
+            "a00000005.gdbtablx",
+            "a00000006.gdbtable",
+            "a00000006.gdbtablx",
+            "a00000007.gdbtable",
+            "a00000007.gdbtablx",
+        ]
+    );
+    assert_eq!(raster_files(&mixed, Some("fras_blk_int8")).unwrap(), int8_files);
+    assert_eq!(raster_files(&mixed, None).unwrap(), int8_files);
+    let dem_files = raster_files(&mixed, Some("dem")).unwrap();
+    assert_eq!(dem_files.name, "dem");
+    assert_eq!(dem_files.others, vec!["int8"]);
+    assert_eq!(dem_files.files, vec!["a00000008.gdbtable", "a00000008.gdbtablx", "a00000009.gdbtable", "a00000009.gdbtablx"]);
+    assert!(raster_files(&mixed, Some("Roads")).is_err());
+}
+
+/// A field with a default value always carries its default bytes in the header, even when the
+/// editable flag (0x04) is unset — as ArcGIS Pro writes `VALIDATIONSTATUS` (Int16, flags 0x03,
+/// 2-byte default) for attribute rules (#4502).
+#[test]
+fn non_editable_fields_with_default_values_keep_following_fields_intact() {
+    const DEFAULT_STATUS: [u8; 2] = 6i16.to_le_bytes();
+    // Both `AFTER` (length 5: previously corrupted to `\u{0500}AFTER`) and `REMARKS` (length 7:
+    // previously refused as an unknown field), for non-editable flags (0x03, 0x02) and editable
+    // flags (0x05, 0x07).
+    for (flag, status_val) in [(0x03, Some(6)), (0x02, Some(6)), (0x05, Some(6)), (0x07, Some(6)), (0x03, None)] {
+        for (last, last_val) in [("AFTER", "keep-after"), ("REMARKS", "keep-remarks")] {
+            let fields = [F::Text("NAME"), F::Short("STATUS", flag, &DEFAULT_STATUS), F::Text(last)];
+            let rows = vec![vec![V::Text(Some("alpha")), V::Short(status_val), V::Text(Some(last_val))]];
+            let (t, x) = table(0, &fields, &rows);
+            let (ds, report) = read_table("rules", &t, &x, None, None).unwrap().unwrap();
+            assert_eq!(report.skipped, 0, "flag={flag:#x} last={last}: {report:?}");
+            let names: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["NAME", "STATUS", last], "flag={flag:#x}");
+            let expected_status = status_val.map_or(Value::Null, |v| Value::Int(i64::from(v)));
+            assert_eq!(
+                ds.features[0].attrs,
+                vec![Value::Text("alpha".into()), expected_status, Value::Text(last_val.into())],
+                "flag={flag:#x} last={last}"
+            );
+        }
+    }
+
+    // Same for a Text field with a default value, with and without the editable flag (0x04).
+    for flag in [0x03, 0x02, 0x05, 0x07] {
+        for (last, last_val) in [("AFTER", "after-text"), ("REMARKS", "remarks-text")] {
+            let fields = [F::TextDefault("NAME", flag, b"default-name"), F::Text(last)];
+            let rows = vec![vec![V::Text(Some("beta")), V::Text(Some(last_val))]];
+            let (t, x) = table(0, &fields, &rows);
+            let (ds, report) = read_table("text_defaults", &t, &x, None, None).unwrap().unwrap();
+            assert_eq!(report.skipped, 0, "flag={flag:#x} last={last}: {report:?}");
+            let names: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["NAME", last], "flag={flag:#x}");
+            assert_eq!(ds.features[0].attrs, vec![Value::Text("beta".into()), Value::Text(last_val.into())], "flag={flag:#x} last={last}");
+        }
+    }
+}
+
+/// Writes a mixed File Geodatabase fixture at `dir` with `Roads` (row 2), `int8` (row 3) +
+/// its four `fras_*_int8` storage tables (rows 4–7), `dem` (row 8) + `fras_bnd_dem` (row 9),
+/// and an unrelated `fras_notes` table (row 10).
+pub(crate) fn write_mixed_raster_fixture(dir: &std::path::Path) {
+    let raster_tbl = || table(0, &[F::Oid, F::Raster("RASTER")], &[]);
+    let blob_tbl = |col: &'static str| table(0, &[F::Oid, F::Blob(col)], &[vec![V::Blob(vec![1, 2, 3])]]);
+    let int_tbl = || table(0, &[F::Oid, F::Int("band_id")], &[vec![V::Int(Some(1))]]);
+    let files = geodatabase(vec![
+        (
+            "Roads",
+            table(
+                4,
+                &[F::Oid, F::Shape { z: false, wkt: LONLAT }, F::Text("name")],
+                &[vec![V::Blob(polygon(&square(0.0, 0.0, 1.0))), V::Text(Some("Main"))]],
+            ),
+        ),
+        ("int8", raster_tbl()),
+        ("fras_ras_int8", blob_tbl("storage_def")),
+        ("fras_aux_int8", blob_tbl("object")),
+        ("fras_blk_int8", blob_tbl("block_data")),
+        ("fras_bnd_int8", int_tbl()),
+        ("dem", raster_tbl()),
+        ("fras_bnd_dem", int_tbl()),
+        ("fras_notes", table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("keep"))]])),
+    ]);
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
 }

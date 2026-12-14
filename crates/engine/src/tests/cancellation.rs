@@ -169,6 +169,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             json!({"table": "ranks", "path": out("ranks.csv"), "sort": [{"field": "score", "descending": true}], "limit": 1}),
         ),
         ("share.exportRaster", json!({"layer": dem, "path": out("dem.tif")})),
+        // Every band in one file, from a raster of several bands that isn't a colour one.
+        ("share.exportRaster", json!({"layer": "bands", "path": out("bands.tif"), "band": "all"})),
         ("share.exportMap", json!({"path": out("map.png"), "width": 64, "height": 48})),
         ("map.exportOrbit", json!({"path": out("orbit.zip"), "frames": 3, "width": 64, "height": 64, "dpi": 48})),
         ("map.exportBlock", json!({"path": out("block.glb"), "texture": 256})),
@@ -204,13 +206,23 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     field.run("layer.addData", &json!({"path": out("towns.shp"), "name": "Streamed towns", "stream": true})).unwrap();
     field.run("offline.package", &json!({"path": out("seed.rgisfield"), "name": "Crew", "extent": [9, 44, 11, 46]})).unwrap();
     field.run("offline.open", &json!({"name": "Crew"})).unwrap();
+    // The raster of several bands an every-band export writes, on a copy so the other exports
+    // don't draw it.
+    let mut bands = session(&s);
+    bands.run("layer.addDataBytes", &json!({"fileName": "bands.tif", "data": tiny_bands()})).unwrap();
     for (command, p) in &exports {
         // A block's model needs a block on the DEM, which the other exports don't draw.
         let block = *command == "map.exportBlock";
         if block {
             s.run("map.terrain", &json!({"layer": dem, "block": {}})).unwrap();
         }
-        let input = if *command == "offline.package" { &field } else { &s };
+        let input = if *command == "offline.package" {
+            &field
+        } else if p["band"] == "all" {
+            &bands
+        } else {
+            &s
+        };
         run_case(input, command, p, Kind::Export);
         if block {
             s.run("map.terrain", &json!({"off": true})).unwrap();
@@ -487,6 +499,15 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         <LayoutItem type="65641" labelText="Sheet" position="10,10,mm" size="100,10,mm"/></Layout></Layouts></qgis>"#;
     std::fs::write(out("import.qgs"), project).unwrap();
     read(&s, "project.importQgis", &json!({"path": out("import.qgs")}));
+    // A project file: read and parsed on that queue, Cancel looked at between the file's chunks
+    // and a layer's rows; the project it replaces stays until it lands.
+    {
+        let mut saved = Session::new(Project::new("Saved"));
+        saved.map_mut().layers.clear();
+        saved.run("layer.addDataText", &json!({"fileName": "place.geojson", "text": place.to_string()})).unwrap();
+        saved.project.save(std::path::Path::new(&out("open.rgis"))).unwrap();
+    }
+    read(&s, "project.open", &json!({"path": out("open.rgis")}));
 
     s.run("layer.addDataText", &json!({"fileName": "calc.csv", "text": "n,day\n1,01/02/2024\n2,02/03/2024\n"})).unwrap();
     s.run("edit.enable", &json!({"on": true})).unwrap();
@@ -923,6 +944,18 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
             assert!(&contents(&s.project) == expected, "{what}: retry after commit changed completion");
             assert!(&comparable(files()) == complete_files, "{what}: retry after commit left incomplete files");
         }
+        // An open starts the history of the project it opens: the fixture's steps are gone, once it
+        // ran or was retried after Cancel (which kept them, checked above). Undo can't take an open
+        // back, so it isn't tried.
+        if command == "project.open" {
+            assert_eq!(s.undo_depth(), 0, "{what}: the replaced project's history was kept");
+            restore(dir, &before_files);
+            fresh_bases();
+            if !control.is_cancelled() {
+                return;
+            }
+            continue;
+        }
         // Retry directly on the cancelled session before doing anything that could reset it.
         // Then exercise Undo/Redo: an added step restores the pre-command map. A publication's
         // sync record follows its external file and deliberately isn't undone (publish.rs).
@@ -934,8 +967,8 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
         assert!(s.undo(), "{what}: lost Undo");
         if added_step {
             // Table ids are never reused: undo keeps the counter, which only grows
-            // (`table_remove_takes_a_standalone_table_out_of_the_project` in tests.rs). Checked so,
-            // then set back, so only the counter is excused.
+            // (`table_remove_takes_a_standalone_table_out_of_the_project` in `tests/engine_part1`).
+            // Checked so, then set back, so only the counter is excused.
             let mut undone = contents(&s.project);
             let id = |v: &Contents| v.project["next_table_id"].as_u64();
             assert!(id(&undone) >= id(&before), "{what}: undo lowered next_table_id");
@@ -979,6 +1012,17 @@ fn tiny_raster(scene: bool) -> String {
     )
     .unwrap();
     base64::engine::general_purpose::STANDARD.encode(geotiff::write(&raster, 0).unwrap())
+}
+
+/// Three bands of 8 by 8 cells that aren't colours, as a GeoTIFF in base64: an every-band
+/// export writes them all.
+fn tiny_bands() -> String {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.04, pixel_width: 0.005, pixel_height: -0.005 };
+    let bands = (0..3).map(|b| (0..64).map(|i| (i * 3 + b * 100) as f32).collect()).collect();
+    let raster = Raster::new("bands", 8, 8, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    base64::engine::general_purpose::STANDARD.encode(geotiff::write_all(&raster).unwrap())
 }
 
 /// A public synchronous command is a transaction even when Cancel arrives after several rows.

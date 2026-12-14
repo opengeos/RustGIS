@@ -20,10 +20,13 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   expression keeps the number chosen. By command, `maxClasses` takes any number up to 1,000
   (`layer.symbology={"type": "unique", "field": "UnidMapFin", "maxClasses": 1000}`); other
   symbologies refuse it. The Symbology pane lists up to 1,000 classes, and says how many more an
-  imported style has. Past the colour scheme's own colours (Harbour has ten), a qualitative
+  imported style has. With more than 200 classes, only the rows in view are built, so Tab moves
+  through those and then on past the list: scroll to reach a class below them. Past the colour
+  scheme's own colours (Harbour has ten), a qualitative
   scheme gives the next classes its colours again, lighter or darker (by 12 % and then 24 % in
   OKLab lightness) and then with the hue turned, so a class and the one a round of colours later
-  never share a colour. A field with hundreds of values, such as a soil map's units, often reads
+  never share a colour. A grey stop, which a hue turn leaves grey, gives fifteen colours before one
+  comes back, so past fifteen rounds of the scheme two of its classes can share a colour. A field with hundreds of values, such as a soil map's units, often reads
   better grouped by an expression, such as the unit code with every digit removed (`PVAe38` and `PVAe1`
   both give `PVAe`: `replace(replace(UnidMapFin, '1', ''), '2', '')` and so on for each digit),
   with each group named with `layer.classStyle={"value": "…", "label": "…"}`. The
@@ -505,6 +508,34 @@ start, back from its end, on from its middle), `"averageAngle"` turns a mark at 
 the line over that stretch of it (smoother on a line of many short bends), `"rotate": false`
 keeps marks upright, and `"outline"` gives markers an outline as wide as the stroke.
 
+A stroke can also draw an arrow along the line, as flows, routes and annotations are drawn, as
+QGIS's arrow line draws it: **Draw** › **Arrow**. Its body runs from a **Start width** at its tail
+to an **End width** where it meets the head (with heads at both ends, its end width throughout).
+The head is **Head length** long and reaches **Head thickness** from the line on each side;
+**Heads** puts it at the line's end, its start or both, and **Drawn** draws the whole arrow or
+only its half left or right of the line's direction. With **Curved** off, an arrow runs straight
+from a part's first vertex to its last, leaving out the bends between; **Per segment** draws one
+along each segment instead, following the line.
+**Curved**, it bends along the circle through the part's first, middle and last vertex, or, per
+segment, through each two segments in turn (a last segment left alone is straight). One arrow
+per part of a closed line (its first vertex its last) isn't drawn, straight or curved, as in
+QGIS; per segment, it is. A line shorter than its heads is lengthened to hold them. The arrow
+is filled in the stroke's colour, shifted by its offset (a curved one away from its circle's
+centre, or towards it when negative), and **Outline** draws its outline as wide as the stroke.
+Lengths are in points, each from 0 to 100. By command, `"arrow"` on a stroke; what it leaves
+out takes a new QGIS arrow's (1 mm wide, a 1.5 mm head at its end, curved, per segment), and a
+key it doesn't read is said:
+
+```text
+layer.lineStrokes={"layer":"Flows","strokes":[{"color":"#1565C0","arrow":{"startWidth":2,"endWidth":6,"headLength":10,"headThickness":8,"curved":false,"perSegment":false}}]}
+layer.lineStrokes={"layer":"Ferries","strokes":[{"color":"#FFFFFF","width":0.8,"arrow":{"heads":"both","half":"left","outline":"#333333"}}]}
+```
+
+A stroke given markers and an arrow by command draws both, the arrow under the markers; on a
+point layer, which draws marks only, an arrow is kept but not drawn, and the command says so. A
+project with an arrow requires the `line-arrows` capability: an older RustGIS refuses to open it
+rather than drawing a plain line and saving it without the arrow.
+
 ### Fills
 
 A polygon layer fills with one colour by default. The **Fills** section of the Symbology pane
@@ -850,6 +881,10 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   the layer, and a command sets it too (`labels.placement={"layer": "Hospitals", "obstacleWeight":
   5}`; a fraction is rounded and a number past 0 or 10 brought to it, with a notice; `0` or `null`
   turns it off).
+- **Label Weights** (Labeling pane › Position › **All weights…**): every weight of the map in one
+  window: the **Weight** of each class of each layer with labels on, and the obstacle weight of
+  each layer that can be an obstacle, listed as in the Layers pane. A weight changed there is the
+  same setting as in that layer's Labeling pane.
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points
@@ -1079,7 +1114,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   usable. If the map changes meanwhile (its view, time slider, label settings or lock, or a layer's rows, name,
   query, visibility, transparency or scale range, hidden guide layers included), the conversion changes nothing
   and says so: convert again.
-  While labels are paused, and with more features and vertices in the map's vector layers than the
+  While labels are paused, or with more features and vertices in the map's vector layers than the
   free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
   one not moved by hand is at its feature's label point, with its class's offset and guide,
   and the conversion says so.

@@ -545,6 +545,12 @@ pub struct LineStroke {
     /// and dash don't apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markers: Option<LineMarkers>,
+    /// An arrow along the line instead of the stroke, as QGIS's arrow line draws it: filled in the
+    /// stroke's colour, outlined as wide as the stroke, shifted sideways by its offset. Cap, join
+    /// and dash don't apply. With markers too, both are drawn, the arrow under them; on a point
+    /// layer, which draws marks only, it is kept but not drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow: Option<LineArrow>,
 }
 
 /// Whether a stack of fills (a polygon's) or strokes (a line's or a point's) hides the colors a
@@ -582,6 +588,7 @@ impl Default for LineStroke {
             level: None,
             dash: None,
             markers: None,
+            arrow: None,
         }
     }
 }
@@ -803,6 +810,163 @@ impl LineMarkers {
     }
 }
 
+/// The widest an arrow is, the longest and thickest its head, in points.
+pub const MAX_ARROW_SIZE: f32 = 100.0;
+
+/// Which ends of an arrow have a head. Written to a project as its code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowHeads {
+    /// At the line's end, where it points (QGIS's single head).
+    #[default]
+    End,
+    /// At its start (QGIS's reversed head).
+    Start,
+    /// At both ends.
+    Both,
+}
+
+impl ArrowHeads {
+    pub const ALL: [ArrowHeads; 3] = [ArrowHeads::End, ArrowHeads::Start, ArrowHeads::Both];
+    pub fn code(self) -> &'static str {
+        match self {
+            ArrowHeads::End => "end",
+            ArrowHeads::Start => "start",
+            ArrowHeads::Both => "both",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrowHeads::End => "At the end",
+            ArrowHeads::Start => "At the start",
+            ArrowHeads::Both => "At both ends",
+        }
+    }
+    pub fn from_code(s: &str) -> Option<ArrowHeads> {
+        ArrowHeads::ALL.into_iter().find(|h| h.code().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// How much of an arrow is drawn: all of it, or only the half left or right of the line's
+/// direction (the order of its vertices). Written to a project as its code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowHalf {
+    #[default]
+    Whole,
+    Left,
+    Right,
+}
+
+impl ArrowHalf {
+    pub const ALL: [ArrowHalf; 3] = [ArrowHalf::Whole, ArrowHalf::Left, ArrowHalf::Right];
+    pub fn code(self) -> &'static str {
+        match self {
+            ArrowHalf::Whole => "whole",
+            ArrowHalf::Left => "left",
+            ArrowHalf::Right => "right",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrowHalf::Whole => "Whole",
+            ArrowHalf::Left => "Left half",
+            ArrowHalf::Right => "Right half",
+        }
+    }
+    pub fn from_code(s: &str) -> Option<ArrowHalf> {
+        ArrowHalf::ALL.into_iter().find(|h| h.code().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// An arrow drawn along a line (a [`LineStroke::arrow`]), as QGIS's arrow line draws it: a filled
+/// shape from a part's start to its end, or one per segment, its body narrowing or widening from
+/// `start_width` to `end_width` and its head(s) `head_length` long and reaching `head_thickness`
+/// from the line on each side. Lengths are in points.
+///
+/// Straight, an arrow runs straight from its first vertex to its last (between them, the line's
+/// shape is not followed); one per segment follows the line. Curved, it runs along the circle
+/// through its first, middle and last vertices; one per segment, along the circle through each
+/// two segments in turn (a last segment left alone is straight). Where the line is shorter than
+/// its heads, the arrow is lengthened round its middle to hold them, as QGIS does.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineArrow {
+    /// The body's width at the arrow's tail.
+    #[serde(default = "LineArrow::default_width", deserialize_with = "de_arrow_size")]
+    pub start_width: f32,
+    /// The body's width where it meets the head.
+    #[serde(default = "LineArrow::default_width", deserialize_with = "de_arrow_size")]
+    pub end_width: f32,
+    #[serde(default = "LineArrow::default_head", deserialize_with = "de_arrow_size")]
+    pub head_length: f32,
+    /// How far a head reaches from the line, on each side.
+    #[serde(default = "LineArrow::default_head", deserialize_with = "de_arrow_size")]
+    pub head_thickness: f32,
+    #[serde(default)]
+    pub heads: ArrowHeads,
+    #[serde(default)]
+    pub half: ArrowHalf,
+    /// Bent along a circle through the line's vertices, not straight.
+    #[serde(default = "LineArrow::yes")]
+    pub curved: bool,
+    /// One arrow per segment (curved, per two segments), not one per part of the line.
+    #[serde(default = "LineArrow::yes")]
+    pub per_segment: bool,
+    /// The outline's colour; `None` draws none. Its width is the stroke's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Rgba>,
+}
+
+impl Default for LineArrow {
+    /// QGIS's new arrow line, in points: 1 mm wide with a 1.5 mm head, curved, one per segment.
+    fn default() -> Self {
+        LineArrow {
+            start_width: Self::default_width(),
+            end_width: Self::default_width(),
+            head_length: Self::default_head(),
+            head_thickness: Self::default_head(),
+            heads: ArrowHeads::End,
+            half: ArrowHalf::Whole,
+            curved: true,
+            per_segment: true,
+            outline: None,
+        }
+    }
+}
+
+impl LineArrow {
+    // Points are 1/96 inch, as everywhere in a symbol.
+    fn default_width() -> f32 {
+        96.0 / 25.4
+    }
+
+    fn default_head() -> f32 {
+        1.5 * 96.0 / 25.4
+    }
+
+    fn yes() -> bool {
+        true
+    }
+}
+
+/// One of an arrow's lengths read from a file: 0 to [`MAX_ARROW_SIZE`] points, as
+/// `layer.lineStrokes` takes it, kept as it is. Any other refuses the file, so a size isn't
+/// changed unsaid and the stroke editor can send back every arrow it was given.
+fn de_arrow_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f64::deserialize(d)?;
+    if (0.0..=f64::from(MAX_ARROW_SIZE)).contains(&v) {
+        Ok(v as f32)
+    } else {
+        Err(serde::de::Error::custom(format!("an arrow's widths and head are lengths in points from 0 to {MAX_ARROW_SIZE}, not {v}")))
+    }
+}
+
+/// Whether any of `strokes` draws an arrow ([`LineStroke::arrow`]).
+pub fn strokes_have_arrows(strokes: &[LineStroke]) -> bool {
+    strokes.iter().any(|s| s.arrow.is_some())
+}
+
 impl LineStroke {
     /// The level it draws at as the `i`th stroke of its stack (see [`LineStroke::level`]).
     pub fn level_at(&self, i: usize) -> u8 {
@@ -1011,6 +1175,13 @@ pub const OTHER_VALUES: &str = "<all other values>";
 /// so saved files keep their form. An older RustGIS draws the classes the same, but its legend
 /// shows the number in full.
 pub const OPEN_BELOW: f64 = f64::MIN;
+
+/// The low end of a Graduated Colors renderer's first class: [`OPEN_BELOW`] when its first bound
+/// lies below `min`, so the class stays open ("up to") and its range never reads backwards. A
+/// project saved before such a class was kept open stored the smallest value instead.
+pub fn graduated_low(breaks: &[f64], min: f64) -> f64 {
+    if breaks.first().is_some_and(|b| *b < min) { OPEN_BELOW } else { min }
+}
 
 /// A Graduated Colors last bound for a class that takes every value past the bound before it:
 /// every number is at most it, so classing needs nothing more.
@@ -1500,7 +1671,7 @@ impl Renderer {
         } else {
             manual_bounds(breaks, |v| v.is_finite() && v < OPEN_ABOVE, Some(hi))?
         };
-        let min = if breaks.first().is_some_and(|b| *b < lo) { OPEN_BELOW } else { lo };
+        let min = graduated_low(&breaks, lo);
         Ok(Self::graduated_on(ds, fi, ClassMethod::Manual, ramp, base, breaks, min))
     }
 
@@ -1570,7 +1741,7 @@ impl Renderer {
         let min = vals.first().copied().unwrap_or(0.0);
         // A first bound below the smallest value leaves the first class empty: it stays open
         // ("up to"), so its range never reads backwards (as `graduated_manual_within`).
-        let min = if breaks.first().is_some_and(|b| *b < min) { OPEN_BELOW } else { min };
+        let min = graduated_low(&breaks, min);
         Ok(Self::graduated_on(ds, fi, method, ramp, base, breaks, min))
     }
 
@@ -2016,12 +2187,19 @@ impl Renderer {
     /// Whether Unique Values' fallback draws something on `ds`; false for the other renderers.
     /// One that draws nothing has nothing to stand for in a legend: its own symbol as
     /// `Symbol::draws` has it (as a web style does), else its stacked strokes (on lines and
-    /// points) or stacked fills (on areas); a point of size 0 draws none of them.
+    /// points, a line's arrows too) or stacked fills (on areas); a point of size 0 draws none of
+    /// them.
     fn fallback_draws(&self, ds: &Dataset) -> bool {
         let Renderer::Unique { other, other_strokes, other_fills, .. } = self else { return false };
         let polygon = ds.geometry_type == GeometryType::Polygon;
+        let lines = ds.geometry_type == GeometryType::Polyline;
         let strokes = !polygon
-            && other_strokes.iter().any(|s| s.color.unwrap_or(other.stroke).a() > 0 && s.width.unwrap_or(other.stroke_width) > 0.0);
+            && other_strokes.iter().any(|s| {
+                let (c, w) = (s.color.unwrap_or(other.stroke), s.width.unwrap_or(other.stroke_width));
+                // An arrow (drawn on lines) shows by its fill, of no width too, or its outline.
+                let arrow = lines && s.arrow.is_some_and(|a| c.a() > 0 || a.outline.is_some_and(|o| o.a() > 0 && w > 0.0));
+                arrow || (c.a() > 0 && w > 0.0)
+            });
         let fills = polygon && other_fills.iter().any(|f| f.draws(other.fill));
         let sized = ds.geometry_type != GeometryType::Point || other.size > 0.0;
         other.draws(ds.geometry_type) || (sized && (strokes || fills))
@@ -2211,7 +2389,7 @@ impl Renderer {
                 v
             }
             Renderer::Graduated { breaks, symbols, min, class_labels, class_strokes, class_fills, .. } => {
-                let mut lo = *min;
+                let mut lo = graduated_low(breaks, *min);
                 breaks
                     .iter()
                     .zip(symbols)
@@ -2392,7 +2570,7 @@ impl Renderer {
             }
             (Renderer::Graduated { symbols, class_labels, breaks, min, .. }, ClassRef::Index(i)) => {
                 // The range the class shows when it has no label of its own.
-                let lo = if *i == 0 { Some(*min) } else { breaks.get(*i - 1).copied() };
+                let lo = if *i == 0 { Some(graduated_low(breaks, *min)) } else { breaks.get(*i - 1).copied() };
                 let range = lo.zip(breaks.get(*i).copied()).map(|(lo, hi)| range_label(lo, hi));
                 let n = symbols.len();
                 let s = symbols.get_mut(*i).ok_or_else(|| format!("no class {i}: this renderer has {n} (0 to {})", n.saturating_sub(1)))?;
@@ -2657,7 +2835,7 @@ impl Renderer {
                 // A Graduated Colors edit belongs to a range: it stays only while the ranges do.
                 // A project saved before a first bound below the smallest value kept that class open
                 // stored the smallest value: the same class as the open one.
-                let om = if ob.first().is_some_and(|b| b < om) { OPEN_BELOW } else { *om };
+                let om = graduated_low(ob, *om);
                 if breaks != ob || *min != om {
                     return;
                 }
@@ -2753,6 +2931,15 @@ impl Renderer {
             Renderer::Single(_) | Renderer::Proportional { .. } => false,
             Renderer::Unique { class_fills, other_fills, .. } => class_fills.values().chain([other_fills]).any(|fl| f(fl)),
             Renderer::Graduated { class_fills, .. } => class_fills.values().any(|fl| f(fl)),
+        }
+    }
+
+    /// Whether any class's own stacked strokes are ones `f` holds true for.
+    pub fn any_class_strokes(&self, f: impl Fn(&[LineStroke]) -> bool) -> bool {
+        match self {
+            Renderer::Single(_) | Renderer::Proportional { .. } => false,
+            Renderer::Unique { class_strokes, other_strokes, .. } => class_strokes.values().chain([other_strokes]).any(|s| f(s)),
+            Renderer::Graduated { class_strokes, .. } => class_strokes.values().any(|s| f(s)),
         }
     }
 
@@ -4267,9 +4454,23 @@ impl Labeling {
 
     /// Points every class on a field `ds` doesn't have at the Default class's field, or the first
     /// name-like one when Default's is gone too (a field deleted, a style from another layer, a
-    /// service's fields changed). The class is kept, with its clause and text symbol.
-    pub fn repoint_missing_fields(&mut self, ds: &Dataset) {
+    /// service's fields changed). The class is kept, with its clause and text symbol. Returns each
+    /// class moved whose text came from its field (an expression's text doesn't change) as its
+    /// name, the field it was on and the field it is on now, for the caller to say (#4382).
+    pub fn repoint_missing_fields(&mut self, ds: &Dataset) -> Vec<(String, String, String)> {
+        let was: Vec<(usize, String)> = self
+            .classes
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| ds.field_index(&c.field).is_none() && !labels_by_text(c, ds))
+            .map(|(i, c)| (i, c.field.clone()))
+            .collect();
         self.repoint_fields(ds, |_| false);
+        was.into_iter()
+            .filter_map(|(i, named)| self.classes.get(i).map(|c| (c.name.clone(), named, c.field.clone())))
+            // A class on no field (one a layer without fields had) that stays on none moved nowhere.
+            .filter(|(_, named, now)| named != now)
+            .collect()
     }
 
     /// As [`Labeling::repoint_missing_fields`], and also every class on a field name `gone` says
@@ -4285,7 +4486,7 @@ impl Labeling {
         };
         // (A class whose text is an expression that still reads keeps its own, which it doesn't
         // label from, unless it was deleted.)
-        let by_text = |c: &LabelClass| c.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, ds).is_ok());
+        let by_text = |c: &LabelClass| labels_by_text(c, ds);
         let mut moved = Vec::new();
         for c in &mut self.classes {
             // A class on a deleted field labels another field now, even if it's named alike; one
@@ -4306,6 +4507,11 @@ impl Labeling {
     pub fn default_for(ds: &Dataset) -> Labeling {
         Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new(), obstacle_weight: 0 }
     }
+}
+
+/// Whether `c`'s text is an expression that reads on `ds`, so its field doesn't give its text.
+pub fn labels_by_text(c: &LabelClass, ds: &Dataset) -> bool {
+    c.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, ds).is_ok())
 }
 
 #[cfg(test)]
@@ -5142,6 +5348,30 @@ mod tests {
         assert!(!with_other(&r, dot).legend_for(&points, &[]).is_empty(), "a sized point shows");
         dot.size = 0.0;
         assert!(with_other(&r, dot).legend_for(&points, &[]).is_empty());
+        // An arrow of no width on a line shows by its fill, with its own symbol clear.
+        let arrow: LineStroke = serde_json::from_value(serde_json::json!({"color": [51, 102, 153, 255], "width": 0, "arrow": {}})).unwrap();
+        let arrowed = match with_other(&r, other) {
+            Renderer::Unique { field, classes, other, ramp, class_labels, other_label, class_strokes, class_fills, expression, .. } => {
+                Renderer::Unique {
+                    field,
+                    classes,
+                    other,
+                    ramp,
+                    class_labels,
+                    other_label,
+                    class_strokes,
+                    other_strokes: vec![arrow],
+                    class_fills,
+                    other_fills: Vec::new(),
+                    expression,
+                    keep_order: false,
+                    off: Default::default(),
+                    other_off: false,
+                }
+            }
+            r => r,
+        };
+        assert!(!arrowed.legend_for(&lines, &[]).is_empty(), "an arrow's fill shows");
         // The full legend (the symbology editor's list) keeps it.
         assert_eq!(r.legend().len(), 2);
     }
@@ -5508,6 +5738,22 @@ mod tests {
         assert_eq!(labels_of(&manual(&[8.0])), ["6 – 8", "8 – 33"]);
         // A last bound past the largest value never reads backwards.
         assert_eq!(labels_of(&manual(&[10.0, 40.0])), ["6 – 10", "10 – 40"]);
+    }
+
+    /// A project saved before an empty first class was kept open stored the smallest value as
+    /// `min`: its legend reads "up to 5" too, not "6 – 5", without the breaks applied again.
+    #[test]
+    fn a_saved_closed_first_bound_above_the_first_break_reads_open_in_the_legend() {
+        let base = Symbol::default_for(GeometryType::Polygon, 0);
+        let d = heights(&[Some(6.0), Some(9.0), Some(16.0), Some(33.0)]);
+        let mut old = Renderer::graduated_manual(&d, &[], "height", &[5.0, 10.0, 20.0], Ramp::Ember, base).unwrap();
+        if let Renderer::Graduated { min, .. } = &mut old {
+            *min = 6.0;
+        }
+        assert_eq!(labels_of(&old), ["up to 5", "5 – 10", "10 – 20", "20 – 33"]);
+        // The class's own range, as a class edit reads it, is open too.
+        assert_eq!(graduated_low(&[5.0, 10.0], 6.0), OPEN_BELOW);
+        assert_eq!(graduated_low(&[8.0, 10.0], 6.0), 6.0);
     }
 
     #[test]
