@@ -319,12 +319,35 @@ impl Budget {
 
 /// Where arrows are drawn: those whose ink (their points, grown by `pad`) meets `near`, but for
 /// those meeting `but` (drawn already). `reach` is how far past its line's vertices an arrow may
-/// reach, to skip those that can't meet `near` before building them.
+/// reach, to skip those that can't meet `near` before building them. `filled`: an arrow paints
+/// its inside, else only its outline.
 struct Window<'a> {
     near: Extent,
     but: Option<&'a Extent>,
     reach: f64,
     pad: f64,
+    filled: bool,
+}
+
+/// Whether the segment from `p` to `q` meets `e` (Liang–Barsky).
+fn segment_meets(p: P, q: P, e: &Extent) -> bool {
+    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (d, lo, hi) in [(dx, e.min_x - p.0, e.max_x - p.0), (dy, e.min_y - p.1, e.max_y - p.1)] {
+        if d == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return false;
+            }
+        } else {
+            let (a, b) = if d > 0.0 { (lo / d, hi / d) } else { (hi / d, lo / d) };
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The arrows along one run (a part of the line, device pixels), placed as QGIS places them
@@ -360,9 +383,17 @@ fn arrows(run: &[P], a: &LineArrow, s: &Sizes, w: &Window<'_>, budget: &mut Budg
         let meets_ink = |e: &Extent| {
             let e = grown(*e, w.pad);
             let b = grown(b, w.pad);
-            b.intersects(&e)
-                && (e.contains(Coord::new(b.min_x, b.min_y)) && e.contains(Coord::new(b.max_x, b.max_y))
-                    || crate::clip_ring(&poly, &e).len() >= 3)
+            let within = e.contains(Coord::new(b.min_x, b.min_y)) && e.contains(Coord::new(b.max_x, b.max_y));
+            // A filled arrow by its inside; one only outlined by its outline, which may pass
+            // round the image.
+            let paints = || {
+                if w.filled {
+                    crate::clip_ring(&poly, &e).len() >= 3
+                } else {
+                    poly.iter().zip(poly.iter().cycle().skip(1)).any(|(p, q)| segment_meets(*p, *q, &e))
+                }
+            };
+            b.intersects(&e) && (within || paints())
         };
         if b.is_empty() || !meets_ink(&w.near) || w.but.is_some_and(meets_ink) {
             return true;
@@ -421,12 +452,14 @@ fn arrows(run: &[P], a: &LineArrow, s: &Sizes, w: &Window<'_>, budget: &mut Budg
 }
 
 /// How far from its line (points) an arrow of a stroke `width` points wide and shifted `offset`
-/// points reaches: its widest, its head's length (a short line is lengthened by it), the offset
+/// points reaches: its widest and its head's length together (a short line is lengthened by it,
+/// so a corner of its head reaches both past its end and to its side), the offset
 /// and twice its outline's width (its mitred corners, at tiny-skia's default limit). A curved
 /// arrow may bulge further, along the circle through the line's vertices ([`bulges`]).
 pub(crate) fn reach(a: &LineArrow, width: f32, offset: f32) -> f32 {
     let widest = a.head_thickness.max(a.start_width / 2.0).max(a.end_width / 2.0);
-    widest.max(a.head_length) + offset.abs() + 2.0 * width.max(0.0)
+    // Along and across at once: a short line's head reaches past its end and to its side.
+    widest.hypot(a.head_length) + offset.abs() + 2.0 * width.max(0.0)
 }
 
 /// Whether one of `strokes`' arrows may bulge past its line's box: a curved one runs along a
@@ -449,7 +482,7 @@ pub(crate) fn bulge(e: &Extent) -> f64 {
 /// too; `None` for none.
 pub(crate) fn ink(pts: &[(f64, f64)], a: &LineArrow, width: f32, offset: f32, ppp: f32) -> Option<Extent> {
     let s = Sizes::of(a, offset, ppp);
-    let everywhere = Window { near: Extent::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX), but: None, reach: 0.0, pad: 0.0 };
+    let everywhere = Window { near: Extent::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX), but: None, reach: 0.0, pad: 0.0, filled: true };
     let mut b = Extent::EMPTY;
     arrows(pts, a, &s, &everywhere, &mut Budget::full(), &mut |poly| {
         poly.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).for_each(|p| b.expand(Coord::new(p.0, p.1)))
@@ -516,7 +549,8 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], a: &LineArrow, fill: Rgba, wid
     };
     // The image's arrows first, with all the room, as without a shadow; those past its edge, for
     // their shadow, with what's left.
-    let windows = [Window { near: image, but: None, reach, pad }, Window { near: padded, but: Some(&image), reach, pad }];
+    let filled = fill.a() > 0;
+    let windows = [Window { near: image, but: None, reach, pad, filled }, Window { near: padded, but: Some(&image), reach, pad, filled }];
     let mut budget = Budget::full();
     for w in windows.iter().take(if past.is_none() { 1 } else { 2 }) {
         for run in runs {

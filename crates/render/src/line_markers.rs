@@ -593,7 +593,7 @@ mod tests {
         let none = Vec::<String>::new();
         assert_eq!(said(&[5], false, false, true, &[]), none);
         // Two lines of 25,000 marks and one of 1,000: two lines said, in one notice.
-        let capped = "line: 2 line(s) have more marks or arrows than are drawn, as a stroke draws at most 20,000 of them on a line, those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
+        let capped = "line: 2 line(s) have more marks or arrows than are drawn, as a stroke draws at most 20,000 of them on a line (fewer arrows along huge curves), those past the map's edge for a drop shadow or outer glow included; zooming in, or a longer interval between marks placed at an interval, may draw them all";
         assert_eq!(said(&[125, 5, 125], false, false, true, &[]), vec![capped.to_string()]);
         // Still one each with two strokes of marks, drawn together or a level at a time with the
         // first line's highlight over it: not one a stroke, a level or a drawing.

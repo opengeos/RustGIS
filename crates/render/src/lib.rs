@@ -1465,9 +1465,19 @@ impl Ctx<'_> {
         for st in strokes {
             let (c, w) = st.resolve(s);
             // An arrow, then markers (a file may give a stroke both), instead of a line.
-            if let Some(a) = &st.arrow {
-                let runs = runs.get_or_insert_with(|| self.marker_runs(parts));
-                capped |= line_arrows::draw(pm, runs, a, c, if w.is_nan() { 0.0 } else { w }, st.offset, self.ppp);
+            let w0 = if w.is_nan() { 0.0 } else { w };
+            if let Some(a) = st.arrow.as_ref().filter(|a| line_arrows::shows(a, c, w0)) {
+                // An arrow per part draws none along a part that ends where it starts
+                // ([`line_arrows`]): left out before the part is cut (at a globe's horizon, at
+                // places the map can't show), which would leave it open.
+                let closed = |p: &Vec<Coord>| p.len() > 1 && p.first() == p.last();
+                if !a.per_segment && parts.iter().any(closed) {
+                    let open = self.marker_runs(parts.iter().filter(|p| !closed(p)));
+                    capped |= line_arrows::draw(pm, &open, a, c, w0, st.offset, self.ppp);
+                } else {
+                    let runs = runs.get_or_insert_with(|| self.marker_runs(parts));
+                    capped |= line_arrows::draw(pm, runs, a, c, w0, st.offset, self.ppp);
+                }
             }
             if let Some(m) = &st.markers {
                 let runs = runs.get_or_insert_with(|| self.marker_runs(parts));
@@ -1524,7 +1534,7 @@ impl Ctx<'_> {
     /// can't show a point, as the line is drawn.
     /// The runs of every part are built whole, with no Cancel check, however many vertices they
     /// have.
-    fn marker_runs(&self, parts: &[Vec<Coord>]) -> Vec<line_markers::Run> {
+    fn marker_runs<'p>(&self, parts: impl IntoIterator<Item = &'p Vec<Coord>>) -> Vec<line_markers::Run> {
         let ppp = self.view.pixels_per_point;
         let mut runs = Vec::new();
         if let Some(g) = &self.globe {

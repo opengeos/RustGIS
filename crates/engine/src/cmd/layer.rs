@@ -1249,6 +1249,8 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     // them checks no new image, so it spends none of the run's image budget.
     let mut marks: Vec<Option<&Value>> = Vec::with_capacity(list.len());
     let mut ignored: Vec<&str> = Vec::new();
+    // The keys in `ignored`, to keep each once however many a call gives.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut unseen_arrows = 0;
     for (i, v) in list.iter().enumerate() {
         let o = v.as_object().ok_or_else(|| format!("stroke {} is not an object", i + 1))?;
@@ -1316,11 +1318,7 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
             None | Some(Value::Null) => None,
             Some(a) => {
                 let (arrow, unknown) = line_arrow(a).map_err(|e| format!("stroke {}: arrow: {e}", i + 1))?;
-                for k in unknown {
-                    if !ignored.contains(&k) {
-                        ignored.push(k);
-                    }
-                }
+                ignored.extend(unknown.into_iter().filter(|k| seen.insert(*k)));
                 unseen_arrows += usize::from(points);
                 Some(arrow)
             }
@@ -1328,8 +1326,9 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         let (width, offset) = (num("width")?, num("offset")?.unwrap_or(0.0));
         strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow });
     }
-    // Every stroke's markers read without their new images first, then those checked: a call
-    // refused for a later stroke's markers checks no image either.
+    // Every stroke's markers read without their images first, then those checked: a call refused
+    // for a later stroke's markers checks no new image either (one kept already and refused is
+    // found refused when its stroke's turn comes).
     for (i, m) in marks.iter().enumerate() {
         if let Some(m) = m {
             line_markers(m, None).map_err(|e| format!("stroke {}: markers: {e}", i + 1))?;
@@ -1993,6 +1992,8 @@ fn picture<'a>(p: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<Option<Pi
     // Checking decodes an image once for the run: one given again (the editor sends a stroke's or
     // a fill's image with every change, a slider every frame) is found decoded. One met earlier in
     // the call was checked then.
+    // Only read to see it's right: not decoded, so the run's budget isn't spent on it.
+    let Some(new) = new else { return Ok(Some(Picture::default())) };
     let refused = |why: rustgis_render::MarkerRefusal| format!("{WHAT}: this one {}", why.what());
     if let Some(kept) = Picture::kept(b64) {
         // One refused only for what the run has spent is kept as it is, drawn as a circle until a
@@ -2002,7 +2003,6 @@ fn picture<'a>(p: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<Option<Pi
             None => Ok(Some(kept)),
         };
     }
-    let Some(new) = new else { return Ok(Some(Picture::default())) };
     if !new.contains(&b64) {
         rustgis_render::picture_marker_check(b64).map_err(refused)?;
     }
@@ -2080,6 +2080,8 @@ fn line_arrow(v: &Value) -> Result<(rustgis_map::LineArrow, Vec<&str>), String> 
 
 /// A stroke's `markers`: what it draws along the line instead of a line, and where.
 fn line_markers<'a>(v: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<LineMarkers, String> {
+    // Only read to see it's right (`new: None`): nothing kept for the run, its font either.
+    let checking = new.is_none();
     let o = v.as_object().ok_or("an object, such as {\"mark\": \"circle\", \"interval\": 12}")?;
     let num = |k: &str| -> Result<Option<f32>, String> {
         match o.get(k) {
@@ -2123,7 +2125,10 @@ fn line_markers<'a>(v: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<Line
         (Some(_), _) if o.get("mark").and_then(Value::as_str).is_some_and(|m| !m.trim().eq_ignore_ascii_case("character")) => {
             return Err("give a shape or a char, not both".into());
         }
-        (Some(c), font) => LineMark::Marker(Marker::Char(Glyph::new(c, font.and_then(Value::as_str).unwrap_or_default()))),
+        (Some(c), font) => {
+            let font = if checking { "" } else { font.and_then(Value::as_str).unwrap_or_default() };
+            LineMark::Marker(Marker::Char(Glyph::new(c, font)))
+        }
         (None, _) => picture(v, new)?.map_or(mark, |img| LineMark::Marker(Marker::Picture(img))),
     };
     let bad_at = || format!("at is a placement or a list of them: {}", Placements::all_codes());

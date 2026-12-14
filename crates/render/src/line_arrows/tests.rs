@@ -7,7 +7,7 @@ fn sizes(heads: ArrowHeads, half: ArrowHalf) -> Sizes {
 /// The arrows [`arrows`] gives along `run` near `near` (`reach` round it), at most `room`, and
 /// whether one was left out past it.
 fn placed(run: &[P], a: &LineArrow, s: &Sizes, near: &Extent, reach: f64, room: usize) -> (Vec<Vec<P>>, bool) {
-    let w = Window { near: *near, but: None, reach, pad: 0.0 };
+    let w = Window { near: *near, but: None, reach, pad: 0.0, filled: true };
     let mut budget = Budget { arrows: room, ..Budget::full() };
     let mut out = Vec::new();
     arrows(run, a, s, &w, &mut budget, &mut |poly| out.push(poly));
@@ -253,7 +253,7 @@ fn arrows_past_the_image_take_no_room_and_huge_arcs_stop() {
     // Half circles round the image, a million pixels across, again and again.
     let a = LineArrow { curved: true, per_segment: true, ..LineArrow::default() };
     let round: Vec<P> = (0..2_000).flat_map(|_| [(-1e6, 0.0), (0.0, -1e6), (1e6, 0.0)]).collect();
-    let w = Window { near: image, but: None, reach: 20.0, pad: 0.0 };
+    let w = Window { near: image, but: None, reach: 20.0, pad: 0.0, filled: true };
     let mut budget = Budget::full();
     let (mut drawn, mut most) = (0, 0);
     arrows(&round, &a, &s, &w, &mut budget, &mut |poly| {
@@ -262,4 +262,41 @@ fn arrows_past_the_image_take_no_room_and_huge_arcs_stop() {
     });
     assert!(budget.capped, "left out past the points");
     assert!(drawn * most <= MAX_ARROW_POINTS && drawn > 0, "{drawn} × {most}");
+}
+
+/// An arrow only outlined, whose body holds the image but whose outline passes round it, takes no
+/// room; filled, it does. A short line's arrow is reached by the cull though its head's corners
+/// are further from both its vertices than its head is long or wide.
+#[test]
+fn an_outline_round_the_image_takes_no_room_and_a_heads_corner_is_reached() {
+    let a = LineArrow { curved: false, per_segment: true, ..LineArrow::default() };
+    let s = Sizes {
+        start_width: 400.0,
+        width: 400.0,
+        head_length: 10.0,
+        head_thickness: 200.0,
+        heads: ArrowHeads::End,
+        half: ArrowHalf::Whole,
+        offset: 0.0,
+    };
+    let image = Extent::new(0.0, 0.0, 200.0, 20.0);
+    let run = [(-1000.0, 10.0), (1000.0, 10.0)];
+    let count = |filled: bool| {
+        let w = Window { near: image, but: None, reach: 300.0, pad: 1.0, filled };
+        let mut n = 0;
+        arrows(&run, &a, &s, &w, &mut Budget::full(), &mut |_| n += 1);
+        n
+    };
+    assert_eq!((count(false), count(true)), (0, 1));
+
+    // A short line's arrow, lengthened to hold its head, reaches past both its vertices along
+    // and across at once; every point of it is within the reach of one of them.
+    let big = LineArrow { head_length: 100.0, head_thickness: 100.0, start_width: 0.0, end_width: 0.0, ..LineArrow::default() };
+    let r = f64::from(reach(&big, 0.0, 0.0));
+    for heads in [ArrowHeads::End, ArrowHeads::Start, ArrowHeads::Both] {
+        let (from, to) = ((-130.0, 100.0), (-129.0, 101.0));
+        let arrow = straight(from, to, &Sizes::of(&LineArrow { heads, ..big }, 0.0, 1.0));
+        let furthest = arrow.iter().map(|&p| dist(p, from).min(dist(p, to))).fold(0.0, f64::max);
+        assert!(furthest > 100.0 && furthest <= r, "{heads:?}: {furthest} > {r}");
+    }
 }
