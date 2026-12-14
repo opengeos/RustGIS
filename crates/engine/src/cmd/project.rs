@@ -165,7 +165,7 @@ pub(crate) fn reset_to(s: &mut Session, p: Project) -> Result<(), String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn install_replayed_project(s: &mut Session, p: Project) -> Result<(), String> {
     // The replay session already reported opening-time view notices.
-    reset_with_reports(s, p, false)
+    reset_with_reports(s, p, false, true)
 }
 
 /// One kind of loss on opening, gathered over the layers that said it.
@@ -404,15 +404,28 @@ pub(crate) fn say_block_layers(s: &mut Session, range: std::ops::Range<usize>) {
 
 /// Replaces project authority, clearing the exchange record, item trust and active connections.
 fn reset(s: &mut Session, p: Project) -> Result<(), String> {
-    reset_with_reports(s, p, true)
+    reset_with_reports(s, p, true, true)
 }
 
-fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Result<(), String> {
+/// [`reset`] for Open Project, which leaves the open project's logins in place while it reads:
+/// nothing was set aside, so a landing that fails has nothing to give back, and a password
+/// typed meanwhile (the desktop reads on a thread) stays.
+fn reset_opened(s: &mut Session, p: Project) -> Result<(), String> {
+    reset_with_reports(s, p, true, false)
+}
+
+fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_aside: bool) -> Result<(), String> {
+    // A reader that set the open project's logins aside gives them back if the landing fails.
+    let give_back = |s: &mut Session| {
+        if set_aside {
+            super::connections::restore_active(s);
+        }
+    };
     // Complete the new project's point cloud opens under the authority that started them.
     let warnings = match Session::wait_in_place_point_clouds(&mut p, s.in_place_wait) {
         Ok(warnings) => warnings,
         Err(error) => {
-            super::connections::restore_active(s);
+            give_back(s);
             return Err(error);
         }
     };
@@ -426,7 +439,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
             use rustgis_data::source::remote::{check_still, current_still};
 
             if let Err(error) = check_still(&current_still()) {
-                super::connections::restore_active(s);
+                give_back(s);
                 return Err(error);
             }
             let still = s.replacement_still();
@@ -1026,7 +1039,7 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
         stamp,
     } = read?;
     let OpenPlace { is_field, is_package, origin } = place;
-    reset(s, proj)?;
+    reset_opened(s, proj)?;
     // The rows a package from home gave are kept on this device. The app keeps them on a thread of
     // its own (it runs `offline.keepRows` next); a script or the command line keeps them here.
     #[cfg(not(target_arch = "wasm32"))]

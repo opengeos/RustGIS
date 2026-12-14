@@ -11,11 +11,6 @@ pub(crate) fn clear_active() {
 pub(crate) fn restore_active(s: &mut Session) {
     #[cfg(not(target_arch = "wasm32"))]
     for (key, id) in s.database_logins.activations() {
-        // Only where nothing holds the address now: a password typed for it since (while a
-        // project read on its thread, say) stays the one used.
-        if rustgis_data::source::duckdb::has_password(&key) {
-            continue;
-        }
         if let Some(pw) = s.database_logins.known_password(&id) {
             rustgis_data::source::duckdb::set_connection_password(&key, &id, Some(pw.expose()));
         }
