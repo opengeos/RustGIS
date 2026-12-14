@@ -1095,7 +1095,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   `FROM_X` and `FROM_Y`, holding the feature's place in longitude and latitude as the map drew it,
   and its classes draw the line from there to the text, with the length and style of the class's
   callouts at the conversion. The fields exist only when a callout moved a label, and are empty for
-  the others, which have no line. The line follows the annotation point when you move it by hand, and
+  the others, which have no line. When you move an annotation point by hand, the line stays on the feature and its text end follows the text, and
   turning **Callouts** off on the annotation hides the lines. The conversion says how many labels
   keep their feature's place. A project with these lines requires the `label-callout-from`
   capability: an older version refuses it instead of drawing the annotation without them.

@@ -145,3 +145,34 @@ fn a_damaged_line_setting_is_said_on_opening_and_a_clean_one_is_not() {
     let notes = said(&damaged);
     assert!(notes.len() == 1 && notes[0].contains("2 callout line setting(s)"), "{notes:?}");
 }
+
+/// FROM_X and FROM_Y by text, from converting the crowded world (after setting `by`, if any).
+fn from_points(by: Option<serde_json::Value>) -> Vec<(String, f64, f64)> {
+    let mut s = crowded();
+    if let Some(by) = by {
+        s.run("labels.by", &by).unwrap();
+    }
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let ds = &s.map().layer_by_name("Cities Annotation").unwrap().dataset;
+    let (t, x, y) = (ds.field_index("TEXT").unwrap(), ds.field_index("FROM_X").unwrap(), ds.field_index("FROM_Y").unwrap());
+    let mut v: Vec<_> = (0..ds.features.len())
+        .filter(|&r| !ds.value(r, x).is_null())
+        .map(|r| (ds.value(r, t).to_string(), ds.value(r, x).as_f64().unwrap(), ds.value(r, y).as_f64().unwrap()))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+#[test]
+fn a_size_or_angle_expression_leaves_the_kept_points_in_their_columns() {
+    let plain = from_points(None);
+    assert!(!plain.is_empty());
+    // SIZE and ANGLE columns sit beside FROM_X/FROM_Y; the points must not shift into them.
+    // The angle changes which labels a callout moves, so compare the texts both converted.
+    let turned = from_points(Some(json!({"layer": "Cities", "angle": "30"})));
+    let both: Vec<_> = turned.iter().filter(|t| plain.iter().any(|p| p.0 == t.0)).collect();
+    assert!(both.len() > 3, "some labels are moved by a callout in both");
+    for t in both {
+        assert!(plain.contains(t), "{}: its kept point moved into another column ({}, {})", t.0, t.1, t.2);
+    }
+}

@@ -1716,10 +1716,6 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
     let class_list: Vec<&rustgis_map::LabelClass> = l.labels.in_order().collect();
     let by_callout = |fid: u64, i: usize| class_list.get(i).is_some_and(|c| c.visible && c.callout.is_some() && c.moved_to(fid).is_none());
     let callout_fields = sites.iter().any(|((fid, i), site)| site.callout && by_callout(*fid, *i));
-    if callout_fields {
-        out_fields.push(Field::new("FROM_X", FieldType::Double));
-        out_fields.push(Field::new("FROM_Y", FieldType::Double));
-    }
     // Labels a callout moved that keep their feature's point.
     let mut kept_callouts = 0usize;
     // Texts cut to their most characters, said once.
@@ -1733,6 +1729,11 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         if on {
             out_fields.push(Field::new(name, kind));
         }
+    }
+    // After SIZE, COLOR and ANGLE: Dataset::push is positional, in the order the values are attached.
+    if callout_fields {
+        out_fields.push(Field::new("FROM_X", FieldType::Double));
+        out_fields.push(Field::new("FROM_Y", FieldType::Double));
     }
     let mut ds = Dataset::new(g.name.clone().unwrap_or_else(|| format!("{} Annotation", l.name)), GeometryType::Point, out_fields);
     // Made in the labelled layer's own coordinates when it holds them in a projected system, as
