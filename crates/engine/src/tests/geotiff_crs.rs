@@ -210,3 +210,22 @@ fn an_uploaded_tiff_takes_the_crs_given_or_opens_as_a_scan() {
     s.run("layer.addDataBytes", &json!({"fileName": "local.tif", "data": data, "as": "scan"})).unwrap();
     assert!(!shown(&s).georeferenced);
 }
+
+/// Original Image Grid of a file placed by the `"crs"` given is its grid in that system, from a
+/// local file and from an upload's copy alike (#4500).
+#[test]
+fn the_original_grid_of_a_tiff_placed_by_the_crs_given_is_in_it() {
+    use base64::Engine;
+    let file = TiffFile::new("grid", System::Local);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:31255"})).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(tiff(System::Local));
+    let mut uploaded = Session::new(Project::default());
+    uploaded.run("layer.addDataBytes", &json!({"fileName": "local.tif", "data": data, "crs": "EPSG:31255"})).unwrap();
+    for s in [&s, &uploaded] {
+        let layer = s.map().layers.last().unwrap().raster.as_ref().unwrap();
+        let frame = crate::image_grid::read(layer).unwrap();
+        assert_eq!((frame.epsg, frame.width, frame.height), (31255, 2, 2));
+        assert_eq!(frame.affine, [23_500.0, 0.64, 0.0, 269_500.0, 0.0, -0.64]);
+    }
+}

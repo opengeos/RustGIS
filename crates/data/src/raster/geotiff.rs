@@ -98,10 +98,17 @@ impl Geo {
 /// # }
 /// ```
 pub fn read_image_grid<R: Read + Seek>(input: R) -> Result<ImageGrid> {
-    read_image_grid_with_pam(input, None)
+    read_image_grid_with_pam(input, None, None)
 }
 
-pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&super::pam::Pam>) -> Result<ImageGrid> {
+/// [`read_image_grid`] of a file shown in the system `given` placed it in (a `"crs"` given for a
+/// GeoTIFF whose own system doesn't place it, #4500, [`Raster::crs_given`]): its grid in that system.
+/// `None` reads it as [`read_image_grid`] does.
+pub fn read_image_grid_given<R: Read + Seek>(input: R, given: Option<Crs>) -> Result<ImageGrid> {
+    read_image_grid_with_pam(input, None, given)
+}
+
+pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&super::pam::Pam>, given: Option<Crs>) -> Result<ImageGrid> {
     crate::progress::check()?;
     let result = (|| {
         let mut limits = Limits::default();
@@ -112,7 +119,8 @@ pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&su
         }
         let (width, height) = dec.dimensions().map_err(err)?;
         let pam_transform = pam.is_some_and(|pam| pam.transform.is_some());
-        let pam_crs = pam.is_some_and(|pam| pam.crs.is_some());
+        // A system given in place of the file's own is relied on as a sidecar's is.
+        let pam_crs = pam.is_some_and(|pam| pam.crs.is_some()) || given.is_some();
         // With a PAM CRS, interpret any embedded pixel registration the same way as the display.
         let keys = if pam_crs { read_geo_keys(&mut dec) } else { image_grid_keys(&mut dec)? };
         if !pam_transform {
@@ -124,7 +132,8 @@ pub(super) fn read_image_grid_with_pam<R: Read + Seek>(input: R, pam: Option<&su
         if !geo.referenced {
             return Err(err("image grid requires a pixel transform from the GeoTIFF or its .aux.xml sidecar"));
         }
-        let crs = geo.crs.ok_or_else(|| match geo.unknown_epsg {
+        // The system the shown raster was placed in when the file's own doesn't place it.
+        let crs = geo.crs.or(given).ok_or_else(|| match geo.unknown_epsg {
             Some(code) => err(super::crs::unusable_epsg(code)),
             None => err(geo.custom_error.as_deref().unwrap_or("image grid requires a recognised embedded coordinate system")),
         })?;
@@ -4094,6 +4103,20 @@ mod tests {
         );
     }
 
+    /// A file placed by the system given gives its original-pixel grid in that system; without
+    /// it, the grid is refused as before (#4500).
+    #[test]
+    fn a_file_placed_by_the_system_given_gives_its_grid_in_it() {
+        let mgi = Crs::from_epsg(31255).unwrap();
+        for local in [false, true] {
+            let bytes = issue_4500_tiff(local);
+            assert!(read_image_grid(std::io::Cursor::new(&bytes)).is_err());
+            let grid = read_image_grid_given(std::io::Cursor::new(&bytes), Some(mgi)).unwrap();
+            assert_eq!((grid.width(), grid.height(), grid.crs()), (2, 2, mgi));
+            assert_eq!(grid.affine(), [23_500.0, 0.64, 0.0, 269_500.0, 0.0, -0.64]);
+        }
+    }
+
     /// Where neither `"crs"` nor `"as": "scan"` reaches, the refusal names what works there: a zip's
     /// member, and the parts of a large upload the browser reads (#4500).
     #[test]
@@ -7433,12 +7456,12 @@ mod tests {
         let srs = super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>");
         let raster = read_with_pam(std::io::Cursor::new(&bytes), "image", srs.as_ref()).unwrap();
         assert!(!raster.georeferenced);
-        let error = read_image_grid_with_pam(std::io::Cursor::new(&bytes), srs.as_ref()).unwrap_err().to_string();
+        let error = read_image_grid_with_pam(std::io::Cursor::new(&bytes), srs.as_ref(), None).unwrap_err().to_string();
         assert!(error.contains("requires embedded GeoTIFF georeferencing"), "{error}");
 
         let referenced =
             super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform></PAMDataset>");
-        let grid = read_image_grid_with_pam(std::io::Cursor::new(&bytes), referenced.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&bytes), referenced.as_ref(), None).unwrap();
         assert_eq!((grid.crs(), grid.affine()), (Crs::LonLat, [10., 0.5, 0., 50., 0., -0.5]));
     }
 
@@ -7475,11 +7498,11 @@ mod tests {
         }
         let bytes = file.into_inner();
         let srs = super::super::pam::parse("<PAMDataset><SRS>EPSG:4326</SRS></PAMDataset>");
-        let grid = read_image_grid_with_pam(Cursor::new(&bytes), srs.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(Cursor::new(&bytes), srs.as_ref(), None).unwrap();
         assert_eq!(grid.affine(), [10., 1.125, 0., 50., 0., -0.5]);
         let offset = bytes.windows(8).position(|bytes| bytes == 1.125_f64.to_ne_bytes()).unwrap() as u64;
         let input = ReadOnce { file: Cursor::new(bytes), matrix_offset: offset, sought_matrix: false };
-        let error = read_image_grid_with_pam(input, srs.as_ref()).unwrap_err().to_string();
+        let error = read_image_grid_with_pam(input, srs.as_ref(), None).unwrap_err().to_string();
         assert!(error.contains("requires a pixel transform"), "{error}");
     }
 
@@ -7489,7 +7512,7 @@ mod tests {
         let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
         let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
         assert_eq!(raster.crs, Crs::WebMercator);
-        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref(), None).unwrap();
         assert_eq!((grid.crs(), grid.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
         let error = read_image_grid(std::io::Cursor::new(&file)).unwrap_err().to_string();
         assert!(error.contains("incomplete GeoKey directory"), "{error}");
@@ -7501,7 +7524,7 @@ mod tests {
         let file = placed_tiff((100., 200.), 2., Some(&keys));
         let pam = super::super::pam::parse("<PAMDataset><SRS>EPSG:3857</SRS></PAMDataset>");
         let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
-        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref(), None).unwrap();
         assert_eq!((raster.crs, grid.crs(), grid.affine()), (Crs::WebMercator, Crs::WebMercator, [99., 2., 0., 201., 0., -2.]));
         assert!(read_image_grid(std::io::Cursor::new(&file)).unwrap_err().to_string().contains("GTModelTypeGeoKey"));
     }
@@ -7558,7 +7581,7 @@ mod tests {
         let raster = read_with_pam(Cursor::new(&bytes), "image", pam.as_ref()).unwrap();
         assert_eq!(raster.crs, Crs::WebMercator);
         assert_eq!(raster.lost[0].loss, Some(LossCode::DroppedGeoreference));
-        let grid = read_image_grid_with_pam(Cursor::new(&bytes), pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(Cursor::new(&bytes), pam.as_ref(), None).unwrap();
         assert_eq!((grid.crs(), grid.affine()), (Crs::WebMercator, [100., 2., 0., 200., 0., -2.]));
         let header = Sparse::default().with(0, bytes);
         let super::super::cog::Parse::Done(layout) = super::super::cog::layout_with_pam(&header, pam.as_ref()).unwrap() else {
@@ -7582,7 +7605,7 @@ mod tests {
         let file = file.into_inner();
         let pam = super::super::pam::parse("<PAMDataset><GeoTransform>10,0.5,0,50,0,-0.5</GeoTransform></PAMDataset>");
         let raster = read_with_pam(std::io::Cursor::new(&file), "image", pam.as_ref()).unwrap();
-        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref()).unwrap();
+        let grid = read_image_grid_with_pam(std::io::Cursor::new(&file), pam.as_ref(), None).unwrap();
         assert_eq!((grid.crs(), grid.affine()), (Crs::LonLat, [10., 0.5, 0., 50., 0., -0.5]));
         let header = Sparse::default().with(0, file);
         let Parse::Done(layout) = layout_with_pam(&header, pam.as_ref()).unwrap() else { panic!("expected the TIFF layout") };
