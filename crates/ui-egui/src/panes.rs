@@ -3597,7 +3597,7 @@ fn layer_list(form: &mut GpForm, ui: &mut Ui, param: &'static str, cur: &str, of
                     action = Some((i, -1));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(name).size(12.0)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(crate::i18n::shaped(name)).size(12.0)).truncate());
                 });
             });
         });
@@ -3625,7 +3625,7 @@ fn layer_list(form: &mut GpForm, ui: &mut Ui, param: &'static str, cur: &str, of
             .width(ui.available_width() - 4.0)
             .show_ui(ui, |ui| {
                 for o in left {
-                    if ui.selectable_label(false, &o).clicked() {
+                    if ui.selectable_label(false, crate::i18n::shaped(&o)).clicked() {
                         names.push(o);
                         changed = true;
                     }
@@ -4692,7 +4692,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     } else if choice {
                         tl!(v).to_string()
                     } else {
-                        v.to_string()
+                        crate::i18n::shaped(v)
                     }
                 };
                 egui::ComboBox::from_id_salt(("gp", p.name))

@@ -488,7 +488,7 @@ pub(super) fn legend_layers(
                         // By the legend's own text for it, still naming its layer: to a screen reader,
                         // the keyboard and among equal texts.
                         let own = legend_text(&e.kind, n, None);
-                        let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
+                        let text = crate::i18n::shaped(&if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") });
                         let on = column_breaks.iter().any(|b| b.eq_ignore_ascii_case(n));
                         let mark = Mark {
                             on,

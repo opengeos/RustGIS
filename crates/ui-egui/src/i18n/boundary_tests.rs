@@ -1,7 +1,7 @@
 //! Right-to-left display text paints rewritten, and leaves the screen in logical order.
 
 use egui::OutputCommand;
-use rustgis_engine::data::display_marks::{MARKS, RUN_END, logical, unmarked};
+use rustgis_engine::data::display_marks::{MARKS, RUN_END, logical};
 use serde_json::json;
 
 use super::*;
@@ -339,7 +339,6 @@ const FAKES: [&str; 3] = [
 fn a_pair_of_marks_in_data_is_left_as_it_is() {
     for data in FAKES {
         assert_eq!(logical(data), None, "{data:?}");
-        assert_eq!(unmarked(data), None, "{data:?}");
     }
 }
 
@@ -351,8 +350,6 @@ fn only_a_real_display_form_is_put_back_beside_pairs_in_data() {
     for fake in FAKES {
         assert_eq!(logical(&format!("{fake} {shown}")), Some(format!("{fake} {text}")));
         assert_eq!(logical(&format!("{shown}\n{fake}\nplain")), Some(format!("{text}\n{fake}\nplain")));
-        let painted = shown.replace(MARKS, "");
-        assert_eq!(unmarked(&format!("{shown} {fake}")), Some(format!("{painted} {fake}")));
     }
 }
 

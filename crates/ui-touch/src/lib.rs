@@ -735,10 +735,10 @@ fn layers(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         ui.painter().rect_filled(rect, CornerRadius::same(6), t.checked);
                     }
                     let ink = if visible { t.text } else { t.text_disabled };
-                    let text = ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(15.0), ink);
+                    let text = ui.painter().layout_no_wrap(rustgis_ui_egui::i18n::shaped(&name), egui::FontId::proportional(15.0), ink);
                     let clip = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(8.0, 0.0)));
                     clip.galley(egui::pos2(rect.min.x + 8.0, rect.center().y - text.size().y / 2.0), text, ink);
-                    if response.on_hover_text(name).clicked() {
+                    if response.on_hover_text(rustgis_ui_egui::i18n::shaped(&name)).clicked() {
                         match row {
                             Row::Layer(id) => run(app, "layer.select", json!({"layer": id})),
                             Row::Tile(index) => run(app, "map.selectTiles", json!({"index": index})),

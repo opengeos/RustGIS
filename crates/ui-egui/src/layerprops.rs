@@ -504,7 +504,7 @@ fn mask_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             (None, None) => none.clone(),
         };
         egui::ComboBox::from_id_salt("layer_properties_mask")
-            .selected_text(shown)
+            .selected_text(crate::i18n::shaped(&shown))
             .width(130.0)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(unmasked, none).clicked() && !unmasked {

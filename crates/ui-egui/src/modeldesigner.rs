@@ -1490,7 +1490,7 @@ fn input_settings(app: &mut RustGisApp, ui: &mut Ui, i: usize, n: &ModelNode) {
     let shown = if cur.is_empty() { tl!("Choose a layer…").to_string() } else { cur.clone() };
     let mut picked = None;
     egui::ComboBox::from_id_salt(("mb_layer", &n.id))
-        .selected_text(shown)
+        .selected_text(crate::i18n::shaped(&shown))
         .width(ui.available_width() - 4.0)
         .show_ui(ui, |ui| {
             for name in names {
@@ -1593,7 +1593,7 @@ fn tool_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, n: &Mo
                 .collect();
             let shown = if text.is_empty() { tl!("Connect, or pick a layer").to_string() } else { text.clone() };
             egui::ComboBox::from_id_salt(("mb_p", &n.id, p.name))
-                .selected_text(shown)
+                .selected_text(crate::i18n::shaped(&shown))
                 .width(ui.available_width() - 4.0)
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(text.is_empty(), "—").clicked() {

@@ -137,7 +137,7 @@ fn extras(l: &Layer) -> impl Iterator<Item = &LabelClass> {
 fn shown(c: &Class) -> String {
     match c.name {
         None if c.it.name == DEFAULT_LABEL_CLASS => tl!("Default").to_string(),
-        _ => c.it.name.clone(),
+        _ => crate::i18n::shaped(&c.it.name),
     }
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn class_combo(app: &RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, w
         .width(width)
         .show_ui(ui, |ui| {
             for k in extras(l) {
-                if ui.selectable_label(c.name == Some(k.name.as_str()), &k.name).clicked() {
+                if ui.selectable_label(c.name == Some(k.name.as_str()), crate::i18n::shaped(&k.name)).clicked() {
                     choose(ui, app, l, Some(&k.name));
                 }
             }
@@ -391,7 +391,7 @@ fn rename_box(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, key: egui
 /// The first "Class N" no class on `labels` goes by.
 fn new_name(labels: &Labeling) -> String {
     (1..=MAX_LABEL_CLASSES + 2)
-        .map(|n| crate::i18n::fmt("Class {n}", &[("n", &n.to_string())]))
+        .map(|n| crate::i18n::fmt_raw("Class {n}", &[("n", &n.to_string())]))
         .find(|n| labels.class(n).is_none())
         .unwrap_or_default()
 }
@@ -1666,6 +1666,17 @@ mod tests {
     /// What the pane and the Unique Values box keep for a layer (the class chosen, a search, the
     /// typed expression) is found again when its map moves among the maps; another map's layer of the
     /// same id is another key (#2959).
+    /// A class made in a right-to-left interface keeps its name in logical order, so the next one
+    /// finds it taken (#3329).
+    #[test]
+    fn a_new_class_is_named_in_logical_order() {
+        crate::i18n::set_current(crate::i18n::Lang::from_code("fa").unwrap());
+        let name = super::new_name(&RustGisApp::with_sample().session.map().layers[0].labels);
+        let logical = crate::i18n::fmt_raw("Class {n}", &[("n", "1")]);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(name, logical);
+    }
+
     #[test]
     fn a_layers_state_follows_its_map_when_the_map_moves() {
         let mut app = with_cities();

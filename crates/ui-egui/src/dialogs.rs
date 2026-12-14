@@ -2808,7 +2808,7 @@ fn source_layer_edits(app: &mut RustGisApp, ui: &mut egui::Ui, prefix: &'static 
         let selected = layers
             .iter()
             .find(|(id, instance, _)| Some(*id) == app.dialogs.source_layer && Some(*instance) == app.dialogs.source_instance)
-            .map(|(id, _, name)| format!("{name} (#{id})"))
+            .map(|(id, _, name)| crate::i18n::shaped(&format!("{name} (#{id})")))
             .unwrap_or_else(|| tl!("Choose a layer").to_string());
         let previous = app.dialogs.source_layer.zip(app.dialogs.source_instance);
         let mut selected_instance = previous;
@@ -2817,7 +2817,7 @@ fn source_layer_edits(app: &mut RustGisApp, ui: &mut egui::Ui, prefix: &'static 
             .width(260.0)
             .show_ui(ui, |ui| {
                 for (id, instance, name) in &layers {
-                    ui.selectable_value(&mut selected_instance, Some((*id, *instance)), format!("{} (#{id})", crate::i18n::shaped(name)));
+                    ui.selectable_value(&mut selected_instance, Some((*id, *instance)), crate::i18n::shaped(&format!("{name} (#{id})")));
                 }
             })
             .response

@@ -546,7 +546,7 @@ pub fn display(message: &str) -> String {
     rtl::visual(message)
 }
 
-/// Text the session keeps in logical order (a notice, a redacted error), as it is painted.
+/// Text kept in logical order (a notice, a redacted error, a layer's name), as it is painted.
 /// Only a right-to-left interface lays such a line out back to front with one face, and a
 /// display form already there (a translated message around the kept text) is left as it is.
 pub fn shaped(text: &str) -> String {
