@@ -508,6 +508,10 @@ start, back from its end, on from its middle), `"averageAngle"` turns a mark at 
 the line over that stretch of it (smoother on a line of many short bends), `"rotate": false`
 keeps marks upright, and `"outline"` gives markers an outline as wide as the stroke.
 
+Line stroke widths, offsets and marker settings outside their supported ranges are brought
+into range with a `changed.repaired` loss notice. Reading a project, map, layer/group or style file
+also reports excess strokes under `dropped.over-limit`; each stack keeps its first 16.
+
 ### Fills
 
 A polygon layer fills with one colour by default. The **Fills** section of the Symbology pane

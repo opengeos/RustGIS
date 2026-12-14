@@ -1164,11 +1164,14 @@ pub struct StyleItem {
     /// the style: two styles alike but for it are equal.
     #[serde(skip)]
     pub levels_unread: u32,
+    /// Runtime counts of repaired renderer strokes; excluded from saved styles and equality.
+    #[serde(skip)]
+    pub stroke_repairs: rustgis_map::symbology::StrokeRepairs,
 }
 
 impl PartialEq for StyleItem {
     fn eq(&self, other: &Self) -> bool {
-        let Self { name, geometry, renderer, labels, transparency, levels_unread: _ } = self;
+        let Self { name, geometry, renderer, labels, transparency, levels_unread: _, stroke_repairs: _ } = self;
         *name == other.name
             && *geometry == other.geometry
             && *renderer == other.renderer
@@ -1186,9 +1189,11 @@ impl Serialize for StyleItem {
 impl<'de> Deserialize<'de> for StyleItem {
     /// Read as saved, keeping the count of its own levels read as other than saved.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (read, n) = rustgis_map::fills::counted(|| StyleItem::deserialize(d));
+        let ((read, strokes), n) =
+            rustgis_map::fills::counted(|| rustgis_map::symbology::counted_stroke_repairs(|| StyleItem::deserialize(d)));
         let mut item = read?;
         item.levels_unread = u32::try_from(n).unwrap_or(u32::MAX);
+        item.stroke_repairs = strokes;
         Ok(item)
     }
 }
@@ -1716,14 +1721,20 @@ impl Project {
                     .into_iter()
                     .map(ReadNotice::from),
             );
-            if let Some((code, text)) = crate::levels_unread_notice(layers, &self.styles) {
+            for (code, text) in crate::style_read_notices(layers, &self.styles) {
                 notices.push(ReadNotice::loss(code, text));
             }
             // Said once.
             let layers =
                 self.maps.iter_mut().chain(self.offline_areas.iter_mut().map(|a| &mut a.data)).flat_map(|map| map.layers.iter_mut());
-            layers.for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
-            self.styles.iter_mut().for_each(|s| s.levels_unread = 0);
+            layers.for_each(|l| {
+                l.levels_unread = rustgis_map::LevelsUnread::default();
+                l.stroke_reads = Default::default();
+            });
+            self.styles.iter_mut().for_each(|s| {
+                s.levels_unread = 0;
+                s.stroke_repairs = Default::default();
+            });
         }
         notices
     }

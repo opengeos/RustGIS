@@ -824,13 +824,85 @@ impl LineStroke {
     }
 }
 
+/// Counts stroke values repaired and strokes dropped while reading hostile saved settings.
+/// Runtime metadata only: the style's saved representation is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrokeRepairs {
+    pub dropped: usize,
+    pub adjusted: usize,
+}
+
+impl StrokeRepairs {
+    fn add(&mut self, other: Self) {
+        self.dropped = self.dropped.saturating_add(other.dropped);
+        self.adjusted = self.adjusted.saturating_add(other.adjusted);
+    }
+}
+
+thread_local! {
+    static STROKE_REPAIRS: std::cell::Cell<StrokeRepairs> = const { std::cell::Cell::new(StrokeRepairs { dropped: 0, adjusted: 0 }) };
+}
+
+/// Counts one reader's repairs separately, restoring its caller's counter even on failure.
+pub fn counted_stroke_repairs<T>(read: impl FnOnce() -> T) -> (T, StrokeRepairs) {
+    struct Restore(StrokeRepairs);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STROKE_REPAIRS.set(self.0);
+        }
+    }
+    let restore = Restore(STROKE_REPAIRS.take());
+    let out = read();
+    let repairs = STROKE_REPAIRS.get();
+    drop(restore);
+    (out, repairs)
+}
+
+/// A renderer's repairs also counted for its containing layer.
+pub(crate) fn counted_stroke_repairs_within<T>(read: impl FnOnce() -> T) -> (T, StrokeRepairs) {
+    let (out, repairs) = counted_stroke_repairs(read);
+    let mut all = STROKE_REPAIRS.get();
+    all.add(repairs);
+    STROKE_REPAIRS.set(all);
+    (out, repairs)
+}
+
+impl LineStroke {
+    /// The safe stroke and the count of lossy numeric repairs. Finite angles wrap to an
+    /// equivalent turn, so only a non-finite angle counts as repaired.
+    pub fn clamped_counted(self) -> (Self, usize) {
+        let kept = self.clamped();
+        let mut n = usize::from(self.width != kept.width) + usize::from(self.offset != kept.offset);
+        if let (Some(a), Some(b)) = (self.markers, kept.markers) {
+            n += usize::from(a.size != b.size)
+                + usize::from(a.interval != b.interval)
+                + usize::from(a.offset_along != b.offset_along)
+                + usize::from(a.average_angle != b.average_angle)
+                + usize::from(!a.angle.is_finite());
+        }
+        (kept, n)
+    }
+}
+
+fn read_strokes(mut strokes: Vec<LineStroke>) -> Vec<LineStroke> {
+    let mut repairs = StrokeRepairs { dropped: strokes.len().saturating_sub(MAX_STROKES), adjusted: 0 };
+    strokes.truncate(MAX_STROKES);
+    for stroke in &mut strokes {
+        let (kept, changed) = stroke.clamped_counted();
+        *stroke = kept;
+        repairs.adjusted = repairs.adjusted.saturating_add(changed);
+    }
+    let mut all = STROKE_REPAIRS.get();
+    all.add(repairs);
+    STROKE_REPAIRS.set(all);
+    strokes
+}
+
 /// Reads a layer's strokes as the command would leave them: at most [`MAX_STROKES`], each
 /// [`LineStroke::clamped`]. A project file is hostile input, and every stroke is drawn per
 /// feature per frame.
 pub fn de_strokes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<LineStroke>, D::Error> {
-    let mut v: Vec<LineStroke> = Vec::deserialize(d)?;
-    v.truncate(MAX_STROKES);
-    Ok(v.into_iter().map(LineStroke::clamped).collect())
+    Ok(read_strokes(Vec::deserialize(d)?))
 }
 
 /// Reads a renderer's per-class strokes as [`de_strokes`] reads a layer's: each class's at most
@@ -841,13 +913,7 @@ where
     K: Deserialize<'de> + Ord,
 {
     let m: BTreeMap<K, Vec<LineStroke>> = BTreeMap::deserialize(d)?;
-    Ok(m.into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, mut v)| {
-            v.truncate(MAX_STROKES);
-            (k, v.into_iter().map(LineStroke::clamped).collect())
-        })
-        .collect())
+    Ok(m.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k, read_strokes(v))).collect())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
