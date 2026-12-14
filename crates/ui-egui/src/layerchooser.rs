@@ -235,9 +235,20 @@ pub(crate) fn open_not_landed(app: &mut RustGisApp) -> usize {
 /// Shows the first file waiting to be chosen from; one that turns out to hold a single layer (or
 /// can't be listed) is added as it would have been.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
-    // Files chosen from for a project since replaced (new, open, sample) are dropped.
+    // Files chosen from for a project since replaced (new, open, sample) are dropped, and said.
     let opened = app.session.opened;
+    let before = app.ui.choosing.len();
     app.ui.choosing.retain(|c| c.opened == opened);
+    let dropped = before - app.ui.choosing.len();
+    if dropped == 1 {
+        app.session.notify(tl!("A file chosen from for a project that was replaced wasn't added: add it again.").to_string(), false);
+    } else if dropped > 1 {
+        let text = crate::i18n::fmt(
+            "{n} files chosen from for a project that was replaced weren't added: add them again.",
+            &[("n", &dropped.to_string())],
+        );
+        app.session.notify(text, false);
+    }
     // One asked for the project open before another started opening waits for the open to end: a
     // file with one layer would be added to the project that replaces it.
     #[cfg(not(target_arch = "wasm32"))]

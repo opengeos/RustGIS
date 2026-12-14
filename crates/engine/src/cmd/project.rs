@@ -982,7 +982,8 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
     let place = OpenPlace::of(&path)?;
     // A regular file, by its metadata, before it is opened: opening a named pipe would wait for a
     // writer on the window's thread. Then opened, so one it can't read is refused before it replaces
-    // an open asked for earlier; opening a regular file doesn't wait.
+    // an open asked for earlier. Opening a regular file on a local disk doesn't wait; on a network
+    // mount that doesn't answer it can, as asking for its metadata already can.
     if !std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }

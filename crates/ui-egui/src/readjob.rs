@@ -2769,6 +2769,30 @@ mod tests {
         }
     }
 
+    /// A file being chosen from for the open project before another was asked for isn't added to
+    /// the one that opens: it is dropped as it lands, and that is said.
+    #[test]
+    fn a_file_chosen_from_for_the_project_replaced_is_said_not_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let linked = dir.path().join("towns.geojson");
+        std::fs::write(&linked, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        crate::layerchooser::add_file(&mut app, &linked.display().to_string()).unwrap();
+        app.run("project.open", params).unwrap();
+        landed(&mut app, 60);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::layerchooser::show(&mut app, ui.ctx()));
+        output.textures_delta.clear();
+        assert!(app.ui.choosing.is_empty());
+        assert!(
+            app.session.notices.iter().any(|n| n.text.contains("chosen from for a project that was replaced")),
+            "{:?}",
+            app.session.notices
+        );
+    }
+
     /// The Start With project is read on its thread and opens: the start-up project's history is
     /// cleared before it is asked for, not after, and a shell's extent is set on the project it
     /// opens, not an edit to undo. One that is gone leaves the sample and says so.
