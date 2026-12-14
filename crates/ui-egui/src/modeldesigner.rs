@@ -564,10 +564,15 @@ pub(crate) fn import(app: &mut RustGisApp) {
         app.ui.pending_open = Some("model.import");
         open("item");
     } else if let Some(path) = crate::dialogs::pick_open(MODEL_EXTS, tl!("RustGIS model")) {
-        match app.run("model.import", json!({"path": path})) {
-            Ok(v) => imported(app, &v),
-            Err(e) => app.mb.log(e, LogKind::Error),
-        }
+        import_path(app, &path);
+    }
+}
+
+/// Imports the model file at `path` and opens it, logging a failure in Model Designer.
+pub(crate) fn import_path(app: &mut RustGisApp, path: &str) {
+    match app.run("model.import", json!({"path": path})) {
+        Ok(v) => imported(app, &v),
+        Err(e) => app.mb.log(e, LogKind::Error),
     }
 }
 

@@ -171,6 +171,23 @@ pub(crate) fn pick(app: &mut RustGisApp, mut marker: MarkerImage) {
     }
 }
 
+/// A marker image picked by the desktop's asynchronous picker for request `id`, applied to the
+/// marker still waiting for it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn picked_path(app: &mut RustGisApp, id: &str, path: &str) {
+    if app.ui.pending_marker_image.as_ref().is_none_or(|m| m.request.to_string() != id) {
+        app.session.notify(tl!("An image picked for an earlier Image… was dropped: pick it again for that marker"), true);
+        return;
+    }
+    let Some(marker) = app.ui.pending_marker_image.take() else { return };
+    match read_capped(path) {
+        Ok(bytes) => {
+            let _ = marker.apply(app, &bytes);
+        }
+        Err(e) => app.session.notify(e, true),
+    }
+}
+
 /// The file at `path`, read no further than one byte past [`crate::MARKER_FILE_MAX_BYTES`]:
 /// [`MarkerImage::apply`] refuses a file that long as too large, and a huge file isn't read whole
 /// to be refused.

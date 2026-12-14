@@ -1581,6 +1581,8 @@ fn services(
                 ctx.request_repaint();
             });
         })),
+        path_picker: false,
+        path_inbox: None,
         open_options: None,
         // The host page's `save`, when it has one, may answer later: the file is then downloaded
         // after all if it says no or fails, and a failure is an error notice (`finish_save`).

@@ -4722,7 +4722,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let mut browse = false;
                 // Browse picks a file to read: on the desktop for any file input (GeoLibre's too);
                 // in the browser, where the file itself goes with the run, only for plugins.
-                let browsable = (p.kind == ParamKind::Path && (app.services.open_async.is_none() || plugin_tool))
+                let browsable = (p.kind == ParamKind::Path && (app.opens_files() || plugin_tool))
                     || (matches!(p.kind, ParamKind::SaveFile { .. }) && !cfg!(target_arch = "wasm32"));
                 let changed = if browsable {
                     // One row: the path box takes what the button leaves.
@@ -4988,6 +4988,15 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
             app.gp.values.insert(param, path.display().to_string());
         }
     }
+}
+
+/// A file the desktop's asynchronous picker chose for a tool's file parameter: kept for the run,
+/// if that tool is still open.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn picked_path(app: &mut RustGisApp, path: &str) {
+    let Some((_, param)) = app.gp.pending_file.take().filter(|(t, _)| app.gp.tool == Some(*t)) else { return };
+    app.gp.files.remove(param);
+    app.gp.values.insert(param, path.to_string());
 }
 
 /// A file the browser's picker chose for a tool's file parameter: kept for the run, if that
