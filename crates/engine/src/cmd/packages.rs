@@ -49,11 +49,11 @@ struct Member {
     geodatabase: Option<rustgis_data::Result<rustgis_data::filegdb::Read>>,
 }
 
-/// What [`ahead`] read: the package opened, or why not, and the unpacking folders that couldn't
-/// be removed meanwhile.
+/// What [`ahead`] read: the package opened, or why not. The unpacking folders that couldn't be
+/// removed meanwhile wait to be said, whether or not the read lands
+/// ([`Session::say_packages_left_behind`]).
 pub(crate) struct PackageRead {
     opened: Result<Opened, String>,
-    unremoved: (Vec<PathBuf>, usize),
 }
 
 /// The key a package's read is placed under: the whole call, as `"layer"` picks what it reads.
@@ -74,6 +74,18 @@ fn folder(s: &Session, path: &str) -> Result<PathBuf, String> {
 /// An item's path inside the package, with `/` between its parts on every system.
 fn item_name(item: &Path) -> String {
     item.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// Whether the dataset at `item` can hold several layers, one picked by its name (`"layer"`): a
+/// geodatabase, a GeoPackage, a spreadsheet, a database, a file of a format with layers (GPX, KML,
+/// a drawing) or a raster read through GDAL (its subdatasets).
+fn holds_layers(item: &Path) -> bool {
+    let name = item.to_string_lossy().to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    ext == "gdb"
+        || matches!(ext, "gpkg" | "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" | "duckdb" | "ddb" | "dwg" | "osm" | "tab" | "gmt")
+        || rustgis_data::formats::by_extension(ext).is_some_and(|f| f.multi_layer_name)
+        || rustgis_data::raster::gdal::is_gdal_raster_name(&name)
 }
 
 /// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
@@ -123,6 +135,9 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 let same = own.len() <= parts.len() && own.iter().zip(&parts).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
                 same.then(|| (item, name, parts.get(own.len()..).map(|rest| rest.join("/")).filter(|rest| !rest.is_empty())))
             });
+            // What is left names a layer only of a dataset that holds several: of another (a
+            // GeoJSON), whose reader would pass it over, it names nothing.
+            let found = found.filter(|(item, _, layer)| layer.is_none() || holds_layers(item));
             let Some((item, name, layer)) = found else {
                 let mut listed = names.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
                 if names.len() > MAX_NAMED {
@@ -158,7 +173,7 @@ pub(crate) fn ahead(s: &Session, p: &Value, preview: bool) -> Option<super::read
             }
             opened
         });
-        PackageRead { opened, unremoved: package::take_unremoved() }
+        PackageRead { opened }
     }))
 }
 
@@ -168,12 +183,9 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     let path = super::layer::s_req(p, "path")?;
     let read = match super::reads::take::<PackageRead>(s, &key(p)) {
         Some(read) => read,
-        None => {
-            let opened = folder(s, path).and_then(|packages| open(path, &packages, p));
-            PackageRead { opened, unremoved: package::take_unremoved() }
-        }
+        None => PackageRead { opened: folder(s, path).and_then(|packages| open(path, &packages, p)) },
     };
-    say_unremoved(s, &read.unremoved);
+    s.say_packages_left_behind();
     let Opened { unpacked, contents, members } = read.opened?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     let mut added = Vec::new();
@@ -228,7 +240,8 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Says which version folder a package's data was taken from when it holds others, and what it
-/// holds that isn't added, one notice per kind with its count. Said again by a listing
+/// holds that isn't added: one notice for each loss code, with the count of each kind under it
+/// (`1 toolbox and 2 styles`). Said again by a listing
 /// (`info.fileLayers`), which a picker runs in a session of its own.
 fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
     if let (Some(version), false) = (&contents.version, contents.other_versions.is_empty()) {
@@ -240,50 +253,69 @@ fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
             false,
         );
     }
+    // One notice for each code, saying each kind under it with its count.
+    use rustgis_data::loss::LossCode;
+    let mut said: Vec<(LossCode, Vec<String>)> = Vec::new();
     for (kind, n) in &contents.left_out {
         let one = *n == 1;
         let (code, what) = match kind {
             LeftOut::Document => (
-                rustgis_data::loss::LossCode::DroppedPackageDocument,
+                LossCode::DroppedPackageDocument,
                 if one {
                     "ArcGIS project, map or layer file (.aprx, .mapx, .lyrx…)"
                 } else {
                     "ArcGIS project, map or layer files (.aprx, .mapx, .lyrx…)"
                 },
             ),
-            LeftOut::Toolbox => (rustgis_data::loss::LossCode::DroppedPackageItem, if one { "toolbox" } else { "toolboxes" }),
-            LeftOut::Style => (rustgis_data::loss::LossCode::DroppedPackageItem, if one { "style" } else { "styles" }),
-            LeftOut::Outside => {
-                let what = if one {
+            LeftOut::Toolbox => (LossCode::DroppedPackageItem, if one { "toolbox" } else { "toolboxes" }),
+            LeftOut::Style => (LossCode::DroppedPackageItem, if one { "style" } else { "styles" }),
+            LeftOut::Outside => (
+                LossCode::DroppedPackageData,
+                if one {
                     "dataset outside its commondata and newest version folders"
                 } else {
                     "datasets outside its commondata and newest version folders"
-                };
-                s.notify_loss(rustgis_data::loss::LossCode::DroppedPackageData, format!("{shown}: {n} {what} left out").into());
-                continue;
-            }
-            LeftOut::TooDeep => {
-                let what = if one { "folder" } else { "folders" };
-                s.notify_loss(
-                    rustgis_data::loss::LossCode::DroppedPackageData,
-                    format!("{shown}: {n} {what} nested too deep to look through left out, with any data in them").into(),
-                );
-                continue;
-            }
+                },
+            ),
+            LeftOut::TooDeep => (
+                LossCode::DroppedPackageData,
+                if one { "folder nested too deep to look through" } else { "folders nested too deep to look through" },
+            ),
+            LeftOut::Unreadable => (
+                LossCode::DroppedPackageData,
+                if one { "folder or file that couldn't be read" } else { "folders or files that couldn't be read" },
+            ),
         };
-        s.notify_loss(code, format!("{shown}: {n} {what} left out; its data is added without them").into());
+        let part = format!("{n} {what}");
+        match said.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, parts)) => parts.push(part),
+            None => said.push((code, vec![part])),
+        }
+    }
+    for (code, parts) in said {
+        let listed = match parts.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => parts.concat(),
+        };
+        let after = if code == LossCode::DroppedPackageData {
+            "add what they hold by itself from the folder the package was unpacked to"
+        } else {
+            "its data is added without them"
+        };
+        s.notify_loss(code, format!("{shown}: {listed} left out; {after}").into());
     }
 }
 
 /// Says the unpacking folders that couldn't be removed (the first few, and how many in all),
-/// which take room until someone does.
-fn say_unremoved(s: &mut Session, (named, total): &(Vec<PathBuf>, usize)) {
+/// which take room until someone does. Said as what is on the disk, which a command rolled back
+/// doesn't take back.
+pub(crate) fn say_unremoved(s: &mut Session, (named, total): &(Vec<PathBuf>, usize)) {
     if let Some(first) = named.first() {
         let more = if *total > 1 { format!(" and {} more", total - 1) } else { String::new() };
-        s.notify(
-            format!("A folder left from unpacking a package couldn't be removed: {}{more}; remove it to free its room", first.display()),
-            false,
-        );
+        s.notify_written(format!(
+            "A folder left from unpacking a package couldn't be removed: {}{more}; remove it to free its room",
+            first.display()
+        ));
     }
 }
 
@@ -293,7 +325,7 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let path = super::layer::s_req(p, "path")?;
     let packages = folder(s, path)?;
     let opened = open(path, &packages, &json!({"path": path}));
-    say_unremoved(s, &package::take_unremoved());
+    s.say_packages_left_behind();
     let Opened { contents, unpacked, .. } = opened?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     say_contents(s, &shown, &contents);
@@ -385,5 +417,17 @@ mod tests {
         let mark = s.notice_mark();
         say_unremoved(&mut s, &(named, 40));
         assert!(s.notices_since(mark).iter().any(|n| n.text.contains("/p/.x.unpacking-1-0 and 39 more")), "{:?}", s.notices_since(mark));
+    }
+
+    #[test]
+    fn a_folder_left_behind_is_said_through_a_command_rolled_back() {
+        let mut s = Session::new(crate::Project::default());
+        let mark = s.notice_mark();
+        let failed = s.guarded("Add Data", true, |s| {
+            say_unremoved(s, &(vec![PathBuf::from("/p/.x.unpacking-1-0")], 1));
+            Err("cancelled".into())
+        });
+        assert!(failed.is_err());
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("/p/.x.unpacking-1-0;")), "{:?}", s.notices_since(mark));
     }
 }

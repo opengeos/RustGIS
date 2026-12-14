@@ -110,8 +110,9 @@ fn a_package_s_data_is_added_from_its_newest_version_and_what_isn_t_data_is_said
     assert!(said("newest version folder, p30; p20 left out").is_some_and(|n| n.loss().is_none()), "{notices:?}");
     assert_eq!(said("project, map or layer files").and_then(|n| n.loss()), Some(LossCode::DroppedPackageDocument));
     assert!(said("2 ArcGIS project").is_some(), "the project and the map, not p20's: {notices:?}");
-    assert_eq!(said("1 toolbox left out").and_then(|n| n.loss()), Some(LossCode::DroppedPackageItem));
-    assert_eq!(said("1 style left out").and_then(|n| n.loss()), Some(LossCode::DroppedPackageItem));
+    // Its toolbox and style in one notice, each with its count.
+    assert_eq!(said("1 toolbox and 1 style left out").and_then(|n| n.loss()), Some(LossCode::DroppedPackageItem));
+    assert_eq!(notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedPackageItem)).count(), 1, "{notices:?}");
 
     // Undone together; a second open reuses the folder the first unpacked.
     s.run("edit.undo", &Value::Null).unwrap();
@@ -179,6 +180,32 @@ fn a_package_is_listed_by_its_datasets_and_layers_and_one_is_added_by_its_name()
         missing.contains("Chile.ppkx: no layer 'p30/nothing.shp' in the package (it holds: commondata/userdata/capital.geojson"),
         "{missing}"
     );
+    // A dataset of one layer holds no other: what follows its name names nothing.
+    let beyond = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/chile/towns.geojson/nothing"}));
+    assert!(beyond.unwrap_err().contains("no layer 'p30/chile/towns.geojson/nothing' in the package (it holds:"));
+    assert_eq!(s.map().layers.len(), 3);
+}
+
+#[test]
+fn a_package_s_contents_are_said_again_after_a_command_that_said_them_is_rolled_back() {
+    let dir = dir("package-rollback");
+    let path = dir.0.join("Chile.ppkx");
+    std::fs::write(&path, chile()).unwrap();
+    let mut s = session(&dir);
+    let add = format!("layer.addData {}", json!({"path": path.display().to_string()}));
+    let mark = s.notice_mark();
+    assert!(s.run("script.run", &json!({"script": format!("{add}\nmissing.command {{}}")})).is_err());
+    assert!(s.map().layers.is_empty());
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedPackageItem)), "withdrawn with the rest");
+    // Said by the add that stays.
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.loss() == Some(LossCode::DroppedPackageItem)), "{notices:?}");
+    // And not again by the next.
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedPackageItem)));
 }
 
 #[test]

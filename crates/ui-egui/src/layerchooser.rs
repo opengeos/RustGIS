@@ -171,6 +171,10 @@ fn list_in_background(
 fn list_layers(path: &str, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Value, String> {
     let _stop = rustgis_engine::data::progress::also_stop_when(stop);
     let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
+    // Its notices aren't read: the app says the unpacking folders a package's listing couldn't
+    // remove, cancelled or not (#4159).
+    #[cfg(not(target_arch = "wasm32"))]
+    session.leave_packages_left_behind();
     session.run("info.fileLayers", &json!({"path": path, "link": true}))
 }
 

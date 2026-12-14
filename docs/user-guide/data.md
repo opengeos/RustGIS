@@ -115,9 +115,10 @@ own name (`p30/chile.gdb/roads`); `"layer"` takes those names, and `info.fileLay
 What isn't data is left out and said once, with its
 [loss code](loss-codes.md): the package's project, maps and layers (`.aprx`, `.mapx`, `.lyrx`,
 `dropped.package-document`), which RustGIS doesn't read yet, so the layers are added with
-RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). The browser has no
-folder to unpack to: there, unpack the package with 7-Zip and add the data inside, such as its
-`.gdb` folder.
+RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). Data the package holds outside those folders, or in folders nested too deep or that can't be
+read, is counted and said too (`dropped.package-data`). The browser has no folder to unpack to,
+and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
+to a format the browser reads (such as a GeoPackage) and add that.
 
 **Home › Add › Add Data › Delimited Text…** asks for a CSV or a spreadsheet first, then lists its columns to pick the x and y (or WKT)
 ones from, with the coordinate system (such as `EPSG:2263`) and the separator (changing it reads

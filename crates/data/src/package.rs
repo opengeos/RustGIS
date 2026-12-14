@@ -1126,30 +1126,28 @@ fn damaged(shown: &str, e: sevenz_rust2::Error) -> DataError {
     }
 }
 
-thread_local! {
-    /// The hidden unpacking folders this thread's unpacks couldn't remove (the first few), and how
-    /// many in all ([`take_unremoved`]).
-    static UNREMOVED: std::cell::RefCell<(Vec<PathBuf>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
-}
+/// The hidden unpacking folders unpacks couldn't remove (the first few), and how many in all
+/// ([`take_unremoved`]). Kept for the whole program, not the thread that unpacked: an unpack
+/// cancelled on a read thread leaves them for the app to say.
+static UNREMOVED: std::sync::Mutex<(Vec<PathBuf>, usize)> = std::sync::Mutex::new((Vec::new(), 0));
 
 /// The most unremoved folders kept by name; a disk refusing them all would otherwise grow the list.
 const MAX_UNREMOVED_NAMED: usize = 16;
 
 fn unremoved(folder: PathBuf) {
-    UNREMOVED.with(|u| {
-        let (named, total) = &mut *u.borrow_mut();
-        *total = total.saturating_add(1);
-        if named.len() < MAX_UNREMOVED_NAMED {
-            named.push(folder);
-        }
-    });
+    let mut u = UNREMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (named, total) = &mut *u;
+    *total = total.saturating_add(1);
+    if named.len() < MAX_UNREMOVED_NAMED {
+        named.push(folder);
+    }
 }
 
-/// The hidden unpacking folders that the unpacks made on this thread since the last call couldn't
-/// remove (their own after an error or Cancel, or one a killed unpack left): the first few, and how
-/// many in all. They take room until someone removes them; the caller says so.
+/// The hidden unpacking folders that unpacks, on any thread, couldn't remove since the last call
+/// (their own after an error or Cancel, or one a killed unpack left): the first few, and how many
+/// in all. They take room until someone removes them; the caller says so.
 pub fn take_unremoved() -> (Vec<PathBuf>, usize) {
-    UNREMOVED.with(|u| std::mem::take(&mut *u.borrow_mut()))
+    std::mem::take(&mut *UNREMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// What an unpacked package holds to open: its datasets, in `commondata/` and in one version
@@ -1184,6 +1182,8 @@ pub enum LeftOut {
     /// A folder nested deeper than the datasets are looked for ([`MAX_CONTENT_DEPTH`]), not
     /// looked through.
     TooDeep,
+    /// A folder, or an entry in one, that couldn't be read: what it holds isn't known.
+    Unreadable,
 }
 
 impl LeftOut {
@@ -1212,9 +1212,9 @@ pub fn contents(folder: &Path) -> Contents {
     let mut found = Contents::default();
     let mut versions: Vec<(u64, String)> = Vec::new();
     let mut tops: Vec<PathBuf> = Vec::new();
-    for item in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
-        if !item.file_type().is_ok_and(|t| t.is_dir()) || name.starts_with('.') {
+    let mut left: Counts = Counts::new();
+    for (name, kind) in listing(folder, &mut left) {
+        if kind != Kind::Folder || name.starts_with('.') {
             continue;
         }
         if let Some(n) = version_number(&name) {
@@ -1224,7 +1224,6 @@ pub fn contents(folder: &Path) -> Contents {
         }
     }
     versions.sort();
-    let mut left: std::collections::BTreeMap<LeftOut, usize> = std::collections::BTreeMap::new();
     if let Some((_, newest)) = versions.pop() {
         found.other_versions = versions.into_iter().rev().map(|(_, name)| name).collect();
         // `commondata/` and the newest version folder. Datasets in other folders at the top are
@@ -1234,10 +1233,14 @@ pub fn contents(folder: &Path) -> Contents {
                 walk(folder, top, 0, &mut found.items, &mut left);
             } else {
                 let mut outside = Vec::new();
-                let mut ignored = std::collections::BTreeMap::new();
+                let mut ignored = Counts::new();
                 walk(folder, top, 0, &mut outside, &mut ignored);
                 if !outside.is_empty() {
                     *left.entry(LeftOut::Outside).or_default() += outside.len();
+                }
+                // What couldn't be read there may hold data too.
+                if let Some(n) = ignored.get(&LeftOut::Unreadable) {
+                    *left.entry(LeftOut::Unreadable).or_default() += n;
                 }
             }
         }
@@ -1248,7 +1251,8 @@ pub fn contents(folder: &Path) -> Contents {
             walk(folder, top, 0, &mut found.items, &mut left);
         }
         // Files at the top too.
-        walk_files(folder, Path::new(""), &mut found.items, &mut left);
+        let top = listing(folder, &mut Counts::new());
+        walk_files(folder, Path::new(""), &top, &mut found.items, &mut left);
     }
     found.items.sort();
     found.items.dedup();
@@ -1262,24 +1266,59 @@ fn version_number(name: &str) -> Option<u64> {
     (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then(|| rest.parse().ok()).flatten()
 }
 
+/// What is left out of a package, by kind, as [`contents`] counts it.
+type Counts = std::collections::BTreeMap<LeftOut, usize>;
+
+/// What an entry of a folder is, not following links.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Folder,
+    File,
+    /// A link or anything else, which isn't followed or opened.
+    Other,
+}
+
+/// The entries of the folder at `path`, by name, with what each is. A folder that can't be read,
+/// or an entry in it that can't, is counted as [`LeftOut::Unreadable`] in `left`.
+fn listing(path: &Path, left: &mut Counts) -> Vec<(String, Kind)> {
+    let Ok(entries) = fs::read_dir(path) else {
+        *left.entry(LeftOut::Unreadable).or_default() += 1;
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|t| (e, t))) else {
+            *left.entry(LeftOut::Unreadable).or_default() += 1;
+            continue;
+        };
+        let kind = if kind.is_dir() {
+            Kind::Folder
+        } else if kind.is_file() {
+            Kind::File
+        } else {
+            Kind::Other
+        };
+        out.push((entry.file_name().to_string_lossy().into_owned(), kind));
+    }
+    out
+}
+
 /// Looks through `relative` (a folder inside `root`) and the folders in it, `depth` deep so far.
-fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, left: &mut std::collections::BTreeMap<LeftOut, usize>) {
+fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, left: &mut Counts) {
     if depth > MAX_CONTENT_DEPTH {
         *left.entry(LeftOut::TooDeep).or_default() += 1;
         return;
     }
-    let path = root.join(relative);
     if is_geodatabase_name(relative) {
         items.push(relative.to_path_buf());
         return;
     }
-    walk_files(root, relative, items, left);
-    let mut folders: Vec<PathBuf> = fs::read_dir(&path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|item| item.file_type().is_ok_and(|t| t.is_dir()) && !item.file_name().to_string_lossy().starts_with('.'))
-        .map(|item| relative.join(item.file_name()))
+    let entries = listing(&root.join(relative), left);
+    walk_files(root, relative, &entries, items, left);
+    let mut folders: Vec<PathBuf> = entries
+        .iter()
+        .filter(|(name, kind)| *kind == Kind::Folder && !name.starts_with('.'))
+        .map(|(name, _)| relative.join(name))
         .collect();
     folders.sort();
     for folder in folders {
@@ -1287,28 +1326,21 @@ fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, le
     }
 }
 
-/// The datasets among the files (not folders) directly in `relative`, inside `root`.
-fn walk_files(root: &Path, relative: &Path, items: &mut Vec<PathBuf>, left: &mut std::collections::BTreeMap<LeftOut, usize>) {
+/// The datasets among the files (not folders) of `entries`, those of `relative` inside `root`.
+fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &mut Vec<PathBuf>, left: &mut Counts) {
     let path = root.join(relative);
-    let files: Vec<String> = fs::read_dir(&path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|item| item.file_type().is_ok_and(|t| t.is_file()))
-        .map(|item| item.file_name().to_string_lossy().into_owned())
-        // Hidden files, RustGIS's own marker among them, aren't the package's data.
-        .filter(|name| !name.starts_with('.'))
-        .collect();
-    let lower: HashSet<String> = files.iter().map(|f| f.to_lowercase()).collect();
-    for file in files {
+    // Every name there, links among them, for a file's companions (a world file, a `.shp`).
+    let beside: HashSet<String> = entries.iter().map(|(name, _)| name.to_lowercase()).collect();
+    // Hidden files, RustGIS's own marker among them, aren't the package's data.
+    for (file, _) in entries.iter().filter(|(name, kind)| *kind == Kind::File && !name.starts_with('.')) {
         let lowered = file.to_lowercase();
         let Some((stem, ext)) = lowered.rsplit_once('.') else { continue };
         if let Some(kind) = LeftOut::of(ext) {
             *left.entry(kind).or_default() += 1;
             continue;
         }
-        if is_data_file(stem, ext, &lower, &path.join(&file)) {
-            items.push(relative.join(&file));
+        if is_data_file(stem, ext, &beside, &path.join(file)) {
+            items.push(relative.join(file));
         }
     }
 }
@@ -1329,10 +1361,18 @@ fn is_data_file(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) ->
         return false;
     }
     if matches!(ext, "png" | "jpg" | "jpeg") {
-        // A picture is a raster only where something places it on the map.
-        return crate::raster::world::places(path);
+        // A picture is a raster only where a world file beside it places it on the map: looked
+        // for among the names there first, so a folder of photos isn't listed again for each.
+        let world = crate::raster::world::names(Path::new(&format!("{stem}.{ext}")));
+        let named = world.iter().any(|w| beside.contains(&w.to_string_lossy().to_lowercase()));
+        return named && crate::raster::world::places(path);
     }
-    crate::formats::by_extension(ext).is_some() || crate::raster::is_raster_name(&format!("x.{ext}"))
+    let name = format!("x.{ext}");
+    crate::formats::by_extension(ext).is_some()
+        || crate::raster::is_raster_name(&name)
+        // A raster read through GDAL (ERDAS Imagine, JPEG 2000, netCDF…); a geodatabase is a
+        // folder, listed by itself.
+        || crate::raster::gdal::is_gdal_raster_name(&name)
 }
 
 /// Whether the text file at `path` begins like a delimited table: its first two lines split into

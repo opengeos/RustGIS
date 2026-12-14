@@ -931,3 +931,25 @@ fn every_folder_that_couldn_t_be_removed_is_counted() {
     assert_eq!((named.len(), total), (MAX_UNREMOVED_NAMED, 40));
     assert_eq!(take_unremoved(), (Vec::new(), 0));
 }
+
+#[test]
+fn a_raster_read_through_gdal_is_a_dataset_and_a_picture_without_a_world_file_isn_t() {
+    let dir = folder_of(&["p30/elevation.img", "p30/elevation.rrd", "p30/scan.jp2", "p30/photo.png", "p30/photo.txt"]);
+    let found = contents(dir.path());
+    assert_eq!(found.items, [PathBuf::from("p30/elevation.img"), PathBuf::from("p30/scan.jp2")]);
+}
+
+#[test]
+fn a_folder_that_can_t_be_read_is_counted() {
+    let dir = folder_of(&["p30/a.geojson"]);
+    let mut left = Counts::new();
+    // Not a folder, and a folder that isn't there: neither can be listed.
+    assert!(listing(&dir.path().join("p30/a.geojson"), &mut left).is_empty());
+    assert!(listing(&dir.path().join("gone"), &mut left).is_empty());
+    assert_eq!(left.into_iter().collect::<Vec<_>>(), [(LeftOut::Unreadable, 2)]);
+    // One that can be read counts nothing.
+    let mut left = Counts::new();
+    assert_eq!(listing(&dir.path().join("p30"), &mut left).len(), 1);
+    assert!(left.is_empty());
+    assert!(contents(dir.path()).left_out.is_empty());
+}
