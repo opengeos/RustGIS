@@ -1,0 +1,147 @@
+//! Convert To Annotation keeps a callout's line back to its feature (#4558).
+
+use super::*;
+
+/// Each placed label's callout line as the map draws it (from the feature to the text), in the
+/// command's view, by text.
+fn lines(s: &Session, layer: &str) -> Vec<(String, [f32; 4])> {
+    let mut map = s.map().detached();
+    let id = map.layer_by_name(layer).unwrap().id;
+    map.layer_mut(id).unwrap().labels.enabled = true;
+    let (width, height) = s.view_size;
+    let view = rustgis_render::View { width, height, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let frame = rustgis_render::render_offscreen(&mut map, &view).expect("a frame");
+    frame
+        .keyed_labels()
+        .filter(|(k, _)| k.0 == id)
+        .filter_map(|(_, l)| {
+            let [x0, y0, x1, y1] = rustgis_render::callout_to(l)?;
+            Some((l.text.clone(), [l.x + x0, l.y + y0, l.x + x1, l.y + y1]))
+        })
+        .collect()
+}
+
+/// A world whose city labels are crowded enough that callouts move some.
+fn crowded() -> Session {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "callout": 60, "clearance": 10, "otherPositions": false})).unwrap();
+    s
+}
+
+fn near(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0
+}
+
+#[test]
+fn a_label_a_callout_moved_converts_with_its_line_back_to_its_feature() {
+    let mut s = crowded();
+    let before = lines(&s, "Cities");
+    assert!(!before.is_empty(), "the sample view leaves some city labels moved by a callout");
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    // Said with the count of labels a callout moved, the few whose text covers their point drawing no line.
+    let said = s
+        .notices_since(mark)
+        .iter()
+        .map(|n| n.text.clone())
+        .find(|t| t.contains("a callout moved keep"))
+        .expect("the callouts kept are said");
+    let n: usize = said.split(": ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok()).expect("a count");
+    let ds = &s.map().layer_by_name("Cities Annotation").unwrap().dataset;
+    let from = ds.field_index("FROM_X").unwrap();
+    let held = (0..ds.features.len()).filter(|row| !ds.value(*row, from).is_null()).count();
+    assert_eq!(n, held, "{said}");
+    assert!(held >= before.len() && held <= before.len() + 10, "{held} held, {} drawn", before.len());
+    let text = ds.field_index("TEXT").unwrap();
+    let names: Vec<String> = (0..ds.features.len()).map(|row| ds.value(row, text).to_string()).collect();
+    assert!(before.iter().all(|(t, _)| names.iter().filter(|n| *n == t).count() == 1), "a text is shared by two labels");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedCalloutLine)));
+    let after = lines(&s, "Cities Annotation");
+    for (text, [fx, fy, ..]) in &before {
+        let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
+        assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
+    }
+    assert_eq!(after.len(), before.len(), "only the labels a callout moved get a line");
+}
+
+#[test]
+fn without_callouts_the_annotation_has_no_line_fields() {
+    let mut s = world();
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let layer = s.map().layer_by_name("Cities Annotation").unwrap();
+    assert!(layer.dataset.field_index("FROM_X").is_none() && layer.labels.default.callout_from.is_none());
+    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("callout")));
+}
+
+#[test]
+fn a_label_moved_by_hand_gets_no_line() {
+    let mut s = crowded();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    // Every label moved by hand: a callout moves none of them.
+    let ids: Vec<u64> = s.map().layer(id).unwrap().dataset.features.rows().map(|f| f.id()).collect();
+    for (n, fid) in ids.into_iter().enumerate() {
+        s.map_mut().layer_mut(id).unwrap().labels.default.move_label(fid, Some([10.0 + n as f64 * 0.01, 20.0]));
+    }
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").unwrap().dataset.field_index("FROM_X").is_none());
+}
+
+#[test]
+fn the_setting_is_read_leniently() {
+    let class = serde_json::to_value(&world().map().layers[0].labels.default).unwrap();
+    let read = |v: serde_json::Value| {
+        let mut c = class.clone();
+        c["callout_from"] = v;
+        serde_json::from_value::<rustgis_map::LabelClass>(c).unwrap().callout_from
+    };
+    assert_eq!(read(json!(["X", "Y"])), Some(["X".to_owned(), "Y".to_owned()]));
+    assert_eq!(read(json!(["X", " "])), None);
+    assert_eq!(read(json!(["X"])), None);
+    assert_eq!(read(json!(7)), None);
+}
+
+#[test]
+fn the_fixture_reads_back_and_a_conversion_saves_with_its_capability() {
+    isolate_plugins();
+    let fixture = Session::new(Project::from_json(include_str!("../../../../schema/fixtures/label_callout_from.rgis")).unwrap());
+    assert!(!fixture.notices.iter().any(|n| n.text.contains("callout")), "{:?}", fixture.notices);
+    let kept = fixture.map().layer_by_name("picos").unwrap().labels.default.callout_from.clone();
+    assert_eq!(kept, Some(["FROM_X".to_owned(), "FROM_Y".to_owned()]));
+    let mut s = crowded();
+    let requires = |s: &Session| serde_json::to_value(&s.project).unwrap()["requires"].to_string();
+    assert!(!requires(&s).contains("label-callout-from"));
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(requires(&s).contains("label-callout-from"), "{}", requires(&s));
+}
+
+#[test]
+fn symbology_with_a_line_from_fields_is_not_pasted_where_they_are_missing() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(s.map().layer_by_name("Cities Annotation").unwrap().labels.default.callout_from.is_some());
+    s.run("layer.copySymbology", &json!({"layer": "Cities Annotation"})).unwrap();
+    s.run("layer.pasteSymbology", &json!({"layer": "Rivers"})).ok();
+    s.run("layer.pasteSymbology", &json!({"layer": "Cities"})).ok();
+    for name in ["Cities", "Rivers"] {
+        let class = &s.map().layer_by_name(name).unwrap().labels.default;
+        assert!(class.callout_from.is_none(), "{name} took a line it has no fields for");
+    }
+}
+
+#[test]
+fn a_damaged_line_setting_is_said_on_opening_and_a_clean_one_is_not() {
+    let said = |v: &serde_json::Value| {
+        let s = Session::new(Project::from_json(&v.to_string()).unwrap());
+        s.notices.iter().filter(|n| n.text.contains("callout line setting")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    let clean: serde_json::Value = serde_json::to_value(&world().project).unwrap();
+    let mut fine = clean.clone();
+    fine["maps"][0]["layers"][0]["labels"]["callout_from"] = json!(["a", "b"]);
+    assert!(said(&clean).is_empty() && said(&fine).is_empty());
+    let mut damaged = clean.clone();
+    damaged["maps"][0]["layers"][0]["labels"]["callout_from"] = json!(["a"]);
+    damaged["maps"][0]["layers"][1]["labels"]["callout_from"] = json!(7);
+    let notes = said(&damaged);
+    assert!(notes.len() == 1 && notes[0].contains("2 callout line setting(s)"), "{notes:?}");
+}

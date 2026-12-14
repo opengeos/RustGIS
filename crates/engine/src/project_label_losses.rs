@@ -240,6 +240,8 @@ struct Class {
     #[serde(default)]
     callout: Option<serde_json::Value>,
     #[serde(default)]
+    callout_from: Option<serde_json::Value>,
+    #[serde(default)]
     square_to: Option<serde_json::Value>,
     #[serde(default)]
     guide: Option<serde_json::Value>,
@@ -275,6 +277,8 @@ struct Labels {
     moved: MoveCount,
     #[serde(default)]
     callout: Option<serde_json::Value>,
+    #[serde(default)]
+    callout_from: Option<serde_json::Value>,
     #[serde(default)]
     line_offset: Option<serde_json::Value>,
     #[serde(default)]
@@ -343,6 +347,14 @@ fn adjusted_callout(value: Option<&serde_json::Value>) -> bool {
         !v.is_null()
             && v.as_bool() != Some(false)
             && v.as_f64().is_none_or(|n| n != 0.0 && !rustgis_map::symbology::CALLOUT_REACH.contains(&n))
+    })
+}
+
+/// A callout line's two fields (#4558) that don't read: not two names. Dropped, so its labels draw
+/// no line; null is none.
+fn dropped_callout_from(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|v| {
+        !v.is_null() && !v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| n.as_str().is_some_and(|n| !n.trim().is_empty())))
     })
 }
 
@@ -514,6 +526,7 @@ fn count<'a>(
     let (mut moves, mut callouts, mut offsets, mut flags, mut squares, mut stretches) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut guides, mut weights, mut clearances, mut duplicates) = (0usize, 0usize, 0usize, 0usize);
     let (mut obstacles, mut stacks, mut least, mut overruns) = (0usize, 0usize, 0usize, 0usize);
+    let mut callout_lines = 0usize;
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
     for layer in raw {
         diagrams = diagrams.plus(layer.diagram);
@@ -521,6 +534,7 @@ fn count<'a>(
         classes.add(labels);
         moves = moves.saturating_add(labels.moved.0);
         callouts = callouts.saturating_add(usize::from(adjusted_callout(labels.callout.as_ref())));
+        callout_lines = callout_lines.saturating_add(usize::from(dropped_callout_from(labels.callout_from.as_ref())));
         offsets = offsets.saturating_add(usize::from(adjusted_line_offset(labels.line_offset.as_ref())));
         overruns = overruns.saturating_add(usize::from(adjusted_overrun(labels.overrun.as_ref())));
         flags = flags.saturating_add(usize::from(damaged_flag(labels.show_all.as_ref())));
@@ -537,6 +551,7 @@ fn count<'a>(
         for class in &labels.classes {
             moves = moves.saturating_add(class.moved.0);
             callouts = callouts.saturating_add(usize::from(adjusted_callout(class.callout.as_ref())));
+            callout_lines = callout_lines.saturating_add(usize::from(dropped_callout_from(class.callout_from.as_ref())));
             offsets = offsets.saturating_add(usize::from(adjusted_line_offset(class.line_offset.as_ref())));
             overruns = overruns.saturating_add(usize::from(adjusted_overrun(class.overrun.as_ref())));
             flags = flags.saturating_add(usize::from(damaged_flag(class.show_all.as_ref())));
@@ -595,6 +610,9 @@ fn count<'a>(
         messages.push(format!(
             "{name}: {squares} perpendicular label line setting(s) dropped (labelled as auto) or adjusted while opening {what}"
         ));
+    }
+    if callout_lines > 0 {
+        messages.push(format!("{name}: {callout_lines} callout line setting(s) that didn't read dropped while opening {what}"));
     }
     if guides > 0 {
         messages.push(format!("{name}: {guides} label guide setting(s) that didn't read dropped while opening {what}"));

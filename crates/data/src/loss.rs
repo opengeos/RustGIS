@@ -323,6 +323,12 @@ loss_codes! {
         "A layer's saved label moves were dropped because the label class they belong to isn't in the labels put on the layer (a saved style applied, or symbology pasted): the labels are drawn where the placement puts them.",
         "Move the labels again, or put on labels that have a class of the same name as the one the moves belong to.",
     ),
+    DroppedCalloutLine => (
+        "dropped.callout-line",
+        Dropped,
+        "Convert To Annotation could not keep the line of a callout back to its feature, because the feature's point has no longitude and latitude: the annotation has the label's text where the map drew it, with no line.",
+        "Convert the layer again in a system that can be given in longitude and latitude, or draw the line yourself.",
+    ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",
         Dropped,

@@ -8394,6 +8394,13 @@ fn render_frame_attempt(
             } else {
                 Vec::new()
             };
+            // Each class's two fields a callout's line starts at (#4558), looked up once.
+            let label_from: Vec<Option<[usize; 2]>> = if labels.enabled && !display.paused {
+                let field = |name: &String| ds_ptr.field_index(name);
+                labels.in_order().map(|c| c.callout_from.as_ref().and_then(|[x, y]| Some([field(x)?, field(y)?]))).collect()
+            } else {
+                Vec::new()
+            };
             // For each class: `None` when it labels nothing here, else its field (if it has one).
             let label_fields: Vec<Option<Option<usize>>> = if labels.enabled && !display.paused {
                 labels
@@ -8634,6 +8641,15 @@ fn render_frame_attempt(
                         // Its feature's place, for a callout's line back to it: off the screen too
                         // when the label was moved into view.
                         let mut anchor = point.or_else(|| moved.and_then(|_| ctx.screen(c)));
+                        // A converted annotation keeps its feature's place in two fields (in longitude
+                        // and latitude, as a moved label's place is): the line starts there (#4558).
+                        let from = label_from.get(ci).copied().flatten().filter(|_| class.callout.is_some()).and_then(|[fx, fy]| {
+                            let at = |i: usize| ds_ptr.value(row, i).as_f64();
+                            let c = Coord::new(at(fx)?, at(fy)?);
+                            let c = if globe.is_some() { Some(c) } else { flat.forward_checked(c) }?;
+                            ctx.screen(c)
+                        });
+                        anchor = from.or(anchor);
                         // (Along a line, the label is put on its stretch in view below.)
                         let (x, y) = point.unwrap_or_default();
                         let Some(fi) = label_fields.get(ci).copied().flatten() else { continue };

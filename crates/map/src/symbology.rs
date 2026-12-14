@@ -3279,6 +3279,11 @@ pub struct LabelClass {
     /// none keeps every label in its spot. Labels along lines aren't moved.
     #[serde(default, deserialize_with = "de_callout", skip_serializing_if = "Option::is_none")]
     pub callout: Option<f32>,
+    /// Where a callout's line starts, per feature (#4558): the fields holding its x and y in the
+    /// layer's coordinates, as a converted annotation keeps its feature's point (the label itself
+    /// is on the annotation's point). A feature with either empty starts it at its own point.
+    #[serde(default, deserialize_with = "de_callout_from", skip_serializing_if = "Option::is_none")]
+    pub callout_from: Option<[String; 2]>,
     /// The line layer a point's label is turned square to when placed
     /// [`Perpendicular`](LabelPlacement::Perpendicular) (#2263); none labels it as `Auto`.
     #[serde(default, deserialize_with = "de_square_to", skip_serializing_if = "Option::is_none")]
@@ -3428,6 +3433,12 @@ pub const DEFAULT_CALLOUT: f32 = 40.0;
 /// A callout's longest line as a class keeps it, within [`CALLOUT_REACH`]; none for no number.
 pub fn callout_reach(v: f64) -> Option<f32> {
     v.is_finite().then(|| v.clamp(*CALLOUT_REACH.start(), *CALLOUT_REACH.end()) as f32)
+}
+
+/// Reads two field names; anything else, or a blank name, is none.
+fn de_callout_from<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[String; 2]>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<[String; 2]>(v).ok().filter(|f| f.iter().all(|n| !n.trim().is_empty())))
 }
 
 /// Reads positive finite lengths within the supported range; damaged and disabled values stay off.
@@ -4166,6 +4177,7 @@ impl LabelClass {
             clearance: DEFAULT_LABEL_CLEARANCE,
             remove_duplicates: None,
             callout: None,
+            callout_from: None,
             square_to: None,
             guide: None,
             fit: LabelFit::Off,
