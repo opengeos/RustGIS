@@ -29,7 +29,7 @@ pub struct Reads {
     cancelled: VecDeque<Asked>,
     /// Add Data asked for while a project is read to open, by its parameters: asked for once the
     /// project opens, in it ([`follow_open`]), or said not added if it doesn't.
-    after_open: Vec<(&'static str, Value)>,
+    after_open: Vec<(String, Value)>,
     #[cfg(test)]
     fail_spawn: bool,
 }
@@ -260,8 +260,7 @@ fn run_presented(
     // Data asked for while a project opens is for that project: asked for there once it opens, as
     // what is asked for in one project may not land in another ([`follow_open`]).
     if command == "layer.addData" && then.is_none() && presentation.is_none() && opening(app) {
-        app.reads.after_open.push((command, p));
-        return Ok(json!({"waiting": tl!("added once the project being opened opens").to_string()}));
+        return hold_for_open(app, command, p);
     }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
@@ -1068,18 +1067,28 @@ fn revision(app: &RustGisApp) -> (u64, Option<u64>, u64) {
 fn follow_open(app: &mut RustGisApp, was: u64) {
     crate::layerchooser::follow_open(app, was);
     for (command, p) in std::mem::take(&mut app.reads.after_open) {
-        // A refusal says why itself, as a dropped file's does.
-        let _ = run(app, command, p);
+        // Asked for as it was: the same route, now in the opened project. A refusal says why itself.
+        let _ = app.run(&command, p);
     }
 }
 
-/// Add Data asked for while an open was read, once no open is under way or waiting and it didn't
-/// land: said not added.
+/// Data asked for while a project opens: held, and asked for in the project once it opens
+/// ([`follow_open`]), as what is asked for in one project may not land in another.
+pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Result<Value, String> {
+    app.reads.after_open.push((command.to_string(), p));
+    Ok(json!({"waiting": tl!("added once the project being opened opens").to_string()}))
+}
+
+/// Data asked for while an open was read, held or waiting to be chosen from, once no open is under
+/// way or waiting and it didn't land: dropped, and said not added.
 fn left_after_open(app: &mut RustGisApp) {
-    if app.reads.after_open.is_empty() || opening(app) {
+    if opening(app) {
         return;
     }
-    let n = std::mem::take(&mut app.reads.after_open).len();
+    let n = std::mem::take(&mut app.reads.after_open).len() + crate::layerchooser::open_not_landed(app);
+    if n == 0 {
+        return;
+    }
     let text = if n == 1 {
         tl!("A file asked for while a project was opening wasn't added, as the project didn't open: add it again.").to_string()
     } else {
@@ -2748,9 +2757,16 @@ mod tests {
         let layers = app.session.map().layers.len();
         app.run("project.open", json!({"path": broken.display().to_string()})).unwrap();
         app.run("layer.addData", add).unwrap();
+        // A file whose layers are to be chosen (Add Data asks whether to link a GeoJSON file) is
+        // dropped too: it was for the project that didn't open.
+        let linked = dir.path().join("towns.geojson");
+        std::fs::write(&linked, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        crate::layerchooser::add_file(&mut app, &linked.display().to_string()).unwrap();
+        assert_eq!(app.ui.choosing.len(), 1);
         landed(&mut app, 60);
         assert_eq!(app.session.map().layers.len(), layers);
-        assert!(app.session.notices.iter().any(|n| n.text.contains("wasn't added")), "{:?}", app.session.notices);
+        assert!(app.ui.choosing.is_empty(), "the file asked for the project that didn't open isn't asked about");
+        assert!(app.session.notices.iter().any(|n| n.text.starts_with("2 files asked for")), "{:?}", app.session.notices);
     }
 
     /// An open whose thread the system refuses isn't read on the window: it says so, and the open

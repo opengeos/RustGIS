@@ -4463,9 +4463,15 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
-            // Data asked for while a project opens waits for it, to go into it.
-            if id == "layer.addData" && readjob::opening(self) {
-                return readjob::run(self, "layer.addData", params);
+            // Data asked for while a project opens waits for it, to go into it. Repairing a source
+            // or adding a service's layer changes the project the open replaces: refused.
+            if readjob::opening(self) {
+                if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase") {
+                    return readjob::hold_for_open(self, id, params);
+                }
+                if matches!(id, "service.add" | "layer.repairSource") {
+                    return Err(tl!("A project is opening: wait for it, or cancel it, then try again.").into());
+                }
             }
             if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
                 return spectralui::start(self, params, None);

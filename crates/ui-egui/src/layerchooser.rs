@@ -223,6 +223,15 @@ pub(crate) fn follow_open(app: &mut RustGisApp, was: u64) {
     }
 }
 
+/// The files asked for while a project was read to open that didn't open: dropped (their listings
+/// stopped), as they were for it, not the project still open. How many, for the notice.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_not_landed(app: &mut RustGisApp) -> usize {
+    let before = app.ui.choosing.len();
+    app.ui.choosing.retain(|c| !c.follows_open);
+    before - app.ui.choosing.len()
+}
+
 /// Shows the first file waiting to be chosen from; one that turns out to hold a single layer (or
 /// can't be listed) is added as it would have been.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
