@@ -569,6 +569,18 @@ loss_codes! {
         "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.",
         "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
     ),
+    DroppedPackageDocument => (
+        "dropped.package-document",
+        Dropped,
+        "An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: RustGIS opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.",
+        "Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there."
+    ),
+    DroppedPackageItem => (
+        "dropped.package-item",
+        Dropped,
+        "An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt) or a style (.stylx, .style) that RustGIS does not use, so it was left out.",
+        "Use the toolbox or the style in ArcGIS; the package's data is added without them."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,

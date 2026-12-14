@@ -294,6 +294,18 @@ A PDF page's coordinates were left out, because they are in a form RustGIS does 
 
 **What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
 
+### `dropped.package-document` { #dropped.package-document }
+
+An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: RustGIS opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.
+
+**What to do:** Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there.
+
+### `dropped.package-item` { #dropped.package-item }
+
+An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt) or a style (.stylx, .style) that RustGIS does not use, so it was left out.
+
+**What to do:** Use the toolbox or the style in ArcGIS; the package's data is added without them.
+
 ### `dropped.anchored` { #dropped.anchored }
 
 A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.

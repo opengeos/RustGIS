@@ -340,6 +340,10 @@ pub const MARKER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "svg"];
 /// (`purpose == "project"`).
 pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "geolibre", "json"];
 
+/// ArcGIS packages, which the desktop's Add Data and Open Project unpack and add the data of
+/// (#4159); the browser has no folder to unpack them to.
+pub const ESRI_PACKAGE_EXTS: [&str; 5] = ["ppkx", "mpkx", "lpkx", "mpk", "lpk"];
+
 /// Extensions offered by the GeoLibre project import, on the desktop (`ui.openItem`) and in the
 /// browser (`purpose == "geolibre"`).
 pub const GEOLIBRE_EXTS: &[&str] = &["geolibre", "json"];
@@ -6191,6 +6195,9 @@ impl RustGisApp {
                         rustgis_engine::data::raster::gdal::EXTENSIONS,
                         // PDF pages, GeoPDFs placed by their coordinates, where this build reads them (#2336).
                         if rustgis_engine::data::raster::PDF_PAGES { &["pdf"][..] } else { &[][..] },
+                        // ArcGIS packages, unpacked and their data added (#4159).
+                        #[cfg(not(target_arch = "wasm32"))]
+                        &ESRI_PACKAGE_EXTS[..],
                     ]
                     .concat(),
                     tl!("Vector and raster data"),
@@ -6209,7 +6216,16 @@ impl RustGisApp {
                     }
                     open("project");
                     self.ui.backstage = false;
-                } else if let Some(path) = dialogs::pick_open(PROJECT_EXTS, tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")) {
+                } else if let Some(path) = dialogs::pick_open(
+                    &[PROJECT_EXTS, &ESRI_PACKAGE_EXTS[..]].concat(),
+                    tl!("Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)"),
+                ) {
+                    // An ArcGIS package's data is added as Add Data adds it: asking which, read
+                    // on a thread of its own (#4159).
+                    if rustgis_engine::project::open_command(&path) == "layer.addData" && layerchooser::is_package(&path) {
+                        self.ui.backstage = false;
+                        return layerchooser::add_file(self, &path);
+                    }
                     // A QGIS project opens as a new map of this one.
                     let lower = path.to_ascii_lowercase();
                     let cmd = if lower.ends_with(".qgs") || lower.ends_with(".qgz") {

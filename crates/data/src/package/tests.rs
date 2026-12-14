@@ -406,10 +406,13 @@ fn a_package_the_disk_has_no_room_for_is_refused_before_anything_is_written() {
     assert!(e.contains("Sample.ppkx: unpacking needs") && e.contains(dirs::PACKAGES_ENV), "{e}");
     assert_eq!(names(dir.path()), ["Sample.ppkx"], "not even the packages folder");
     // On a large disk the spare is 5% of it.
-    DISK_SPACE.with(|d| d.set(Some((bytes + 2 * gib, 100 * gib))));
-    assert!(unpack(&package).unwrap_err().to_string().contains("5.0 GiB of which is kept spare"));
+    DISK_SPACE.with(|d| d.set(Some((bytes + 2 * gib, 60 * gib))));
+    assert!(unpack(&package).unwrap_err().to_string().contains("3.0 GiB of which is kept spare"));
+    // On a very large disk, no more than 4 GiB: a small package on a 2 TB disk with 12 GiB free.
+    DISK_SPACE.with(|d| d.set(Some((bytes + 3 * gib, 2048 * gib))));
+    assert!(unpack(&package).unwrap_err().to_string().contains("4.0 GiB of which is kept spare"));
     // With room, it unpacks.
-    DISK_SPACE.with(|d| d.set(Some((bytes + 6 * gib, 100 * gib))));
+    DISK_SPACE.with(|d| d.set(Some((bytes + 12 * gib, 2048 * gib))));
     let unpacked = unpack(&package);
     DISK_SPACE.with(|d| d.set(None));
     assert!(!unpacked.unwrap().reused);
@@ -815,4 +818,77 @@ fn hostile_bytes_never_panic_or_leave_a_folder() {
         }
         assert!(in_packages(dir.path()).is_empty(), "round {round}");
     }
+}
+
+/// A folder of `files` (empty ones; a name ending in `/` a folder).
+fn folder_of(files: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for f in files {
+        let path = dir.path().join(f);
+        if f.ends_with('/') {
+            fs::create_dir_all(&path).unwrap();
+        } else {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+        }
+    }
+    dir
+}
+
+#[test]
+fn a_package_s_contents_are_its_common_data_and_its_newest_version_folder() {
+    let dir = folder_of(&[
+        "esriinfo/item.pkinfo",
+        "esriinfo/thumbnail/thumbnail.png",
+        "commondata/shared.gdb/a00000001.gdbtable",
+        "commondata/userdata/towns.shp",
+        "commondata/userdata/towns.dbf",
+        "commondata/userdata/towns.shx",
+        "commondata/userdata/towns.shp.xml",
+        "commondata/userdata/notes.txt",
+        "commondata/userdata/lookup.dbf",
+        "p20/old.aprx",
+        "p20/chile.gdb/a00000001.gdbtable",
+        "p30/chile.aprx",
+        "p30/chile.mapx",
+        "p30/chile.gdb/a00000001.gdbtable",
+        "p30/rasters/dem.tif",
+        "p30/rasters/dem.tif.aux.xml",
+        "p30/rasters/photo.jpg",
+        "p30/tools.atbx",
+        "p30/styles/house.stylx",
+        "other/stray.shp",
+    ]);
+    let found = contents(dir.path());
+    let items: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(
+        items,
+        [
+            "commondata/shared.gdb",
+            "commondata/userdata/lookup.dbf",
+            "commondata/userdata/towns.shp",
+            "p30/chile.gdb",
+            "p30/rasters/dem.tif"
+        ]
+    );
+    assert_eq!(found.version.as_deref(), Some("p30"));
+    assert_eq!(found.other_versions, ["p20"]);
+    // In the folders looked through: the project and map, a toolbox, a style; not p20's project.
+    assert_eq!(found.left_out, [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1)]);
+}
+
+#[test]
+fn versions_are_told_apart_by_number_and_a_package_without_them_is_looked_through_whole() {
+    let dir = folder_of(&["v10/a.shp", "v107/b.shp", "V9/c.shp"]);
+    let found = contents(dir.path());
+    assert_eq!(found.version.as_deref(), Some("v107"));
+    assert_eq!(found.other_versions, ["v10", "V9"]);
+    assert_eq!(found.items, [PathBuf::from("v107/b.shp")]);
+
+    // RustGIS's own marker, and other hidden files and folders, aren't the package's data.
+    let dir = folder_of(&["esriinfo/item.pkinfo", "data/roads.geojson", "parcels.gpkg", "readme.txt", MARKER, ".hidden/x.geojson"]);
+    let found = contents(dir.path());
+    assert_eq!(found.version, None);
+    assert_eq!(found.items, [PathBuf::from("data/roads.geojson"), PathBuf::from("parcels.gpkg")]);
+    assert!(found.left_out.is_empty());
 }

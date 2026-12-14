@@ -1177,6 +1177,13 @@ pub struct Session {
     /// neighbourhood. Not in the project. A script or model's copy (`workflows::ahead_on_copy`)
     /// takes it; other copies (a layout preview, a QGIS import) run no zoom to a point.
     point_scale: Option<f64>,
+    /// Where ArcGIS packages are unpacked ([`Session::set_packages_folder`]); `None` for the
+    /// default, the user's documents ([`rustgis_data::dirs::packages_dir`]).
+    packages_folder: Option<std::path::PathBuf>,
+    /// The unpacked packages whose left-out parts this session has said, so that adding their
+    /// layers one at a time (as the layer picker does) says them once. The browser opens none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) packages_said: std::collections::HashSet<std::path::PathBuf>,
     /// Mensuration results (Imagery › Mensuration › Results).
     pub measurements: Vec<serde_json::Value>,
     /// The last topology check's errors (Edit › Error Inspector).
@@ -1829,6 +1836,9 @@ impl Session {
             measurements: Vec::new(),
             auto_cache: false,
             point_scale: None,
+            packages_folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            packages_said: std::collections::HashSet::new(),
             postgis: None,
             saved_over: Vec::new(),
             undo: Vec::new(),
@@ -5343,6 +5353,21 @@ impl Session {
         }
         self.point_scale = scale;
         Ok(())
+    }
+
+    /// Sets where ArcGIS packages are unpacked, each to a folder of its own (Add Data of a `.ppkx`,
+    /// `.mpkx`, `.lpkx`, `.mpk` or `.lpk`); `None` for the default, `RustGIS/Packages` among the
+    /// user's documents. `RUSTGIS_PACKAGES_DIR`, when set, wins over both.
+    pub fn set_packages_folder(&mut self, folder: Option<std::path::PathBuf>) {
+        self.packages_folder = folder;
+    }
+
+    /// Where ArcGIS packages are unpacked now: `RUSTGIS_PACKAGES_DIR`, else the folder set
+    /// ([`Session::set_packages_folder`]), else the default; `None` when there is none (no
+    /// documents folder, or the browser).
+    pub fn packages_folder(&self) -> Option<std::path::PathBuf> {
+        let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        named.or_else(|| self.packages_folder.clone()).or_else(rustgis_data::dirs::packages_dir)
     }
 
     /// Whether `scale` is one [`Session::set_point_scale`] takes: a number from 1 to 1,000,000,000.

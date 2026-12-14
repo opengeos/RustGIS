@@ -1,0 +1,297 @@
+//! ArcGIS packages opened by Add Data (#4159): a project package (`.ppkx`), map package
+//! (`.mpkx`) or layer package (`.lpkx`), or ArcMap's `.mpk` and `.lpk`, is unpacked to a folder of
+//! its own in the packages folder ([`Session::packages_folder`], reused when it is there already)
+//! and the datasets it holds are added: those in `commondata/` and in its newest version folder
+//! ([`rustgis_data::package::contents`]). Each is named by its path inside the package
+//! (`p30/chile.gdb`), and a layer of one by that path and its own name (`p30/chile.gdb/roads`),
+//! as `info.fileLayers` lists them and Add Data's `"layer"` takes them.
+//!
+//! What the package holds that isn't data (its project, maps and layers, toolboxes and styles) is
+//! said with its loss code; its older version folders, copies of the same data, are said too.
+//!
+//! In the desktop app the unpack and the datasets' reads run on Add Data's read thread
+//! ([`ahead`]), with progress and Cancel. Native only: the browser has no folder to unpack to.
+
+use std::path::{Path, PathBuf};
+
+use rustgis_data::package::{self, Contents, LeftOut, Unpacked};
+use serde_json::{Value, json};
+
+use super::{b, ps};
+use crate::{CmdResult, Session};
+
+const NAME: &str = "Add Data";
+
+/// The most datasets of a package an error names.
+const MAX_NAMED: usize = 12;
+
+/// Whether `path` names an ArcGIS package (by its extension, in any case).
+pub(crate) fn is_package(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase()).is_some())
+}
+
+/// A package unpacked, with what it holds and the datasets Add Data opens from it.
+struct Opened {
+    unpacked: Unpacked,
+    contents: Contents,
+    members: Vec<Member>,
+}
+
+/// One dataset to add: Add Data's parameters for it, and its read when one was made ahead.
+struct Member {
+    item: String,
+    params: Value,
+    ready: Option<super::reads::Ready>,
+}
+
+/// What [`ahead`] read: the package opened, or why not, and the unpacking folders that couldn't
+/// be removed meanwhile.
+pub(crate) struct PackageRead {
+    opened: Result<Opened, String>,
+    unremoved: Vec<PathBuf>,
+}
+
+/// The key a package's read is placed under: the whole call, as `"layer"` picks what it reads.
+fn key(p: &Value) -> String {
+    format!("package:{p}")
+}
+
+/// The packages folder for `s`, or why there is none.
+fn folder(s: &Session, path: &str) -> Result<PathBuf, String> {
+    s.packages_folder().ok_or_else(|| {
+        format!(
+            "{path}: there is no folder to unpack packages to (no documents folder); name one with {}",
+            rustgis_data::dirs::PACKAGES_ENV
+        )
+    })
+}
+
+/// An item's path inside the package, with `/` between its parts on every system.
+fn item_name(item: &Path) -> String {
+    item.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
+/// `"layer"` names, or every dataset.
+fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
+    let unpacked = package::unpack_within(Path::new(path), packages, package::Limits::default()).map_err(|e| e.to_string())?;
+    let contents = package::contents(&unpacked.folder);
+    let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    let names: Vec<String> = contents.items.iter().map(|item| item_name(item)).collect();
+    if names.is_empty() {
+        return Err(if unpacked.reused {
+            // Its datasets removed from the folder since: unpacked again once the folder is gone.
+            format!(
+                "{shown}: the folder it was unpacked to, {}, holds none of its data now; remove that folder to unpack the package again",
+                unpacked.folder.display()
+            )
+        } else {
+            format!("{shown}: the package holds no data RustGIS opens")
+        });
+    }
+    // What each dataset is given: Add Data's own parameters but for the package's path and pick.
+    let given = |item: &Path, layer: Option<&str>| {
+        let mut q = p.clone();
+        if let Some(q) = q.as_object_mut() {
+            q.remove("name");
+            q.remove("layer");
+            q.insert("path".into(), json!(unpacked.folder.join(item).display().to_string()));
+            if let Some(layer) = layer {
+                q.insert("layer".into(), json!(layer));
+            }
+        }
+        q
+    };
+    let members = match ps(p, "layer").map(|l| l.trim().replace('\\', "/")).filter(|l| !l.is_empty()) {
+        None => contents
+            .items
+            .iter()
+            .zip(&names)
+            .map(|(item, name)| Member { item: name.clone(), params: given(item, None), ready: None })
+            .collect(),
+        Some(want) => {
+            // Part by part, without regard to case: a dataset's parts, then what is left (its
+            // layer, as the dataset names it).
+            let parts: Vec<&str> = want.split('/').collect();
+            let found = contents.items.iter().zip(&names).find_map(|(item, name)| {
+                let own: Vec<&str> = name.split('/').collect();
+                let same = own.len() <= parts.len() && own.iter().zip(&parts).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+                same.then(|| (item, name, parts.get(own.len()..).map(|rest| rest.join("/")).filter(|rest| !rest.is_empty())))
+            });
+            let Some((item, name, layer)) = found else {
+                let mut listed = names.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
+                if names.len() > MAX_NAMED {
+                    listed.push_str(", …");
+                }
+                return Err(format!("{shown}: no layer '{want}' in the package (it holds: {listed})"));
+            };
+            vec![Member { item: name.clone(), params: given(item, layer.as_deref()), ready: None }]
+        }
+    };
+    Ok(Opened { unpacked, contents, members })
+}
+
+/// Add Data's read of a package, made on its read thread: the package unpacked (or its folder
+/// found), and each dataset's own read made after it, as Add Data makes it for that file. The
+/// command takes it ([`add`]); the unpack's progress and Cancel are the read's.
+pub(crate) fn ahead(s: &Session, p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
+    let path = ps(p, "path")?.to_string();
+    let packages = folder(s, &path).ok()?;
+    let p = p.clone();
+    Some(super::reads::ahead(NAME, key(&p), move || {
+        let opened = open(&path, &packages, &p).map(|mut opened| {
+            for member in &mut opened.members {
+                // A dataset's read that fails gives its failure to the command, as Add Data's own.
+                member.ready = super::layer::add_data_ahead(&member.params, preview).and_then(|work| work.run_here().ok());
+            }
+            opened
+        });
+        PackageRead { opened, unremoved: package::take_unremoved() }
+    }))
+}
+
+/// Add Data of a package: unpacks it (or takes the read made ahead) and adds the datasets it
+/// holds, or the one `"layer"` names, saying what it left out.
+pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
+    let path = super::layer::s_req(p, "path")?;
+    let read = match super::reads::take::<PackageRead>(s, &key(p)) {
+        Some(read) => read,
+        None => {
+            let opened = folder(s, path).and_then(|packages| open(path, &packages, p));
+            PackageRead { opened, unremoved: package::take_unremoved() }
+        }
+    };
+    say_unremoved(s, &read.unremoved);
+    let Opened { unpacked, contents, members } = read.opened?;
+    let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    let mut added = Vec::new();
+    let mut layers = Vec::new();
+    let mut failed = Vec::new();
+    for Member { item, params, ready } in members {
+        match super::reads::placing(s, ready, |s| super::layer::add_data_file(s, &params)) {
+            Ok(result) => {
+                match result.get("layers").and_then(Value::as_array) {
+                    Some(names) => layers.extend(names.iter().cloned()),
+                    None => layers.extend(result.get("layer").cloned()),
+                }
+                added.push(json!({"item": item, "result": result}));
+            }
+            Err(e) => failed.push((item, e)),
+        }
+    }
+    if added.is_empty() {
+        let (item, e) = failed.into_iter().next().unwrap_or_default();
+        return Err(if item.is_empty() { format!("{shown}: nothing was added") } else { format!("{shown}: {item}: {e}") });
+    }
+    // Said once a session for each package, however many of its layers are added; a failed add
+    // withdraws what it said, so it is said by one that succeeds.
+    if s.packages_said.insert(unpacked.folder.clone()) {
+        say_contents(s, &shown, &contents);
+    }
+    if let Some((item, e)) = failed.first() {
+        let text = if failed.len() == 1 {
+            format!("{shown}: {item} wasn't added: {e}")
+        } else {
+            format!("{shown}: {} of its datasets weren't added; the first, {item}: {e}", failed.len())
+        };
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
+    }
+    Ok(json!({
+        "layer": layers.first(),
+        "layers": layers,
+        "added": added,
+        "package": {
+            "folder": unpacked.folder.display().to_string(),
+            "name": unpacked.info.name,
+            "kind": unpacked.info.kind,
+            "arcgis": unpacked.info.version,
+            "reused": unpacked.reused,
+            "version": contents.version,
+        },
+    }))
+}
+
+/// Says which version folder a package's data was taken from when it holds others, and what it
+/// holds that isn't added, one notice per kind with its count. Said again by a listing
+/// (`info.fileLayers`), which a picker runs in a session of its own.
+fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
+    if let (Some(version), false) = (&contents.version, contents.other_versions.is_empty()) {
+        s.notify(
+            format!(
+                "{shown}: its data was taken from its newest version folder, {version}; {} left out (copies saved for older ArcGIS versions)",
+                contents.other_versions.join(", ")
+            ),
+            false,
+        );
+    }
+    for (kind, n) in &contents.left_out {
+        let one = *n == 1;
+        let (code, what) = match kind {
+            LeftOut::Document => (
+                rustgis_data::loss::LossCode::DroppedPackageDocument,
+                if one {
+                    "ArcGIS project, map or layer file (.aprx, .mapx, .lyrx…)"
+                } else {
+                    "ArcGIS project, map or layer files (.aprx, .mapx, .lyrx…)"
+                },
+            ),
+            LeftOut::Toolbox => (rustgis_data::loss::LossCode::DroppedPackageItem, if one { "toolbox" } else { "toolboxes" }),
+            LeftOut::Style => (rustgis_data::loss::LossCode::DroppedPackageItem, if one { "style" } else { "styles" }),
+        };
+        s.notify_loss(code, format!("{shown}: {n} {what} left out; its data is added without them").into());
+    }
+}
+
+/// Says the unpacking folders that couldn't be removed, which take room until someone does.
+fn say_unremoved(s: &mut Session, unremoved: &[PathBuf]) {
+    if let Some(first) = unremoved.first() {
+        let more = if unremoved.len() > 1 { format!(" and {} more", unremoved.len() - 1) } else { String::new() };
+        s.notify(
+            format!("A folder left from unpacking a package couldn't be removed: {}{more}; remove it to free its room", first.display()),
+            false,
+        );
+    }
+}
+
+/// `info.fileLayers` of a package: unpacks it (or finds its folder) and lists its datasets, a
+/// file holding several layers by each of them (`p30/chile.gdb/roads`).
+pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
+    let path = super::layer::s_req(p, "path")?;
+    let packages = folder(s, path)?;
+    let opened = open(path, &packages, &json!({"path": path}));
+    say_unremoved(s, &package::take_unremoved());
+    let Opened { contents, unpacked, .. } = opened?;
+    let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    say_contents(s, &shown, &contents);
+    let mut layers = Vec::new();
+    let mut rasters = Vec::new();
+    for item in &contents.items {
+        let name = item_name(item);
+        let listing = super::layer::listed_layers(s, &json!({"path": unpacked.folder.join(item).display().to_string()}));
+        let own: Vec<String> = listing
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("layers").and_then(Value::as_array))
+            .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        if own.len() > 1 {
+            layers.extend(own.iter().map(|layer| format!("{name}/{layer}")));
+            let own_rasters = listing.as_ref().ok().and_then(|v| v.get("rasters").and_then(Value::as_array)).into_iter().flatten();
+            rasters.extend(own_rasters.filter_map(Value::as_str).map(|r| format!("{name}/{r}")));
+        } else {
+            layers.push(name);
+        }
+    }
+    let mut out = json!({"count": layers.len(), "layers": layers, "folder": unpacked.folder.display().to_string()});
+    if !rasters.is_empty() {
+        out["rasters"] = json!(rasters);
+    }
+    if b(p, "link") == Some(true) {
+        // A package's datasets are copied out of it, never linked to it.
+        out["link"] = Value::Null;
+    }
+    Ok(out)
+}

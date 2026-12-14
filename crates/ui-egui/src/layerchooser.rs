@@ -65,7 +65,8 @@ fn links(path: &str) -> bool {
 }
 
 /// Whether a file lists its layers without reading their features, so it can ask which to add:
-/// a File Geodatabase (or one of its tables), a GeoPackage, a DuckDB database or a file GDAL reads.
+/// a File Geodatabase (or one of its tables), a GeoPackage, a DuckDB database, a file GDAL reads,
+/// or an ArcGIS package (unpacked first, the listing's Cancel stopping it).
 /// Files read whole (KML, GPX, zips), those that always hold one layer (GeoParquet, FlatGeobuf,
 /// LAS/LAZ) and those whose "layer" means something else (a DXF's drawing layers, a spreadsheet's
 /// sheet) add as before.
@@ -84,8 +85,19 @@ pub fn lists_layers(path: &str) -> bool {
             return true;
         }
     }
+    // An ArcGIS package, unpacked to list the datasets it holds (#4159).
+    #[cfg(not(target_arch = "wasm32"))]
+    if rustgis_engine::data::formats::esri_package(lower.rsplit('.').next().unwrap_or_default()).is_some() {
+        return true;
+    }
     // Of the formats read in place, only a GeoPackage holds several layers.
     lower.ends_with(".gpkg")
+}
+
+/// Whether `path` names an ArcGIS package (#4159).
+pub fn is_package(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    crate::ESRI_PACKAGE_EXTS.iter().any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
 /// Adds a file the user dropped, picked or double-clicked: a project opens, and a file with
@@ -787,11 +799,38 @@ mod tests {
         if cfg!(target_arch = "wasm32") {
             return;
         }
-        for p in ["/data/roads.gdb", "/data/roads.gdb/", "/data/roads.gdb/a00000009.gdbtable", "x.gpkg", "x.duckdb"] {
+        // ArcGIS packages too, in any case (#4159).
+        for p in [
+            "/data/roads.gdb",
+            "/data/roads.gdb/",
+            "/data/roads.gdb/a00000009.gdbtable",
+            "x.gpkg",
+            "x.duckdb",
+            "x.ppkx",
+            "X.MPKX",
+            "x.lpkx",
+            "x.mpk",
+            "x.lpk",
+        ] {
             assert!(lists_layers(p), "{p}");
         }
-        for p in ["x.geojson", "x.kml", "x.zip", "x.dxf", "x.xlsx", "x.tif", "x.csv", "x.parquet", "x.fgb", "x.las", "x.laz", "x.shp"] {
+        for p in [
+            "x.geojson",
+            "x.kml",
+            "x.zip",
+            "x.dxf",
+            "x.xlsx",
+            "x.tif",
+            "x.csv",
+            "x.parquet",
+            "x.fgb",
+            "x.las",
+            "x.laz",
+            "x.shp",
+            "x.ppkx.zip",
+        ] {
             assert!(!lists_layers(p), "{p}");
         }
+        assert!(is_package("C:/data/Chile.PPKX") && !is_package("Chile.ppkx.zip") && !is_package("ppkx"));
     }
 }
