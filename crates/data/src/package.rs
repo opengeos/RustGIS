@@ -631,7 +631,7 @@ fn relative_path(name: &str) -> std::result::Result<Option<PathBuf>, &'static st
 
 /// Syncs a folder's list of names to the disk, as `io.rs` does: best effort, and not on Windows,
 /// which can't open a folder without `unsafe` code.
-fn sync_folder(folder: &Path) {
+fn sync_dir(folder: &Path) {
     #[cfg(unix)]
     let _ = File::open(folder).and_then(|f| f.sync_all());
     #[cfg(not(unix))]
@@ -775,7 +775,9 @@ impl Marker {
         }
         let mut out = OpenOptions::new().write(true).create_new(true).open(folder.join(MARKER))?;
         out.write_all(text.as_bytes())?;
-        out.flush()?;
+        // On the disk before the folder is renamed into place: `flush` does nothing for a file, and
+        // a marker whose name lands without its contents is an empty one.
+        out.sync_all()?;
         Ok(())
     }
 
@@ -954,7 +956,7 @@ impl Staging {
             }
             let Some(parent) = path.parent() else { continue };
             while open.last().is_some_and(|last| !parent.starts_with(last)) {
-                open.pop().inspect(|folder| sync_folder(folder));
+                open.pop().inspect(|folder| sync_dir(folder));
             }
             let mut down = open.last().cloned().unwrap_or_else(|| self.path.clone());
             for part in parent.strip_prefix(&down).map(|rest| rest.iter().collect::<Vec<_>>()).unwrap_or_default() {
@@ -963,7 +965,7 @@ impl Staging {
             }
         }
         while let Some(folder) = open.pop() {
-            sync_folder(&folder);
+            sync_dir(&folder);
         }
         Ok(())
     }
@@ -979,6 +981,8 @@ impl Staging {
         let finishing = |e| failed(shown, "finishing the unpacked folder", e);
         drop(self.lock.take());
         fs::remove_file(self.path.join(STAMP)).map_err(finishing)?;
+        // The marker's name (written after the folder's entries were synced) lands before the rename.
+        sync_dir(&self.path);
         if fs::symlink_metadata(target).is_ok() {
             if Marker::read(target).is_some_and(|m| m.fingerprint == *fingerprint) {
                 return Ok(Finished::Already);
