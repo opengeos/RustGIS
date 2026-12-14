@@ -21,17 +21,27 @@ const PT: f64 = 96.0 / 72.0;
 /// The colour of a circle drawn for a picture marker whose image RustGIS can't draw.
 const PICTURE_FILL: Rgba = Rgba::rgb(0x80, 0x80, 0x80);
 
-/// What of a service's symbology was drawn differently or left out, each with how many symbols it
-/// came up for, in the order first met.
+/// What of a service's symbology was drawn differently or left out, each with how many times it
+/// came up, in the order first met; and what is drawn as ArcGIS draws it but may surprise, which
+/// is no loss (#4456).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Notes(Vec<(Cow<'static, str>, usize)>);
+pub struct Notes(Vec<(Cow<'static, str>, usize, bool)>);
 
 impl Notes {
+    /// A loss: drawn otherwise than ArcGIS draws it, or left out.
     fn add(&mut self, text: impl Into<Cow<'static, str>>) {
-        let text = text.into();
-        match self.0.iter_mut().find(|(t, _)| *t == text) {
-            Some((_, n)) => *n = n.saturating_add(1),
-            None => self.0.push((text, 1)),
+        self.note(text.into(), true);
+    }
+
+    /// Not a loss: drawn as ArcGIS draws it, said all the same.
+    fn add_as_arcgis(&mut self, text: &'static str) {
+        self.note(Cow::Borrowed(text), false);
+    }
+
+    fn note(&mut self, text: Cow<'static, str>, lost: bool) {
+        match self.0.iter_mut().find(|(t, _, l)| *t == text && *l == lost) {
+            Some((_, n, _)) => *n = n.saturating_add(1),
+            None => self.0.push((text, 1, lost)),
         }
     }
 
@@ -39,9 +49,24 @@ impl Notes {
         self.0.is_empty()
     }
 
-    /// The notes as one sentence's list: `"hatched fills, drawn solid (3 symbols); …"`.
+    /// The notes as one sentence's list: `"hatched fills, drawn solid (3 times); …"`.
     pub fn text(&self) -> String {
-        self.0.iter().map(|(t, n)| if *n > 1 { format!("{t} ({n} symbols)") } else { t.to_string() }).collect::<Vec<_>>().join("; ")
+        self.list(|_| true)
+    }
+
+    /// The losses alone, as [`Notes::text`] lists them; empty when there are none.
+    pub fn losses(&self) -> String {
+        self.list(|lost| lost)
+    }
+
+    /// What is drawn as ArcGIS draws it, as [`Notes::text`] lists it; empty when there is none.
+    pub fn as_arcgis(&self) -> String {
+        self.list(|lost| !lost)
+    }
+
+    fn list(&self, keep: impl Fn(bool) -> bool) -> String {
+        let shown = |(t, n, _): &(Cow<'static, str>, usize, bool)| if *n > 1 { format!("{t} ({n} times)") } else { t.to_string() };
+        self.0.iter().filter(|e| keep(e.2)).map(shown).collect::<Vec<_>>().join("; ")
     }
 }
 
@@ -211,7 +236,7 @@ fn unique(layer: &mut Layer, r: &Value, g: GeometryType, pictures: &mut Pictures
                 v => v.to_string(),
             };
             if (0..ds.features.len()).any(|row| !seen.contains(&printed(ds.value(row, fi)))) {
-                notes.add("features of values it doesn't list, not drawn, as ArcGIS draws them");
+                notes.add_as_arcgis("features of values it doesn't list, not drawn, as ArcGIS draws them");
             }
             (
                 Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, stroke_width: 0.0, ..Symbol::default_for(g, 0) },
@@ -1158,7 +1183,11 @@ mod tests {
         let mut notes = Notes::default();
         notes.add("hatched fills, drawn solid");
         notes.add("hatched fills, drawn solid");
-        assert_eq!(notes.text(), "hatched fills, drawn solid (2 symbols)");
+        assert_eq!(notes.text(), "hatched fills, drawn solid (2 times)");
+        // What is drawn as ArcGIS draws it is no loss, listed apart.
+        notes.add_as_arcgis("features of values it doesn't list, not drawn, as ArcGIS draws them");
+        assert_eq!(notes.losses(), "hatched fills, drawn solid (2 times)");
+        assert_eq!(notes.as_arcgis(), "features of values it doesn't list, not drawn, as ArcGIS draws them");
     }
 
     #[test]
@@ -1237,11 +1266,13 @@ mod tests {
             {"value": "BOSA", "label": "again", "symbol": fill([0, 255, 0, 255])}]}});
         let l = with_rows(GeometryType::Polygon, FieldType::Integer, &[("BOSA", V::Null), ("SUBA", V::Null), ("USME", V::Null)]);
         let (l, notes) = styled_rows(l, info);
-        // USME, which it doesn't list, isn't drawn, and that is said.
+        // USME, which it doesn't list, isn't drawn, and that is said, as no loss: ArcGIS draws it so.
         assert_eq!(
             notes.text(),
             "values listed twice, drawn as their first class; features of values it doesn't list, not drawn, as ArcGIS draws them"
         );
+        assert_eq!(notes.losses(), "values listed twice, drawn as their first class");
+        assert_eq!(notes.as_arcgis(), "features of values it doesn't list, not drawn, as ArcGIS draws them");
         let Renderer::Unique { field, classes, class_labels, other, other_label, .. } = &l.renderer else { panic!("{:?}", l.renderer) };
         // The field as the layer names it; a value listed again is drawn as its first class.
         assert_eq!(field, "NAME");
@@ -1308,7 +1339,7 @@ mod tests {
         assert_eq!(fills, [Ramp::default().pick(0, 2), Ramp::default().pick(1, 2)]);
         assert_ne!(fills.first(), fills.get(1), "the classes tell apart");
         assert!(symbols.iter().all(|s| s.marker == Marker::Circle && s.size == 16.0));
-        assert_eq!(notes.text(), "picture markers whose image is only at a URL, drawn as circles (2 symbols)");
+        assert_eq!(notes.text(), "picture markers whose image is only at a URL, drawn as circles (2 times)");
     }
 
     #[test]
@@ -1454,7 +1485,7 @@ mod tests {
         let (l, notes) = styled(GeometryType::Polygon, info);
         let Renderer::Unique { class_labels, other_label, .. } = &l.renderer else { panic!("{:?}", l.renderer) };
         // Said once for both; a blank one isn't.
-        assert_eq!(notes.text(), "legend labels of several lines or over 200 characters, joined into one line and cut (2 symbols)");
+        assert_eq!(notes.text(), "legend labels of several lines or over 200 characters, joined into one line and cut (2 times)");
         assert_eq!(class_labels.get("a").map(String::as_str), Some("two lines"));
         assert_eq!(class_labels.get("b").map(|l| l.chars().count()), Some(MAX_LABEL));
         assert_eq!(other_label, &None, "a blank label is none");
@@ -1494,7 +1525,7 @@ mod tests {
         assert_eq!(classes.first().map(|c| c.1.fill), Some(Ramp::default().pick(0, 2).with_alpha(base.fill.a())));
         // The default label, with no default symbol to show it by, is neither kept nor said cut.
         assert_eq!(other_label, &None);
-        assert_eq!(notes.text(), "classes with no symbol, drawn in a ramp's colours (2 symbols)");
+        assert_eq!(notes.text(), "classes with no symbol, drawn in a ramp's colours (2 times)");
     }
 
     #[test]
