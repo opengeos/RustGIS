@@ -221,6 +221,14 @@ fn complete_gp_file(result: Result<Value, String>, id: u64, completed: &Result<V
 /// in the window's `Ui` and draws the map with [`RustGisApp::map_view`] in what is left.
 pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
 
+/// Whether running `spec` changes the open project in place: an edit, Undo or Redo. A command that
+/// replaces the project is not one.
+fn changes_project(spec: &rustgis_engine::CommandSpec) -> bool {
+    use rustgis_engine::policy::Effect;
+    !spec.effects.contains(Effect::Replaces)
+        && (spec.mutates || spec.effects.contains(Effect::Edits) || spec.effects.contains(Effect::History))
+}
+
 /// Whether a project is being read to open on its own thread (the desktop's read queue).
 fn reading_a_project(app: &RustGisApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -4024,7 +4032,9 @@ impl RustGisApp {
             self.session.notify(text, true);
             return false;
         }
-        match self.run_in_place("project.open", serde_json::json!({"path": path})) {
+        // Read on its own thread once the window shows, with progress and Cancel; a failure is said
+        // as it lands.
+        match self.run("project.open", serde_json::json!({"path": path})) {
             Ok(_) => true,
             Err(e) => {
                 let text = i18n::fmt("The start-up project {path} didn't open: {error}", &[("path", path), ("error", &e)]);
@@ -4032,16 +4042,6 @@ impl RustGisApp {
                 false
             }
         }
-    }
-
-    /// Runs `id` here and now, its read included, as a script does: for what the desktop does as it
-    /// starts, before its window shows (the start-up project, the files named on its command line),
-    /// where what comes next needs it done, such as data added to the project just opened.
-    pub fn run_in_place(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        let off_frame = std::mem::replace(&mut self.reads_off_frame, false);
-        let result = self.run(id, params);
-        self.reads_off_frame = off_frame;
-        result
     }
 
     /// Starts command recovery after the desktop shell has opened its startup project.
@@ -4463,6 +4463,10 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
+            // Data asked for while a project opens waits for it, to go into it.
+            if id == "layer.addData" && readjob::opening(self) {
+                return readjob::run(self, "layer.addData", params);
+            }
             if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
                 return spectralui::start(self, params, None);
             }
@@ -4594,6 +4598,12 @@ impl RustGisApp {
             {
                 return readjob::run(self, "labels.convert", params);
             }
+        }
+        // While a project is read to open, the one it replaces doesn't change: what changed would
+        // be lost, or keep the open from landing. Looking around, Add Data (which waits for the
+        // open and goes into its project) and replacing it again are fine.
+        if reading_a_project(self) && rustgis_engine::cmd::spec(id).is_some_and(changes_project) {
+            return Err(tl!("A project is opening: wait for it, or cancel it, then try again.").into());
         }
         self.run_with_prepared(id, params, AppDispatch::Direct)
     }
@@ -9088,10 +9098,7 @@ impl RustGisApp {
             // A project first, so the data dropped with it goes into that project, not the one
             // it replaces. While the save prompt asks about replacing this one, the rest wait.
             dropped.sort_by_key(|f| !replaces_project(&f.path().display().to_string()));
-            let (mut held, mut after_open) = (0usize, 0usize);
-            // A dropped project read on its own thread: the rest would go into the project it
-            // replaces, so they wait to be dropped again.
-            let mut opening = false;
+            let mut held = 0usize;
             for f in dropped {
                 let p = f.path().display().to_string();
                 if p.is_empty() {
@@ -9101,10 +9108,6 @@ impl RustGisApp {
                     held += 1;
                     continue;
                 }
-                if opening {
-                    after_open += 1;
-                    continue;
-                }
                 if p.to_ascii_lowercase().ends_with(".rgplugin") {
                     match std::fs::read(f.path()) {
                         Ok(bytes) => pluginsui::received(self, bytes, None),
@@ -9112,18 +9115,10 @@ impl RustGisApp {
                     }
                     continue;
                 }
-                let added = layerchooser::add_file(self, &p);
-                opening = added.is_ok() && replaces_project(&p) && reading_a_project(self);
+                // A project is read on its own thread; the files dropped with it wait for it and go
+                // into it.
+                let _ = layerchooser::add_file(self, &p);
                 self.map.invalidate();
-            }
-            if after_open == 1 {
-                self.session.notify(tl!("Another dropped file wasn't opened: drop it again once the project has opened."), false);
-            } else if after_open > 1 {
-                let text = crate::i18n::fmt(
-                    "{n} other dropped files weren't opened: drop them again once the project has opened.",
-                    &[("n", &after_open.to_string())],
-                );
-                self.session.notify(text, false);
             }
             if held == 1 {
                 self.session.notify(

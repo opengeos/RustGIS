@@ -27,6 +27,9 @@ pub struct Reads {
     /// Scoped cancellations deliver their callbacks on the next landing pass, after the UI
     /// has replaced the old request, rather than dropping waiting completions silently.
     cancelled: VecDeque<Asked>,
+    /// Add Data asked for while a project is read to open, by its parameters: asked for once the
+    /// project opens, in it ([`follow_open`]), or said not added if it doesn't.
+    after_open: Vec<(&'static str, Value)>,
     #[cfg(test)]
     fail_spawn: bool,
 }
@@ -130,10 +133,12 @@ struct Asked {
     /// Bounds automatic background retries when an image overview lands during shape fitting.
     #[cfg(not(target_arch = "wasm32"))]
     retried_overview: bool,
-    /// The open project's state and its changes outside Undo
+    /// The open project's state, the state last saved, and its changes outside Undo
     /// ([`rustgis_engine::Session::recovery_unsaved_marks`]) when a project was asked to replace it
-    /// (`project.open`): one changed since, saved or not, isn't replaced by it ([`Gone::Edited`]).
-    replaces: Option<(u64, u64)>,
+    /// (`project.open`): one changed since in any way isn't replaced by it ([`Gone::Edited`]). The
+    /// desktop refuses changes while an open is under way; this catches those made around it (the
+    /// Assistant, a script, a read that landed before the open started).
+    replaces: Option<(u64, Option<u64>, u64)>,
 }
 
 /// What a caller does once the command lands (Model Designer shows its run).
@@ -251,6 +256,12 @@ fn run_presented(
         }
         let r = app.run(command, p);
         return answered(app, then, r);
+    }
+    // Data asked for while a project opens is for that project: asked for there once it opens, as
+    // what is asked for in one project may not land in another ([`follow_open`]).
+    if command == "layer.addData" && then.is_none() && presentation.is_none() && opening(app) {
+        app.reads.after_open.push((command, p));
+        return Ok(json!({"waiting": tl!("added once the project being opened opens").to_string()}));
     }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
@@ -378,7 +389,7 @@ fn run_presented(
         relay: None,
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
-        replaces: (command == "project.open").then(|| (app.session.state(), app.session.recovery_unsaved_marks())),
+        replaces: (command == "project.open").then(|| revision(app)),
     };
     if command == "project.open" {
         supersede_opens(app);
@@ -581,7 +592,7 @@ impl std::fmt::Display for Gone {
             // Filled into a notice's template: in logical order (`tl_raw!`).
             Gone::Project => tl_raw!("another project was opened"),
             Gone::Superseded => tl_raw!("another project was asked for"),
-            Gone::Edited => tl_raw!("the open project was changed while it was read; open it again to save those changes first"),
+            Gone::Edited => tl_raw!("the open project changed after the open was asked for; open it again to save those changes first"),
             Gone::Map => tl_raw!("the map it was asked for isn't open"),
             Gone::Layer => tl_raw!("its layer was removed"),
             Gone::Archive => tl_raw!("its tile archive changed or was removed"),
@@ -597,8 +608,8 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if app.session.opened != asked.opened {
         return Err(Gone::Project);
     }
-    // Changed since, saved or not: what was read may be older than what the change saved.
-    if asked.replaces.is_some_and(|(state, marks)| state != app.session.state() || marks != app.session.recovery_unsaved_marks()) {
+    // Changed since in any way, saved or not: what was read may be older than what was saved.
+    if asked.replaces.is_some_and(|asked| asked != revision(app)) {
         return Err(Gone::Edited);
     }
     // A project's import makes a map of its own, and an open replaces them all: neither needs the
@@ -834,7 +845,13 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
         relay.begin_archive_landing(&mut app.session);
     }
     let before = app.session.sources.changes();
+    let was = app.session.opened;
     let r = app.run_read(asked.command, p, read, asked.frame_map);
+    // What was asked for after the open (data dropped with it, data named after it on the command
+    // line, a file chosen from meanwhile) goes into the project it opened.
+    if asked.command == "project.open" && r.is_ok() {
+        follow_open(app, was);
+    }
     // An open refused as it lands (or failed) gives the open project's logins back, as one that
     // never ran does ([`not_run_asked`]).
     if asked.command == "project.open" && r.is_err() {
@@ -883,6 +900,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
         app.session.notify(why, false);
     }
     if !busy(app) {
+        left_after_open(app);
         return false;
     }
     // Those left, for the notices below; each one's `then` is told as it is left, so callers
@@ -976,6 +994,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
             ),
         }
     }
+    left_after_open(app);
     busy(app)
 }
 
@@ -1036,6 +1055,40 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
         Some(job) => Some(job.name),
         None => (!app.reads.waiting.is_empty()).then(|| crate::tl_raw!("A read")),
     }
+}
+
+/// The open project's revision an open compares as it lands: its state, the state last saved, and
+/// its changes outside Undo.
+fn revision(app: &RustGisApp) -> (u64, Option<u64>, u64) {
+    (app.session.state(), app.session.saved_state(), app.session.recovery_unsaved_marks())
+}
+
+/// What was asked for while an open was read, for the project it replaced (`was`), goes into the
+/// project it opened: Add Data is asked for now, in it, and a file still being chosen from is for it.
+fn follow_open(app: &mut RustGisApp, was: u64) {
+    crate::layerchooser::follow_open(app, was);
+    for (command, p) in std::mem::take(&mut app.reads.after_open) {
+        // A refusal says why itself, as a dropped file's does.
+        let _ = run(app, command, p);
+    }
+}
+
+/// Add Data asked for while an open was read, once no open is under way or waiting and it didn't
+/// land: said not added.
+fn left_after_open(app: &mut RustGisApp) {
+    if app.reads.after_open.is_empty() || opening(app) {
+        return;
+    }
+    let n = std::mem::take(&mut app.reads.after_open).len();
+    let text = if n == 1 {
+        tl!("A file asked for while a project was opening wasn't added, as the project didn't open: add it again.").to_string()
+    } else {
+        crate::i18n::fmt(
+            "{n} files asked for while a project was opening weren't added, as the project didn't open: add them again.",
+            &[("n", &n.to_string())],
+        )
+    };
+    app.session.notify(text, false);
 }
 
 /// Whether a project is being read to open, or waits to be.
@@ -2633,10 +2686,15 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
         app.run("project.open", params.clone()).unwrap();
-        app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap();
+        // The interface doesn't change the project while another is read to open.
+        let refused = app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap_err();
+        assert!(refused.contains("A project is opening"), "{refused}");
+        // The Assistant or a script changes it on the session: the open is left.
+        app.session.run("layer.rename", &json!({"layer": "Cities", "name": "Towns of the world"})).unwrap();
         landed(&mut app, 60);
         assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
-        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("was changed while it was read")).count();
+        let said =
+            |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("changed after the open was asked for")).count();
         assert_eq!(said(&app), 1, "{:?}", app.session.notices);
         // So does one changed outside Undo (a published layer's new sync record), its state the same.
         app.run("project.open", params.clone()).unwrap();
@@ -2644,21 +2702,55 @@ mod tests {
         landed(&mut app, 60);
         assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
         assert_eq!(said(&app), 2, "{:?}", app.session.notices);
-        // And one changed and saved while its own file is read again: the read may be older.
+        // And one changed and saved while its own file is read again, or saved and undone back to
+        // the state asked about: the read may be older than the file.
         let path = std::path::PathBuf::from(params["path"].as_str().unwrap());
         app.reads_off_frame = false;
         app.run("project.open", params.clone()).unwrap();
         app.reads_off_frame = true;
-        app.run("project.open", params).unwrap();
-        app.run("layer.rename", json!({"layer": "Towns", "name": "Saved towns"})).unwrap();
-        app.reads_off_frame = false;
-        app.run("project.save", Value::Null).unwrap();
+        for undo in [false, true] {
+            let name = if undo { "Undone towns" } else { "Saved towns" };
+            app.run("project.open", params.clone()).unwrap();
+            app.session.run("layer.rename", &json!({"layer": "Towns", "name": name})).unwrap();
+            app.session.run("project.save", &Value::Null).unwrap();
+            if undo {
+                app.session.run("edit.undo", &Value::Null).unwrap();
+            }
+            landed(&mut app, 60);
+            assert!(std::fs::read_to_string(&path).unwrap().contains(name));
+            assert_eq!(app.session.map().layer_by_name(name).is_some(), !undo, "the project stays as it was changed");
+            assert_eq!(said(&app), if undo { 4 } else { 3 }, "{:?}", app.session.notices);
+            if !undo {
+                app.session.run("layer.rename", &json!({"layer": name, "name": "Towns"})).unwrap();
+            }
+        }
+    }
+
+    /// Data asked for while a project is read to open goes into it once it opens; when the open
+    /// doesn't land, it is said not added, and the open project is left as it was.
+    #[test]
+    fn data_asked_for_during_an_open_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let data = dir.path().join("sites.csv");
+        std::fs::write(&data, "name,lon,lat\nA,8.5,47.4\n").unwrap();
+        let add = json!({"path": data.display().to_string()});
+        let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
-        assert!(!app.session.dirty());
+        app.run("project.open", params.clone()).unwrap();
+        app.run("layer.addData", add.clone()).unwrap();
         landed(&mut app, 60);
-        assert!(app.session.map().layer_by_name("Saved towns").is_some(), "the saved change stays");
-        assert!(std::fs::read_to_string(path).unwrap().contains("Saved towns"));
-        assert_eq!(said(&app), 3, "{:?}", app.session.notices);
+        assert_eq!(app.session.path.as_deref().map(|p| p.display().to_string()).as_deref(), params["path"].as_str());
+        assert!(app.session.map().layer_by_name("sites").is_some(), "{:?}", app.session.notices);
+        // An open that fails as it lands (not a project) adds nothing, and says so.
+        let broken = dir.path().join("broken.rgis");
+        std::fs::write(&broken, "not a project").unwrap();
+        let layers = app.session.map().layers.len();
+        app.run("project.open", json!({"path": broken.display().to_string()})).unwrap();
+        app.run("layer.addData", add).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layers.len(), layers);
+        assert!(app.session.notices.iter().any(|n| n.text.contains("wasn't added")), "{:?}", app.session.notices);
     }
 
     /// An open whose thread the system refuses isn't read on the window: it says so, and the open

@@ -24,9 +24,20 @@ pub struct Chooser {
     /// The project it was opened for (`Session::opened`): another project opened since drops it,
     /// so its layers never go to the wrong project.
     opened: u64,
+    /// Asked for while a project was being read to open: it is for that project once it opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    follows_open: bool,
     /// Set when it is dropped (answered, cancelled, closed, or its project replaced): the listing
     /// still on its way stops between a GeoPackage's tables.
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl Chooser {
+    /// The file it asks about.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
 }
 
 impl Drop for Chooser {
@@ -117,6 +128,8 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let slot = list_in_background(path, stop.clone(), |slot, work| crate::work_off_frame("rustgis-list-layers", slot, work));
     let opened = app.session.opened;
+    #[cfg(not(target_arch = "wasm32"))]
+    let follows_open = crate::reading_a_project(app);
     app.ui.choosing.push(Chooser {
         path: path.to_string(),
         listing: Some(slot),
@@ -126,6 +139,8 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
         pick,
         link: None,
         opened,
+        #[cfg(not(target_arch = "wasm32"))]
+        follows_open,
         stop,
     });
     Ok(json!({"choosing": path}))
@@ -195,6 +210,17 @@ fn add_chosen(app: &mut RustGisApp, path: &str, layers: &[String], linked: Optio
 /// Whether a listing found several layers in the file.
 fn several(listing: &Value) -> bool {
     listing["count"].as_u64().is_some_and(|n| n > 1)
+}
+
+/// The files asked for while a project was read to open, for the project it replaced (`was`): they
+/// are for the project it opened.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn follow_open(app: &mut RustGisApp, was: u64) {
+    let opened = app.session.opened;
+    for c in app.ui.choosing.iter_mut().filter(|c| c.follows_open && c.opened == was) {
+        c.opened = opened;
+        c.follows_open = false;
+    }
 }
 
 /// Shows the first file waiting to be chosen from; one that turns out to hold a single layer (or
@@ -424,6 +450,8 @@ mod tests {
             pick: true,
             link: None,
             opened,
+            #[cfg(not(target_arch = "wasm32"))]
+            follows_open: false,
             stop: Default::default(),
         }
     }

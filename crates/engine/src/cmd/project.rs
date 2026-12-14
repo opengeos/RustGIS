@@ -973,19 +973,18 @@ fn open_key(path: &std::path::Path) -> String {
 }
 
 /// `project.open`'s read, made on a thread of its own in the desktop app: the file read and
-/// parsed, as [`open`] would read it here. A path [`open`] refuses, or no regular file it can
-/// read, is refused here, before the desktop's queue cancels an open under way for it.
+/// parsed, as [`open`] would read it here. A path [`open`] refuses, or no regular file, is refused
+/// here, before the desktop's queue cancels an open under way for it.
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     // Refused here, before the queue cancels an open under way for it: a path it would refuse
     // as it lands, or no file it can read.
     let path = super::ps(p, "path").map(PathBuf::from).ok_or("path is required")?;
     let place = OpenPlace::of(&path)?;
-    // A regular file first: opening a named pipe would wait for a writer on the window's thread.
-    let error = |e: std::io::Error| format!("{}: {e}", path.display());
-    if !std::fs::metadata(&path).map_err(error)?.is_file() {
+    // Only its metadata on the window's thread, which never waits: a file it can't read fails as
+    // its read lands.
+    if !std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
-    std::fs::File::open(&path).map_err(error)?;
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
     Ok(Some(super::reads::ahead("Open Project", key, move || {
