@@ -99,7 +99,11 @@ pub fn commands() -> Vec<C> {
         C::new("analysis.viewshed", "Visibility Analysis", "Analyze › Workflows", viewshed).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Viewshed", viewshed_work)
             .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
-        C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight).roles(&[]).effects(crate::policy::Effects::NONE).params(
+        C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight)
+            .read_ahead("Line Of Sight", false, |s, p, _| Ok(line_of_sight_ahead(s, p).into()))
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .params(
             r#"{"layer": elevation raster name|id, "from": [lon, lat], "to": [lon, lat], "band"?: 1-based, "observerHeight"?: m, "targetHeight"?: m, "name"?: output}"#,
         ),
         C::new("analysis.interpolate", "Geostatistical Wizard", "Analyze › Workflows", interpolate).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -277,6 +281,132 @@ impl Input {
         let _ = (part, share);
         self.read()
     }
+}
+
+/// The part of a file read in place a command along a line reads ([`ground_along`]), with what
+/// reading it says: read on a thread of the app's before the command runs ([`ground_ahead`]), or
+/// as it runs.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Ground {
+    read: Result<Read, String>,
+    notes: Vec<super::gp::ReadNote>,
+}
+
+/// What a prepared read of `command`'s ground under `along` is kept by: the layer, its file and
+/// the box, so a read of another is never taken for it.
+#[cfg(not(target_arch = "wasm32"))]
+fn ground_key(input: &Input, along: &Extent, command: &str) -> String {
+    let box_ = [along.min_x, along.min_y, along.max_x, along.max_y];
+    format!("ground:{command}:{}:{:?}:{box_:?}", input.layer_name, input.file)
+}
+
+/// The part of `input`'s file under `part` read, at the finest level a run can hold.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_ground(input: &Input, part: rustgis_data::raster::Part) -> Ground {
+    let mut run = RunReads::start();
+    let read = input.read_part(part, 1);
+    if let Ok(read) = &read {
+        read.used();
+    }
+    Ground { read, notes: run.end().into_iter().map(|r| r.note).collect() }
+}
+
+/// [`ground_along`]'s read of a layer read in place from a file, made by the desktop app on a
+/// thread of its own before `command` runs on its window thread: `None` for any other layer, and
+/// where the box has no part of the raster.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ground_ahead(input: Input, along: Extent, command: &'static str) -> Option<super::reads::ReadWork> {
+    input.file()?;
+    let part = super::imagery::extent_part(&input.held, &along)?;
+    let key = ground_key(&input, &along, command);
+    Some(super::reads::ahead(command, key, move || read_ground(&input, part)))
+}
+
+/// The ground a command reads along a line (Line Of Sight, the profiles) under `along`, a
+/// longitude/latitude box (#4597). A layer read in place from a file on this computer has the part
+/// of its file under the box read, at the finest level a run can hold, as the tools that make a
+/// raster read it: read before the command when the app prepared it ([`ground_ahead`]), else as it
+/// runs, except on the app's window thread, which doesn't wait for a file. There, and for any other
+/// layer, the raster the layer holds. Ground read coarser than its raster, an overview the layer
+/// holds or a level of its file, is said by `command` under
+/// [`rustgis_data::loss::LossCode::ApproximatedOverview`], with the size read and the raster's, as
+/// are values rounded as the file was read.
+pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Extent, command: &str) -> Result<Read, String> {
+    let held = &input.held;
+    let full = held.overview;
+    // The browser has no files to read by path.
+    #[cfg(target_arch = "wasm32")]
+    let _ = along;
+    #[cfg(not(target_arch = "wasm32"))]
+    let on_window = s.statistics_window_thread == Some(std::thread::current().id());
+    #[cfg(not(target_arch = "wasm32"))]
+    let seam = wraps(held, along);
+    #[cfg(not(target_arch = "wasm32"))]
+    if input.file().is_some()
+        && !seam
+        && let Some(part) = super::imagery::extent_part(held, along)
+        && let Some(Ground { read, notes }) = match super::reads::take::<Ground>(s, &ground_key(input, along, command)) {
+            Some(ready) => Some(ready),
+            None => (!on_window).then(|| read_ground(input, part)),
+        }
+    {
+        let read = read?;
+        // A level coarser than the file's is a loss here, not a note as a made raster's is: a line
+        // can miss what is narrower than its cells.
+        let (levels, losses) = super::gp::tiled_read_said(&notes, "its");
+        for level in levels {
+            s.notify_loss(
+                rustgis_data::loss::LossCode::ApproximatedOverview,
+                format!("{command}: {level}, so ground narrower than a cell of it can be missed").into(),
+            );
+        }
+        for lost in losses {
+            s.notify_loss(lost.code, format!("{command}: {}", lost.text).into());
+        }
+        return Ok(read);
+    }
+    if let Some((fw, fh)) = full {
+        #[cfg(not(target_arch = "wasm32"))]
+        let why = match (input.file.is_some(), seam) {
+            (true, true) => ", as the line goes round past the raster's edge, which a part of its file doesn't",
+            (true, false) if on_window => ", as the app's window doesn't wait for its file",
+            _ => "",
+        };
+        #[cfg(target_arch = "wasm32")]
+        let why = "";
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ApproximatedOverview,
+            format!(
+                "{command}: {} read at the {} × {} overview the layer holds, not its {fw} × {fh} raster{why}, so ground narrower than a cell of it can be missed",
+                input.layer_name, held.width, held.height
+            )
+            .into(),
+        );
+    }
+    Ok(Read {
+        raster: held.clone(),
+        _count: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        place: None,
+    })
+}
+
+/// Whether some of `along` lies on the geographic raster `r` only a whole turn of 360° round,
+/// past its own columns' longitudes: the raster held reads it there ([`Raster::wrap_col`]); a part
+/// of its file, which goes no further than its edges, can't.
+#[cfg(not(target_arch = "wasm32"))]
+fn wraps(r: &Raster, along: &Extent) -> bool {
+    let e = r.extent();
+    r.transformer().is_geographic() && [-360.0, 360.0].iter().any(|turn| along.min_x + turn < e.max_x && along.max_x + turn > e.min_x)
+}
+
+/// The longitude/latitude box of `path`'s points.
+pub(crate) fn extent_of(path: &[Coord]) -> Extent {
+    let mut e = Extent::EMPTY;
+    for c in path {
+        e.expand(*c);
+    }
+    e
 }
 
 /// A raster a command's work reads ([`Input::read`]), counted in
@@ -2739,15 +2869,33 @@ fn metres_apart(m: f64) -> String {
     }
 }
 
-/// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster's held pixels,
-/// split where it turns visible or hidden, with its profile. On the app's thread, so a layer read
-/// in place from a file is read from the overview it holds.
+/// [`line_of_sight`]'s read of a layer read in place from a file, made before it runs on the app's
+/// window thread ([`ground_ahead`]): `None` for any other layer, and in the browser.
+fn line_of_sight_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let input = raster_of(s, super::imagery::raster_name(s.map(), p).ok()?).ok()?;
+        let (a, b2) = (point(p, "from").ok()?, point(p, "to").ok()?);
+        ground_ahead(input, extent_of(&[a, b2]), "Line Of Sight")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, p);
+        None
+    }
+}
+
+/// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster, split where it
+/// turns visible or hidden, with its profile. A layer read in place from a file has the part of its
+/// file under the line read ([`ground_along`]), before the command when the app runs it; without
+/// that read, on the app's window thread, the overview the layer holds, said (#4597).
 fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     let input = raster_of(s, super::imagery::raster_name(s.map(), p)?)?;
-    let (dem, dem_name) = (input.held, input.layer_name);
     let name = out_name(p, "Line of Sight".into())?;
     let (a, b2) = (point(p, "from")?, point(p, "to")?);
-    let band = band_of(p, &dem)?;
+    let band = band_of(p, input.held())?;
+    let dem = ground_along(s, &input, &extent_of(&[a, b2]), "Line Of Sight")?;
+    let dem_name = input.layer_name.clone();
     let (seen, prof) =
         rasterops::line_of_sight(&dem, band, a, b2, f(p, "observerHeight").unwrap_or(1.7), f(p, "targetHeight").unwrap_or(0.0), 400)
             .ok_or("the observer is outside the raster or on no-data")?;

@@ -191,6 +191,9 @@ fn an_id_whose_name_another_layer_has_is_refused_where_the_name_is_looked_up() {
     for layer in [json!(other), json!(other.to_string())] {
         let error = s.run("raster.editPixels", &json!({"layer": layer, "polygon": square, "value": 1})).unwrap_err();
         assert!(error.contains("two layers are named 'dem'"), "{error}");
+        // A profile finds its raster again by name to read its file (#4597).
+        let error = s.run("profile.create", &json!({"layer": layer, "points": LINE})).unwrap_err();
+        assert!(error.contains("two layers are named 'dem'"), "profile: {error}");
     }
     // The layer the name finds is the one the id gives.
     s.run("raster.editPixels", &json!({"layer": found, "polygon": square, "value": 1})).unwrap();

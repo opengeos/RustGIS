@@ -1488,3 +1488,116 @@ fn a_resampled_palette_says_its_colours_go() {
         assert_eq!(coded, 1, "in blocks {in_blocks}");
     }
 }
+
+/// Line Of Sight and the profiles read a layer read in place from its file along their line, not
+/// the overview the layer holds (#4597): a wall two 10 m cells wide, which the overview averages
+/// down, hides the far end and tops the profile, and nothing is said of a level. On the app's
+/// window thread, which doesn't wait for a file, the overview is read and that is said, naming the
+/// layer, the overview's size and the raster's, unless the app read the file before Line Of Sight.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn line_of_sight_and_profiles_read_the_file_along_their_line() {
+    let d = dir("4597");
+    // 1,025 10 m cells a side in UTM 31N: the ground at 100 m and a wall 150 m high down columns
+    // 513 and 514, which every overview averages with the ground beside it, down to 125 m. Two
+    // cells wide, so a point read between their centres reads its whole height.
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| if matches!(i % W, 513 | 514) { 150.0 } else { 100.0 }).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let at = |col: u32| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(500_005.0 + 10.0 * f64::from(col), 5_444_875.0)).unwrap();
+        json!([c.x, c.y])
+    };
+    let (eye, far) = (at(0), at(W - 1));
+    let path = d.join("dem.tif");
+    let info = rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    assert_eq!(info.levels, vec![(W, H), (513, 513), (257, 257)], "the fixture's levels");
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(raster(&s, "dem").tiled);
+    let held = raster(&s, "dem").data.clone().unwrap();
+    assert_eq!(held.overview, Some((W, H)), "the layer holds an overview: {} × {}", held.width, held.height);
+    let losses = |s: &Session, mark: u64| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let sight = json!({"layer": "dem", "from": eye, "to": far, "observerHeight": 60});
+    let profile = json!({"layer": "dem", "points": [eye, far], "samples": 2048});
+    // Read from the file: the wall hides the far end and tops the profile, and nothing is said.
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &sight).unwrap();
+    assert_eq!(los["visible"], false, "the wall is in the file");
+    let p = s.run("profile.create", &profile).unwrap();
+    assert!(p["max"].as_f64().unwrap() > 140.0, "the profile tops the wall: {}", p["max"]);
+    assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
+    // A part past what the run holds is read from a level of the file that holds it, and said.
+    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(Some(1000)));
+    let mark = s.notice_mark();
+    s.run("analysis.lineOfSight", &sight).unwrap();
+    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(None));
+    let said = losses(&s, mark);
+    let level = "Line Of Sight: read at the finest level each can hold: dem at its 257 × 257 overview of the 1025 × 1025 raster, a ";
+    assert!(said.len() == 1 && said[0].starts_with(level) && said[0].ends_with("can be missed"), "{said:?}");
+    // On the window's thread: the overview, said once a command, with its size and the raster's.
+    s.statistics_need_read_ahead(true);
+    let mark = s.notice_mark();
+    let los = s.run("analysis.lineOfSight", &sight).unwrap();
+    assert_eq!(los["visible"], true, "the overview averages the wall down");
+    let p = s.run("profile.create", &profile).unwrap();
+    assert!(p["max"].as_f64().unwrap() < 140.0, "{}", p["max"]);
+    let said = losses(&s, mark);
+    let size = format!("{} × {} overview the layer holds, not its {W} × {H} raster", held.width, held.height);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("Line Of Sight: dem read at the ") && said[0].contains(&size), "{said:?}");
+    assert!(said[1].starts_with("Create Profile: dem read at the ") && said[1].contains(&size), "{said:?}");
+    // Run by the app, which reads the file on a thread of its own before Line Of Sight runs on its
+    // window thread: the file, and nothing said.
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "analysis.lineOfSight", &sight)
+        .unwrap()
+        .run(&crate::analysis::control::Control::new())
+        .unwrap();
+    let los = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(los["visible"], false, "the file, read ahead");
+    assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
+}
+
+/// A profile and a line of sight past the 180° edge of a raster read in place that goes all the
+/// way round read the overview the layer holds, which reads across that seam, not a part of its file,
+/// which stops at its edge, and say so (#4597): every point of the profile has ground under it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lines_round_past_a_whole_turns_edge_read_the_layers_raster() {
+    let d = dir("4597-seam");
+    const W: u32 = 2049;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| (i % W) as f32).collect();
+    let gt = GeoTransform { origin_x: -180.0, origin_y: 90.0, pixel_width: 360.0 / f64::from(W), pixel_height: -180.0 / f64::from(H) };
+    let r = Raster::new("globe", W, H, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("globe.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(raster(&s, "globe").tiled);
+    assert!(raster(&s, "globe").data.as_ref().unwrap().overview.is_some(), "the layer holds an overview");
+    let mark = s.notice_mark();
+    let p = s.run("profile.create", &json!({"layer": "globe", "points": [[179.0, 0.0], [181.0, 0.0]], "samples": 50})).unwrap();
+    let samples = p["samples"].as_array().unwrap();
+    assert!(samples.iter().all(|x| x["elevation"].is_number()), "ground past 180°: {samples:?}");
+    s.run("analysis.lineOfSight", &json!({"layer": "globe", "from": [179.0, 0.0], "to": [181.0, 0.0]})).unwrap();
+    let said: Vec<String> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().all(|n| n.contains("goes round past the raster's edge")), "{said:?}");
+}
