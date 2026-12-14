@@ -958,10 +958,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A project dropped with data, where reads run on their own threads: the project opens first,
-    /// and the data goes into it, not into the project it replaced.
+    /// A project dropped with data, where a project is read on its own thread: it opens, and the
+    /// data, which would go into the project it replaces, waits to be dropped again, as a notice
+    /// says.
     #[test]
-    fn data_dropped_with_a_project_goes_into_it() {
+    fn data_dropped_with_a_project_waits_to_be_dropped_again() {
         let dir = folder("dropped-together");
         let project = dir.join("other.rgis");
         let mut h = launch();
@@ -972,22 +973,31 @@ mod tests {
         // A table of points: read without asking whether to link it.
         let data = dir.join("sites.csv");
         std::fs::write(&data, "name,lon,lat\nA,8.5,47.4\n").unwrap();
-        for f in [data, project.clone()] {
+        for f in [data.clone(), project.clone()] {
             h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(f)));
         }
+        frames(&mut h, 1);
+        assert!(
+            h.state()
+                .session
+                .notices
+                .iter()
+                .any(|n| n.text == "Another dropped file wasn't opened: drop it again once the project has opened.")
+        );
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.state().session.path.as_deref() != Some(project.as_path()) {
+            assert!(std::time::Instant::now() < end, "the project never opened: {:?}", h.state().session.notices);
+            frames(&mut h, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the project's read to land
+        }
+        assert!(h.state().session.map().layer_by_name("sites").is_none());
+        // Dropped again, it goes into the project opened.
+        h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(data)));
         while h.state().session.map().layer_by_name("sites").is_none() {
-            assert!(
-                std::time::Instant::now() < end,
-                "the data never landed: {:?} {:?} {}",
-                h.state().session.notices,
-                h.state().session.map().layers.iter().map(|l| &l.name).collect::<Vec<_>>(),
-                crate::readjob::under_way(h.state()).unwrap_or("nothing under way")
-            );
+            assert!(std::time::Instant::now() < end, "the data never landed: {:?}", h.state().session.notices);
             frames(&mut h, 1);
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the data's read to land
         }
-        assert_eq!(h.state().session.path.as_deref(), Some(project.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

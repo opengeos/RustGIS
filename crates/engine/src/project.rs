@@ -2372,6 +2372,9 @@ impl Project {
             // A map import defers only its database layers.
             (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds),
         };
+        // The label audit reads the text again, whole, with no check inside it: Cancel is looked at
+        // before it starts.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         p.read_notices = label_losses::notices_for_maps(text, &p, map_limit.is_some(), styles_only)?;
         // Drop shadows and outer glows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
         // reads them, the offline snapshots' (not when only the maps or styles are imported).
@@ -2535,7 +2538,8 @@ impl Project {
         }
         let bytes = read(path, max)?;
         // Parsing counts nothing it can measure: the progress shows it busy, and Cancel still
-        // stops it between a layer's rows (`rustgis_data::Features`).
+        // stops it between a layer's rows (`rustgis_data::Features`) and before the label audit,
+        // which reads the text a second time without a check of its own ([`Project::read_json`]).
         rustgis_data::progress::begin(0);
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));

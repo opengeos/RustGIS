@@ -977,10 +977,10 @@ fn open_key(path: &std::path::Path) -> String {
 /// command says why as it runs.
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     // Refused here, before the queue cancels an open under way for it: a path it would refuse
-    // as it lands, or no file to read.
+    // as it lands, or no file it can read.
     let path = super::ps(p, "path").map(PathBuf::from).ok_or("path is required")?;
     let place = OpenPlace::of(&path)?;
-    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::File::open(&path).and_then(|file| file.metadata()).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }

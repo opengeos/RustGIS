@@ -223,6 +223,19 @@ pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
 
 /// Whether opening file `name` replaces the open project (a project, a package or a template),
 /// so a batch opens it before the data that came with it.
+/// Whether a project is being read to open on its own thread (the desktop's read queue).
+fn reading_a_project(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        readjob::opening(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
+
 fn replaces_project(name: &str) -> bool {
     rustgis_engine::project::open_command(name) == "project.open" || name.to_ascii_lowercase().ends_with(".rgistemplate")
 }
@@ -9075,8 +9088,10 @@ impl RustGisApp {
             // A project first, so the data dropped with it goes into that project, not the one
             // it replaces. While the save prompt asks about replacing this one, the rest wait.
             dropped.sort_by_key(|f| !replaces_project(&f.path().display().to_string()));
-            let mut held = 0usize;
-            let together = dropped.len() > 1;
+            let (mut held, mut after_open) = (0usize, 0usize);
+            // A dropped project read on its own thread: the rest would go into the project it
+            // replaces, so they wait to be dropped again.
+            let mut opening = false;
             for f in dropped {
                 let p = f.path().display().to_string();
                 if p.is_empty() {
@@ -9086,6 +9101,10 @@ impl RustGisApp {
                     held += 1;
                     continue;
                 }
+                if opening {
+                    after_open += 1;
+                    continue;
+                }
                 if p.to_ascii_lowercase().ends_with(".rgplugin") {
                     match std::fs::read(f.path()) {
                         Ok(bytes) => pluginsui::received(self, bytes, None),
@@ -9093,13 +9112,18 @@ impl RustGisApp {
                     }
                     continue;
                 }
-                // A project dropped with data opens here, not on its own thread, so the data's
-                // reads are queued for the project it goes into.
-                let in_place = together && self.reads_off_frame && replaces_project(&p);
-                self.reads_off_frame &= !in_place;
-                let _ = layerchooser::add_file(self, &p);
-                self.reads_off_frame |= in_place;
+                let added = layerchooser::add_file(self, &p);
+                opening = added.is_ok() && replaces_project(&p) && reading_a_project(self);
                 self.map.invalidate();
+            }
+            if after_open == 1 {
+                self.session.notify(tl!("Another dropped file wasn't opened: drop it again once the project has opened."), false);
+            } else if after_open > 1 {
+                let text = crate::i18n::fmt(
+                    "{n} other dropped files weren't opened: drop them again once the project has opened.",
+                    &[("n", &after_open.to_string())],
+                );
+                self.session.notify(text, false);
             }
             if held == 1 {
                 self.session.notify(

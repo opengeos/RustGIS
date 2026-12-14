@@ -1038,6 +1038,12 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
     }
 }
 
+/// Whether a project is being read to open, or waits to be.
+pub(crate) fn opening(app: &RustGisApp) -> bool {
+    app.reads.job.as_ref().is_some_and(|job| job.asked.command == "project.open" && job.gone.is_none())
+        || app.reads.waiting.iter().any(|asked| asked.command == "project.open")
+}
+
 /// Whether the status bar shows a read.
 pub fn showing(app: &RustGisApp) -> bool {
     app.reads.job.is_some()
