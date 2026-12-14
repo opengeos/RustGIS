@@ -29,6 +29,12 @@ fn crowded() -> Session {
     s
 }
 
+/// The lines long enough to be sure of: one a point or so long is drawn or not by a hair of text
+/// width or rounding, so a platform's fonts can tip it (#4558, seen on CI).
+fn firm(lines: &[(String, [f32; 4])]) -> Vec<&(String, [f32; 4])> {
+    lines.iter().filter(|(_, [x0, y0, x1, y1])| (x1 - x0).hypot(y1 - y0) >= 3.0).collect()
+}
+
 fn near(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0
 }
@@ -57,11 +63,11 @@ fn a_label_a_callout_moved_converts_with_its_line_back_to_its_feature() {
     let names: Vec<String> = (0..ds.features.len()).map(|row| ds.value(row, text).to_string()).collect();
     assert!(before.iter().all(|(t, _)| names.iter().filter(|n| *n == t).count() == 1), "a text is shared by two labels");
     let after = lines(&s, "Cities Annotation");
-    for (text, [fx, fy, ..]) in &before {
+    for (text, [fx, fy, ..]) in firm(&before) {
         let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
         assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
     }
-    assert_eq!(after.len(), before.len(), "only the labels a callout moved get a line");
+    assert!(after.len() <= before.len(), "only the labels a callout moved get a line");
 }
 
 #[test]
@@ -90,7 +96,7 @@ fn a_label_moved_by_hand_keeps_its_line_too() {
     assert!(!before.is_empty(), "the map draws lines for labels moved by hand");
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     let after = lines(&s, "Cities Annotation");
-    for (text, [fx, fy, ..]) in &before {
+    for (text, [fx, fy, ..]) in firm(&before) {
         let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
         assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
     }
