@@ -3676,7 +3676,7 @@ impl GpForm {
         for p in spec.params {
             let v = match p.kind {
                 ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::RasterLayer | ParamKind::VectorLayer
-                    if external && !p.required =>
+                    if (external || spec.id == "lidarGrid") && !p.required =>
                 {
                     // A layer it names as its default is what a run without one uses (the
                     // default is filled in then): shown, so the form runs with what it shows.
@@ -10033,6 +10033,19 @@ pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn lidar_grid_leaves_the_reference_optional_even_with_an_active_raster() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::with_sample();
+        let gt = GeoTransform { origin_x: 0., origin_y: 1., pixel_width: 1., pixel_height: -1. };
+        let r = Raster::new("dem", 1, 1, vec![vec![1.]], gt, Crs::Epsg(32618), None, ColorHint::Gray, "Float32").unwrap();
+        let id = app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"));
+        app.session.active_layer = Some(id);
+        app.run("ui.gp.open", json!({"tool": "lidarGrid"})).unwrap();
+        assert!(app.gp.values.contains_key("input"));
+        assert!(!app.gp.values.contains_key("grid"));
+    }
 
     /// Rock is stored as opaque RGB: its real picker must not expose an alpha control whose
     /// premultiplied channels would turn black at zero. RGB edits still use the command/Undo path.
