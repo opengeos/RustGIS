@@ -163,7 +163,12 @@ pub fn folder_name(package: &Path) -> Result<String> {
     while !stem.is_char_boundary(cut) {
         cut -= 1;
     }
-    Ok(stem.get(..cut).unwrap_or_default().trim_end_matches(['.', ' ']).to_string())
+    // A name of dots and spaces alone (`....ppkx`) trims to nothing: the packages folder itself.
+    let folder = stem.get(..cut).unwrap_or_default().trim_end_matches(['.', ' ']);
+    if folder.is_empty() {
+        return Err(DataError::Format(format!("{}: a package needs a file name to name the folder it unpacks to", package.display())));
+    }
+    Ok(folder.to_string())
 }
 
 /// Unpacks the package at `package` within the default [`Limits`] to a folder of its own in the
@@ -189,9 +194,10 @@ pub fn unpack(package: &Path) -> Result<Unpacked> {
 /// like the others') and removing a folder a killed unpack left behind.
 ///
 /// An unpack ended by a crash or a power loss, rather than an error or Cancel, can leave its hidden
-/// folder (`.Name.unpacking-<process>-<n>`) in `packages`. A later unpack removes it once no unpack
-/// holds the lock on its stamp and it has gone an hour unchanged. A finished folder, one without a
-/// stamp and a locked one are kept. Should another unpack remove a folder this one is still writing
+/// folder (`.Name.unpacking-<process>-<n>`) in `packages`. A later unpack of a package of that name
+/// on the same computer removes it once no unpack holds the lock on its stamp and it has gone an
+/// hour unchanged. Another computer's or another package's, a finished folder, one without a
+/// readable stamp and a locked one are kept. Should another unpack remove a folder this one is still writing
 /// anyway (on a shared folder whose system doesn't share locks), this one fails rather than finish
 /// without its files: the folder is never made again, and every file is checked on disk before the
 /// marker is written.
@@ -208,7 +214,7 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
         std::io::ErrorKind::UnexpectedEof => not_a_package(&shown),
         _ => failed(&shown, "reading the package", e),
     })?;
-    Staging::remove_left_behind(packages, LEFT_FOR);
+    Staging::remove_left_behind(packages, &name, LEFT_FOR);
     let place = Place::find(packages, &name, &fingerprint, &shown)?;
     // A folder this package was unpacked to, whose marker holds the description: nothing to decode.
     if let Place::Unpacked(folder, Marker { entries, bytes, info: Some(info), .. }) = place {
@@ -478,7 +484,8 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
             return Err(refused(if entry.is_directory() {
                 "names as a folder a file another entry names"
             } else {
-                "names the same file as another entry"
+                "names the same file as another entry: the same name, or one that differs only in case or \
+                 Unicode form, which is one file on Windows and macOS"
             }));
         }
         if entry.is_directory() {
@@ -799,12 +806,16 @@ impl Staging {
             })
     }
 
-    /// Removes the hidden unpacking folders in `packages` that unpacks left when they ended without
-    /// cleaning up (killed, or the computer lost power): those whose stamp no unpack holds locked
-    /// and that have gone `left_for` unchanged ([`LEFT_FOR`]). Any other is kept: a finished folder
-    /// (with its marker), one without a stamp, a link, a young one, a locked one, and one on a
-    /// system that can't say whether it is locked.
-    fn remove_left_behind(packages: &Path, left_for: std::time::Duration) {
+    /// Removes the hidden unpacking folders in `packages` that unpacks of packages called `name`
+    /// on this computer left when they ended without cleaning up (killed, or the computer lost
+    /// power): those whose stamp names this computer and `name` (or `name (n)`), that no unpack
+    /// holds locked, and that have gone `left_for` unchanged ([`LEFT_FOR`]). Any other is kept: one
+    /// another computer or another package made (on a shared folder whose system doesn't carry
+    /// locks between computers, that one may still be writing), a finished folder (with its
+    /// marker), one without a readable stamp, a link, a young one, a locked one, and one on a
+    /// system that can't say whether it is locked or what this computer is called.
+    fn remove_left_behind(packages: &Path, name: &str, left_for: std::time::Duration) {
+        let Ok(host) = sysinfo::System::host_name() else { return };
         let Ok(listing) = fs::read_dir(packages) else { return };
         for item in listing.flatten() {
             if !item.file_name().to_str().is_some_and(Self::is_stage_name) || !item.file_type().is_ok_and(|t| t.is_dir()) {
@@ -813,7 +824,7 @@ impl Staging {
             let folder = item.path();
             let stamp = folder.join(STAMP);
             if fs::symlink_metadata(folder.join(MARKER)).is_ok()
-                || !fs::symlink_metadata(&stamp).is_ok_and(|m| m.is_file())
+                || !Self::stamped_by(&stamp, &host, name)
                 || !Self::unchanged_for(&folder, left_for)
             {
                 continue;
@@ -824,6 +835,19 @@ impl Staging {
                 let _ = fs::remove_dir_all(&folder);
             }
         }
+    }
+
+    /// Whether the stamp at `stamp` is a file naming the computer `host` and a package called
+    /// `name` (its folder `name` or `name (n)`), as [`Staging::create`] writes it.
+    fn stamped_by(stamp: &Path, host: &str, name: &str) -> bool {
+        if !fs::symlink_metadata(stamp).is_ok_and(|m| m.is_file() && m.len() <= 4 << 10) {
+            return false;
+        }
+        let Some(v) = fs::read(stamp).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+            return false;
+        };
+        v.get("host").and_then(|h| h.as_str()) == Some(host)
+            && v.get("package").and_then(|p| p.as_str()).is_some_and(|p| Place::number(name, p).is_some())
     }
 
     /// Whether `folder` and its stamp have gone `age` unchanged (a clock that can't say keeps it).

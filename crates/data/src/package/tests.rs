@@ -484,23 +484,40 @@ fn only_a_stage_no_unpack_holds_is_removed() {
     let packages = dir.path().join("Packages");
     let left = abandoned(dir.path());
     // One an unpack is writing: its stamp is locked.
-    let busy = Staging::create_as("Other.ppkx", &packages.join("Other"), u32::MAX - 1).unwrap();
+    let busy = Staging::create_as("Sample.ppkx", &packages.join("Sample"), u32::MAX - 1).unwrap();
     // One without a stamp, and a finished folder named like a stage.
     let unstamped = packages.join(".Sample.unpacking-7-0");
     fs::create_dir_all(&unstamped).unwrap();
+    let host = sysinfo::System::host_name().unwrap();
+    let ours = serde_json::json!({"host": host, "pid": 8, "package": "Sample"}).to_string();
     let finished = packages.join(".Sample.unpacking-8-0");
     fs::create_dir_all(&finished).unwrap();
     fs::write(finished.join(MARKER), "{}").unwrap();
-    fs::write(finished.join(STAMP), "{}").unwrap();
+    fs::write(finished.join(STAMP), &ours).unwrap();
+    // Unlocked and old, but another computer's (on a shared folder) or another package's.
+    let stamped = |n: u32, stamp: serde_json::Value| {
+        let folder = packages.join(format!(".Sample.unpacking-9-{n}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(STAMP), stamp.to_string()).unwrap();
+        folder
+    };
+    let elsewhere = stamped(0, serde_json::json!({"host": "another-computer", "pid": 9, "package": "Sample"}));
+    let other_package = stamped(1, serde_json::json!({"host": host, "pid": 9, "package": "Other"}));
+    let numbered = stamped(2, serde_json::json!({"host": host, "pid": 9, "package": "Sample (2)"}));
+    let unreadable = stamped(3, serde_json::json!("not a stamp"));
 
-    Staging::remove_left_behind(&packages, LEFT_FOR);
+    Staging::remove_left_behind(&packages, "Sample", LEFT_FOR);
     assert!(left.exists(), "a stage changed within the hour is kept");
 
-    Staging::remove_left_behind(&packages, std::time::Duration::ZERO);
+    Staging::remove_left_behind(&packages, "Sample", std::time::Duration::ZERO);
     assert!(!left.exists(), "one no unpack holds is removed");
     assert!(busy.path.exists(), "one an unpack holds is kept");
     assert!(unstamped.exists(), "one without a stamp is kept");
     assert!(finished.exists(), "a finished folder is kept");
+    assert!(elsewhere.exists(), "another computer's is kept");
+    assert!(other_package.exists(), "another package's is kept");
+    assert!(!numbered.exists(), "one of another package of the name, `Sample (2)`, is this name's");
+    assert!(unreadable.exists(), "one with an unreadable stamp is kept");
 }
 
 #[test]
@@ -511,7 +528,7 @@ fn a_finished_folder_named_like_a_stage_is_kept() {
     fs::write(&odd, archive(sample_entries())).unwrap();
     let finished = unpack(&odd).unwrap().folder;
     fs::write(finished.join("p20/edits.txt"), "the user's").unwrap();
-    Staging::remove_left_behind(&packages(&odd), std::time::Duration::ZERO);
+    Staging::remove_left_behind(&packages(&odd), "Sample", std::time::Duration::ZERO);
     let package = package_in(dir.path(), sample_entries());
     unpack(&package).unwrap();
     assert!(finished.join("p20/edits.txt").exists(), "a finished folder is never a stage");
@@ -654,11 +671,15 @@ fn a_package_named_like_a_windows_device_is_refused() {
 
 #[test]
 fn a_package_named_only_by_its_extension_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let package = dir.path().join("..ppkx");
-    fs::write(&package, archive(sample_entries())).unwrap();
-    let e = unpack(&package).unwrap_err().to_string();
-    assert!(e.contains("needs a file name"), "{e}");
+    // `..ppkx`'s stem is `.`; `....ppkx`'s and `   .ppkx`'s trim to nothing.
+    for name in ["..ppkx", "....ppkx", "   .ppkx"] {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join(name);
+        fs::write(&package, archive(sample_entries())).unwrap();
+        let e = unpack(&package).unwrap_err().to_string();
+        assert!(e.contains("needs a file name"), "{name}: {e}");
+        assert_eq!(names(dir.path()), [name], "{name}: nothing written");
+    }
 }
 
 #[test]

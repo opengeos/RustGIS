@@ -7,12 +7,13 @@
 //! | [`config_dir`] | `RUSTGIS_CONFIG_DIR` | `%APPDATA%\RustGIS` | `~/Library/Application Support/RustGIS` | `$XDG_CONFIG_HOME/rustgis` (`~/.config/rustgis`) |
 //! | [`app_data_dir`] | `RUSTGIS_APP_DATA_DIR` | `%LOCALAPPDATA%\RustGIS` | `~/Library/Application Support/RustGIS` | `$XDG_DATA_HOME/rustgis` (`~/.local/share/rustgis`) |
 //! | [`cache_dir`] | `RUSTGIS_CACHE_DIR` | `%LOCALAPPDATA%\RustGIS\cache` | `~/Library/Caches/RustGIS` | `$XDG_CACHE_HOME/rustgis` (`~/.cache/rustgis`) |
-//! | [`packages_dir`] | `RUSTGIS_PACKAGES_DIR` | `%USERPROFILE%\Documents\RustGIS\Packages` | `~/Documents/RustGIS/Packages` | `$XDG_DOCUMENTS_DIR/RustGIS/Packages` (`~/Documents/RustGIS/Packages`) |
+//! | [`packages_dir`] | `RUSTGIS_PACKAGES_DIR` | `%USERPROFILE%\Documents\RustGIS\Packages` | `~/Documents/RustGIS/Packages` | `~/Documents/RustGIS/Packages` (`$XDG_DOCUMENTS_DIR/RustGIS/Packages` when set) |
 //!
 //! The packages folder is among the user's documents, not the cache, because a saved project
 //! points into it and a cache may be cleared; it is the user's to keep, move or delete, as ArcGIS
-//! Pro's own `Documents\ArcGIS\Packages` is. Linux's documents folder is `$XDG_DOCUMENTS_DIR`
-//! when the environment names it (the `user-dirs.dirs` file isn't read).
+//! Pro's own `Documents\ArcGIS\Packages` is. On Linux it is `~/Documents`, or the folder
+//! `$XDG_DOCUMENTS_DIR` names when that is set in the environment; the desktop's `user-dirs.dirs`
+//! file, where the variable usually lives, isn't read.
 //!
 //! An override is used as is. There are none in the browser, where these give `None`.
 //!
