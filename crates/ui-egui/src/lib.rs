@@ -3650,6 +3650,9 @@ impl RustGisApp {
             // The answer owns the state its request set, even when another picker overwrote the
             // single pending slots meanwhile.
             kept.restore_for(&purpose, &mut self.ui);
+            // A project replaced elsewhere may still have the old canvas's confirmation up; clear
+            // it before it holds a path meant for the project now open.
+            modeldesigner::forget_old_project(self);
             if paths.is_empty() {
                 self.picked_paths_cancelled(&purpose);
                 continue;
@@ -14977,6 +14980,27 @@ mod desktop_path_picker_tests {
         assert_eq!(app.ui.pending_open, Some("style.add"));
         second.restore_for("item", &mut app.ui);
         assert_eq!(app.ui.pending_open, Some("ramp.add"));
+    }
+
+    #[test]
+    fn a_replaced_project_clears_a_stale_model_question_before_a_project_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replacement.rgis");
+        let mut project = Project::default();
+        project.name = "Replacement".into();
+        let (text, _) = project.saved_text(None).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.graph.nodes.push(Default::default());
+        modeldesigner::import_path(&mut app, "/first.model.json");
+        assert!(app.mb.asking());
+        // Another route replaces the project while the canvas still asks about the old one.
+        app.run("project.new", Value::Null).unwrap();
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec![path]));
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.session.project.name, "replacement");
+        assert!(!app.mb.asking(), "the old project's model question is gone");
     }
 
     #[test]

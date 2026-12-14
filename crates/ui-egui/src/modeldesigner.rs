@@ -1971,7 +1971,7 @@ fn confirm(app: &mut RustGisApp, ctx: &egui::Context) {
 }
 
 /// Drops the canvas of a project no longer open (its model would be saved into this one).
-fn forget_old_project(app: &mut RustGisApp) {
+pub(crate) fn forget_old_project(app: &mut RustGisApp) {
     if app.mb.project != app.session.project_starts {
         let dropped_imports = app.mb.queued_imports.len() + usize::from(matches!(app.mb.confirm, Some(Pending::Import(_))));
         if dropped_imports == 1 {
