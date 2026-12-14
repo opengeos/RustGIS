@@ -9290,12 +9290,6 @@ const MAX_PIVOT_CELLS: usize = 10_000_000;
 /// field's name and any suffix that tells two names apart.
 const MAX_PIVOT_NAME: usize = 64;
 
-/// Pivot Table: a row for each combination of the row fields' values (one row without them), then
-/// a field for each value of the pivot field, sorted by value, holding the value field's values in
-/// that row. Without a statistic, a row and column can hold one record at most, and its value is
-/// copied with the value field's type; with one, the statistic combines that cell's records, as in
-/// Summary Statistics, which says how many cells came out rounded from whole numbers past 2^53. A
-/// cell with no records is null. A record without a pivot value is an error.
 /// The fields of its layer parameter `param` that a run of `tool` with `params` reads, by their
 /// places in `schema` (that layer's fields, no rows needed), in ascending order, when it reads
 /// nothing else of that layer: no geometry and no other field. A layer read in place is then read
@@ -9327,6 +9321,12 @@ pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> 
     (!keep.is_empty()).then_some(keep)
 }
 
+/// Pivot Table: a row for each combination of the row fields' values (one row without them), then
+/// a field for each value of the pivot field, sorted by value, holding the value field's values in
+/// that row. Without a statistic, a row and column can hold one record at most, and its value is
+/// copied with the value field's type; with one, the statistic combines that cell's records, as in
+/// Summary Statistics, which says how many cells came out rounded from whole numbers past 2^53. A
+/// cell with no records is null. A record without a pivot value is an error.
 fn pivot_table(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     use crate::stats::{self, Request, Stat};
     let ds = input(inp, p, "input")?;

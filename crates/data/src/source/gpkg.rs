@@ -514,13 +514,12 @@ impl GpkgSource {
     }
 
     fn select_list(&self) -> String {
-        self.select_list_of(&self.info.fields, true)
+        self.select_list_of(&self.info.fields)
     }
 
-    /// The key, the geometry (`NULL` in its place without `geometry`) and `fields`.
-    fn select_list_of(&self, fields: &[Field], geometry: bool) -> String {
-        let geom = if geometry { quote(&self.geom) } else { "NULL".into() };
-        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), geom];
+    /// The key, the geometry and `fields`.
+    fn select_list_of(&self, fields: &[Field]) -> String {
+        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), quote(&self.geom)];
         cols.extend(fields.iter().map(|f| quote(&f.name)));
         cols.join(", ")
     }
@@ -541,12 +540,15 @@ impl GpkgSource {
     }
 
     /// Turns a row (id, geometry, fields…) into a feature; `None` for an unreadable geometry.
+    /// Without `keep_geometry` the geometry is still read, so the same rows are unreadable, but
+    /// the feature is given without it.
     /// Dates that aren't ones are counted in `unread_dates` ([`Batch::unread_dates`]), date-times
     /// rounded to the microsecond in `rounded_dates`.
     fn feature(
         &self,
         r: &rusqlite::Row<'_>,
         fields: &[Field],
+        keep_geometry: bool,
         native: Option<&Extent>,
         req: &Request,
         unread_dates: &mut Vec<usize>,
@@ -587,7 +589,7 @@ impl GpkgSource {
         if !placed.inside {
             return Ok(Row::Skip);
         }
-        Ok(Row::Feature(Feature { id, geometry: Some(placed.geometry), attrs: attrs()? }))
+        Ok(Row::Feature(Feature { id, geometry: keep_geometry.then_some(placed.geometry), attrs: attrs()? }))
     }
 }
 
@@ -701,6 +703,7 @@ impl FeatureSource for GpkgSource {
                         let row = self.feature(
                             r,
                             &self.info.fields,
+                            true,
                             native.as_ref(),
                             req,
                             &mut out.unread_dates,
@@ -750,6 +753,7 @@ impl FeatureSource for GpkgSource {
                     match self.feature(
                         r,
                         &self.info.fields,
+                        true,
                         native.as_ref(),
                         req,
                         &mut out.unread_dates,
@@ -808,8 +812,9 @@ impl FeatureSource for GpkgSource {
         true
     }
 
-    /// Selects only the key and the fields at `keep`, and `NULL` for the geometry: SQLite never
-    /// decodes the columns left out of the select list.
+    /// Selects only the key, the geometry and the fields at `keep`: SQLite never decodes the
+    /// columns left out of the select list. The geometry is decoded only to leave out the rows a
+    /// whole read can't read, as it does, and isn't kept.
     fn visit_whole_fields_with_workspace(
         &self,
         keep: &[usize],
@@ -824,7 +829,8 @@ impl FeatureSource for GpkgSource {
 
 impl GpkgSource {
     /// Reads every row (in `extent` when given) into `sink`. With `only`, the rows hold just those
-    /// fields and no geometry ([`FeatureSource::visit_whole_fields_with_workspace`]).
+    /// fields and no geometry ([`FeatureSource::visit_whole_fields_with_workspace`]); the same rows
+    /// are read and left out.
     fn visit_rows(
         &self,
         extent: Option<Extent>,
@@ -832,7 +838,7 @@ impl GpkgSource {
         workspace_left: Option<&dyn Fn() -> usize>,
         only: Option<&[Field]>,
     ) -> Result<Batch> {
-        let geometry = only.is_none();
+        let keep_geometry = only.is_none();
         let fields = only.unwrap_or(&self.info.fields);
         let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
         self.guard.check_sqlite(path)?;
@@ -907,7 +913,7 @@ impl GpkgSource {
                 if guarded { block(names.saturating_mul(7).saturating_add(width.saturating_add(2).saturating_mul(320))) } else { 0 };
             check(cache_bytes.saturating_add(counts).saturating_add(sql_bytes).saturating_add(guard_bytes))?;
         }
-        let mut sql = format!("SELECT {} FROM {}", self.select_list_of(fields, geometry), quote(&self.table));
+        let mut sql = format!("SELECT {} FROM {}", self.select_list_of(fields), quote(&self.table));
         let mut row_bound = 0;
         let budget = if guarded {
             use std::fmt::Write;
@@ -924,7 +930,7 @@ impl GpkgSource {
                 .as_deref()
                 .filter(|_| !matches!(self.row_order, RowOrder::Key))
                 .into_iter()
-                .chain(geometry.then_some(self.geom.as_str()))
+                .chain([self.geom.as_str()])
                 .chain(fields.iter().map(|f| f.name.as_str()));
             let _ = write!(
                 sql,
@@ -1062,7 +1068,16 @@ impl GpkgSource {
             } else {
                 0
             };
-            match self.feature(r, fields, native.as_ref(), &req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8)? {
+            match self.feature(
+                r,
+                fields,
+                keep_geometry,
+                native.as_ref(),
+                &req,
+                &mut out.unread_dates,
+                &mut out.rounded_dates,
+                &mut out.not_utf8,
+            )? {
                 Row::Feature(f) => {
                     out.matched += 1;
                     sink.push(f, || decoder)?;

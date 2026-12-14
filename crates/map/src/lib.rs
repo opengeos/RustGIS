@@ -1285,6 +1285,10 @@ impl Layer {
     /// fields keep the layer's names and types. `None` when the source can't leave the rest
     /// unread ([`rustgis_data::source::materialize_fields`]), and the caller reads it whole.
     pub fn load_fields_counted(&self, keep: &[usize]) -> Result<Option<(Dataset, Unreadable)>, String> {
+        // An open source that can't is read whole without opening a copy only to be turned down.
+        if self.source.as_ref().is_none_or(|s| s.is_open() && !s.reads_fields(keep)) {
+            return Ok(None);
+        }
         let Some(copy) = self.open_source()?.filter(|copy| copy.reads_fields(keep)) else { return Ok(None) };
         let read = || copy.read_fields(keep).unwrap_or_else(|| Err("the layer's source can't read some fields alone".into()));
         self.read_source_kept(&copy, Some(keep), read).map(|r| Some(Self::counted_report(r)))

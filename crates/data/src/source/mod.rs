@@ -754,7 +754,8 @@ pub trait FeatureSource: Send + Sync {
     }
     /// Like `visit_whole_rows_with_workspace`, each row holding only the fields at `keep` (places
     /// in [`SourceInfo::fields`], in that order) and no geometry, for a source that can leave the
-    /// rest unread ([`FeatureSource::reads_fields_alone`]).
+    /// rest unread ([`FeatureSource::reads_fields_alone`]). The rows are those a whole read gives:
+    /// one it can't read is left out and counted here too.
     #[doc(hidden)]
     fn visit_whole_fields_with_workspace(
         &self,
