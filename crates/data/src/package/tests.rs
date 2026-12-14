@@ -915,28 +915,31 @@ fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
         "house.stylx",
         "p30/legacy.mdb",
         "p30/a.prj",
+        "p30/.hidden.geojson",
+        "p30/.DS_Store",
+        "p20/a.geojson",
         &deep,
         &deep_outside,
     ]);
     let found = contents(dir.path()).unwrap();
     assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
-    // Two datasets in `extras` and one beside the folders (an empty folder and the older version
-    // aren't counted), a folder past the depth in p30 and in `extras`, a project in `extras` and a
-    // style beside the folders, and a file no reader opens and a text file in `empty` (not the
-    // `.prj`, a companion).
+    // Two datasets in `extras`, one beside the folders and one only in the older version (not its
+    // copy of `a.geojson`; an empty folder isn't counted), a folder past the depth in p30 and in
+    // `extras`, a project in `extras` and a style beside the folders, a file no reader opens and a
+    // hidden dataset (not `.DS_Store`), and a text file in `empty` (not the `.prj`, a companion).
     assert_eq!(
         found.left_out,
         [
             (LeftOut::Document, 1),
             (LeftOut::Style, 1),
-            (LeftOut::Outside, 3),
+            (LeftOut::Outside, 4),
             (LeftOut::TooDeep, 2),
-            (LeftOut::Unrecognised, 1),
+            (LeftOut::Unrecognised, 2),
             (LeftOut::Text, 1)
         ]
     );
-    // Without them, nothing.
-    let dir = folder_of(&["p30/a.geojson", "p20/old.geojson"]);
+    // Without them, nothing: an older version's copy of the newest's data isn't counted.
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson"]);
     assert!(contents(dir.path()).unwrap().left_out.is_empty());
 }
 

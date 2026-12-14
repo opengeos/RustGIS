@@ -1286,6 +1286,18 @@ pub fn contents(folder: &Path) -> Result<Contents> {
             *left.entry(LeftOut::Outside).or_default() += outside.len();
         }
         walk(folder, Path::new(&newest), 0, &mut found.items, &mut left)?;
+        // An older version folder holds copies of the newest's data as a rule; a dataset it holds
+        // that the newest doesn't (by its path within the version folder) is counted as outside.
+        let in_newest: HashSet<PathBuf> =
+            found.items.iter().filter_map(|item| item.strip_prefix(&newest).ok()).map(Path::to_path_buf).collect();
+        for older in &found.other_versions {
+            let mut items = Vec::new();
+            walk(folder, Path::new(older), 0, &mut items, &mut Counts::new())?;
+            let only = items.iter().filter_map(|item| item.strip_prefix(older).ok()).filter(|rest| !in_newest.contains(*rest)).count();
+            if only > 0 {
+                *left.entry(LeftOut::Outside).or_default() += only;
+            }
+        }
         found.version = Some(newest);
     } else {
         for top in &tops {
@@ -1382,8 +1394,20 @@ fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &
     // Every name there, links among them, for a file's companions (a world file, a `.shp`).
     let beside: HashSet<String> = entries.iter().map(|(name, _)| name.to_lowercase()).collect();
     // Hidden files, RustGIS's own marker among them, aren't the package's data.
-    for (file, kind) in entries.iter().filter(|(name, _)| !name.starts_with('.')) {
+    for (file, kind) in entries.iter() {
         crate::progress::check()?;
+        // A hidden file isn't the package's data: one that would be a dataset is counted (not
+        // RustGIS's own marker); other hidden files (`.DS_Store`) are passed over.
+        if file.starts_with('.') {
+            let lowered = file.to_lowercase();
+            let (stem, ext) = lowered.rsplit_once('.').unwrap_or((&lowered, ""));
+            let data =
+                *kind == Kind::File && file != MARKER && matches!(judge(stem, ext, &beside, &path.join(file)), Judged::Data | Judged::Text);
+            if data {
+                *left.entry(LeftOut::Unrecognised).or_default() += 1;
+            }
+            continue;
+        }
         // A link isn't followed: counted, not opened.
         if *kind == Kind::Other {
             *left.entry(LeftOut::Unrecognised).or_default() += 1;

@@ -270,7 +270,12 @@ fn disk_bytes(paths: &[&Path]) -> Result<u64, String> {
 /// would take more than the memory planned for ([`planned`]): their size on disk, each file once,
 /// [`READ_FACTOR`] times. One dataset is read by itself, as Add Data reads any file.
 fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
-    if opened.members.len() < 2 {
+    // A geodatabase read whole (no `"layer"`) is the whole of a package as often as not: sized too.
+    let whole_geodatabase = |m: &Member| {
+        ps(&m.params, "layer").is_none_or(|l| l.trim().is_empty())
+            && ps(&m.params, "path").is_some_and(|p| rustgis_data::filegdb::is_geodatabase(Path::new(p)))
+    };
+    if opened.members.len() < 2 && !opened.members.iter().any(whole_geodatabase) {
         return Ok(opened);
     }
     let paths: Vec<&Path> = opened.members.iter().filter_map(|m| ps(&m.params, "path")).map(Path::new).collect();
@@ -279,7 +284,7 @@ fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
         Some(room) if bytes.saturating_mul(READ_FACTOR) > room => {
             let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
             Err(format!(
-                "{shown}: its {} datasets take {} on disk, and up to {READ_FACTOR} times that once read: more than the {} of memory RustGIS plans for reading them together; add them one at a time by name with \"layer\" (Add Data's layer picker lists them)",
+                "{shown}: its {} dataset(s) take {} on disk, and up to {READ_FACTOR} times that once read: more than the {} of memory RustGIS plans for reading them together; add them one at a time by name with \"layer\" (Add Data's layer picker lists them)",
                 opened.members.len(),
                 crate::grids::size_text(bytes),
                 crate::grids::size_text(room)
@@ -393,12 +398,15 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
 /// (`info.fileLayers`), which a picker runs in a session of its own.
 fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
     if let (Some(version), false) = (&contents.version, contents.other_versions.is_empty()) {
-        s.notify(
+        // A loss, as a folder left out is: copies of the newest's data as a rule, and a dataset only
+        // one of them holds is counted with the data outside (below).
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedPackageData,
             format!(
-                "{shown}: its data was taken from its newest version folder, {version}; {} left out (copies saved for older ArcGIS versions)",
+                "{shown}: its data was taken from its newest version folder, {version}; {} left out (saved for older ArcGIS versions, copies of the same data as a rule)",
                 contents.other_versions.join(", ")
-            ),
-            false,
+            )
+            .into(),
         );
     }
     // One notice for each code, saying each kind under it with its count.
@@ -623,7 +631,7 @@ mod tests {
         let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
         let read = ready.value.downcast_ref::<PackageRead>().unwrap();
         let error = read.opened.as_ref().err().unwrap();
-        assert!(error.contains("its 2 datasets take") && error.contains("add them one at a time by name with \"layer\""), "{error}");
+        assert!(error.contains("its 2 dataset(s) take") && error.contains("add them one at a time by name with \"layer\""), "{error}");
         // One of them, by name, is read.
         let one = json!({"path": path.display().to_string(), "layer": "p30/towns.geojson"});
         let ready = ahead(&s, &one, true).unwrap().run_here().unwrap();
@@ -638,6 +646,36 @@ mod tests {
 
     /// Two datasets of one name in a folder (`a.geojson`, `a.csv`) are each counted once, not
     /// once for each; a Shapefile's parts with it.
+    /// One geodatabase read whole is sized as a whole package is; one of its layers isn't.
+    #[test]
+    fn a_package_of_one_geodatabase_read_whole_is_sized() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+        let dir = std::env::temp_dir().join(format!("rustgis-package-one-gdb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+        for (name, text) in [
+            ("esriinfo/item.pkinfo", "<pkinfo><name>G</name><version>3.1</version><type>Map Package</type></pkinfo>"),
+            ("p30/data.gdb/a00000001.gdbtable", "not a table"),
+            ("p30/data.gdb/a00000001.gdbtablx", "not an index"),
+        ] {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(text.as_bytes().to_vec()))).unwrap();
+        }
+        let path = dir.join("G.mpkx");
+        std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        PLANNED.with(|planned| planned.set(Some(16)));
+        let error = add(&mut s, &json!({"path": path.display().to_string()})).unwrap_err();
+        assert!(error.contains("its 1 dataset(s) take") && error.contains("\"layer\""), "{error}");
+        // A layer of it, named, isn't refused for its size (it fails as the junk it is).
+        let one = add(&mut s, &json!({"path": path.display().to_string(), "layer": "p30/data.gdb/roads"})).unwrap_err();
+        assert!(!one.contains("dataset(s) take"), "{one}");
+        PLANNED.with(|planned| planned.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_package_s_datasets_are_sized_each_file_once() {
         let dir = std::env::temp_dir().join(format!("rustgis-package-sizes-{}", std::process::id()));

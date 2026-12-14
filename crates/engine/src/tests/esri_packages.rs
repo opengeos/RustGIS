@@ -107,7 +107,7 @@ fn a_package_s_data_is_added_from_its_newest_version_and_what_isn_t_data_is_said
     assert!(result["package"]["folder"].as_str().unwrap().ends_with("Chile"));
     let notices = s.notices_since(mark);
     let said = |words: &str| notices.iter().find(|n| n.text.contains(words));
-    assert!(said("newest version folder, p30; p20 left out").is_some_and(|n| n.loss().is_none()), "{notices:?}");
+    assert_eq!(said("newest version folder, p30; p20 left out").and_then(|n| n.loss()), Some(LossCode::DroppedPackageData), "{notices:?}");
     assert_eq!(said("project, map or layer files").and_then(|n| n.loss()), Some(LossCode::DroppedPackageDocument));
     assert!(said("2 ArcGIS project").is_some(), "the project and the map, not p20's: {notices:?}");
     // Its toolbox and style in one notice, each with its count.
