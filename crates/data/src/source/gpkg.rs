@@ -808,8 +808,11 @@ impl FeatureSource for GpkgSource {
         Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), None))
     }
 
+    /// Only where the read names its order ([`GpkgSource::order_by`]): without an ORDER BY, SQLite
+    /// may read fewer columns down an index that covers them, in that index's order, and the
+    /// first and last rows a tool takes would change.
     fn reads_fields_alone(&self) -> bool {
-        true
+        !self.order_by().is_empty()
     }
 
     /// Selects only the key, the geometry and the fields at `keep`: SQLite never decodes the
@@ -822,6 +825,9 @@ impl FeatureSource for GpkgSource {
         workspace_left: &dyn Fn() -> usize,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
+        if !self.reads_fields_alone() {
+            return None;
+        }
         let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
         Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), Some(&fields)))
     }

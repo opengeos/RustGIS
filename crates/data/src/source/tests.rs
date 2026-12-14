@@ -1341,6 +1341,9 @@ fn geopackage_view_reads_keep_the_tables_order() {
         let sample = read(all, 700);
         assert_eq!(sample.len(), 600);
         assert!(sample.is_sorted_by_key(|id| whole.iter().position(|w| w == id)), "{layout:?}");
+        // A read of some fields alone keeps this order only where it names it: without an ORDER
+        // BY, SQLite could read fewer columns down an index, in its order.
+        assert_eq!(reads_fields(src.as_ref(), &[]), !layout.is_some_and(|l| l.contains("WITHOUT ROWID")), "{layout:?}");
     }
 }
 
