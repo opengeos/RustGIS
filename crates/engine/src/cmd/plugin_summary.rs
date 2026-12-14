@@ -836,8 +836,9 @@ impl super::fetch::UrlWaits {
     /// go back to `kept`, from before it.
     /// A run with callbacks stopped while its read is under way goes on in `kept`'s `draining`,
     /// keeping its turn until that read answers ([`UrlWaits::start_next_summary`]), as do those
-    /// draining already: a retry of the command never reads beside it (#4510).
-    pub(crate) fn stop_summaries_beside(&self, kept: &mut Self) {
+    /// draining already: a retry of the command never reads beside it (#4510). How many of those
+    /// stopped were asked for directly (no plugin command's call answers for them), to be said.
+    pub(crate) fn stop_summaries_beside(&self, kept: &mut Self) -> usize {
         let stopped: Vec<&Reading> = self.summaries.iter().filter(|r| !kept.summarising(r.n)).collect();
         for r in &stopped {
             r.stop.cancel();
@@ -848,6 +849,7 @@ impl super::fetch::UrlWaits {
                 kept.draining.push(r.clone());
             }
         }
+        self.direct.iter().filter(|(n, ..)| !kept.direct.iter().any(|(m, ..)| m == n)).count()
     }
 
     /// Tests: how many runs with callbacks have a read under way, being read or draining.

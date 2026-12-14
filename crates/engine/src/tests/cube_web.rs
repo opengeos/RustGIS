@@ -427,3 +427,32 @@ fn a_direct_summary_is_added_only_to_the_map_it_was_asked_on() {
     s.run("cube.reduce", &q).unwrap();
     assert_eq!(s.map().layers.len(), 1);
 }
+
+/// Summaries a command asked for directly and then stopped as it failed are said once, with how
+/// many (#4510): they answered pending, so nothing else would say they add no layers. A command
+/// that succeeds says nothing of the kind, and its summary lands.
+#[test]
+fn summaries_a_failed_command_stopped_are_said() {
+    let (api, _) = super::cube_mask::collection();
+    let mut s = Session::new(Project::default());
+    let p = |stat: &str| {
+        json!({"url": api, "collection": "s2", "asset": "B04", "bbox": [10, 45, 11, 46], "start": "2023-12-01",
+            "end": "2024-02-29", "stat": stat})
+    };
+    let stopped = |s: &Session| s.notices.iter().filter(|n| n.text.contains("stopped as the command failed")).cloned().collect::<Vec<_>>();
+    s.set_cubes_with_callbacks(true);
+    let script = format!("cube.reduce {}\ncube.reduce {}\nlayer.remove {{\"layer\": \"no such layer\"}}", p("mean"), p("max"));
+    assert!(s.run("script.run", &json!({"script": script})).is_err());
+    let said = stopped(&s);
+    assert_eq!(said.len(), 1, "said once: {said:?}");
+    assert!(said[0].error && said[0].text.starts_with("2 data cube summaries"), "{}", said[0].text);
+    // Succeeding: nothing of the kind, and its summary lands.
+    s.notices.clear();
+    let script = format!("cube.reduce {}", p("min"));
+    s.run("script.run", &json!({"script": script})).unwrap();
+    s.set_cubes_with_callbacks(false);
+    assert!(stopped(&s).is_empty());
+    let landed = landed(&mut s);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].ran.is_ok(), "{:?}", landed[0].ran);
+}
