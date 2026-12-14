@@ -3442,12 +3442,15 @@ pub struct LabelRepel {
     /// A label crowded by more than this many others where it starts is left out, its point still
     /// keeping the others off (within [`REPEL_OVERLAPS`]); none keeps every one.
     pub max_overlaps: Option<u32>,
-    /// A line joins a label to its feature when it ends farther than this from it (within
-    /// [`REPEL_SEGMENT`]).
+    /// A line joins a label moved off its own place to its feature when it ends farther than this
+    /// from it (within [`REPEL_SEGMENT`]); however near, where its class has callouts, as theirs
+    /// do.
     pub min_segment: f32,
     /// How many steps the labels are moved in at most (within [`REPEL_ITERATIONS`]): counted, not
     /// timed, so the same map and view give the same labels on every redraw. Fewer are taken once
-    /// the labels stop overlapping or stop getting any less crowded.
+    /// the labels stop overlapping or stop getting any less crowded, or once the steps have looked
+    /// at a fixed number of pairs of boxes (labels piled on one spot): the labels then still
+    /// overlapping are left out, those the usual placement showed shown where it put them.
     pub max_iterations: u32,
 }
 
@@ -3465,9 +3468,10 @@ impl Default for LabelRepel {
 }
 
 impl LabelRepel {
-    /// Sets the setting named `key` (as a project file names it) to `v`: a
-    /// length or a count within its range (a count whole), a direction, or null most overlaps for
-    /// none. What `v` should be when it isn't, and nothing set.
+    /// Sets the setting named `key` (as a project file names it) to `v`: a length or a count within
+    /// its range (a count whole), a direction, or null for no most overlaps. A value out of its
+    /// range or of the wrong kind, or a key that isn't a setting, leaves the settings as they were
+    /// and gives the error to say.
     pub fn set(&mut self, key: &str, v: &serde_json::Value) -> Result<(), String> {
         let number = |range: &std::ops::RangeInclusive<f64>, whole: bool| {
             v.as_f64().filter(|n| range.contains(n) && (!whole || n.fract() == 0.0)).ok_or_else(|| {

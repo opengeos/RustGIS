@@ -11697,7 +11697,8 @@ fn place_labels_with_previews(
                 // Locked after a callout or a repel moved it: there again, with its line.
                 moved_by = Some([dx, dy]);
                 if let Some(f) = feature.filter(|_| collide.callout_reach > 0.0 || repel.is_some())
-                    && let Some(line) = callout_line(&text_edges(&l), f).filter(|&line| repel.is_none_or(|r| leads(line, r)))
+                    && let Some(line) =
+                        callout_line(&text_edges(&l), f).filter(|&line| repel.is_none_or(|r| repel_leads(line, r, collide.callout_reach)))
                 {
                     l.collide.callout = Some(relative(&l, line));
                 }
@@ -11806,18 +11807,19 @@ fn place_labels_with_previews(
 /// repel moves upright, straight labels set by a point or a polygon, not labels along a line,
 /// turned, curved, moved by hand, all shown or whose duplicates are removed.
 fn note_not_repelled(layer: &str) {
-    approximations::note(
+    approximations::note_loss(
         format!("repel_one_at_a_time:{layer}"),
+        rustgis_data::loss::LossCode::ApproximatedLabelRepel,
         format!(
             "{layer}: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed were placed one at a time, not moved apart"
         ),
     );
 }
 
-/// Whether a repelled label's line (from its feature to its text's nearest edge) is long enough
-/// to draw: farther than its class's least.
-fn leads(line: [f32; 4], repel: rustgis_map::LabelRepel) -> bool {
-    (line[2] - line[0]).hypot(line[3] - line[1]) > repel.min_segment
+/// Whether a line from a repelled label's feature to its text's nearest edge is drawn: farther
+/// than its class's least, or however short where its class has callouts, whose lines are.
+fn repel_leads(line: [f32; 4], repel: rustgis_map::LabelRepel, callout_reach: f32) -> bool {
+    callout_reach > 0.0 || (line[2] - line[0]).hypot(line[3] - line[1]) > repel.min_segment
 }
 
 /// Most labels moved apart together in one placement (#4528): the crowded ones and those round
@@ -11844,6 +11846,9 @@ struct RepelStart {
     text: [f32; 4],
     /// Its own point's box (none for a polygon's label).
     own: Option<[f32; 4]>,
+    /// Where its own place is on the map, for a lock to find it again: a polygon's pole, searched
+    /// in the view (none where its place is the feature's own point).
+    anchor: Option<Coord>,
 }
 
 /// Where a label of a class that repels was placed the usual way (#4528).
@@ -11890,10 +11895,15 @@ impl Repelled {
                 out.points.push((feature, 0.0));
                 continue;
             };
+            // A place on the map a lock can't find it at again is one the placement never takes.
+            if c.line.as_ref().is_some_and(|line| line.anchors.first().is_some_and(Option::is_none)) {
+                continue;
+            }
             let Some(text) = boxes_extent(&label_boxes(l).0) else { continue };
-            // Its own place's text doesn't reach its point: its marker is there.
+            // Its own place's text doesn't reach its point: its marker is there, a square as far
+            // across or up and down as the text is (at a corner, no farther than the corner).
             let to = [feature[0].clamp(text[0], text[2]), feature[1].clamp(text[1], text[3])];
-            let r = (to[0] - feature[0]).hypot(to[1] - feature[1]).clamp(0.0, MOST_POINT_REACH);
+            let r = (to[0] - feature[0]).abs().max((to[1] - feature[1]).abs()).clamp(0.0, MOST_POINT_REACH);
             // (None where its own place's text covers its point already, as a label set on it.)
             let own = (c.marks_point && r > 0.0).then_some([feature[0] - r, feature[1] - r, feature[0] + r, feature[1] + r]);
             if c.marks_point {
@@ -11908,6 +11918,7 @@ impl Repelled {
                 marks_point: c.marks_point,
                 text,
                 own,
+                anchor: c.line.as_ref().and_then(|line| line.anchors.first()).copied().flatten(),
             });
         }
         out
@@ -11918,7 +11929,7 @@ impl Repelled {
     /// back to the feature of each that ends away from it, and the rest shown as unplaced.
     fn apply(self, out: &mut Placement, obstacles: &Obstacles, w: f32, h: f32, show_unplaced: bool) {
         let crowded = |s: &RepelStart| self.crowded.contains(&s.key) || self.placed.get(&s.key).is_some_and(|p| !p.own && !p.reshaped);
-        let round = |s: &RepelStart| grown(&s.text, 2.0 * (s.text[3] - s.text[1]));
+        let round = |s: &RepelStart| repel::grown(&s.text, 2.0 * (s.text[3] - s.text[1]));
         // Round a crowded one: within twice their heights of it, placed where they are.
         let mut near = LabelGrid::new(w, h);
         for s in self.starts.iter().filter(|s| crowded(s)).take(MAX_REPELLED) {
@@ -11929,11 +11940,12 @@ impl Repelled {
         }
         let takes_part = |s: &RepelStart| crowded(s) || (self.placed.get(&s.key).is_some_and(|p| !p.reshaped) && near.hits(&round(s)));
         let mut part: Vec<&RepelStart> = self.starts.iter().filter(|s| takes_part(s)).collect();
-        if part.len() > MAX_REPELLED {
-            let past = part.get(MAX_REPELLED..).unwrap_or_default().iter().filter(|s| crowded(s)).count();
-            part.truncate(MAX_REPELLED);
-            approximations::note(
+        let past = part.get(MAX_REPELLED..).unwrap_or_default().iter().filter(|s| crowded(s)).count();
+        part.truncate(MAX_REPELLED);
+        if past > 0 {
+            approximations::note_loss(
                 "repel_capped".into(),
+                rustgis_data::loss::LossCode::ApproximatedLabelRepel,
                 format!("{past} crowded label(s) past the {MAX_REPELLED} moved apart together were placed one at a time"),
             );
         }
@@ -11958,26 +11970,38 @@ impl Repelled {
         }
         // (Room to gather each look's boxes in, kept from one look to the next.)
         let found = std::cell::RefCell::new(Vec::new());
+        // (Each look says how many boxes it went through, for the steps' bound on their work.)
         let fixed = |i: usize, b: &[f32; 4], pad: f32, hits: &mut Vec<[f32; 4]>| {
-            let Some(s) = part.get(i) else { return };
+            let Some(s) = part.get(i) else { return 0 };
             let found = &mut *found.borrow_mut();
+            let mut looked = 0;
+            found.clear();
             labels.each_hit(b, found, |_, o| hits.push(*o));
+            looked += found.len();
+            found.clear();
             obstacles.each_hit(b, s.weight, (s.key.0, s.key.1), s.marks_point.then_some(s.feature), found, |o| hits.push(o));
+            looked += found.len();
+            found.clear();
             // A point's box grown by the room kept off it, its own aside.
-            points.each_hit(&grown(b, pad), found, |_, o| {
+            points.each_hit(&repel::grown(b, pad), found, |_, o| {
                 let centre = [(o[0] + o[2]) / 2.0, (o[1] + o[3]) / 2.0];
                 if !s.marks_point || (centre[0] - s.feature[0]).hypot(centre[1] - s.feature[1]) >= SAME_PLACE {
-                    hits.push(grown(o, pad));
+                    hits.push(repel::grown(o, pad));
                 }
             });
+            (looked + found.len()) as u64
         };
         let mut moved = repel::repel(&movers, &fixed, w, h);
         // None the placement showed is left out: one the steps leave out goes back where it was
-        // placed, and one moved onto a label put back goes back too, or is left out. (Those put
-        // back never meet: the placement kept them apart.)
+        // placed (its text there, or its icon alone where only that was shown), and one moved
+        // onto a label put back goes back too, or is left out. (Those put back never meet: the
+        // placement kept them apart.)
         let home: Vec<Option<[f32; 4]>> = part
             .iter()
-            .map(|s| self.placed.get(&s.key).and_then(|p| out.labels.get(p.at)).and_then(|l| boxes_extent(&label_boxes(l).0)))
+            .map(|s| {
+                let (text, icon) = label_boxes(out.labels.get(self.placed.get(&s.key)?.at)?);
+                boxes_extent(&text).or_else(|| boxes_extent(&icon))
+            })
             .collect();
         let mut back = vec![false; part.len()];
         loop {
@@ -11989,7 +12013,7 @@ impl Repelled {
                 }
             }
             for (k, by) in moved.iter_mut().enumerate() {
-                let Some(b) = by.filter(|_| !back[k]).zip(part.get(k)).map(|(by, s)| repel_moved(&s.text, by)) else { continue };
+                let Some(b) = by.filter(|_| !back[k]).zip(part.get(k)).map(|(by, s)| repel::moved(&s.text, by)) else { continue };
                 let covers = |h: &[f32; 4]| b[0] < h[2] && h[0] < b[2] && b[1] < h[3] && h[1] < b[3];
                 if back.iter().zip(&home).any(|(&back, h)| back && h.as_ref().is_some_and(covers)) {
                     *by = None;
@@ -12021,6 +12045,9 @@ impl Repelled {
             at += 1;
             !leaving.contains(&(at - 1))
         });
+        // (A lock finds a label moved apart from its own place's.)
+        let moving_keys: std::collections::HashSet<_> = part.iter().zip(&back).filter(|(_, back)| !**back).map(|(s, _)| s.key).collect();
+        out.line_anchors.retain(|(key, _)| !moving_keys.contains(key));
         let parted: std::collections::HashSet<_> = part.iter().map(|s| s.key).collect();
         let shown: Vec<bool> = self.unplaced.iter().map(|k| !parted.contains(k)).collect();
         let mut keep = shown.iter();
@@ -12042,23 +12069,21 @@ impl Repelled {
             };
             l.x += dx;
             l.y += dy;
-            if let Some(line) = callout_line(&text_edges(&l), s.feature).filter(|&line| leads(line, s.repel)) {
+            // A line only for one moved off its own place, as a lock draws it again.
+            let callout = (dx != 0.0 || dy != 0.0).then_some([dx, dy]);
+            if let Some(line) = callout_line(&text_edges(&l), s.feature)
+                .filter(|&line| callout.is_some() && repel_leads(line, s.repel, s.label.collide.callout_reach))
+            {
                 l.collide.callout = Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
             }
             l.collide.callout_anchor = Some([s.feature[0] - l.x, s.feature[1] - l.y]);
-            let callout = (dx != 0.0 || dy != 0.0).then_some([dx, dy]);
+            if let Some(anchor) = s.anchor {
+                out.line_anchors.push((s.key, anchor));
+            }
             out.labels.push(l);
             out.keys.push((s.key, rustgis_map::LockedPlace { place: 0, callout }));
         }
     }
-}
-
-fn grown(b: &[f32; 4], by: f32) -> [f32; 4] {
-    [b[0] - by, b[1] - by, b[2] + by, b[3] + by]
-}
-
-fn repel_moved(b: &[f32; 4], [dx, dy]: [f32; 2]) -> [f32; 4] {
-    [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]
 }
 
 /// The labels placed so far of classes that remove duplicates (#2847): by text, then layer, class
@@ -15355,7 +15380,7 @@ mod tests {
         for l in &labels {
             let [ax, ay] = l.collide.callout_anchor.expect("its feature");
             let feature = [l.x + ax, l.y + ay];
-            let far = callout_line(&text_edges(l), feature).is_some_and(|line| leads(line, repel));
+            let far = callout_line(&text_edges(l), feature).is_some_and(|line| repel_leads(line, repel, 0.0));
             assert_eq!(l.collide.callout.is_some(), far, "{}: a line where it ends away from its town", l.text);
         }
         assert!(labels.iter().any(|l| l.collide.callout.is_some()), "some moved away, with their lines");
@@ -15386,6 +15411,57 @@ mod tests {
         for p in [&usual, &moved] {
             assert_eq!(p.labels.len() + p.unplaced.len(), 60, "each shown or previewed");
             assert_eq!(p.unplaced.len(), p.unplaced_layers.len());
+        }
+    }
+
+    /// A label set off its point at a corner (above and to the right, say) doesn't start on its
+    /// own marker: the marker reaches no farther across or up and down than the text's corner.
+    #[test]
+    fn repel_doesnt_start_a_corner_label_on_its_own_marker() {
+        let mut l = label("Corner", 100.0, None, 0.0);
+        let text = boxes_extent(&label_boxes(&l).0).unwrap();
+        // Its point 5 points left of and below its text's bottom-left corner.
+        l.collide.callout_anchor = Some([text[0] - 5.0 - l.x, text[3] + 5.0 - l.y]);
+        let c = Candidate { repel: Some(rustgis_map::LabelRepel::default()), marks_point: true, ..(l, 0.0, (1, 1, 0, 0)).into() };
+        let r = Repelled::of(&[c]);
+        let s = r.starts.first().expect("a label that repels");
+        let own = s.own.expect("its marker");
+        assert!(own[2] <= s.text[0] && own[1] >= s.text[3], "{own:?} off {:?}", s.text);
+    }
+
+    /// A label the placement showed by its icon alone, its text crowded out, stays when the steps
+    /// leave it out (it was dropped: no text box to go back to), and a label moved apart keeps
+    /// its own place on the map for a lock (a polygon's pole), where it had none saved.
+    #[test]
+    fn repel_keeps_an_icon_shown_alone_and_saves_where_moved_labels_start() {
+        let cand = |text: &str, y: f32, i: u64, repel: rustgis_map::LabelRepel| {
+            let mut l = label(text, 165.0, None, 0.0);
+            l.y = y;
+            l.collide.callout_anchor = Some([0.0, 30.0]);
+            let line = Some(LinePlaces { anchors: vec![Some(Coord::new(i as f64, 0.0))], ..Default::default() });
+            Candidate { repel: Some(repel), marks_point: true, line, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+        };
+        // Its text on a label placed before, which it can't be moved off (crowded by one where it
+        // starts), its icon clear of it; four piled above, three left out one at a time, at least
+        // two more shown moved apart (so the pass is taken without the icon too).
+        let stuck = rustgis_map::LabelRepel { max_overlaps: Some(0), ..Default::default() };
+        let mut iconed = cand("Iconed", 130.0, 0, stuck);
+        iconed.label.icon = Some(icon_at(150.0, 165.0, 8.0, 8.0, None));
+        iconed.label.collide.text_optional = true;
+        let mut wall = label("Iconed", 165.0, None, 0.0);
+        wall.y = 130.0;
+        let pile = rustgis_map::LabelRepel::default();
+        let piled = |i| cand("Piled", 100.0, i, pile);
+        let cands = [iconed, piled(1), piled(2), piled(3), piled(4)];
+        let p = place_labels_with_previews(cands, vec![wall], Vec::new(), 400.0, 300.0, false, false);
+        let shown: Vec<u64> = p.keys.iter().map(|(k, _)| k.1).collect();
+        assert!(shown.contains(&0), "the icon shown alone stays: {shown:?}");
+        let iconed = p.labels.iter().find(|l| l.icon.is_some()).expect("the icon");
+        assert!(iconed.text.is_empty(), "by its icon alone");
+        assert!(p.keys.iter().filter(|(k, _)| k.1 > 0).count() >= 3, "the pile moved apart: {shown:?}");
+        for (key, place) in &p.keys {
+            let anchor = p.line_anchors.iter().rev().find(|(k, _)| k == key).map(|(_, a)| *a);
+            assert_eq!(anchor, Some(Coord::new(key.1 as f64, 0.0)), "{key:?} at {place:?}");
         }
     }
 
@@ -15449,7 +15525,8 @@ mod tests {
         let _ = approximations::take();
         place_labels_with_previews(crowd(MAX_REPELLED as u64 + 20), Vec::new(), Vec::new(), 400.0, 200.0, false, false);
         let said = approximations::take();
-        assert!(said.iter().any(|n| n.contains("20 crowded label(s) past the 300 moved apart together")), "{said:?}");
+        let code = Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel);
+        assert!(said.iter().any(|n| n.contains("20 crowded label(s) past the 300 moved apart together") && n.loss == code), "{said:?}");
         place_labels_with_previews(crowd(40), Vec::new(), Vec::new(), 400.0, 200.0, false, false);
         let said = approximations::take();
         assert!(!said.iter().any(|n| n.contains("crowded label(s)")), "{said:?}");
@@ -15519,7 +15596,9 @@ mod tests {
             let view = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
             let _ = approximations::take();
             render(&mut m, &view).unwrap();
-            approximations::take().into_iter().filter(|n| n.contains("one at a time")).map(|n| n.text).collect::<Vec<_>>()
+            let said: Vec<_> = approximations::take().into_iter().filter(|n| n.contains("one at a time")).collect();
+            assert!(said.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel)), "{said:?}");
+            said.into_iter().map(|n| n.text).collect::<Vec<_>>()
         };
         assert_eq!(
             said(true),

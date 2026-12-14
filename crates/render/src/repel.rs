@@ -24,8 +24,9 @@ pub(crate) struct Mover {
 
 /// What a mover keeps off besides the others moved: the caller's labels already placed, its
 /// obstacles and the points other than the mover's own. Given a mover (by its place in the list),
-/// a box of it and the room it keeps off points, it adds the boxes that box meets to the list.
-pub(crate) type Fixed<'a> = dyn Fn(usize, &[f32; 4], f32, &mut Vec<[f32; 4]>) + 'a;
+/// a box of it and the room it keeps off points, it adds the boxes that box meets to the list, and
+/// says how many boxes it looked at to find them.
+pub(crate) type Fixed<'a> = dyn Fn(usize, &[f32; 4], f32, &mut Vec<[f32; 4]>) -> u64 + 'a;
 
 /// How much of a step's velocity carries over to the next.
 const DECAY: f32 = 0.7;
@@ -41,8 +42,8 @@ const SETTLE: u32 = 60;
 /// without the pull start.
 const STALL: u32 = 400;
 /// The most pairs the steps look at, all told (two labels, or a label and something fixed that it
-/// meets): past them, the steps stop where they are (labels piled on one spot, each pair met
-/// every step, would take long to part).
+/// is checked against): past them, the steps stop where they are, the step under way left
+/// unapplied (labels piled on one spot, each pair met every step, would take long to part).
 const MOST_PAIRS: u64 = 2_000_000;
 /// How many steps go between looks at whether the frame was asked to stop.
 const STOP_EVERY: u32 = 32;
@@ -109,11 +110,11 @@ impl Cells {
     }
 }
 
-fn grown(b: &[f32; 4], by: f32) -> [f32; 4] {
+pub(crate) fn grown(b: &[f32; 4], by: f32) -> [f32; 4] {
     [b[0] - by, b[1] - by, b[2] + by, b[3] + by]
 }
 
-fn moved(b: &[f32; 4], [dx, dy]: [f32; 2]) -> [f32; 4] {
+pub(crate) fn moved(b: &[f32; 4], [dx, dy]: [f32; 2]) -> [f32; 4] {
     [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]
 }
 
@@ -169,20 +170,21 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         .collect();
     let mut at = vec![[0.0f32; 2]; n];
     let mut velocity = vec![[0.0f32; 2]; n];
+    // (Each moves in no more steps than its class's most, those without the pull among them.)
     let steps = movers.iter().map(|m| m.repel.max_iterations).max().unwrap_or(0);
     let mut forces = vec![[0.0f32; 2]; n];
     let active: Vec<usize> = (0..n).filter(|&i| !dropped[i]).collect();
     let mut cells = Cells::new(w, h);
     let mut boxes = padded.clone();
     let mut over = vec![false; n];
-    // Where the steps without the pull start: after the counted ones, or as soon as the labels
-    // stop moving while some still overlap (pushed and pulled as hard, they would stay so), or
-    // [`STALL`] steps go by without fewer of them overlapping than ever before.
-    let mut settle_from = steps;
+    // Where the steps without the pull start: the last [`SETTLE`] of the counted ones, or as soon
+    // as the labels stop moving while some still overlap (pushed and pulled as hard, they would
+    // stay so), or [`STALL`] steps go by without fewer of them overlapping than ever before.
+    let mut settle_from = steps.saturating_sub(SETTLE);
     let (mut fewest, mut fewest_at) = (usize::MAX, 0u32);
     let mut pairs_left = MOST_PAIRS;
     for step in 0u32.. {
-        if step >= settle_from.saturating_add(SETTLE) {
+        if step >= steps || step >= settle_from.saturating_add(SETTLE) {
             break;
         }
         // A frame asked to stop (gone out of date on screen, or an export cancelled) keeps none
@@ -200,11 +202,14 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         // first filled, then the labels' places in the list), each once: in the cell where they
         // start to overlap.
         cells.fill(&active, &boxes);
-        for c in &cells.touched {
+        'pairs: for c in &cells.touched {
             let Some(cell) = cells.cells.get(*c) else { continue };
             for (k, &i) in cell.iter().enumerate() {
                 for &j in &cell[k + 1..] {
-                    pairs_left = pairs_left.saturating_sub(1);
+                    if pairs_left == 0 {
+                        break 'pairs;
+                    }
+                    pairs_left -= 1;
                     if !overlaps(&boxes[i], &boxes[j]) || cells.index(boxes[i][0].max(boxes[j][0]), boxes[i][1].max(boxes[j][1])) != *c {
                         continue;
                     }
@@ -222,6 +227,9 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         }
         let mut crowded = 0usize;
         for &i in &active {
+            if pairs_left == 0 {
+                break;
+            }
             let m = &movers[i];
             let b = boxes[i];
             let mut f = forces[i];
@@ -231,8 +239,8 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
                 f[1] += p[1] * share;
             };
             hits.clear();
-            fixed(i, &b, m.repel.point_padding, &mut hits);
-            pairs_left = pairs_left.saturating_sub(hits.len() as u64);
+            let looked = fixed(i, &b, m.repel.point_padding, &mut hits);
+            pairs_left = pairs_left.saturating_sub(looked.max(hits.len() as u64));
             for o in &hits {
                 over = true;
                 add(push(&b, o, m.repel.direction, true), 1.0);
@@ -276,6 +284,10 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
             break;
         }
         for &i in &active {
+            if step >= movers[i].repel.max_iterations {
+                velocity[i] = [0.0; 2];
+                continue;
+            }
             let f = forces[i];
             let mut v = [velocity[i][0] * DECAY + f[0] * PUSH, velocity[i][1] * DECAY + f[1] * PUSH];
             match movers[i].repel.direction {
@@ -294,8 +306,9 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
             at[i] = [at[i][0] + v[0], at[i][1] + v[1]];
         }
     }
-    // Kept in order: each where it meets none kept before it, nothing fixed and not its own point
-    // (the room round the boxes a little short, as the steps leave it).
+    // Kept in order: each where some of it is in the view and it meets none kept before it,
+    // nothing fixed and not its own point (the room round the boxes a little short, as the steps
+    // leave it).
     let mut kept: Vec<[f32; 4]> = Vec::new();
     (0..n)
         .map(|i| {
@@ -307,8 +320,10 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
             let b = moved(&grown(&m.text, slack), at[i]);
             hits.clear();
             fixed(i, &b, (m.repel.point_padding - TOLERANCE).max(0.0), &mut hits);
-            let own = m.own.is_some_and(|own| overlaps(&moved(&grown(&m.text, -TOLERANCE), at[i]), &own));
-            if !hits.is_empty() || own || kept.iter().any(|k| overlaps(&b, k)) {
+            let text = moved(&m.text, at[i]);
+            let own = m.own.is_some_and(|own| overlaps(&grown(&text, -TOLERANCE), &own));
+            let out_of_view = !overlaps(&text, &[0.0, 0.0, w, h]);
+            if out_of_view || !hits.is_empty() || own || kept.iter().any(|k| overlaps(&b, k)) {
                 return None;
             }
             kept.push(b);
@@ -325,7 +340,9 @@ mod tests {
         Mover { text, weight: 5, own: None, repel: LabelRepel::default() }
     }
 
-    fn none(_: usize, _: &[f32; 4], _: f32, _: &mut Vec<[f32; 4]>) {}
+    fn none(_: usize, _: &[f32; 4], _: f32, _: &mut Vec<[f32; 4]>) -> u64 {
+        0
+    }
 
     /// Two labels on top of each other move apart, each a little, both kept.
     #[test]
@@ -376,6 +393,7 @@ mod tests {
             if overlaps(b, &wall) {
                 out.push(wall);
             }
+            1
         };
         let out = repel(&[mover([100.0, 90.0, 160.0, 102.0])], &fixed, 400.0, 300.0);
         let [Some(a)] = out[..] else { panic!("{out:?}") };
@@ -384,6 +402,32 @@ mod tests {
         let y = LabelRepel { direction: RepelDirection::X, ..LabelRepel::default() };
         let out = repel(&[Mover { repel: y, ..mover([100.0, 90.0, 160.0, 102.0]) }], &fixed, 400.0, 300.0);
         assert_eq!(out, [None]);
+    }
+
+    /// A class's most steps holds its labels, the steps without the pull among them: one step
+    /// isn't enough to get off a wall, so the label is left out, where the default's are.
+    #[test]
+    fn a_label_moves_no_more_steps_than_its_class_takes() {
+        let wall = [0.0, 0.0, 400.0, 100.0];
+        let fixed = move |_: usize, b: &[f32; 4], _: f32, out: &mut Vec<[f32; 4]>| {
+            if overlaps(b, &wall) {
+                out.push(wall);
+            }
+            1
+        };
+        let one = LabelRepel { max_iterations: 1, ..LabelRepel::default() };
+        assert_eq!(repel(&[Mover { repel: one, ..mover([100.0, 88.0, 160.0, 100.0]) }], &fixed, 400.0, 300.0), [None]);
+        assert!(repel(&[mover([100.0, 88.0, 160.0, 100.0])], &fixed, 400.0, 300.0)[0].is_some());
+    }
+
+    /// A label that ends with none of it in the view is left out, for its caller to keep where
+    /// it was placed.
+    #[test]
+    fn a_label_out_of_the_view_is_left_out() {
+        let y = LabelRepel { direction: RepelDirection::Y, ..LabelRepel::default() };
+        let out = repel(&[Mover { repel: y, ..mover([450.0, 100.0, 510.0, 112.0]) }], &none, 400.0, 300.0);
+        assert_eq!(out, [None]);
+        assert!(repel(&[Mover { repel: y, ..mover([350.0, 100.0, 410.0, 112.0]) }], &none, 400.0, 300.0)[0].is_some());
     }
 
     /// A label crowded by more than its most overlaps where it starts is left out, and takes no

@@ -782,6 +782,18 @@ such pages are.
 
 **What to do:** Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.
 
+### `approximated.label-repel` { #approximated.label-repel }
+
+Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, and crowded labels past the 300 one drawing moves apart together.
+
+**Where you see it:** a drawing or export of a map whose label class has `repel` set. One notice
+names each layer whose labels along a line, turned, curved, moved by hand, all shown or with
+duplicates removed weren't moved apart; another counts the crowded labels past the first 300 of a
+drawing. Those labels are placed as without `repel`: each takes the first free place its class
+offers, or is left out.
+
+**What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where more than 300 are crowded, zoom in or split the names across classes or layers.
+
 ## Assumed
 
 Assumed means RustGIS had to guess something the data did not say, so the result may be wrong if the guess is.

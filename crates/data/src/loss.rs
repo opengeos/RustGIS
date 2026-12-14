@@ -449,6 +449,12 @@ loss_codes! {
         "Letters hatched with lines were drawn filled instead, as a line of text would take more than 50 000 lines at the hatch's spacing.",
         "Hatch the text with a wider spacing, make its letters smaller, or break it into shorter lines.",
     ),
+    ApproximatedLabelRepel => (
+        "approximated.label-repel",
+        Approximated,
+        "Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, and crowded labels past the 300 one drawing moves apart together.",
+        "Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where more than 300 are crowded, zoom in or split the names across classes or layers.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
