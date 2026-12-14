@@ -4300,6 +4300,75 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
     }
 }
 
+/// Shaded Relief's Z factor adjusted to the scale (#4000) is set (with ArcGIS Pro's defaults),
+/// kept when left out, changed by `zPower` and `zPixelFactor`, refused by name for another text,
+/// a value outside its range or a power or factor without `"adjusted"`, saved only when set (with
+/// its capability), and off again with null or `"none"`.
+#[test]
+fn shaded_relief_keeps_its_z_factor_adjusted_to_the_scale() {
+    let mut s = with_raster();
+    let adjust = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { z_adjust, .. }) => *z_adjust,
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 2})).unwrap();
+    assert_eq!(adjust(&s), None);
+    assert!(!saved(&mut s).contains("z_adjust") && !saved(&mut s).contains("shaded-relief-z-scaling"), "none saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted"})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT));
+    assert!(saved(&mut s).contains("shaded-relief-z-scaling"), "required by name once set");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT), "left out, kept");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 0.8, "zPixelFactor": 0.05})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.05 }), "kept adjusted, new numbers");
+    for bad in [
+        json!({"zScaling": "stretched"}),
+        json!({"zScaling": 1}),
+        json!({"zPower": -1}),
+        json!({"zPower": 2.5}),
+        json!({"zPixelFactor": 1001}),
+        json!({"zPixelFactor": "big"}),
+    ] {
+        let mut params = json!({"type": "shadedRelief"});
+        params.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let e = s.run("raster.symbology", &params).unwrap_err();
+        assert!(e.contains("\"z"), "{bad}: {e}");
+        assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.05 }), "{bad}: refused, nothing changed");
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": null})).unwrap();
+    assert_eq!(adjust(&s), None);
+    assert!(!saved(&mut s).contains("shaded-relief-z-scaling"));
+    // Without "adjusted", a power or factor is refused rather than dropped.
+    for params in [json!({"zPower": 0.7}), json!({"zScaling": "none", "zPixelFactor": 0.02})] {
+        let mut p = json!({"type": "shadedRelief"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let e = s.run("raster.symbology", &p).unwrap_err();
+        assert!(e.contains("\"zScaling\": \"adjusted\""), "{params}: {e}");
+        assert_eq!(adjust(&s), None);
+    }
+}
+
+/// A saved relief preset keeps a Z factor adjusted to the scale (#4000), with its power and factor,
+/// and applying it brings it back; a preset without it turns it off.
+#[test]
+fn a_relief_preset_keeps_the_z_factor_adjusted_to_the_scale() {
+    let mut s = with_raster();
+    let adjust = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { z_adjust, .. }) => *z_adjust,
+        other => panic!("{other:?}"),
+    };
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted", "zPower": 0.7, "zPixelFactor": 0.03})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Scaled"})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": null})).unwrap();
+    assert_eq!(adjust(&s), None);
+    s.run("raster.reliefPreset", &json!({"preset": "Scaled"})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.7, factor: 0.03 }));
+    // A built-in preset says nothing of it: the layer's goes back to none.
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(adjust(&s), None);
+}
+
 /// Shaded Relief's light adapted to the landforms (#3149) is set, kept when left out, refused by
 /// name outside 0 to 45 (never brought into it), saved only when set, and back when the project is
 /// opened again; null or 0 is one light again, which saves nothing new. The relief is then drawn

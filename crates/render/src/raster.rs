@@ -1120,6 +1120,27 @@ struct SampleClip {
     rows: std::ops::Range<f64>,
 }
 
+/// The ground, in metres, that a drawn pixel (a logical one, as the scale bar measures) covers at
+/// the raster's centre on screen, never less than one of its cells: no detail finer than a cell is
+/// drawn (#4000). The raster cells that a logical pixel spans there, times a cell's ground size.
+/// `None` where the centre has no place in the raster.
+fn pixel_ground_m(
+    r: &Raster,
+    view: &View,
+    place: Place,
+    direct: Option<&Reprojection>,
+    k: f64,
+    centre: (f64, f64),
+    ppp: f64,
+) -> Option<f64> {
+    let at = |dx: f64, dy: f64| source(r, view, place, direct, k, centre.0 + dx, centre.1 + dy);
+    let (c, east, south) = (at(0.0, 0.0)?, at(ppp, 0.0)?, at(0.0, ppp)?);
+    let cells = (east.0 - c.0).hypot(east.1 - c.1).max((south.0 - c.0).hypot(south.1 - c.1)).max(1.0);
+    let (cell_x, cell_y) = r.cell_size_ground_m();
+    let m = cells * (cell_x + cell_y) / 2.0;
+    m.is_finite().then_some(m)
+}
+
 fn draw_region(
     pm: &mut Pixmap,
     r: &Raster,
@@ -1189,8 +1210,20 @@ fn draw_region(
     // Pass 1: band values (and hillshade) for each screen pixel.
     let bands = style.renderer.bands();
     let nb = bands.len().max(1);
+    // The Z factor the sun's and the fill light use: the set one, or, adjusted to the scale (#4000),
+    // with the ground a drawn pixel covers. The cast shadows' and the sky's grids are traced with
+    // the set one (see `LightKey`).
     let relief = match style.renderer {
-        RasterRenderer::ShadedRelief { azimuth, altitude, z_factor, .. } => Some((azimuth, altitude, z_factor)),
+        RasterRenderer::ShadedRelief { azimuth, altitude, z_factor, z_adjust, .. } => {
+            let z = match z_adjust {
+                Some(adjust) => {
+                    let pixel_m = pixel_ground_m(r, view, place, direct.as_ref(), k, centre, ppp);
+                    adjust.z_factor(z_factor, pixel_m.unwrap_or(0.0))
+                }
+                None => z_factor,
+            };
+            Some((azimuth, altitude, z))
+        }
         _ => None,
     };
     // Cast shadows darken the direct light by their strength; the sky a cell sees, the ambient.
@@ -3056,6 +3089,7 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
         }
     }
 
@@ -3161,6 +3195,7 @@ mod tests {
                 sun_color: None,
                 shadow_color: None,
                 adapt: 0.0,
+                z_adjust: None,
             };
             style.resampling = Resampling::Nearest;
             let mut pm = Pixmap::new(1, 1).unwrap();
@@ -3481,6 +3516,7 @@ mod tests {
                 sun_color: None,
                 shadow_color: None,
                 adapt: 0.0,
+                z_adjust: None,
             };
             style.resampling = Resampling::Nearest;
             let view = View {
@@ -3546,6 +3582,7 @@ mod tests {
                 sun_color: None,
                 shadow_color: None,
                 adapt: 0.0,
+                z_adjust: None,
             };
             style.resampling = Resampling::Nearest;
             let view = View {
@@ -3574,6 +3611,48 @@ mod tests {
             assert_eq!(drawn, want, "{terrain_type}");
             assert_ne!(drawn, today, "{terrain_type}: {sun}");
         }
+    }
+
+    /// A Z factor adjusted to the scale (#4000) lights with the Z the ground a drawn pixel covers
+    /// gives, as the same relief with that Z set by hand does; unadjusted, the set Z at every scale.
+    #[test]
+    fn an_adjusted_z_factor_lights_as_the_z_for_the_ground_a_pixel_covers() {
+        use rustgis_map::raster::ZAdjust;
+        let east = [120.0, 110.0, 100.0];
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 300.0, pixel_width: 100.0, pixel_height: -100.0 };
+        let r = Raster::new("relief", 3, 3, vec![east.map(|h| h as f32).repeat(3)], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32")
+            .unwrap();
+        // A pixel 1000 m across (the cells are 100 m): ten cells.
+        let painted = |z_factor: f64, z_adjust: Option<ZAdjust>, res: f64| {
+            let mut style = RasterStyle::default_for(&r);
+            style.renderer = grey_relief(270.0, 45.0, z_factor, 0.0, 0.0);
+            if let RasterRenderer::ShadedRelief { z_adjust: set, .. } = &mut style.renderer {
+                *set = z_adjust;
+            }
+            style.resampling = Resampling::Nearest;
+            let view = View {
+                width: 1.0,
+                height: 1.0,
+                pixels_per_point: 1.0,
+                camera: Camera { center: Coord::new(150.0, 150.0), res, bearing: 0.0, pitch: 0.0 },
+                sky: false,
+            };
+            let mut pm = Pixmap::new(1, 1).unwrap();
+            draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), Lights::default());
+            let p = pm.pixel(0, 0).unwrap();
+            [p.red(), p.green(), p.blue(), p.alpha()]
+        };
+        let adjust = ZAdjust::DEFAULT;
+        // About +2.36 at 1000 m, as the issue works it out.
+        let z = adjust.z_factor(1.0, 1000.0);
+        assert!((z - (1.0 + 1000f64.powf(0.664) * 0.024)).abs() < 1e-12 && (z - 3.36).abs() < 0.01, "{z}");
+        assert_eq!(painted(1.0, Some(adjust), 1000.0), painted(z, None, 1000.0), "lit with the Z of its scale");
+        assert_ne!(painted(1.0, Some(adjust), 1000.0), painted(1.0, None, 1000.0), "not with the set one");
+        // Not adjusted: the set Z at any scale.
+        assert_eq!(painted(1.0, None, 1000.0), painted(1.0, None, 1.0));
+        // Zoomed in past a cell, the pixel is a cell: the Z of 100 m, whatever the zoom.
+        assert_eq!(painted(1.0, Some(adjust), 1.0), painted(adjust.z_factor(1.0, 100.0), None, 1.0));
+        assert_eq!(painted(1.0, Some(adjust), 50.0), painted(adjust.z_factor(1.0, 100.0), None, 50.0));
     }
 
     /// A 0–360° grid seen across its seam: the part in view is two strips, one at each end of
@@ -3920,6 +3999,7 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
         };
         style.resampling = resampling;
         let view = View {
