@@ -304,13 +304,18 @@ mod tests {
 
     #[test]
     fn a_user_dirs_file_is_read_with_care() {
-        let home = Path::new("/home/a");
+        // Real absolute folders, so that the test holds where `/home/a` isn't one (Windows).
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
         let read = |text: &str| documents_in(text, home);
-        assert_eq!(read("XDG_DOCUMENTS_DIR=\"$HOME/Docs\""), Some(PathBuf::from("/home/a/Docs")));
-        assert_eq!(read("XDG_DOCUMENTS_DIR=\"/data/docs\""), Some(PathBuf::from("/data/docs")));
-        assert_eq!(read("XDG_DOCUMENTS_DIR=\"$HOME\""), Some(PathBuf::from("/home/a")));
+        assert_eq!(read("XDG_DOCUMENTS_DIR=\"$HOME/Docs\""), Some(home.join("Docs")));
+        assert_eq!(read("XDG_DOCUMENTS_DIR=\"$HOME\""), Some(home.to_path_buf()));
+        // An absolute folder named outright, written with `/` (the file refuses `\`).
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().to_string_lossy().replace('\\', "/");
+        assert_eq!(read(&format!("XDG_DOCUMENTS_DIR=\"{elsewhere}\"")), Some(PathBuf::from(&elsewhere)));
         // The last of several, as a shell would take it.
-        assert_eq!(read("XDG_DOCUMENTS_DIR=\"$HOME/A\"\nXDG_DOCUMENTS_DIR=\"$HOME/B\""), Some(PathBuf::from("/home/a/B")));
+        assert_eq!(read("XDG_DOCUMENTS_DIR=\"$HOME/A\"\nXDG_DOCUMENTS_DIR=\"$HOME/B\""), Some(home.join("B")));
         for bad in [
             "",
             "# XDG_DOCUMENTS_DIR=\"$HOME/Docs\"",
