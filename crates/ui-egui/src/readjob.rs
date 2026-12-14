@@ -1090,10 +1090,10 @@ fn left_after_open(app: &mut RustGisApp) {
         return;
     }
     let text = if n == 1 {
-        tl!("A file asked for while a project was opening wasn't added, as the project didn't open: add it again.").to_string()
+        tl!("Data asked for while a project was opening wasn't added, as the project didn't open: add it again.").to_string()
     } else {
         crate::i18n::fmt(
-            "{n} files asked for while a project was opening weren't added, as the project didn't open: add them again.",
+            "{n} additions asked for while a project was opening weren't added, as the project didn't open: add them again.",
             &[("n", &n.to_string())],
         )
     };
@@ -2768,7 +2768,7 @@ mod tests {
         landed(&mut app, 60);
         assert_eq!(app.session.map().layers.len(), layers);
         assert!(app.ui.choosing.is_empty(), "the file asked for the project that didn't open isn't asked about");
-        assert!(app.session.notices.iter().any(|n| n.text.starts_with("2 files asked for")), "{:?}", app.session.notices);
+        assert!(app.session.notices.iter().any(|n| n.text.starts_with("2 additions asked for")), "{:?}", app.session.notices);
     }
 
     /// An open whose thread the system refuses isn't read on the window: it says so, and the open

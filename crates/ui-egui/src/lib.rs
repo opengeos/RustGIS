@@ -4643,7 +4643,6 @@ impl RustGisApp {
         Ok(info)
     }
 
-    /// Reports failures before engine dispatch as well as execution, without repeating its notice.
     /// `id` refused as it would change the project another replaces as it opens: said, as the
     /// controls that ask for it (the Format pane's) don't say what they're answered.
     fn refused_while_opening(&mut self, id: &str) -> String {
@@ -4653,6 +4652,7 @@ impl RustGisApp {
         error
     }
 
+    /// Reports failures before engine dispatch as well as execution, without repeating its notice.
     fn command_failed(&mut self, id: &str, error: &str, notice_mark: u64) {
         let text = rustgis_engine::Session::redacted(error);
         log::info!("{id}: {}", text.as_str());
