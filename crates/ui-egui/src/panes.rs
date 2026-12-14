@@ -1095,7 +1095,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.add_space(30.0);
                     let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                     icons::paint(ui.painter(), r, "table", t.icon, t.accent);
-                    let resp = ui.add(egui::Label::new(egui::RichText::new(&name).size(12.0)).sense(Sense::click()));
+                    let resp = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::shaped(&name)).size(12.0)).sense(Sense::click()));
                     let mut open = resp.double_clicked() || resp.clicked();
                     resp.context_menu(|ui| {
                         if ui.button(tl!("Attribute Table")).clicked() {
@@ -3158,7 +3158,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(tl!("No standalone tables")).small().weak());
                 }
                 for (id, n) in tables {
-                    if ui.link(&n).clicked() {
+                    if ui.link(crate::i18n::shaped(&n)).clicked() {
                         app.session.table_standalone = Some(id);
                         app.session.table_layer = None;
                     }
@@ -4583,7 +4583,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             }
                         }
                         for (id, name) in &tables {
-                            if ui.selectable_label(picked == Some(*id), name).clicked() {
+                            if ui.selectable_label(picked == Some(*id), crate::i18n::shaped(name)).clicked() {
                                 app.gp.values.insert(p.name, name.clone());
                                 app.gp.tables.insert(p.name, *id);
                             }

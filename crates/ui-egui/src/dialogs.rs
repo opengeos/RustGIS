@@ -684,7 +684,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "defineProjection" => {
-                ui.label(egui::RichText::new(&app.dialogs.layer).strong());
+                ui.label(egui::RichText::new(crate::i18n::shaped(&app.dialogs.layer)).strong());
                 ui.label(tl!("Interpret the layer's native coordinates in this coordinate system. This changes where it draws; the source file is unchanged."));
                 let input_label = ui.label(tl!("Source coordinate system"));
                 let recent = app.ui.recent_crs.clone();
@@ -722,7 +722,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "projectProperties" => {
-                ui.label(egui::RichText::new(&app.session.project.name).strong());
+                ui.label(egui::RichText::new(crate::i18n::shaped(&app.session.project.name)).strong());
                 ui.label(tl!("New maps are drawn in the project's coordinate system, and new empty layers hold their coordinates in it. Maps and layers already in the project keep theirs."));
                 let input_label = ui.label(tl!("Coordinate system"));
                 let recent = app.ui.recent_crs.clone();
@@ -1190,7 +1190,7 @@ fn table_label(tables: &[Table], id: u32) -> String {
         Some(k) if same.len() > 1 => {
             crate::i18n::fmt("{name} ({k} of {n})", &[("name", name), ("k", &(k + 1).to_string()), ("n", &same.len().to_string())])
         }
-        _ => name.to_string(),
+        _ => crate::i18n::shaped(name),
     }
 }
 
@@ -1204,7 +1204,7 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             export_table_choice(app, ui);
         } else {
             ui.label(tl!("Layer"));
-            ui.label(&app.dialogs.layer);
+            ui.label(crate::i18n::shaped(&app.dialogs.layer));
         }
         ui.end_row();
         let geometry = !table
