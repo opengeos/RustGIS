@@ -46311,6 +46311,29 @@ fn connections_open_read_has_its_own_passwords() {
     }
 }
 
+/// Giving the saved connections' logins back after a failed landing fills only the addresses
+/// left empty: a password typed for one meanwhile stays.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn restoring_logins_keeps_a_password_typed_since() {
+    if isolate_process_test("tests::restoring_logins_keeps_a_password_typed_since") {
+        return;
+    }
+    use rustgis_data::source::duckdb;
+    let (typed, cleared) = ("host=typed.invalid dbname=a", "host=cleared.invalid dbname=b");
+    let mut s = Session::new(Project::default());
+    s.database_logins.set_session_password("saved", "saved password");
+    for key in [typed, cleared] {
+        s.database_logins.note_activation(key, "saved");
+        duckdb::set_connection_password(key, "saved", Some("saved password"));
+    }
+    duckdb::remember_password(typed, "typed password");
+    duckdb::forget_connection_password("saved");
+    crate::cmd::connections::restore_active(&mut s);
+    assert!(duckdb::has_explicit_password(typed), "the typed password stays");
+    assert!(duckdb::has_connection_password(cleared, "saved"), "an emptied address gets its login back");
+}
+
 /// Lets the window's database opens land, taking them as each frame does.
 #[cfg(not(target_arch = "wasm32"))]
 fn land_databases(t: &mut Session) {
