@@ -81,7 +81,8 @@ impl OwnGround {
         if self.upright {
             return g.intersects_extent(&self.extent);
         }
-        let inside = |c: &Coord| self.extent.contains(*c) && ring_contains(&self.ring, *c);
+        // On the outline counts as on the ground: the even-odd test leaves some of those places out.
+        let inside = |c: &Coord| self.extent.contains(*c) && (ring_contains(&self.ring, *c) || self.on_outline(*c));
         match g {
             Geometry::Point(c) => inside(c),
             Geometry::MultiPoint(v) => v.iter().any(inside),
@@ -94,6 +95,11 @@ impl OwnGround {
                 })
             }
         }
+    }
+
+    /// Whether `c` lies on an edge of the ground's outline.
+    fn on_outline(&self, c: Coord) -> bool {
+        self.ring.windows(2).any(|w| matches!(w, [a, b] if segments_cross(*a, *b, c, c)))
     }
 
     /// Whether an edge of `path` (closed, for a ring) crosses an edge of the ground's outline.
@@ -169,6 +175,21 @@ mod tests {
         assert!(g.meets(&square(-5.0, -5.0, 10.0)));
         assert!(g.meets(&Geometry::Line(vec![vec![Coord::new(-2.0, 0.2), Coord::new(2.0, 0.2)]])));
         assert!(!g.meets(&Geometry::Line(vec![vec![Coord::new(0.6, 0.9), Coord::new(0.9, 0.6)]])));
+    }
+
+    /// A place on the outline, a corner or along an edge, is on the ground; one just past it isn't.
+    #[test]
+    fn a_place_on_the_outline_is_on_the_ground() {
+        let g = diamond();
+        for c in [Coord::new(1.0, 0.0), Coord::new(0.5, 0.5), Coord::new(-0.25, -0.75)] {
+            assert!(g.meets(&Geometry::Point(c)), "{c:?}");
+            assert!(g.meets(&Geometry::MultiPoint(vec![Coord::new(5.0, 5.0), c])), "{c:?}");
+            assert!(g.meets(&Geometry::Line(vec![vec![c]])), "{c:?}");
+        }
+        for c in [Coord::new(1.0001, 0.0), Coord::new(0.5001, 0.5001)] {
+            assert!(!g.meets(&Geometry::Point(c)), "{c:?}");
+            assert!(!g.meets(&Geometry::Line(vec![vec![c]])), "{c:?}");
+        }
     }
 
     #[test]

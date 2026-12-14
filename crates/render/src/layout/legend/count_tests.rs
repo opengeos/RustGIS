@@ -149,6 +149,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     }
 }
 
@@ -198,6 +199,16 @@ fn classes_listed_as_one_count_all_their_features() {
         assert_eq!(counted(&mut map, false, false), ["pts", "ab (5)", "<all other values> (1)"], "streamed {streamed}");
         assert_eq!(counted(&mut map, true, false), ["pts", "ab (5)", "c (0)", "<all other values> (1)"], "streamed {streamed}");
     }
+}
+
+/// A layer read in place that holds none of its rows yet is measured with the classes its whole
+/// source counts, as before: only a page's read of its frame leaves out what it doesn't draw (#4495).
+#[test]
+fn a_streamed_layer_holding_no_rows_is_measured_with_its_count() {
+    let mut map = classed(&VALUES);
+    in_place(&mut map.layers[0], FILE);
+    map.layers[0].dataset.features = Vec::new().into();
+    assert_eq!(counted(&mut map, false, false), ["pts", "a (3)", "b (2)", "<all other values> (1)"]);
 }
 
 #[test]

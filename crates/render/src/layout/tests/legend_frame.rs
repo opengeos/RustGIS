@@ -130,3 +130,42 @@ fn a_counting_legend_lists_the_frames_classes() {
     assert!(drawn("B (1)") && drawn("Paginas (3)"), "{lines:?}");
     assert!(!drawn("A (1)") && !drawn("C (1)"), "{lines:?}");
 }
+
+/// A frame of another shape than its box shows less than the box: its legend counts every feature
+/// at its scale, as before, rather than list what lies in the box's cut-away corners.
+#[test]
+fn a_shaped_frame_lists_what_its_layers_draw_at_its_scale() {
+    let (mut layout, mut maps) = atlas();
+    // Over the gap between the second and third rectangles: a box there lists nothing.
+    place(&mut layout, Coord::new(page(1).max_x + 0.0075, 0.005), 2_000.0, 0.0);
+    assert!(listed(&layout, &mut maps).is_empty());
+    for shape in [FrameShape::Circle, FrameShape::Ellipse, FrameShape::Polygon(vec![(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)])] {
+        for e in &mut layout.elements {
+            if let ElementKind::MapFrame { shape: s, .. } = &mut e.kind {
+                *s = shape.clone();
+            }
+        }
+        assert_eq!(listed(&layout, &mut maps), ALL, "{shape:?}");
+    }
+}
+
+/// Two classes may share a label but not a symbol: a counting legend lists the one its frame
+/// shows, not both because the other bears the same label.
+#[test]
+fn a_counting_legend_tells_classes_of_one_label_apart() {
+    let (mut layout, mut maps) = atlas();
+    let layer = maps[0].layers.iter_mut().find(|l| l.name == "Classes").unwrap();
+    let rustgis_map::Renderer::Unique { class_labels, classes, .. } = &mut layer.renderer else { panic!("unique") };
+    assert_ne!(classes[0].1, classes[1].1, "A and B are drawn apart");
+    class_labels.extend([("A".to_string(), "AB".to_string()), ("B".to_string(), "AB".to_string())]);
+    for e in &mut layout.elements {
+        if let ElementKind::Legend { show_counts, .. } = &mut e.kind {
+            *show_counts = rustgis_map::layout::FeatureCounts::from_shown(true);
+        }
+    }
+    fit(&mut layout, &maps, &page(0));
+    LINES_DRAWN.set(Some(Vec::new()));
+    render(&layout, &mut maps, 36.0, &PageInfo::default()).unwrap();
+    let lines: Vec<String> = LINES_DRAWN.take().unwrap_or_default().into_iter().map(|(t, _)| t).collect();
+    assert_eq!(lines.iter().filter(|l| *l == "AB (1)").count(), 1, "{lines:?}");
+}

@@ -801,7 +801,9 @@ fn draw_page(
             if classes {
                 // Only what lies on the ground the frame shows (#4495): its box at its centre,
                 // scale, size and rotation, so each page of a series lists its own classes.
-                let ground = rustgis_map::ground::Ground::from_lonlat(&frame_outline_lonlat(map, &cam, fw, fh));
+                let shape =
+                    layout.element(*f).and_then(|fe| if let ElementKind::MapFrame { shape, .. } = &fe.kind { Some(shape) } else { None });
+                let ground = shape.and_then(|shape| ground_at(map, &cam, (fw, fh), shape));
                 // Every layer, those a legend leaves out too: the frame draws them, and the legends
                 // of a frame share this read, each leaving out its own as it lists its rows.
                 let read = (env, ground.as_ref());

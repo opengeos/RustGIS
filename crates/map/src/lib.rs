@@ -174,6 +174,9 @@ pub struct Unreadable {
     pub zm_noted: bool,
 }
 
+/// How many rows [`Layer::drawn_rows_on`] looks at between its looks at Cancel.
+pub const GROUND_CHECK_ROWS: usize = 4096;
+
 /// What a legend counts of a layer's features (#3237), added to as they are read
 /// ([`Layer::count_for_legend`]).
 #[derive(Debug, Default)]
@@ -2327,15 +2330,27 @@ impl Layer {
     /// [`Layer::drawn_rows_with`] on the `ground` a layout's map frame shows (#4495), when given:
     /// a row drawn at 1:`scale` whose shape lies off it is left out, as is one without a shape.
     /// Every drawn row is kept when the ground has no place in the layer's own coordinates
-    /// ([`ground::Ground::in_own`]). One walk over the drawn rows' shapes, with nothing kept.
+    /// ([`ground::Ground::in_own`]). One walk over the drawn rows' shapes, with nothing kept. It
+    /// looks at Cancel every [`GROUND_CHECK_ROWS`] rows, as the page drawing that asks for it
+    /// does (`rustgis_data::progress::check`, which a stopped drawing sets): cancelled, it stops
+    /// and keeps the rows it hasn't looked at, for a drawing that is thrown away.
     pub fn drawn_rows_on(&self, scale: f64, env: &rustgis_data::query::Env, ground: Option<&ground::Ground>) -> Vec<bool> {
         let mut rows = self.drawn_rows_with(scale, env);
         if let Some(own) = ground.and_then(|g| g.in_own(&self.dataset)) {
             for (r, keep) in rows.iter_mut().enumerate() {
+                if r % GROUND_CHECK_ROWS == 0 && rustgis_data::progress::check().is_err() {
+                    break;
+                }
                 *keep = *keep && self.dataset.features.geometry(r).is_some_and(|g| own.meets(g));
             }
         }
         rows
+    }
+
+    /// The legend rows of the classes `rows` (one entry per row, [`Layer::drawn_rows_on`]) hold at
+    /// 1:`scale`, classed on the page `env`; `None` when they hold none.
+    pub fn legend_of_rows(&self, scale: f64, env: &rustgis_data::query::Env, rows: &[bool]) -> Option<Vec<symbology::LegendEntry>> {
+        rows.contains(&true).then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, rows, env.at_scale(Some(scale)))))
     }
 
     /// Legend classes present in the drawn rows, using the page for filtering and classing.
@@ -2361,8 +2376,7 @@ impl Layer {
             return (!self.dataset.features.is_empty())
                 .then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &[], env.at_scale(Some(scale)))));
         }
-        let rows = self.drawn_rows_on(scale, env, ground);
-        rows.contains(&true).then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &rows, env.at_scale(Some(scale)))))
+        self.legend_of_rows(scale, env, &self.drawn_rows_on(scale, env, ground))
     }
 
     /// [`Layer::shown_legend_with`] for a legend that counts features (#3237): its rows at 1:`scale`

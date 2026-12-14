@@ -2629,6 +2629,7 @@ fn layer_names_can_be_left_off_a_legend() {
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
+            ground: None,
         };
         legend_sizes_asked_mm(&mut map.clone(), 1e6, &asked).unwrap()[0].1
     };
@@ -2777,6 +2778,7 @@ fn a_legends_fit_is_the_same_at_every_resolution() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     for (fit, room) in [(LegendFit::AdjustSize, (40.0, 20.0 * row)), (LegendFit::AdjustColumns, (100.0, 12.0 * row))] {
         let (page, mut maps, scale) = fit_page(rows_map(32), room, (1, fit), ("", 9.0));
@@ -2825,6 +2827,7 @@ fn a_fitted_legend_exports_as_a_manual_legend_of_its_fitted_size() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let info = PageInfo::default();
     let export = |(page, mut maps, _): (Layout, Vec<Map>, f64)| {
@@ -3163,6 +3166,7 @@ fn a_legend_measured_in_its_own_columns_lays_out_only_those() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let six = legend_sizes_asked_mm(&mut map, 1e6, &asked).unwrap();
     for (columns, laid_in) in [(0, 1), (1, 1), (2, 2), (3, 3), (6, 6), (9, 6)] {
@@ -10712,6 +10716,7 @@ fn a_legend_labels_a_layers_classes_itself() {
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
+            ground: None,
         };
         legend_size_asked_mm(&mut map, 1e6, &asked, 1).unwrap().0
     };

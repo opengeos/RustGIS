@@ -186,6 +186,8 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     else {
         return;
     };
+    // The frame as the page draws it, for the ground its legend lists (#4495).
+    let frame_element = l.element(*frame).cloned();
     let shown = match l.element(*frame).map(|f| &f.kind) {
         Some(ElementKind::MapFrame { map, center, scale, .. }) => Some((map.clone(), *center, *scale)),
         _ => None,
@@ -220,6 +222,8 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         return;
     };
     let at = crate::render::layout::frame_render_scale(map, center, scale);
+    // What the frame shows, as the page lists it (#4495).
+    let ground = frame_element.and_then(|f| crate::render::layout::frame_ground(map, &f));
     let asked = crate::render::layout::LegendAsked {
         all_classes,
         hide_other,
@@ -239,6 +243,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         font: (font, font_name.as_deref()),
         styles,
         wrap,
+        ground: ground.as_ref(),
     };
     // Broken into columns or in one row, how many it draws is the drawing's to say.
     let measured = if fit == LegendFit::Manual && column_breaks.is_empty() && !one_row {
