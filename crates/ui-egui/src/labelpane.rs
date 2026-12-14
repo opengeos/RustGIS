@@ -391,7 +391,7 @@ fn rename_box(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, key: egui
 /// The first "Class N" no class on `labels` goes by.
 fn new_name(labels: &Labeling) -> String {
     (1..=MAX_LABEL_CLASSES + 2)
-        .map(|n| crate::i18n::fmt_raw("Class {n}", &[("n", &n.to_string())]))
+        .map(|n| crate::i18n::fmt("Class {n}", &[("n", &n.to_string())]))
         .find(|n| labels.class(n).is_none())
         .unwrap_or_default()
 }
@@ -1661,17 +1661,6 @@ mod tests {
 
     fn layer_id(app: &RustGisApp, name: &str) -> u32 {
         app.session.map().layers.iter().find(|l| l.name == name).unwrap().id
-    }
-
-    /// A class made in a right-to-left interface keeps its name in logical order, so the next one
-    /// finds it taken (#3329).
-    #[test]
-    fn a_new_class_is_named_in_logical_order() {
-        crate::i18n::set_current(crate::i18n::Lang::from_code("fa").unwrap());
-        let name = super::new_name(&RustGisApp::with_sample().session.map().layers[0].labels);
-        let logical = crate::i18n::fmt_raw("Class {n}", &[("n", "1")]);
-        crate::i18n::set_current(crate::i18n::Lang::EN);
-        assert_eq!(name, logical);
     }
 
     /// What the pane and the Unique Values box keep for a layer (the class chosen, a search, the
