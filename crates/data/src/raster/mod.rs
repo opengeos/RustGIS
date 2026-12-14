@@ -2919,19 +2919,20 @@ pub fn given_crs_set_aside(text: &str, own: Crs) -> Result<Option<String>> {
     Ok((given != own).then(|| crs_set_aside(given, own)))
 }
 
-/// What a `.prj` beside a file placed by the `"crs"` given (`given`) says when it names another
-/// system, which is set aside; nothing when there is none, it names the same, or it can't be read
-/// (a refusal of the run's guard stops the read).
+/// What a `.prj` beside a file placed by the `"crs"` given (`given`) says, as for an ASCII grid
+/// ([`read_ascii`]): one naming another system is set aside, one that can't be read (or names a
+/// system RustGIS doesn't know) isn't read, and one naming the same, or none there, says nothing.
+/// A refusal of the run's guard stops the read.
 fn prj_set_aside(path: &Path, given: Crs) -> Result<Option<crate::loss::Note>> {
-    match sidecar_crs(path) {
-        Ok((Some(prj), _)) if prj != given => Ok(Some(crate::loss::Note::plain(format!(
-            "the .prj file's coordinate system ({}) is set aside for the one given ({})",
-            prj.label(),
-            given.label()
-        )))),
-        Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => Err(DataError::Io(e)),
-        _ => Ok(None),
+    Ok(match sidecar_crs(path) {
+        Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
+        Ok((Some(prj), _)) if prj != given => {
+            Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), given.label()))
+        }
+        Ok((None, Some(_))) | Err(_) => Some(format!("the .prj file isn't read: the coordinate system given ({}) is used", given.label())),
+        _ => None,
     }
+    .map(crate::loss::Note::plain))
 }
 
 /// What a TIFF with no GeoTIFF tags (read without coordinates) says of a `"crs"` given: there is
@@ -2971,7 +2972,13 @@ pub fn read_shared_page_with_crs(
         let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
         return read_tiff_asked(name, &bytes, given);
     }
-    let mut r = read_shared_page(file_name, bytes, page, place)?;
+    // Nor do they open as a scan: a refusal for want of a system says what does (#4500).
+    let mut r = read_shared_page(file_name, bytes, page, place).map_err(|e| match e {
+        DataError::Format(m) if sparse && !place && m.ends_with(geotiff::IN_PARTS) => {
+            DataError::Format(format!("{}{}", m.trim_end_matches(geotiff::IN_PARTS), geotiff::IN_PARTS_NO_SCAN))
+        }
+        e => e,
+    })?;
     // The parts of a large upload take no system: one that names its own says the one given is set
     // aside, as a whole read does (one that names none is refused, saying what opens it).
     // A system assumed for it (WGS 84 for degrees, said as such) isn't one it names: the system

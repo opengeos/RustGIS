@@ -339,6 +339,18 @@ fn a_prj_beside_a_tiff_placed_by_the_crs_given_is_said_set_aside() {
         s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:32633"})).unwrap();
         assert!(!s.notices.iter().any(|n| n.text.contains(".prj")), "{:?}", s.notices);
     }
+    // One that can't be read is said not read, as for an ASCII grid; the system given is used.
+    std::fs::write(&prj, "PROJCS[not a definition").unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:31255"})).unwrap();
+    assert_eq!(shown(&s).crs, Crs::parse("EPSG:31255").unwrap());
+    let said: Vec<_> = s
+        .notices
+        .iter()
+        .filter(|n| n.text.contains("the .prj file isn't read: the coordinate system given (EPSG:31255) is used"))
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", s.notices);
+    assert_eq!(said[0].loss(), None);
 }
 
 /// A `"crs"` given for a GeoTIFF read in place at a web address isn't applied, which is said, with

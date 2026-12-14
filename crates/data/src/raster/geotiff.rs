@@ -456,6 +456,8 @@ pub(crate) fn ways_out_instead(e: DataError, instead: &str) -> DataError {
 
 /// What opens a zip's GeoTIFF member whose coordinate system doesn't place it.
 pub const IN_A_ZIP: &str = "take it out of the zip and add it by itself, with \"crs\" (such as EPSG:32633) or \"as\": \"scan\" (neither applies to a zip's member)";
+/// What opens such a large upload that was asked for as a scan, which its parts can't be.
+pub const IN_PARTS_NO_SCAN: &str = "the browser can't open a GeoTIFF this large as a scan (it is read in parts, which take neither \"as\": \"scan\" nor \"crs\"): open it in the desktop app or with the command line";
 /// What opens a large upload the browser reads in parts whose coordinate system doesn't place it.
 pub const IN_PARTS: &str = "open it in the desktop app or with the command line, with \"crs\" (such as EPSG:32633) or \"as\": \"scan\" (a GeoTIFF this large is read in the browser in parts, which take neither)";
 
@@ -4135,6 +4137,20 @@ mod tests {
         let parts = Sparse::default().with_len(local.len() as u64).with(0, local);
         let e = read_sparse(&parts, "local").err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.starts_with("it names a local coordinate system") && e.ends_with(IN_PARTS), "{e}");
+    }
+
+    /// The parts of a large upload asked for as a scan, of a file whose system can't place it, are
+    /// refused saying the browser can't scan one this large and what can, not to ask for the scan
+    /// given again (#4500).
+    #[test]
+    fn the_parts_of_a_large_upload_asked_as_a_scan_say_what_can() {
+        let local = issue_4500_tiff(true);
+        let parts = Sparse::default().with_len(local.len() as u64).with(0, local).container();
+        let e = super::super::read_shared_page_with_crs("big.tif", std::sync::Arc::new(parts), None, false, None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(e.starts_with("it names a local coordinate system") && e.ends_with(IN_PARTS_NO_SCAN), "{e}");
     }
 
     /// The parts of a large upload take no system: one that names its own says the `"crs"` given is
