@@ -747,11 +747,11 @@ A raster on another grid or coordinate system was resampled onto the output grid
 
 ### `approximated.staging-scale` { #approximated.staging-scale }
 
-A GeoLibre tool's vector layers were staged in the UTM zone they are in, though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.
+A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.
 
-**Where you see it:** a run of a [GeoLibre tool](analysis.md#geolibre-tools) with no raster input whose vector layers are all in one UTM zone of their own (the system they were read in, or projected to), reaching far enough from its meridian that lengths there come out more than 0.5% too large (about 6° from it at the equator, farther at higher latitudes). The notice names the zone, how far the data reach, and by how much at most lengths and areas come out too large. RustGIS can't tell which tools measure, so every such run says it. Layers that reach that far from the zone RustGIS picks for them, in longitude/latitude or in a mixed or unusable set of systems, are refused instead.
+**Where you see it:** a run of a [GeoLibre tool](analysis.md#geolibre-tools) with vector layers from the map and no raster input, whose data reach far enough from the zone's meridian that lengths there come out more than 0.5% too large (about 6° from it at the equator, farther at higher latitudes). The notice names the zone, how far the data reach, and by how much at most lengths and areas come out too large. RustGIS can't tell which tools measure, so every such run said it. Runs no longer report it: layers that reach that far from the zone RustGIS picks for them are refused instead, with the way to run them. The code is kept so that scripts naming it (`--allow approximated.staging-scale`) still run.
 
-**What to do:** Give the layers in a projected system that suits the whole area (Reproject Vector, or `share.exportLayer` with a `crs` and add the file back), such as an equal-area one for areas; or make a layer of the part within a few degrees of the zone's meridian (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it.
+**What to do:** Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`).
 
 ### `approximated.style` { #approximated.style }
 

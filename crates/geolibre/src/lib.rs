@@ -475,16 +475,11 @@ fn safe(name: &str) -> String {
     if s.is_empty() { "layer".into() } else { s }
 }
 
-/// The coordinate system vector inputs are written in: the first raster input's; else, when every
-/// vector input is in one projected system of its own ([`own_system`]), that system (#4195); else
-/// the UTM zone around the vector data (metres), else longitude/latitude for data spanning the
-/// world. `own` holds each vector input's own system, as `vectors` its extent.
-fn working_crs(rasters: &[Crs], vectors: &[Extent], own: &[Option<Crs>]) -> Crs {
+/// The coordinate system vector inputs are written in: the first raster input's, else the UTM
+/// zone around the vector data (metres), else longitude/latitude for data spanning the world.
+fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
     if let Some(c) = rasters.first() {
         return *c;
-    }
-    if let Some(c) = own_system(own) {
-        return c;
     }
     let e = vectors.iter().fold(Extent::EMPTY, |a, b| a.union(b));
     if e.is_empty() || e.width() > 40.0 {
@@ -495,76 +490,34 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent], own: &[Option<Crs>]) -> Crs 
     Crs::from_epsg(if c.y >= 0.0 { 32600 + zone } else { 32700 + zone }).unwrap_or(Crs::LonLat)
 }
 
-/// The projected system every vector input of a run is in (the system each was read in, or
-/// projected to), when they share one: the user picked it for these data, so they are staged in it
-/// rather than in a UTM zone RustGIS picks (#4195). That is the way out of the refusal of data too
-/// wide for one zone ([`staging_note`]). Not Web Mercator, which measures too large everywhere but
-/// on the equator, nor a system the runner can't be told by its EPSG code; not for no inputs.
-fn own_system(own: &[Option<Crs>]) -> Option<Crs> {
-    let first = (*own.first()?)?;
-    let usable = first.epsg() != 0 && first.epsg() != Crs::WebMercator.epsg() && !first.is_geographic() && first.transformer().is_ok();
-    (usable && own.iter().all(|c| *c == Some(first))).then_some(first)
-}
-
-/// The unit of a system layers are staged in by their own ([`own_system`]), said when it isn't the
-/// metre: a distance given to the tool is read in it, where a run staged in a UTM zone reads metres.
-fn unit_said(crs: Crs) -> String {
-    let m = crs.metres_per_unit();
-    if (m - 1.0).abs() < 1e-12 {
-        return String::new();
-    }
-    let unit = if (m - 0.3048).abs() < 1e-9 {
-        "feet (0.3048 m)".to_string()
-    } else if (m - 0.304_800_609_601_219_2).abs() < 1e-9 {
-        "US survey feet (0.3048006 m)".to_string()
-    } else {
-        format!("units of {m} m")
-    };
-    format!("; its distances are in {unit}, so a distance given to the tool is read in them, not in metres")
-}
-
-/// What a run says of the system the map's vector layers were staged in with no raster input,
-/// `crs` (converted to by `tf`) for data of extent `e` (longitude/latitude), or why it is refused
-/// (#4195). `own` says the layers are all in `crs` ([`own_system`]). A tool measuring on the plane
-/// measures in that system, so a feature far from a UTM zone's meridian is measured too large, by
-/// the zone's scale there; RustGIS can't tell which tools do.
+/// What a run says of the system the map's vector layers were staged in by [`working_crs`] with no
+/// raster input, `crs` (converted to by `tf`), or why it is refused (#4195); `e` is the extent of
+/// what is staged (longitude/latitude). A tool measuring on the plane measures in the zone, so a
+/// feature far from its meridian is measured too large, by the zone's scale there; RustGIS can't
+/// tell which tools do.
 ///
-/// - In a UTM zone RustGIS picked ([`working_crs`]): the zone; and when the data reach far enough
-///   from its central meridian that lengths there come out more than [`STAGING_SCALE_LIMIT`] too
-///   large, the run is refused (`Err`), saying how far they reach, by how much, and how to proceed.
-///   `refuse` false (a tool that converts coordinates rather than measures, the way out itself)
-///   says the zone only.
-/// - In their own system: that system; in their own UTM zone, past the limit, a loss
-///   ([`LossCode::ApproximatedStagingScale`]) rather than a refusal, as the user chose the system.
+/// - The UTM zone; and when the data reach far enough from its central meridian that lengths there
+///   come out more than [`STAGING_SCALE_LIMIT`] too large, the run is refused (`Err`), saying how
+///   far they reach, by how much, and how to proceed. `refuse` false (a tool that converts
+///   coordinates rather than measures, such as Reproject Vector) says the zone only.
 /// - Longitude/latitude for data too wide for one zone; nothing for no data.
-fn staging_note(crs: Crs, own: bool, e: &Extent, tf: &Transformer, refuse: bool) -> Result<Option<Note>, String> {
+fn staging_note(crs: Crs, e: &Extent, tf: &Transformer, refuse: bool) -> Result<Option<Note>, String> {
     if e.is_empty() {
         return Ok(None);
     }
     let code = crs.epsg();
     let zone = match code {
-        32601..=32660 => Some((code - 32600, 'N')),
-        32701..=32760 => Some((code - 32700, 'S')),
-        _ => None,
-    };
-    let said = match (own, zone) {
-        (true, _) => {
-            format!("the map's vector layers are staged in their own system, {}, as they are all in it{}", crs.label(), unit_said(crs))
-        }
-        (false, Some(zone)) => {
-            format!(
-                "the map's vector layers are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre",
-                zone.0, zone.1
-            )
-        }
+        32601..=32660 => (code - 32600, 'N'),
+        32701..=32760 => (code - 32700, 'S'),
         // The other system working_crs gives with no raster input.
-        (false, None) => {
+        _ => {
             return Ok(Some(Note::plain(
                 "the map's vector layers are kept in WGS 84 longitude/latitude, as their extent spans more than 40° of longitude (or crosses 180°), too wide for one UTM zone: a tool that measures on the plane measures them in degrees",
             )));
         }
     };
-    let Some(zone) = zone else { return Ok(Some(Note::plain(said))) };
+    let said =
+        format!("the map's vector layers are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre", zone.0, zone.1);
     // The zone's scale is largest at the place of the data farthest from the meridian and nearest
     // the equator. It is measured there with the conversion the inputs are staged with: a step
     // along the parallel, as staged, over its length on the WGS 84 ellipsoid.
@@ -588,27 +541,20 @@ fn staging_note(crs: Crs, own: bool, e: &Extent, tf: &Transformer, refuse: bool)
     let (semi_major, ecc2) = (rustgis_geom::body::EARTH.a, rustgis_geom::body::EARTH.e2());
     let along = semi_major / (1.0 - ecc2 * lat.to_radians().sin().powi(2)).sqrt() * lat.to_radians().cos() * (2.0 * step).to_radians();
     let k = (b.x - a.x).hypot(b.y - a.y) / along;
-    if k - 1.0 <= STAGING_SCALE_LIMIT {
+    if k - 1.0 <= STAGING_SCALE_LIMIT || !refuse {
         return Ok(Some(Note::plain(said)));
     }
     // Rounded up, as the most they come out too large.
     let percent = |f: f64| (f * 1000.0).ceil() / 10.0;
     let east = if meridian < 0.0 { 'W' } else { 'E' };
-    let reach = format!(
-        "the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large",
+    // The ways out that work: a layer of one zone's part is staged in that zone; a file named by its
+    // path is passed as it is, in its own system (natively only: the browser has no paths).
+    Err(format!(
+        "refused: {said}, but the data reach {:.1}° from its central meridian ({}°{east}), where a tool that measures on the plane measures lengths up to {:.1}% and areas up to {:.1}% too large, more than the {}% in length allowed for a GeoLibre tool other than Reproject Vector (RustGIS can't tell which tools measure). Make a layer of the part in one UTM zone (within about 6° of its central meridian) with Make Layer From Selected Features (`select.layerFromSelection`; a selection alone is staged in the zone of its whole layer) and run the tool on it, one zone at a time; or, on the desktop or command line, export the layers in one projected system that suits the whole area (an equal-area one for areas) with `share.exportLayer` and \"crs\", and run the tool on the exported files by their paths, which are passed in their own system",
         (lon - meridian).abs(),
         meridian.abs(),
         percent(k - 1.0),
-        percent(k * k - 1.0)
-    );
-    if own {
-        return Ok(Some(Note::loss(LossCode::ApproximatedStagingScale, format!("{said}; {reach}"))));
-    }
-    if !refuse {
-        return Ok(Some(Note::plain(said)));
-    }
-    Err(format!(
-        "refused: {said}, but {reach}, more than the {}% in length allowed. Make a layer of the part in one UTM zone (within about 6° of its central meridian; Make Layer From Selected Features, `select.layerFromSelection`, as a selection alone is staged in its whole layer's zone) and run the tool on it, one zone at a time; or give the layers in one projected system that suits the whole area (an equal-area one for areas), which layers all in one projected system are staged in: Reproject Vector each, or export it with `share.exportLayer` and \"crs\" and add the file back",
+        percent(k * k - 1.0),
         STAGING_SCALE_LIMIT * 100.0
     ))
 }
@@ -1075,7 +1021,6 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // What is staged of each: its selection, else the whole layer. The zone is chosen around whole
     // layers, as before; how far the data reach from its meridian is measured over what is staged.
     let mut staged_extents = Vec::new();
-    let mut own = Vec::new();
     for p in meta.params.iter().filter(|p| p.role == Role::Input) {
         for n in value_of(&p.name).map(names).transpose()?.unwrap_or_default() {
             if let Some(r) = inputs.raster(n) {
@@ -1086,25 +1031,28 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 staged_extents.push(if rows.is_empty() {
                     whole
                 } else {
-                    ds.lonlat_extent_of(rows.iter().filter_map(|&r| ds.features.geometry(r)))
+                    // A selection's box, a Cancel looked for every 256 rows: it grows with the
+                    // selection. Natively `prepare` runs in `gp.run`'s background job, under the
+                    // control this reads; in the browser (one thread) it finds none and goes on.
+                    let mut e = Extent::EMPTY;
+                    for chunk in rows.chunks(256) {
+                        rustgis_data::progress::check().map_err(|e| format!("{n}: {e}"))?;
+                        e = e.union(&ds.lonlat_extent_of(chunk.iter().filter_map(|&r| ds.features.geometry(r))));
+                    }
+                    e
                 });
                 vector_extents.push(whole);
-                // The system it was read in or projected to; given here in longitude/latitude.
-                own.push(ds.crs);
             }
         }
     }
-    let crs = working_crs(&raster_crs, &vector_extents, &own);
+    let crs = working_crs(&raster_crs, &vector_extents);
     let tf = crs.transformer()?;
     // Refused here, before anything is staged or run, on every path: `gp.run` natively and the
     // browser's `external_start` both prepare through this. Reproject Vector converts rather than
-    // measures, and is the way out, so it isn't refused.
+    // measures, so it isn't refused.
     let staging = if raster_crs.is_empty() {
         let e = staged_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
-        let in_own = own_system(&own) == Some(crs);
-        staging_note(crs, in_own, &e, &tf, id != REPROJECT_VECTOR)
-            .map_err(|e| format!("{}: {e}", spec.name))?
-            .map(|n| n.prefixed(spec.name))
+        staging_note(crs, &e, &tf, id != REPROJECT_VECTOR).map_err(|e| format!("{}: {e}", spec.name))?.map(|n| n.prefixed(spec.name))
     } else {
         None
     };
