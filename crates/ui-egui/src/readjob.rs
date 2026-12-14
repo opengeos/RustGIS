@@ -2635,6 +2635,9 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
         app.run("project.open", first.clone()).unwrap();
+        // A file it can't open is refused as it is asked, and leaves the open under way.
+        let missing = dir.path().join("missing.rgis").display().to_string();
+        assert!(app.run("project.open", json!({"path": missing})).is_err());
         app.run("project.open", second).unwrap();
         landed(&mut app, 60);
         assert_eq!(app.session.project.name, "Second");

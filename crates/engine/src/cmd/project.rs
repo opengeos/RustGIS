@@ -976,8 +976,14 @@ fn open_key(path: &std::path::Path) -> String {
 /// parsed, as [`open`] would read it here. A path [`open`] refuses reads nothing ahead, so the
 /// command says why as it runs.
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
-    let Some(path) = super::ps(p, "path").map(PathBuf::from) else { return Ok(super::reads::Preparation::default()) };
-    let Ok(place) = OpenPlace::of(&path) else { return Ok(super::reads::Preparation::default()) };
+    // Refused here, before the queue cancels an open under way for it: a path it would refuse
+    // as it lands, or no file to read.
+    let path = super::ps(p, "path").map(PathBuf::from).ok_or("path is required")?;
+    let place = OpenPlace::of(&path)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
     Ok(Some(super::reads::ahead("Open Project", key, move || {

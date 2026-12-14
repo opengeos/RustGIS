@@ -826,8 +826,15 @@ fn open_files(app: &mut RustGisApp, files: &[&String]) -> Vec<String> {
         // Typed in a shell (or given by the system as a full path): read from its working folder,
         // not from the folder of a project named before it (#3390).
         let path = rustgis_engine::cmd::given_paths::from_working_folder(f);
-        // In place, before the window shows: data named after a project goes into that project.
-        if let Err(e) = app.run_in_place(rustgis_engine::project::open_command(f), json!({"path": path})) {
+        // A project in place, before the window shows, so data named after it goes into it; data
+        // is read on its own thread, with progress and Cancel.
+        let command = rustgis_engine::project::open_command(f);
+        let run = if command == "project.open" {
+            app.run_in_place(command, json!({"path": path}))
+        } else {
+            app.run(command, json!({"path": path}))
+        };
+        if let Err(e) = run {
             errors.push(format!("{f}: {e}"));
         }
     }
