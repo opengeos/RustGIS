@@ -508,8 +508,8 @@ mod tests {
         assert!(h.state().session.notices_since(mark).iter().all(|n| !n.text.contains("was not saved")), "moved, not dropped");
     }
 
-    /// Text being typed as another project starts opening is kept while the pane can't be changed,
-    /// focus gone included, and saved as the open lands: the open is then left, as for any change.
+    /// Text being typed as another project starts opening is saved as it is asked for, after the open
+    /// noted the project: the open is then left as it lands, as for any change, and the text stays.
     #[test]
     fn text_typed_as_a_project_opens_is_kept_and_leaves_the_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -527,9 +527,10 @@ mod tests {
         h.query_all_by_role(Role::MultilineTextInput).find(|n| n.is_focused()).unwrap().type_text("New");
         h.run_steps(2);
         h.state_mut().reads_off_frame = true;
-        h.state_mut().run("project.open", json!({"path": path})).unwrap();
+        // Nothing read before it: the open is placed at once, sees the change and is refused.
+        let asked = h.state_mut().run("project.open", json!({"path": path}));
         h.run_steps(3);
-        assert!(h.state().graphic_format.draft.is_some(), "kept while the project opens");
+        assert!(h.state().graphic_format.draft.is_none(), "saved as the open is asked for");
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         // This harness draws the pane alone: the read queue lands as the app's frame would land it.
         while crate::readjob::land(h.state_mut()) {
@@ -540,9 +541,10 @@ mod tests {
         h.run_steps(2);
         let label = h.state().session.map().layer(layer).and_then(|l| graphics::label(&l.dataset, row)).map(str::to_string);
         assert!(label.as_deref().is_some_and(|t| t.contains("New")), "{label:?}");
+        let changed = "changed after the open was asked for";
         assert!(
-            h.state().session.notices.iter().any(|n| n.text.contains("changed after the open was asked for")),
-            "{:?}",
+            asked.as_ref().err().is_some_and(|e| e.contains(changed)) || h.state().session.notices.iter().any(|n| n.text.contains(changed)),
+            "{asked:?} {:?}",
             h.state().session.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
         );
     }

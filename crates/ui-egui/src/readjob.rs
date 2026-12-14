@@ -391,6 +391,10 @@ fn run_presented(
         replaces: (command == "project.open").then(|| revision(app)),
     };
     if command == "project.open" {
+        // Text still being typed in the Format pane (a map text's, a layout element's) is saved
+        // now, after the open noted the project as it was: the open then sees it as a change and is
+        // left as it lands, rather than replacing it, and the pane can't be changed meanwhile.
+        crate::graphicformat::commit_drafts(app);
         supersede_opens(app);
     }
     if busy(app) {
