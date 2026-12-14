@@ -1663,9 +1663,6 @@ mod tests {
         app.session.map().layers.iter().find(|l| l.name == name).unwrap().id
     }
 
-    /// What the pane and the Unique Values box keep for a layer (the class chosen, a search, the
-    /// typed expression) is found again when its map moves among the maps; another map's layer of the
-    /// same id is another key (#2959).
     /// A class made in a right-to-left interface keeps its name in logical order, so the next one
     /// finds it taken (#3329).
     #[test]
@@ -1677,6 +1674,9 @@ mod tests {
         assert_eq!(name, logical);
     }
 
+    /// What the pane and the Unique Values box keep for a layer (the class chosen, a search, the
+    /// typed expression) is found again when its map moves among the maps; another map's layer of the
+    /// same id is another key (#2959).
     #[test]
     fn a_layers_state_follows_its_map_when_the_map_moves() {
         let mut app = with_cities();

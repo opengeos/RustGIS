@@ -368,7 +368,7 @@ pub fn geocode(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             .width(280.0)
             .show_ui(ui, |ui| {
                 for (id, n) in &tables {
-                    if ui.selectable_label(table == Some(*id), n).clicked() {
+                    if ui.selectable_label(table == Some(*id), crate::i18n::shaped(n)).clicked() {
                         (app.dialogs.layer, app.dialogs.flag) = (id.to_string(), true);
                     }
                 }
