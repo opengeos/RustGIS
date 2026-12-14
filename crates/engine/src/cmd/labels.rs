@@ -2066,7 +2066,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
     });
     let callouts_kept_note = (kept_callouts > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) with a line to their feature keep its point for that line (none is drawn where the text covers the point)",
+            "{name}: {n} label(s) with a line to their feature keep its point for that line; a label whose text covers its point draws none",
             [("name", ds.name.clone().into()), ("n", kept_callouts.to_string().into())],
         )
     });

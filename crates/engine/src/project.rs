@@ -2064,7 +2064,8 @@ impl Project {
                 }
                 l.normalize_selection();
                 // A layer with no saved fields takes them from its source later, so says nothing.
-                // Only on opening: a layer added later was said when it was added.
+                // Only on opening, so a later repair doesn't say it again for every old layer. (A layer file
+                // added later carries its own fields, so one reaches this only by being written by hand.)
                 if opened && !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
                     unread_lines.push(l.name.clone());
                 }
