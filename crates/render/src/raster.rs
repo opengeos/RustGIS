@@ -1122,7 +1122,8 @@ struct SampleClip {
 
 /// The ground, in metres, that a drawn pixel (a logical one, as the scale bar measures) covers at
 /// the raster's centre on screen, never less than one of its cells: no detail finer than a cell is
-/// drawn (#4000). The raster cells that a logical pixel spans there, times a cell's ground size.
+/// drawn (#4000). The raster cells that a logical pixel spans there along each way, in the ground
+/// size of a cell of that way.
 /// `None` where the centre has no place in the raster.
 fn pixel_ground_m(
     r: &Raster,
@@ -1135,9 +1136,12 @@ fn pixel_ground_m(
 ) -> Option<f64> {
     let at = |dx: f64, dy: f64| source(r, view, place, direct, k, centre.0 + dx, centre.1 + dy);
     let (c, east, south) = (at(0.0, 0.0)?, at(ppp, 0.0)?, at(0.0, ppp)?);
-    let cells = (east.0 - c.0).hypot(east.1 - c.1).max((south.0 - c.0).hypot(south.1 - c.1)).max(1.0);
+    // Each step's cells, in the ground size of their own direction: the two cell sizes differ on a
+    // geographic raster (and on any grid with cells that aren't square).
     let (cell_x, cell_y) = r.cell_size_ground_m();
-    let m = cells * (cell_x + cell_y) / 2.0;
+    let ground = |to: (f64, f64)| ((to.0 - c.0) * cell_x).hypot((to.1 - c.1) * cell_y);
+    // Never less than one cell: no detail finer than that is drawn.
+    let m = ground(east).max(ground(south)).max((cell_x + cell_y) / 2.0);
     m.is_finite().then_some(m)
 }
 
@@ -3653,6 +3657,42 @@ mod tests {
         // Zoomed in past a cell, the pixel is a cell: the Z of 100 m, whatever the zoom.
         assert_eq!(painted(1.0, Some(adjust), 1.0), painted(adjust.z_factor(1.0, 100.0), None, 1.0));
         assert_eq!(painted(1.0, Some(adjust), 50.0), painted(adjust.z_factor(1.0, 100.0), None, 50.0));
+    }
+
+    /// A grid whose cells aren't square (a geographic raster's never are) is measured along each way
+    /// in its own cell size, not by their mean (#4000): a pixel 1000 m across is 1000 m whatever the
+    /// cells' shape, so the Z is the one 1000 m gives.
+    #[test]
+    fn an_adjusted_z_factor_measures_a_pixel_in_each_ways_own_cell_size() {
+        use rustgis_map::raster::ZAdjust;
+        let east = [120.0, 110.0, 100.0];
+        // Cells 100 m wide and 200 m tall.
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 600.0, pixel_width: 100.0, pixel_height: -200.0 };
+        let r = Raster::new("relief", 3, 3, vec![east.map(|h| h as f32).repeat(3)], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32")
+            .unwrap();
+        let painted = |z_factor: f64, z_adjust: Option<ZAdjust>| {
+            let mut style = RasterStyle::default_for(&r);
+            style.renderer = grey_relief(270.0, 45.0, z_factor, 0.0, 0.0);
+            if let RasterRenderer::ShadedRelief { z_adjust: set, .. } = &mut style.renderer {
+                *set = z_adjust;
+            }
+            style.resampling = Resampling::Nearest;
+            let view = View {
+                width: 1.0,
+                height: 1.0,
+                pixels_per_point: 1.0,
+                camera: Camera { center: Coord::new(150.0, 300.0), res: 1000.0, bearing: 0.0, pitch: 0.0 },
+                sky: false,
+            };
+            let mut pm = Pixmap::new(1, 1).unwrap();
+            draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), Lights::default());
+            let p = pm.pixel(0, 0).unwrap();
+            [p.red(), p.green(), p.blue(), p.alpha()]
+        };
+        let adjust = ZAdjust::DEFAULT;
+        assert_eq!(painted(1.0, Some(adjust)), painted(adjust.z_factor(1.0, 1000.0), None), "the Z of 1000 m, not of the mean cell");
+        // (The mean cell, 150 m, over the 10 cells a pixel spans east, is 1500 m: another Z.)
+        assert_ne!(painted(adjust.z_factor(1.0, 1500.0), None), painted(adjust.z_factor(1.0, 1000.0), None));
     }
 
     /// A 0–360° grid seen across its seam: the part in view is two strips, one at each end of
