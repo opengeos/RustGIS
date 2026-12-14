@@ -4982,7 +4982,7 @@ impl RustGisApp {
             finished = again;
             (id, &finished)
         } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
-            // For a relief preset, which is named: a saved one lives in this app's preferences, and a
+            // A relief preset is named: a saved one lives in this app's preferences, and a
             // built-in one may change between versions. The step holds the settings it applied (those
             // given with it, as they are), so a replay elsewhere lights the layer the same.
             let mut again = params.clone();
@@ -4997,16 +4997,13 @@ impl RustGisApp {
             // step names it by its name, unless another layer of the map shares that name (case aside).
             // Then a name would replay on the first of them, so the id is kept and that is said, once a
             // recording for each name (on another map the id may be another layer's).
-            let map = self.session.map();
-            let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
-            let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() > 1);
-            match (named.map(|l| l.name.clone()), shared.is_some()) {
-                (Some(name), false) => {
+            match Self::layer_named_in(self.session.map(), params) {
+                Some((name, false)) => {
                     if let Some(o) = again.as_object_mut() {
                         o.insert("layer".into(), json!(name));
                     }
                 }
-                (Some(name), true) if !self.ws.recording_shared_said.contains(&name) => {
+                Some((name, true)) if !self.ws.recording_shared_said.contains(&name) => {
                     let text = crate::i18n::fmt(
                         "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
                         &[("name", &name)],
