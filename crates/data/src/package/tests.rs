@@ -641,6 +641,18 @@ fn many_short_names_deep_are_refused_within_the_memory_they_are_given() {
 }
 
 #[test]
+fn a_package_named_like_a_windows_device_is_refused() {
+    for name in ["CON.ppkx", "aux.mpkx", "Com1.lpkx", "LPT³.ppkx"] {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join(name);
+        fs::write(&package, archive(sample_entries())).unwrap();
+        let e = unpack(&package).unwrap_err().to_string();
+        assert!(e.contains("names a device on Windows"), "{name}: {e}");
+        assert_eq!(names(dir.path()), [name]);
+    }
+}
+
+#[test]
 fn a_package_named_only_by_its_extension_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let package = dir.path().join("..ppkx");

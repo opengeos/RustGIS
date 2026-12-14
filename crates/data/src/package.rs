@@ -151,6 +151,14 @@ pub fn folder_name(package: &Path) -> Result<String> {
         package.file_stem().filter(|s| !s.is_empty() && *s != "." && *s != "..").map(|s| s.to_string_lossy().into_owned()).ok_or_else(
             || DataError::Format(format!("{}: a package needs a file name to name the folder it unpacks to", package.display())),
         )?;
+    // `CON.ppkx` would make a folder Windows keeps for a device.
+    if reserved_on_windows(&stem) {
+        return Err(DataError::Format(format!(
+            "{}: \"{stem}\" names a device on Windows, so it can't name the folder the package unpacks to; \
+             rename the file",
+            package.display()
+        )));
+    }
     let mut cut = stem.len().min(MAX_FOLDER_NAME);
     while !stem.is_char_boundary(cut) {
         cut -= 1;
