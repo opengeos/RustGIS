@@ -6880,8 +6880,11 @@ fn render_frame_attempt(
         let complete_source = source.is_some();
         // Whether its selection is drawn as a pass of its own ([`selection_apart`]): not once its
         // file has changed since it was opened, when the rows it holds may be of another version
-        // than the frame reads, so that each chunk highlights what it draws, as it reads it.
+        // than the frame reads, so that each chunk highlights what it draws, as it reads it. Nor in
+        // a layer drawn wholly transparent, whose chunks count the marks its selected lines leave
+        // out, the highlight drawing those lines alone.
         let apart = complete_source
+            && opacity > 0.0
             && !layer.selection.is_empty()
             && selection_apart(layer)
             && source.as_ref().is_some_and(|s| s.same_as_opened().is_ok_and(|same| same));
@@ -9888,9 +9891,6 @@ fn render_frame_attempt(
                 style_env: style_env.clone(),
                 clip,
                 upright: upright.contains(&layer.id),
-                cull: ctx.cull,
-                ppp: ctx.ppp,
-                map_per_px,
             };
             held_selection::draw(layer, &frame, |g, symbol, strokes, turn| {
                 ctx.highlight(&mut pm, g, symbol, strokes, turn);
