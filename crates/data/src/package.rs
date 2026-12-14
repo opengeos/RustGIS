@@ -39,9 +39,11 @@ use crate::{DataError, Result, dirs, memory, progress};
 /// [`Fingerprint`]). No entry of a package may have this name.
 pub const MARKER: &str = ".rustgis-package.json";
 
-/// The file a hidden unpacking folder holds while it is written, locked by the unpack writing it
-/// (and naming the computer and process, for a person looking), so that one left by a killed
-/// process can be told from one still in use. No entry of a package may have this name either.
+/// The file a hidden unpacking folder holds while it is written, locked by the unpack writing it,
+/// so that one left by a killed process can be told from one still in use. It names the computer
+/// (`host`) and the package's folder (`package`), which the cleanup reads, and the process (`pid`),
+/// which nothing reads: it is there for a person looking at a folder left behind. No entry of a
+/// package may have this name either.
 const STAMP: &str = ".rustgis-unpacking.json";
 
 /// How long a hidden unpacking folder must have gone unchanged before one nobody holds is removed:
