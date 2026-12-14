@@ -5547,7 +5547,7 @@ pub(crate) fn style_read_notices<'a>(
     let mut notices: Vec<_> = levels_unread_notice(layers.iter().copied(), styles.iter().copied()).into_iter().collect();
     for (dropped, code, message) in [
         (true, LossCode::DroppedOverLimit, "{n} line stroke(s) past the limit of {limit} in {names} dropped while reading"),
-        (false, LossCode::ChangedRepaired, "{n} line stroke numeric setting(s) in {names} brought into range while reading"),
+        (false, LossCode::ChangedRepaired, "{n} line stroke setting(s) in {names} brought into range while reading"),
     ] {
         let read = layers.iter().map(|l| (&l.name, l.stroke_reads.all)).chain(styles.iter().map(|s| (&s.name, s.stroke_repairs)));
         let (mut n, mut names) = (0usize, Vec::new());

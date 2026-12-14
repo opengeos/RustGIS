@@ -52,9 +52,9 @@ pub use globe::{Globe, Projection};
 pub use raster::{RasterClassRow, RasterDefaults, RasterLayer, RasterRenderer, RasterStyle, Resampling, RowsOf, Stretch};
 pub use shapes::Shapes;
 pub use symbology::{
-    ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher, LabelPlacement, Labeling,
-    LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements, Renderer, SquareSide, SquareTo,
-    Symbol,
+    ArrowHalf, ArrowHeads, ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher,
+    LabelPlacement, Labeling, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements,
+    Renderer, SquareSide, SquareTo, Symbol,
 };
 pub use tiles::{TileKind, TileLayer};
 
@@ -505,6 +505,12 @@ fn next_layer_instance() -> u64 {
 }
 
 impl Layer {
+    /// Clears transient read repairs after their retained layer has reported them.
+    pub fn clear_read_counts(&mut self) {
+        self.levels_unread = LevelsUnread::default();
+        self.stroke_reads = StrokeReads::default();
+    }
+
     /// Whether saving this layer serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
     /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
     pub fn needs_wkt(&self) -> bool {
@@ -1552,6 +1558,12 @@ impl Layer {
     /// Whether some feature may be drawn with stacked fills ([`Layer::fills`]).
     pub fn has_fills(&self) -> bool {
         !self.graphics && (!self.fill_layers.is_empty() || self.renderer.has_class_fills())
+    }
+
+    /// Whether a stroke of the layer's, or of one of its classes', draws an arrow
+    /// ([`symbology::LineStroke::arrow`]).
+    pub fn draws_arrows(&self) -> bool {
+        symbology::strokes_have_arrows(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_arrows)
     }
 
     /// Whether any marker the layer keeps is an image ([`Marker::Picture`]): its renderer's, its

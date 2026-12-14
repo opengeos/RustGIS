@@ -195,6 +195,7 @@ pub const CAPABILITIES: &[&str] = &[
     "unique-keep-order",
     CLASSES_OFF,
     FILL_LEVELS,
+    LINE_ARROWS,
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -256,6 +257,9 @@ pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
 /// A polygon layer's fills or outlines kept at levels of their own (`FillLayer::level`,
 /// `Layer::fill_outline_level`, #882 piece 16b): an older reader would save the project without them.
 pub(crate) const FILL_LEVELS: &str = "fill-levels";
+/// A line drawn with an arrow along it (`LineStroke::arrow`, #882 piece 9b): an older reader
+/// would draw the stroke as a plain line and save the project without the arrow.
+pub(crate) const LINE_ARROWS: &str = "line-arrows";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
@@ -1169,6 +1173,14 @@ pub struct StyleItem {
     pub stroke_repairs: rustgis_map::symbology::StrokeRepairs,
 }
 
+impl StyleItem {
+    /// Clears transient renderer repairs once an imported style has reported them.
+    pub(crate) fn clear_read_counts(&mut self) {
+        self.levels_unread = 0;
+        self.stroke_repairs = Default::default();
+    }
+}
+
 impl PartialEq for StyleItem {
     fn eq(&self, other: &Self) -> bool {
         let Self { name, geometry, renderer, labels, transparency, levels_unread: _, stroke_repairs: _ } = self;
@@ -1727,14 +1739,8 @@ impl Project {
             // Said once.
             let layers =
                 self.maps.iter_mut().chain(self.offline_areas.iter_mut().map(|a| &mut a.data)).flat_map(|map| map.layers.iter_mut());
-            layers.for_each(|l| {
-                l.levels_unread = rustgis_map::LevelsUnread::default();
-                l.stroke_reads = Default::default();
-            });
-            self.styles.iter_mut().for_each(|s| {
-                s.levels_unread = 0;
-                s.stroke_repairs = Default::default();
-            });
+            layers.for_each(rustgis_map::Layer::clear_read_counts);
+            self.styles.iter_mut().for_each(crate::project::StyleItem::clear_read_counts);
         }
         notices
     }

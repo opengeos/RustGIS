@@ -604,25 +604,16 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             for (code, text) in crate::style_read_notices(&m.layers, []) {
                 s.notify_loss(code, text);
             }
-            m.layers.iter_mut().for_each(|l| {
-                l.levels_unread = rustgis_map::LevelsUnread::default();
-                l.stroke_reads = Default::default();
-            });
+            m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
         Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach, defer_databases) {
             Ok((mut project, named)) => {
                 // Only its first maps are imported: the levels read elsewhere in it go unsaid.
-                project.styles.iter_mut().for_each(|s| {
-                    s.levels_unread = 0;
-                    s.stroke_repairs = Default::default();
-                });
+                project.styles.iter_mut().for_each(crate::project::StyleItem::clear_read_counts);
                 let left = project.maps.iter_mut().skip(MAX_IMPORTED_MAPS).chain(project.offline_areas.iter_mut().map(|a| &mut a.data));
-                left.flat_map(|m| m.layers.iter_mut()).for_each(|l| {
-                    l.levels_unread = rustgis_map::LevelsUnread::default();
-                    l.stroke_reads = Default::default();
-                });
+                left.flat_map(|m| m.layers.iter_mut()).for_each(rustgis_map::Layer::clear_read_counts);
                 let parts = [crate::project::ReadPart::Labels, crate::project::ReadPart::Diagrams, crate::project::ReadPart::Maps];
                 for notice in project.take_read_notices(&parts) {
                     s.say_read(notice);
@@ -773,10 +764,7 @@ fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize 
     for (code, text) in crate::style_read_notices([], s.project.styles.iter().filter(|t| added(t))) {
         s.notify_loss(code, text);
     }
-    s.project.styles.iter_mut().filter(|t| added(t)).for_each(|t| {
-        t.levels_unread = 0;
-        t.stroke_repairs = Default::default();
-    });
+    s.project.styles.iter_mut().filter(|t| added(t)).for_each(crate::project::StyleItem::clear_read_counts);
     names.len()
 }
 

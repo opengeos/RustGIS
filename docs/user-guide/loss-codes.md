@@ -217,7 +217,7 @@ RustGIS included only part of the data because it is past a size limit.
 
 **Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries.
 
-Opening a project or importing a map, layer or style also reports line strokes past the
+Opening a project or importing a map, layer, group or style also reports line strokes past the
 16 held in each stack, including class-specific stacks.
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
@@ -491,7 +491,7 @@ A value a file held that RustGIS can't use, such as a size out of range, a repea
 
 **Where you see it:** opening a project or importing a layout file whose elements, page, grid
 labels or map frames needed a repair; setting line strokes, or reading saved line strokes
-whose widths, offsets or marker settings needed to be brought into range.
+whose widths, offsets, dash patterns or marker settings needed to be brought into range.
 
 **What to do:** Check what the notice names, and correct it in the file or set it again.
 
