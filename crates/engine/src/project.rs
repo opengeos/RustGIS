@@ -2467,7 +2467,10 @@ impl Project {
     /// [`Project::load`], holding what the file names within `held`, as
     /// [`Project::from_json_within`].
     pub(crate) fn load_within(path: &Path, held: Option<Reach>, defer_point_clouds: bool) -> Result<(Project, Named), String> {
-        Self::load_with_reader(path, held, defer_point_clouds, read_file)
+        Self::load_with_reader(path, held, defer_point_clouds, |path, max| {
+            use std::io::Read;
+            read_file_and_handle(path, max, |reader, bytes, size| Counted::of(reader, size).read_to_end(bytes)).map(|(bytes, _, _)| bytes)
+        })
     }
 
     /// Opens as usual, hashing the bytes being read for desktop recovery when the file
@@ -2487,7 +2490,7 @@ impl Project {
                 // EOF check so reading an unchanged file doesn't grow the parser buffer.
                 let capacity = usize::try_from(size.saturating_add(1)).map_err(|_| io::ErrorKind::OutOfMemory)?;
                 bytes.try_reserve_exact(capacity).map_err(io::Error::other)?;
-                hash.track(reader).read_to_end(bytes)
+                hash.track(Counted::of(reader, size)).read_to_end(bytes)
             })?;
             if read_revision_matches(&file, &before, bytes.len() as u64) {
                 stamp = hash.stamp(&before);
@@ -2531,6 +2534,9 @@ impl Project {
             ));
         }
         let bytes = read(path, max)?;
+        // Parsing counts nothing it can measure: the progress shows it busy, and Cancel still
+        // stops it between a layer's rows (`rustgis_data::Features`).
+        rustgis_data::progress::begin(0);
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
         Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds, false)
@@ -2580,6 +2586,31 @@ pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 fn read_revision_matches(file: &std::fs::File, before: &std::fs::Metadata, size: u64) -> bool {
     use crate::observe::FileRevision;
     before.len() == size && FileRevision::of(before).is_some_and(|before| before.matches_handle(file))
+}
+
+/// A project file's reader that reads at most [`Counted::CHUNK`] bytes at a time, counting them
+/// for the progress and stopping once the run was cancelled ([`rustgis_data::progress`]): a
+/// project file can be a gigabyte, which the desktop reads on a thread of its own as it opens.
+struct Counted<R>(R);
+
+impl<R> Counted<R> {
+    const CHUNK: usize = 8 << 20;
+
+    /// Counts the reading of a file of `size` bytes.
+    fn of(reader: R, size: u64) -> Self {
+        rustgis_data::progress::begin(usize::try_from(size).unwrap_or(usize::MAX));
+        Self(reader)
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let end = buf.len().min(Self::CHUNK);
+        let n = self.0.read(buf.get_mut(..end).unwrap_or_default())?;
+        // Not `Interrupted`, which `read_to_end` would retry.
+        rustgis_data::progress::step(n).map_err(std::io::Error::other)?;
+        Ok(n)
+    }
 }
 
 fn read_file_and_handle(

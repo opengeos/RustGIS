@@ -4011,7 +4011,7 @@ impl RustGisApp {
             self.session.notify(text, true);
             return false;
         }
-        match self.run("project.open", serde_json::json!({"path": path})) {
+        match self.run_in_place("project.open", serde_json::json!({"path": path})) {
             Ok(_) => true,
             Err(e) => {
                 let text = i18n::fmt("The start-up project {path} didn't open: {error}", &[("path", path), ("error", &e)]);
@@ -4019,6 +4019,16 @@ impl RustGisApp {
                 false
             }
         }
+    }
+
+    /// Runs `id` here and now, its read included, as a script does: for what the desktop does as it
+    /// starts, before its window shows (the start-up project, the files named on its command line),
+    /// where what comes next needs it done, such as data added to the project just opened.
+    pub fn run_in_place(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let off_frame = std::mem::replace(&mut self.reads_off_frame, false);
+        let result = self.run(id, params);
+        self.reads_off_frame = off_frame;
+        result
     }
 
     /// Starts command recovery after the desktop shell has opened its startup project.
@@ -4528,6 +4538,11 @@ impl RustGisApp {
             // of the session on a thread of its own, with progress and Cancel (#2476).
             if id == "project.importQgis" {
                 return readjob::run(self, "project.importQgis", params);
+            }
+            // Opening a project reads and parses its file, up to a gigabyte, on a thread of its own,
+            // with progress and Cancel; the project is put in place as it lands.
+            if id == "project.open" {
+                return readjob::run(self, "project.open", params);
             }
             // Publishing hashes, reads and writes the whole file: on a thread of its own, with
             // progress and Cancel, as an export is.

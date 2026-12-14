@@ -130,6 +130,9 @@ struct Asked {
     /// Bounds automatic background retries when an image overview lands during shape fitting.
     #[cfg(not(target_arch = "wasm32"))]
     retried_overview: bool,
+    /// The open project's state when a project was asked to replace it (`project.open`): one
+    /// changed since, unsaved, isn't replaced by it ([`Gone::Edited`]).
+    replaces: Option<u64>,
 }
 
 /// What a caller does once the command lands (Model Designer shows its run).
@@ -374,7 +377,11 @@ fn run_presented(
         relay: None,
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
+        replaces: (command == "project.open").then(|| app.session.state()),
     };
+    if command == "project.open" {
+        supersede_opens(app);
+    }
     if busy(app) {
         app.reads.waiting.push_back(asked);
         return Ok(json!({"waiting": app.reads.waiting.len()}));
@@ -386,6 +393,25 @@ fn run_presented(
             not_run(app, asked.then.clone(), why.clone());
             Err(why)
         }
+    }
+}
+
+/// A project asked for while another is read (or waits to be) opens instead of it: the one under
+/// way is cancelled and those waiting are left, each said, so the last asked for opens.
+fn supersede_opens(app: &mut RustGisApp) {
+    if let Some(job) = app.reads.job.as_mut().filter(|job| job.asked.command == "project.open" && job.gone.is_none()) {
+        job.control.cancel();
+        job.gone = Some(Gone::Superseded);
+    }
+    let (opens, others): (VecDeque<Asked>, VecDeque<Asked>) =
+        std::mem::take(&mut app.reads.waiting).into_iter().partition(|asked| asked.command == "project.open");
+    app.reads.waiting = others;
+    let mut left = Vec::new();
+    for asked in &opens {
+        leave(app, &mut left, asked, Gone::Superseded);
+    }
+    for (what, why) in left {
+        app.session.notify(crate::i18n::fmt("{what} was left: {why}", &[("what", &what), ("why", &why.to_string())]), false);
     }
 }
 
@@ -418,6 +444,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         relay: Some(relay),
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
+        replaces: None,
     };
     if busy(app) {
         app.reads.waiting.push_back(asked);
@@ -432,6 +459,10 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
 }
 
 fn not_run_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
+    // A project's read that started set aside the open project's database logins: they come back.
+    if asked.command == "project.open" && asked.ahead.is_none() {
+        rustgis_engine::cmd::project::open_not_landed(&mut app.session);
+    }
     service_result(app, asked, Err(why.clone()));
     if matches!(asked.command, "layer.reloadData" | "map.reloadTiles") {
         crate::diskwatch::not_read(app, asked.command, &asked.params);
@@ -531,6 +562,10 @@ pub(crate) fn busy(app: &RustGisApp) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Gone {
     Project,
+    /// Another project was asked for while this one was read: the later one opens.
+    Superseded,
+    /// The project it would replace was changed, unsaved, while it was read.
+    Edited,
     Map,
     Layer,
     Archive,
@@ -543,6 +578,8 @@ impl std::fmt::Display for Gone {
         f.write_str(match self {
             // Filled into a notice's template: in logical order (`tl_raw!`).
             Gone::Project => tl_raw!("another project was opened"),
+            Gone::Superseded => tl_raw!("another project was asked for"),
+            Gone::Edited => tl_raw!("the open project was changed while it was read; open it again to save those changes first"),
             Gone::Map => tl_raw!("the map it was asked for isn't open"),
             Gone::Layer => tl_raw!("its layer was removed"),
             Gone::Archive => tl_raw!("its tile archive changed or was removed"),
@@ -558,8 +595,12 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if app.session.opened != asked.opened {
         return Err(Gone::Project);
     }
-    // A project's import makes a map of its own: it needs none of the maps open to stay active.
-    if asked.command != "project.importQgis" && app.session.map().instance_id() != asked.map {
+    if asked.replaces.is_some_and(|state| state != app.session.state() && app.session.dirty()) {
+        return Err(Gone::Edited);
+    }
+    // A project's import makes a map of its own, and an open replaces them all: neither needs the
+    // map open when it was asked to stay active.
+    if !matches!(asked.command, "project.importQgis" | "project.open") && app.session.map().instance_id() != asked.map {
         return Err(Gone::Map);
     }
     if let Some((i, original)) = &asked.archive
@@ -791,6 +832,11 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
     }
     let before = app.session.sources.changes();
     let r = app.run_read(asked.command, p, read, asked.frame_map);
+    // An open refused as it lands (or failed) gives the open project's logins back, as one that
+    // never ran does ([`not_run_asked`]).
+    if asked.command == "project.open" && r.is_err() {
+        rustgis_engine::cmd::project::open_not_landed(&mut app.session);
+    }
     service_result(app, &asked, r.as_ref().map(|_| ()).map_err(Clone::clone));
     if r.is_ok() {
         crate::connectiontree::name_recent(app, before, asked.origin.as_deref());
@@ -907,7 +953,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
         }
     }
     // Those left, one notice for each reason, with a count, naming the first.
-    for why in [Gone::Project, Gone::Map, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data] {
+    for why in [Gone::Project, Gone::Superseded, Gone::Edited, Gone::Map, Gone::Layer, Gone::Archive, Gone::Source, Gone::Data] {
         let of: Vec<&String> = left.iter().filter(|(_, w)| *w == why).map(|(what, _)| what).collect();
         let reason = why.to_string();
         match of.as_slice() {
@@ -2526,6 +2572,79 @@ mod tests {
         assert_eq!(said(&app), 1, "said once, when it lands");
         app.run("edit.undo", Value::Null).unwrap();
         assert_eq!(app.session.project.maps.len(), maps);
+    }
+
+    /// A project file named `name`, with one layer of that name, saved in `dir`.
+    fn saved_project(dir: &std::path::Path, name: &str) -> Value {
+        let mut s = rustgis_engine::Session::new(rustgis_engine::Project::new(name));
+        s.map_mut().layers.clear();
+        let place = json!({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {"name": "A"}, "geometry": {"type": "Point", "coordinates": [8.5, 47.4]}}]});
+        s.run("layer.addDataText", &json!({"fileName": format!("{name}.geojson"), "text": place.to_string()})).unwrap();
+        let path = dir.join(format!("{name}.rgis"));
+        s.project.save(&path).unwrap();
+        json!({"path": path.display().to_string()})
+    }
+
+    /// Opening a project reads and parses its file on a thread of its own: the project open until
+    /// then stays, and the one read is put in place as it lands, with its file and notices,
+    /// whichever map is shown by then.
+    #[test]
+    fn a_project_is_opened_on_a_thread_before_it_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let mut app = RustGisApp::with_sample();
+        let first = app.session.map().name.clone();
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        app.reads_off_frame = true;
+        let opened = app.session.opened;
+        assert_eq!(app.run("project.open", params).unwrap()["started"], "Open Project");
+        assert_eq!(app.session.opened, opened, "replaced only once it has been read");
+        // Another map shown while it reads changes nothing it replaces.
+        app.run("map.activate", json!({"name": first})).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.project.name, "Towns");
+        assert!(app.session.map().layer_by_name("Towns").is_some());
+        assert_eq!(app.session.path.as_deref(), Some(dir.path().join("Towns.rgis").as_path()));
+        assert!(app.session.notices.iter().any(|n| n.text == "Opened Towns"), "{:?}", app.session.notices);
+        assert!(!app.session.dirty());
+    }
+
+    /// A project changed while another is read to replace it isn't replaced: what was changed
+    /// would be lost without the question to save it. The open is left, and says why.
+    #[test]
+    fn a_project_changed_while_another_is_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("project.open", params).unwrap();
+        app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
+        assert!(app.session.notices.iter().any(|n| n.text.contains("was changed while it was read")), "{:?}", app.session.notices);
+    }
+
+    /// A second project asked for while the first is read opens instead of it, and the first says
+    /// it was left; Cancel leaves the open project as it was.
+    #[test]
+    fn the_last_project_asked_for_opens_and_cancel_keeps_the_open_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = saved_project(dir.path(), "First");
+        let second = saved_project(dir.path(), "Second");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("project.open", first.clone()).unwrap();
+        app.run("project.open", second).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.project.name, "Second");
+        assert!(app.session.notices.iter().any(|n| n.text.contains("another project was asked for")), "{:?}", app.session.notices);
+        let opened = app.session.opened;
+        app.run("project.open", first).unwrap();
+        app.reads.cancel_for_tests();
+        landed(&mut app, 60);
+        assert_eq!((app.session.project.name.as_str(), app.session.opened), ("Second", opened));
+        assert!(app.session.notices.iter().any(|n| n.text.contains("was cancelled")), "{:?}", app.session.notices);
     }
 
     /// A project written for the import tests below, with one GeoJSON layer.
