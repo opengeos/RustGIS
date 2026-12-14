@@ -931,16 +931,26 @@ fn a_text_file_is_a_table_when_it_reads_as_one() {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, text: &str| fs::write(dir.path().join("p30").join(name), text).unwrap();
     fs::create_dir_all(dir.path().join("p30")).unwrap();
-    write("stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n");
-    write("tabbed.txt", "id\tname\n1\tA\n");
-    write("readme.txt", "This package was made for the survey.\nSee the project for details, notes, etc.\n");
-    write("one.txt", "just one line, with a comma\n");
+    write("stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n3,C,12,22\n4,D,13,23\n5,E,14,24\n");
+    write("tabbed.txt", "id\tname\n1\tA\n2\tB\n");
     // Commas in quotes aren't columns: a header of two and rows of two.
-    write("quoted.txt", "name,note\n\"A\",\"one, two\"\n");
-    // Nor a sentence quoting one: one column.
+    write("quoted.txt", "name,note\n\"A\",\"one, two\"\n\"B\",\"three\"\n");
+    // A header longer than 4096 bytes.
+    let wide: Vec<String> = (0..600).map(|i| format!("column{i}")).collect();
+    let row = vec!["1"; 600].join(",");
+    write("wide.txt", &format!("{}\n{row}\n{row}\n", wide.join(",")));
+    // Two lines of prose agreeing by chance, a line alone, and a ragged table: not tables, but
+    // with separators, so counted as left out.
+    write("readme.txt", "Surveyed in 2019, by Ana, Luis and Pedro.\nChecked, approved, filed.\n");
+    write("one.txt", "just one line, with a comma\n");
+    write("ragged.txt", "a,b,c\n1,2,3\n4,5\n");
+    // Notes without a separator outside quotes: passed over.
     write("said.txt", "He said \"a, b\"\nand left\n");
-    let names: Vec<PathBuf> = contents(dir.path()).items;
-    assert_eq!(names, [PathBuf::from("p30/quoted.txt"), PathBuf::from("p30/stations.txt"), PathBuf::from("p30/tabbed.txt")]);
+    write("notes.txt", "Made for the survey.\nSee the project.\n");
+    let found = contents(dir.path());
+    let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(names, ["p30/quoted.txt", "p30/stations.txt", "p30/tabbed.txt", "p30/wide.txt"]);
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 3)]);
 }
 
 #[test]

@@ -1426,10 +1426,14 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
     {
         return Judged::Passed;
     }
-    // A text file is a table when it looks like one; otherwise it is notes (a README).
+    // A text file is a table when it looks like one; notes (a README) without separators are passed
+    // over, and one with them that isn't clearly a table is counted.
     if ext == "txt" {
         return match looks_tabular(path) {
-            Ok(tabular) => data(tabular),
+            Ok(Some(true)) => Judged::Data,
+            // Separators that don't make a table this can tell: said, as it may be one.
+            Ok(Some(false)) => Judged::Unrecognised,
+            Ok(None) => Judged::Passed,
             Err(_) => Judged::Unreadable,
         };
     }
@@ -1453,14 +1457,23 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
     if read { Judged::Data } else { Judged::Unrecognised }
 }
 
-/// Whether the text file at `path` begins like a delimited table: its first two lines split into
-/// the same number (two or more) of columns by a comma, tab, semicolon or bar.
-fn looks_tabular(path: &Path) -> std::io::Result<bool> {
+/// The most of a text file [`looks_tabular`] reads.
+const TABULAR_HEAD: u64 = 64 << 10;
+
+/// Whether the text file at `path` begins like a delimited table: its first lines (three to five,
+/// not empty, within [`TABULAR_HEAD`]) each split into the same number (two or more) of columns by
+/// a comma, tab, semicolon or bar, counted outside quotes. `Some(false)` when it has one of them
+/// but doesn't (perhaps a table this can't tell, said as left out), `None` when it has none (notes).
+fn looks_tabular(path: &Path) -> std::io::Result<Option<bool>> {
     let mut head = Vec::new();
-    File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head))?;
+    File::open(path).and_then(|f| f.take(TABULAR_HEAD).read_to_end(&mut head))?;
     let text = String::from_utf8_lossy(&head);
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let (Some(first), Some(second)) = (lines.next(), lines.next()) else { return Ok(false) };
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A line the read cut isn't whole.
+    if head.len() as u64 == TABULAR_HEAD {
+        lines.pop();
+    }
+    let lines: Vec<&str> = lines.into_iter().filter(|l| !l.trim().is_empty()).take(5).collect();
     // Each separator counted outside quotes (`1,"A,B",10`), as the delimited-text reader splits.
     let count = |line: &str, d: char| {
         let mut quoted = false;
@@ -1473,10 +1486,17 @@ fn looks_tabular(path: &Path) -> std::io::Result<bool> {
             })
             .count()
     };
-    Ok([',', '\t', ';', '|'].iter().any(|&d| {
-        let n = count(first, d);
-        n >= 1 && count(second, d) == n
-    }))
+    let separators = [',', '\t', ';', '|'];
+    if !lines.iter().any(|line| separators.iter().any(|&d| count(line, d) > 0)) {
+        return Ok(None);
+    }
+    // A header and two rows at least: two lines of prose can agree by chance.
+    let table = lines.len() >= 3
+        && separators.iter().any(|&d| {
+            let n = lines.first().map_or(0, |first| count(first, d));
+            n >= 1 && lines.iter().all(|line| count(line, d) == n)
+        });
+    Ok(Some(table))
 }
 
 /// Whether `path` names a file geodatabase's folder (`….gdb`).
