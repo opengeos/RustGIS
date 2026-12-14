@@ -7150,18 +7150,34 @@ mod tests {
         h.get_by_label("Terrain options").click();
         h.run();
         assert!(h.query_by_label("Wall Color").is_some());
-        // The picker has no label to find: a press inside it, under the "Wall Color" row, picks a colour.
-        let at = h.get_by_label("Wall Color").rect().left_bottom() + egui::vec2(40.0, 110.0);
-        let before = h.state().session.map().view.terrain.clone().unwrap().block.unwrap().walls.hex();
-        h.hover_at(at);
-        h.run();
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        // The picker has no label or hex field to find (egui draws only its swatch and sliders), so press down
+        // the column under the "Wall Color" row until one press picks a colour: none does if the picker is not
+        // drawn there, whatever the rows' spacing.
+        let walls =
+            |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().view.terrain.clone().unwrap().block.unwrap().walls.hex();
+        let before = walls(&h);
+        let row = h.get_by_label("Wall Color").rect();
+        let mut picked = false;
+        for dy in (4..300).step_by(8) {
+            let at = row.left_bottom() + egui::vec2(40.0, dy as f32);
+            h.hover_at(at);
             h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+                h.run();
+            }
+            h.run();
+            if walls(&h) != before {
+                picked = true;
+                break;
+            }
         }
-        h.run();
-        let after = h.state().session.map().view.terrain.clone().unwrap().block.unwrap().walls.hex();
-        assert_ne!(before, after, "a press in the picker sends the walls' colour");
+        assert!(picked, "a press in the picker sends the walls' colour");
         assert!(h.query_by_label("Wall Color").is_some(), "and the menu stays open");
     }
 
