@@ -115,7 +115,9 @@ own name (`p30/chile.gdb/roads`); `"layer"` takes those names, and `info.fileLay
 What isn't data is left out and said once, with its
 [loss code](loss-codes.md): the package's project, maps and layers (`.aprx`, `.mapx`, `.lyrx`,
 `dropped.package-document`), which RustGIS doesn't read yet, so the layers are added with
-RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). Data the package holds outside those folders, or in folders nested too deep or that can't be
+RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). A QGIS style
+(`.qml`) beside a dataset inside a package isn't applied either, as it is when the dataset is
+added by itself. Data the package holds outside those folders, or in folders nested too deep or that can't be
 read, is counted and said too (`dropped.package-data`). The browser has no folder to unpack to,
 and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
 to a format the browser reads (such as a GeoPackage) and add that.

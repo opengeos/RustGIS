@@ -151,6 +151,62 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
     Ok(Opened { unpacked, contents, members })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The memory [`within_memory`] plans for on this thread, instead of the computer's.
+    static PLANNED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The memory a package's datasets may take, all read ahead before the first lands: what RustGIS
+/// plans for a job now ([`rustgis_data::memory::share`]), `None` when it isn't known.
+fn planned() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(planned) = PLANNED.with(std::cell::Cell::get) {
+        return Some(planned);
+    }
+    use rustgis_data::memory;
+    memory::share(memory::physical(), memory::held(), memory::available())
+}
+
+/// The bytes the dataset at `path` takes on disk: a folder's files (a geodatabase's), or the file
+/// with those of its name beside it (a Shapefile's `.dbf`).
+fn disk_bytes(path: &Path) -> u64 {
+    let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+    let in_folder = |folder: &Path, keep: &dyn Fn(&Path) -> bool| {
+        std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| keep(p)).map(|p| len(&p)).sum()
+    };
+    if path.is_dir() {
+        return in_folder(path, &|_| true);
+    }
+    let stem = path.file_stem().map(|s| s.to_ascii_lowercase());
+    match path.parent() {
+        Some(folder) => in_folder(folder, &|p: &Path| p.file_stem().map(|s| s.to_ascii_lowercase()) == stem),
+        None => len(path),
+    }
+}
+
+/// `opened`, or a refusal when its datasets, read ahead together before any lands, would take
+/// more than the memory planned for ([`planned`]): their size on disk, which a layer's features
+/// take at least once read. One dataset is read by itself, as Add Data reads any file.
+fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
+    if opened.members.len() < 2 {
+        return Ok(opened);
+    }
+    let bytes: u64 = opened.members.iter().filter_map(|m| ps(&m.params, "path")).map(|p| disk_bytes(Path::new(p))).sum();
+    match planned() {
+        Some(room) if bytes > room => {
+            let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            Err(format!(
+                "{shown}: its {} datasets take {} on disk, more than the {} of memory RustGIS plans for reading them together; add them one at a time by name with \"layer\" (Add Data's layer picker lists them)",
+                opened.members.len(),
+                crate::grids::size_text(bytes),
+                crate::grids::size_text(room)
+            ))
+        }
+        _ => Ok(opened),
+    }
+}
+
 /// Add Data's read of a package, made on its read thread: the package unpacked (or its folder
 /// found), and each dataset's own read made after it, as Add Data makes it for that file. The
 /// command takes it ([`add`]); the unpack's progress and Cancel are the read's.
@@ -159,8 +215,10 @@ pub(crate) fn ahead(s: &Session, p: &Value, preview: bool) -> Option<super::read
     let packages = folder(s, &path).ok()?;
     let p = p.clone();
     Some(super::reads::ahead(NAME, key(&p), move || {
-        let opened = open(&path, &packages, &p).map(|mut opened| {
+        let opened = open(&path, &packages, &p).and_then(|opened| within_memory(&path, opened)).and_then(|mut opened| {
             for member in &mut opened.members {
+                // Cancel looked at between datasets too, which a reader may not.
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 // A dataset's read that fails gives its failure to the command, as Add Data's own.
                 member.ready = super::layer::add_data_ahead(&member.params, preview).and_then(|work| work.run_here().ok());
                 // A geodatabase's feature classes and tables too, which Add Data reads as it adds
@@ -171,7 +229,7 @@ pub(crate) fn ahead(s: &Session, p: &Value, preview: bool) -> Option<super::read
                     member.geodatabase = Some(rustgis_data::filegdb::read_dir(Path::new(gdb), layer));
                 }
             }
-            opened
+            Ok(opened)
         });
         PackageRead { opened }
     }))
@@ -193,7 +251,11 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     let mut failed = Vec::new();
     for Member { item, params, ready, geodatabase } in members {
         let add = |s: &mut Session| match (geodatabase, ps(&params, "path")) {
-            (Some(read), Some(gdb)) => super::layer::add_geodatabase_with(s, &params, gdb, Some(read)),
+            (Some(read), Some(gdb)) => {
+                // As Add Data checks the geodatabase it reads itself.
+                super::layer::add_data_checks(s, &params, gdb)?;
+                super::layer::add_geodatabase_with(s, &params, gdb, Some(read))
+            }
             _ => super::layer::add_data_file(s, &params),
         };
         match super::reads::placing(s, ready, add) {
@@ -408,6 +470,44 @@ mod tests {
             "{:?}",
             s.notices_since(mark)
         );
+    }
+
+    #[test]
+    fn a_package_s_geodatabase_read_ahead_is_checked_as_add_data_checks_one() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-fields-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = package(&dir);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let p = json!({"path": path.display().to_string(), "layer": "p30/data.gdb", "fields": ["x"]});
+        let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+        let error = super::super::reads::placing(&mut s, Some(ready), |s| add(s, &p)).unwrap_err();
+        assert!(error.contains(super::super::layer::ONLY_PARQUET_TABLES), "{error}");
+        assert!(s.map().layers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_package_too_large_to_read_together_is_refused_with_a_way_out() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-memory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = package(&dir);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let p = json!({"path": path.display().to_string()});
+        PLANNED.with(|planned| planned.set(Some(16)));
+        let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+        let read = ready.value.downcast_ref::<PackageRead>().unwrap();
+        let error = read.opened.as_ref().err().unwrap();
+        assert!(error.contains("its 2 datasets take") && error.contains("add them one at a time by name with \"layer\""), "{error}");
+        // One of them, by name, is read.
+        let one = json!({"path": path.display().to_string(), "layer": "p30/towns.geojson"});
+        let ready = ahead(&s, &one, true).unwrap().run_here().unwrap();
+        assert!(ready.value.downcast_ref::<PackageRead>().unwrap().opened.is_ok());
+        PLANNED.with(|planned| planned.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1213,7 +1213,8 @@ pub fn contents(folder: &Path) -> Contents {
     let mut versions: Vec<(u64, String)> = Vec::new();
     let mut tops: Vec<PathBuf> = Vec::new();
     let mut left: Counts = Counts::new();
-    for (name, kind) in listing(folder, &mut left) {
+    let top = listing(folder, &mut left);
+    for (name, kind) in top.iter().map(|(name, kind)| (name.clone(), *kind)) {
         if kind != Kind::Folder || name.starts_with('.') {
             continue;
         }
@@ -1238,11 +1239,19 @@ pub fn contents(folder: &Path) -> Contents {
                 if !outside.is_empty() {
                     *left.entry(LeftOut::Outside).or_default() += outside.len();
                 }
-                // What couldn't be read there may hold data too.
-                if let Some(n) = ignored.get(&LeftOut::Unreadable) {
-                    *left.entry(LeftOut::Unreadable).or_default() += n;
+                // What is nested too deep there, or couldn't be read, may hold data too.
+                for kind in [LeftOut::TooDeep, LeftOut::Unreadable] {
+                    if let Some(n) = ignored.get(&kind) {
+                        *left.entry(kind).or_default() += n;
+                    }
                 }
             }
+        }
+        // Datasets beside the folders, at the package's top, are counted too.
+        let mut outside = Vec::new();
+        walk_files(folder, Path::new(""), &top, &mut outside, &mut Counts::new());
+        if !outside.is_empty() {
+            *left.entry(LeftOut::Outside).or_default() += outside.len();
         }
         walk(folder, Path::new(&newest), 0, &mut found.items, &mut left);
         found.version = Some(newest);
@@ -1251,7 +1260,6 @@ pub fn contents(folder: &Path) -> Contents {
             walk(folder, top, 0, &mut found.items, &mut left);
         }
         // Files at the top too.
-        let top = listing(folder, &mut Counts::new());
         walk_files(folder, Path::new(""), &top, &mut found.items, &mut left);
     }
     found.items.sort();
@@ -1385,9 +1393,21 @@ fn looks_tabular(path: &Path) -> bool {
     let text = String::from_utf8_lossy(&head);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let (Some(first), Some(second)) = (lines.next(), lines.next()) else { return false };
-    [',', '\t', ';', '|'].iter().any(|d| {
-        let n = first.matches(*d).count();
-        n >= 1 && second.matches(*d).count() == n
+    // Each separator counted outside quotes (`1,"A,B",10`), as the delimited-text reader splits.
+    let count = |line: &str, d: char| {
+        let mut quoted = false;
+        line.chars()
+            .filter(|&c| {
+                if c == '"' {
+                    quoted = !quoted;
+                }
+                c == d && !quoted
+            })
+            .count()
+    };
+    [',', '\t', ';', '|'].iter().any(|&d| {
+        let n = count(first, d);
+        n >= 1 && count(second, d) == n
     })
 }
 

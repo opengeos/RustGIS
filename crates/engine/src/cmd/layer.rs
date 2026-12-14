@@ -2750,6 +2750,21 @@ pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::Read
 /// Opens a file through its format's reader. A Shapefile CRS override is applied before any
 /// conversion in both whole-file and streamed paths; the source file is never rewritten.
 /// DBF picks with geometry follow the full Shapefile import path.
+/// What Add Data checks of `p` for the file at `path` before reading it: its `encoding`, which
+/// only a dBASE table takes (said when it is ignored), its `fields`, which only a Parquet file
+/// takes, and its `columns`; gives the encoding. A package's dataset read ahead is checked by it too.
+pub(crate) fn add_data_checks<'a>(s: &mut Session, p: &'a Value, path: &str) -> Result<Option<std::borrow::Cow<'a, str>>, String> {
+    let encoding = dbf_encoding(p)?;
+    if !takes_dbf_encoding(path) {
+        dbf_encoding_ignored(s, encoding.as_deref());
+    }
+    if fields_given(p).is_some() && !is_parquet_name(path) {
+        return Err(format!("{path}: {ONLY_PARQUET_TABLES}"));
+    }
+    columns_heard(p, path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(encoding)
+}
+
 pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
     // An Esri package: unpacked and its datasets added (#4159); the browser has no folder to
@@ -2761,14 +2776,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)) {
         return Err(format!("{path}: {refused}"));
     }
-    let encoding = dbf_encoding(p)?;
-    if !takes_dbf_encoding(path) {
-        dbf_encoding_ignored(s, encoding.as_deref());
-    }
-    if fields_given(p).is_some() && !is_parquet_name(path) {
-        return Err(format!("{path}: {ONLY_PARQUET_TABLES}"));
-    }
-    columns_heard(p, path).map_err(|e| format!("{path}: {e}"))?;
+    let encoding = add_data_checks(s, p, path)?;
     #[cfg(not(target_arch = "wasm32"))]
     if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")) {
         if let Some(read) = super::reads::take::<WholeRead>(s, &dbf_shapefile_key(path)) {

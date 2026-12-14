@@ -897,12 +897,22 @@ fn versions_are_told_apart_by_number_and_a_package_without_them_is_looked_throug
 #[test]
 fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
     let deep = format!("p30/{}x.geojson", "d/".repeat(MAX_CONTENT_DEPTH + 1));
-    let dir = folder_of(&["p30/a.geojson", "p20/old.geojson", "extras/b.geojson", "extras/more/c.shp", "empty/readme.txt", &deep]);
+    let deep_outside = format!("extras/{}y.geojson", "d/".repeat(MAX_CONTENT_DEPTH + 1));
+    let dir = folder_of(&[
+        "p30/a.geojson",
+        "p20/old.geojson",
+        "extras/b.geojson",
+        "extras/more/c.shp",
+        "empty/readme.txt",
+        "parcels.gpkg",
+        &deep,
+        &deep_outside,
+    ]);
     let found = contents(dir.path());
     assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
-    // Two datasets in `extras` (an empty folder and the older version aren't counted), and one
-    // folder past the depth.
-    assert_eq!(found.left_out, [(LeftOut::Outside, 2), (LeftOut::TooDeep, 1)]);
+    // Two datasets in `extras` and one beside the folders (an empty folder and the older version
+    // aren't counted), and a folder past the depth in p30 and in `extras`.
+    assert_eq!(found.left_out, [(LeftOut::Outside, 3), (LeftOut::TooDeep, 2)]);
     // Without them, nothing.
     let dir = folder_of(&["p30/a.geojson", "p20/old.geojson"]);
     assert!(contents(dir.path()).left_out.is_empty());
@@ -917,8 +927,12 @@ fn a_text_file_is_a_table_when_it_reads_as_one() {
     write("tabbed.txt", "id\tname\n1\tA\n");
     write("readme.txt", "This package was made for the survey.\nSee the project for details, notes, etc.\n");
     write("one.txt", "just one line, with a comma\n");
+    // Commas in quotes aren't columns: a header of two and rows of two.
+    write("quoted.txt", "name,note\n\"A\",\"one, two\"\n");
+    // Nor a sentence quoting one: one column.
+    write("said.txt", "He said \"a, b\"\nand left\n");
     let names: Vec<PathBuf> = contents(dir.path()).items;
-    assert_eq!(names, [PathBuf::from("p30/stations.txt"), PathBuf::from("p30/tabbed.txt")]);
+    assert_eq!(names, [PathBuf::from("p30/quoted.txt"), PathBuf::from("p30/stations.txt"), PathBuf::from("p30/tabbed.txt")]);
 }
 
 #[test]
