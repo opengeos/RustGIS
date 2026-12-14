@@ -3524,17 +3524,15 @@ impl RustGisApp {
             let text = std::str::from_utf8(bytes).map_err(|_| "not a RustGIS layout".to_string())?;
             return self.run("layout.import", json!({"text": text}));
         }
-        // A layout picture needs the layout still open.
-        if self.session.active_layout.is_none() {
-            self.ui.pending_layout_picture = false;
-            self.ui.pending_layout_picture_for = None;
-        }
         if self.ui.pending_layout_picture && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
             use base64::Engine;
-            self.ui.pending_layout_picture = false;
-            self.ui.pending_layout_picture_for = None;
+            let Some(li) = self.take_layout_picture_target() else { return Ok(Value::Null) };
             let image = base64::engine::general_purpose::STANDARD.encode(bytes);
-            return self.run("layout.addElement", json!({"kind": "picture", "image": image}));
+            let v = self.run("layout.addElement", json!({"layout": li, "kind": "picture", "image": image}))?;
+            if self.session.active_layout == Some(li) {
+                self.layout.selected = v["element"].as_u64().map(|v| v as u32);
+            }
+            return Ok(Value::Null);
         }
         if self.ui.pending_picture.is_some() && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
             use base64::Engine;
@@ -3693,6 +3691,18 @@ impl RustGisApp {
         self.path_picked(purpose, &path.display().to_string(), ctx)
     }
 
+    /// The layout a pending picture was asked for, if that layout is still in the same project;
+    /// otherwise the request is rejected with a notice.
+    fn take_layout_picture_target(&mut self) -> Option<usize> {
+        self.ui.pending_layout_picture = false;
+        let (opened, layout) = self.ui.pending_layout_picture_for.take()?;
+        if opened != self.session.opened || !self.session.project.layouts.iter().any(|candidate| candidate.instance_id() == layout) {
+            self.session.notify(tl!("The layout the picture was for is no longer open: choose the picture again.").to_string(), false);
+            return None;
+        }
+        self.session.project.layouts.iter().position(|candidate| candidate.instance_id() == layout)
+    }
+
     /// Opens one path returned by the desktop's asynchronous picker for `purpose`.
     #[cfg(not(target_arch = "wasm32"))]
     fn path_picked(&mut self, purpose: &str, path: &str, ctx: &egui::Context) -> Result<Value, String> {
@@ -3743,20 +3753,11 @@ impl RustGisApp {
                     return self.add_picture(json!({"path": path}));
                 }
                 if self.ui.pending_layout_picture {
-                    self.ui.pending_layout_picture = false;
-                    let Some((opened, layout)) = self.ui.pending_layout_picture_for.take() else { return Ok(Value::Null) };
-                    if opened != self.session.opened {
-                        self.session
-                            .notify(tl!("The layout the picture was for is no longer open: choose the picture again.").to_string(), false);
-                        return Ok(Value::Null);
-                    }
-                    let Some(li) = self.session.project.layouts.iter().position(|l| l.instance_id() == layout) else {
-                        self.session
-                            .notify(tl!("The layout the picture was for is no longer open: choose the picture again.").to_string(), false);
-                        return Ok(Value::Null);
-                    };
+                    let Some(li) = self.take_layout_picture_target() else { return Ok(Value::Null) };
                     let v = self.run("layout.addElement", json!({"layout": li, "kind": "picture", "path": path}))?;
-                    self.layout.selected = v["element"].as_u64().map(|v| v as u32);
+                    if self.session.active_layout == Some(li) {
+                        self.layout.selected = v["element"].as_u64().map(|v| v as u32);
+                    }
                     return Ok(Value::Null);
                 }
                 if let Some(cmd) = self.ui.pending_open.take() {
@@ -6994,6 +6995,7 @@ impl RustGisApp {
             "ui.presentationPicture" => {
                 if let Some(open) = &self.services.open_async {
                     self.ui.pending_layout_picture = false;
+                    self.ui.pending_layout_picture_for = None;
                     self.ui.pending_picture = None;
                     self.ui.pending_open = Some("presentation.imagePage");
                     if let Some(snapshot) = &self.services.open_options {
@@ -7125,6 +7127,9 @@ impl RustGisApp {
             "ui.importThumbnail" => {
                 let cmd = if p.get("map").and_then(Value::as_bool) == Some(true) { "map.thumbnail" } else { "project.thumbnail" };
                 if let Some(open) = &self.services.open_async {
+                    self.ui.pending_layout_picture = false;
+                    self.ui.pending_layout_picture_for = None;
+                    self.ui.pending_picture = None;
                     self.ui.pending_open = Some(cmd);
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
@@ -7501,6 +7506,7 @@ impl RustGisApp {
                 }
                 if let Some(open) = &self.services.open_async {
                     self.ui.pending_layout_picture = false;
+                    self.ui.pending_layout_picture_for = None;
                     self.ui.pending_open = None;
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
@@ -14968,6 +14974,34 @@ mod desktop_path_picker_tests {
         assert_eq!(app.ui.pending_open, Some("style.add"));
         second.restore_for("item", &mut app.ui);
         assert_eq!(app.ui.pending_open, Some("ramp.add"));
+    }
+
+    #[test]
+    fn a_thumbnail_picker_clears_other_picture_requests() {
+        let (mut app, _inbox, asked) = app_with_path_picker();
+        app.ui.pending_layout_picture = true;
+        app.ui.pending_layout_picture_for = Some((app.session.opened, 7));
+        app.ui.pending_picture = Some(Vec::new());
+        app.run("ui.importThumbnail", json!({"map": true})).unwrap();
+        assert_eq!(asked.lock().unwrap().last().map(String::as_str), Some("picture"));
+        assert!(!app.ui.pending_layout_picture);
+        assert!(app.ui.pending_layout_picture_for.is_none());
+        assert!(app.ui.pending_picture.is_none());
+        assert_eq!(app.ui.pending_open, Some("map.thumbnail"));
+    }
+
+    #[test]
+    fn a_byte_picture_for_a_layout_that_left_is_rejected() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.pending_layout_picture = true;
+        app.ui.pending_layout_picture_for = Some((app.session.opened, 999_999));
+        app.open_bytes_with("missing.png", b"not a picture", None).unwrap();
+        assert!(app.ui.pending_layout_picture_for.is_none());
+        assert!(
+            app.session.notices.iter().any(|notice| notice.text.contains("layout the picture was for is no longer open")),
+            "{:?}",
+            app.session.notices
+        );
     }
 
     #[test]

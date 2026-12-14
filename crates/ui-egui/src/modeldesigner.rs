@@ -574,6 +574,10 @@ pub(crate) fn import(app: &mut RustGisApp) {
 
 /// Imports the model file at `path`, asking first if the canvas has changes made meanwhile.
 pub(crate) fn import_path(app: &mut RustGisApp, path: &str) {
+    // A hidden canvas would draw its discard prompt nowhere; bring it forward first.
+    if app.mb.open && app.mb.dirty() && !app.mb.graph.nodes.is_empty() {
+        show_view(app);
+    }
     request(app, Pending::Import(path.to_string()));
 }
 
@@ -619,7 +623,8 @@ fn proceed(app: &mut RustGisApp, p: Pending) {
 }
 
 fn request(app: &mut RustGisApp, p: Pending) {
-    if app.mb.dirty() && !app.mb.graph.nodes.is_empty() {
+    // A confirmation is drawn inside the designer: a closed canvas gets no prompt to show.
+    if app.mb.open && app.mb.dirty() && !app.mb.graph.nodes.is_empty() {
         app.mb.confirm = Some(p);
     } else {
         proceed(app, p);
@@ -1999,9 +2004,26 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         app.run("ui.modelDesigner", Value::Null).unwrap();
         app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.active = false;
         assert!(app.mb.dirty() && !app.mb.graph.nodes.is_empty());
+        assert!(!app.mb.shown());
         import_path(&mut app, "/does/not/matter.model.json");
+        assert!(app.mb.shown(), "the canvas comes forward so its discard prompt is visible");
         assert!(matches!(app.mb.confirm, Some(Pending::Import(_))), "{:?}", app.mb.confirm);
+    }
+
+    #[test]
+    fn importing_into_a_closed_dirty_canvas_does_not_leave_a_hidden_prompt() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.open = false;
+        app.mb.active = false;
+        app.mb.saved_as = Some("Saved".into());
+        app.mb.name = "Renamed".into();
+        assert!(app.mb.dirty());
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert!(app.mb.confirm.is_none(), "{:?}", app.mb.confirm);
     }
 
     /// A model built on the canvas runs: its tools in flow order, the intermediate result
