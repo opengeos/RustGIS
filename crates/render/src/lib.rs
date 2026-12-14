@@ -2909,6 +2909,8 @@ fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
     expressions.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
     for class in layer.labels.in_order().filter(|_| layer.labels.enabled) {
         names.extend([Some(class.field.as_str()), class.guide.as_ref().and_then(|guide| guide.field.as_deref())]);
+        // The fields a callout's line starts at (#4558).
+        names.extend(class.callout_from.iter().flatten().map(|name| Some(name.as_str())));
         expressions.extend([
             class.where_.as_deref(),
             class.by.text.as_deref(),

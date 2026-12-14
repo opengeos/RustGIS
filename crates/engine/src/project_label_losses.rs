@@ -611,9 +611,6 @@ fn count<'a>(
             "{name}: {squares} perpendicular label line setting(s) dropped (labelled as auto) or adjusted while opening {what}"
         ));
     }
-    if callout_lines > 0 {
-        messages.push(format!("{name}: {callout_lines} callout line setting(s) that didn't read dropped while opening {what}"));
-    }
     if guides > 0 {
         messages.push(format!("{name}: {guides} label guide setting(s) that didn't read dropped while opening {what}"));
     }
@@ -634,6 +631,18 @@ fn count<'a>(
                         ("max", rustgis_data::query::MAX_LEN.to_string().into()),
                         ("what", NoticeText::term(what)),
                     ],
+                ),
+            ),
+        ));
+    }
+    if callout_lines > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::DroppedCalloutLine,
+                NoticeText::format(
+                    "{name}: {n} callout line setting(s) that didn't read dropped while opening {what}",
+                    [("name", name.clone().into()), ("n", callout_lines.to_string().into()), ("what", NoticeText::term(what))],
                 ),
             ),
         ));

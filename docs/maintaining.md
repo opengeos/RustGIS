@@ -274,7 +274,7 @@ layer, a saved style or a saved `labels.placement` step: an older reader would p
 the usual overrun and save the layer again without the setting, or run the step without it.
 
 A label class starting its callout lines at fields (`callout_from`, set by Convert To Annotation for
-the labels a callout moved) requires `label-callout-from`, in a layer or a saved style: an older
+the labels the map draws a line from) requires `label-callout-from`, in a layer or a saved style: an older
 reader would start every line at the annotation's own point, drawing none, and save the layer again
 without the setting.
 

@@ -327,6 +327,7 @@ struct Built {
     repeated: usize,
     not_placed: usize,
     kept_callouts: usize,
+    lost_callouts: usize,
     astray: usize,
     unplaced: usize,
     unplaced_features: usize,
@@ -1711,13 +1712,13 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         || sites.iter().any(|((_, i), site)| site.angle.is_some() && along_only.get(*i) == Some(&false));
     // A label drawn smaller to fit keeps that size in SIZE too.
     let size_field = by_size || sites.values().any(|site| site.size.is_some());
-    // A label a callout moved (its class has callouts, it isn't moved by hand, and the map draws
-    // a line from it back to its feature) keeps that point in FROM_X and FROM_Y, for its line (#4558).
+    // A label the map draws a line from back to its feature (its class has callouts: one a callout
+    // moved, or one moved by hand) keeps that point in FROM_X and FROM_Y, for its line (#4558).
     let class_list: Vec<&rustgis_map::LabelClass> = l.labels.in_order().collect();
-    let by_callout = |fid: u64, i: usize| class_list.get(i).is_some_and(|c| c.visible && c.callout.is_some() && c.moved_to(fid).is_none());
-    let callout_fields = sites.iter().any(|((fid, i), site)| site.callout && by_callout(*fid, *i));
+    let by_callout = |i: usize| class_list.get(i).is_some_and(|c| c.visible && c.callout.is_some());
+    let callout_fields = sites.iter().any(|((_, i), site)| site.callout && by_callout(*i));
     // Labels a callout moved that keep their feature's point.
-    let mut kept_callouts = 0usize;
+    let (mut kept_callouts, mut lost_callouts) = (0usize, 0usize);
     // Texts cut to their most characters, said once.
     let mut cut = 0usize;
     // Labels along lines made upright points on them (not those moved by hand), and of them those
@@ -1872,11 +1873,12 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
                 attrs.push(number(angle));
             }
             if callout_fields {
-                // The feature's own point, in longitude and latitude, for a label a callout moved.
-                let moved_by_callout = by_callout(ft.id(), i) && !along_line;
+                // The feature's own point, in longitude and latitude, for a label the map draws a line from.
+                let moved_by_callout = by_callout(i) && !along_line;
                 let drawn = site.filter(|site| moved_by_callout && site.callout);
                 let from = drawn.and_then(|site| site.from);
                 kept_callouts += usize::from(from.is_some());
+                lost_callouts += usize::from(drawn.is_some() && from.is_none());
                 let [x, y] = from.map_or([Attr::Null, Attr::Null], |c| [Attr::Float(c.x), Attr::Float(c.y)]);
                 attrs.extend([x, y]);
             }
@@ -1962,6 +1964,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         repeated,
         not_placed,
         kept_callouts,
+        lost_callouts,
         astray: astray.get(),
         unplaced: unplaced.get(),
         unplaced_features,
@@ -1988,6 +1991,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         repeated,
         not_placed,
         kept_callouts,
+        lost_callouts,
         astray,
         unplaced,
         unplaced_features,
@@ -2062,8 +2066,14 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
     });
     let callouts_kept_note = (kept_callouts > 0).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) a callout moved keep their feature's point for a line back to it (none is drawn where the text covers the point)",
+            "{name}: {n} label(s) with a line to their feature keep its point for that line (none is drawn where the text covers the point)",
             [("name", ds.name.clone().into()), ("n", kept_callouts.to_string().into())],
+        )
+    });
+    let callouts_lost_note = (lost_callouts > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} callout line(s) couldn't be kept (the feature's point has no longitude and latitude), so those labels have no line",
+            [("name", ds.name.clone().into()), ("n", lost_callouts.to_string().into())],
         )
     });
     if let Some(held) = held {
@@ -2102,6 +2112,9 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
     }
     if let Some(note) = not_placed_note {
         s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
+    }
+    if let Some(note) = callouts_lost_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = callouts_kept_note {
         s.notify_text(note, false);

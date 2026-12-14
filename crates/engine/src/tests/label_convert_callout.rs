@@ -45,7 +45,7 @@ fn a_label_a_callout_moved_converts_with_its_line_back_to_its_feature() {
         .notices_since(mark)
         .iter()
         .map(|n| n.text.clone())
-        .find(|t| t.contains("a callout moved keep"))
+        .find(|t| t.contains("with a line to their feature keep"))
         .expect("the callouts kept are said");
     let n: usize = said.split(": ").nth(1).and_then(|t| t.split(' ').next()).and_then(|n| n.parse().ok()).expect("a count");
     let ds = &s.map().layer_by_name("Cities Annotation").unwrap().dataset;
@@ -75,16 +75,25 @@ fn without_callouts_the_annotation_has_no_line_fields() {
 }
 
 #[test]
-fn a_label_moved_by_hand_gets_no_line() {
+fn a_label_moved_by_hand_keeps_its_line_too() {
     let mut s = crowded();
     let id = s.map().layer_by_name("Cities").unwrap().id;
-    // Every label moved by hand: a callout moves none of them.
-    let ids: Vec<u64> = s.map().layer(id).unwrap().dataset.features.rows().map(|f| f.id()).collect();
-    for (n, fid) in ids.into_iter().enumerate() {
-        s.map_mut().layer_mut(id).unwrap().labels.default.move_label(fid, Some([10.0 + n as f64 * 0.01, 20.0]));
+    // Every label moved by hand, a little way from its city.
+    let rows: Vec<(u64, [f64; 2])> = {
+        let l = s.map().layer(id).unwrap();
+        l.dataset.features.rows().filter_map(|f| f.geometry().and_then(|g| g.label_point()).map(|c| (f.id(), [c.x, c.y]))).collect()
+    };
+    for (fid, p) in rows {
+        s.map_mut().layer_mut(id).unwrap().labels.default.move_label(fid, Some([p[0] + 1.5, p[1] + 1.5]));
     }
+    let before = lines(&s, "Cities");
+    assert!(!before.is_empty(), "the map draws lines for labels moved by hand");
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
-    assert!(s.map().layer_by_name("Cities Annotation").unwrap().dataset.field_index("FROM_X").is_none());
+    let after = lines(&s, "Cities Annotation");
+    for (text, [fx, fy, ..]) in &before {
+        let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
+        assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
+    }
 }
 
 #[test]
@@ -144,6 +153,8 @@ fn a_damaged_line_setting_is_said_on_opening_and_a_clean_one_is_not() {
     damaged["maps"][0]["layers"][1]["labels"]["callout_from"] = json!(7);
     let notes = said(&damaged);
     assert!(notes.len() == 1 && notes[0].contains("2 callout line setting(s)"), "{notes:?}");
+    let s = Session::new(Project::from_json(&damaged.to_string()).unwrap());
+    assert!(s.notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)), "a coded loss, for --strict");
 }
 
 /// FROM_X and FROM_Y by text, from converting the crowded world (after setting `by`, if any).
