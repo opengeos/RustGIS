@@ -355,7 +355,8 @@ fn describe(st: &State, row: &Row) -> (String, &'static str, String, Option<Stri
             ),
             Some(Hit::Layer { name, .. }) => (tl!("Layers").to_string(), "contents", crate::i18n::shaped(name), None),
             Some(Hit::Tile { name, overlay, .. }) => {
-                (tl!("Layers").to_string(), "basemap", if *overlay { format!("{} · {}", name, tl!("overlay")) } else { name.clone() }, None)
+                let name = crate::i18n::shaped(name);
+                (tl!("Layers").to_string(), "basemap", if *overlay { format!("{name} · {}", tl!("overlay")) } else { name }, None)
             }
             Some(Hit::Bookmark { name }) => (tl!("Bookmarks").to_string(), "bookmark", name.clone(), None),
             Some(Hit::Feature { layer, layer_name, field, value, name, .. }) => {

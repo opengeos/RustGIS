@@ -386,13 +386,14 @@ const CAPTION_WIDTH: f32 = 0.4;
 /// without one) while it's empty. What it sends is saved as any Format box's is (#3348).
 fn label_box(app: &mut RustGisApp, ui: &mut Ui, key: &DraftKey, current: &str, hint: &str, name: &str) -> Option<String> {
     let mut buf = draft(app, key, current);
+    let hint = crate::i18n::shaped(hint);
     // No limit of its own: a text too long is refused and stays here, never cut.
-    let edit = egui::TextEdit::singleline(&mut buf).id_salt("label").hint_text(hint).desired_width(f32::INFINITY);
+    let edit = egui::TextEdit::singleline(&mut buf).id_salt("label").hint_text(&hint).desired_width(f32::INFINITY);
     let r = ui.add(edit);
     // Named for its layer and class, so the boxes tell apart to a screen reader.
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
     // The hint is gone once the box holds a text.
-    let r = r.on_hover_text(hint);
+    let r = r.on_hover_text(&hint);
     if r.lost_focus() {
         return send(app, key, current, buf);
     }

@@ -336,7 +336,7 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let rules = app.session.map().editing.topology.clone();
     for (i, r) in rules.iter().enumerate() {
         ui.horizontal(|ui| {
-            ui.label(format!("{} · {}", tl!(r.label()), r.layer()));
+            ui.label(crate::i18n::shaped(&format!("{} · {}", tl_raw!(r.label()), r.layer())));
             if ui.small_button("×").clicked() {
                 run(app, "topology.rules", json!({"remove": i}));
             }
@@ -372,11 +372,11 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let rows: Vec<String> = e.rows.iter().map(|r| r.to_string()).collect();
                 let text = format!(
                     "{} · {} {}",
-                    tl!(&e.rule),
+                    tl_raw!(&e.rule),
                     e.layer,
                     if rows.is_empty() { String::new() } else { format!("#{}", rows.join(", #")) }
                 );
-                if ui.link(text).on_hover_text(tl!("Zoom to the error")).clicked() {
+                if ui.link(crate::i18n::shaped(&text)).on_hover_text(tl!("Zoom to the error")).clicked() {
                     // An issue at a place that can't be given in longitude/latitude has none
                     // (NaN): its features are selected, with no zoom.
                     if e.lon.is_finite() && e.lat.is_finite() {
@@ -596,7 +596,11 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     for r in &rels {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("{}: {}.{} → {}.{}", r.name, r.origin, r.origin_key, r.destination, r.destination_key)).small(),
+                egui::RichText::new(crate::i18n::shaped(&format!(
+                    "{}: {}.{} → {}.{}",
+                    r.name, r.origin, r.origin_key, r.destination, r.destination_key
+                )))
+                .small(),
             );
             if ui.small_button(tl!("Select Related")).clicked() {
                 run(app, "data.related", json!({"name": r.name}));

@@ -208,7 +208,7 @@ fn help_layout(width: f32, list: f32) -> (egui::Layout, f32) {
 
 /// One row of a list: `item`, highlighted when `selected`, after its `icon`.
 fn item_row(ui: &mut Ui, item: &str, selected: bool, icon: Option<&str>) -> egui::Response {
-    let label = |ui: &mut Ui| ui.selectable_label(selected, egui::RichText::new(item).monospace());
+    let label = |ui: &mut Ui| ui.selectable_label(selected, egui::RichText::new(crate::i18n::shaped(item)).monospace());
     if let Some(icon) = icon {
         let t = crate::theme::Tokens::get(ui.ctx());
         ui.horizontal(|ui| {

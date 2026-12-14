@@ -1497,7 +1497,7 @@ fn service_group_row(
     ui.push_id(("service_group", group.id), |ui| {
         // Laid out as a layer row: the arrow, the box, the icon and the name (two lines at most)
         // in the same places.
-        let name = row_name(ui, group.name.clone(), semibold(12.5), ui.available_width() - NAME_X - 8.0);
+        let name = row_name(ui, crate::i18n::shaped(&group.name), semibold(12.5), ui.available_width() - NAME_X - 8.0);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), name.row_h), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &group.name));
         if resp.hovered() {
@@ -1521,7 +1521,7 @@ fn service_group_row(
         } else if arrow.clicked() || resp.double_clicked() {
             let _ = app.run("service.group", json!({"group":group.id,"expanded":!group.expanded}));
         }
-        let resp = if elided { resp.on_hover_text(&group.name) } else { resp };
+        let resp = if elided { resp.on_hover_text(crate::i18n::shaped(&group.name)) } else { resp };
         resp.context_menu(|ui| {
             if ui.add_enabled(app.ui.service_import.is_none(), egui::Button::new(tl!("Refresh"))).clicked() {
                 let _ = app.run("ui.refreshService", json!({"group":group.id}));
@@ -1567,7 +1567,7 @@ fn layer_group_row(
     let q = filter_query(&app.ui.layer_filter);
     let filtering = !q.is_empty();
     ui.push_id(("layer_group", group.id), |ui| {
-        let name = row_name(ui, group.name.clone(), semibold(12.5), ui.available_width() - NAME_X - 8.0);
+        let name = row_name(ui, crate::i18n::shaped(&group.name), semibold(12.5), ui.available_width() - NAME_X - 8.0);
         let sense = crate::widgets::reorder_sense(ui, reorder);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), name.row_h), sense);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &group.name));
@@ -1597,7 +1597,7 @@ fn layer_group_row(
         } else if arrow.clicked() || resp.double_clicked() {
             let _ = app.run("group.expand", json!({"group": group.id}));
         }
-        let resp = if elided { resp.on_hover_text(&group.name) } else { resp };
+        let resp = if elided { resp.on_hover_text(crate::i18n::shaped(&group.name)) } else { resp };
         resp.context_menu(|ui| {
             if ui.button(if group.visible { tl!("Hide Group") } else { tl!("Show Group") }).clicked() {
                 let _ = app.run("group.set", json!({"group": group.id, "visible": !group.visible}));
@@ -1888,7 +1888,8 @@ fn visibility_box(ui: &Ui, cb: Rect, visible: bool, t: &Tokens) {
 /// shows or hides it; right-click zooms to it (known bounds, an archive or GeoTIFF), sets its
 /// opacity, moves it up or down (not with `reorder` off: the list is filtered), or removes it.
 fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reorder: bool, tile: &TileLayer, t: &Tokens) -> Rect {
-    let mut shown = if tile.overlay { format!("{} · {}", tile.name, tl!("overlay")) } else { tile.name.clone() };
+    let name = crate::i18n::shaped(&tile.name);
+    let mut shown = if tile.overlay { format!("{name} · {}", tl!("overlay")) } else { name };
     let disk = disk_note(app, None, Some(i));
     if let Some((note, _, _)) = disk.as_ref().filter(|(note, _, _)| !note.is_empty()) {
         shown = format!("{shown}  {note}");
