@@ -3654,7 +3654,10 @@ impl RustGisApp {
                 self.picked_paths_cancelled(&purpose);
                 continue;
             }
-            if saveprompt::waiting(self) {
+            // A model's discard question keeps unrelated paths with it, as the save prompt does;
+            // another picked model waits for its own confirmation instead.
+            let model_import = purpose == "item" && self.ui.pending_open == Some("model.import");
+            if saveprompt::waiting(self) || (self.mb.asking() && !model_import) {
                 self.picked_paths_cancelled(&purpose);
                 held += 1;
                 continue;
@@ -14974,6 +14977,20 @@ mod desktop_path_picker_tests {
         assert_eq!(app.ui.pending_open, Some("style.add"));
         second.restore_for("item", &mut app.ui);
         assert_eq!(app.ui.pending_open, Some("ramp.add"));
+    }
+
+    #[test]
+    fn a_project_path_waits_while_a_model_import_asks() {
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.graph.nodes.push(Default::default());
+        modeldesigner::import_path(&mut app, "/first.model.json");
+        assert!(app.mb.asking());
+        let before = app.session.project.name.clone();
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec!["/missing.rgis".into()]));
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.session.project.name, before, "the project path waits for the model question");
+        assert!(app.session.notices.iter().any(|notice| notice.text.contains("Another file wasn't opened")), "{:?}", app.session.notices);
     }
 
     #[test]

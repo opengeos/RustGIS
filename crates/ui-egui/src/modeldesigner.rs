@@ -1973,6 +1973,19 @@ fn confirm(app: &mut RustGisApp, ctx: &egui::Context) {
 /// Drops the canvas of a project no longer open (its model would be saved into this one).
 fn forget_old_project(app: &mut RustGisApp) {
     if app.mb.project != app.session.project_starts {
+        let dropped_imports = app.mb.queued_imports.len() + usize::from(matches!(app.mb.confirm, Some(Pending::Import(_))));
+        if dropped_imports == 1 {
+            app.session
+                .notify(tl!("A model file picked before another project opened wasn't imported: import it again.").to_string(), false);
+        } else if dropped_imports > 1 {
+            app.session.notify(
+                crate::i18n::fmt(
+                    "{n} model files picked before another project opened weren't imported: import them again.",
+                    &[("n", &dropped_imports.to_string())],
+                ),
+                false,
+            );
+        }
         // The runs still to land stay, so each one's landing is still matched with its own.
         app.mb = ModelDesigner {
             project: app.session.project_starts,
@@ -2031,6 +2044,21 @@ mod tests {
         import_path(&mut app, "/does/not/matter.model.json");
         assert_eq!(app.mb.project, opened, "the canvas follows the project the picker landed in");
         assert!(app.mb.graph.nodes.is_empty(), "the old project's graph is gone");
+    }
+
+    #[test]
+    fn a_project_change_reports_model_imports_it_drops() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        import_path(&mut app, "/first.model.json");
+        import_path(&mut app, "/second.model.json");
+        let mark = app.session.notice_mark();
+        app.run("project.new", Value::Null).unwrap();
+        follow_view(&mut app);
+        let notices = app.session.notices_since(mark);
+        assert!(notices.iter().any(|notice| notice.text.contains("model files picked before another project opened")), "{notices:?}");
+        assert!(app.mb.queued_imports.is_empty() && app.mb.confirm.is_none());
     }
 
     #[test]
