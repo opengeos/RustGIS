@@ -24,9 +24,10 @@ pub(crate) struct Mover {
 
 /// What a mover keeps off besides the others moved: the caller's labels already placed, its
 /// obstacles and the points other than the mover's own. Given a mover (by its place in the list),
-/// a box of it and the room it keeps off points, it adds the boxes that box meets to the list, and
-/// says how many boxes it looked at to find them.
-pub(crate) type Fixed<'a> = dyn Fn(usize, &[f32; 4], f32, &mut Vec<[f32; 4]>) -> u64 + 'a;
+/// a box of it, the room it keeps off points and the most boxes it may look at, it adds the boxes
+/// that box meets to the list, and says how many boxes it looked at to find them (more than the
+/// most when it stopped short, the boxes it adds then not all there are).
+pub(crate) type Fixed<'a> = dyn Fn(usize, &[f32; 4], f32, u64, &mut Vec<[f32; 4]>) -> u64 + 'a;
 
 /// How much of a step's velocity carries over to the next.
 const DECAY: f32 = 0.7;
@@ -163,7 +164,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         .map(|i| {
             let Some(most) = movers[i].repel.max_overlaps else { return false };
             hits.clear();
-            fixed(i, &padded[i], movers[i].repel.point_padding, &mut hits);
+            fixed(i, &padded[i], movers[i].repel.point_padding, u64::MAX, &mut hits);
             let others = (0..n).filter(|&j| j != i && overlaps(&padded[i], &padded[j])).count();
             others + hits.len() > most as usize
         })
@@ -239,8 +240,8 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
                 f[1] += p[1] * share;
             };
             hits.clear();
-            let looked = fixed(i, &b, m.repel.point_padding, &mut hits);
-            pairs_left = pairs_left.saturating_sub(looked.max(hits.len() as u64));
+            let looked = fixed(i, &b, m.repel.point_padding, pairs_left, &mut hits);
+            pairs_left = pairs_left.saturating_sub(looked);
             for o in &hits {
                 over = true;
                 add(push(&b, o, m.repel.direction, true), 1.0);
@@ -280,7 +281,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         }
         if crowded > 0 && !settling && ((still && step > 0) || step - fewest_at >= STALL) {
             settle_from = step + 1;
-        } else if crowded > 0 && settling && still {
+        } else if crowded > 0 && settling && still && step > 0 {
             break;
         }
         for &i in &active {
@@ -319,7 +320,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
             let slack = m.repel.box_padding / 2.0 - TOLERANCE;
             let b = moved(&grown(&m.text, slack), at[i]);
             hits.clear();
-            fixed(i, &b, (m.repel.point_padding - TOLERANCE).max(0.0), &mut hits);
+            fixed(i, &b, (m.repel.point_padding - TOLERANCE).max(0.0), u64::MAX, &mut hits);
             let text = moved(&m.text, at[i]);
             let own = m.own.is_some_and(|own| overlaps(&grown(&text, -TOLERANCE), &own));
             let out_of_view = !overlaps(&text, &[0.0, 0.0, w, h]);
@@ -340,7 +341,7 @@ mod tests {
         Mover { text, weight: 5, own: None, repel: LabelRepel::default() }
     }
 
-    fn none(_: usize, _: &[f32; 4], _: f32, _: &mut Vec<[f32; 4]>) -> u64 {
+    fn none(_: usize, _: &[f32; 4], _: f32, _: u64, _: &mut Vec<[f32; 4]>) -> u64 {
         0
     }
 
@@ -389,7 +390,7 @@ mod tests {
     #[test]
     fn a_fixed_box_pushes_and_never_moves() {
         let wall = [0.0, 0.0, 400.0, 100.0];
-        let fixed = move |_: usize, b: &[f32; 4], _: f32, out: &mut Vec<[f32; 4]>| {
+        let fixed = move |_: usize, b: &[f32; 4], _: f32, _: u64, out: &mut Vec<[f32; 4]>| {
             if overlaps(b, &wall) {
                 out.push(wall);
             }
@@ -409,7 +410,7 @@ mod tests {
     #[test]
     fn a_label_moves_no_more_steps_than_its_class_takes() {
         let wall = [0.0, 0.0, 400.0, 100.0];
-        let fixed = move |_: usize, b: &[f32; 4], _: f32, out: &mut Vec<[f32; 4]>| {
+        let fixed = move |_: usize, b: &[f32; 4], _: f32, _: u64, out: &mut Vec<[f32; 4]>| {
             if overlaps(b, &wall) {
                 out.push(wall);
             }
@@ -418,6 +419,32 @@ mod tests {
         let one = LabelRepel { max_iterations: 1, ..LabelRepel::default() };
         assert_eq!(repel(&[Mover { repel: one, ..mover([100.0, 88.0, 160.0, 100.0]) }], &fixed, 400.0, 300.0), [None]);
         assert!(repel(&[mover([100.0, 88.0, 160.0, 100.0])], &fixed, 400.0, 300.0)[0].is_some());
+    }
+
+    /// A class of few steps, all of them without the pull, still moves its labels apart: the
+    /// first step isn't taken for one where they have stopped.
+    #[test]
+    fn a_class_of_few_steps_still_moves_its_labels() {
+        let few = LabelRepel { max_iterations: 60, ..LabelRepel::default() };
+        let movers =
+            [Mover { repel: few, ..mover([100.0, 100.0, 160.0, 112.0]) }, Mover { repel: few, ..mover([110.0, 104.0, 170.0, 116.0]) }];
+        let out = repel(&movers, &none, 400.0, 300.0);
+        let [Some(a), Some(b)] = out[..] else { panic!("{out:?}") };
+        assert!(!overlaps(&moved(&movers[0].text, a), &moved(&movers[1].text, b)));
+    }
+
+    /// The boxes the steps look at count against their bound: told it may look at no more than
+    /// what's left, a look past it stops the steps before they move anything.
+    #[test]
+    fn looking_past_the_bound_stops_the_steps() {
+        let most_given = std::cell::Cell::new(u64::MAX);
+        let fixed = |_: usize, _: &[f32; 4], _: f32, most: u64, _: &mut Vec<[f32; 4]>| {
+            most_given.set(most_given.get().min(most));
+            most.saturating_add(1)
+        };
+        let movers = [mover([100.0, 100.0, 160.0, 112.0]), mover([110.0, 104.0, 170.0, 116.0])];
+        assert_eq!(repel(&movers, &fixed, 400.0, 300.0), [Some([0.0, 0.0]), None]);
+        assert!(most_given.get() < MOST_PAIRS, "{}", most_given.get());
     }
 
     /// A label that ends with none of it in the view is left out, for its caller to keep where

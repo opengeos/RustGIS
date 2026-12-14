@@ -11970,26 +11970,28 @@ impl Repelled {
         }
         // (Room to gather each look's boxes in, kept from one look to the next.)
         let found = std::cell::RefCell::new(Vec::new());
-        // (Each look says how many boxes it went through, for the steps' bound on their work.)
-        let fixed = |i: usize, b: &[f32; 4], pad: f32, hits: &mut Vec<[f32; 4]>| {
+        // (Each look stops once past `most` of the grids' entries, and says how many it went
+        // through, for the steps' bound on their work.)
+        let fixed = |i: usize, b: &[f32; 4], pad: f32, most: u64, hits: &mut Vec<[f32; 4]>| {
             let Some(s) = part.get(i) else { return 0 };
             let found = &mut *found.borrow_mut();
-            let mut looked = 0;
-            found.clear();
-            labels.each_hit(b, found, |_, o| hits.push(*o));
-            looked += found.len();
-            found.clear();
-            obstacles.each_hit(b, s.weight, (s.key.0, s.key.1), s.marks_point.then_some(s.feature), found, |o| hits.push(o));
-            looked += found.len();
-            found.clear();
+            let mut looked = labels.each_hit(b, found, most, |_, o| hits.push(*o));
+            if looked > most {
+                return looked;
+            }
+            let owner = (s.key.0, s.key.1);
+            looked += obstacles.each_hit(b, s.weight, owner, s.marks_point.then_some(s.feature), found, most - looked, |o| hits.push(o));
+            if looked > most {
+                return looked;
+            }
             // A point's box grown by the room kept off it, its own aside.
-            points.each_hit(&repel::grown(b, pad), found, |_, o| {
-                let centre = [(o[0] + o[2]) / 2.0, (o[1] + o[3]) / 2.0];
-                if !s.marks_point || (centre[0] - s.feature[0]).hypot(centre[1] - s.feature[1]) >= SAME_PLACE {
-                    hits.push(repel::grown(o, pad));
-                }
-            });
-            (looked + found.len()) as u64
+            looked
+                + points.each_hit(&repel::grown(b, pad), found, most - looked, |_, o| {
+                    let centre = [(o[0] + o[2]) / 2.0, (o[1] + o[3]) / 2.0];
+                    if !s.marks_point || (centre[0] - s.feature[0]).hypot(centre[1] - s.feature[1]) >= SAME_PLACE {
+                        hits.push(repel::grown(o, pad));
+                    }
+                })
         };
         let mut moved = repel::repel(&movers, &fixed, w, h);
         // None the placement showed is left out: one the steps leave out goes back where it was
@@ -12257,20 +12259,26 @@ impl LabelGrid {
     }
 
     /// Each box placed that a box overlaps, once, by its place in the order they came; `found`
-    /// is room to gather them in, kept by the caller from one call to the next.
-    fn each_hit(&self, b: &[f32; 4], found: &mut Vec<u32>, mut f: impl FnMut(usize, &[f32; 4])) {
+    /// is room to gather them in, kept by the caller from one call to the next. Says how many
+    /// entries of the cells it went through, and stops at the first cell that takes it past
+    /// `most` (then saying more than `most` and telling none).
+    fn each_hit(&self, b: &[f32; 4], found: &mut Vec<u32>, most: u64, mut f: impl FnMut(usize, &[f32; 4])) -> u64 {
         if self.boxes.is_empty() {
-            return;
+            return 0;
         }
-        let Some((xs, ys)) = self.span(b) else { return };
+        let Some((xs, ys)) = self.span(b) else { return 0 };
         found.clear();
         for y in ys {
             for x in xs.clone() {
                 if let Some(c) = self.cells.get(y * self.cols + x) {
                     found.extend(c.iter().copied());
+                    if found.len() as u64 > most {
+                        return found.len() as u64;
+                    }
                 }
             }
         }
+        let looked = found.len() as u64;
         found.sort_unstable();
         found.dedup();
         for &i in found.iter() {
@@ -12283,6 +12291,7 @@ impl LabelGrid {
                 f(i as usize, o);
             }
         }
+        looked
     }
 
     /// Whether a box overlaps one placed that `counts`, by its place in the order they came.
@@ -12821,7 +12830,9 @@ impl Obstacles {
     }
 
     /// The box of each point in `b` a label of `weight` of the feature `owner` keeps off, as
-    /// [`Obstacles::hits`] tells them (`found` as [`LabelGrid::each_hit`] takes it).
+    /// [`Obstacles::hits`] tells them (`found`, `most` and what it says as
+    /// [`LabelGrid::each_hit`] has them).
+    #[expect(clippy::too_many_arguments, reason = "the label it is for, besides the box, the room to gather in and the bound on the look")]
     fn each_hit(
         &self,
         b: &[f32; 4],
@@ -12829,16 +12840,17 @@ impl Obstacles {
         owner: (u32, u64),
         marked: Option<[f32; 2]>,
         found: &mut Vec<u32>,
+        most: u64,
         mut f: impl FnMut([f32; 4]),
-    ) {
-        let Some(grid) = self.grid.as_ref().filter(|_| weight <= self.heaviest) else { return };
-        grid.each_hit(b, found, |i, o| {
+    ) -> u64 {
+        let Some(grid) = self.grid.as_ref().filter(|_| weight <= self.heaviest) else { return 0 };
+        grid.each_hit(b, found, most, |i, o| {
             if self.who.get(i).is_some_and(|&(who, w, [x, y])| {
                 w >= weight && who != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= SAME_PLACE)
             }) {
                 f(*o);
             }
-        });
+        })
     }
 
     /// Whether a label of `weight` of the feature `owner`, marking the point at `marked` if its
@@ -15427,6 +15439,20 @@ mod tests {
         let s = r.starts.first().expect("a label that repels");
         let own = s.own.expect("its marker");
         assert!(own[2] <= s.text[0] && own[1] >= s.text[3], "{own:?} off {:?}", s.text);
+    }
+    /// A look at the grid stops at the first cell that takes it past its bound, saying so and
+    /// telling none; within it, it says how many entries it went through.
+    #[test]
+    fn a_grid_look_stops_past_its_bound() {
+        let mut grid = LabelGrid::new(400.0, 300.0);
+        for _ in 0..5 {
+            grid.insert([10.0, 10.0, 20.0, 20.0]);
+        }
+        let (mut found, mut told) = (Vec::new(), 0);
+        assert!(grid.each_hit(&[12.0, 12.0, 14.0, 14.0], &mut found, 1, |_, _| told += 1) > 1);
+        assert_eq!(told, 0);
+        assert_eq!(grid.each_hit(&[12.0, 12.0, 14.0, 14.0], &mut found, 100, |_, _| told += 1), 5);
+        assert_eq!(told, 5);
     }
 
     /// A label the placement showed by its icon alone, its text crowded out, stays when the steps

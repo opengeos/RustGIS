@@ -792,7 +792,7 @@ duplicates removed weren't moved apart; another counts the crowded labels past t
 drawing. Those labels are placed as without `repel`: each takes the first free place its class
 offers, or is left out.
 
-**What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where more than 300 are crowded, zoom in or split the names across classes or layers.
+**What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where more than 300 are crowded, zoom in, or filter the layer so that fewer of them are drawn.
 
 ## Assumed
 
