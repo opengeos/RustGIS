@@ -944,8 +944,10 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
             assert!(&contents(&s.project) == expected, "{what}: retry after commit changed completion");
             assert!(&comparable(files()) == complete_files, "{what}: retry after commit left incomplete files");
         }
-        // A project replaced (an open) starts its own history: the one it replaced is gone.
-        if crate::cmd::spec(command).is_some_and(|spec| spec.effects.contains(crate::policy::Effect::Replaces)) {
+        // An open starts the history of the project it opens: the fixture's steps are gone, once it
+        // ran or was retried after Cancel (which kept them, checked above). Undo can't take an open
+        // back, so it isn't tried.
+        if command == "project.open" {
             assert_eq!(s.undo_depth(), 0, "{what}: the replaced project's history was kept");
             restore(dir, &before_files);
             fresh_bases();
