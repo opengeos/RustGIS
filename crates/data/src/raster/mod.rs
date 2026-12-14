@@ -2974,8 +2974,16 @@ pub fn read_shared_page_with_crs(
     let mut r = read_shared_page(file_name, bytes, page, place)?;
     // The parts of a large upload take no system: one that names its own says the one given is set
     // aside, as a whole read does (one that names none is refused, saying what opens it).
+    // A system assumed for it (WGS 84 for degrees, said as such) isn't one it names: the system
+    // given is said not to be applied.
     if let Some(text) = given.filter(|_| sparse && is_tiff_name(file_name)) {
-        r.lost.extend(given_crs_set_aside(text, r.crs)?.map(crate::loss::Note::plain));
+        if r.georeferenced && !r.crs_assumed {
+            r.lost.extend(given_crs_set_aside(text, r.crs)?.map(crate::loss::Note::plain));
+        } else {
+            r.lost.push(crate::loss::Note::plain(
+                "the \"crs\" given isn't applied: a GeoTIFF this large is read in the browser in parts, which take none",
+            ));
+        }
     }
     Ok(r)
 }

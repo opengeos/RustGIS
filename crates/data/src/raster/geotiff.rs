@@ -4202,6 +4202,25 @@ mod tests {
         assert!(read_4500(&picture(true), None).unwrap_err().to_string().starts_with("it has a georeference but no coordinate system"));
     }
 
+    /// The parts of a large upload whose system is assumed (WGS 84 for a geographic model with no
+    /// EPSG code) say that and that the `"crs"` given isn't applied, not that the file names its
+    /// own system (#4500).
+    #[test]
+    fn the_parts_of_a_large_upload_with_an_assumed_system_say_the_crs_isnt_applied() {
+        let file = placed_tiff((7.4, 47.0), 0.01, Some(&[1, 1, 0, 1, 1024, 0, 1, 2]));
+        let parts = Sparse::default().with_len(file.len() as u64).with(0, file).container();
+        let r = super::super::read_shared_page_with_crs("big.tif", std::sync::Arc::new(parts), None, true, Some("EPSG:4258")).unwrap();
+        assert!(r.crs_assumed);
+        let notes: Vec<_> = r.lost.iter().map(|n| (n.text.as_str(), n.loss)).collect();
+        assert_eq!(
+            notes,
+            [
+                (NO_EPSG_GEOGRAPHIC, Some(LossCode::AssumedCrs)),
+                ("the \"crs\" given isn't applied: a GeoTIFF this large is read in the browser in parts, which take none", None),
+            ]
+        );
+    }
+
     /// A scan of a file whose usable system comes with a grid that places nothing (a zero pixel
     /// scale) opens on a scan's stand-in grid, its pixels as stored (#4500).
     #[test]
