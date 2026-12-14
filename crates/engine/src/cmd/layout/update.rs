@@ -494,7 +494,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         };
         // Whether the frame leaves out its map's graticule (#3261).
-        let hidden = hides_graticule(p)?;
+        let hidden = map_graticule_off(p)?;
         if hidden.is_some() && !matches!(kind, ElementKind::MapFrame { .. }) {
             return Err("only map frames take mapGraticule".into());
         }

@@ -51,7 +51,7 @@ fn map_graticule_is_true_or_false_and_a_map_frames_alone() {
     ] {
         let before = serde_json::to_string(&s.project).unwrap();
         let why = s.run(call, &params).unwrap_err().to_string();
-        assert!(why.contains("mapGraticule") || why.contains("graticule"), "{call} {params}: {why}");
+        assert!(why.contains("mapGraticule"), "{call} {params}: {why}");
         assert_eq!(serde_json::to_string(&s.project).unwrap(), before, "{call} {params}");
     }
 }

@@ -158,7 +158,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let colorbar = publication_colorbar(p)?;
     let may_veil = publication_veil(p)?;
     // Whether every map frame of the sheet leaves out its map's own graticule (#3261).
-    let hide = crate::cmd::layout::frame::hides_graticule(p)?.unwrap_or(false);
+    let hide = crate::cmd::layout::frame::map_graticule_off(p)?.unwrap_or(false);
     let context_in_legend = publication_flag(p, "contextInLegend")?.unwrap_or(false);
     let (north_arrow, mut arrow_kind) = publication_north_arrow(p)?;
     let legend = publication_legend(p, s.map())?;
