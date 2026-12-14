@@ -98,7 +98,14 @@ fn fill_rows(
     let (spacing, width) = h.drawn(size);
     hatch_row(app, ui, (id.with("hatch angle"), tl!("Hatch angle")), (h.angle, 0.0..=179.9, 1.0, "°"), "angle", update);
     let spacings = spacing_floor(width)..=*TEXT_HATCH_SPACING.end();
-    hatch_row(app, ui, (id.with("hatch spacing"), tl!("Hatch spacing")), (spacing, spacings, 0.05, Unit::TextPt.suffix()), "spacing", update);
+    hatch_row(
+        app,
+        ui,
+        (id.with("hatch spacing"), tl!("Hatch spacing")),
+        (spacing, spacings, 0.05, Unit::TextPt.suffix()),
+        "spacing",
+        update,
+    );
     let widths = *TEXT_HATCH_WIDTH.start()..=spacing.min(*TEXT_HATCH_WIDTH.end());
     hatch_row(app, ui, (id.with("hatch width"), tl!("Hatch width")), (width, widths, 0.01, Unit::TextPt.suffix()), "width", update);
 }

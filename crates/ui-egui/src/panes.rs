@@ -7066,7 +7066,11 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
         let mut shown = a;
         let v = *field(&mut shown);
         let mut x = v;
-        let drag = egui::DragValue::new(&mut x).update_while_editing(false).range(0.0..=MAX_ARROW_SIZE).speed(0.05).suffix(Unit::SymbolPt.suffix());
+        let drag = egui::DragValue::new(&mut x)
+            .update_while_editing(false)
+            .range(0.0..=MAX_ARROW_SIZE)
+            .speed(0.05)
+            .suffix(Unit::SymbolPt.suffix());
         let resp = ui
             .add_enabled(used, drag)
             .on_hover_text(tip)
