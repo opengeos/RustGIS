@@ -2090,8 +2090,8 @@ fn block_view_box(m: &rustgis_engine::map::Map, (w, h): (f64, f64)) -> Option<[f
 
 /// The command's keys for a new wall colour: as an object, so the walls' layer and top band stay (a
 /// plain colour takes them off).
-fn wall_color_params(c: egui::Color32) -> Value {
-    json!({"block": {"walls": {"color": format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())}}})
+fn wall_color_params(c: rustgis_engine::map::Rgba) -> Value {
+    json!({"block": {"walls": {"color": c.with_alpha(255).hex()}}})
 }
 
 /// The menu of the Terrain button: the heights' exaggeration and the block diagram's settings. Each
@@ -2105,12 +2105,14 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
     ui.horizontal(|ui| {
         let name = ui.label(tl!("Exaggeration"));
         let mut x = t.exaggeration;
-        let r = ui
-            .add(egui::DragValue::new(&mut x).range(0.0..=rustgis_engine::map::view::MAX_EXAGGERATION).speed(0.05).suffix("×"))
-            .labelled_by(name.id);
-        if r.changed() {
+        let most = rustgis_engine::map::view::MAX_EXAGGERATION;
+        // A number typed is set when it is entered, as one step (Escape drops it); an arrow key adds
+        // its step past the range, so the value is cut to it before it goes.
+        let r =
+            ui.add(egui::DragValue::new(&mut x).range(0.0..=most).speed(0.05).suffix("×").update_while_editing(false)).labelled_by(name.id);
+        if crate::widgets::changed(&r) {
             crate::widgets::one_step_per_press(app, &r);
-            run(app, json!({"exaggeration": x}));
+            run(app, json!({"exaggeration": x.clamp(0.0, most)}));
         }
     });
     ui.separator();
@@ -2159,12 +2161,13 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
         // Unset, the engine picks one from the box's relief: no number to show or drag from, so a
         // button sets the least one.
         if let Some(mut d) = b.depth {
+            let most = rustgis_engine::map::view::BLOCK_MAX_DEPTH;
             let r = ui
-                .add(egui::DragValue::new(&mut d).range(0.0..=rustgis_engine::map::view::BLOCK_MAX_DEPTH).speed(10.0).suffix(" m"))
+                .add(egui::DragValue::new(&mut d).range(0.0..=most).speed(10.0).suffix(" m").update_while_editing(false))
                 .labelled_by(name.id);
-            if r.changed() {
+            if crate::widgets::changed(&r) {
                 crate::widgets::one_step_per_press(app, &r);
-                run(app, json!({"block": {"depth": d}}));
+                run(app, json!({"block": {"depth": d.clamp(0.0, most)}}));
             }
             if ui.button(tl!("Default")).clicked() {
                 run(app, json!({"block": {"depth": null}}));
@@ -2176,15 +2179,11 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
             }
         }
     });
-    ui.horizontal(|ui| {
-        let name = ui.label(tl!("Wall Color"));
-        let mut c = egui::Color32::from_rgb(b.walls.r(), b.walls.g(), b.walls.b());
-        let r = crate::widgets::opaque_color_button(ui, &mut c).labelled_by(name.id);
-        if r.changed() {
-            crate::widgets::one_step_per_press(app, &r);
-            run(app, wall_color_params(c));
-        }
-    });
+    // Drawn in the menu: a colour button's picker is a popup of its own, and opening it closes the menu.
+    ui.label(tl!("Wall Color"));
+    if let Some(c) = opaque_picker(ui, app, b.walls) {
+        run(app, wall_color_params(c));
+    }
 }
 
 /// View › Display › Graticule's menu: the graticule's type (choosing one shows it), whether its
@@ -7078,6 +7077,54 @@ mod tests {
         assert_eq!(at(0.0, 1e-4), None, "under the least side");
     }
 
+    /// The terrain menu's numbers: a typed number is set on Enter, not on each key, and an arrow key
+    /// at the top of the range sends no value past it (the engine would refuse it with a notice).
+    #[test]
+    fn the_terrain_menus_numbers_are_set_on_enter_and_stay_in_range() {
+        let mut app = RustGisApp::with_sample();
+        app.run("map.terrain", json!({"tiles": "https://example.com/{z}/{x}/{y}.png", "exaggeration": 2})).unwrap();
+        let mut h = tab_harness(app, view_tab);
+        h.get_by_label("Terrain options").click();
+        h.run();
+        let now = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().view.terrain.clone().unwrap().exaggeration;
+        h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Exaggeration").focus();
+        h.run();
+        h.event(egui::Event::Text("10".into()));
+        h.run();
+        assert_eq!(now(&h), 2.0, "nothing is set while typing");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(now(&h), 10.0);
+        h.state_mut().run("map.terrain", json!({"exaggeration": 20})).unwrap();
+        h.run();
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Exaggeration").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        assert_eq!(now(&h), 20.0);
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 0);
+    }
+
+    /// The Wall Color picker is drawn in the Terrain menu, not as a popup of its own, which would
+    /// close the menu it came from (#4636).
+    #[test]
+    fn the_wall_colour_picker_is_drawn_in_the_terrain_menu() {
+        let mut app = RustGisApp::with_sample();
+        app.session.view_size = (800.0, 600.0);
+        app.run(
+            "map.terrain",
+            json!({"tiles": "https://example.com/{z}/{x}/{y}.png", "block": {"extent": [-8412303, 692092, -8403954, 697691]}}),
+        )
+        .unwrap();
+        let mut h = tab_harness(app, view_tab);
+        h.get_by_label("Terrain options").click();
+        h.run();
+        assert!(h.query_by_label("Wall Color").is_some());
+        let drags = h.query_all_by_role(egui::accesskit::Role::SpinButton).count();
+        assert!(drags >= 2, "the exaggeration and the picker's own numbers: {drags}");
+    }
+
     /// A new wall colour keeps the layer that colours the walls (a plain colour would take it off).
     #[test]
     fn a_wall_colour_from_the_terrain_menu_keeps_the_walls_layer() {
@@ -7085,7 +7132,7 @@ mod tests {
         let lakes = app.session.map().layers.iter().find(|l| l.name.contains("Lakes")).map(|l| l.name.clone()).unwrap();
         let block = json!({"extent": [-8412303, 692092, -8403954, 697691], "walls": {"color": "#112233", "layer": lakes}});
         app.run("map.terrain", json!({"tiles": "https://example.com/{z}/{x}/{y}.png", "block": block})).unwrap();
-        app.run("map.terrain", wall_color_params(egui::Color32::from_rgb(0xAA, 0xBB, 0xCC))).unwrap();
+        app.run("map.terrain", wall_color_params(rustgis_engine::map::Rgba::rgb(0xAA, 0xBB, 0xCC))).unwrap();
         let b = app.session.map().view.terrain.clone().unwrap().block.unwrap();
         assert_eq!((b.walls.hex(), b.walls_layer), ("#AABBCC".to_string(), Some(lakes)));
     }
