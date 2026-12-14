@@ -159,7 +159,8 @@ fn find_section<'a>(text: &'a str, want: &str) -> Option<(&'a str, &'a str)> {
     // An empty anchor (a heading of only symbols) matches nothing by anchor.
     let i = hs.iter().position(|(_, h, _)| {
         let (title, anchor) = heading_parts(h);
-        title.eq_ignore_ascii_case(want)
+        h.eq_ignore_ascii_case(want)
+            || title.eq_ignore_ascii_case(want)
             || anchor.is_some_and(|id| id.eq_ignore_ascii_case(want.trim_start_matches('#')))
             || (!want_slug.is_empty() && slug(title) == want_slug)
     })?;
