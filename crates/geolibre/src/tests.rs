@@ -2297,6 +2297,24 @@ fn non_finite_cells_are_emptied_only_in_columns_of_numbers() {
     let mut csv = b"nan,name,v\r\nNaN,NaN,1\r\n2,\"x,\ny\",-inf\r\n\"3\",y,inf".to_vec();
     assert_eq!(non_finite_cells_emptied(&mut csv).unwrap(), 3);
     assert_eq!(String::from_utf8(csv).unwrap(), "nan,name,v\r\n,NaN,1\r\n2,\"x,\ny\",\r\n\"3\",y,");
+    // A column with a cell that isn't UTF-8 (Latin-1 text) is text: its NaN stays, and the
+    // output says no loss.
+    let latin1 = b"v,name\n1,S\xe3o Paulo\n2,NaN\n".to_vec();
+    let mut text = latin1.clone();
+    assert_eq!(non_finite_cells_emptied(&mut text).unwrap(), 0);
+    assert_eq!(text, latin1);
+    let job = Job {
+        tool: "t".into(),
+        name: "T".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("out.csv".into(), "Out".into())],
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+        staging: None,
+    };
+    let r = finish(&job, &mut [("out.csv".into(), latin1)], &[], None);
+    assert!(r.losses.iter().all(|l| !l.text.contains("NaN or infinite")), "{:?}", r.losses);
     // The only cell of a line stays a row.
     // Every spelling the runner may write, in any case, signed or not; nothing like them.
     for word in ["nan", "NaN", "-nan", "+NAN", "inf", "-Inf", "+inf", "Infinity", "-infinity", "+INFINITY"] {

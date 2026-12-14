@@ -1837,9 +1837,10 @@ fn for_each_csv_cell(bytes: &[u8], mut f: impl FnMut(usize, usize, std::ops::Ran
     Ok(())
 }
 
-/// A CSV cell's text without the spaces and `\r` around it, nor the quotes of a quoted cell.
+/// A CSV cell's text without the spaces and `\r` around it, nor the quotes of a quoted cell. A
+/// cell that isn't UTF-8 (Latin-1 text) is `\u{fffd}`: text, neither empty nor a number.
 fn cell_text(cell: &[u8]) -> &str {
-    let text = std::str::from_utf8(cell).unwrap_or_default();
+    let Ok(text) = std::str::from_utf8(cell) else { return "\u{fffd}" };
     let text = text.trim_matches(|c: char| c == '\r' || c == ' ' || c == '\t');
     text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text)
 }
