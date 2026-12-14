@@ -30,6 +30,9 @@ pub struct Reads {
     /// Add Data asked for while a project is read to open, by its parameters: asked for once the
     /// project opens, in it ([`follow_open`]), or said not added if it doesn't.
     after_open: Vec<(String, Value)>,
+    /// The start-up view (a shell's projection and extent) for the start-up project being read:
+    /// set once it opens, as the start sets it, and dropped without a word if it doesn't.
+    start_view: Vec<(String, Value)>,
     #[cfg(test)]
     fail_spawn: bool,
 }
@@ -1072,6 +1075,14 @@ fn revision(app: &RustGisApp) -> (u64, Option<u64>, u64) {
 /// project it opened: Add Data is asked for now, in it, and a file still being chosen from is for it.
 fn follow_open(app: &mut RustGisApp, was: u64) {
     crate::layerchooser::follow_open(app, was);
+    // The start's view first, and not an edit to undo, as the start's own isn't.
+    let view = std::mem::take(&mut app.reads.start_view);
+    if !view.is_empty() {
+        for (command, p) in view {
+            let _ = app.run(&command, p);
+        }
+        app.session.clear_history();
+    }
     for (command, p) in std::mem::take(&mut app.reads.after_open) {
         // Asked for as it was, now in the opened project: Add Data read on its thread, as the
         // interface asks for it, the others by the route `run` gives them. A refusal says why itself.
@@ -1086,6 +1097,11 @@ pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Re
     Ok(json!({"waiting": tl!("added once the project being opened opens").to_string()}))
 }
 
+/// The start-up view for the start-up project being read: set once it opens ([`follow_open`]).
+pub(crate) fn start_view_after_open(app: &mut RustGisApp, command: &str, p: Value) {
+    app.reads.start_view.push((command.to_string(), p));
+}
+
 /// Data asked for while an open was read, held or waiting to be chosen from, once no open is under
 /// way or waiting and it didn't land: dropped, and said not added.
 fn left_after_open(app: &mut RustGisApp) {
@@ -1097,6 +1113,7 @@ fn left_after_open(app: &mut RustGisApp) {
 /// Drops the data asked for during an open that won't land, held or waiting to be chosen from, and
 /// says how much.
 fn drop_after_open(app: &mut RustGisApp) {
+    app.reads.start_view.clear();
     let n = std::mem::take(&mut app.reads.after_open).len() + crate::layerchooser::open_not_landed(app);
     if n == 0 {
         return;
@@ -2750,6 +2767,33 @@ mod tests {
                 app.session.run("layer.rename", &json!({"layer": name, "name": "Towns"})).unwrap();
             }
         }
+    }
+
+    /// The Start With project is read on its thread and opens: the start-up project's history is
+    /// cleared before it is asked for, not after, and a shell's extent is set on the project it
+    /// opens, not an edit to undo. One that is gone leaves the sample and says so.
+    #[test]
+    fn the_start_up_project_opens_on_its_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let path = params["path"].as_str().unwrap().to_string();
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.ui.start_with = crate::StartWith::File(path.clone());
+        let start = crate::Start { extent: Some("5,45,11,48".into()), ..Default::default() };
+        app.start(&start).unwrap();
+        assert!(opening(&app), "read on its thread");
+        landed(&mut app, 60);
+        assert_eq!(app.session.path.as_deref(), Some(std::path::Path::new(&path)), "{:?}", app.session.notices);
+        assert!(!app.session.notices.iter().any(|n| n.text.contains("changed after")), "{:?}", app.session.notices);
+        assert_eq!(app.session.undo_depth(), 0, "the shell's view isn't an edit to undo");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.ui.start_with = crate::StartWith::File(dir.path().join("gone.rgis").display().to_string());
+        app.start(&crate::Start::default()).unwrap();
+        landed(&mut app, 60);
+        assert!(app.session.path.is_none());
+        assert!(app.session.notices.iter().any(|n| n.text.contains("didn't open")), "{:?}", app.session.notices);
     }
 
     /// Data asked for while a project is read to open goes into it once it opens; when the open

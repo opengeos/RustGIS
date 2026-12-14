@@ -3984,21 +3984,60 @@ impl RustGisApp {
                 self.session.notify(text, true);
                 false
             }
-            (None, StartWith::Last) => match self.ui.last_project.clone() {
-                Some(path) => self.open_start_project(&path),
-                None => false,
-            },
-            (None, StartWith::File(path)) => self.open_start_project(&path),
+            (None, StartWith::Last) => self.ui.last_project.clone().is_some_and(|path| self.start_project(&path)),
+            (None, StartWith::File(path)) => self.start_project(&path),
         };
+        // Read on its own thread once the window shows, the start-up project's view and history set
+        // first: anything that changed it after the open was asked for would leave the open. The
+        // shell's own view is for the project opened, so it is set as that one lands. Read here
+        // (tests, the browser), it is opened first, as before.
+        let start_path = match (&self.ui.start_with, opened) {
+            (StartWith::Last, true) => self.ui.last_project.clone(),
+            (StartWith::File(path), true) => Some(path.clone()),
+            _ => None,
+        };
+        let queued = start_path.is_some() && self.reads_off_frame;
+        let opened = match &start_path {
+            Some(path) if !queued => self.open_start_project(path),
+            _ => opened,
+        };
+        let (mut result, deferred) = self.start_view(overrides, opened, queued);
+        if queued && let Some(path) = &start_path {
+            if self.open_start_project(path) {
+                #[cfg(not(target_arch = "wasm32"))]
+                for (command, p) in deferred {
+                    readjob::start_view_after_open(self, command, p);
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = deferred;
+            } else {
+                // Refused as it was asked (moved, deleted): the start-up project's own view, then.
+                result = self.start_view(overrides, false, false).0;
+            }
+        }
+        result
+    }
+
+    /// Sets the start's projection and extent, those for a project `opened` at start or the
+    /// Start-up ones, and clears the history: the start is not an edit to undo. A shell's view
+    /// for a project still being read (`queued`) is given back to be set once it lands.
+    fn start_view(&mut self, overrides: &Start, opened: bool, queued: bool) -> (Result<(), String>, Vec<(&'static str, Value)>) {
+        let mut deferred: Vec<(&'static str, Value)> = Vec::new();
         // A project opened at start keeps its own projection and view: the Start-up projection and
         // extent are for the sample and a blank map. A shell's own still apply.
         let code = overrides.projection.clone().unwrap_or_else(|| if opened { String::new() } else { self.ui.start_projection.clone() });
         let mut result = Ok(());
         let mut projected = false;
         if !code.trim().is_empty() {
-            match self.run("map.projection", serde_json::json!({"type": code})) {
-                Ok(_) => projected = true,
-                Err(e) => result = Err(e),
+            let p = serde_json::json!({"type": code});
+            if queued {
+                deferred.push(("map.projection", p));
+                projected = true;
+            } else {
+                match self.run("map.projection", p) {
+                    Ok(_) => projected = true,
+                    Err(e) => result = Err(e),
+                }
             }
         }
         let extent = match &overrides.extent {
@@ -4013,25 +4052,35 @@ impl RustGisApp {
             None => self.ui.start_extent,
         };
         if let Some(e) = extent {
-            let _ = self.run("map.zoomToExtent", serde_json::json!({"extent": e}));
+            deferred.push(("map.zoomToExtent", serde_json::json!({"extent": e})));
             self.ui.start_view = Some(e);
         } else if projected {
-            let _ = self.run("map.zoomFull", Value::Null);
+            deferred.push(("map.zoomFull", Value::Null));
+        }
+        if !queued {
+            for (command, p) in deferred.drain(..) {
+                let _ = self.run(command, p);
+            }
         }
         self.session.clear_history();
         self.map.invalidate();
-        result
+        (result, deferred)
+    }
+
+    /// Whether the Start With project at `path` is one to open: only a project file is (a
+    /// preference edited by hand can name anything), and one that isn't is said.
+    fn start_project(&mut self, path: &str) -> bool {
+        if rustgis_engine::project::is_project_file(path) {
+            return true;
+        }
+        let text = i18n::fmt("The start-up project {path} isn't a RustGIS project file.", &[("path", path)]);
+        self.session.notify(text, true);
+        false
     }
 
     /// Opens the Start With project. One that doesn't open (moved, deleted, unreadable) leaves
     /// what the app started with and says why; the next start tries again.
     fn open_start_project(&mut self, path: &str) -> bool {
-        // A preference edited by hand can name anything: only a project file is opened.
-        if !rustgis_engine::project::is_project_file(path) {
-            let text = i18n::fmt("The start-up project {path} isn't a RustGIS project file.", &[("path", path)]);
-            self.session.notify(text, true);
-            return false;
-        }
         // Read on its own thread once the window shows, with progress and Cancel; a failure is said
         // as it lands.
         match self.run("project.open", serde_json::json!({"path": path})) {
