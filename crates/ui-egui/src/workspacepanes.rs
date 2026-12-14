@@ -1244,7 +1244,7 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 );
                 ui.painter().text(pos2(r.center().x, r.min.y + 90.0), egui::Align2::CENTER_CENTER, tl!(*kind), regular(10.5), t.text_dim);
                 let resp = if app.ws.item_popups {
-                    resp.on_hover_text(crate::i18n::display(&format!("{} · {name}", tl_raw!(*kind))))
+                    resp.on_hover_text(crate::i18n::shaped(&format!("{} · {name}", tl_raw!(*kind))))
                 } else {
                     resp
                 };
