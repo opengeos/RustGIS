@@ -620,8 +620,17 @@ impl<'de> Deserialize<'de> for Features {
                 "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
             ));
         }
+        // Made columns a part at a time, stopping between parts once the run was cancelled.
         let mut features = Features::default();
-        features.try_extend_read(rows, width).map_err(|_| serde::de::Error::custom("not enough memory to store the layer's rows"))?;
+        let mut rows = rows.into_iter();
+        loop {
+            let part: Vec<Feature> = rows.by_ref().take(columns::PART).collect();
+            if part.is_empty() {
+                break;
+            }
+            features.try_extend_read(part, width).map_err(|_| serde::de::Error::custom("not enough memory to store the layer's rows"))?;
+            progress::check().map_err(serde::de::Error::custom)?;
+        }
         Ok(features)
     }
 }

@@ -130,9 +130,10 @@ struct Asked {
     /// Bounds automatic background retries when an image overview lands during shape fitting.
     #[cfg(not(target_arch = "wasm32"))]
     retried_overview: bool,
-    /// The open project's state when a project was asked to replace it (`project.open`): one
-    /// changed since, unsaved, isn't replaced by it ([`Gone::Edited`]).
-    replaces: Option<u64>,
+    /// The open project's state and its changes outside Undo
+    /// ([`rustgis_engine::Session::recovery_unsaved_marks`]) when a project was asked to replace it
+    /// (`project.open`): one changed since, unsaved, isn't replaced by it ([`Gone::Edited`]).
+    replaces: Option<(u64, u64)>,
 }
 
 /// What a caller does once the command lands (Model Designer shows its run).
@@ -377,7 +378,7 @@ fn run_presented(
         relay: None,
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
-        replaces: (command == "project.open").then(|| app.session.state()),
+        replaces: (command == "project.open").then(|| (app.session.state(), app.session.recovery_unsaved_marks())),
     };
     if command == "project.open" {
         supersede_opens(app);
@@ -595,7 +596,9 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if app.session.opened != asked.opened {
         return Err(Gone::Project);
     }
-    if asked.replaces.is_some_and(|state| state != app.session.state() && app.session.dirty()) {
+    if asked.replaces.is_some_and(|(state, marks)| {
+        (state != app.session.state() && app.session.dirty()) || marks != app.session.recovery_unsaved_marks()
+    }) {
         return Err(Gone::Edited);
     }
     // A project's import makes a map of its own, and an open replaces them all: neither needs the
@@ -899,6 +902,11 @@ pub fn land(app: &mut RustGisApp) -> bool {
         let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let Some(done) = done else { return true };
         let Some(job) = app.reads.job.take() else { return false };
+        // Text still being typed in the Format pane is a change to the project an open would
+        // replace: kept as Enter would keep it, so the check below sees it (#4062).
+        if job.asked.command == "project.open" && job.gone.is_none() {
+            crate::graphicformat::commit_drafts(app);
+        }
         match (job.gone, placed(app, &job.asked)) {
             (Some(why), _) | (None, Err(why)) => leave(app, &mut left, &job.asked, why),
             (None, Ok(p)) => {
@@ -2618,11 +2626,18 @@ mod tests {
         let params = saved_project(dir.path(), "Towns");
         let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
-        app.run("project.open", params).unwrap();
+        app.run("project.open", params.clone()).unwrap();
         app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap();
         landed(&mut app, 60);
         assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
-        assert!(app.session.notices.iter().any(|n| n.text.contains("was changed while it was read")), "{:?}", app.session.notices);
+        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("was changed while it was read")).count();
+        assert_eq!(said(&app), 1, "{:?}", app.session.notices);
+        // So does one changed outside Undo (a published layer's new sync record), its state the same.
+        app.run("project.open", params).unwrap();
+        app.session.mark_unsaved();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
+        assert_eq!(said(&app), 2, "{:?}", app.session.notices);
     }
 
     /// A second project asked for while the first is read opens instead of it, and the first says

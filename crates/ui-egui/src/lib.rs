@@ -9076,6 +9076,7 @@ impl RustGisApp {
             // it replaces. While the save prompt asks about replacing this one, the rest wait.
             dropped.sort_by_key(|f| !replaces_project(&f.path().display().to_string()));
             let mut held = 0usize;
+            let together = dropped.len() > 1;
             for f in dropped {
                 let p = f.path().display().to_string();
                 if p.is_empty() {
@@ -9092,7 +9093,12 @@ impl RustGisApp {
                     }
                     continue;
                 }
+                // A project dropped with data opens here, not on its own thread, so the data's
+                // reads are queued for the project it goes into.
+                let in_place = together && self.reads_off_frame && replaces_project(&p);
+                self.reads_off_frame &= !in_place;
                 let _ = layerchooser::add_file(self, &p);
+                self.reads_off_frame |= in_place;
                 self.map.invalidate();
             }
             if held == 1 {
