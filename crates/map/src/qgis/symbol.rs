@@ -554,7 +554,17 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                         if strokes.iter().any(|st| st.dash.is_some() || st.markers.is_some()) {
                             report.approximated(layer, "dashed and marker lines in line pattern fills, drawn solid");
                         }
-                        strokes.iter().map(|st| (st.color, st.width)).collect()
+                        if strokes.iter().any(|st| st.arrow.is_some()) {
+                            report.approximated(
+                                layer,
+                                format!(
+                                    "arrow lines in line pattern fills, drawn as lines as wide as the arrow's body (at most {} points)",
+                                    crate::fills::MAX_HATCH_WIDTH
+                                ),
+                            );
+                        }
+                        // An arrow's hatch: its body, filled in its colour (its stroke's width is its outline's).
+                        strokes.iter().map(|st| (st.color, st.arrow.map(|a| a.start_width.max(a.end_width)).or(st.width))).collect()
                     }
                     _ => vec![(None, None)],
                 };
@@ -904,6 +914,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
         Some(s) => {
             let c = s.color.unwrap_or(Rgba::new(0, 0, 0, 0));
             // An arrow's line is its body, filled in its colour (its stroke's width is its outline's).
+            // (A body past a line's widest is cut where the symbol is drawn as a line, and said.)
             let width = s.arrow.map_or_else(|| s.width.unwrap_or(1.0), |a| a.start_width.max(a.end_width));
             Symbol { fill: c, stroke: c, stroke_width: width, size: 0.0, marker: Marker::Circle }
         }
@@ -925,7 +936,11 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
     let mut length = |k: &str, default: f32, report: &mut Report| {
         // Turned into points here, not by `size`, which takes a negative length or one too large
         // to turn as 0: such a one is the nearest RustGIS draws (said).
-        let Some(raw) = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) else { return default };
+        let Some(text) = prop(p, k) else { return default };
+        let Some(raw) = text.trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+            report.approximated(layer, "arrow line widths and heads that don't read as a number, drawn as a new QGIS arrow's");
+            return default;
+        };
         let unit = prop(p, &format!("{k}_unit")).or(prop(p, SYMBOL_UNIT));
         let pt = super::in_points(raw, unit, reference, layer, report);
         let max = f64::from(MAX_ARROW_SIZE);
@@ -999,12 +1014,13 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
     };
     // Kept within what any stroke takes, so it reads back the same from a saved project (said).
     let clamped = stroke.clamped();
-    if clamped.width != stroke.width || clamped.offset != stroke.offset {
+    if clamped.width != stroke.width {
+        report.approximated(layer, format!("arrow lines' outlines wider than {MAX_STROKE_WIDTH} points, drawn {MAX_STROKE_WIDTH} wide"));
+    }
+    if clamped.offset != stroke.offset {
         report.approximated(
             layer,
-            format!(
-                "arrow lines' outlines wider than {MAX_STROKE_WIDTH} points or offsets past {MAX_STROKE_OFFSET} points, drawn at that limit"
-            ),
+            format!("arrow lines' offsets past {MAX_STROKE_OFFSET} points, drawn {MAX_STROKE_OFFSET} points to their side"),
         );
     }
     Some(clamped)

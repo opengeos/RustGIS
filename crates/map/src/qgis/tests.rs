@@ -1693,6 +1693,14 @@ fn an_annotations_arrow_line_is_drawn_as_its_body() {
         "{:?}",
         report.notes
     );
+    // A body wider than a graphic's line goes is cut to it when it becomes one, said.
+    let wide = text.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
+    let mut report = Report::default();
+    let project = read_project(&wide, "/p/qgs", &mut report).unwrap();
+    let layer = project.layers.iter().find(|l| l.kind == "annotation").unwrap();
+    let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
+    assert!(crate::graphics::cut(&line.graphic), "{line:?}");
+    assert!(report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("line larger")), "{:?}", report.notes);
 }
 
 /// A point text without an alignment (a file from before QGIS wrote one) is left aligned, as
@@ -2044,8 +2052,53 @@ fn arrow_lines_carry_over_as_arrows() {
     let far = r#"<Option name="offset" value="-80"/><Option name="offset_unit" value="MM"/>"#;
     let (strokes, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid")));
     assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
-    assert!(said(&report, NoteKind::Approximated, "outlines wider than 50 points or offsets past 100 points"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "outlines wider than 50 points, drawn 50 wide"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "offsets past 100 points, drawn 100 points to their side"), "{:?}", report.notes);
+    // Only the limit passed is said: the offset alone, the outline alone.
+    let (_, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert!(!said(&report, NoteKind::Approximated, "outlines wider than"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "offsets past"), "{:?}", report.notes);
+    let (_, report) = read(&arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid")));
+    assert!(
+        said(&report, NoteKind::Approximated, "outlines wider than") && !said(&report, NoteKind::Approximated, "offsets past"),
+        "{:?}",
+        report.notes
+    );
+    // A length that isn't a number takes a new QGIS arrow's, said.
+    let (strokes, report) = read(&arrow_qml(
+        "1",
+        r#"<Option name="head_length" value="abc"/>"#,
+        &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid"),
+    ));
+    assert_eq!(strokes[0].arrow.unwrap().head_length, LineArrow::default().head_length);
+    assert!(said(&report, NoteKind::Approximated, "don't read as a number"), "{:?}", report.notes);
     assert!(!said(&report, NoteKind::Approximated, "widths and heads outside"), "{:?}", report.notes);
+
+    // An arrow line as a line pattern fill's line: a hatch as wide as its body, said.
+    let fill = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">
+        <layer class="LinePatternFill" enabled="1"><Option type="Map"><Option name="distance" value="5"/></Option>
+          <symbol type="line" name="@0@0" alpha="1"><layer class="ArrowLine" enabled="1"><Option type="Map"><Option name="arrow_width" value="2"/></Option>{}</layer></symbol>
+        </layer></symbol></symbols></renderer-v2></qgis>"#,
+        arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "no")
+    );
+    let mut report = Report::default();
+    let fills = read_style(&fill, "Areas", &mut report).unwrap().fill_layers.unwrap_or_default();
+    let hatch = fills.iter().find_map(|f| match f.pattern {
+        crate::fills::FillPattern::Hatch { width, .. } => Some((f.color, width)),
+        _ => None,
+    });
+    let (color, width) = hatch.unwrap_or_else(|| panic!("{fills:?}"));
+    assert_eq!(color, Some(Rgba::rgb(255, 0, 0)));
+    assert!(near(width, 2.0 * mm), "{width}");
+    assert!(said(&report, NoteKind::Approximated, "arrow lines in line pattern fills"), "{:?}", report.notes);
+    // A body wider than a hatch goes: the widest hatch, as the note says.
+    let wide = fill.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
+    let fills = read_style(&wide, "Areas", &mut Report::default()).unwrap().fill_layers.unwrap_or_default();
+    assert!(
+        fills.iter().any(|f| matches!(f.pattern, crate::fills::FillPattern::Hatch { width, .. } if width == crate::fills::MAX_HATCH_WIDTH)),
+        "{fills:?}"
+    );
 
     // A pattern fill is filled in its colour; an arrow line without its fill symbol is left out.
     let hatched = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")
