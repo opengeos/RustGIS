@@ -2187,12 +2187,19 @@ impl Renderer {
     /// Whether Unique Values' fallback draws something on `ds`; false for the other renderers.
     /// One that draws nothing has nothing to stand for in a legend: its own symbol as
     /// `Symbol::draws` has it (as a web style does), else its stacked strokes (on lines and
-    /// points) or stacked fills (on areas); a point of size 0 draws none of them.
+    /// points, a line's arrows too) or stacked fills (on areas); a point of size 0 draws none of
+    /// them.
     fn fallback_draws(&self, ds: &Dataset) -> bool {
         let Renderer::Unique { other, other_strokes, other_fills, .. } = self else { return false };
         let polygon = ds.geometry_type == GeometryType::Polygon;
+        let lines = ds.geometry_type == GeometryType::Polyline;
         let strokes = !polygon
-            && other_strokes.iter().any(|s| s.color.unwrap_or(other.stroke).a() > 0 && s.width.unwrap_or(other.stroke_width) > 0.0);
+            && other_strokes.iter().any(|s| {
+                let (c, w) = (s.color.unwrap_or(other.stroke), s.width.unwrap_or(other.stroke_width));
+                // An arrow (drawn on lines) shows by its fill, of no width too, or its outline.
+                let arrow = lines && s.arrow.is_some_and(|a| c.a() > 0 || a.outline.is_some_and(|o| o.a() > 0 && w > 0.0));
+                arrow || (c.a() > 0 && w > 0.0)
+            });
         let fills = polygon && other_fills.iter().any(|f| f.draws(other.fill));
         let sized = ds.geometry_type != GeometryType::Point || other.size > 0.0;
         other.draws(ds.geometry_type) || (sized && (strokes || fills))
@@ -5341,6 +5348,30 @@ mod tests {
         assert!(!with_other(&r, dot).legend_for(&points, &[]).is_empty(), "a sized point shows");
         dot.size = 0.0;
         assert!(with_other(&r, dot).legend_for(&points, &[]).is_empty());
+        // An arrow of no width on a line shows by its fill, with its own symbol clear.
+        let arrow: LineStroke = serde_json::from_value(serde_json::json!({"color": [51, 102, 153, 255], "width": 0, "arrow": {}})).unwrap();
+        let arrowed = match with_other(&r, other) {
+            Renderer::Unique { field, classes, other, ramp, class_labels, other_label, class_strokes, class_fills, expression, .. } => {
+                Renderer::Unique {
+                    field,
+                    classes,
+                    other,
+                    ramp,
+                    class_labels,
+                    other_label,
+                    class_strokes,
+                    other_strokes: vec![arrow],
+                    class_fills,
+                    other_fills: Vec::new(),
+                    expression,
+                    keep_order: false,
+                    off: Default::default(),
+                    other_off: false,
+                }
+            }
+            r => r,
+        };
+        assert!(!arrowed.legend_for(&lines, &[]).is_empty(), "an arrow's fill shows");
         // The full legend (the symbology editor's list) keeps it.
         assert_eq!(r.legend().len(), 2);
     }

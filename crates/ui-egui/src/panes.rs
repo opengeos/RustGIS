@@ -7019,38 +7019,41 @@ fn arrow_json(a: &LineArrow) -> Value {
 /// how often along the line, and its outline.
 fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: LineArrow, set: &impl Fn(&mut RustGisApp, LineStroke)) {
     use rustgis_engine::map::symbology::MAX_ARROW_SIZE;
-    let with = |a: LineArrow| LineStroke { arrow: Some(a), ..st };
+    // Every row's change this frame, sent once at the end: two rows changed in one frame (a
+    // typed width committed by a click on a checkbox) both keep theirs.
+    let mut cur = a;
     // `used`: false greys the row out, said on hover (a body with a head at each end is as wide
     // at both, so the start width isn't used).
-    let length = |app: &mut RustGisApp, ui: &mut Ui, label: &str, tip: &str, used: bool, v: f32, put: &dyn Fn(f32) -> LineArrow| {
+    let length = |app: &mut RustGisApp,
+                  ui: &mut Ui,
+                  cur: &mut LineArrow,
+                  label: &str,
+                  tip: &str,
+                  used: bool,
+                  field: fn(&mut LineArrow) -> &mut f32| {
         ui.label(label);
+        let mut shown = a;
+        let v = *field(&mut shown);
         let mut x = v;
         let drag = egui::DragValue::new(&mut x).update_while_editing(false).range(0.0..=MAX_ARROW_SIZE).speed(0.05).suffix(" pt");
         let resp = ui
             .add_enabled(used, drag)
             .on_hover_text(tip)
             .on_disabled_hover_text(tl!("Not used with heads at both ends: the body is its end width throughout"));
-        if crate::widgets::changed(&resp) {
+        // A key's step lands past the range (100.05 at the top), which the command refuses.
+        let x = if x.is_nan() { v } else { x.clamp(0.0, MAX_ARROW_SIZE) };
+        if crate::widgets::changed(&resp) && x != v {
             crate::widgets::one_step_per_press(app, &resp);
-            set(app, with(put(x)));
+            *field(cur) = x;
         }
         ui.end_row();
     };
     let one_head = a.heads != ArrowHeads::Both;
-    length(app, ui, tl!("Start width"), tl!("The arrow's width at its tail"), one_head, a.start_width, &|x| LineArrow {
-        start_width: x,
-        ..a
-    });
-    length(app, ui, tl!("End width"), tl!("The arrow's width where it meets the head"), true, a.end_width, &|x| LineArrow {
-        end_width: x,
-        ..a
-    });
-    length(app, ui, tl!("Head length"), tl!("How long the head is, along the line"), true, a.head_length, &|x| LineArrow {
-        head_length: x,
-        ..a
-    });
-    length(app, ui, tl!("Head thickness"), tl!("How far the head reaches from the line, on each side"), true, a.head_thickness, &|x| {
-        LineArrow { head_thickness: x, ..a }
+    length(app, ui, &mut cur, tl!("Start width"), tl!("The arrow's width at its tail"), one_head, |a| &mut a.start_width);
+    length(app, ui, &mut cur, tl!("End width"), tl!("The arrow's width where it meets the head"), true, |a| &mut a.end_width);
+    length(app, ui, &mut cur, tl!("Head length"), tl!("How long the head is, along the line"), true, |a| &mut a.head_length);
+    length(app, ui, &mut cur, tl!("Head thickness"), tl!("How far the head reaches from the line, on each side"), true, |a| {
+        &mut a.head_thickness
     });
     let input_label = ui.label(tl!("Heads"));
     egui::ComboBox::from_id_salt(("stroke_arrow_heads", i))
@@ -7058,7 +7061,7 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
         .show_ui(ui, |ui| {
             for h in ArrowHeads::ALL {
                 if ui.selectable_label(h == a.heads, tl!(h.label())).clicked() {
-                    set(app, with(LineArrow { heads: h, ..a }));
+                    cur.heads = h;
                 }
             }
         })
@@ -7071,7 +7074,7 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
         .show_ui(ui, |ui| {
             for h in ArrowHalf::ALL {
                 if ui.selectable_label(h == a.half, tl!(h.label())).clicked() {
-                    set(app, with(LineArrow { half: h, ..a }));
+                    cur.half = h;
                 }
             }
         })
@@ -7081,16 +7084,10 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
     ui.end_row();
     ui.label("");
     ui.horizontal(|ui| {
-        let mut curved = a.curved;
         let tip = tl!("Bend the arrow along a circle through the line's vertices; otherwise it runs straight");
-        if ui.checkbox(&mut curved, tl!("Curved")).on_hover_text(tip).changed() {
-            set(app, with(LineArrow { curved, ..a }));
-        }
-        let mut each = a.per_segment;
+        ui.checkbox(&mut cur.curved, tl!("Curved")).on_hover_text(tip);
         let tip = tl!("One arrow per segment (curved, per two segments); otherwise one per part of the line, from its start to its end");
-        if ui.checkbox(&mut each, tl!("Per segment")).on_hover_text(tip).changed() {
-            set(app, with(LineArrow { per_segment: each, ..a }));
-        }
+        ui.checkbox(&mut cur.per_segment, tl!("Per segment")).on_hover_text(tip);
     });
     ui.end_row();
     let outline_label = ui.label(tl!("Outline"));
@@ -7098,18 +7095,21 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
         let mut on = a.outline.is_some();
         let resp = ui.checkbox(&mut on, "").on_hover_text(tl!("Outline the arrow, as wide as the stroke")).labelled_by(outline_label.id);
         if resp.changed() {
-            set(app, with(LineArrow { outline: on.then_some(rustgis_engine::map::Rgba::rgb(0, 0, 0)), ..a }));
+            cur.outline = on.then_some(rustgis_engine::map::Rgba::rgb(0, 0, 0));
         }
         if let Some(o) = a.outline {
             let mut cc = c32(o);
             let resp = crate::widgets::color_button(ui, &mut cc);
-            if resp.changed() {
+            if resp.changed() && on {
                 crate::widgets::one_step_per_press(app, &resp);
-                set(app, with(LineArrow { outline: Some(rgba(cc)), ..a }));
+                cur.outline = Some(rgba(cc));
             }
         }
     });
     ui.end_row();
+    if cur != a {
+        set(app, LineStroke { arrow: Some(cur), ..st });
+    }
 }
 
 /// A stroke's markers as `layer.lineStrokes` takes them: an image with its base64, sent again

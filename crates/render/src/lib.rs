@@ -1416,9 +1416,11 @@ impl Ctx<'_> {
         for part in parts {
             self.ring_path_at(&mut pb, part, false, &mut starts);
         }
-        let Some(path) = pb.finish() else { return };
+        // A line with no path in the clip box still draws its arrows and marks, which may reach
+        // into it (a curved arrow bulges past its line).
+        let path = pb.finish();
         // Drawn again over the line as selected: marks it leaves out were counted with the line.
-        self.stacked_path(pm, &path, s, strokes, &starts, parts, pass);
+        self.stacked_path(pm, path.as_ref(), s, strokes, &starts, parts, pass);
     }
 
     /// A stroke's dash pattern in pixels for `path`, or `None` to draw it solid: a pattern under a
@@ -1445,7 +1447,7 @@ impl Ctx<'_> {
     fn stacked_path(
         &self,
         pm: &mut Canvas,
-        path: &tiny_skia::Path,
+        path: Option<&tiny_skia::Path>,
         s: &Symbol,
         strokes: &[LineStroke],
         starts: &DashStarts,
@@ -1474,6 +1476,7 @@ impl Ctx<'_> {
             if st.arrow.is_some() || st.markers.is_some() {
                 continue;
             }
+            let Some(path) = path else { continue };
             if w.is_nan() || w <= 0.0 || c.a() == 0 {
                 continue;
             }
@@ -1812,31 +1815,39 @@ impl Ctx<'_> {
         match g {
             Geometry::Line(parts) if !strokes.is_empty() => {
                 // A halo around each stroke that shows, under them all.
+                // Whether a stroke's line or marks, and its arrow, show: each is haloed only where it
+                // shows, so a hidden one isn't drawn in the selection colour.
+                let marks_show = |st: &LineStroke| {
+                    let (c, w) = st.resolve(s);
+                    // A hollow marker shows by its outline alone.
+                    let outlined = w > 0.0
+                        && st
+                            .markers
+                            .is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash) && m.outline.is_some_and(|o| o.a() > 0));
+                    // An image shows whatever its colour.
+                    let image = st.markers.is_some_and(|m| line_markers::drawn_picture(&m).is_some());
+                    let shown = w > 0.0 || st.markers.is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash));
+                    image || (shown && (c.a() > 0 || outlined))
+                };
+                // An arrow shows by its fill or its outline.
+                let arrow_shows = |st: &LineStroke| st.arrow.is_some_and(|a| line_arrows::shows(&a, st.resolve(s).0, st.resolve(s).1));
                 let halo: Vec<LineStroke> = strokes
                     .iter()
-                    .filter(|st| {
-                        let (c, w) = st.resolve(s);
-                        // A hollow marker shows by its outline alone.
-                        let outlined = w > 0.0
-                            && st
-                                .markers
-                                .is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash) && m.outline.is_some_and(|o| o.a() > 0));
-                        // An image shows whatever its colour.
-                        let image = st.markers.is_some_and(|m| line_markers::drawn_picture(&m).is_some());
-                        let shown = w > 0.0 || st.markers.is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash));
-                        // An arrow shows by its fill or its outline.
-                        let arrow = st.arrow.is_some_and(|a| line_arrows::shows(&a, c, w));
-                        arrow || image || (shown && (c.a() > 0 || outlined))
-                    })
+                    .filter(
+                        |st| if st.arrow.is_some() { arrow_shows(st) || (st.markers.is_some() && marks_show(st)) } else { marks_show(st) },
+                    )
                     .map(|st| {
                         let hollow = (st.markers.is_some() || st.arrow.is_some()) && st.resolve(s).0.a() == 0;
                         LineStroke {
                             // A hollow marker's or arrow's halo is its outline alone, so it stays hollow.
                             color: Some(if hollow { Rgba::new(0, 0, 0, 0) } else { SELECTION }),
                             width: Some(st.resolve(s).1.max(0.0) + 3.0),
-                            // A marker's or an arrow's halo is its outline.
-                            markers: st.markers.map(|m| rustgis_map::LineMarkers { outline: Some(SELECTION), ..m }),
-                            arrow: st.arrow.map(|a| rustgis_map::LineArrow { outline: Some(SELECTION), ..a }),
+                            // A marker's or an arrow's halo is its outline; one that doesn't show has none.
+                            markers: st
+                                .markers
+                                .filter(|_| marks_show(st))
+                                .map(|m| rustgis_map::LineMarkers { outline: Some(SELECTION), ..m }),
+                            arrow: st.arrow.filter(|_| arrow_shows(st)).map(|a| rustgis_map::LineArrow { outline: Some(SELECTION), ..a }),
                             ..*st
                         }
                     })
@@ -8195,7 +8206,11 @@ fn render_frame_attempt(
                             (Geometry::Polygon(_), None) => {
                                 (&[][..], outline_obstacle_lane(&sym, ctx.wireframe, ctx.ppp), inside_shows(&sym, fills, ctx.wireframe))
                             }
-                            _ => (strokes, line_obstacle_lanes(&sym, strokes, ctx.ppp), false),
+                            _ => {
+                                // Every part closed: an arrow per part draws none ([`line_arrows`]).
+                                let closed = matches!(shape, Geometry::Line(parts) if parts.iter().all(|p| p.first() == p.last()));
+                                (strokes, line_obstacle_lanes(&sym, strokes, ctx.ppp, closed), false)
+                            }
                         };
                         if !painted && lanes.is_empty() && !strokes.iter().any(|s| mark_obstacle_reach(&sym, s).is_some()) {
                             continue;
@@ -12142,8 +12157,10 @@ pub const MIN_STROKE_PX: f32 = 0.5;
 /// to the right of its direction) and how far it reaches from there, half its width. Strokes of
 /// one shift are one, the widest; marks are gathered where each is drawn
 /// ([`mark_obstacle_reach`]). Empty where nothing solid shows (a clear colour). Like a marker's, a
-/// reach counts as no more than [`MAX_OBSTACLE_REACH`].
-fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) -> Vec<(f32, f32)> {
+/// reach counts as no more than [`MAX_OBSTACLE_REACH`]. `closed`: every part of the line ends
+/// where it starts, so an arrow per part draws none and is none; one with parts of both kinds
+/// counts it along all of them.
+fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32, closed: bool) -> Vec<(f32, f32)> {
     // (A stroke is drawn at least half a pixel wide, as `Ctx::line` has it.)
     let half = |w: f32| w.max(MIN_STROKE_PX / px_per_point) / 2.0;
     let usable = |(offset, reach): (f32, f32)| (offset.is_finite() && reach.is_finite() && reach > 0.0).then_some((offset, reach));
@@ -12160,7 +12177,7 @@ fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
             // this is where it mostly lies.
             Some(a) => {
                 let width = if width.is_nan() { 0.0 } else { width.max(0.0) };
-                if !crate::line_arrows::shows(a, color, width) {
+                if !crate::line_arrows::shows(a, color, width) || (closed && !a.per_segment) {
                     continue;
                 }
                 let outline = if a.outline.is_some_and(|o| o.a() > 0) { width / 2.0 } else { 0.0 };
@@ -21873,7 +21890,9 @@ mod tests {
             };
             let s = Symbol::default_for(GeometryType::Polyline, 0);
             let mut drawn = Pixmap::new(100, 20).unwrap();
-            crate::canvas::with_canvas(&mut drawn, |c| ctx.stacked_path(c, &cut, &s, &[stroke], &starts, &[], line_markers::Pass::Ink));
+            crate::canvas::with_canvas(&mut drawn, |c| {
+                ctx.stacked_path(c, Some(&cut), &s, &[stroke], &starts, &[], line_markers::Pass::Ink)
+            });
             let mut whole = Pixmap::new(100, 20).unwrap();
             let mut pb = PathBuilder::new();
             let (x0, y) = view.to_screen(line[0]);

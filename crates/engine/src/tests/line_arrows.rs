@@ -87,3 +87,33 @@ fn a_class_arrow_is_required() {
     s.run("layer.lineStrokes", &json!({"layer": "Rivers", "other": true, "strokes": [{"width": 1}]})).unwrap();
     assert!(!s.project.required_capabilities().contains(&crate::project::LINE_ARROWS));
 }
+
+/// What an arrow is given but doesn't read is said, once a call with the keys it reads; an arrow
+/// on a point layer's strokes is kept but said not to be drawn. A call refused for a stroke's
+/// arrow keeps nothing and says no more than why.
+#[test]
+fn unread_arrow_keys_and_unseen_arrows_are_said() {
+    let mut s = Session::new(crate::sample::world_project());
+    let line = s.map().layers.iter().find(|l| l.geometry_type() == GeometryType::Polyline && !l.graphics).map(|l| l.name.clone()).unwrap();
+    let point = s.map().layers.iter().find(|l| l.geometry_type() == GeometryType::Point && !l.graphics).map(|l| l.name.clone()).unwrap();
+    let said = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let mark = s.notice_mark();
+    let typo = json!({"layer": line, "strokes": [{"arrow": {"headLenght": 10}}, {"arrow": {"headLenght": 3, "tip": 1}}]});
+    s.run("layer.lineStrokes", &typo).unwrap();
+    let notes = said(&s, mark);
+    assert_eq!(notes.iter().filter(|n| n.contains(" ignores ")).count(), 1, "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("layer.lineStrokes arrow ignores 'headLenght', 'tip' (it reads startWidth, endWidth")),
+        "{notes:?}"
+    );
+
+    let mark = s.notice_mark();
+    let on_points = json!({"layer": point, "strokes": [{"arrow": {}, "markers": {"mark": "circle"}}]});
+    s.run("layer.lineStrokes", &on_points).unwrap();
+    assert!(said(&s, mark).iter().any(|n| n.contains("1 arrow(s) kept on a point layer's strokes but not drawn")), "{:?}", said(&s, mark));
+
+    let mark = s.notice_mark();
+    let refused = json!({"layer": line, "strokes": [{"arrow": {"tip": 1, "heads": "middle"}}]});
+    assert!(s.run("layer.lineStrokes", &refused).is_err());
+    assert!(!said(&s, mark).iter().any(|n| n.contains(" ignores ")), "{:?}", said(&s, mark));
+}

@@ -15,6 +15,11 @@ use crate::{Canvas, paint};
 /// can't take the time. Arrows left out past it are said, as marks are.
 pub(crate) const MAX_ARROWS: usize = crate::line_markers::MAX_MARKS;
 
+/// The most points one stroke's arrows on one feature are built with, so arrows along many huge
+/// arcs can't take the time either: each is drawn as it is built, and those past it are left out
+/// and said, as past [`MAX_ARROWS`].
+const MAX_ARROW_POINTS: usize = 1 << 20;
+
 /// The most points one edge of a curved arrow is drawn with between two of its corners, so a
 /// huge arc seen close up can't take the time: past about 850,000 pixels across, an arc of half a
 /// turn then strays more than [`ARC_TOLERANCE`].
@@ -295,75 +300,124 @@ fn curved_box(from: P, via: P, to: P, s: &Sizes) -> Extent {
     b
 }
 
+/// What a stroke's arrows on one feature may still take: arrows and points drawn, and points
+/// built (those not drawn too, and those built again for a shadow past the image), at most four
+/// times as many.
+struct Budget {
+    arrows: usize,
+    points: usize,
+    built: usize,
+    /// Whether an arrow was left out for want of it: once set, no more are built.
+    capped: bool,
+}
+
+impl Budget {
+    fn full() -> Self {
+        Budget { arrows: MAX_ARROWS, points: MAX_ARROW_POINTS, built: 4 * MAX_ARROW_POINTS, capped: false }
+    }
+}
+
+/// Where arrows are drawn: those whose ink (their points, grown by `pad`) meets `near`, but for
+/// those meeting `but` (drawn already). `reach` is how far past its line's vertices an arrow may
+/// reach, to skip those that can't meet `near` before building them.
+struct Window<'a> {
+    near: Extent,
+    but: Option<&'a Extent>,
+    reach: f64,
+    pad: f64,
+}
+
 /// The arrows along one run (a part of the line, device pixels), placed as QGIS places them
-/// ([`LineArrow`]), each the points it is drawn through: all of them, or only those whose
-/// surroundings `near` (`reach` round them) meet, at most `room`. Gives whether an arrow near was
-/// left out past `room`.
-fn arrows(run: &[P], a: &LineArrow, s: &Sizes, near: &Extent, reach: f64, room: usize) -> (Vec<Vec<P>>, bool) {
+/// ([`LineArrow`]), each the points it is drawn through, given to `put` one at a time as built:
+/// those `w` draws, while `budget` lasts.
+fn arrows(run: &[P], a: &LineArrow, s: &Sizes, w: &Window<'_>, budget: &mut Budget, put: &mut dyn FnMut(Vec<P>)) {
     let n = run.len();
-    let mut out = Vec::new();
-    let grown = |b: Extent| Extent::new(b.min_x - reach, b.min_y - reach, b.max_x + reach, b.max_y + reach).intersects(near);
+    let grown = |b: Extent, by: f64| Extent::new(b.min_x - by, b.min_y - by, b.max_x + by, b.max_y + by);
     let meets = |pts: &[P]| {
         let mut b = Extent::EMPTY;
         pts.iter().for_each(|p| b.expand(Coord::new(p.0, p.1)));
-        grown(b)
+        grown(b, w.reach).intersects(&w.near)
     };
-    let meets_curve = |po: P, pm: P, pd: P| grown(curved_box(po, pm, pd, s));
-    let capped = std::cell::Cell::new(false);
-    let take = |out: &mut Vec<Vec<P>>, poly: Vec<P>| {
-        if poly.len() >= 3 {
-            if out.len() < room {
-                out.push(poly);
-            } else {
-                capped.set(true);
-            }
+    let meets_curve = |po: P, pm: P, pd: P| grown(curved_box(po, pm, pd, s), w.reach).intersects(&w.near);
+    // Takes an arrow built, drawing it where it shows; gives whether there is room for more.
+    let mut take = |poly: Vec<P>| -> bool {
+        if budget.capped {
+            return false;
         }
+        if poly.len() < 3 {
+            return true;
+        }
+        // Built, so counted whether drawn or not: the work it took.
+        if poly.len() > budget.built {
+            budget.capped = true;
+            return false;
+        }
+        budget.built -= poly.len();
+        let mut b = Extent::EMPTY;
+        poly.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).for_each(|p| b.expand(Coord::new(p.0, p.1)));
+        // Its outline, not only its box: an arrow along a diagonal passing by the image has a box
+        // that meets it.
+        let meets_ink = |e: &Extent| {
+            let e = grown(*e, w.pad);
+            let b = grown(b, w.pad);
+            b.intersects(&e)
+                && (e.contains(Coord::new(b.min_x, b.min_y)) && e.contains(Coord::new(b.max_x, b.max_y))
+                    || crate::clip_ring(&poly, &e).len() >= 3)
+        };
+        if b.is_empty() || !meets_ink(&w.near) || w.but.is_some_and(meets_ink) {
+            return true;
+        }
+        if budget.arrows == 0 || poly.len() > budget.points {
+            budget.capped = true;
+            return false;
+        }
+        budget.arrows -= 1;
+        budget.points -= poly.len();
+        put(poly);
+        true
     };
-    let (Some(&first), Some(&last)) = (run.first(), run.last()) else { return (out, false) };
+    let (Some(&first), Some(&last)) = (run.first(), run.last()) else { return };
     match (a.curved, a.per_segment) {
         // Along the circle through the first, the middle (the one at n / 2, counting from 0: past
         // the centre for an even count) and the last vertex.
-        (true, false) if n >= 3 => {
-            let mid = run[n / 2];
-            if meets_curve(first, mid, last) {
-                take(&mut out, curved(first, mid, last, s));
+        (true, false) => {
+            if let Some(&mid) = run.get(n / 2).filter(|_| n >= 3) {
+                if meets_curve(first, mid, last) {
+                    take(curved(first, mid, last, s));
+                }
+            } else if meets(&[first, last]) {
+                take(straight(first, last, s));
             }
         }
         // Along the circle through each two segments in turn, a last one left alone straight.
         (true, true) => {
             for i in (0..n.saturating_sub(1)).step_by(2) {
-                if capped.get() {
+                let room = if let Some(&[po, pm, pd]) = run.get(i..i + 3) {
+                    !meets_curve(po, pm, pd) || take(curved(po, pm, pd, s))
+                } else if let Some(&[po, pd]) = run.get(i..i + 2) {
+                    !meets(&[po, pd]) || take(straight(po, pd, s))
+                } else {
+                    true
+                };
+                if !room {
                     break;
-                }
-                if let Some(&[po, pm, pd]) = run.get(i..i + 3) {
-                    if meets_curve(po, pm, pd) {
-                        take(&mut out, curved(po, pm, pd, s));
-                    }
-                } else if let Some(&[po, pd]) = run.get(i..i + 2)
-                    && meets(&[po, pd])
-                {
-                    take(&mut out, straight(po, pd, s));
                 }
             }
         }
         (false, true) => {
-            for w in run.windows(2) {
-                if capped.get() {
+            for seg in run.windows(2) {
+                if meets(seg) && !take(straight(seg[0], seg[1], s)) {
                     break;
-                }
-                if meets(w) {
-                    take(&mut out, straight(w[0], w[1], s));
                 }
             }
         }
-        // Straight from the first vertex to the last (curved, a line of one segment).
-        _ => {
+        // Straight from the first vertex to the last.
+        (false, false) => {
             if meets(&[first, last]) {
-                take(&mut out, straight(first, last, s));
+                take(straight(first, last, s));
             }
         }
     }
-    (out, capped.get())
 }
 
 /// How far from its line (points) an arrow of a stroke `width` points wide and shifted `offset`
@@ -395,10 +449,11 @@ pub(crate) fn bulge(e: &Extent) -> f64 {
 /// too; `None` for none.
 pub(crate) fn ink(pts: &[(f64, f64)], a: &LineArrow, width: f32, offset: f32, ppp: f32) -> Option<Extent> {
     let s = Sizes::of(a, offset, ppp);
-    let everywhere = Extent::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
-    let (polys, _) = arrows(pts, a, &s, &everywhere, 0.0, MAX_ARROWS);
+    let everywhere = Window { near: Extent::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX), but: None, reach: 0.0, pad: 0.0 };
     let mut b = Extent::EMPTY;
-    polys.iter().flatten().filter(|p| p.0.is_finite() && p.1.is_finite()).for_each(|p| b.expand(Coord::new(p.0, p.1)));
+    arrows(pts, a, &s, &everywhere, &mut Budget::full(), &mut |poly| {
+        poly.iter().filter(|p| p.0.is_finite() && p.1.is_finite()).for_each(|p| b.expand(Coord::new(p.0, p.1)))
+    });
     let outlined = a.outline.is_some_and(|o| o.a() > 0) && width > 0.0;
     let o = if outlined { 2.0 * f64::from((width * ppp).max(crate::MIN_STROKE_PX)) } else { 0.0 };
     (!b.is_empty()).then(|| Extent::new(b.min_x - o, b.min_y - o, b.max_x + o, b.max_y + o))
@@ -424,9 +479,15 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], a: &LineArrow, fill: Rgba, wid
     let s = Sizes::of(a, offset, ppp);
     let outline = a.outline.filter(|c| c.a() > 0 && width > 0.0);
     let reach = f64::from(reach(a, width, offset) * ppp) + 2.0;
-    // The image, and as far past it as a drop shadow reaches onto it.
+    let stroke =
+        Stroke { width: (width * ppp).max(crate::MIN_STROKE_PX), line_cap: LineCap::Butt, line_join: LineJoin::Miter, ..Stroke::default() };
+    // How far an arrow's ink reaches past its points: its outline's mitred corners, and a pixel
+    // of smoothing.
+    let pad = (if outline.is_some() { 2.0 * f64::from(stroke.width) } else { 0.0 }) + 1.0;
+    let image = Extent::new(0.0, 0.0, f64::from(pm.width()), f64::from(pm.height()));
+    // As far past the image as a drop shadow reaches onto it.
     let past = pm.drawn_past();
-    let near = Extent::new(
+    let padded = Extent::new(
         -f64::from(past.left),
         -f64::from(past.top),
         f64::from(pm.width()) + f64::from(past.right),
@@ -434,38 +495,38 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], a: &LineArrow, fill: Rgba, wid
     );
     // Far vertices of an arrow seen close up would be millions of pixels away, which the
     // rasteriser can't take: each is cut to a box round the image, the same inside it.
-    let pad = reach + 16.0;
-    let clip = Extent::new(near.min_x - pad, near.min_y - pad, near.max_x + pad, near.max_y + pad);
-    let stroke =
-        Stroke { width: (width * ppp).max(crate::MIN_STROKE_PX), line_cap: LineCap::Butt, line_join: LineJoin::Miter, ..Stroke::default() };
-    let mut room = MAX_ARROWS;
-    let mut capped = false;
-    for run in runs {
-        if capped {
-            break;
+    let cut = reach + 16.0;
+    let clip = Extent::new(padded.min_x - cut, padded.min_y - cut, padded.max_x + cut, padded.max_y + cut);
+    let mut fill_one = |poly: Vec<P>| {
+        let inside = poly.iter().all(|p| clip.contains(Coord::new(p.0, p.1)));
+        let poly = if inside { poly } else { crate::clip_ring(&poly, &clip) };
+        let mut pts = poly.iter().filter(|p| p.0.is_finite() && p.1.is_finite());
+        let Some(p0) = pts.next() else { return };
+        let mut pb = PathBuilder::new();
+        pb.move_to(p0.0 as f32, p0.1 as f32);
+        pts.for_each(|p| pb.line_to(p.0 as f32, p.1 as f32));
+        pb.close();
+        let Some(path) = pb.finish() else { return };
+        if fill.a() > 0 {
+            pm.fill_path(&path, &paint(fill, 1.0), FillRule::EvenOdd, Transform::identity(), None);
         }
-        let (polys, left_out) = arrows(run.points(), a, &s, &near, reach, room);
-        capped |= left_out;
-        room = room.saturating_sub(polys.len());
-        for poly in polys {
-            let inside = poly.iter().all(|p| clip.contains(Coord::new(p.0, p.1)));
-            let poly = if inside { poly } else { crate::clip_ring(&poly, &clip) };
-            let mut pts = poly.iter().filter(|p| p.0.is_finite() && p.1.is_finite());
-            let Some(p0) = pts.next() else { continue };
-            let mut pb = PathBuilder::new();
-            pb.move_to(p0.0 as f32, p0.1 as f32);
-            pts.for_each(|p| pb.line_to(p.0 as f32, p.1 as f32));
-            pb.close();
-            let Some(path) = pb.finish() else { continue };
-            if fill.a() > 0 {
-                pm.fill_path(&path, &paint(fill, 1.0), FillRule::EvenOdd, Transform::identity(), None);
+        if let Some(o) = outline {
+            pm.stroke_path(&path, &paint(o, 1.0), &stroke, Transform::identity(), None);
+        }
+    };
+    // The image's arrows first, with all the room, as without a shadow; those past its edge, for
+    // their shadow, with what's left.
+    let windows = [Window { near: image, but: None, reach, pad }, Window { near: padded, but: Some(&image), reach, pad }];
+    let mut budget = Budget::full();
+    for w in windows.iter().take(if past.is_none() { 1 } else { 2 }) {
+        for run in runs {
+            if budget.capped {
+                break;
             }
-            if let Some(o) = outline {
-                pm.stroke_path(&path, &paint(o, 1.0), &stroke, Transform::identity(), None);
-            }
+            arrows(run.points(), a, &s, w, &mut budget, &mut fill_one);
         }
     }
-    capped
+    budget.capped
 }
 
 #[cfg(test)]

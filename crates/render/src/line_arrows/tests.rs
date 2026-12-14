@@ -4,6 +4,16 @@ fn sizes(heads: ArrowHeads, half: ArrowHalf) -> Sizes {
     Sizes { start_width: 4.0, width: 4.0, head_length: 10.0, head_thickness: 8.0, heads, half, offset: 0.0 }
 }
 
+/// The arrows [`arrows`] gives along `run` near `near` (`reach` round it), at most `room`, and
+/// whether one was left out past it.
+fn placed(run: &[P], a: &LineArrow, s: &Sizes, near: &Extent, reach: f64, room: usize) -> (Vec<Vec<P>>, bool) {
+    let w = Window { near: *near, but: None, reach, pad: 0.0 };
+    let mut budget = Budget { arrows: room, ..Budget::full() };
+    let mut out = Vec::new();
+    arrows(run, a, s, &w, &mut budget, &mut |poly| out.push(poly));
+    (out, budget.capped)
+}
+
 fn close(a: &[P], b: &[P]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p.0 - q.0).abs() < 1e-9 && (p.1 - q.1).abs() < 1e-9)
 }
@@ -92,7 +102,7 @@ fn arrows_are_placed_per_part_or_per_segment() {
     let count = |curved: bool, per_segment: bool| {
         let a = LineArrow { curved, per_segment, ..LineArrow::default() };
         let s = sizes(ArrowHeads::End, ArrowHalf::Whole);
-        arrows(&zigzag, &a, &s, &all, 0.0, MAX_ARROWS).0.len()
+        placed(&zigzag, &a, &s, &all, 0.0, MAX_ARROWS).0.len()
     };
     assert_eq!(count(false, false), 1);
     assert_eq!(count(true, false), 1);
@@ -102,8 +112,8 @@ fn arrows_are_placed_per_part_or_per_segment() {
     let a = LineArrow { curved: false, ..LineArrow::default() };
     let s = sizes(ArrowHeads::End, ArrowHalf::Whole);
     let far = Extent::new(1e6, 1e6, 1e6 + 10.0, 1e6 + 10.0);
-    assert_eq!(arrows(&zigzag, &a, &s, &far, 20.0, MAX_ARROWS), (Vec::new(), false));
-    let (some, capped) = arrows(&zigzag, &a, &s, &all, 0.0, 2);
+    assert_eq!(placed(&zigzag, &a, &s, &far, 20.0, MAX_ARROWS), (Vec::new(), false));
+    let (some, capped) = placed(&zigzag, &a, &s, &all, 0.0, 2);
     assert_eq!((some.len(), capped), (2, true));
 }
 
@@ -168,9 +178,9 @@ fn a_curve_is_placed_by_its_arc_not_its_circle() {
     } else {
         on_circle
     };
-    assert_eq!(arrows(&run, &a, &s, &on_circle, 20.0, MAX_ARROWS), (Vec::new(), false), "far from its arc");
+    assert_eq!(placed(&run, &a, &s, &on_circle, 20.0, MAX_ARROWS), (Vec::new(), false), "far from its arc");
     let near = Extent::new(90.0, -5.0, 110.0, 5.0);
-    assert_eq!(arrows(&run, &a, &s, &near, 20.0, MAX_ARROWS).0.len(), 1);
+    assert_eq!(placed(&run, &a, &s, &near, 20.0, MAX_ARROWS).0.len(), 1);
     // Its box holds every point it is drawn through.
     let b = curved_box(run[0], run[1], run[2], &s);
     for p in curved(run[0], run[1], run[2], &s) {
@@ -202,7 +212,7 @@ fn awkward_lines_give_an_arrow_or_none() {
     ] {
         for (curved, per_segment) in [(true, true), (true, false), (false, true), (false, false)] {
             let a = LineArrow { curved, per_segment, ..LineArrow::default() };
-            for poly in arrows(&line, &a, &s, &Extent::new(-1e3, -1e3, 1e3, 1e3), 20.0, MAX_ARROWS).0 {
+            for poly in placed(&line, &a, &s, &Extent::new(-1e3, -1e3, 1e3, 1e3), 20.0, MAX_ARROWS).0 {
                 assert!(poly.len() >= 3);
             }
             let mut pm = Canvas::new(40, 40).unwrap();
@@ -224,4 +234,32 @@ fn a_big_arc_is_drawn_smooth() {
         let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
         assert!(r - dist(mid, c) <= ARC_TOLERANCE + 1e-6, "{mid:?}");
     }
+}
+
+/// An arrow whose segment's box meets the image but which itself passes by it takes no room, so
+/// one further on still shows; arrows along huge arcs stop at the points they may take, said as
+/// left out, and each is drawn as built, none kept.
+#[test]
+fn arrows_past_the_image_take_no_room_and_huge_arcs_stop() {
+    let a = LineArrow { curved: false, per_segment: true, ..LineArrow::default() };
+    let s = sizes(ArrowHeads::End, ArrowHalf::Whole);
+    let image = Extent::new(0.0, 0.0, 100.0, 100.0);
+    // A diagonal by the image's corner, then one across it.
+    let run = [(-500.0, 300.0), (300.0, -500.0), (400.0, -500.0), (50.0, 50.0)];
+    let (polys, capped) = placed(&run, &a, &s, &image, 20.0, 1);
+    assert!(!capped && polys.len() == 1, "{} {capped}", polys.len());
+    assert!(polys[0].iter().any(|p| image.contains(Coord::new(p.0, p.1))), "the one across the image");
+
+    // Half circles round the image, a million pixels across, again and again.
+    let a = LineArrow { curved: true, per_segment: true, ..LineArrow::default() };
+    let round: Vec<P> = (0..2_000).flat_map(|_| [(-1e6, 0.0), (0.0, -1e6), (1e6, 0.0)]).collect();
+    let w = Window { near: image, but: None, reach: 20.0, pad: 0.0 };
+    let mut budget = Budget::full();
+    let (mut drawn, mut most) = (0, 0);
+    arrows(&round, &a, &s, &w, &mut budget, &mut |poly| {
+        drawn += 1;
+        most = most.max(poly.len());
+    });
+    assert!(budget.capped, "left out past the points");
+    assert!(drawn * most <= MAX_ARROW_POINTS && drawn > 0, "{drawn} × {most}");
 }
