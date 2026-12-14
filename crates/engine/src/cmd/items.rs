@@ -864,9 +864,10 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
             put.repointed.push((default.name.clone(), named, default.field.clone()));
         }
     }
-    let (repointed, lines) = l.labels.repoint_missing_fields(&l.dataset);
-    put.repointed.extend(repointed);
-    put.callout_lines = lines.len();
+    put.repointed.extend(l.labels.repoint_missing_fields(&l.dataset));
+    // Callout lines from fields the layer can't give come from another layer, so they can't come
+    // back: the setting goes, and is said (#4558).
+    put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
     // A field the layer doesn't have either (its own label field deleted) labels nothing.
     for (_, _, now) in &mut put.repointed {
         if l.dataset.field_index(now).is_none() {

@@ -1756,8 +1756,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     // Another class on the deleted field labels with Default's field instead, said (#1955). One
     // whose text is an expression shows the same text either way.
-    // A class whose callout lines start at the deleted field loses its line setting there too.
-    let (moved, lines_gone) = l.labels.repoint_fields(&l.dataset, names_removed);
+    let moved = l.labels.repoint_fields(&l.dataset, names_removed);
+    // A class whose callout lines start at the deleted field loses its line setting: it can't come back.
+    let lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let lines_note = (!lines_gone.is_empty()).then(|| {
         NoticeText::format(
             "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",

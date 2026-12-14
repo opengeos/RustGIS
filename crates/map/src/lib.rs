@@ -763,6 +763,10 @@ impl Layer {
             if let Some(removed) = removed {
                 source.saw_read_notes(&[removed.into()]);
             }
+            // The saved lines' fields may be among those gone (#4558).
+            if let Some(note) = self.labels.callout_lines_note(&self.dataset) {
+                source.saw_read_notes(&[note]);
+            }
         }
         self.touch_replacement();
         self.install(Vec::new());
@@ -5448,8 +5452,10 @@ mod tests {
         let mut class = layer.labels.default.clone();
         class.name = "Subset".into();
         layer.labels.classes.push(class);
+        layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
         let previous = layer.replacement_revision();
         layer.refresh_replaced_source().unwrap();
+        assert!(layer.labels.default.callout_from.is_some(), "kept: the columns may come back");
         assert!(layer.labels.in_order().all(|class| class.moved.is_empty()));
         assert_ne!(layer.replacement_revision(), previous, "the prior contents no longer own selected vertices");
         assert!(layer.dataset.features.is_empty());
@@ -5457,6 +5463,7 @@ mod tests {
         assert_eq!(layer.dataset.fields[0].alias.as_deref(), Some("Rank"));
         let notes = layer.source.as_mut().unwrap().take_read_notes();
         assert!(notes.iter().any(|n| n.contains("1 saved column") && n.contains("'gone'")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("callout lines that start at fields the layer doesn't give")), "{notes:?}");
         assert_eq!(notes.iter().filter(|n| n.contains("2 saved label move(s) reset")).count(), 1);
         layer.sync_source(&view, true);
         assert_eq!(layer.dataset.features.len(), 1);

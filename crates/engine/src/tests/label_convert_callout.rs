@@ -187,6 +187,37 @@ fn a_damaged_line_setting_is_said_on_opening_and_a_clean_one_is_not() {
     assert!(s.notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)), "a coded loss, for --strict");
 }
 
+/// A saved setting whose fields the layer doesn't have, or has but not as numbers, is kept and
+/// said once on opening; one that reads is not (#4558).
+#[test]
+fn a_saved_line_setting_the_layer_cannot_read_is_kept_and_said_on_opening() {
+    let clean: serde_json::Value = serde_json::to_value(&world().project).unwrap();
+    let fields = &clean["maps"][0]["layers"][0]["dataset"]["fields"];
+    let named = |ty: &str| {
+        fields.as_array().unwrap().iter().find(|f| f["ty"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(ty))).map(|f| f["name"].clone())
+    };
+    let (number, text) = (named("double").or_else(|| named("integer")).expect("a number field"), named("text").expect("a text field"));
+    let said = |setting: serde_json::Value| {
+        let mut v = clean.clone();
+        v["maps"][0]["layers"][0]["labels"]["callout_from"] = setting;
+        let s = Session::new(Project::from_json(&v.to_string()).unwrap());
+        let kept = s.map().layers[0].labels.default.callout_from.is_some();
+        let notes: Vec<String> = s
+            .notices
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine))
+            .map(|n| n.text.clone())
+            .collect();
+        (kept, notes)
+    };
+    assert_eq!(said(json!([number, number])), (true, vec![]));
+    for bad in [json!(["no_x", "no_y"]), json!([number, "no_y"]), json!([text, number])] {
+        let (kept, notes) = said(bad.clone());
+        assert!(kept, "{bad}: kept, the fields may be back by the next open");
+        assert!(notes.len() == 1 && notes[0].contains("drawn without a line until the fields return"), "{bad}: {notes:?}");
+    }
+}
+
 /// FROM_X and FROM_Y by text, from converting the crowded world (after setting `by`, if any).
 fn from_points(by: Option<serde_json::Value>) -> Vec<(String, f64, f64)> {
     let mut s = crowded();

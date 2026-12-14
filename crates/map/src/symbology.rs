@@ -3394,6 +3394,12 @@ fn de_moved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MovedLabel>, D
 }
 
 impl LabelClass {
+    /// Whether this class has a callout line setting `ds` can't give: a field it starts at is
+    /// missing or isn't numeric. The map then draws its labels without a line, from their own point.
+    pub fn callout_line_unread(&self, ds: &Dataset) -> bool {
+        self.callout_from.as_ref().is_some_and(|f| !callout_fields_read(ds, f))
+    }
+
     /// Where feature `id`'s label was moved to by hand, if it was.
     pub fn moved_to(&self, id: u64) -> Option<[f64; 2]> {
         self.moved.binary_search_by_key(&id, |m| m.id).ok().and_then(|i| self.moved.get(i)).map(|m| m.at)
@@ -4289,9 +4295,8 @@ impl Labeling {
     /// name-like one when Default's is gone too (a field deleted, a style from another layer, a
     /// service's fields changed). The class is kept, with its clause and text symbol. Returns each
     /// class moved whose text came from its field (an expression's text doesn't change) as its
-    /// name, the field it was on and the field it is on now, for the caller to say (#4382), and the
-    /// classes whose callout lines were dropped (see [`Labeling::repoint_fields`]).
-    pub fn repoint_missing_fields(&mut self, ds: &Dataset) -> (Vec<(String, String, String)>, Vec<String>) {
+    /// name, the field it was on and the field it is on now, for the caller to say (#4382).
+    pub fn repoint_missing_fields(&mut self, ds: &Dataset) -> Vec<(String, String, String)> {
         let was: Vec<(usize, String)> = self
             .classes
             .iter()
@@ -4299,25 +4304,19 @@ impl Labeling {
             .filter(|(_, c)| ds.field_index(&c.field).is_none() && !labels_by_text(c, ds))
             .map(|(i, c)| (i, c.field.clone()))
             .collect();
-        let (_, lines) = self.repoint_fields(ds, |_| false);
-        let moved = was
-            .into_iter()
+        self.repoint_fields(ds, |_| false);
+        was.into_iter()
             .filter_map(|(i, named)| self.classes.get(i).map(|c| (c.name.clone(), named, c.field.clone())))
             // A class on no field (one a layer without fields had) that stays on none moved nowhere.
             .filter(|(_, named, now)| named != now)
-            .collect();
-        (moved, lines)
+            .collect()
     }
 
     /// As [`Labeling::repoint_missing_fields`], and also every class on a field name `gone` says
     /// was deleted, even when the name now finds another field (one named the same but for case)
     /// or its text is an expression. Returns the names of the classes `gone` moved whose text came
-    /// from their field (an expression's text doesn't change), and the names of the classes whose
-    /// callout line setting was dropped because a field it starts at is `gone` or `ds` doesn't
-    /// have it: the rest of the setting would draw from each label's own point as if there were
-    /// none (#4558). Every route that changes a layer's fields or takes a style from another layer
-    /// ends here, so the caller only says what came back.
-    pub fn repoint_fields(&mut self, ds: &Dataset, gone: impl Fn(&str) -> bool) -> (Vec<String>, Vec<String>) {
+    /// from their field (an expression's text doesn't change).
+    pub fn repoint_fields(&mut self, ds: &Dataset, gone: impl Fn(&str) -> bool) -> Vec<String> {
         // Default's field, or (it is gone too, cleared by a refresh) the first name-like one, so
         // a class isn't left on no field.
         let fallback = match ds.field_index(&self.default.field) {
@@ -4328,13 +4327,6 @@ impl Labeling {
         // label from, unless it was deleted.)
         let by_text = |c: &LabelClass| labels_by_text(c, ds);
         let mut moved = Vec::new();
-        let mut lines = Vec::new();
-        for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
-            if c.callout_from.as_ref().is_some_and(|f| f.iter().any(|n| gone(n) || ds.field_index(n).is_none())) {
-                c.callout_from = None;
-                lines.push(c.name.clone());
-            }
-        }
         for c in &mut self.classes {
             // A class on a deleted field labels another field now, even if it's named alike; one
             // whose text is an expression shows the same text, so it isn't counted.
@@ -4347,13 +4339,50 @@ impl Labeling {
                 c.field.clone_from(&fallback);
             }
         }
-        (moved, lines)
+        moved
+    }
+
+    /// The classes whose callout line setting can't be read on `ds` (see
+    /// [`LabelClass::callout_line_unread`]), by name. Every route that changes a layer's fields or
+    /// brings labels from elsewhere asks this one place (#4558), then drops the setting
+    /// ([`Labeling::drop_callout_lines`]) where it can't come back or keeps it and says so where it can.
+    pub fn callout_lines_unread(&self, ds: &Dataset) -> Vec<String> {
+        self.in_order().filter(|c| c.callout_line_unread(ds)).map(|c| c.name.clone()).collect()
+    }
+
+    /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a
+    /// line until the fields return; none when every setting reads.
+    pub fn callout_lines_note(&self, ds: &Dataset) -> Option<rustgis_data::loss::Note> {
+        let n = self.callout_lines_unread(ds).len();
+        (n > 0).then(|| {
+            rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedCalloutLine,
+                format!("{n} label class(es) have callout lines that start at fields the layer doesn't give now, so their labels are drawn without a line until the fields return"),
+            )
+        })
+    }
+
+    /// Takes the callout line setting off every class `unread` says of, returning their names.
+    pub fn drop_callout_lines(&mut self, unread: impl Fn(&[String; 2]) -> bool) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
+            if c.callout_from.as_ref().is_some_and(&unread) {
+                c.callout_from = None;
+                dropped.push(c.name.clone());
+            }
+        }
+        dropped
     }
 
     /// Off, on the first text field that looks like a name, with only its Default class.
     pub fn default_for(ds: &Dataset) -> Labeling {
         Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new(), obstacle_weight: 0 }
     }
+}
+
+/// Whether both of a callout line's fields are numeric fields of `ds`.
+pub fn callout_fields_read(ds: &Dataset, fields: &[String; 2]) -> bool {
+    fields.iter().all(|name| ds.field_index(name).and_then(|i| ds.fields.get(i)).is_some_and(|f| f.ty.is_numeric()))
 }
 
 /// Whether `c`'s text is an expression that reads on `ds`, so its field doesn't give its text.

@@ -474,9 +474,11 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             if lost > 0 {
                 notes.push((layer.name.clone(), lost));
             }
-            let (moved_classes, lines) = layer.labels.repoint_missing_fields(&layer.dataset);
+            let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
+            // Kept, as the expressions above are: a field may come back, and with it the lines.
             let name = crate::clip(&layer.name, 60);
-            line_classes.extend(lines.into_iter().map(|class| format!("{name} \u{203a} {class}")));
+            line_classes
+                .extend(layer.labels.callout_lines_unread(&layer.dataset).into_iter().map(|class| format!("{name} \u{203a} {class}")));
             if !moved_classes.is_empty() {
                 // Named with its layer, for one notice for the refresh.
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));
@@ -518,7 +520,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     }
     if !line_classes.is_empty() {
         let text = format!(
-            "{} label class(es) in the refreshed service layers had callout lines that start at fields the service no longer has, so they are dropped",
+            "{} label class(es) in the refreshed service layers have callout lines that start at fields the service doesn't give now, so their labels are drawn without a line until the fields return",
             line_classes.len()
         );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text.into());

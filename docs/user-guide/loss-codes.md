@@ -433,14 +433,17 @@ the moves belong to.
 
 A callout's line back to its feature was left out: Convert To Annotation could not give the feature's
 point in longitude and latitude, a saved callout line setting of a label class did not read when a
-project was opened, or the fields its lines start at were deleted or are missing from the layer a style
-was put on. The label is drawn without that line.
+project was opened, the fields its lines start at were deleted or are missing from the layer a style
+was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a
+project opened). The label is drawn without that line.
 
 **Where you see it:** converting a layer's labels (`labels.convert`) whose class has callouts, for
 a label with a line; opening a project whose label class holds a callout line setting that is
 not two field names; deleting `FROM_X` or `FROM_Y` from an annotation; or applying a style or
 repairing a data source whose annotation fields the layer doesn't have (a replacement file without
-them is refused instead).
+them is refused instead). Refreshing a service, replacing a source's contents or opening a project
+whose layer lacks the fields keeps the setting and says so: the labels are drawn without a line, and
+the lines come back when the fields do.
 
 **What to do:** Convert the layer again in a system that can be given in longitude and latitude, or
 draw the line yourself; for a saved setting, convert the layer's labels again.
