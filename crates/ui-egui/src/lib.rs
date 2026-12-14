@@ -6944,8 +6944,7 @@ impl RustGisApp {
                     return Err("add at least two keyframes".into());
                 }
                 self.ws.playing = if self.ws.playing.is_some() { None } else { Some((0.0, 0)) };
-                let camera = self.session.map().camera;
-                self.ws.play_held = (camera.bearing, camera.pitch);
+                self.ws.play_held = mapview::PlayHeld::now(&self.session);
             }
             "ui.exportAnimation" => {
                 if self.services.download.is_some() {

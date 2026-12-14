@@ -1098,17 +1098,39 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
 fn animate(app: &mut RustGisApp, ui: &mut Ui) {
     let Some(at) = app.ws.playing else { return };
     let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
-    app.ws.playing = play_step(app.session.map_mut(), at, app.ws.play_held, dt);
+    app.ws.playing = play_step(&mut app.session, at, app.ws.play_held, dt);
     if app.ws.playing.is_some() {
         ui.ctx().request_repaint();
     }
 }
 
-/// One step of Play: the map's camera `dt` seconds on from `t` (0 to 1) of the way from keyframe
-/// `k` to the next, and where that leaves the animation (`None` past the last keyframe). `held` is
-/// the camera's bearing and pitch as Play started, which a keyframe saved without them keeps, as
-/// the export keeps the camera's as it starts (#4497).
-pub(crate) fn play_step(m: &mut rustgis_engine::map::Map, (t, k): (f64, usize), held: (f64, f64), dt: f64) -> Option<(f64, usize)> {
+/// What Play started on: the active map's camera's bearing and pitch, and which map of which
+/// project.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlayHeld {
+    bearing: f64,
+    pitch: f64,
+    map: usize,
+    opened: u64,
+}
+
+impl PlayHeld {
+    pub(crate) fn now(s: &rustgis_engine::Session) -> Self {
+        let camera = s.map().camera;
+        PlayHeld { bearing: camera.bearing, pitch: camera.pitch, map: s.project.active_map, opened: s.opened }
+    }
+}
+
+/// One step of Play: the active map's camera `dt` seconds on from `t` (0 to 1) of the way from
+/// keyframe `k` to the next, and where that leaves the animation (`None` past the last keyframe,
+/// or once another map is active or the project was replaced: nothing is moved then). A keyframe
+/// saved without a bearing or pitch keeps the camera's as Play started (`held`), as the export
+/// keeps the camera's as it starts (#4497).
+pub(crate) fn play_step(s: &mut rustgis_engine::Session, (t, k): (f64, usize), held: PlayHeld, dt: f64) -> Option<(f64, usize)> {
+    if (s.project.active_map, s.opened) != (held.map, held.opened) {
+        return None;
+    }
+    let m = s.map_mut();
     let (Some(a), Some(b)) = (m.animation.get(k).cloned(), m.animation.get(k + 1).cloned()) else {
         return None;
     };
@@ -1117,7 +1139,7 @@ pub(crate) fn play_step(m: &mut rustgis_engine::map::Map, (t, k): (f64, usize), 
     let s = e * e * (3.0 - 2.0 * e);
     let c = Coord::new(a.center.x + (b.center.x - a.center.x) * s, a.center.y + (b.center.y - a.center.y) * s);
     let sc = rustgis_engine::map::camera::scale_between(a.scale, b.scale, s);
-    let (bearing, pitch) = rustgis_engine::map::view::Keyframe::turn_between(&a, &b, s, held);
+    let (bearing, pitch) = rustgis_engine::map::view::Keyframe::turn_between(&a, &b, s, (held.bearing, held.pitch));
     if let Some(mc) = m.to_map(c) {
         m.camera.center = mc;
     }
@@ -6604,28 +6626,57 @@ mod tests {
     fn play_turns_from_an_older_keyframe_as_the_export_does() {
         use rustgis_engine::map::view::Keyframe;
         let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
-        let m = s.map_mut();
         let at = |bearing: Option<f64>| Keyframe { center: Coord::new(10.0, 45.0), scale: 2e7, seconds: 1.0, bearing, pitch: None };
-        m.animation = vec![at(None), at(Some(60.0))];
-        m.camera.set_bearing(20.0);
-        let held = (m.camera.bearing, m.camera.pitch);
+        s.map_mut().animation = vec![at(None), at(Some(60.0))];
+        s.map_mut().camera.set_bearing(20.0);
+        let held = PlayHeld::now(&s);
         let mut playing = Some((0.0, 0));
         let mut t = 0.0;
         // Until the move ends (ten steps of 0.1 fall a hair short of 1, so it takes eleven).
         for _ in 0..12 {
             let Some(now) = playing.filter(|&(_, k)| k == 0) else { break };
-            playing = play_step(m, now, held, 0.1);
+            playing = play_step(&mut s, now, held, 0.1);
             t += 0.1f64;
             let e = t.min(1.0);
             let e = e * e * (3.0 - 2.0 * e);
             // The export's frame at the same point of the move, from the camera's 20°.
+            let m = s.map();
             let want = Keyframe::turn_between(&m.animation[0], &m.animation[1], e, (20.0, 0.0)).0;
             assert!((m.camera.bearing - want).abs() < 1e-9, "at {t}: {} rather than {want}", m.camera.bearing);
             assert!((m.camera.bearing - (20.0 + 40.0 * e)).abs() < 1e-9);
         }
-        assert!((m.camera.bearing - 60.0).abs() < 1e-9);
+        assert!((s.map().camera.bearing - 60.0).abs() < 1e-9);
         assert_eq!(playing, Some((0.0, 1)));
-        assert_eq!(play_step(m, (0.0, 1), held, 0.1), None, "past the last keyframe Play stops");
+        assert_eq!(play_step(&mut s, (0.0, 1), held, 0.1), None, "past the last keyframe Play stops");
+    }
+
+    /// Play stops when another map is made active, leaving that map's camera as it was, rather
+    /// than turning it to the first map's bearing and pitch; and when the project is replaced.
+    #[test]
+    fn play_stops_on_another_map() {
+        use rustgis_engine::map::view::Keyframe;
+        let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        let older = || Keyframe { center: Coord::new(10.0, 45.0), scale: 2e7, seconds: 1.0, bearing: None, pitch: None };
+        s.map_mut().animation = vec![older(), older()];
+        s.map_mut().camera.set_bearing(20.0);
+        s.map_mut().camera.set_pitch(10.0);
+        let held = PlayHeld::now(&s);
+        let first = s.map().name.clone();
+        let playing = play_step(&mut s, (0.0, 0), held, 0.1);
+        assert!(playing.is_some());
+        s.run("map.new", &serde_json::json!({"name": "B"})).unwrap();
+        s.run("map.activate", &serde_json::json!({"name": "B"})).unwrap();
+        assert_ne!(s.map().name, first);
+        s.map_mut().animation = vec![older(), older()];
+        s.map_mut().camera.set_bearing(80.0);
+        s.map_mut().camera.set_pitch(40.0);
+        let before = s.map().camera;
+        assert_eq!(play_step(&mut s, playing.unwrap(), held, 0.1), None);
+        assert_eq!(s.map().camera, before, "B's camera is left as it was");
+        // A project replaced, with its first map active as Play's was, stops it too.
+        s.run("map.activate", &serde_json::json!({"name": first})).unwrap();
+        s.opened += 1;
+        assert_eq!(play_step(&mut s, (0.0, 0), held, 0.1), None);
     }
 
     #[test]
