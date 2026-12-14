@@ -2074,8 +2074,8 @@ fn analysis_groups(app: &mut RustGisApp, ui: &mut Ui) {
 
 /// The view's box in Web Mercator metres for a block cut to it, cut to the world (a window wider than
 /// the zoomed-out world shows past it, and the engine refuses a box beyond it). None where the engine
-/// would refuse the box anyway: another projection, a view wholly past the world's edge, or one
-/// under the least side a block has.
+/// would refuse the box anyway: another projection, a view wholly past the world's edge, one
+/// under the least side a block has, or a box the engine reads as degrees.
 fn block_view_box(m: &rustgis_engine::map::Map, (w, h): (f64, f64)) -> Option<[f64; 4]> {
     if !matches!(m.projection, rustgis_engine::map::Projection::WebMercator) {
         return None;
@@ -2099,9 +2099,8 @@ fn wall_color_params(c: egui::Color32) -> Value {
 fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
     let Some(t) = app.session.map().view.terrain.clone() else { return };
     let run = |app: &mut RustGisApp, p: Value| {
-        if let Err(e) = app.run("map.terrain", p) {
-            app.session.notify(e, true);
-        }
+        // The engine notices a refused command itself.
+        let _ = app.run("map.terrain", p);
     };
     ui.horizontal(|ui| {
         let name = ui.label(tl!("Exaggeration"));
