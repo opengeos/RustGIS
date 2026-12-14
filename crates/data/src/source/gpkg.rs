@@ -957,6 +957,8 @@ impl GpkgSource {
                 Ok(state.limit.load(Relaxed))
             }
         };
+        // The statement's memory as SQLite last measured it, for an unguarded read.
+        let mut asked_statement: Option<usize> = None;
         loop {
             if let Some(budget) = &budget {
                 let room = room_for_row(budget, row_bound)?;
@@ -995,7 +997,6 @@ impl GpkgSource {
             crate::progress::step(1)?;
             let decoder = if let Some(check) = workspace {
                 let st = r.as_ref();
-                let statement = if guarded { prepared_bytes } else { statement_bytes(st) };
                 let cells = (0..st.column_count()).fold(0usize, |bytes, col| {
                     let held = match r.get_ref(col) {
                         Ok(ValueRef::Text(s) | ValueRef::Blob(s)) => block(s.len()),
@@ -1003,7 +1004,6 @@ impl GpkgSource {
                     };
                     bytes.saturating_add(held)
                 });
-                let decoder = cache_bytes.saturating_add(statement).saturating_add(cells).saturating_add(counts).saturating_add(lengths);
                 let geometry = match r.get_ref(1) {
                     Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => {
                         split_blob(blob).map_or(0, |(_, body)| wkb::decode_workspace(body))
@@ -1016,6 +1016,27 @@ impl GpkgSource {
                     _ => None,
                 });
                 let attrs = super::gpkg_blob::attrs_workspace(width, text);
+                let rest = cache_bytes.saturating_add(cells).saturating_add(counts).saturating_add(lengths);
+                let statement = if guarded {
+                    prepared_bytes
+                } else {
+                    // MEMUSED walks the statement's program: asked for every row, it took a
+                    // fourteenth of a whole read's time. While the statement runs it measures the
+                    // program and its fixed blocks, not the values the registers hold (`cells`
+                    // counts the row's), so it doesn't change from row to row. The last answer
+                    // stands while the row's total with it is at most half the room left, and is
+                    // asked again nearer the limit.
+                    let row = rest.saturating_add(geometry).saturating_add(attrs);
+                    match (asked_statement, workspace_left) {
+                        (Some(asked), Some(left)) if asked.saturating_add(row).saturating_mul(2) <= left() => asked,
+                        _ => {
+                            let asked = statement_bytes(st);
+                            asked_statement = Some(asked);
+                            asked
+                        }
+                    }
+                };
+                let decoder = rest.saturating_add(statement);
                 check(decoder.saturating_add(geometry).saturating_add(attrs))?;
                 decoder
             } else {
