@@ -59,7 +59,11 @@ const QUIET: &[(&str, &str, &str)] = &[
     // Fields named x and y, and a row without a position, so a reader guessing the columns may
     // take the attributes: a plain note for adding the file back by hand; the trip reads the
     // exported longitude and latitude, and loses nothing.
-    ("csv", "lack a usable longitude/latitude position", "a warning about which columns to pick, not a loss"),
+    (
+        "csv",
+        "lack a usable longitude/latitude position; adding the file back may read columns",
+        "a warning about which columns to pick, not a loss",
+    ),
     ("csv", "with an apostrophe for spreadsheet protection", "what the file holds for a spreadsheet; the reader takes the apostrophe off"),
 ];
 
