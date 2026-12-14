@@ -7993,8 +7993,9 @@ fn render_frame_attempt(
             }
             // An upright marker shows its own selection; non-point features in a mixed Point layer
             // still show their ground selection highlight. A streamed layer's chunks leave theirs
-            // to its own pass, after the layer, where it is one ([`selection_apart`]).
-            for row in selection.iter() {
+            // to its own pass, after the layer, where it is one ([`selection_apart`]): their
+            // selection is empty then, which this says outright.
+            for row in selection.iter().filter(|_| !apart) {
                 if let Some(Some(g)) = geoms.get(*row)
                     && rows.get(*row) == Some(&true)
                 {
