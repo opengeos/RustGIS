@@ -150,8 +150,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
         named_fonts: false,
         select,
     };
-    let Some(settled) =
-        crate::textform::section(ui, "Text", |ui| crate::textform::show(ui, ("graphic_format", k), &[graphics::TOKENS], Vec::new, fields))
+    // Not changed while another project is read to open: what changed would keep it from landing.
+    let frozen = crate::reading_a_project(app);
+    let Some(settled) = ui
+        .add_enabled_ui(!frozen, |ui| {
+            crate::textform::section(ui, "Text", |ui| {
+                crate::textform::show(ui, ("graphic_format", k), &[graphics::TOKENS], Vec::new, fields)
+            })
+        })
+        .inner
     else {
         app.graphic_format.refused = refused;
         return;
@@ -221,6 +228,11 @@ pub(crate) fn save_draft(app: &mut RustGisApp) {
 /// a refused text stays in the box the pane shows it in. One for another project or map, or for
 /// a graphic that is gone, is dropped, and that is said.
 fn commit_draft(app: &mut RustGisApp) {
+    // Kept while a project is read to open, as the project can't change meanwhile: saved as the
+    // open lands, so the open sees it and is left (or, cancelled, as it ends).
+    if crate::reading_a_project(app) {
+        return;
+    }
     let Some((k, opened, text)) = app.graphic_format.draft.take() else { return };
     let (map, layer, row) = k;
     let here = opened == app.session.opened && map == app.session.map().instance_id();

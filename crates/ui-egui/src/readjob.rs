@@ -2698,6 +2698,8 @@ mod tests {
         // The interface doesn't change the project while another is read to open.
         let refused = app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap_err();
         assert!(refused.contains("A project is opening"), "{refused}");
+        // And says so, for controls that don't show what they're answered (the Format pane's).
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains("A project is opening")), "{:?}", app.session.notices);
         // The Assistant or a script changes it on the session: the open is left.
         app.session.run("layer.rename", &json!({"layer": "Cities", "name": "Towns of the world"})).unwrap();
         landed(&mut app, 60);
@@ -2798,6 +2800,17 @@ mod tests {
         // A file it can't open is refused as it is asked, and leaves the open under way.
         let missing = dir.path().join("missing.rgis").display().to_string();
         assert!(app.run("project.open", json!({"path": missing})).is_err());
+        // So is one it can't read (unless run as root, who reads any file).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked.rgis");
+            std::fs::write(&locked, "{}").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&locked).is_err() {
+                assert!(app.run("project.open", json!({"path": locked.display().to_string()})).is_err());
+            }
+        }
         app.run("project.open", second).unwrap();
         landed(&mut app, 60);
         assert_eq!(app.session.project.name, "Second");

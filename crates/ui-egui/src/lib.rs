@@ -4470,7 +4470,7 @@ impl RustGisApp {
                     return readjob::hold_for_open(self, id, params);
                 }
                 if matches!(id, "service.add" | "layer.repairSource") {
-                    return Err(tl!("A project is opening: wait for it, or cancel it, then try again.").into());
+                    return Err(self.refused_while_opening(id));
                 }
             }
             if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
@@ -4609,7 +4609,7 @@ impl RustGisApp {
         // be lost, or keep the open from landing. Looking around, Add Data (which waits for the
         // open and goes into its project) and replacing it again are fine.
         if reading_a_project(self) && rustgis_engine::cmd::spec(id).is_some_and(changes_project) {
-            return Err(tl!("A project is opening: wait for it, or cancel it, then try again.").into());
+            return Err(self.refused_while_opening(id));
         }
         self.run_with_prepared(id, params, AppDispatch::Direct)
     }
@@ -4644,6 +4644,15 @@ impl RustGisApp {
     }
 
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
+    /// `id` refused as it would change the project another replaces as it opens: said, as the
+    /// controls that ask for it (the Format pane's) don't say what they're answered.
+    fn refused_while_opening(&mut self, id: &str) -> String {
+        let error = tl!("A project is opening: wait for it, or cancel it, then try again.").to_string();
+        let mark = self.session.notice_mark();
+        self.command_failed(id, &error, mark);
+        error
+    }
+
     fn command_failed(&mut self, id: &str, error: &str, notice_mark: u64) {
         let text = rustgis_engine::Session::redacted(error);
         log::info!("{id}: {}", text.as_str());

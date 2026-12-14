@@ -980,11 +980,13 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
     // as it lands, or no file it can read.
     let path = super::ps(p, "path").map(PathBuf::from).ok_or("path is required")?;
     let place = OpenPlace::of(&path)?;
-    // Only its metadata on the window's thread, which never waits: a file it can't read fails as
-    // its read lands.
+    // A regular file, by its metadata, before it is opened: opening a named pipe would wait for a
+    // writer on the window's thread. Then opened, so one it can't read is refused before it replaces
+    // an open asked for earlier; opening a regular file doesn't wait.
     if !std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
+    std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
     Ok(Some(super::reads::ahead("Open Project", key, move || {

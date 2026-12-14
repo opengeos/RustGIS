@@ -371,6 +371,16 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         let geojson = path.trim().to_ascii_lowercase().ends_with(".geojson");
         let linked = c.link.as_ref().filter(|l| geojson || l.answered || l.linked != l.rule).map(|l| l.linked);
         let encoding = c.encoding.trim().to_owned();
+        // Asked for the project open before another started opening: not added to that one. It
+        // stays, to answer once the open ends.
+        #[cfg(not(target_arch = "wasm32"))]
+        let for_the_open = c.follows_open || !crate::reading_a_project(app);
+        #[cfg(target_arch = "wasm32")]
+        let for_the_open = true;
+        if !for_the_open {
+            app.session.notify(tl!("A project is opening: wait for it, or cancel it, then try again.").to_string(), false);
+            return;
+        }
         app.ui.choosing.remove(0);
         add_chosen(app, &path, &layers, linked, &encoding);
     } else if cancel || !open {
