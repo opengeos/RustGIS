@@ -46297,7 +46297,17 @@ fn connections_open_read_has_its_own_passwords() {
 
         assert!(password_available, "the open project's password must be available while the read waits");
         assert!(duckdb::has_password(&dsn), "discarding the read must leave the password available");
-        assert!(server.passwords.lock().unwrap().is_empty(), "the read must send no password from the open project");
+        let sent = server.passwords.lock().unwrap().clone();
+        if activated {
+            assert!(sent.is_empty(), "the read must send no password from the open project's saved connections");
+        } else {
+            // A password typed for the address serves the read, as it did before it was isolated,
+            // so a session that opens its layers as it reads (the command line, Python) has them.
+            assert!(
+                !sent.is_empty() && sent.iter().all(|p| p == "test password"),
+                "the read uses the password typed for its address: {sent:?}"
+            );
+        }
     }
 }
 

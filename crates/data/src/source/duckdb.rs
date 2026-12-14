@@ -158,9 +158,10 @@ thread_local! {
     static ISOLATED_PASSWORDS: RefCell<Option<Passwords>> = const { RefCell::new(None) };
 }
 
-/// Runs a project-file read with a fresh password cache on this thread. Passwords parsed
-/// during the read stay local to it. Database opens started after the project lands choose
-/// their logins separately.
+/// Runs a project-file read with a password cache of its own on this thread, holding only the
+/// passwords typed for an address: the open project's saved connections' logins stay its own,
+/// as the project read hasn't landed. Passwords parsed during the read stay local to it.
+/// Database opens started after the project lands choose their logins separately.
 pub fn with_isolated_passwords<T>(read: impl FnOnce() -> T) -> T {
     struct Restore(Option<Passwords>);
     impl Drop for Restore {
@@ -168,7 +169,13 @@ pub fn with_isolated_passwords<T>(read: impl FnOnce() -> T) -> T {
             ISOLATED_PASSWORDS.with(|cache| *cache.borrow_mut() = self.0.take());
         }
     }
-    let _restore = Restore(ISOLATED_PASSWORDS.with(|cache| cache.replace(Some(Passwords::new()))));
+    let typed: Passwords = with_passwords(|all| {
+        all.iter()
+            .filter(|(_, e)| e.connection_id.is_none())
+            .map(|(dsn, e)| (dsn.clone(), Entry { password: e.password.clone(), connection_id: None }))
+            .collect()
+    });
+    let _restore = Restore(ISOLATED_PASSWORDS.with(|cache| cache.replace(Some(typed))));
     read()
 }
 
