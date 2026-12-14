@@ -4826,7 +4826,9 @@ mod tests {
         // Save As writes on a thread of its own too: the project is moved once it lands.
         let save_as = |app: &mut RustGisApp, path: std::path::PathBuf| {
             app.run("project.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while crate::exportjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the save never finished");
                 std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the save's thread to finish
             }
             assert_eq!(app.session.path.as_deref(), Some(path.as_path()));

@@ -1184,6 +1184,8 @@ fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Wo
     #[cfg(not(target_arch = "wasm32"))]
     let stamped = s.capture_recovery_file && s.policy_user();
     let snapshot = s.save_snapshot();
+    // The edits the file holds: those made while it is written stay counted as unsaved.
+    let counted = s.edit_counts.clone();
     Ok(Box::new(move || {
         #[cfg(not(target_arch = "wasm32"))]
         let (report, stamp) = if stamped { project.save_stamped(&destination)? } else { (project.save(&destination)?, None) };
@@ -1196,6 +1198,9 @@ fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Wo
         let then: super::exports::Then = Box::new(move |s: &mut Session, _: &mut Value| {
             // Another project opened while this one was written: the file is written, and the
             // project open now is neither saved nor given it.
+            if let Some(name) = &named {
+                s.name_saved_snapshot(&snapshot, &was, name);
+            }
             if s.mark_snapshot_saved(snapshot) {
                 if let Some(name) = named.filter(|_| s.project.name == was) {
                     s.project.name = name;
@@ -1207,7 +1212,16 @@ fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Wo
                     let held = !s.dirty();
                     s.remember_recovery_file(&destination, stamp.filter(|_| held));
                 }
-                s.edit_counts.clear();
+                for (layer, saved) in counted {
+                    if let Some(now) = s.edit_counts.get_mut(&layer) {
+                        now.added = now.added.saturating_sub(saved.added);
+                        now.modified = now.modified.saturating_sub(saved.modified);
+                        now.deleted = now.deleted.saturating_sub(saved.deleted);
+                        if *now == super::design::EditCounts::default() {
+                            s.edit_counts.remove(&layer);
+                        }
+                    }
+                }
                 s.path = Some(destination);
             }
             let written = s.notice_mark();
