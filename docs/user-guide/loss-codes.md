@@ -300,6 +300,12 @@ An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pa
 
 **What to do:** Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there.
 
+### `dropped.package-data` { #dropped.package-data }
+
+An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), or in folders nested too deep to look through, so it was left out.
+
+**What to do:** Add that data by itself from the folder the package was unpacked to, in the packages folder.
+
 ### `dropped.package-item` { #dropped.package-item }
 
 An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt) or a style (.stylx, .style) that RustGIS does not use, so it was left out.

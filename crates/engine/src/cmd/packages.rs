@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use rustgis_data::package::{self, Contents, LeftOut, Unpacked};
 use serde_json::{Value, json};
 
-use super::{b, ps};
+use super::ps;
 use crate::{CmdResult, Session};
 
 const NAME: &str = "Add Data";
@@ -40,18 +40,20 @@ struct Opened {
     members: Vec<Member>,
 }
 
-/// One dataset to add: Add Data's parameters for it, and its read when one was made ahead.
+/// One dataset to add: Add Data's parameters for it, and its read when one was made ahead (and
+/// for a file geodatabase, its feature classes and tables read ahead too).
 struct Member {
     item: String,
     params: Value,
     ready: Option<super::reads::Ready>,
+    geodatabase: Option<rustgis_data::Result<rustgis_data::filegdb::Read>>,
 }
 
 /// What [`ahead`] read: the package opened, or why not, and the unpacking folders that couldn't
 /// be removed meanwhile.
 pub(crate) struct PackageRead {
     opened: Result<Opened, String>,
-    unremoved: Vec<PathBuf>,
+    unremoved: (Vec<PathBuf>, usize),
 }
 
 /// The key a package's read is placed under: the whole call, as `"layer"` picks what it reads.
@@ -110,7 +112,7 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
             .items
             .iter()
             .zip(&names)
-            .map(|(item, name)| Member { item: name.clone(), params: given(item, None), ready: None })
+            .map(|(item, name)| Member { item: name.clone(), params: given(item, None), ready: None, geodatabase: None })
             .collect(),
         Some(want) => {
             // Part by part, without regard to case: a dataset's parts, then what is left (its
@@ -128,7 +130,7 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 }
                 return Err(format!("{shown}: no layer '{want}' in the package (it holds: {listed})"));
             };
-            vec![Member { item: name.clone(), params: given(item, layer.as_deref()), ready: None }]
+            vec![Member { item: name.clone(), params: given(item, layer.as_deref()), ready: None, geodatabase: None }]
         }
     };
     Ok(Opened { unpacked, contents, members })
@@ -146,6 +148,13 @@ pub(crate) fn ahead(s: &Session, p: &Value, preview: bool) -> Option<super::read
             for member in &mut opened.members {
                 // A dataset's read that fails gives its failure to the command, as Add Data's own.
                 member.ready = super::layer::add_data_ahead(&member.params, preview).and_then(|work| work.run_here().ok());
+                // A geodatabase's feature classes and tables too, which Add Data reads as it adds
+                // them when the geodatabase is added by itself: here on the read thread, Cancel
+                // looked at row by row.
+                if let Some(gdb) = ps(&member.params, "path").filter(|path| rustgis_data::filegdb::is_geodatabase(Path::new(path))) {
+                    let layer = ps(&member.params, "layer").map(str::trim).filter(|l| !l.is_empty());
+                    member.geodatabase = Some(rustgis_data::filegdb::read_dir(Path::new(gdb), layer));
+                }
             }
             opened
         });
@@ -170,8 +179,12 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     let mut added = Vec::new();
     let mut layers = Vec::new();
     let mut failed = Vec::new();
-    for Member { item, params, ready } in members {
-        match super::reads::placing(s, ready, |s| super::layer::add_data_file(s, &params)) {
+    for Member { item, params, ready, geodatabase } in members {
+        let add = |s: &mut Session| match (geodatabase, ps(&params, "path")) {
+            (Some(read), Some(gdb)) => super::layer::add_geodatabase_with(s, &params, gdb, Some(read)),
+            _ => super::layer::add_data_file(s, &params),
+        };
+        match super::reads::placing(s, ready, add) {
             Ok(result) => {
                 match result.get("layers").and_then(Value::as_array) {
                     Some(names) => layers.extend(names.iter().cloned()),
@@ -240,15 +253,33 @@ fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
             ),
             LeftOut::Toolbox => (rustgis_data::loss::LossCode::DroppedPackageItem, if one { "toolbox" } else { "toolboxes" }),
             LeftOut::Style => (rustgis_data::loss::LossCode::DroppedPackageItem, if one { "style" } else { "styles" }),
+            LeftOut::Outside => {
+                let what = if one {
+                    "dataset outside its commondata and newest version folders"
+                } else {
+                    "datasets outside its commondata and newest version folders"
+                };
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedPackageData, format!("{shown}: {n} {what} left out").into());
+                continue;
+            }
+            LeftOut::TooDeep => {
+                let what = if one { "folder" } else { "folders" };
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedPackageData,
+                    format!("{shown}: {n} {what} nested too deep to look through left out, with any data in them").into(),
+                );
+                continue;
+            }
         };
         s.notify_loss(code, format!("{shown}: {n} {what} left out; its data is added without them").into());
     }
 }
 
-/// Says the unpacking folders that couldn't be removed, which take room until someone does.
-fn say_unremoved(s: &mut Session, unremoved: &[PathBuf]) {
-    if let Some(first) = unremoved.first() {
-        let more = if unremoved.len() > 1 { format!(" and {} more", unremoved.len() - 1) } else { String::new() };
+/// Says the unpacking folders that couldn't be removed (the first few, and how many in all),
+/// which take room until someone does.
+fn say_unremoved(s: &mut Session, (named, total): &(Vec<PathBuf>, usize)) {
+    if let Some(first) = named.first() {
+        let more = if *total > 1 { format!(" and {} more", total - 1) } else { String::new() };
         s.notify(
             format!("A folder left from unpacking a package couldn't be removed: {}{more}; remove it to free its room", first.display()),
             false,
@@ -289,9 +320,70 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     if !rasters.is_empty() {
         out["rasters"] = json!(rasters);
     }
-    if b(p, "link") == Some(true) {
-        // A package's datasets are copied out of it, never linked to it.
-        out["link"] = Value::Null;
-    }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A package of a GeoJSON and a geodatabase (damaged: a catalog of junk), written to `dir`.
+    fn package(dir: &Path) -> PathBuf {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+        let towns = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        for (name, text) in [
+            ("esriinfo/item.pkinfo", "<pkinfo><name>T</name><version>3.1</version><type>Map Package</type></pkinfo>"),
+            ("p30/towns.geojson", towns),
+            ("p30/data.gdb/a00000001.gdbtable", "not a table"),
+            ("p30/data.gdb/a00000001.gdbtablx", "not an index"),
+        ] {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(text.as_bytes().to_vec()))).unwrap();
+        }
+        let path = dir.join("T.mpkx");
+        std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+        path
+    }
+
+    /// A package's geodatabase is read on the read thread with its other datasets, not in the
+    /// command (which adds what was read, and says what failed).
+    #[test]
+    fn a_package_s_geodatabase_is_read_ahead() {
+        struct Dir(PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-package-gdb-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = package(&dir.0);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.0.join("Packages")));
+        let p = json!({"path": path.display().to_string()});
+        let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+        let read = ready.value.downcast_ref::<PackageRead>().unwrap();
+        let members = &read.opened.as_ref().unwrap().members;
+        let gdb = members.iter().find(|m| m.item == "p30/data.gdb").unwrap();
+        assert!(gdb.geodatabase.as_ref().is_some_and(Result::is_err), "read ahead, and failed there");
+        assert!(members.iter().find(|m| m.item == "p30/towns.geojson").unwrap().geodatabase.is_none());
+        let mark = s.notice_mark();
+        let result = super::super::reads::placing(&mut s, Some(ready), |s| add(s, &p)).unwrap();
+        assert_eq!(result["layers"].as_array().map(Vec::len), Some(1), "the GeoJSON added");
+        assert!(
+            s.notices_since(mark).iter().any(|n| n.text.contains("p30/data.gdb wasn't added") && n.loss().is_some()),
+            "{:?}",
+            s.notices_since(mark)
+        );
+    }
+
+    #[test]
+    fn every_folder_left_behind_is_counted() {
+        let mut s = Session::new(crate::Project::default());
+        let named: Vec<PathBuf> = (0..16).map(|i| PathBuf::from(format!("/p/.x.unpacking-1-{i}"))).collect();
+        let mark = s.notice_mark();
+        say_unremoved(&mut s, &(named, 40));
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("/p/.x.unpacking-1-0 and 39 more")), "{:?}", s.notices_since(mark));
+    }
 }

@@ -575,6 +575,12 @@ loss_codes! {
         "An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: RustGIS opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.",
         "Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there."
     ),
+    DroppedPackageData => (
+        "dropped.package-data",
+        Dropped,
+        "An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), or in folders nested too deep to look through, so it was left out.",
+        "Add that data by itself from the folder the package was unpacked to, in the packages folder."
+    ),
     DroppedPackageItem => (
         "dropped.package-item",
         Dropped,

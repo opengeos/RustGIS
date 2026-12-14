@@ -874,7 +874,8 @@ fn a_package_s_contents_are_its_common_data_and_its_newest_version_folder() {
     assert_eq!(found.version.as_deref(), Some("p30"));
     assert_eq!(found.other_versions, ["p20"]);
     // In the folders looked through: the project and map, a toolbox, a style; not p20's project.
-    assert_eq!(found.left_out, [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1)]);
+    // `other/stray.shp` lies outside them and is counted; p20's data isn't (an older version).
+    assert_eq!(found.left_out, [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1), (LeftOut::Outside, 1)]);
 }
 
 #[test]
@@ -891,4 +892,42 @@ fn versions_are_told_apart_by_number_and_a_package_without_them_is_looked_throug
     assert_eq!(found.version, None);
     assert_eq!(found.items, [PathBuf::from("data/roads.geojson"), PathBuf::from("parcels.gpkg")]);
     assert!(found.left_out.is_empty());
+}
+
+#[test]
+fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
+    let deep = format!("p30/{}x.geojson", "d/".repeat(MAX_CONTENT_DEPTH + 1));
+    let dir = folder_of(&["p30/a.geojson", "p20/old.geojson", "extras/b.geojson", "extras/more/c.shp", "empty/readme.txt", &deep]);
+    let found = contents(dir.path());
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
+    // Two datasets in `extras` (an empty folder and the older version aren't counted), and one
+    // folder past the depth.
+    assert_eq!(found.left_out, [(LeftOut::Outside, 2), (LeftOut::TooDeep, 1)]);
+    // Without them, nothing.
+    let dir = folder_of(&["p30/a.geojson", "p20/old.geojson"]);
+    assert!(contents(dir.path()).left_out.is_empty());
+}
+
+#[test]
+fn a_text_file_is_a_table_when_it_reads_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(dir.path().join("p30").join(name), text).unwrap();
+    fs::create_dir_all(dir.path().join("p30")).unwrap();
+    write("stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n");
+    write("tabbed.txt", "id\tname\n1\tA\n");
+    write("readme.txt", "This package was made for the survey.\nSee the project for details, notes, etc.\n");
+    write("one.txt", "just one line, with a comma\n");
+    let names: Vec<PathBuf> = contents(dir.path()).items;
+    assert_eq!(names, [PathBuf::from("p30/stations.txt"), PathBuf::from("p30/tabbed.txt")]);
+}
+
+#[test]
+fn every_folder_that_couldn_t_be_removed_is_counted() {
+    let _ = take_unremoved();
+    for i in 0..40 {
+        unremoved(PathBuf::from(format!("/p/.x.unpacking-1-{i}")));
+    }
+    let (named, total) = take_unremoved();
+    assert_eq!((named.len(), total), (MAX_UNREMOVED_NAMED, 40));
+    assert_eq!(take_unremoved(), (Vec::new(), 0));
 }

@@ -1127,24 +1127,28 @@ fn damaged(shown: &str, e: sevenz_rust2::Error) -> DataError {
 }
 
 thread_local! {
-    /// The hidden unpacking folders this thread's unpacks couldn't remove ([`take_unremoved`]).
-    static UNREMOVED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The hidden unpacking folders this thread's unpacks couldn't remove (the first few), and how
+    /// many in all ([`take_unremoved`]).
+    static UNREMOVED: std::cell::RefCell<(Vec<PathBuf>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }
+
+/// The most unremoved folders kept by name; a disk refusing them all would otherwise grow the list.
+const MAX_UNREMOVED_NAMED: usize = 16;
 
 fn unremoved(folder: PathBuf) {
     UNREMOVED.with(|u| {
-        let mut u = u.borrow_mut();
-        // A few are enough to say; a disk refusing them all would otherwise grow the list.
-        if u.len() < 16 {
-            u.push(folder);
+        let (named, total) = &mut *u.borrow_mut();
+        *total = total.saturating_add(1);
+        if named.len() < MAX_UNREMOVED_NAMED {
+            named.push(folder);
         }
     });
 }
 
 /// The hidden unpacking folders that the unpacks made on this thread since the last call couldn't
-/// remove: their own after an error or Cancel, or one a killed unpack left. They take room until
-/// someone removes them; the caller says so.
-pub fn take_unremoved() -> Vec<PathBuf> {
+/// remove (their own after an error or Cancel, or one a killed unpack left): the first few, and how
+/// many in all. They take room until someone removes them; the caller says so.
+pub fn take_unremoved() -> (Vec<PathBuf>, usize) {
     UNREMOVED.with(|u| std::mem::take(&mut *u.borrow_mut()))
 }
 
@@ -1173,6 +1177,13 @@ pub enum LeftOut {
     Toolbox,
     /// A style (`.stylx`, `.style`).
     Style,
+    /// A dataset outside the folders looked through: in a folder at the package's top that is
+    /// neither `commondata/` nor a version folder (the older version folders aren't counted:
+    /// [`Contents::other_versions`] says them).
+    Outside,
+    /// A folder nested deeper than the datasets are looked for ([`MAX_CONTENT_DEPTH`]), not
+    /// looked through.
+    TooDeep,
 }
 
 impl LeftOut {
@@ -1214,18 +1225,27 @@ pub fn contents(folder: &Path) -> Contents {
     }
     versions.sort();
     let mut left: std::collections::BTreeMap<LeftOut, usize> = std::collections::BTreeMap::new();
-    let mut look = |found: &mut Contents, relative: &Path| walk(folder, relative, 0, &mut found.items, &mut left);
     if let Some((_, newest)) = versions.pop() {
         found.other_versions = versions.into_iter().rev().map(|(_, name)| name).collect();
-        // `commondata/` and the newest version folder; other folders at the top aren't data.
-        for top in tops.iter().filter(|t| t.as_os_str().eq_ignore_ascii_case("commondata")) {
-            look(&mut found, top);
+        // `commondata/` and the newest version folder. Datasets in other folders at the top are
+        // counted, not opened.
+        for top in &tops {
+            if top.as_os_str().eq_ignore_ascii_case("commondata") {
+                walk(folder, top, 0, &mut found.items, &mut left);
+            } else {
+                let mut outside = Vec::new();
+                let mut ignored = std::collections::BTreeMap::new();
+                walk(folder, top, 0, &mut outside, &mut ignored);
+                if !outside.is_empty() {
+                    *left.entry(LeftOut::Outside).or_default() += outside.len();
+                }
+            }
         }
-        look(&mut found, Path::new(&newest));
+        walk(folder, Path::new(&newest), 0, &mut found.items, &mut left);
         found.version = Some(newest);
     } else {
         for top in &tops {
-            look(&mut found, top);
+            walk(folder, top, 0, &mut found.items, &mut left);
         }
         // Files at the top too.
         walk_files(folder, Path::new(""), &mut found.items, &mut left);
@@ -1245,6 +1265,7 @@ fn version_number(name: &str) -> Option<u64> {
 /// Looks through `relative` (a folder inside `root`) and the folders in it, `depth` deep so far.
 fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, left: &mut std::collections::BTreeMap<LeftOut, usize>) {
     if depth > MAX_CONTENT_DEPTH {
+        *left.entry(LeftOut::TooDeep).or_default() += 1;
         return;
     }
     let path = root.join(relative);
@@ -1296,8 +1317,12 @@ fn walk_files(root: &Path, relative: &Path, items: &mut Vec<PathBuf>, left: &mut
 /// of its own.
 fn is_data_file(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> bool {
     // Metadata and notes, which packages hold beside their data, and a raster's companions.
-    if matches!(ext, "xml" | "txt" | "html" | "htm" | "ovr" | "aux" | "rrd" | "lock") {
+    if matches!(ext, "xml" | "html" | "htm" | "ovr" | "aux" | "rrd" | "lock") {
         return false;
+    }
+    // A text file is a table when it looks like one; otherwise it is notes (a README).
+    if ext == "txt" {
+        return looks_tabular(path);
     }
     // A Shapefile's companions (its `.dbf` too) belong to its `.shp`.
     if crate::formats::is_companion(ext) && beside.contains(&format!("{stem}.shp")) {
@@ -1308,6 +1333,22 @@ fn is_data_file(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) ->
         return crate::raster::world::places(path);
     }
     crate::formats::by_extension(ext).is_some() || crate::raster::is_raster_name(&format!("x.{ext}"))
+}
+
+/// Whether the text file at `path` begins like a delimited table: its first two lines split into
+/// the same number (two or more) of columns by a comma, tab, semicolon or bar.
+fn looks_tabular(path: &Path) -> bool {
+    let mut head = Vec::new();
+    if File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head)).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&head);
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let (Some(first), Some(second)) = (lines.next(), lines.next()) else { return false };
+    [',', '\t', ';', '|'].iter().any(|d| {
+        let n = first.matches(*d).count();
+        n >= 1 && second.matches(*d).count() == n
+    })
 }
 
 /// Whether `path` names a file geodatabase's folder (`….gdb`).
