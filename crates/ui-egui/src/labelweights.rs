@@ -43,10 +43,19 @@ struct Row {
 }
 
 fn rows(app: &RustGisApp) -> Vec<Row> {
-    let layers = &app.session.map().layers;
+    let map = app.session.map();
+    // As the Layers pane lists them: a service's layers together at its topmost one, by name.
+    let mut layers: Vec<_> = map.layers.iter().enumerate().collect();
+    layers.sort_by_cached_key(|&(at, l)| {
+        let holds = |g: &&rustgis_engine::map::ServiceGroup, id| g.children.iter().any(|c| c.layer == id);
+        match map.service_groups.iter().find(|g| holds(g, l.id)) {
+            Some(g) => (map.layers.iter().position(|o| holds(&g, o.id)), l.name.to_lowercase(), l.id),
+            None => (Some(at), String::new(), l.id),
+        }
+    });
     layers
-        .iter()
-        .map(|l| {
+        .into_iter()
+        .map(|(_, l)| {
             let classes = l.labels.enabled && !l.is_raster();
             let classes = classes.then(|| l.labels.in_order()).into_iter().flatten().map(|it| {
                 let name = (!std::ptr::eq(it, &l.labels.default)).then_some(it.name.as_str());
@@ -65,7 +74,8 @@ fn rows(app: &RustGisApp) -> Vec<Row> {
 
 fn content(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let rows = rows(app);
-    let mut set = None;
+    // Every box that settled: assistive technology can set two in one frame.
+    let mut sets = Vec::new();
     ui.label(RichText::new(tl!("Labels")).font(semibold(14.0)));
     if rows.iter().all(|r| r.classes.is_empty()) {
         ui.label(tl!("No layer has labels on."));
@@ -85,7 +95,7 @@ fn content(app: &mut RustGisApp, ui: &mut egui::Ui) {
                         if let (Some(class), Some(o)) = (class, p.as_object_mut()) {
                             o.insert("class".into(), json!(class));
                         }
-                        set = Some(p);
+                        sets.push(p);
                     }
                     ui.end_row();
                 }
@@ -107,22 +117,22 @@ fn content(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 let layer = ui.label(&r.name).id;
                 let key = egui::Id::unique(("label_weights_obstacle", r.instance, r.id));
                 if let Some(w) = weight_box(ui, key, &[layer], weight, obstacle_help()) {
-                    set = Some(json!({"layer": r.id, "obstacleWeight": w}));
+                    sets.push(json!({"layer": r.id, "obstacleWeight": w}));
                 }
                 ui.end_row();
             }
         });
     }
-    if let Some(p) = set
-        && let Err(e) = app.run("labels.placement", p)
-    {
-        app.session.notify(e, true);
+    for p in sets {
+        if let Err(e) = app.run("labels.placement", p) {
+            app.session.notify(e, true);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use egui::accesskit::Role;
+    use egui::accesskit::{Action, ActionData, ActionRequest, Role};
     use egui_kittest::kittest::{NodeT, Queryable};
     use serde_json::{Value, json};
 
@@ -238,6 +248,57 @@ mod tests {
         app.run("labels.placement", json!({"layer": rivers, "obstacleWeight": 4})).unwrap();
         assert_eq!(app.ws.recording.as_ref().unwrap()[0].params["layer"], json!(rivers));
         assert!(app.session.notices.iter().any(|n| n.text.starts_with("Two layers are named Cities")));
+    }
+
+    /// A service's layers list by name in the Layers pane, together at the topmost one.
+    #[test]
+    fn a_service_groups_layers_are_listed_as_in_the_layers_pane() {
+        use rustgis_engine::map::{ServiceChild, ServiceGroup};
+
+        let mut app = app();
+        run(&mut app, "layer.rename", json!({"layer": "Countries", "name": "Borders"}));
+        let children = ["Rivers", "Borders"].map(|name| ServiceChild {
+            layer: app.session.map().layer_by_name(name).unwrap().id,
+            collection: name.into(),
+            source_url: String::new(),
+        });
+        let group = ServiceGroup {
+            id: 0,
+            name: "Service".into(),
+            url: String::new(),
+            kind: "wms".into(),
+            anonymous: false,
+            expanded: true,
+            children: children.into(),
+        };
+        app.session.map_mut().add_service_group(group);
+        let h = harness(app);
+        let y = |n: &str| h.get_by_role_and_label(Role::SpinButton, n).rect().top();
+        for pair in ["Cities", "Borders", "Rivers", "Lakes"].windows(2) {
+            assert!(y(pair[0]) < y(pair[1]), "{pair:?}");
+        }
+        assert!(y("Cities Default") < y("Borders Default"));
+    }
+
+    /// Accessibility actions name their box, not the focused one: two can land in one frame.
+    #[test]
+    fn two_weights_set_in_one_frame_are_both_kept() {
+        let mut h = harness(app());
+        let steps = h.state().session.undo_depth();
+        for (name, value) in [("Cities Big", 9.0), ("Rivers", 7.0)] {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, name).accesskit_node().locate();
+            // Into the next frame's input: `Harness::event` would give each request its own frame.
+            h.input_mut().events.push(egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: tree,
+                target_node: node,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+        }
+        h.run();
+        assert_eq!(number(&h, "Cities Big"), Some(9.0));
+        assert_eq!(number(&h, "Rivers"), Some(7.0));
+        assert_eq!(h.state().session.undo_depth(), steps + 2);
     }
 
     #[test]

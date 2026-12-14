@@ -4993,11 +4993,10 @@ impl RustGisApp {
                     o.insert("settings".into(), Value::Object(settings));
                 }
             }
-            // The pane and the Label Weights window name the layer by its id, which another map's
-            // layer can have: the step
-            // names it by its name, unless another layer of the map shares that name (case aside).
-            // Then a name would replay on the first of them, so the id is kept and that is said,
-            // once a recording for each name (on another map the id may be another layer's).
+            // The Label Weights window names its layer by id, which another map's layer can have: the
+            // step names it by its name, unless another layer of the map shares that name (case aside).
+            // Then a name would replay on the first of them, so the id is kept and that is said, once a
+            // recording for each name (on another map the id may be another layer's).
             let map = self.session.map();
             let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
             let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() > 1);
