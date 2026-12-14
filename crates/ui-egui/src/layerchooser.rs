@@ -238,9 +238,15 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // Files chosen from for a project since replaced (new, open, sample) are dropped.
     let opened = app.session.opened;
     app.ui.choosing.retain(|c| c.opened == opened);
+    // One asked for the project open before another started opening waits for the open to end: a
+    // file with one layer would be added to the project that replaces it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let waits = app.ui.choosing.first().is_some_and(|c| !c.follows_open) && crate::reading_a_project(app);
+    #[cfg(target_arch = "wasm32")]
+    let waits = false;
     let Some(c) = app.ui.choosing.first_mut() else { return };
     if let Some(slot) = &c.listing {
-        let landed = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let landed = if waits { None } else { slot.lock().unwrap_or_else(|e| e.into_inner()).take() };
         match landed {
             None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
             Some(Ok(v)) if (c.pick && several(&v)) || v["link"].is_object() => {

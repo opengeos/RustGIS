@@ -1067,8 +1067,9 @@ fn revision(app: &RustGisApp) -> (u64, Option<u64>, u64) {
 fn follow_open(app: &mut RustGisApp, was: u64) {
     crate::layerchooser::follow_open(app, was);
     for (command, p) in std::mem::take(&mut app.reads.after_open) {
-        // Asked for as it was: the same route, now in the opened project. A refusal says why itself.
-        let _ = app.run(&command, p);
+        // Asked for as it was, now in the opened project: Add Data read on its thread, as the
+        // interface asks for it, the others by the route `run` gives them. A refusal says why itself.
+        let _ = if command == "layer.addData" { run(app, "layer.addData", p) } else { app.run(&command, p) };
     }
 }
 
