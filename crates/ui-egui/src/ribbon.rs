@@ -2083,7 +2083,7 @@ fn block_view_box(m: &rustgis_engine::map::Map, (w, h): (f64, f64)) -> Option<[f
     let (e, world) = (m.camera.extent(w, h), rustgis_engine::geom::MERCATOR_R * std::f64::consts::PI);
     let [x0, y0, x1, y1] = [e.min_x.max(-world), e.min_y.max(-world), e.max_x.min(world), e.max_y.min(world)];
     let least = rustgis_engine::map::view::BLOCK_MIN_SIDE;
-    // The engine also reads a box within 180 m by 90 m of (0, 0) as degrees.
+    // The engine also reads a box within ±180 by ±90 of (0, 0) as degrees (`TerrainBlock::check`).
     let degrees = x0 >= -180.0 && x1 <= 180.0 && y0 >= -90.0 && y1 <= 90.0;
     (!degrees && x1 - x0 >= least && y1 - y0 >= least).then_some([x0, y0, x1, y1])
 }
@@ -2158,7 +2158,9 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
         // Unset, the engine picks one from the box's relief: no number to show or drag from, so a
         // button sets the least one.
         if let Some(mut d) = b.depth {
-            let r = ui.add(egui::DragValue::new(&mut d).range(0.0..=20_000.0).speed(10.0).suffix(" m")).labelled_by(name.id);
+            let r = ui
+                .add(egui::DragValue::new(&mut d).range(0.0..=rustgis_engine::map::view::BLOCK_MAX_DEPTH).speed(10.0).suffix(" m"))
+                .labelled_by(name.id);
             if r.changed() {
                 crate::widgets::one_step_per_press(app, &r);
                 run(app, json!({"block": {"depth": d}}));
