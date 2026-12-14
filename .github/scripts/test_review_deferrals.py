@@ -1,6 +1,7 @@
 """Checks for review-deferrals.py on review threads recorded from pull requests, cut down to the fields it reads."""
 
 import importlib.util
+import io
 from pathlib import Path
 import unittest
 import unittest.mock
@@ -244,6 +245,21 @@ class ReviewOutcomes(unittest.TestCase):
         self.assertEqual(len(self.advisory(thread(finding(BUG, "bug"), reply(example)))), 1)
         decision = "> bot\n```text\nx\n```\nReview outcome: fixed abc1234"
         self.assertEqual(self.advisory(thread(finding(BUG, "bug"), reply(decision))), [])
+
+    def test_a_quoted_blank_line_ends_the_lazy_paragraph(self):
+        for blank in [">", "> ", ">\t"]:
+            body = "> Example\n" + blank + "\nReview outcome: fixed abc1234"
+            self.assertEqual(self.advisory(thread(finding(BUG, "bug"), reply(body))), [])
+
+    def test_main_keeps_advisories_separate_from_blocking_deferrals(self):
+        for replies, status in [((), 0), ((DEFER,), 1)]:
+            output = io.StringIO()
+            with unittest.mock.patch.dict(MODULE.os.environ, {"PR_NUMBER": "1", "GITHUB_REPOSITORY": "o/r"}):
+                with unittest.mock.patch.object(MODULE, "fetch", return_value=[thread(finding(BUG, "bug"), *replies)]):
+                    with unittest.mock.patch.object(MODULE.sys, "stdout", output):
+                        self.assertEqual(MODULE.main(), status)
+            self.assertIn("::notice::Review outcome advisory:", output.getvalue())
+            self.assertEqual("::error::" in output.getvalue(), status == 1)
 
     def test_issue_queries_are_batched(self):
         numbers = list(range(1, 52))

@@ -154,7 +154,8 @@ def outcome_text(body):
         if not stripped:
             quoted = False
         if stripped.startswith(">"):
-            quoted = True
+            quoted = bool(stripped[1:].strip())
+            continue
         if marker and not stripped.startswith(">"):
             quoted = False
         if quoted:
@@ -209,7 +210,7 @@ def dispositions(threads, repo, verify_issues):
         except (subprocess.SubprocessError, KeyError, TypeError, ValueError):
             notices.extend(f"{where}: could not verify the tracked issue; check its link" for where, _ in tracked)
         else:
-            notices.extend(f"{where}: tracked issue does not exist or is not accessible" for where, number in tracked if number not in existing)
+            notices.extend(f"{where}: tracked issue does not exist, is a pull request, or is not accessible" for where, number in tracked if number not in existing)
 
     return notices
 
