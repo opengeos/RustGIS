@@ -2727,6 +2727,14 @@ mod tests {
         // The interface doesn't change the project while another is read to open.
         let refused = app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap_err();
         assert!(refused.contains("A project is opening"), "{refused}");
+        // So are the changes that start on a thread of their own: a field added (a queued table
+        // edit) and a source published (an export).
+        for (command, p) in
+            [("edit.addField", json!({"layer": "Cities", "name": "added", "type": "int"})), ("source.publish", json!({"layer": "Cities"}))]
+        {
+            let refused = app.run(command, p).unwrap_err();
+            assert!(refused.contains("A project is opening"), "{command}: {refused}");
+        }
         // So is a QGIS project's import, which makes a map of its own.
         let refused = app.run("project.importQgis", json!({"path": "towns.qgs"})).unwrap_err();
         assert!(refused.contains("A project is opening"), "{refused}");

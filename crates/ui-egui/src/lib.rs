@@ -4519,7 +4519,12 @@ impl RustGisApp {
                 if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase") {
                     return readjob::hold_for_open(self, id, params);
                 }
-                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis") {
+                // Before the routes below start them (an export, a queued read or table edit, a
+                // workflow tool): each would change the project the open replaces. Selecting by
+                // radius is declared to change it but only selects, which is fine meanwhile.
+                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis")
+                    || (id != "select.byRadius" && rustgis_engine::cmd::spec(id).is_some_and(changes_project))
+                {
                     return Err(self.refused_while_opening(id));
                 }
             }

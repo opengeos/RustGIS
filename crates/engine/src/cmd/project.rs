@@ -1004,9 +1004,12 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
 /// opened unsaved; either must be a regular file within its limit.
 ///
 /// The desktop app reads and parses the file on a thread of its own, with progress and Cancel
-/// ([`open_ahead`]), and the command takes what it read; elsewhere (a script, the command line,
-/// Python) it reads here. Either way the project is put in place here: its repairs, notices and
-/// logins as before. A package is one read, and a field package's unpacking one write of each
+/// ([`open_ahead`]), and the command takes what it read. Run on the session it reads here: by a
+/// script or model, the Assistant and MCP, plugins, the command line and Python. Those run their
+/// commands on the session, one after another, so the next one sees the project opened. The copy
+/// a script or model runs ahead on ([`super::workflows::ahead_on_copy`]) records what its tools
+/// read and made for the session to take; an open is no tool's result but replaces the session
+/// itself, so it can't be taken that way. Either way the project is put in place here: its repairs, notices and logins as before. A package is one read, and a field package's unpacking one write of each
 /// file it holds (its tile archives, up to its limit), with no Cancel between them.
 fn open(s: &mut Session, p: &Value) -> CmdResult {
     let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
