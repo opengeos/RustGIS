@@ -671,6 +671,8 @@ impl<'de> serde::de::Visitor<'de> for RowsVisitor {
         let mut features = Features::default();
         let mut width = 0;
         let mut padding = 0usize;
+        // Worked out once per read, the first time the padding passes the floor.
+        let mut limit = None;
         loop {
             let mut part = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(columns::PART));
             while part.len() < columns::PART {
@@ -681,16 +683,13 @@ impl<'de> serde::de::Visitor<'de> for RowsVisitor {
                 return Ok(features);
             }
             let last = part.len() < columns::PART;
-            if !last {
-                progress::check().map_err(A::Error::custom)?;
-            }
             let next_width = part.iter().map(|row| row.attrs.len()).max().unwrap_or(0).max(width);
             // Widening pads the columns already built as well as the incoming rows. The total
             // missing-cell count can only grow, so bound it before reserving each part.
             padding = padding.saturating_add(features.len().saturating_mul(next_width - width));
             padding = part.iter().fold(padding, |n, row| n.saturating_add(next_width - row.attrs.len()));
             let bytes = padding.saturating_mul(size_of::<Value>());
-            if bytes > PADDING_FLOOR && bytes > memory::planned(PADDING_FLOOR, PADDING_CEILING, 1) {
+            if bytes > PADDING_FLOOR && bytes > *limit.get_or_insert_with(|| memory::planned(PADDING_FLOOR, PADDING_CEILING, 1)) {
                 return Err(A::Error::custom(
                     "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
                 ));

@@ -210,11 +210,15 @@ fn peak_kib(cli: &Path, dir: &Path, s: &Scenario) -> Result<u64, String> {
     let mut cmd = Command::new("/usr/bin/time");
     cmd.args(["-f", "%M", "-o"]).arg(&report).arg(cli).args(RUN);
     isolate(&mut cmd, dir)?;
+    let saved = dir.join("saved.rgis");
+    if s.name == "project_open_embedded" && !saved.exists() {
+        return Err(format!("scenario {} opens {}, which the save scenario writes: run save before it", s.name, saved.display()));
+    }
     for c in &s.cmds {
         cmd.arg("--cmd").arg(c);
     }
     if s.save {
-        cmd.arg("--save").arg(dir.join("saved.rgis"));
+        cmd.arg("--save").arg(&saved);
     }
     let out = cmd
         .stdin(Stdio::null())
