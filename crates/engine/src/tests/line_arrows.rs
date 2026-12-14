@@ -89,7 +89,7 @@ fn a_class_arrow_is_required() {
 }
 
 /// What an arrow is given but doesn't read is said, once a call with the keys it reads; an arrow
-/// on a point layer's strokes is kept but said not to be drawn. A call refused for a stroke's
+/// on a point layer's strokes is kept but said not to be drawn, and so is a dash it is given. A call refused for a stroke's
 /// arrow keeps nothing and says no more than why.
 #[test]
 fn unread_arrow_keys_and_unseen_arrows_are_said() {
@@ -111,6 +111,20 @@ fn unread_arrow_keys_and_unseen_arrows_are_said() {
     let on_points = json!({"layer": point, "strokes": [{"arrow": {}, "markers": {"mark": "circle"}}]});
     s.run("layer.lineStrokes", &on_points).unwrap();
     assert!(said(&s, mark).iter().any(|n| n.contains("1 arrow(s) kept on a point layer's strokes but not drawn")), "{:?}", said(&s, mark));
+
+    // A dash given to an arrow is kept but not drawn with, and said; given again as it is, it is
+    // what the stroke has, and not said again (the stroke editor sends it with every change).
+    let dashed = json!({"layer": line, "strokes": [{"arrow": {}, "dash": [4, 2]}]});
+    let mark = s.notice_mark();
+    s.run("layer.lineStrokes", &dashed).unwrap();
+    assert!(
+        said(&s, mark).iter().any(|n| n.contains("1 stroke(s) drawn as markers or an arrow were given a cap, join or dash")),
+        "{:?}",
+        said(&s, mark)
+    );
+    let mark = s.notice_mark();
+    s.run("layer.lineStrokes", &dashed).unwrap();
+    assert!(!said(&s, mark).iter().any(|n| n.contains("were given a cap, join or dash")), "{:?}", said(&s, mark));
 
     let mark = s.notice_mark();
     let refused = json!({"layer": line, "strokes": [{"arrow": {"tip": 1, "heads": "middle"}}]});

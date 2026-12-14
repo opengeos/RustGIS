@@ -7116,11 +7116,11 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
             cur.outline = on.then_some(rustgis_engine::map::Rgba::rgb(0, 0, 0));
         }
         if let Some(o) = a.outline {
-            let mut cc = c32(o);
-            let resp = crate::widgets::color_button(ui, &mut cc);
-            if resp.changed() && on {
+            // Its hue kept at an opacity of 0, so turning it up again brings it back.
+            let (resp, picked) = crate::widgets::rgba_button(ui, o);
+            if let Some(picked) = picked.filter(|_| on) {
                 crate::widgets::one_step_per_press(app, &resp);
-                cur.outline = Some(rgba(cc));
+                cur.outline = Some(picked);
             }
         }
     });
