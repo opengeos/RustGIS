@@ -325,11 +325,11 @@ fn heading(ui: &mut Ui, text: &str) {
 
 fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(value.as_str())
+        .selected_text(crate::i18n::shaped(value))
         .width(180.0)
         .show_ui(ui, |ui| {
             for o in options {
-                ui.selectable_value(value, o.clone(), o.as_str());
+                ui.selectable_value(value, o.clone(), crate::i18n::shaped(o));
             }
         })
         .response

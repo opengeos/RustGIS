@@ -97,11 +97,11 @@ fn layer_names(app: &RustGisApp, pred: impl Fn(&rustgis_engine::map::Layer) -> b
 /// A box choosing `value` from `options`, named `name` for its tooltip and screen readers.
 fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) -> egui::Response {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(value.as_str())
+        .selected_text(crate::i18n::shaped(value))
         .width(crate::widgets::fit(ui, 170.0))
         .show_ui(ui, |ui| {
             for o in options {
-                ui.selectable_value(value, o.clone(), o.as_str());
+                ui.selectable_value(value, o.clone(), crate::i18n::shaped(o));
             }
         })
         .response
@@ -419,7 +419,7 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.label(egui::RichText::new(tl!("Select a feature layer in the Layers pane")).weak());
         return;
     };
-    ui.label(egui::RichText::new(&l.name).font(semibold(13.0)));
+    ui.label(egui::RichText::new(crate::i18n::shaped(&l.name)).font(semibold(13.0)));
     let fields: Vec<String> = l.dataset.fields.iter().map(|f| f.name.clone()).collect();
 
     heading(ui, "Domains");

@@ -402,10 +402,10 @@ fn profile_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         return;
     }
     egui::ComboBox::from_id_salt("prof_layer")
-        .selected_text(app.ws.profile_layer.as_str())
+        .selected_text(crate::i18n::shaped(&app.ws.profile_layer))
         .show_ui(ui, |ui| {
             for r in &rasters {
-                ui.selectable_value(&mut app.ws.profile_layer, r.clone(), r.as_str());
+                ui.selectable_value(&mut app.ws.profile_layer, r.clone(), crate::i18n::shaped(r));
             }
         })
         .response
@@ -447,11 +447,11 @@ fn profile_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             app.ws.profile_lines = lines.first().cloned().unwrap_or_default();
         }
         egui::ComboBox::from_id_salt("prof_lines")
-            .selected_text(app.ws.profile_lines.as_str())
+            .selected_text(crate::i18n::shaped(&app.ws.profile_lines))
             .width(120.0)
             .show_ui(ui, |ui| {
                 for l in &lines {
-                    ui.selectable_value(&mut app.ws.profile_lines, l.clone(), l.as_str());
+                    ui.selectable_value(&mut app.ws.profile_lines, l.clone(), crate::i18n::shaped(l));
                 }
             })
             .response
@@ -927,10 +927,10 @@ pub fn time_series(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.ws.series_layer = layers.first().cloned().unwrap_or_default();
     }
     egui::ComboBox::from_id_salt("series_layer")
-        .selected_text(app.ws.series_layer.as_str())
+        .selected_text(crate::i18n::shaped(&app.ws.series_layer))
         .show_ui(ui, |ui| {
             for l in &layers {
-                ui.selectable_value(&mut app.ws.series_layer, l.clone(), l.as_str());
+                ui.selectable_value(&mut app.ws.series_layer, l.clone(), crate::i18n::shaped(l));
             }
         })
         .response

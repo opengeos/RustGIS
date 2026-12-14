@@ -546,7 +546,7 @@ fn field(
             .layers
             .iter()
             .filter(|l| crate::panes::takes_layer(kind, l))
-            .map(|l| (l.name.clone(), l.name.clone()))
+            .map(|l| (l.name.clone(), crate::i18n::shaped(&l.name)))
             .collect();
         // A `table` offers the standalone tables too, after the layers (#2334). It is sent by
         // name, which finds a layer before a table: a table named like a layer, or like a table

@@ -90,7 +90,7 @@ pub fn stat_menu(ui: &mut Ui, layers: &[StatLayer], mut pick: impl FnMut(String)
 /// A submenu per layer: a count and, for each numeric field, its sum, mean, least and greatest.
 pub fn stat_layers(ui: &mut Ui, layers: &[StatLayer], pick: &mut impl FnMut(String)) {
     for layer in layers {
-        crate::widgets::submenu(ui, &layer.name, |ui| {
+        crate::widgets::submenu(ui, &crate::i18n::shaped(&layer.name), |ui| {
             let mut add = |ui: &mut Ui, what: &str, token: String| {
                 if ui.button(format!("{what}  {token}")).clicked() {
                     pick(token);

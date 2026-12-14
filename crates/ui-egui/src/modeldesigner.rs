@@ -1494,7 +1494,7 @@ fn input_settings(app: &mut RustGisApp, ui: &mut Ui, i: usize, n: &ModelNode) {
         .width(ui.available_width() - 4.0)
         .show_ui(ui, |ui| {
             for name in names {
-                if ui.selectable_label(name == cur, &name).clicked() {
+                if ui.selectable_label(name == cur, crate::i18n::shaped(&name)).clicked() {
                     picked = Some(name);
                 }
             }
@@ -1600,7 +1600,7 @@ fn tool_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, n: &Mo
                         set = Some((p.name, Value::Null));
                     }
                     for name in names {
-                        if ui.selectable_label(name == text, &name).clicked() {
+                        if ui.selectable_label(name == text, crate::i18n::shaped(&name)).clicked() {
                             set = Some((p.name, json!(name)));
                         }
                     }

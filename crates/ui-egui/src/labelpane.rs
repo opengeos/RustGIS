@@ -33,7 +33,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.label(RichText::new(tl!("Select a layer in the Layers pane.")).color(t.text_dim));
         return;
     };
-    ui.label(RichText::new(&l.name).font(semibold(14.0)));
+    ui.label(RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     if l.is_raster() {
         ui.add_space(6.0);
         ui.label(RichText::new(tl!("Labels are drawn for feature layers, not rasters.")).color(t.text_dim));

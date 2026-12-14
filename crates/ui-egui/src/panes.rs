@@ -1426,7 +1426,7 @@ fn selection_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     // The name starts at 48 and stops short of the count and its ✕.
     let counted = if count > 0 { 22.0 + 4.0 + crate::widgets::text_w(ui, &count.to_string(), regular(12.0)) + 8.0 } else { 0.0 };
     let color = if l.selectable { t.text } else { t.text_disabled };
-    let name = row_name(ui, l.name.clone(), regular(12.5), ui.available_width() - 48.0 - 8.0 - counted);
+    let name = row_name(ui, crate::i18n::shaped(&l.name), regular(12.5), ui.available_width() - 48.0 - 8.0 - counted);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), name.row_h), Sense::click());
     let cy = r.min.y + 13.0;
     if app.ui.layer_picked.contains(&l.id) {
@@ -1462,8 +1462,8 @@ fn selection_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     let elided = name.elided;
     name.paint(ui, r, r.min.x + 48.0, color);
     let tip = match (elided, count > 0) {
-        (true, true) => Some(format!("{}\n{}", l.name, selected_text(count))),
-        (true, false) => Some(l.name.clone()),
+        (true, true) => Some(format!("{}\n{}", crate::i18n::shaped(&l.name), selected_text(count))),
+        (true, false) => Some(crate::i18n::shaped(&l.name)),
         (false, true) => Some(selected_text(count)),
         (false, false) => None,
     };
@@ -2317,7 +2317,9 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         let w = crate::widgets::text_w(ui, &text, regular(10.5)) + 10.0;
         (text, w)
     });
-    let mut shown = if l.definition_query.is_some() { format!("{}  {}", l.name, tl!("(filtered)")) } else { l.name.clone() };
+    // The name alone is shaped: the note after it already is.
+    let name = crate::i18n::shaped(&l.name);
+    let mut shown = if l.definition_query.is_some() { format!("{name}  {}", tl!("(filtered)")) } else { name };
     let disk = layer_note(app, l, ui.ctx());
     if let Some((note, _, _)) = disk.as_ref().filter(|(note, _, _)| !note.is_empty()) {
         shown = format!("{shown}  {note}");
@@ -4563,7 +4565,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let picked = app.gp.tables.get(p.name).copied();
                 let shown = if cur.is_empty() { "—" } else { cur.as_str() };
                 egui::ComboBox::from_id_salt(("gp", p.name))
-                    .selected_text(shown)
+                    .selected_text(crate::i18n::shaped(shown))
                     .width(ui.available_width() - 4.0)
                     .show_ui(ui, |ui| {
                         // An external tool's optional layer, once picked, can be left out again.
@@ -4575,7 +4577,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             app.gp.tables.remove(p.name);
                         }
                         for name in layer_names(ParamKind::Layer) {
-                            if ui.selectable_label(picked.is_none() && name == cur, &name).clicked() {
+                            if ui.selectable_label(picked.is_none() && name == cur, crate::i18n::shaped(&name)).clicked() {
                                 app.gp.values.insert(p.name, name);
                                 app.gp.tables.remove(p.name);
                             }
@@ -5106,7 +5108,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let g = l.geometry_type();
     let numeric: Vec<String> = l.dataset.fields.iter().filter(|f| f.ty.is_numeric()).map(|f| f.name.clone()).collect();
     let all: Vec<String> = l.dataset.fields.iter().map(|f| f.name.clone()).collect();
-    ui.label(egui::RichText::new(&l.name).font(semibold(14.0)));
+    ui.label(egui::RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tl!("Primary symbology")).size(11.5).color(t.text_dim));
     let kinds: Vec<(&str, &str)> = if g == GeometryType::Point {
@@ -8682,7 +8684,7 @@ mod relief_row {
 }
 
 fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
-    ui.label(egui::RichText::new(&l.name).font(semibold(14.0)));
+    ui.label(egui::RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     let Some(rl) = l.raster.clone() else { return };
     let Some(d) = rl.data.clone() else {
         // Read in place, its overview is on its way until it lands, or fails (as Details says).
@@ -10151,6 +10153,47 @@ pub(crate) mod tests {
         assert_eq!(shown, "(linked, changed on disk)");
         assert!(detail.ends_with("\nChanged on disk."), "{detail}");
         assert_eq!(tint, Some(false));
+    }
+
+    /// A layer name is kept in logical order and painted in display form in a right-to-left
+    /// interface (#3329).
+    #[test]
+    fn a_layer_name_is_painted_in_display_form() {
+        let fa = crate::i18n::Lang::from_code("fa").unwrap();
+        let text = "بافر 500 m";
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.rename", serde_json::json!({"layer": "Cities", "name": text})).unwrap();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(300.0, 700.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                // No Persian font is needed to read what is painted.
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                crate::i18n::set_current(fa);
+                contents(app, ui, &Tokens::light());
+                crate::i18n::set_current(crate::i18n::Lang::EN);
+            },
+            app,
+        );
+        h.run_steps(3);
+        let painted: Vec<&str> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        crate::i18n::set_current(fa);
+        let shown = crate::i18n::shaped(text);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_ne!(shown, text);
+        assert!(painted.contains(&shown.as_str()) && !painted.contains(&text), "{painted:?}");
     }
 
     /// A right-click on the map's entry at the top of the layer list opens the map's menu, whose

@@ -373,7 +373,7 @@ pub fn geocode(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                     }
                 }
                 for n in &layers {
-                    if ui.selectable_label(table.is_none() && app.dialogs.layer == *n, n).clicked() {
+                    if ui.selectable_label(table.is_none() && app.dialogs.layer == *n, crate::i18n::shaped(n)).clicked() {
                         (app.dialogs.layer, app.dialogs.flag) = (n.clone(), false);
                     }
                 }

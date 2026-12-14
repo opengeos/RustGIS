@@ -1618,7 +1618,8 @@ fn capture_body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, crowded: bool, sc
             ui.set_min_height(TARGET);
             for layer in &layers {
                 let on = layer.id == target.id;
-                let text = RichText::new(&layer.name).size(15.0).color(if on { t.accent_text } else { t.text });
+                let text =
+                    RichText::new(rustgis_ui_egui::i18n::shaped(&layer.name)).size(15.0).color(if on { t.accent_text } else { t.text });
                 let chip = egui::Button::new(text).fill(if on { t.checked } else { t.input }).min_size(Vec2::new(TARGET, TARGET - 8.0));
                 // The next frame shows the chosen layer's fields, empty (`Form::for_layer`).
                 if ui.add(chip).clicked() && !on {

@@ -2817,7 +2817,7 @@ fn source_layer_edits(app: &mut RustGisApp, ui: &mut egui::Ui, prefix: &'static 
             .width(260.0)
             .show_ui(ui, |ui| {
                 for (id, instance, name) in &layers {
-                    ui.selectable_value(&mut selected_instance, Some((*id, *instance)), format!("{name} (#{id})"));
+                    ui.selectable_value(&mut selected_instance, Some((*id, *instance)), format!("{} (#{id})", crate::i18n::shaped(name)));
                 }
             })
             .response
@@ -3203,11 +3203,11 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
     egui::Grid::new("sba").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Input Rows"));
         egui::ComboBox::from_id_salt("sba_layer")
-            .selected_text(app.dialogs.layer.clone())
+            .selected_text(crate::i18n::shaped(&app.dialogs.layer))
             .width(260.0)
             .show_ui(ui, |ui| {
                 for l in &layers {
-                    ui.selectable_value(&mut app.dialogs.layer, l.clone(), l);
+                    ui.selectable_value(&mut app.dialogs.layer, l.clone(), crate::i18n::shaped(l));
                 }
             })
             .response
