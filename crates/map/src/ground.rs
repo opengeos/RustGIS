@@ -46,6 +46,28 @@ impl Ground {
     pub fn in_own(&self, data: &Dataset) -> Option<OwnGround> {
         let to = data.shown_from_lonlat().ok()?;
         let ring: Vec<Coord> = self.ring.iter().map(|c| to.point(*c).filter(|p| p.is_finite())).collect::<Option<_>>()?;
+        Some(OwnGround::new(ring))
+    }
+
+    /// Whether the box `e`, in longitude/latitude, lies wholly on the ground, so every feature in
+    /// it is (a layer's extent, [`crate::Layer::extent`]): its corners inside the outline and no
+    /// edge of the outline crossing it. An empty box lies nowhere.
+    pub fn holds_lonlat(&self, e: &Extent) -> bool {
+        OwnGround::new(self.ring.clone()).holds(e)
+    }
+}
+
+/// [`Ground`] in a layer's own coordinates ([`Ground::in_own`]).
+#[derive(Clone, Debug)]
+pub struct OwnGround {
+    ring: Vec<Coord>,
+    extent: Extent,
+    upright: bool,
+}
+
+impl OwnGround {
+    /// The ground inside `ring`, closed, in some system's coordinates.
+    fn new(ring: Vec<Coord>) -> OwnGround {
         let mut extent = Extent::EMPTY;
         for c in &ring {
             extent.expand(*c);
@@ -59,27 +81,45 @@ impl Ground {
                 || (near(a.y, b.y) && (near(a.y, extent.min_y) || near(a.y, extent.max_y)))
         };
         let upright = ring.windows(2).all(|w| matches!(w, [a, b] if on_side(a, b)));
-        Some(OwnGround { ring, extent, upright })
+        OwnGround { ring, extent, upright }
     }
-}
 
-/// [`Ground`] in a layer's own coordinates ([`Ground::in_own`]).
-#[derive(Clone, Debug)]
-pub struct OwnGround {
-    ring: Vec<Coord>,
-    extent: Extent,
-    upright: bool,
-}
+    /// Whether the box `e` lies wholly on the ground ([`Ground::holds_lonlat`]).
+    pub fn holds(&self, e: &Extent) -> bool {
+        if e.is_empty() || self.extent.is_empty() {
+            return false;
+        }
+        let within_box =
+            e.min_x >= self.extent.min_x && e.max_x <= self.extent.max_x && e.min_y >= self.extent.min_y && e.max_y <= self.extent.max_y;
+        if self.upright || !within_box {
+            return within_box;
+        }
+        let corners =
+            [Coord::new(e.min_x, e.min_y), Coord::new(e.max_x, e.min_y), Coord::new(e.max_x, e.max_y), Coord::new(e.min_x, e.max_y)];
+        let inside = |c: &Coord| ring_contains(&self.ring, *c) || self.on_outline(*c);
+        // Corners inside and no edge of the outline meeting a side: the box is inside, as the
+        // outline is one closed ring.
+        corners.iter().all(inside)
+            && !self.ring.windows(2).any(|w| match w {
+                [a, b] => (0..4).any(|i| segments_cross(*a, *b, corners[i], corners[(i + 1) % 4])),
+                _ => false,
+            })
+    }
 
-impl OwnGround {
     /// Whether any part of `g` lies on the ground: a place of it inside, an edge of it crossing the
     /// ground's outline, or a polygon of it around the whole ground.
     pub fn meets(&self, g: &Geometry) -> bool {
-        if self.extent.is_empty() || !g.extent().intersects(&self.extent) {
+        let e = g.extent();
+        if self.extent.is_empty() || !e.intersects(&self.extent) {
             return false;
         }
         if self.upright {
-            return g.intersects_extent(&self.extent);
+            // A shape whose box is in the ground's is on it, without walking it again.
+            let within = e.min_x >= self.extent.min_x
+                && e.max_x <= self.extent.max_x
+                && e.min_y >= self.extent.min_y
+                && e.max_y <= self.extent.max_y;
+            return within || g.intersects_extent(&self.extent);
         }
         // On the outline counts as on the ground: the even-odd test leaves some of those places out.
         let inside = |c: &Coord| self.extent.contains(*c) && (ring_contains(&self.ring, *c) || self.on_outline(*c));
@@ -175,6 +215,22 @@ mod tests {
         assert!(g.meets(&square(-5.0, -5.0, 10.0)));
         assert!(g.meets(&Geometry::Line(vec![vec![Coord::new(-2.0, 0.2), Coord::new(2.0, 0.2)]])));
         assert!(!g.meets(&Geometry::Line(vec![vec![Coord::new(0.6, 0.9), Coord::new(0.9, 0.6)]])));
+    }
+
+    /// A box lies wholly on the ground when its corners are inside and no edge of the outline
+    /// meets its sides: in the diamond's box but past its edge, it doesn't.
+    #[test]
+    fn a_ground_holds_a_box_inside_it_alone() {
+        let ring = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)].map(|(x, y)| Some(Coord::new(x, y)));
+        let g = Ground::from_lonlat(&ring).unwrap();
+        assert!(g.holds_lonlat(&Extent::new(-0.3, -0.3, 0.3, 0.3)));
+        assert!(!g.holds_lonlat(&Extent::new(-0.3, -0.3, 0.8, 0.8)));
+        assert!(!g.holds_lonlat(&Extent::new(-2.0, -2.0, 2.0, 2.0)));
+        assert!(!g.holds_lonlat(&Extent::EMPTY));
+        let upright = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0), (0.0, 0.0)].map(|(x, y)| Some(Coord::new(x, y)));
+        let g = Ground::from_lonlat(&upright).unwrap();
+        assert!(g.holds_lonlat(&Extent::new(0.0, 0.0, 2.0, 1.0)));
+        assert!(!g.holds_lonlat(&Extent::new(0.5, 0.5, 2.5, 0.9)));
     }
 
     /// A place on the outline, a corner or along an edge, is on the ground; one just past it isn't.

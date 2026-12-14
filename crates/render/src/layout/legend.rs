@@ -1483,9 +1483,15 @@ pub(super) fn legend_rows_missing<'a>(
             && matches!(l.renderer, rustgis_map::Renderer::Unique { .. })
             && let Some(listed) = listed
         {
-            entries.retain(|e| listed.iter().any(|shown| shown.same_row(e)));
+            // Size rows are drawn like the first class listed: those of the whole layer's first
+            // class may not be the frame's, so they are made again for the classes kept.
+            let sized = entries.iter().any(|e| e.sized);
+            entries.retain(|e| !e.sized && listed.iter().any(|shown| shown.same_row(e)));
             if entries.is_empty() {
                 continue;
+            }
+            if sized {
+                entries = l.with_size_legend(entries);
             }
         }
         // The fallback row only (a class that happens to bear its name stays).
@@ -2051,7 +2057,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
     let size = legend_size(text_size);
     let streamed =
         if show_counts { complete_counted_legends(map, scale, (all_classes, show_no_data), exclude, &mut None, &env)? } else { Vec::new() };
-    let counts = show_counts.then_some(Counts { env: &env, streamed: &streamed, framed: false });
+    let counts = show_counts.then_some(Counts { env: &env, streamed: &streamed, framed: ground.is_some() });
     let opts = LegendOptions {
         show_no_data,
         hide_other,

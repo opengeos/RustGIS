@@ -33,11 +33,12 @@ fn atlas(dir: &std::path::Path) -> Session {
     s
 }
 
-/// The fit notices of adding a legend of frame 1, `h` mm tall, with or without every class.
-fn fit_notices(s: &mut Session, h: f64, all_classes: bool) -> Vec<String> {
+/// The fit notices of adding a legend of frame 1, `h` mm tall, with or without every class and
+/// feature counts.
+fn fit_notices(s: &mut Session, h: f64, all_classes: bool, show_counts: bool) -> Vec<String> {
     let mark = s.notice_mark();
-    let p =
-        json!({"layout": "L", "kind": "legend", "frame": 1, "x": 225, "y": 10, "w": 60, "h": h, "title": "", "allClasses": all_classes});
+    let p = json!({"layout": "L", "kind": "legend", "frame": 1, "x": 225, "y": 10, "w": 60, "h": h, "title": "",
+        "allClasses": all_classes, "showCounts": show_counts});
     s.run("layout.addElement", &p).unwrap();
     s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("more than fits its box")).collect()
 }
@@ -50,7 +51,9 @@ fn a_series_pages_legend_is_measured_on_its_frame() {
     let mut s = atlas(&dir);
     // 16 mm holds the page's rows (12 mm do), not every class's (24 mm do).
     let h = 16.0;
-    assert!(fit_notices(&mut s, h, false).is_empty());
-    assert_eq!(fit_notices(&mut s, h, true).len(), 1);
+    for counts in [false, true] {
+        assert!(fit_notices(&mut s, h, false, counts).is_empty(), "counts {counts}");
+        assert_eq!(fit_notices(&mut s, h, true, counts).len(), 1, "counts {counts}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

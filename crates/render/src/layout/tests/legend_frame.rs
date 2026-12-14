@@ -169,3 +169,58 @@ fn a_counting_legend_tells_classes_of_one_label_apart() {
     let lines: Vec<String> = LINES_DRAWN.take().unwrap_or_default().into_iter().map(|(t, _)| t).collect();
     assert_eq!(lines.iter().filter(|l| *l == "AB (1)").count(), 1, "{lines:?}");
 }
+
+/// A counting legend of points sized by a field keeps its size rows when its frame shows another
+/// class first than the whole layer does, with another outline: they are drawn again for the
+/// classes it lists.
+#[test]
+fn a_counting_legend_keeps_its_size_rows_on_its_frame() {
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("g", FieldType::Text), Field::new("v", FieldType::Double)]);
+    for (x, g, v) in [(0.0, "A", 1.0), (1.0, "B", 10.0), (2.0, "C", 5.0)] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![Value::Text(g.into()), Value::Float(v)]);
+    }
+    let symbol = rustgis_map::Symbol::default_for(GeometryType::Point, 0);
+    let mut renderer = rustgis_map::Renderer::unique(&ds, &[], "g", rustgis_map::Ramp::Harbour, symbol).unwrap();
+    // Each class its own outline, which its size rows take from the first class listed.
+    let rustgis_map::Renderer::Unique { classes, .. } = &mut renderer else { panic!("unique") };
+    for (i, (_, s)) in classes.iter_mut().enumerate() {
+        s.stroke = [Rgba::rgb(200, 0, 0), Rgba::rgb(0, 0, 200), Rgba::rgb(0, 200, 0)][i % 3];
+    }
+    let mut map = Map::new("Map");
+    let id = map.add_dataset(ds);
+    let layer = map.layers.iter_mut().find(|l| l.id == id).unwrap();
+    layer.renderer = renderer;
+    layer.size_by = Some(rustgis_map::symbol_by::SizeBy {
+        field: "v".into(),
+        min: 1.0,
+        max: 10.0,
+        min_size: 4.0,
+        max_size: 12.0,
+        scaling: Default::default(),
+    });
+    let mut layout = Layout::new("L", 297.0, 210.0);
+    let frame =
+        serde_json::from_value(serde_json::json!({"MapFrame": {"map": "Map", "center": {"x": 1.0, "y": 0}, "scale": 100_000}})).unwrap();
+    let frame = layout.add("Frame", (10.0, 10.0, 210.0, 140.0), frame);
+    let legend = serde_json::from_value(serde_json::json!({"Legend": {"frame": frame, "title": "Legend"}})).unwrap();
+    let legend = layout.add("Legend", (225.0, 10.0, 60.0, 120.0), legend);
+    let mut maps = [map];
+    let lines = |layout: &Layout, maps: &mut [Map]| {
+        LINES_DRAWN.set(Some(Vec::new()));
+        render(layout, maps, 36.0, &PageInfo::default()).unwrap();
+        LINES_DRAWN.take().unwrap_or_default().into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+    };
+    // Without numbers: the frame's class B, and the size rows.
+    let plain = lines(&layout, &mut maps);
+    assert!(plain.iter().any(|l| l == "B") && !plain.iter().any(|l| l == "A" || l == "C"), "{plain:?}");
+    let sizes: Vec<&String> = plain.iter().filter(|l| !["Legend", "pts", "B"].contains(&l.as_str())).collect();
+    assert!(!sizes.is_empty(), "{plain:?}");
+    if let Some(ElementKind::Legend { show_counts, .. }) = layout.element_mut(legend).map(|e| &mut e.kind) {
+        *show_counts = rustgis_map::layout::FeatureCounts::from_shown(true);
+    }
+    let counted = lines(&layout, &mut maps);
+    assert!(counted.iter().any(|l| l == "B (1)") && !counted.iter().any(|l| l.starts_with("A (") || l.starts_with("C (")), "{counted:?}");
+    for size in sizes {
+        assert!(counted.contains(size), "{size} missing: {counted:?}");
+    }
+}
