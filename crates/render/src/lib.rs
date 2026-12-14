@@ -3018,11 +3018,12 @@ fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: boo
 /// the layer holds ([`held_selection`]), so that the layer reads and draws as it would with nothing
 /// selected: a sample of a crowded view, only the features near the view and only the fields its
 /// drawing reads. Not where its chunks decide how a selected feature shows: points grouped into
-/// clusters or displaced show their selection there, and an expression reading `@row_number`
-/// numbers a chunk's rows as the source does, not as the rows held. Those read and draw every
-/// feature while something is selected, highlighted as each chunk draws it.
+/// clusters or displaced show their selection there, a text graphic's frame is drawn with its
+/// label rather than as a highlight, and an expression reading `@row_number` numbers a chunk's
+/// rows as the source does, not as the rows held. Those read and draw every feature while
+/// something is selected, highlighted as each chunk draws it.
 fn selection_apart(layer: &rustgis_map::Layer) -> bool {
-    layer.clusters().is_none() && layer.displacement().is_none() && !numbers_rows(layer)
+    layer.clusters().is_none() && layer.displacement().is_none() && !layer.graphics && !numbers_rows(layer)
 }
 
 /// Whether an expression the layer is drawn by may read `@row_number`, a row's place among the
@@ -7134,7 +7135,7 @@ fn render_frame_attempt(
         } else {
             Default::default()
         };
-        let mut highlights: Vec<held_selection::Highlight> = Vec::new();
+        let mut highlights: Vec<(usize, Geometry, Symbol, Vec<LineStroke>, f32)> = Vec::new();
         // The GPU mesh vertices the layer has left: a streamed layer's batches share them, so
         // one too dense to mesh goes to the CPU however it is split. A layer cut into tiles,
         // each within its own limit, may take more, from what the scene has left; not a streamed
@@ -9882,7 +9883,10 @@ fn render_frame_attempt(
                 upright: upright.contains(&layer.id),
                 cull: ctx.cull,
             };
-            highlights = held_selection::highlights(layer, &frame);
+            held_selection::draw(layer, &frame, |g, symbol, strokes, turn| {
+                ctx.highlight(&mut pm, g, symbol, strokes, turn);
+                cpu_dirty = true;
+            });
         }
         highlights.sort_by_key(|(rank, ..)| *rank);
         for (_, geometry, symbol, strokes, turn) in highlights {

@@ -13,11 +13,6 @@ use rustgis_data::query::Env;
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::{Layer, LineStroke, Symbol};
 
-/// A selected feature's highlight, waiting for its layer to be drawn: its place in the selection
-/// (the order the highlights draw in), its shape as the map draws it, its symbol, its marks and
-/// its marker's turn.
-pub(crate) type Highlight = (usize, Geometry, Symbol, Vec<LineStroke>, f32);
-
 /// How the frame draws the layer, for its highlights.
 pub(crate) struct Frame<'a> {
     pub flat: &'a rustgis_map::projection::Flat,
@@ -37,13 +32,15 @@ pub(crate) struct Frame<'a> {
     pub cull: Extent,
 }
 
-/// The highlights of `layer`'s selected rows that the frame draws: those its definition query,
-/// time window, display filters and view distance keep, with a shape near the view. Each shape is
-/// the layer's exact one in map coordinates, from the copy kept with its rows, made once for them
-/// (the read for the view comes with it).
-pub(crate) fn highlights(layer: &mut Layer, frame: &Frame) -> Vec<Highlight> {
+/// Paints, with `paint`, the highlights of `layer`'s selected rows that the frame draws, in the
+/// order they were selected: those its definition query, time window, display filters and view
+/// distance keep, with a shape near the view. Each shape is the layer's exact one in map
+/// coordinates, from the copy kept with its rows, made once for them (the read for the view comes
+/// with it), and passed as it is kept: nothing of the layer is copied to draw it. Stops at a
+/// frame's Cancel.
+pub(crate) fn draw(layer: &mut Layer, frame: &Frame, mut paint: impl FnMut(&Geometry, &Symbol, &[LineStroke], f32)) {
     if layer.selection.is_empty() {
-        return Vec::new();
+        return;
     }
     let crs = layer.dataset.coord_crs();
     if frame.globe {
@@ -62,11 +59,10 @@ pub(crate) fn highlights(layer: &mut Layer, frame: &Frame) -> Vec<Highlight> {
     let shapes = layer.projected_cache();
     let extents = layer.projected_extents();
     let styler = layer.styler_with(frame.style_env.clone());
-    let mut out = Vec::new();
     for (rank, row) in layer.selection.iter().copied().enumerate() {
         // A frame no longer wanted draws no further (see `cancel`).
         if rank % 4096 == 0 && crate::cancel::requested() {
-            return Vec::new();
+            return;
         }
         if rows.get(row) != Some(&true) {
             continue;
@@ -89,7 +85,6 @@ pub(crate) fn highlights(layer: &mut Layer, frame: &Frame) -> Vec<Highlight> {
             }
         }
         let (symbol, strokes) = styler.style(row);
-        out.push((rank, g.clone(), symbol, styler.marks(row, strokes).to_vec(), styler.marker_turn(row)));
+        paint(g, &symbol, &styler.marks(row, strokes), styler.marker_turn(row));
     }
-    out
 }
