@@ -1110,14 +1110,16 @@ fn animate(app: &mut RustGisApp, ui: &mut Ui) {
 pub struct PlayHeld {
     bearing: f64,
     pitch: f64,
-    map: usize,
+    /// The map's [`rustgis_engine::map::Map::instance_id`], not its place, which another map
+    /// takes when it is deleted.
+    map: u64,
     opened: u64,
 }
 
 impl PlayHeld {
     pub(crate) fn now(s: &rustgis_engine::Session) -> Self {
         let camera = s.map().camera;
-        PlayHeld { bearing: camera.bearing, pitch: camera.pitch, map: s.project.active_map, opened: s.opened }
+        PlayHeld { bearing: camera.bearing, pitch: camera.pitch, map: s.map().instance_id(), opened: s.opened }
     }
 }
 
@@ -1127,7 +1129,7 @@ impl PlayHeld {
 /// saved without a bearing or pitch keeps the camera's as Play started (`held`), as the export
 /// keeps the camera's as it starts (#4497).
 pub(crate) fn play_step(s: &mut rustgis_engine::Session, (t, k): (f64, usize), held: PlayHeld, dt: f64) -> Option<(f64, usize)> {
-    if (s.project.active_map, s.opened) != (held.map, held.opened) {
+    if (s.map().instance_id(), s.opened) != (held.map, held.opened) {
         return None;
     }
     let m = s.map_mut();
@@ -6673,8 +6675,17 @@ mod tests {
         let before = s.map().camera;
         assert_eq!(play_step(&mut s, playing.unwrap(), held, 0.1), None);
         assert_eq!(s.map().camera, before, "B's camera is left as it was");
-        // A project replaced, with its first map active as Play's was, stops it too.
+        // The first map deleted, B takes its place (0) and is active: Play stops all the same.
         s.run("map.activate", &serde_json::json!({"name": first})).unwrap();
+        let first_index = s.project.active_map;
+        let held = PlayHeld::now(&s);
+        s.run("map.remove", &serde_json::json!({"name": first})).unwrap();
+        assert_eq!((s.project.active_map, s.map().name.as_str()), (first_index, "B"));
+        let before = s.map().camera;
+        assert_eq!(play_step(&mut s, (0.0, 0), held, 0.1), None);
+        assert_eq!(s.map().camera, before, "B's camera is left as it was");
+        // A project replaced, with the map Play started on still active, stops it too.
+        let held = PlayHeld::now(&s);
         s.opened += 1;
         assert_eq!(play_step(&mut s, (0.0, 0), held, 0.1), None);
     }
