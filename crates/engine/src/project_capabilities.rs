@@ -4207,6 +4207,9 @@ mod tests {
             "shaded-relief-adapt" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap()
             }
+            "shaded-relief-z-scaling" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_z_scaling.rgis")).unwrap()
+            }
             _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
@@ -4316,6 +4319,7 @@ mod tests {
             "raster-tone-curve",
             "raster-class-style",
             "shaded-relief-adapt",
+            "shaded-relief-z-scaling",
             "layout-legend-patch-size",
             "layout-legend-patch-shape",
             "layout-legend-wrap",

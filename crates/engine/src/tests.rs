@@ -4339,7 +4339,7 @@ fn shaded_relief_keeps_its_z_factor_adjusted_to_the_scale() {
     // A null number is its default, not the layer's own, so a preset lights every layer alike.
     s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted", "zPower": null, "zPixelFactor": null})).unwrap();
     assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT));
-    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 0.8})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 0.8, "zPixelFactor": 0.05})).unwrap();
     s.run("raster.symbology", &json!({"type": "shadedRelief", "zPixelFactor": null})).unwrap();
     assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.024 }), "only the null one goes to its default");
     s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": null})).unwrap();
@@ -4449,6 +4449,51 @@ fn shaded_relief_keeps_its_adapted_light() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
     assert_eq!(adapt(&Session::new(fixture.clone())), 30.0);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-adapt"]));
+}
+
+/// The fixture of a Shaded Relief with a Z factor adjusted to the scale (#4000) reads back as
+/// saved, requiring its capability by name; one with a power or factor outside what the command
+/// takes is set to the nearest as the project opens, and said with the loss code, while the one
+/// inside the range says nothing.
+#[test]
+fn a_z_scaling_in_a_file_reads_back_and_one_out_of_range_is_set_within_it_and_said() {
+    use rustgis_map::RasterRenderer;
+    let adjust = |s: &Session| match s.map().layers[0].raster.as_ref().map(|r| &r.style.renderer) {
+        Some(RasterRenderer::ShadedRelief { z_adjust, .. }) => *z_adjust,
+        other => panic!("{other:?}"),
+    };
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_z_scaling.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-z-scaling"]));
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, fixture).unwrap();
+    assert_eq!(adjust(&quiet), Some(rustgis_map::raster::ZAdjust::DEFAULT));
+    assert!(quiet.notices.iter().all(|n| !n.text.contains("Z scaling")), "{:?}", quiet.notices);
+    let odd = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_z_scaling_out_of_range.rgis")).unwrap();
+    let mut s = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut s, odd).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 2.0, factor: 0.0 }), "past the range to its end, below 0 to 0");
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("Z scaling")).collect();
+    assert_eq!(said.len(), 1, "{:?}", s.notices);
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::ChangedRepaired));
+}
+
+/// The Z scaling given to a renderer that isn't a Shaded Relief is passed over, and said; `null` and
+/// `"none"` ask nothing of it.
+#[test]
+fn a_z_scaling_given_to_another_renderer_is_said_ignored() {
+    let mut s = with_raster();
+    let said = |s: &mut Session, p: Value| {
+        let mark = s.notice_mark();
+        s.run("raster.symbology", &p).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.text.contains("Z factor only")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        said(&mut s, json!({"type": "stretch", "zScaling": "adjusted", "zPower": 0.7})),
+        ["zScaling, zPower ignored: they scale a Shaded Relief's Z factor only"]
+    );
+    assert!(said(&mut s, json!({"type": "stretch", "zScaling": null})).is_empty());
+    assert!(said(&mut s, json!({"type": "stretch", "zScaling": "none"})).is_empty());
+    assert!(said(&mut s, json!({"type": "shadedRelief", "zScaling": "adjusted"})).is_empty());
 }
 
 /// A Shaded Relief's light adapted to the landforms outside 0 to 45° in a file (written by hand)

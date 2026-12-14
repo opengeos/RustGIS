@@ -2324,6 +2324,7 @@ pub(crate) fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     }
     let done = symbology_applied(s, p)?;
     say_unused_light_colours(s, p);
+    say_unused_z_scaling(s, p);
     Ok(done)
 }
 
@@ -2339,6 +2340,24 @@ fn say_unused_light_colours(s: &mut Session, p: &Value) {
             _ => NoticeText::term("sunColor and shadowColor ignored: they colour only a Shaded Relief's light"),
         };
         s.notify_text(key, false);
+    }
+}
+
+/// The Z scaling (#4000) given to a renderer other than a Shaded Relief, which passes it over: said
+/// once the command has done what it was asked. `null` and `"none"` ask nothing of another
+/// renderer: not said.
+fn say_unused_z_scaling(s: &mut Session, p: &Value) {
+    let asked = |k: &str| match p.get(k) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(t)) if k == "zScaling" => !t.trim().eq_ignore_ascii_case("none"),
+        Some(_) => true,
+    };
+    let unused: Vec<&str> = ["zScaling", "zPower", "zPixelFactor"].into_iter().filter(|k| asked(k)).collect();
+    if !unused.is_empty() && !symbology_is_relief(p) {
+        s.notify_text(
+            NoticeText::format("{keys} ignored: they scale a Shaded Relief's Z factor only", [("keys", unused.join(", ").into())]),
+            false,
+        );
     }
 }
 
@@ -2927,7 +2946,8 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
     say_holes(s, &holes);
     say_out_of_range(s, &odd);
     repair_relief_light_colours(s, range.clone(), &which);
-    say_adapt_out_of_range(s, range, &which);
+    say_adapt_out_of_range(s, range.clone(), &which);
+    say_z_adjust_out_of_range(s, range, &which);
 }
 
 /// A Shaded Relief's light colours (#3772) the command would refuse, in the layers `which` picks
@@ -3017,6 +3037,66 @@ fn say_adapt_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which:
         n => NoticeText::format(
             "{count} Shaded Reliefs had their light adapted to the landforms outside 0 to {max}°, so each is set to the nearest it can be: {layers}",
             [("count", n.to_string().into()), ("max", max.to_string().into()), ("layers", NoticeText::list_capped(set))],
+        ),
+    };
+    s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, text);
+}
+
+/// A Shaded Relief's Z factor adjusted to the scale (#4000) with a power or factor outside what
+/// `raster.symbology` takes (0 to [`ZAdjust::MAX_POWER`], 0 to [`ZAdjust::MAX_FACTOR`]), in the
+/// layers `which` picks of the maps `range` (a file written by hand): each set to the nearest, as it
+/// is drawn (past the range, the end; below 0, 0; not a number, ArcGIS Pro's default). Said as a loss
+/// (`changed.repaired`), with each layer's details as data.
+fn say_z_adjust_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: &impl Fn(&rustgis_map::Layer) -> bool) {
+    let nearest = |v: f64, max: f64, default: f64| {
+        if v.is_nan() { default } else { v.clamp(0.0, max) }
+    };
+    let mut set: Vec<NoticeText> = Vec::new();
+    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+        let map = m.name.clone();
+        for l in m.layers.iter_mut().filter(|l| which(l)) {
+            let name = l.name.clone();
+            if let Some(RasterRenderer::ShadedRelief { z_adjust: Some(a), .. }) = l.raster.as_mut().map(|r| &mut r.style.renderer) {
+                let (power, factor) = (
+                    nearest(a.power, ZAdjust::MAX_POWER, ZAdjust::DEFAULT.power),
+                    nearest(a.factor, ZAdjust::MAX_FACTOR, ZAdjust::DEFAULT.factor),
+                );
+                if power.to_bits() != a.power.to_bits() || factor.to_bits() != a.factor.to_bits() {
+                    set.push(NoticeText::format(
+                        "{layer} in {map} (power {power}, factor {factor}, now power {to_power}, factor {to_factor})",
+                        [
+                            ("layer", name.into()),
+                            ("map", map.clone().into()),
+                            ("power", a.power.to_string().into()),
+                            ("factor", a.factor.to_string().into()),
+                            ("to_power", power.to_string().into()),
+                            ("to_factor", factor.to_string().into()),
+                        ],
+                    ));
+                    *a = ZAdjust { power, factor };
+                }
+            }
+        }
+    }
+    let (max_power, max_factor) = (ZAdjust::MAX_POWER, ZAdjust::MAX_FACTOR);
+    let text = match set.len() {
+        0 => return,
+        1 => NoticeText::format(
+            "{layer}: its Shaded Relief's Z scaling was outside 0 to {max_power} for the power or 0 to {max_factor} for the factor, so it is set to the nearest it can be",
+            [
+                ("layer", NoticeText::list_capped(set)),
+                ("max_power", max_power.to_string().into()),
+                ("max_factor", max_factor.to_string().into()),
+            ],
+        ),
+        n => NoticeText::format(
+            "{count} Shaded Reliefs had a Z scaling outside 0 to {max_power} for the power or 0 to {max_factor} for the factor, so each is set to the nearest it can be: {layers}",
+            [
+                ("count", n.to_string().into()),
+                ("max_power", max_power.to_string().into()),
+                ("max_factor", max_factor.to_string().into()),
+                ("layers", NoticeText::list_capped(set)),
+            ],
         ),
     };
     s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, text);
