@@ -306,10 +306,18 @@ mod tests {
         assert_eq!(app.run("project.saveAs", json!({"path": project})).unwrap()["started"], "Save Project As");
         let refused = app.run("project.save", Value::Null).unwrap_err();
         assert_eq!(refused, "Save Project As is still running: wait for it, or cancel it, then save.");
+        // Quit after the save: the edit still to land isn't in the file, so it asks again.
+        app.save_prompt.after_save = Some(crate::saveprompt::Discard::Quit);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while land(&mut app) | crate::readjob::land(&mut app) {
-            assert!(std::time::Instant::now() < end, "the save or the edit never landed");
-            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the save's and the edit's threads publish to the frame's polled slots
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the save never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the save's thread publishes to the frame's polled slot
+        }
+        assert!(crate::readjob::under_way(&app).is_some(), "the edit lands only when the frame takes it");
+        assert!(app.save_prompt.asking.is_some() && !app.quit_requested, "it asks rather than quitting without the edit");
+        while crate::readjob::land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the edit never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the edit's thread publishes to the frame's polled slot
         }
         assert_eq!(app.session.path.as_deref(), Some(project.as_path()));
         assert!(app.session.dirty(), "the edit landed after the save started isn't saved");

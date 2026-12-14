@@ -43,7 +43,7 @@ pub(crate) struct SavePromptState {
     pending: Option<PendingSave>,
     /// What waits for the desktop's save on its thread ([`crate::exportjob::saving`]): done once
     /// it has saved the project, asked again if the project changed meanwhile.
-    after_save: Option<Discard>,
+    pub(crate) after_save: Option<Discard>,
     /// The documents picked projects were copied from, by the copy's path, that a phone may write
     /// back to ([`RustGisApp::picked_document`]).
     documents: std::collections::HashMap<std::path::PathBuf, String>,
@@ -263,7 +263,9 @@ pub(crate) fn saved_off_frame(app: &mut RustGisApp, saved: bool) {
     if !saved {
         return;
     }
-    if app.session.dirty() {
+    // A read or table edit still to land would change the project after the file was written:
+    // the dialog asks again rather than going on without it.
+    if app.session.dirty() || crate::readjob::under_way(app).is_some() {
         ask(app, what);
         app.save_prompt.changed = true;
     } else {
@@ -380,7 +382,10 @@ fn save_then(app: &mut RustGisApp, what: Discard) {
     // A save already being written serves: what waited goes on once it is, or the dialog asks
     // again about what changed since it was asked.
     if saving(app) {
-        app.save_prompt.after_save = Some(what);
+        // A quit asked meanwhile goes first, as it does when asking.
+        if app.save_prompt.after_save != Some(Discard::Quit) {
+            app.save_prompt.after_save = Some(what);
+        }
         return;
     }
     if let Err(error) = app.run("ui.save", Value::Null) {
@@ -707,8 +712,11 @@ mod tests {
         h.state_mut().run("project.saveAs", json!({"path": copy.display().to_string()})).unwrap();
         close_window(&mut h);
         assert!(close_cancelled(&h) && !asking(&h));
-        // Save answered while it writes waits for that save rather than being refused.
+        // Save answered while it writes waits for that save rather than being refused, and a
+        // quit asked first stays first.
         save_then(h.state_mut(), Discard::Quit);
+        save_then(h.state_mut(), Discard::Replace("project.new".into(), Value::Null, false, None));
+        assert_eq!(h.state().save_prompt.after_save, Some(Discard::Quit));
         land_save(&mut h);
         assert!(h.state().quit_requested && copy.exists());
         let _ = std::fs::remove_dir_all(&dir);
