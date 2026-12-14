@@ -1384,9 +1384,13 @@ impl ReadPlaces {
     /// depend on which thread counted which row. A thread the OS refuses leaves its share to the
     /// others; one that panics passes its panic on.
     pub(crate) fn of(features: &Features, to: &raster::Reprojection) -> std::result::Result<Self, String> {
+        Self::on(features, to, io::conversion_threads(features.len()))
+    }
+
+    /// [`ReadPlaces::of`] on `threads` threads.
+    fn on(features: &Features, to: &raster::Reprojection, threads: usize) -> std::result::Result<Self, String> {
         let n = features.len();
-        let threads = io::conversion_threads(n);
-        if threads <= 1 {
+        if threads <= 1 || cfg!(target_arch = "wasm32") {
             let mut places = ReadPlaces::default();
             for (i, g) in features.rows().filter_map(RowRef::geometry).enumerate() {
                 stop_when_asked(i)?;
@@ -2088,8 +2092,7 @@ mod tests {
         }
         (ds.held_in, ds.crs) = (utm, Some(utm));
         let to = ds.lonlat_conversion().map(raster::Reprojection::unnoted).unwrap();
-        assert!(io::conversion_threads(ds.features.len()) > 1 || crate::threads::max() == 1);
-        let threaded = ReadPlaces::of(&ds.features, &to).unwrap();
+        let threaded = ReadPlaces::on(&ds.features, &to, 4).unwrap();
         let mut alone = ReadPlaces::default();
         for g in ds.features.rows().filter_map(RowRef::geometry) {
             alone.count(g, &to);
