@@ -11,7 +11,8 @@ use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread,
 use crate::symbol_by::SymbolBy;
 use crate::symbology::{
     ArrowHalf, ArrowHeads, Dash, Glyph, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_ARROW_SIZE, MAX_DASH_STEPS,
-    MAX_PICTURES, MAX_PICTURES_BYTES, MAX_STROKES, Marker, MarkerRotation, Picture, Placements, Symbol,
+    MAX_PICTURES, MAX_PICTURES_BYTES, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, Marker, MarkerRotation, Picture, Placements,
+    Symbol,
 };
 
 /// A symbol layer's settings by name.
@@ -920,11 +921,14 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
     let mm = |v: f32| v * 96.0 / 25.4;
     let mut out_of_range = false;
     let mut length = |k: &str, default: f32, report: &mut Report| {
-        let v = size(p, k, reference, layer, report).unwrap_or(default);
-        // (Read before its unit is turned into points, which takes a negative length as 0.)
-        let negative = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).is_some_and(|v| v < 0.0);
-        out_of_range |= negative || !(0.0..=MAX_ARROW_SIZE).contains(&v);
-        v.clamp(0.0, MAX_ARROW_SIZE)
+        // Turned into points here, not by `size`, which takes a negative length or one too large
+        // to turn as 0: such a one is the nearest RustGIS draws (said).
+        let Some(raw) = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) else { return default };
+        let unit = prop(p, &format!("{k}_unit")).or(prop(p, SYMBOL_UNIT));
+        let pt = super::in_points(raw, unit, reference, layer, report);
+        let max = f64::from(MAX_ARROW_SIZE);
+        out_of_range |= !(0.0..=max).contains(&pt);
+        if pt.is_nan() { 0.0 } else { pt.clamp(0.0, max) as f32 }
     };
     let start_width = length("arrow_start_width", mm(1.0), report);
     let end_width = length("arrow_width", mm(1.0), report);
@@ -982,18 +986,26 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
         per_segment: on("is_repeated"),
         outline,
     };
-    Some(
-        LineStroke {
-            color: Some(s.fill),
-            width: Some(width),
-            // Positive to the right of the line's direction, as a simple line's.
-            offset: offset(p, "offset", reference, layer, report).unwrap_or(0.0),
-            level: pass_of(l, levels, layer, report),
-            arrow: Some(arrow),
-            ..LineStroke::default()
-        }
-        .clamped(),
-    )
+    let stroke = LineStroke {
+        color: Some(s.fill),
+        width: Some(width),
+        // Positive to the right of the line's direction, as a simple line's.
+        offset: offset(p, "offset", reference, layer, report).unwrap_or(0.0),
+        level: pass_of(l, levels, layer, report),
+        arrow: Some(arrow),
+        ..LineStroke::default()
+    };
+    // Kept within what any stroke takes, so it reads back the same from a saved project (said).
+    let clamped = stroke.clamped();
+    if clamped.width != stroke.width || clamped.offset != stroke.offset {
+        report.approximated(
+            layer,
+            format!(
+                "arrow lines' outlines wider than {MAX_STROKE_WIDTH} points or offsets past {MAX_STROKE_OFFSET} points, drawn at that limit"
+            ),
+        );
+    }
+    Some(clamped)
 }
 
 /// A marker line (`hash` false) or hashed line as strokes of markers or hash marks along the line:

@@ -2005,19 +2005,20 @@ fn arrow_lines_carry_over_as_arrows() {
     assert_eq!((a.head_length, a.end_width), (crate::symbology::MAX_ARROW_SIZE, 0.0));
     assert!(said(&report, NoteKind::Approximated, "hairline outlines of arrow lines"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
-    // A negative length alone is said too, and a stroke wider or further off than RustGIS's
-    // strokes go is drawn at their limit, as it would read back from a saved project.
-    let (strokes, report) = read(&arrow_qml(
-        "1",
-        r#"<Option name="arrow_width" value="-1"/><Option name="offset" value="-80"/><Option name="offset_unit" value="MM"/><Option name="head_type" value="7"/>"#,
-        &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid"),
-    ));
-    let s = strokes[0];
-    assert_eq!((s.arrow.unwrap().end_width, s.arrow.unwrap().heads), (0.0, ArrowHeads::End));
-    assert_eq!((s.width, s.offset), (Some(s.clamped().width.unwrap()), s.clamped().offset));
-    assert!(s.width.unwrap() < 60.0 * mm && s.offset > -80.0 * mm, "{s:?}");
+    // A negative length alone is said too, as is one too large to turn into points.
+    let odd = r#"<Option name="arrow_width" value="-1"/><Option name="head_length" value="1e308"/><Option name="head_type" value="7"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", odd, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    let a = strokes[0].arrow.unwrap();
+    assert_eq!((a.end_width, a.head_length, a.heads), (0.0, crate::symbology::MAX_ARROW_SIZE, ArrowHeads::End));
     assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "heads of a kind RustGIS doesn't read (7)"), "{:?}", report.notes);
+    // An outline wider, or an offset further, than any stroke goes is drawn at that limit, as it
+    // would read back from a saved project: said.
+    let far = r#"<Option name="offset" value="-80"/><Option name="offset_unit" value="MM"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "60", "solid")));
+    assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
+    assert!(said(&report, NoteKind::Approximated, "outlines wider than 50 points or offsets past 100 points"), "{:?}", report.notes);
+    assert!(!said(&report, NoteKind::Approximated, "widths and heads outside"), "{:?}", report.notes);
 
     // A pattern fill is filled in its colour; an arrow line without its fill symbol is left out.
     let hatched = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")
