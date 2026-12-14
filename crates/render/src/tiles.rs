@@ -555,6 +555,14 @@ pub(crate) fn draw(
 /// errors and labels.
 fn collect(d: rustgis_tiles::Drawn, t: &TileLayer, out: &mut TileOutput) {
     let name = &t.name;
+    // Adjusting a tile source setting is a loss, but doesn't mean any part of the map is empty.
+    if let Some(changes) = rustgis_tiles::source::cached_source_changes(&spec(t)) {
+        crate::approximations::note_loss(
+            format!("tile settings: {name}: {changes}"),
+            rustgis_data::loss::LossCode::ChangedRepaired,
+            format!("{name}: {changes}"),
+        );
+    }
     out.pending |= d.pending;
     for a in d.attribution {
         if !out.attribution.contains(&a) {
