@@ -5867,6 +5867,7 @@ impl RustGisApp {
             }
             "ui.shortcuts" => self.ui.shortcuts = true,
             "ui.customizeShortcuts" => self.ui.shortcut_editor.open = true,
+            "ui.labelWeights" => self.ui.label_weights = true,
             // Copy, cut and copy path also put their text on the system clipboard.
             "ui.copy" | "ui.cut" | "ui.copyPath" => {
                 let cmd = match id {

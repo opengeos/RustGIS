@@ -1062,12 +1062,6 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     });
 }
 
-/// Where labels crowd: every one shown, over the others, rather than some left out; the class's
-/// weight, the heavier winning where labels compete; its clearance, the room its labels keep free
-/// of others; whether it removes duplicates, one label of a text where its features lie closer than
-/// so far (#2847); callouts, which move a crowded label to a free spot nearby with a line back
-/// to its feature, no longer than so far; and, for a layer with points, lines or polygons, the weight of those as
-/// obstacles for labels: the layer's, whichever class is shown (#3526).
 /// A weight's box (0 to 10), the pane's and the Label Weights window's (#4562): the new weight once
 /// let go or typed. `key` names the number it edits, so another shown mid-drag drops the drag and
 /// nothing is written until it is let go (#2803). `names` are the widgets that label it.
@@ -1096,6 +1090,12 @@ pub(crate) fn obstacle_help() -> &'static str {
     )
 }
 
+/// Where labels crowd: every one shown, over the others, rather than some left out; the class's
+/// weight, the heavier winning where labels compete; its clearance, the room its labels keep free
+/// of others; whether it removes duplicates, one label of a text where its features lie closer than
+/// so far (#2847); callouts, which move a crowded label to a free spot nearby with a line back
+/// to its feature, no longer than so far; and, for a layer with points, lines or polygons, the weight of those as
+/// obstacles for labels: the layer's, whichever class is shown (#3526).
 fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::{
         CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, callout_reach, label_clearance, label_duplicates,
@@ -1131,7 +1131,7 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         }
         ui.label("");
         if ui.button(tl!("All weights…")).on_hover_text(tl!("Every label and obstacle weight of the map, in one window.")).clicked() {
-            app.ui.label_weights = true;
+            run(app, "ui.labelWeights", json!({}));
         }
         ui.end_row();
         let input_label = ui.label(tl!("Clearance"));

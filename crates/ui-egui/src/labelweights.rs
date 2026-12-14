@@ -195,7 +195,7 @@ mod tests {
         let mut shown = order.clone();
         shown.sort_by(|a, b| y(&h, a).total_cmp(&y(&h, b)));
         assert_eq!(shown, order, "as the Layers pane lists them");
-        run(&mut h.state_mut(), "layer.remove", json!({"layer": "Rivers"}));
+        run(h.state_mut(), "layer.remove", json!({"layer": "Rivers"}));
         h.run();
         assert_eq!(number(&h, "Rivers"), None, "the window follows the map");
     }
