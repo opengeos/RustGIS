@@ -7389,3 +7389,27 @@ fn parquet_naming_a_missing_geometry_column_still_fails() {
     assert_eq!(batch.features[0].attrs, [Value::Int(7)]);
     assert!(batch.features[0].geometry.is_some());
 }
+
+/// A read of some fields leaves the others and the geometry unread, and gives their values in the
+/// order a whole read does. Places out of order or past the fields are read whole instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geopackage_reads_some_fields_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("grid.gpkg");
+    write_gpkg(&path, true);
+    let src = open_path(&path, None).unwrap();
+    let (whole, _) = materialize(src.as_ref()).unwrap();
+    let names: Vec<&str> = src.info().fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["name", "value", "ok"]);
+    let (some, _) = materialize_fields(src.as_ref(), &[0, 2]).unwrap().unwrap();
+    let kept: Vec<&str> = some.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(kept, ["name", "ok"]);
+    assert_eq!(some.features.len(), points().len());
+    for r in 0..some.features.len() {
+        assert!(some.features.geometry(r).is_none());
+        assert_eq!((some.value(r, 0), some.value(r, 1)), (whole.value(r, 0), whole.value(r, 2)));
+    }
+    assert!(materialize_fields(src.as_ref(), &[2, 0]).is_none());
+    assert!(materialize_fields(src.as_ref(), &[3]).is_none());
+}

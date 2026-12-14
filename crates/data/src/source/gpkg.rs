@@ -514,8 +514,14 @@ impl GpkgSource {
     }
 
     fn select_list(&self) -> String {
-        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), quote(&self.geom)];
-        cols.extend(self.info.fields.iter().map(|f| quote(&f.name)));
+        self.select_list_of(&self.info.fields, true)
+    }
+
+    /// The key, the geometry (`NULL` in its place without `geometry`) and `fields`.
+    fn select_list_of(&self, fields: &[Field], geometry: bool) -> String {
+        let geom = if geometry { quote(&self.geom) } else { "NULL".into() };
+        let mut cols = vec![self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into()), geom];
+        cols.extend(fields.iter().map(|f| quote(&f.name)));
         cols.join(", ")
     }
 
@@ -540,6 +546,7 @@ impl GpkgSource {
     fn feature(
         &self,
         r: &rusqlite::Row<'_>,
+        fields: &[Field],
         native: Option<&Extent>,
         req: &Request,
         unread_dates: &mut Vec<usize>,
@@ -550,9 +557,8 @@ impl GpkgSource {
         let Some(id) = r.get::<_, Option<i64>>(0).map_err(err)?.map(|i| i as u64) else { return Ok(Row::Bad) };
         let mut attrs = || -> Result<Vec<Value>> {
             let mut out = Vec::new();
-            out.try_reserve_exact(self.info.fields.len())
-                .map_err(|_| DataError::Format("not enough memory for the GeoPackage fields".into()))?;
-            for (k, f) in self.info.fields.iter().enumerate() {
+            out.try_reserve_exact(fields.len()).map_err(|_| DataError::Format("not enough memory for the GeoPackage fields".into()))?;
+            for (k, f) in fields.iter().enumerate() {
                 out.push(match r.get_ref(k + 2).map(|v| value(v, f.ty, unread_dates, Some(&mut *rounded_dates), &mut *not_utf8, k)) {
                     Ok(v) => v,
                     // The select list holds a column for every field, so there is no column to miss.
@@ -692,8 +698,15 @@ impl FeatureSource for GpkgSource {
                     let mut st = conn.prepare(&sql).map_err(err)?;
                     let mut rows = st.query(params_from_iter(chunk.iter())).map_err(err)?;
                     while let Some(r) = rows.next().map_err(err)? {
-                        let row =
-                            self.feature(r, native.as_ref(), req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8)?;
+                        let row = self.feature(
+                            r,
+                            &self.info.fields,
+                            native.as_ref(),
+                            req,
+                            &mut out.unread_dates,
+                            &mut out.rounded_dates,
+                            &mut out.not_utf8,
+                        )?;
                         push(row, &mut out);
                     }
                     if out.features.len() >= limit {
@@ -734,7 +747,15 @@ impl FeatureSource for GpkgSource {
                     if known && !sample.wants() {
                         continue;
                     }
-                    match self.feature(r, native.as_ref(), req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8)? {
+                    match self.feature(
+                        r,
+                        &self.info.fields,
+                        native.as_ref(),
+                        req,
+                        &mut out.unread_dates,
+                        &mut out.rounded_dates,
+                        &mut out.not_utf8,
+                    )? {
                         Row::Feature(f) if known || sample.wants() => sample.keep(f),
                         Row::Feature(_) | Row::Skip => {}
                         Row::Bad => out.skipped += 1,
@@ -763,7 +784,7 @@ impl FeatureSource for GpkgSource {
     /// Cancel between them.
     fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         let chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
-        self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), None)
+        self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), None, None)
     }
 
     fn visit_whole_rows(
@@ -771,7 +792,7 @@ impl FeatureSource for GpkgSource {
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, None))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, None, None))
     }
 
     fn visit_whole_rows_with_workspace(
@@ -780,17 +801,39 @@ impl FeatureSource for GpkgSource {
         workspace_left: &dyn Fn() -> usize,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left)))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), None))
+    }
+
+    fn reads_fields_alone(&self) -> bool {
+        true
+    }
+
+    /// Selects only the key and the fields at `keep`, and `NULL` for the geometry: SQLite never
+    /// decodes the columns left out of the select list.
+    fn visit_whole_fields_with_workspace(
+        &self,
+        keep: &[usize],
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), Some(&fields)))
     }
 }
 
 impl GpkgSource {
+    /// Reads every row (in `extent` when given) into `sink`. With `only`, the rows hold just those
+    /// fields and no geometry ([`FeatureSource::visit_whole_fields_with_workspace`]).
     fn visit_rows(
         &self,
         extent: Option<Extent>,
         mut sink: super::chunk_memory::ReadRows<'_>,
         workspace_left: Option<&dyn Fn() -> usize>,
+        only: Option<&[Field]>,
     ) -> Result<Batch> {
+        let geometry = only.is_none();
+        let fields = only.unwrap_or(&self.info.fields);
         let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
         self.guard.check_sqlite(path)?;
         let same_file = || {
@@ -844,14 +887,12 @@ impl GpkgSource {
 
         let req = Request { extent, limit: usize::MAX, own: None };
         let native = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
-        let width = self.info.fields.len();
+        let width = fields.len();
         let mut out = Batch { complete: true, ..Batch::default() };
         let counts = sink.reserve_counts(width, [&mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8], cache_bytes)?;
         let guarded = workspace.is_some() && can_guard_row_lengths(&conn, &self.table, &self.geom)?;
         if let Some(check) = workspace {
-            let names = self
-                .info
-                .fields
+            let names = fields
                 .iter()
                 .map(|f| f.name.as_str())
                 .chain([self.table.as_str(), self.geom.as_str()])
@@ -866,7 +907,7 @@ impl GpkgSource {
                 if guarded { block(names.saturating_mul(7).saturating_add(width.saturating_add(2).saturating_mul(320))) } else { 0 };
             check(cache_bytes.saturating_add(counts).saturating_add(sql_bytes).saturating_add(guard_bytes))?;
         }
-        let mut sql = format!("SELECT {} FROM {}", self.select_list(), quote(&self.table));
+        let mut sql = format!("SELECT {} FROM {}", self.select_list_of(fields, geometry), quote(&self.table));
         let mut row_bound = 0;
         let budget = if guarded {
             use std::fmt::Write;
@@ -883,8 +924,8 @@ impl GpkgSource {
                 .as_deref()
                 .filter(|_| !matches!(self.row_order, RowOrder::Key))
                 .into_iter()
-                .chain([self.geom.as_str()])
-                .chain(self.info.fields.iter().map(|f| f.name.as_str()));
+                .chain(geometry.then_some(self.geom.as_str()))
+                .chain(fields.iter().map(|f| f.name.as_str()));
             let _ = write!(
                 sql,
                 " WHERE CASE WHEN rustgis_file_fits() THEN 1 WHEN rustgis_row_has_room({} + {copies} * (",
@@ -1010,7 +1051,7 @@ impl GpkgSource {
                     }
                     _ => 0,
                 };
-                let text = self.info.fields.iter().enumerate().filter_map(|(k, f)| match r.get_ref(k + 2) {
+                let text = fields.iter().enumerate().filter_map(|(k, f)| match r.get_ref(k + 2) {
                     Ok(ValueRef::Text(bytes)) => Some((bytes, f.ty == FieldType::Text)),
                     Ok(ValueRef::Blob(bytes)) if f.ty == FieldType::Text => Some((bytes, true)),
                     _ => None,
@@ -1021,7 +1062,7 @@ impl GpkgSource {
             } else {
                 0
             };
-            match self.feature(r, native.as_ref(), &req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8)? {
+            match self.feature(r, fields, native.as_ref(), &req, &mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8)? {
                 Row::Feature(f) => {
                     out.matched += 1;
                     sink.push(f, || decoder)?;

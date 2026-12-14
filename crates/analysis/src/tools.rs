@@ -9296,6 +9296,37 @@ const MAX_PIVOT_NAME: usize = 64;
 /// copied with the value field's type; with one, the statistic combines that cell's records, as in
 /// Summary Statistics, which says how many cells came out rounded from whole numbers past 2^53. A
 /// cell with no records is null. A record without a pivot value is an error.
+/// The fields of its layer parameter `param` that a run of `tool` with `params` reads, by their
+/// places in `schema` (that layer's fields, no rows needed), in ascending order, when it reads
+/// nothing else of that layer: no geometry and no other field. A layer read in place is then read
+/// for those fields alone. `None` for a tool that reads more, or parameters it would refuse, which
+/// the whole read then reports as before. The fields are found as the tool finds them.
+pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> Option<Vec<usize>> {
+    let mut keep = match (tool, param) {
+        ("summaryStatistics", "input") => {
+            let mut keep: Vec<usize> =
+                crate::stats::parse_requests(schema, params.get("statistics")).ok()?.iter().map(|r| r.field).collect();
+            keep.extend(key_fields(schema, params.get("case"), "Case Field").ok()?);
+            let field = s(params, "field").trim();
+            if !field.is_empty() {
+                keep.push(find_field_case_insensitive(schema, field).ok()?);
+            }
+            keep
+        }
+        ("pivotTable", "input") => {
+            let mut keep = key_fields(schema, params.get("fields"), "Row Field").ok()?;
+            for k in ["pivot", "value"] {
+                keep.push(find_field_case_insensitive(schema, params.get(k)?.as_str()?.trim()).ok()?);
+            }
+            keep
+        }
+        _ => return None,
+    };
+    keep.sort_unstable();
+    keep.dedup();
+    (!keep.is_empty()).then_some(keep)
+}
+
 fn pivot_table(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     use crate::stats::{self, Request, Stat};
     let ds = input(inp, p, "input")?;
