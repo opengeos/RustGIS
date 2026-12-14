@@ -2909,7 +2909,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             None => {
                 let mut e = Extent::EMPTY;
                 pts.iter().for_each(|(c, _)| e.expand(*c));
-                e.padded(0.05, rustgis_analysis::min_pad(crs))
+                rustgis_analysis::padded_around(&e, crs)
             }
         };
         let cell = given_cell.unwrap_or((e.width().max(e.height()) / 300.0).max(1e-5));
@@ -2936,7 +2936,12 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         };
         // In degrees, points degrees can't hold are refused (#4136), saying what else was left out.
         rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name).map_err(&left_out)?;
-        let m = made(rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?, None)?;
+        let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
+        // The environment's extent cut at Web Mercator's limit is said with the surface's own
+        // notes, such as rows left out past a pole, as it is added (#4592).
+        let cut = env_extent.and_then(|e| rustgis_analysis::mercator_cut("the environment's extent", e.min_y, e.max_y, crs));
+        r.lost.extend(cut.map(rustgis_data::loss::Note::plain));
+        let m = made(r, None)?;
         if no_point == 0 && no_value == 0 && beyond_note.is_none() && crs_note.is_none() && cell_note.is_none() {
             return Ok(m);
         }

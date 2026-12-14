@@ -6455,12 +6455,12 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             why.as_deref(),
         ));
     }
-    let (extent, named) = match s(p, "extent").trim() {
+    let (extent, named, extent_note) = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
             pts.iter().for_each(|(c, _)| e.expand(*c));
             // Points in a row span no area: give the grid some.
-            (if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }, false)
+            (if e.width() > 0.0 && e.height() > 0.0 { e } else { padded_around(&e, crs) }, false, None)
         }
         t => interpolation_extent(inp, t, crs)?,
     };
@@ -6484,6 +6484,7 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         .map_err(|e| with_note(with_note(e, beyond_note.as_deref()), crs_note.as_ref().map(Note::as_str)))?;
     let bytes = rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| e.to_string())?;
     let msg = format!("IDW Interpolation: {} × {} cells from {} points", r.width, r.height, pts.len());
+    let said = said_of("IDW Interpolation", extent_note, &r);
     Ok(ToolResult {
         losses: left_out
             .losses("IDW Interpolation", total, field, "a coordinate is not a finite number")
@@ -6493,13 +6494,32 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(said).collect(),
     })
 }
 
 /// The losses an interpolated raster's notes give, such as cells past the range of 32-bit floats.
 fn raster_losses(r: &rustgis_data::raster::Raster) -> Vec<rustgis_data::loss::LossMessage> {
     r.lost.iter().filter_map(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text.clone() })).collect()
+}
+
+/// What an interpolation says of a grid that covers less than its extent (#4592), each named by
+/// `tool`: the extent's own note, such as a layer cut at Web Mercator's limit, and the raster's
+/// notes that report no loss, such as rows left out past a pole.
+fn said_of(tool: &str, extent_note: Option<String>, r: &rustgis_data::raster::Raster) -> Vec<String> {
+    extent_note
+        .into_iter()
+        .chain(r.lost.iter().filter(|n| n.loss.is_none()).map(|n| n.text.clone()))
+        .map(|t| format!("{tool}: {t}"))
+        .collect()
+}
+
+/// `e`, the box around an interpolation's points, padded by 5 %, at least [`min_pad`], to give
+/// points in a row some area. In degrees it is held within the poles: points at one were padded
+/// past it, into cells of places that don't exist (#4592).
+pub fn padded_around(e: &Extent, crs: Crs) -> Extent {
+    let p = e.padded(0.05, min_pad(crs));
+    if crs.is_geographic() { Extent::new(p.min_x, p.min_y.max(-90.0), p.max_x, p.max_y.min(90.0)) } else { p }
 }
 
 /// Whether `e`, read in degrees, holds what degrees can't: a latitude outside -90..90, a longitude
@@ -6517,13 +6537,13 @@ pub const DEGREES_HOLD: &str = "latitude within -90..90, longitude within -360..
 /// whole extent is taken ([`layer_extent_in`], #4071). Every component must parse: dropping a bad
 /// one would shift the rest. In degrees, an extent [`beyond_degrees`] is refused: it was made into
 /// a grid far past the pole, every cell near the points' mean, without a word (#4071).
-fn interpolation_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<(Extent, bool), String> {
+fn interpolation_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<(Extent, bool, Option<String>), String> {
     let v: Option<Vec<f64>> = t.split(',').map(|x| x.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect();
     let Some([x0, y0, x1, y1]) = v.as_deref().and_then(|v| <[f64; 4]>::try_from(v).ok()) else {
-        let e = layer_extent_in(inp, t, crs)?.ok_or_else(|| {
+        let (e, note) = layer_extent_in(inp, t, crs)?.ok_or_else(|| {
             format!("the extent is xmin,ymin,xmax,ymax or the name of a layer whose extent can be read, and '{t}' is neither")
         })?;
-        return Ok((e, true));
+        return Ok((e, true, note));
     };
     let e = Extent::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
     if crs.is_geographic() && beyond_degrees(&e) {
@@ -6532,7 +6552,7 @@ fn interpolation_extent(inp: &dyn Inputs, t: &str, crs: Crs) -> Result<(Extent, 
             crs.label()
         ));
     }
-    Ok((e, false))
+    Ok((e, false, None))
 }
 
 /// What a point [`beyond_degrees`] lies past: one point spans no width.
@@ -6654,11 +6674,11 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         return Err(with_note(with_note("kriging needs at least two points with values".into(), beyond_note.as_deref()), why.as_deref()));
     }
 
-    let (extent, named) = match s(p, "extent").trim() {
+    let (extent, named, extent_note) = match s(p, "extent").trim() {
         "" => {
             let mut e = Extent::EMPTY;
             pts.iter().for_each(|(c, _)| e.expand(*c));
-            (if e.width() > 0.0 && e.height() > 0.0 { e } else { e.padded(0.05, min_pad(crs)) }, false)
+            (if e.width() > 0.0 && e.height() > 0.0 { e } else { padded_around(&e, crs) }, false, None)
         }
         t => interpolation_extent(inp, t, crs)?,
     };
@@ -6707,6 +6727,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     let var_bytes = rustgis_data::raster::geotiff::write(&r, 1).map_err(|e| e.to_string())?;
     let var_name = format!("{name}_variance");
     let msg = format!("Ordinary Kriging ({}): {} × {} cells from {} points", model.as_str(), r.width, r.height, pts.len());
+    let said = said_of("Ordinary Kriging", extent_note, &r);
     Ok(ToolResult {
         losses: left_out
             .losses("Ordinary Kriging", total, field, "a coordinate (or, for a line or polygon, its centre) is not a finite number")
@@ -6719,7 +6740,7 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes: pred_bytes },
             OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
         ]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(said).collect(),
     })
 }
 
@@ -7067,7 +7088,7 @@ pub fn min_pad(crs: Crs) -> f64 {
 /// system before it is taken into another, which could clamp it, and in the grid's; a raster's
 /// cells' centres in its own system, as a global grid registered on them reaches half a cell past
 /// the poles at its edges, and its footprint in the grid's when that is another system.
-fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<Extent>, String> {
+fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Extent, Option<String>)>, String> {
     let placed =
         |e: String| format!("the extent of '{name}' can't be placed in {}: {e}; give the extent as xmin,ymin,xmax,ymax", crs.label());
     let in_degrees = |e: &Extent, held: Crs, whose: &str| {
@@ -7085,7 +7106,7 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<Exte
     };
     // Held in the grid's system, the box is looked at there, below.
     let held_in_degrees = |e: &Extent, held: Crs| if held == crs { Ok(()) } else { in_degrees(e, held, "the system it is held in") };
-    let e = if let Some(ds) = inp.own_dataset(name) {
+    let (e, own, held) = if let Some(ds) = inp.own_dataset(name) {
         let ds = ds?;
         let mut e = Extent::EMPTY;
         // Every row is counted, a place or not, so a long run without one is looked through.
@@ -7101,10 +7122,11 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<Exte
             return Err(format!("'{name}' has no features with a place to give the extent"));
         }
         held_in_degrees(&e, ds.coord_crs())?;
+        let own = e;
         let [x0, y0, x1, y1] = crate::warp::bounds_from([e.min_x, e.min_y, e.max_x, e.max_y], ds.coord_crs(), crs).map_err(placed)?;
         let e = Extent::new(x0, y0, x1, y1);
         in_degrees(&e, crs, "the system the raster is made in")?;
-        e
+        (e, own, ds.coord_crs())
     } else if let Some(r) = inp.raster(name) {
         r.raster.require_coordinates()?;
         let (t, w, h) = (r.raster.transform, f64::from(r.raster.width), f64::from(r.raster.height));
@@ -7113,17 +7135,45 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<Exte
         // system, the grid's or not; its footprint in another is looked at there too, as a
         // projection such as Web Mercator doesn't wrap a longitude past the world.
         let (p, q) = (t.to_world(0.5, 0.5), t.to_world(w - 0.5, h - 0.5));
-        in_degrees(&Extent::new(p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)), r.raster.crs, "the system it is held in")?;
+        let own = Extent::new(p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y));
+        in_degrees(&own, r.raster.crs, "the system it is held in")?;
         let [x0, y0, x1, y1] = crate::warp::footprint_in(r.raster, crs).map_err(placed)?.0;
         let e = Extent::new(x0, y0, x1, y1);
         if r.raster.crs != crs {
             in_degrees(&e, crs, "the system the raster is made in")?;
         }
-        e
+        // Its edges, as Web Mercator cuts its footprint, not its centres.
+        let (a, b) = (t.to_world(0.0, 0.0), t.to_world(w, h));
+        (e, Extent::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)), r.raster.crs)
     } else {
         return Ok(None);
     };
-    Ok(Some(e))
+    // Its latitudes, to say when Web Mercator cuts the box at its limit; in another system they
+    // are its box's, followed into longitude/latitude, and none when they can't be.
+    let (south, north) = if held.is_geographic() {
+        (own.min_y, own.max_y)
+    } else {
+        crate::warp::bounds_from([own.min_x, own.min_y, own.max_x, own.max_y], held, Crs::LonLat).map_or((0.0, 0.0), |b| (b[1], b[3]))
+    };
+    Ok(Some((e, mercator_cut(&format!("the extent of '{name}'"), south, north, crs))))
+}
+
+/// The note for a box reaching latitudes `south` to `north`, named by `what`, when the grid made
+/// over it is in Web Mercator (`crs`), which stops at [`rustgis_geom::MAX_LAT`] north and south: the
+/// box taken into it is cut there, and the grid covers less than was asked for (#4592).
+pub fn mercator_cut(what: &str, south: f64, north: f64, crs: Crs) -> Option<String> {
+    let lim = rustgis_geom::MAX_LAT;
+    if crs != Crs::WebMercator || (south >= -lim && north <= lim) {
+        return None;
+    }
+    let lat = crate::rasterops::latitude;
+    Some(format!(
+        "{what} reaches {} to {}, and Web Mercator stops at {lim:.2}° north and south: the grid covers {} to {}",
+        lat(south),
+        lat(north),
+        lat(south.max(-lim)),
+        lat(north.min(lim))
+    ))
 }
 
 /// `c` (longitude/latitude) in the projected `crs` through its transformer `to`, or `None` where
@@ -15589,7 +15639,7 @@ mod tests {
         // A global grid registered on its cells' centres is taken into Web Mercator, clamped at
         // its limit.
         let e = layer_extent_in(&m, "global", Crs::WebMercator).unwrap_or_else(|e| panic!("{e}"));
-        assert!(e.is_some_and(|e| e.max_y > 19_000_000.0), "{e:?}");
+        assert!(e.as_ref().is_some_and(|(e, _)| e.max_y > 19_000_000.0), "{e:?}");
         // Its rows are read with a look at Cancel every 4,096, at rows 0, 4,096 and 8,192:
         // cancelled at the third, it stops there.
         let cancelled = crate::control::Control::cancelled_at_look(3);
@@ -15837,6 +15887,90 @@ mod tests {
                 assert!(e.starts_with(&format!("the extent {bad} is not in degrees")), "{tool}: {bad}: {e}");
             }
         }
+    }
+
+    /// In degrees, no cell of an interpolated grid has its centre past a pole, and a grid that
+    /// covers less than the extent asked for says so (#4592): points in a row at the pole are padded
+    /// only up to it; when a cell size doesn't divide the latitudes, a last row centred past the pole
+    /// is left out, with a notice; the grid made that way is taken as an extent again; a named layer
+    /// reaching past Web Mercator's limit says the grid stops there.
+    #[test]
+    fn interpolated_cells_stay_within_the_poles_and_a_cut_grid_says_so() {
+        let points = |name: &str, pts: &[(f64, f64, f64)]| {
+            let mut d = Dataset::new(name, GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+            for (x, y, v) in pts {
+                d.push(Some(Geometry::Point(Coord::new(*x, *y))), vec![Value::Float(*v)]);
+            }
+            d.crs = Some(Crs::LonLat);
+            d
+        };
+        let mut area = Dataset::new("area89", GeometryType::Polygon, vec![]);
+        let ring = vec![
+            Coord::new(-70.0, -20.0),
+            Coord::new(-30.0, -20.0),
+            Coord::new(-30.0, 89.0),
+            Coord::new(-70.0, 89.0),
+            Coord::new(-70.0, -20.0),
+        ];
+        area.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        area.crs = Some(Crs::LonLat);
+        let datasets = HashMap::from([
+            ("pole".to_string(), points("pole", &[(0.0, 90.0, 1.0), (1.0, 90.0, 2.0)])),
+            ("pts".to_string(), points("pts", &[(-60.0, -10.0, 1.0), (-50.0, 0.0, 2.0), (-40.0, 10.0, 3.0), (-55.0, 5.0, 4.0)])),
+            ("area89".to_string(), area),
+        ]);
+        let run = |m: &dyn Inputs, tool: &str, p: &serde_json::Value| {
+            let r = crate::run(tool, m, p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
+            let Output::Layers(out) = r.output else { panic!("{tool}: expected layers") };
+            let Some(OutputLayer::Raster { file_name, bytes, .. }) = out.first() else { panic!("{tool}: expected a raster") };
+            (rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{tool}: {e}")), r.messages)
+        };
+        // The latitudes of the first and last rows' centres.
+        let centres = |g: &rustgis_data::raster::Raster| {
+            let t = g.transform;
+            (t.to_world(0.5, 0.5).y, t.to_world(0.5, f64::from(g.height) - 0.5).y)
+        };
+        let m = RasterMap { datasets: datasets.clone(), rasters: HashMap::new() };
+        for tool in ["idwInterpolation", "kriging"] {
+            // 1: points in a row at 90° N, padded only up to the pole.
+            let p = serde_json::json!({"input": "pole", "field": "v", "pixelSize": 0.001, "crs": "EPSG:4326"});
+            let (g, _) = run(&m, tool, &p);
+            let (top, _) = centres(&g);
+            assert!(top <= 90.0, "{tool}: the first row's centre is at {top}");
+            // 2: the whole world in 25° cells: 7 rows, not 8 with the last centred at 97.5° S.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-90,180,90", "pixelSize": 25, "crs": "EPSG:4326"});
+            let (g, said) = run(&m, tool, &p);
+            let (top, bottom) = centres(&g);
+            assert!(top <= 90.0 && bottom >= -90.0, "{tool}: rows centred {top}..{bottom}");
+            assert_eq!((g.width, g.height), (15, 7), "{tool}");
+            let notices: Vec<&String> = said.iter().filter(|m| m.contains("pole")).collect();
+            assert_eq!(notices.len(), 1, "{tool}: {said:?}");
+            let named = if tool == "kriging" { "Ordinary Kriging" } else { "IDW Interpolation" };
+            let want = format!(
+                "{named}: the grid stops at 85°S, short of the extent's 90°S, as a further row of 25° cells would be centred past the pole"
+            );
+            assert_eq!(notices[0], &want, "{tool}");
+            // 2b: that grid is taken as an extent again.
+            let world = g;
+            let with_world = RasterMap { datasets: datasets.clone(), rasters: HashMap::from([("world".to_string(), &world)]) };
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "world", "pixelSize": 25, "crs": "EPSG:4326"});
+            run(&with_world, tool, &p);
+            // A cell size that divides the latitudes asked for says nothing.
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-80,180,80", "pixelSize": 10, "crs": "EPSG:4326"});
+            let (g, said) = run(&m, tool, &p);
+            assert_eq!((g.width, g.height), (36, 16), "{tool}");
+            assert_eq!(said.len(), 1, "{tool}: {said:?}");
+        }
+        // 3: a layer reaching 89° N, named as the extent of a grid in Web Mercator, which stops at
+        // 85.05° N: one notice says so.
+        let p = serde_json::json!({"input": "pts", "field": "v", "extent": "area89", "pixelSize": 50000, "crs": "EPSG:3857"});
+        let (_, said) = run(&m, "idwInterpolation", &p);
+        let notices: Vec<&String> = said.iter().filter(|m| m.contains("85.05")).collect();
+        assert_eq!(notices.len(), 1, "{said:?}");
+        assert_eq!(
+            notices[0],
+            "IDW Interpolation: the extent of 'area89' reaches 20°S to 89°N, and Web Mercator stops at 85.05° north and south: the grid covers 20°S to 85.051129°N"
+        );
     }
 
     /// The pass over the points looks at Cancel every 4,096 of them (#4136): cancelled at the

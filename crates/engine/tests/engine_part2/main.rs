@@ -10785,6 +10785,36 @@ fn interpolation_says_the_cells_past_the_range_of_32_bit_floats() {
     }
 }
 
+/// The Geostatistical Wizard's surface stays within the poles (#4592): around points reaching
+/// 89.9° N its box is padded up to the pole, not past it, so no cell is centred beyond; and an
+/// environment extent reaching past Web Mercator's limit, for a surface made in it, says the
+/// surface stops there.
+#[test]
+fn the_wizards_surface_stays_within_the_poles_and_says_where_it_is_cut() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    let mut s = world();
+    let mut arctic = Dataset::new("arctic", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+    for (x, y, v) in [(-20.0, 80.0, 1.0), (20.0, 88.0, 2.0), (0.0, 89.9, 3.0), (10.0, 84.0, 4.0)] {
+        arctic.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(v)]);
+    }
+    rustgis_engine::cmd::layer::add_dataset(&mut s, arctic);
+    let v = s
+        .run("analysis.interpolate", &json!({"layer": "arctic", "field": "v", "crs": "EPSG:4326", "cellSize": 0.1, "name": "arctic_gw"}))
+        .unwrap();
+    let r = s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let top = r.transform.to_world(0.5, 0.5).y;
+    assert!(top <= 90.0, "the first row's centre is at {top}");
+
+    s.run("gp.env", &json!({"extent": [-70.0, -20.0, -30.0, 89.0]})).unwrap();
+    let mark = s.notice_mark();
+    s.run("analysis.interpolate", &json!({"layer": "arctic", "field": "v", "crs": "EPSG:3857", "cellSize": 50000, "name": "merc_gw"}))
+        .unwrap();
+    let cut: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("Web Mercator stops")).map(|n| n.text.clone()).collect();
+    assert_eq!(cut.len(), 1, "{:?}", s.notices_since(mark));
+    assert!(cut[0].starts_with("merc_gw: the environment's extent reaches 20°S to 89°N"), "{cut:?}");
+}
+
 /// `share.exportMap` to a `.tif` writes the view placed on the ground (#1561): in the map's
 /// projection, each pixel where the view drew it, RGB; a turned view north up over its box, and
 /// says so; a tilted view, the globe and junk refused.
