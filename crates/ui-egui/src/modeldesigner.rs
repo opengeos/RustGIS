@@ -1952,24 +1952,33 @@ fn confirm(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         });
     });
+    if let Some(answer) = answer {
+        answer_confirm(app, answer, p);
+    }
+}
+
+/// Applies the user's answer (`1` Save, `2` Discard, anything else Cancel) to the pending action.
+/// A failed save keeps the question and its action, and leaves queued imports waiting.
+fn answer_confirm(app: &mut RustGisApp, answer: i32, p: Pending) {
     match answer {
-        Some(1) => {
+        1 => {
             app.mb.confirm = None;
             if save(app) {
                 proceed(app, p);
+                follow_queued_import(app);
+            } else {
+                app.mb.confirm = Some(p);
             }
-            follow_queued_import(app);
         }
-        Some(2) => {
+        2 => {
             app.mb.confirm = None;
             proceed(app, p);
             follow_queued_import(app);
         }
-        Some(_) => {
+        _ => {
             app.mb.confirm = None;
             follow_queued_import(app);
         }
-        None => {}
     }
 }
 
@@ -2047,6 +2056,23 @@ mod tests {
         import_path(&mut app, "/does/not/matter.model.json");
         assert_eq!(app.mb.project, opened, "the canvas follows the project the picker landed in");
         assert!(app.mb.graph.nodes.is_empty(), "the old project's graph is gone");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_import_question_and_queue() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.name = "x".repeat(300);
+        import_path(&mut app, "/first.model.json");
+        import_path(&mut app, "/second.model.json");
+        let pending = app.mb.confirm.clone().expect("the first import asks");
+        answer_confirm(&mut app, 1, pending);
+        match &app.mb.confirm {
+            Some(Pending::Import(path)) => assert_eq!(path, "/first.model.json"),
+            other => panic!("expected the first import to remain asked, got {other:?}"),
+        }
+        assert_eq!(app.mb.queued_imports, ["/second.model.json"]);
     }
 
     #[test]
