@@ -94,6 +94,8 @@ pub struct ModelDesigner {
     waiting: bool,
     /// What to do once the user agrees to drop unsaved changes.
     confirm: Option<Pending>,
+    /// Model files picked while another confirmation was up, imported after it is answered.
+    queued_imports: std::collections::VecDeque<String>,
     /// The problems of the graph, kept until it or the project changes (the project's
     /// revision): checked every frame otherwise.
     problems: Option<(u64, ModelGraph, Vec<model::Problem>)>,
@@ -574,11 +576,26 @@ pub(crate) fn import(app: &mut RustGisApp) {
 
 /// Imports the model file at `path`, asking first if the canvas has changes made meanwhile.
 pub(crate) fn import_path(app: &mut RustGisApp, path: &str) {
+    // A project picker and then a model picker can land in one frame: the canvas's project may
+    // still be the old one, which `follow_view` would then reset and close again.
+    forget_old_project(app);
+    if app.mb.confirm.is_some() {
+        app.mb.queued_imports.push_back(path.to_string());
+        return;
+    }
     // A hidden canvas would draw its discard prompt nowhere; bring it forward first.
     if app.mb.open && app.mb.dirty() && !app.mb.graph.nodes.is_empty() {
         show_view(app);
     }
     request(app, Pending::Import(path.to_string()));
+}
+
+/// Imports the next model picked while a confirmation was up, once that confirmation is answered.
+fn follow_queued_import(app: &mut RustGisApp) {
+    while app.mb.confirm.is_none() {
+        let Some(path) = app.mb.queued_imports.pop_front() else { break };
+        import_path(app, &path);
+    }
 }
 
 /// Imports the model file at `path` and opens it, logging a failure in Model Designer.
@@ -1938,12 +1955,17 @@ fn confirm(app: &mut RustGisApp, ctx: &egui::Context) {
             if save(app) {
                 proceed(app, p);
             }
+            follow_queued_import(app);
         }
         Some(2) => {
             app.mb.confirm = None;
             proceed(app, p);
+            follow_queued_import(app);
         }
-        Some(_) => app.mb.confirm = None,
+        Some(_) => {
+            app.mb.confirm = None;
+            follow_queued_import(app);
+        }
         None => {}
     }
 }
@@ -1997,6 +2019,39 @@ mod tests {
             },
             app,
         )
+    }
+
+    #[test]
+    fn a_model_result_refreshes_a_project_opened_since_the_canvas() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.run("project.new", Value::Null).unwrap();
+        let opened = app.session.project_starts;
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert_eq!(app.mb.project, opened, "the canvas follows the project the picker landed in");
+        assert!(app.mb.graph.nodes.is_empty(), "the old project's graph is gone");
+    }
+
+    #[test]
+    fn a_second_model_result_waits_for_the_first_confirmation() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        import_path(&mut app, "/first.model.json");
+        import_path(&mut app, "/second.model.json");
+        assert_eq!(app.mb.queued_imports, ["/second.model.json"]);
+        match &app.mb.confirm {
+            Some(Pending::Import(path)) => assert_eq!(path, "/first.model.json"),
+            other => panic!("expected the first import's confirmation, got {other:?}"),
+        }
+        // Answering the first lets the queued picker be handled; it asks for the same edits still.
+        app.mb.confirm = None;
+        follow_queued_import(&mut app);
+        match &app.mb.confirm {
+            Some(Pending::Import(path)) => assert_eq!(path, "/second.model.json"),
+            other => panic!("expected the queued import's confirmation, got {other:?}"),
+        }
     }
 
     #[test]
