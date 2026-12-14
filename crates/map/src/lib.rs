@@ -52,9 +52,9 @@ pub use globe::{Globe, Projection};
 pub use raster::{RasterClassRow, RasterDefaults, RasterLayer, RasterRenderer, RasterStyle, Resampling, RowsOf, Stretch};
 pub use shapes::Shapes;
 pub use symbology::{
-    ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher, LabelPlacement, Labeling,
-    LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements, Renderer, SquareSide, SquareTo,
-    Symbol,
+    ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher, LabelPlacement, LabelRepel,
+    Labeling, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements, Renderer, RepelDirection,
+    SquareSide, SquareTo, Symbol,
 };
 pub use tiles::{TileKind, TileLayer};
 

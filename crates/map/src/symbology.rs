@@ -3279,6 +3279,11 @@ pub struct LabelClass {
     /// none keeps every label in its spot. Labels along lines aren't moved.
     #[serde(default, deserialize_with = "de_callout", skip_serializing_if = "Option::is_none")]
     pub callout: Option<f32>,
+    /// Repel (#4528): after the others are placed, a point's or a polygon's labels that crowd
+    /// are moved apart together, as R's ggrepel does, a line drawn back to each that ends up
+    /// away from its feature; none places them one at a time as before.
+    #[serde(default, deserialize_with = "de_repel", skip_serializing_if = "Option::is_none")]
+    pub repel: Option<LabelRepel>,
     /// The line layer a point's label is turned square to when placed
     /// [`Perpendicular`](LabelPlacement::Perpendicular) (#2263); none labels it as `Auto`.
     #[serde(default, deserialize_with = "de_square_to", skip_serializing_if = "Option::is_none")]
@@ -3418,6 +3423,115 @@ impl LabelClass {
             (Some(_), Err(_)) => false,
         }
     }
+}
+
+/// How a class's crowded labels are moved apart ([`LabelClass::repel`], #4528): the room they
+/// keep, which way they move, which are left out and when a line joins one to its feature. Every
+/// length in points. Read from a project file as [`LabelRepel::read`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelRepel {
+    /// The room (within [`REPEL_PADDING`]) two labels moved apart keep between them, past their
+    /// clearances; half of it off labels placed the usual way, obstacles and points.
+    pub box_padding: f32,
+    /// The room (within [`REPEL_PADDING`]) a label keeps off the other points, besides the half of
+    /// its box padding.
+    pub point_padding: f32,
+    /// Which way the labels move: both ways, or across or up and down only.
+    pub direction: RepelDirection,
+    /// A label crowded by more than this many others where it starts is left out, its point still
+    /// keeping the others off (within [`REPEL_OVERLAPS`]); none keeps every one.
+    pub max_overlaps: Option<u32>,
+    /// A line joins a label to its feature when it ends farther than this from it (within
+    /// [`REPEL_SEGMENT`]).
+    pub min_segment: f32,
+    /// How many steps the labels are moved in at most (within [`REPEL_ITERATIONS`]): counted, not
+    /// timed, so the same map and view give the same labels on every redraw. Fewer are taken once
+    /// the labels stop overlapping or stop getting any less crowded.
+    pub max_iterations: u32,
+}
+
+impl Default for LabelRepel {
+    fn default() -> Self {
+        LabelRepel {
+            box_padding: 2.0,
+            point_padding: 1.0,
+            direction: RepelDirection::Both,
+            max_overlaps: Some(10),
+            min_segment: 4.0,
+            max_iterations: 2000,
+        }
+    }
+}
+
+impl LabelRepel {
+    /// Sets the setting named `key` (as a project file names it) to `v`: a
+    /// length or a count within its range (a count whole), a direction, or null most overlaps for
+    /// none. What `v` should be when it isn't, and nothing set.
+    pub fn set(&mut self, key: &str, v: &serde_json::Value) -> Result<(), String> {
+        let number = |range: &std::ops::RangeInclusive<f64>, whole: bool| {
+            v.as_f64().filter(|n| range.contains(n) && (!whole || n.fract() == 0.0)).ok_or_else(|| {
+                let what = if whole { "a whole number" } else { "a number" };
+                format!("repel {key} must be {what} from {} to {}", range.start(), range.end())
+            })
+        };
+        match key {
+            "boxPadding" => self.box_padding = number(&REPEL_PADDING, false)? as f32,
+            "pointPadding" => self.point_padding = number(&REPEL_PADDING, false)? as f32,
+            "direction" => {
+                self.direction = serde_json::from_value(v.clone()).map_err(|_| "repel direction must be \"both\", \"x\" or \"y\"")?;
+            }
+            "maxOverlaps" => self.max_overlaps = if v.is_null() { None } else { Some(number(&REPEL_OVERLAPS, true)? as u32) },
+            "minSegment" => self.min_segment = number(&REPEL_SEGMENT, false)? as f32,
+            "maxIterations" => self.max_iterations = number(&REPEL_ITERATIONS, true)? as u32,
+            _ => {
+                return Err(format!(
+                    "repel has no {key:?}: it takes boxPadding, pointPadding, direction, maxOverlaps, minSegment and maxIterations"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings a project file gives: each that [`LabelRepel::set`] takes set over the
+    /// defaults, and how many it didn't (those left at their defaults, or not settings).
+    pub fn read(settings: &serde_json::Map<String, serde_json::Value>) -> (LabelRepel, usize) {
+        let mut r = LabelRepel::default();
+        let unread = settings.iter().filter(|(key, v)| r.set(key, v).is_err()).count();
+        (r, unread)
+    }
+}
+
+impl<'de> Deserialize<'de> for LabelRepel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(LabelRepel::read(&serde_json::Map::deserialize(d)?).0)
+    }
+}
+
+/// Which way repelled labels move ([`LabelRepel::direction`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepelDirection {
+    #[default]
+    Both,
+    /// Across only, for a row of names.
+    X,
+    /// Up and down only, for a column of names along a coast or a road.
+    Y,
+}
+
+/// The room repelled labels keep, between them and off points (points).
+pub const REPEL_PADDING: std::ops::RangeInclusive<f64> = 0.0..=50.0;
+/// How many others may crowd a repelled label where it starts.
+pub const REPEL_OVERLAPS: std::ops::RangeInclusive<f64> = 0.0..=1000.0;
+/// How far a repelled label ends from its feature before a line joins them (points).
+pub const REPEL_SEGMENT: std::ops::RangeInclusive<f64> = 0.0..=500.0;
+/// How many steps repelled labels are moved in at most.
+pub const REPEL_ITERATIONS: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+
+/// A project file's repel: settings ([`LabelRepel::read`]); anything else repels nothing.
+fn de_repel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LabelRepel>, D::Error> {
+    lenient::<D, LabelRepel>(d)
 }
 
 /// How long a callout's line may be (points): from about a letter to a few centimetres of paper.
@@ -4166,6 +4280,7 @@ impl LabelClass {
             clearance: DEFAULT_LABEL_CLEARANCE,
             remove_duplicates: None,
             callout: None,
+            repel: None,
             square_to: None,
             guide: None,
             fit: LabelFit::Off,

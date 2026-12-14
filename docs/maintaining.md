@@ -273,6 +273,10 @@ A label class with an overrun (`labels.placement` with an `overrun`) requires `l
 layer, a saved style or a saved `labels.placement` step: an older reader would place the labels with
 the usual overrun and save the layer again without the setting, or run the step without it.
 
+A label class that repels its crowded labels (its `repel` settings) requires `label-repel`, in a
+layer or a saved style: an older reader would place the labels one at a time and save the layer
+again without the setting.
+
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
 blended and saving it again without the setting. So do projects with a saved `map.addTiles` or

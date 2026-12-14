@@ -94,6 +94,7 @@ mod heat_map;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
+mod label_repel;
 mod label_shrink;
 mod label_stack;
 #[path = "tests/point_clusters.rs"]
