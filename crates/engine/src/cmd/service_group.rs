@@ -382,7 +382,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let mut area_notes = Vec::new();
     // Label classes moved off a field the service dropped, by layer (#4382).
     let mut relabelled: Vec<(String, String, String)> = Vec::new();
-    let mut line_classes: Vec<String> = Vec::new();
+    let mut line_classes = 0usize;
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
         let existing = existing.and_then(|id| s.map_mut().layer_mut(id));
@@ -477,8 +477,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
             // Kept, as the expressions above are: a field may come back, and with it the lines.
             let name = crate::clip(&layer.name, 60);
-            line_classes
-                .extend(layer.labels.callout_lines_unread(&layer.dataset).into_iter().map(|class| format!("{name} \u{203a} {class}")));
+            line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
             if !moved_classes.is_empty() {
                 // Named with its layer, for one notice for the refresh.
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));
@@ -518,10 +517,10 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
         let text = crate::cmd::items::label_field_notice("the refreshed service layers", &relabelled);
         s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
     }
-    if !line_classes.is_empty() {
+    if line_classes > 0 {
         let text = format!(
             "{} label class(es) in the refreshed service layers have callout lines that start at fields the service doesn't give now, so their labels are drawn without a line until the fields return",
-            line_classes.len()
+            line_classes
         );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text.into());
     }

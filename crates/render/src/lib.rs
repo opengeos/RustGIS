@@ -8399,7 +8399,16 @@ fn render_frame_attempt(
             // Each class's two fields a callout's line starts at (#4558), looked up once.
             let label_from: Vec<Option<[usize; 2]>> = if labels.enabled && !display.paused {
                 let field = |name: &String| ds_ptr.field_index(name);
-                labels.in_order().map(|c| c.callout_from.as_ref().and_then(|[x, y]| Some([field(x)?, field(y)?]))).collect()
+                // Only two numeric fields: the notices say a line is drawn only for those.
+                labels
+                    .in_order()
+                    .map(|c| {
+                        c.callout_from
+                            .as_ref()
+                            .filter(|f| rustgis_map::symbology::callout_fields_read(ds_ptr, f))
+                            .and_then(|[x, y]| Some([field(x)?, field(y)?]))
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };

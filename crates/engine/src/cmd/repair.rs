@@ -547,6 +547,8 @@ fn compatible(
     if let Some(d) = &l.diagram {
         numeric.extend(d.categories.iter().map(|c| c.field.as_str()));
     }
+    // The fields a callout's line starts at are numbers while the map draws its line (#4558).
+    numeric.extend(l.labels.in_order().flat_map(|c| c.callout_from.iter().flatten().map(String::as_str)));
     numeric.retain(|name| read_before(name).is_some_and(|f| f.ty.is_numeric()));
     numeric.sort_unstable();
     numeric.dedup();
@@ -556,7 +558,7 @@ fn compatible(
         .collect();
     if !changed.is_empty() {
         return Err(format!(
-            "{path}: field {} must remain numeric for {}'s symbology, rotation, extrusion or diagrams; choose a source with numeric declarations",
+            "{path}: field {} must remain numeric for {}'s symbology, rotation, extrusion, diagrams or callout lines; choose a source with numeric declarations",
             changed.join(", "),
             l.name
         ));
@@ -835,6 +837,19 @@ mod tests {
         let without = fields(&["name"]);
         let refused = super::compatible(&layer, GeometryType::Point, &without, "lost.fgb").unwrap_err();
         assert!(refused.contains("FROM_X") && refused.contains("FROM_Y"), "{refused}");
+    }
+
+    #[test]
+    fn a_replacement_that_makes_a_callout_line_field_text_is_refused() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        let mut fields =
+            vec![Field::new("name", FieldType::Text), Field::new("FROM_X", FieldType::Double), Field::new("FROM_Y", FieldType::Double)];
+        let mut layer = rustgis_map::Layer::new(1, Dataset::new("lines", GeometryType::Point, fields.clone()));
+        layer.labels.default.field = "name".into();
+        layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+        fields[1] = Field::new("FROM_X", FieldType::Text);
+        let refused = super::compatible(&layer, GeometryType::Point, &fields, "text.fgb").unwrap_err();
+        assert!(refused.contains("FROM_X") && refused.contains("callout lines"), "{refused}");
     }
 
     #[test]

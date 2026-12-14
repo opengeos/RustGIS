@@ -2064,7 +2064,8 @@ impl Project {
                 }
                 l.normalize_selection();
                 // A layer with no saved fields takes them from its source later, so says nothing.
-                if !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
+                // Only on opening: a layer added later was said when it was added.
+                if opened && !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
                     unread_lines.push(l.name.clone());
                 }
                 let fields = l.dataset.fields.len();

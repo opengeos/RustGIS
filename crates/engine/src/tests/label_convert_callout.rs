@@ -164,7 +164,7 @@ fn symbology_with_a_line_from_fields_is_not_pasted_where_they_are_missing() {
     assert!(target.dataset.field_index("TEXT").is_some() && target.dataset.field_index("FROM_X").is_none());
     s.run("layer.copySymbology", &json!({"layer": "Cities Annotation"})).unwrap();
     let refused = s.run("layer.pasteSymbology", &json!({"layer": "Countries Annotation"})).unwrap_err();
-    assert!(refused.contains("Countries Annotation"), "{refused}");
+    assert!(refused.contains("Countries Annotation") && refused.contains("FROM_X"), "{refused}");
     assert!(s.map().layer_by_name("Countries Annotation").unwrap().labels.default.callout_from.is_none());
 }
 
@@ -294,4 +294,51 @@ fn a_style_with_line_fields_applied_to_a_layer_without_them_drops_the_setting_an
     s.run("style.apply", &json!({"layer": "Cities", "name": "lines"})).unwrap();
     assert!(!keeps_lines(&s, "Cities"), "the cities have no FROM_X to start a line at");
     assert!(dropped_line_notice(&s, mark));
+}
+
+/// The map draws a line only from two numeric fields, as the notices say: FROM_X read as text
+/// draws none, whatever its values hold (#4558).
+#[test]
+fn a_line_field_that_is_not_numeric_draws_no_line() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    let drawn = |s: &Session| lines(s, "Cities Annotation").len();
+    let with = drawn(&s);
+    let x = s.map().layer(id).unwrap().dataset.field_index("FROM_X").unwrap();
+    s.map_mut().layer_mut(id).unwrap().dataset.fields[x].ty = rustgis_data::FieldType::Text;
+    let as_text = drawn(&s);
+    s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = None;
+    let without = drawn(&s);
+    assert_eq!(as_text, without, "a text FROM_X draws as no setting does");
+    assert!(with > without, "the numeric fields do draw lines ({with} against {without})");
+}
+
+/// Symbology copied from an annotation whose labels are off is checked like any other: the
+/// target lacks the line fields, so the setting is dropped and said (#4558).
+#[test]
+fn pasted_symbology_with_labels_off_does_not_carry_a_line_setting_to_a_layer_without_its_fields() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    let from = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    s.map_mut().layer_mut(from).unwrap().labels.enabled = false;
+    s.run("layer.copySymbology", &json!({"layer": "Cities Annotation"})).unwrap();
+    let mark = s.notice_mark();
+    let pasted = s.run("layer.pasteSymbology", &json!({"layer": "Countries Annotation"}));
+    assert!(pasted.is_ok(), "{pasted:?}");
+    assert!(!keeps_lines(&s, "Countries Annotation"), "the target has no FROM_X to start a line at");
+    assert!(dropped_line_notice(&s, mark));
+}
+
+/// A saved setting the layer can't read is said as a project opens, not again by a later repair
+/// (a layer file added, maps imported).
+#[test]
+fn an_unread_line_setting_is_said_on_opening_and_not_by_a_later_repair() {
+    let mut v: serde_json::Value = serde_json::to_value(&world().project).unwrap();
+    v["maps"][0]["layers"][0]["labels"]["callout_from"] = json!(["no_x", "no_y"]);
+    let mut p = Project::from_json(&v.to_string()).unwrap();
+    let said = |notes: Vec<String>| notes.iter().filter(|t| t.contains("drawn without a line")).count();
+    assert_eq!(said(p.normalize_opened(false).into_iter().map(|(_, n)| n.english()).collect()), 1);
+    assert_eq!(said(p.normalize()), 0, "a later repair says nothing again");
 }

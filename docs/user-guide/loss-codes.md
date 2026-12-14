@@ -440,10 +440,10 @@ project opened). The label is drawn without that line.
 **Where you see it:** converting a layer's labels (`labels.convert`) whose class has callouts, for
 a label with a line; opening a project whose label class holds a callout line setting that is
 not two field names; deleting `FROM_X` or `FROM_Y` from an annotation; or applying a style or
-repairing a data source whose annotation fields the layer doesn't have (a replacement file without
-them is refused instead). Refreshing a service, replacing a source's contents or opening a project
-whose layer lacks the fields keeps the setting and says so: the labels are drawn without a line, and
-the lines come back when the fields do.
+pasting symbology onto a layer without the annotation fields (repairing a data source without them,
+or with them as text, is refused instead). Refreshing a service, replacing a GeoPackage table's
+contents or opening a project whose layer lacks the fields keeps the setting and says so: the
+labels are drawn without a line, and the lines come back when the fields do.
 
 **What to do:** Convert the layer again in a system that can be given in longitude and latitude, or
 draw the line yourself; for a saved setting, convert the layer's labels again.
