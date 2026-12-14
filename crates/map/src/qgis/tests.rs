@@ -2054,6 +2054,40 @@ fn arrow_lines_carry_over_as_arrows() {
     assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
     assert!(said(&report, NoteKind::Approximated, "outlines wider than 50 points, drawn 50 wide"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "offsets past 100 points, drawn 100 points to their side"), "{:?}", report.notes);
+    // An outline or offset too large to turn into points is past the limit, not a hairline or none.
+    let huge = r#"<Option name="offset" value="-1e308"/><Option name="offset_unit" value="MM"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", huge, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e308", "solid")));
+    assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
+    assert!(
+        said(&report, NoteKind::Approximated, "outlines wider than") && said(&report, NoteKind::Approximated, "offsets past"),
+        "{:?}",
+        report.notes
+    );
+    assert!(!said(&report, NoteKind::Approximated, "hairline"), "{:?}", report.notes);
+    // As is one too large for a float, which reads as infinite.
+    let past = r#"<Option name="offset" value="-1e400"/><Option name="head_length" value="1e400"/>"#;
+    let (strokes, report) = read(&arrow_qml("1", past, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(
+        (strokes[0].offset, strokes[0].arrow.unwrap().head_length),
+        (-crate::symbology::MAX_STROKE_OFFSET, crate::symbology::MAX_ARROW_SIZE)
+    );
+    assert!(
+        said(&report, NoteKind::Approximated, "offsets past") && !said(&report, NoteKind::Approximated, "don't read"),
+        "{:?}",
+        report.notes
+    );
+    // A shown outline of no width is a hairline, whatever width a layer whose outline is off has.
+    let two = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleFill\" enabled=\"1\"><Option type=\"Map\"><Option name=\"outline_style\" value=\"no\"/><Option name=\"outline_width\" value=\"0.26\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    let (strokes, report) = read(&arrow_qml("1", "", &two));
+    assert_eq!(strokes[0].width, Some(1.0));
+    assert!(
+        said(&report, NoteKind::Approximated, "hairline") && !said(&report, NoteKind::Approximated, "outlines wider"),
+        "{:?}",
+        report.notes
+    );
     // Only the limit passed is said: the offset alone, the outline alone.
     let (_, report) = read(&arrow_qml("1", far, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
     assert!(!said(&report, NoteKind::Approximated, "outlines wider than"), "{:?}", report.notes);

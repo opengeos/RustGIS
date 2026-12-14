@@ -937,7 +937,8 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
         // Turned into points here, not by `size`, which takes a negative length or one too large
         // to turn as 0: such a one is the nearest RustGIS draws (said).
         let Some(text) = prop(p, k) else { return default };
-        let Some(raw) = text.trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
+        // (A number too large for a float, `1e400`, reads as infinite: past the largest.)
+        let Some(raw) = text.trim().parse::<f64>().ok().filter(|v| !v.is_nan()) else {
             report.approximated(layer, "arrow line widths and heads that don't read as a number, drawn as a new QGIS arrow's");
             return default;
         };
@@ -967,8 +968,24 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
         report.approximated(layer, "arrow lines filled with a pattern or several fills, filled in one colour");
     }
     let s = fill.symbol;
+    // An outline given a width too large to turn into points (read as 0 then) is no hairline: it
+    // goes past the widest, which the clamp below says.
+    let unit = sym.attribute("outputUnit");
+    // (Only a width that doesn't turn: a shown outline's own width of 0 is still a hairline.)
+    let overflowed = sym
+        .children()
+        .filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"))
+        .map(|c| settings(c, unit))
+        .filter(|p| prop(p, "outline_style") != Some("no"))
+        .filter_map(|p| {
+            let v = prop(&p, "outline_width")?.trim().parse::<f64>().ok().filter(|v| *v > 0.0)?;
+            let unit = prop(&p, "outline_width_unit").or(prop(&p, SYMBOL_UNIT));
+            Some(super::in_points(v, unit, reference, layer, &mut Report::default()))
+        })
+        .any(|pt| !pt.is_finite());
     let (outline, width) = match (s.stroke.a() > 0, s.stroke_width > 0.0) {
         (true, true) => (Some(s.stroke), s.stroke_width),
+        (true, false) if overflowed => (Some(s.stroke), f32::MAX),
         // QGIS's outline of no width is a hairline: one pixel at 96 dpi is a point.
         (true, false) => {
             report.approximated(layer, "hairline outlines of arrow lines, drawn 1 point wide");
@@ -1007,7 +1024,12 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
         color: Some(s.fill),
         width: Some(width),
         // Positive to the right of the line's direction, as a simple line's.
-        offset: offset(p, "offset", reference, layer, report).unwrap_or(0.0),
+        // (Turned here, not by `offset`, which takes one too large to turn as none: it goes past
+        // the furthest, which the clamp below says.)
+        offset: prop(p, "offset").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| !v.is_nan()).map_or(0.0, |v| {
+            let pt = super::in_points(v, prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT)), reference, layer, report);
+            if pt.is_nan() { 0.0 } else { pt.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32 }
+        }),
         level: pass_of(l, levels, layer, report),
         arrow: Some(arrow),
         ..LineStroke::default()
