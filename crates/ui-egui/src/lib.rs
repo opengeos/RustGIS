@@ -71,6 +71,7 @@ mod inuse;
 mod keymap;
 mod labelfonts;
 mod labelpane;
+mod labelweights;
 mod layerchooser;
 mod layerprops;
 mod layoutview;
@@ -1337,6 +1338,8 @@ pub struct UiState {
     /// The keyboard shortcuts.
     pub keymap: keymap::Keymap,
     pub(crate) shortcut_editor: shortcutui::Editor,
+    /// Whether the Label Weights window is open.
+    pub(crate) label_weights: bool,
     /// Preserve unreadable saved shortcuts until the user explicitly resets them.
     pub(crate) shortcut_preferences_blocked: bool,
     /// The shortcut changes are too many to save: they apply only to this session.
@@ -1674,6 +1677,7 @@ impl Default for UiState {
             shortcuts: false,
             keymap: keymap::Keymap::default(),
             shortcut_editor: shortcutui::Editor::default(),
+            label_weights: false,
             shortcut_preferences_blocked: false,
             shortcut_preferences_full: false,
             tab_strip_rect: None,
@@ -9267,6 +9271,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
+        labelweights::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
         }

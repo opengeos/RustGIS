@@ -1,0 +1,238 @@
+//! The Label Weights window (#4562): every label and obstacle weight of the map in one place,
+//! opened from the Labeling pane. Read from the map each frame and written with
+//! `labels.placement`, as the pane's own boxes are, so it holds no state but being open.
+
+use egui::RichText;
+use serde_json::{Value, json};
+
+use crate::RustGisApp;
+use crate::labelpane::{Class, obstacle_help, shown, weight_box, weight_help};
+use crate::theme::semibold;
+
+pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
+    if !app.ui.label_weights {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new(tl!("Label Weights"))
+        .id(egui::Id::unique("label_weights"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .auto_sized()
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .show(ctx, |ui| {
+            // Sized to its rows, scrolling past most of the screen.
+            let tall = ctx.content_rect().height() * 0.7;
+            egui::ScrollArea::vertical().max_height(tall).show(ui, |ui| content(app, ui));
+        });
+    app.ui.label_weights &= open;
+}
+
+/// A layer's rows, read before any is written.
+struct Row {
+    id: u32,
+    instance: u64,
+    name: String,
+    /// The name, unless another layer shares it: how a command, and a recorded step, names it.
+    target: Value,
+    /// (Class name for the command, none for Default; as shown; weight), in the engine's order.
+    classes: Vec<(Option<String>, String, u8)>,
+    obstacle: Option<u8>,
+}
+
+fn rows(app: &RustGisApp) -> Vec<Row> {
+    let layers = &app.session.map().layers;
+    layers
+        .iter()
+        .map(|l| {
+            let unique = layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() == 1;
+            let classes = l.labels.enabled && !l.is_raster();
+            let classes = classes.then(|| l.labels.in_order()).into_iter().flatten().map(|it| {
+                let name = (!std::ptr::eq(it, &l.labels.default)).then_some(it.name.as_str());
+                (name.map(String::from), shown(&Class { it, name }), it.weight)
+            });
+            Row {
+                id: l.id,
+                instance: l.instance_id(),
+                name: l.name.clone(),
+                target: if unique { json!(l.name) } else { json!(l.id) },
+                classes: classes.collect(),
+                obstacle: l.takes_obstacle_weight().then_some(l.labels.obstacle_weight),
+            }
+        })
+        .collect()
+}
+
+fn content(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    let rows = rows(app);
+    let mut set = None;
+    ui.label(RichText::new(tl!("Labels")).font(semibold(14.0)));
+    if rows.iter().all(|r| r.classes.is_empty()) {
+        ui.label(tl!("No layer has labels on."));
+    } else {
+        egui::Grid::new("label_weights_labels").num_columns(3).striped(true).show(ui, |ui| {
+            for heading in [tl!("Layer"), tl!("Class"), tl!("Weight")] {
+                ui.label(RichText::new(heading).weak());
+            }
+            ui.end_row();
+            for r in &rows {
+                for (class, shown, weight) in &r.classes {
+                    let layer = ui.label(&r.name).id;
+                    let name = ui.label(shown).id;
+                    let key = egui::Id::unique(("label_weights_class", r.instance, r.id, class));
+                    if let Some(w) = weight_box(ui, key, &[layer, name], *weight, weight_help()) {
+                        let mut p = json!({"layer": r.target, "weight": w});
+                        if let (Some(class), Some(o)) = (class, p.as_object_mut()) {
+                            o.insert("class".into(), json!(class));
+                        }
+                        set = Some(p);
+                    }
+                    ui.end_row();
+                }
+            }
+        });
+    }
+    ui.add_space(10.0);
+    ui.label(RichText::new(tl!("Obstacles")).font(semibold(14.0)));
+    if rows.iter().all(|r| r.obstacle.is_none()) {
+        ui.label(tl!("No layer can be an obstacle."));
+    } else {
+        egui::Grid::new("label_weights_obstacles").num_columns(2).striped(true).show(ui, |ui| {
+            for heading in [tl!("Layer"), tl!("Weight")] {
+                ui.label(RichText::new(heading).weak());
+            }
+            ui.end_row();
+            for r in &rows {
+                let Some(weight) = r.obstacle else { continue };
+                let layer = ui.label(&r.name).id;
+                let key = egui::Id::unique(("label_weights_obstacle", r.instance, r.id));
+                if let Some(w) = weight_box(ui, key, &[layer], weight, obstacle_help()) {
+                    set = Some(json!({"layer": r.target, "obstacleWeight": w}));
+                }
+                ui.end_row();
+            }
+        });
+    }
+    if let Some(p) = set
+        && let Err(e) = app.run("labels.placement", p)
+    {
+        app.session.notify(e, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use serde_json::{Value, json};
+
+    use crate::RustGisApp;
+
+    fn run(app: &mut RustGisApp, id: &str, params: Value) {
+        app.session.run(id, &params).unwrap();
+    }
+
+    /// The sample map with Cities labelled in two classes, Rivers not labelled, and Countries the
+    /// active layer: none of the rows edited here is the active layer's.
+    fn app() -> RustGisApp {
+        let mut app = RustGisApp::with_sample();
+        run(&mut app, "labels.enable", json!({"layer": "Cities", "on": true}));
+        run(&mut app, "labels.class.add", json!({"layer": "Cities", "name": "Big"}));
+        run(&mut app, "labels.enable", json!({"layer": "Rivers", "on": false}));
+        run(&mut app, "labels.enable", json!({"layer": "Countries", "on": true}));
+        run(&mut app, "layer.select", json!({"layer": "Countries"}));
+        app.ui.label_weights = true;
+        app
+    }
+
+    fn harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+        // The headings' semibold font is installed on the first frame, as the app does.
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(800.0, 700.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                super::show(app, ui.ctx());
+            },
+            app,
+        );
+        h.run();
+        h
+    }
+
+    fn number(h: &egui_kittest::Harness<'_, RustGisApp>, name: &str) -> Option<f64> {
+        h.query_by_role_and_label(Role::SpinButton, name).and_then(|n| n.accesskit_node().numeric_value())
+    }
+
+    fn type_in(h: &mut egui_kittest::Harness<'_, RustGisApp>, name: &str, text: &str) {
+        h.get_by_role_and_label(Role::SpinButton, name).focus();
+        h.run();
+        h.get_by_role_and_label(Role::SpinButton, name).type_text(text);
+        h.key_press(egui::Key::Enter);
+        h.run();
+    }
+
+    #[test]
+    fn a_row_for_every_class_labelled_and_every_layer_that_can_be_an_obstacle() {
+        let mut app = app();
+        run(&mut app, "labels.placement", json!({"layer": "Cities", "class": "Big", "weight": 8}));
+        run(&mut app, "labels.placement", json!({"layer": "Rivers", "obstacleWeight": 3}));
+        let mut h = harness(app);
+        assert_eq!(number(&h, "Cities Big"), Some(8.0));
+        assert_eq!(number(&h, "Cities Default"), Some(5.0));
+        assert_eq!(number(&h, "Countries Default"), Some(5.0));
+        assert_eq!(number(&h, "Rivers Default"), None, "labels off");
+        assert_eq!(number(&h, "Rivers"), Some(3.0), "an obstacle with its labels off");
+        assert_eq!(number(&h, "Cities"), Some(0.0));
+        let y = |h: &egui_kittest::Harness<'_, RustGisApp>, n: &str| h.get_by_role_and_label(Role::SpinButton, n).rect().top();
+        assert!(y(&h, "Cities Big") < y(&h, "Cities Default"), "Default last");
+        let order: Vec<String> = h.state().session.map().layers.iter().map(|l| l.name.clone()).collect();
+        let mut shown = order.clone();
+        shown.sort_by(|a, b| y(&h, a).total_cmp(&y(&h, b)));
+        assert_eq!(shown, order, "as the Layers pane lists them");
+        run(&mut h.state_mut(), "layer.remove", json!({"layer": "Rivers"}));
+        h.run();
+        assert_eq!(number(&h, "Rivers"), None, "the window follows the map");
+    }
+
+    #[test]
+    fn a_weight_typed_is_set_on_its_layer_in_one_step() {
+        let mut h = harness(app());
+        let active = h.state().session.active_layer;
+        let steps = h.state().session.undo_depth();
+        type_in(&mut h, "Cities Big", "9");
+        type_in(&mut h, "Rivers", "7.6");
+        let m = h.state().session.map();
+        let cities = &m.layer_by_name("Cities").unwrap().labels;
+        assert_eq!((cities.classes[0].weight, cities.default.weight), (9, 5));
+        assert_eq!(m.layer_by_name("Rivers").unwrap().labels.obstacle_weight, 8);
+        assert_eq!(h.state().session.undo_depth(), steps + 2);
+        assert_eq!(h.state().session.active_layer, active, "the layer in hand stays");
+    }
+
+    #[test]
+    fn a_recorded_weight_names_its_layer_and_class() {
+        let mut app = app();
+        app.ws.recording = Some(Vec::new());
+        let mut h = harness(app);
+        type_in(&mut h, "Cities Big", "9");
+        let steps = h.state().ws.recording.as_ref().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].params, json!({"layer": "Cities", "class": "Big", "weight": 9}));
+    }
+
+    #[test]
+    fn says_when_there_is_nothing_to_weigh() {
+        let mut app = RustGisApp::with_sample();
+        run(&mut app, "project.new", json!({}));
+        app.ui.label_weights = true;
+        let h = harness(app);
+        assert!(h.query_by_label("No layer has labels on.").is_some());
+        assert!(h.query_by_label("No layer can be an obstacle.").is_some());
+    }
+}
