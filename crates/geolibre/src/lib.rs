@@ -1712,10 +1712,13 @@ fn text_message(bytes: &[u8], layer_name: &str, html: bool, messages: &mut Vec<S
 /// cell may hold commas and line breaks). Blank lines belong to the block before them. A file of
 /// one width is one block, read as any CSV (#4501), as is one that comes back to a width it had
 /// (a ragged row in a table, which the reader pads or reports): only blocks of distinct widths are
-/// separate tables. A step of the progress, counted once a MiB, when Cancel is looked at too.
+/// separate tables, and only when each has a row under its header and a later one's header is
+/// names (no cell empty or a number). A step of the progress, counted once a MiB, when Cancel is looked at too.
 fn csv_blocks(bytes: &[u8]) -> rustgis_data::Result<Vec<std::ops::Range<usize>>> {
     let mut blocks = Vec::new();
     let mut widths = Vec::new();
+    // The non-blank lines of each block, the last one's still counting.
+    let mut lines = vec![0usize];
     let (mut start, mut line_start, mut width) = (0usize, 0usize, None::<usize>);
     let (mut cells, mut quoted, mut blank) = (1usize, false, true);
     let (mut at, mut counted) = (0usize, 0usize);
@@ -1744,6 +1747,7 @@ fn csv_blocks(bytes: &[u8]) -> rustgis_data::Result<Vec<std::ops::Range<usize>>>
                             }
                             widths.push(cells);
                             blocks.push(start..line_start);
+                            lines.push(0);
                             start = line_start;
                             width = Some(cells);
                         }
@@ -1752,6 +1756,9 @@ fn csv_blocks(bytes: &[u8]) -> rustgis_data::Result<Vec<std::ops::Range<usize>>>
                             widths.push(cells);
                             width = Some(cells);
                         }
+                    }
+                    if let Some(n) = lines.last_mut() {
+                        *n += 1;
                     }
                 }
                 line_start = at + 1;
@@ -1763,7 +1770,40 @@ fn csv_blocks(bytes: &[u8]) -> rustgis_data::Result<Vec<std::ops::Range<usize>>>
         at += 1;
     }
     blocks.push(start..bytes.len());
+    // Each table has a header and a row under it, and a later one's header is names, not a row of
+    // numbers: rows of a table that change width partway stay one table, read as any CSV is.
+    let tables = blocks
+        .iter()
+        .zip(&lines)
+        .enumerate()
+        .all(|(i, (block, &n))| n >= 2 && (i == 0 || header_like(bytes.get(block.clone()).unwrap_or_default())));
+    if blocks.len() > 1 && !tables {
+        return Ok(std::iter::once(0..bytes.len()).collect());
+    }
     Ok(blocks)
+}
+
+/// Whether the first line of `block` reads as a header: every cell a name, none empty or a number.
+fn header_like(block: &[u8]) -> bool {
+    let (mut quoted, mut start) = (false, 0usize);
+    for at in 0..=block.len() {
+        let b = block.get(at).copied();
+        match b {
+            Some(b'"') => quoted = !quoted,
+            Some(b',' | b'\n') | None if !quoted || b.is_none() => {
+                let text = cell_text(block.get(start..at).unwrap_or_default());
+                if text.is_empty() || text.parse::<f64>().is_ok() {
+                    return false;
+                }
+                if b != Some(b',') {
+                    return true;
+                }
+                start = at + 1;
+            }
+            Some(_) | None => {}
+        }
+    }
+    true
 }
 
 /// Calls `f(line, column, range)` for each cell of a CSV, by comma, quotes kept (a quoted cell
@@ -1806,7 +1846,8 @@ fn cell_text(cell: &[u8]) -> &str {
 
 /// Whether a cell is a number that isn't finite, as the runner writes one (`NaN`, `inf`, `-inf`).
 fn non_finite_cell(text: &str) -> bool {
-    matches!(text.to_ascii_lowercase().as_str(), "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity")
+    let word = text.strip_prefix(['+', '-']).unwrap_or(text);
+    ["nan", "inf", "infinity"].iter().any(|w| word.eq_ignore_ascii_case(w))
 }
 
 /// Empties, in place, the cells of a staged CSV (or one table of it) that aren't a finite number

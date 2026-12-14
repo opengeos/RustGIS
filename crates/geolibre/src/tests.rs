@@ -2200,6 +2200,7 @@ b,-1.42175201,0.12489157,-11.384000,4.1e-15,1.024146\n";
 }
 
 fn check_glr_report(job: &Job, report: &str) {
+    assert_eq!(csv_blocks(report.as_bytes()).unwrap().len(), 2, "the report is split in two");
     let r = finish(job, &mut [("report.csv".into(), report.as_bytes().to_vec())], &[], None);
     // The Intercept's VIF the runner writes as NaN is read as empty, which is said.
     if report.contains("NaN") {
@@ -2253,6 +2254,19 @@ fn csv_blocks_split_only_where_the_width_changes_for_good() {
     assert_eq!(csv_blocks(b"").unwrap(), vec![0..0]);
     let two = b"a,b\n1,2\n\nc,d,e\n3,4,5";
     assert_eq!(csv_blocks(two).unwrap(), [0..9, 9..two.len()]);
+    // Rows that change width for good partway are one table: the first of the new width is a
+    // row, not a header (a number in it, or nothing under it, or the first table has no row).
+    for permanent in [
+        &b"a,b,c\n1,2,3\n4,5,6,7\n8,9,10,11\n"[..],
+        b"a,b,c\n1,2,3\nx,y,z,w\n",
+        b"a,b,c\nx,y,z,w\n1,2,3,4\n",
+        b"a,b,c\n1,2,3\nx,,,\n4,5,6,7\n",
+    ] {
+        assert_eq!(csv_blocks(permanent).unwrap(), vec![0..permanent.len()], "{}", String::from_utf8_lossy(permanent));
+    }
+    // A header that says its names in quotes, as some writers do, is still one.
+    let quoted_header = b"a,b\n1,2\n\"t\",\"x\",\"y\"\nq,3,4\n";
+    assert_eq!(csv_blocks(quoted_header).unwrap(), [0..8, 8..quoted_header.len()]);
     // A later block whose first cell is empty, or names a table already added, is numbered.
     assert_eq!(block_name("r", b",x,y\n", &(0..5), &["r".into()]), "r 2");
     assert_eq!(block_name("r", b"t,x\n", &(0..4), &["r".into(), "r t".into()]), "r 3");
@@ -2284,6 +2298,13 @@ fn non_finite_cells_are_emptied_only_in_columns_of_numbers() {
     assert_eq!(non_finite_cells_emptied(&mut csv).unwrap(), 3);
     assert_eq!(String::from_utf8(csv).unwrap(), "nan,name,v\r\n,NaN,1\r\n2,\"x,\ny\",\r\n\"3\",y,");
     // The only cell of a line stays a row.
+    // Every spelling the runner may write, in any case, signed or not; nothing like them.
+    for word in ["nan", "NaN", "-nan", "+NAN", "inf", "-Inf", "+inf", "Infinity", "-infinity", "+INFINITY"] {
+        assert!(non_finite_cell(word), "{word}");
+    }
+    for word in ["", "n", "na", "infinit", "--inf", "+-nan", "nan1", "1", "-"] {
+        assert!(!non_finite_cell(word), "{word}");
+    }
     let mut one = b"v\r\nNaN\r\n1\ninf".to_vec();
     assert_eq!(non_finite_cells_emptied(&mut one).unwrap(), 2);
     assert_eq!(one, b"v\r\n\"\"\r\n1\n\"\"");
