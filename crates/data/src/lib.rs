@@ -378,7 +378,7 @@ pub struct Features {
     /// and the datum grids' generation it was found for, once a pass that converts each of them
     /// has found it ([`Features::keep_lonlat_extent`]): dropped by any change to a row's geometry
     /// or to which rows there are, as `shapes` is replaced, so it is never another geometry's.
-    lonlat_extent: std::sync::Arc<std::sync::OnceLock<(raster::Crs, u64, Extent)>>,
+    lonlat_extent: std::sync::Arc<std::sync::RwLock<Option<(raster::Crs, u64, Extent)>>>,
     /// The largest id, kept by [`Dataset::push`] and [`Dataset::push_next`] so that building `n`
     /// rows doesn't search them `n` times; `None` (search once) after any other change to the rows.
     max_id: Option<u64>,
@@ -467,10 +467,10 @@ impl Features {
     /// convert them all again. Copies share it until one changes a geometry or which rows there
     /// are, which drops it for that one.
     pub(crate) fn keep_lonlat_extent(&self, crs: raster::Crs, generation: u64, e: Extent) {
-        // Longitude/latitude geometry is boxed as it is, which needs no keeping. A box already
-        // kept stays: the system and the grids are compared on every look.
+        // Longitude/latitude geometry is boxed as it is, which needs no keeping. One kept for
+        // another system or other grids is replaced: copies sharing it hold the same geometry.
         if crs != raster::Crs::LonLat {
-            let _ = self.lonlat_extent.set((crs, generation, e));
+            *self.lonlat_extent.write().unwrap_or_else(|e| e.into_inner()) = Some((crs, generation, e));
         }
     }
 
@@ -478,7 +478,8 @@ impl Features {
     /// if no datum grid has arrived since (one changes where places convert to).
     fn kept_lonlat_extent(&self, crs: raster::Crs) -> Option<Extent> {
         let generation = raster::crs::grid_generation();
-        self.lonlat_extent.get().filter(|(kept, g, _)| (*kept, *g) == (crs, generation)).map(|(_, _, e)| *e)
+        let kept = *self.lonlat_extent.read().unwrap_or_else(|e| e.into_inner());
+        kept.filter(|(kept, g, _)| (*kept, *g) == (crs, generation)).map(|(_, _, e)| e)
     }
 
     /// Each piece of storage the rows hold, so that memory shared between snapshots is counted
@@ -2042,11 +2043,22 @@ mod tests {
         assert_eq!(ds.lonlat_extent(), fresh_lonlat_extent(&ds));
         assert!(ds.lonlat_extent().min_x > 7.0, "zone 32's central meridian is 9°E");
 
-        // Found with other datum grids than there are now: not taken.
+        // Found with other datum grids than there are now: not taken, and found again for these.
         let stale = utm_lines();
         stale.features.keep_lonlat_extent(utm, u64::MAX, Extent::new(0.0, 0.0, 1.0, 1.0));
         assert_eq!(stale.features.kept_lonlat_extent(utm), None);
         assert_eq!(stale.lonlat_extent(), fresh_lonlat_extent(&stale));
+        assert_eq!(stale.features.kept_lonlat_extent(utm), Some(fresh_lonlat_extent(&stale)));
+
+        // Rows added or removed drop it too.
+        let mut rows = utm_lines();
+        rows.lonlat_extent();
+        rows.push(Some(Geometry::Point(Coord::new(600_000.0, 5_600_000.0))), vec![]);
+        assert_eq!(rows.features.kept_lonlat_extent(utm), None, "a row added drops it");
+        assert_eq!(rows.lonlat_extent(), fresh_lonlat_extent(&rows));
+        rows.features.remove_row(2);
+        assert_eq!(rows.features.kept_lonlat_extent(utm), None, "a row removed drops it");
+        assert_eq!(rows.lonlat_extent(), fresh_lonlat_extent(&rows));
     }
 
     /// A Shapefile and a GeoPackage read back held in UTM keep the box their read's pass found,
