@@ -1381,8 +1381,8 @@ fn paint_node(
         if s.chars().count() > n { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) } else { s.to_string() }
     };
     painter.text(pos2(r.min.x + pad, top), Align2::LEFT_CENTER, clip(&kind, max_chars + 4), regular(9.5 * z), color);
-    let shown = if n.kind == ModelNodeKind::Tool { tl!(title).to_string() } else { crate::i18n::shaped(title) };
-    painter.text(pos2(r.min.x + pad, top + 15.0 * z), Align2::LEFT_CENTER, clip(&shown, max_chars), semibold(12.5 * z), t.text);
+    let shown = if n.kind == ModelNodeKind::Tool { clip(tl!(title), max_chars) } else { crate::i18n::shaped(&clip(title, max_chars)) };
+    painter.text(pos2(r.min.x + pad, top + 15.0 * z), Align2::LEFT_CENTER, shown, semibold(12.5 * z), t.text);
     // Status, top right.
     let badge = pos2(r.max.x - 14.0 * z, r.min.y + 14.0 * z);
     match (status, problem) {
