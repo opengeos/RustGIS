@@ -41,6 +41,9 @@ pub(crate) struct SavePromptState {
     /// The project changed while the dialog showed: it asks again, and says why.
     pub changed: bool,
     pending: Option<PendingSave>,
+    /// What waits for the desktop's save on its thread ([`crate::exportjob::saving`]): done once
+    /// it has saved the project, asked again if the project changed meanwhile.
+    after_save: Option<Discard>,
     /// The documents picked projects were copied from, by the copy's path, that a phone may write
     /// back to ([`RustGisApp::picked_document`]).
     documents: std::collections::HashMap<std::path::PathBuf, String>,
@@ -246,7 +249,26 @@ pub(crate) fn ask(app: &mut RustGisApp, what: Discard) {
 /// Whether the dialog is waiting for an answer: what asked it waits too (the Project tab stays
 /// open, so Cancel goes back to it; it closes once the project is replaced).
 pub(crate) fn waiting(app: &RustGisApp) -> bool {
-    app.save_prompt.asking.is_some() || app.save_prompt.pending.as_ref().is_some_and(|p| p.after.is_some())
+    app.save_prompt.asking.is_some()
+        || app.save_prompt.after_save.is_some()
+        || app.save_prompt.pending.as_ref().is_some_and(|p| p.after.is_some())
+}
+
+/// The desktop's save on its thread has landed (`saved` when it wrote the project): what waited
+/// for it goes on, or the dialog asks again about changes made while it wrote. A failed or
+/// cancelled save leaves it, as a failed save does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_off_frame(app: &mut RustGisApp, saved: bool) {
+    let Some(what) = app.save_prompt.after_save.take() else { return };
+    if !saved {
+        return;
+    }
+    if app.session.dirty() {
+        ask(app, what);
+        app.save_prompt.changed = true;
+    } else {
+        proceed(app, what);
+    }
 }
 
 /// Whether the app ends with unsaved changes the user hasn't agreed to lose: the project has
@@ -270,7 +292,24 @@ pub(crate) fn close_requested(app: &mut RustGisApp, ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
     // `ui.quit` asked the shell to close: it would ask again each frame.
     app.quit_requested = false;
+    // A save under way would be cancelled as the app closes: it closes once the save is written,
+    // or asks about what changed since Save was asked.
+    if saving(app) {
+        app.save_prompt.after_save = Some(Discard::Quit);
+        return;
+    }
     ask(app, Discard::Quit);
+}
+
+/// A save being written on its thread (the desktop's); the browser saves in place.
+fn saving(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::exportjob::saving(app);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
 }
 
 /// The dialog: Save (then go on, once the project is saved), Don't Save (go on), or Cancel.
@@ -345,6 +384,8 @@ fn save_then(app: &mut RustGisApp, what: Discard) {
     }
     if let Some(pending) = &mut app.save_prompt.pending {
         pending.after = Some(what);
+    } else if saving(app) {
+        app.save_prompt.after_save = Some(what);
     } else if !app.session.dirty() {
         proceed(app, what);
     }
@@ -582,6 +623,73 @@ mod tests {
         PICKED.with(|p| *p.borrow_mut() = Some(file.display().to_string()));
         click(&mut h, "Save");
         assert!(file.exists() && !h.state().session.dirty() && h.state().quit_requested);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lands the save writing on its thread.
+    fn land_save(h: &mut Harness) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::exportjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "the save never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the save's thread to finish
+        }
+    }
+
+    /// The desktop saves on a thread of its own: the file holds the project as Save found it, an
+    /// edit made while it writes stays unsaved, and Save in the quit dialog quits once the write
+    /// lands, or asks again about what changed meanwhile. A quit asked while it writes waits too.
+    #[test]
+    fn a_save_on_its_thread_saves_what_it_was_given_and_quitting_waits_for_it() {
+        let dir = folder("off-frame");
+        let file = dir.join("atlas.rgis");
+        let mut h = launch();
+        frames(&mut h, 2);
+        h.state_mut().reads_off_frame = true;
+        edit(&mut h, "On disk");
+        let started = h.state_mut().run("project.saveAs", json!({"path": file.display().to_string()})).unwrap();
+        assert_eq!(started["started"], "Save Project As");
+        edit(&mut h, "In memory");
+        land_save(&mut h);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("\"On disk\"") && !saved.contains("\"In memory\""));
+        assert_eq!(h.state().session.path.as_deref(), Some(file.as_path()));
+        assert_eq!(h.state().session.project.name, "atlas");
+        assert!(h.state().session.dirty(), "the edit made while it wrote isn't in the file");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert!(!h.state().session.dirty(), "undo returns to the state written");
+        // Save in the quit dialog: the window closes once the save lands.
+        edit(&mut h, "Quit after");
+        close_window(&mut h);
+        frames(&mut h, 2);
+        click(&mut h, "Save");
+        land_save(&mut h);
+        assert!(h.state().quit_requested && !h.state().session.dirty());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"Quit after\""));
+        // Changed while it wrote: it asks again, about that change.
+        h.state_mut().quit_requested = false;
+        h.state_mut().save_prompt.closing = false;
+        edit(&mut h, "Saved");
+        close_window(&mut h);
+        frames(&mut h, 2);
+        assert!(asking(&h));
+        // Save answered, as the dialog does, with no frame to land the save before the edit.
+        h.state_mut().save_prompt.asking = None;
+        save_then(h.state_mut(), Discard::Quit);
+        assert!(crate::exportjob::saving(h.state()) && !h.state().quit_requested, "it waits for the write");
+        edit(&mut h, "Unsaved");
+        land_save(&mut h);
+        frames(&mut h, 2);
+        assert!(!h.state().quit_requested && asking(&h) && h.state().save_prompt.changed);
+        click(&mut h, "Cancel");
+        // A quit asked while Save writes waits for it, then closes.
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        edit(&mut h, "Last");
+        h.state_mut().run("project.save", Value::Null).unwrap();
+        // The close is handled before the frame lands the save.
+        close_window(&mut h);
+        assert!(close_cancelled(&h) && !asking(&h));
+        land_save(&mut h);
+        assert!(h.state().quit_requested && !h.state().session.dirty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
