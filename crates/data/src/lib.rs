@@ -1240,11 +1240,12 @@ fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) 
                     Ok(t) => (!t.is_identity()).then_some(t),
                     Err(_) => return None,
                 };
-                // Converted, the places counted are those in its box in longitude/latitude
-                // (kept from its read, [`Dataset::lonlat_extent`]): none is past 85.05° when the
-                // box isn't, and the pass converting each of them again is skipped.
-                let within = |b: Extent| b.is_empty() || (b.min_y >= -MAX_LAT && b.max_y <= MAX_LAT);
-                let none_past = to.is_some() && within(ds.lonlat_extent());
+                // Converted, the places counted are those in its box in longitude/latitude, when
+                // one is kept (from its read, [`Features::keep_lonlat_extent`]): none is past
+                // 85.05° when the box isn't, and the pass converting each of them again is
+                // skipped. Without one, the pass itself is cheaper than finding the box first.
+                let within = |b: &Extent| b.is_empty() || (b.min_y >= -MAX_LAT && b.max_y <= MAX_LAT);
+                let none_past = to.is_some() && ds.features.kept_lonlat_extent(ds.coord_crs()).is_some_and(|b| within(&b));
                 let mut count = |c: Coord| {
                     let c = match &to {
                         Some(t) => t.point(c).unwrap_or(Coord::new(f64::NAN, f64::NAN)),
@@ -2374,9 +2375,11 @@ mod tests {
         let note = web_mercator_note(&[(&ds, ds.extent())], "out.gpkg");
         assert_eq!(note, web_mercator_said(&[("held", Some(1))], "out.gpkg"));
         assert_eq!(note.and_then(|n| n.loss), Some(loss::LossCode::ChangedPosition));
-        // Within 85.05°, as its box in longitude/latitude tells: nothing, though its northings
-        // are far past 85.05 read as degrees.
+        // Within 85.05°, as its kept box in longitude/latitude tells: nothing, though its
+        // northings are far past 85.05 read as degrees.
         ds.features.remove_row(1);
+        ds.lonlat_extent();
+        assert!(ds.features.kept_lonlat_extent(utm).is_some());
         assert_eq!(web_mercator_note(&[(&ds, ds.extent())], "out.gpkg"), None);
     }
 
