@@ -121,11 +121,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     app.graphic_format.drawn = Some(k);
     let refused = app.graphic_format.refused.take().filter(|r| r.graphic == k && r.opened == opened && r.original == current);
     // A draft for another text is left for `save_draft`.
-    let mut text = match app.graphic_format.draft.take() {
-        Some((dk, p, t)) if dk == k && p == opened => t,
+    let (mut text, drafted) = match app.graphic_format.draft.take() {
+        Some((dk, p, t)) if dk == k && p == opened => (t, true),
         other => {
             app.graphic_format.draft = other;
-            refused.as_ref().map_or(&current, |r| &r.text).clone()
+            (refused.as_ref().map_or(&current, |r| &r.text).clone(), false)
         }
     };
     let heading = crate::i18n::fmt("Map: {kind}", &[("kind", tl_raw!("Text"))]);
@@ -161,8 +161,20 @@ pub fn show(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
         .inner
     else {
         app.graphic_format.refused = refused;
+        if drafted {
+            app.graphic_format.draft = Some((k, opened, text));
+        }
         return;
     };
+    // Shown but not changed while a project opens: the text being typed is kept as it was, to be
+    // saved as the open lands ([`commit_drafts`]), and nothing is sent.
+    if frozen {
+        app.graphic_format.refused = refused;
+        if drafted {
+            app.graphic_format.draft = Some((k, opened, text));
+        }
+        return;
+    }
     let save = |app: &mut RustGisApp, change: serde_json::Value| {
         let mut p = json!({"layer": layer, "row": row});
         if let (Some(p), Some(c)) = (p.as_object_mut(), change.as_object()) {
@@ -494,6 +506,45 @@ mod tests {
         let label = h.state().session.map().layer(layer).and_then(|l| graphics::label(&l.dataset, row)).map(str::to_string);
         assert!(label.as_deref().is_some_and(|t| t.contains("New")), "{label:?}");
         assert!(h.state().session.notices_since(mark).iter().all(|n| !n.text.contains("was not saved")), "moved, not dropped");
+    }
+
+    /// Text being typed as another project starts opening is kept while the pane can't be changed,
+    /// focus gone included, and saved as the open lands: the open is then left, as for any change.
+    #[test]
+    fn text_typed_as_a_project_opens_is_kept_and_leaves_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.rgis").display().to_string();
+        let mut app = RustGisApp::with_sample();
+        app.run("project.saveAs", json!({"path": path})).unwrap();
+        let added = app.run("graphics.add", json!({"shape": "text", "points": [[10, 50]], "text": "Old"})).unwrap();
+        let (layer, row) = (added["layer"].as_u64().unwrap() as u32, added["row"].as_u64().unwrap() as usize);
+        let mut h = harness(app);
+        h.run_steps(2);
+        h.state_mut().run("select.rows", json!({"layer": layer, "rows": [row]})).unwrap();
+        h.run_steps(3);
+        h.query_all_by_role(Role::MultilineTextInput).find(|n| n.value().as_deref() == Some("Old")).unwrap().focus();
+        h.run_steps(2);
+        h.query_all_by_role(Role::MultilineTextInput).find(|n| n.is_focused()).unwrap().type_text("New");
+        h.run_steps(2);
+        h.state_mut().reads_off_frame = true;
+        h.state_mut().run("project.open", json!({"path": path})).unwrap();
+        h.run_steps(3);
+        assert!(h.state().graphic_format.draft.is_some(), "kept while the project opens");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // This harness draws the pane alone: the read queue lands as the app's frame would land it.
+        while crate::readjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < end, "the open never landed");
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the open's read to land
+        }
+        h.run_steps(2);
+        let label = h.state().session.map().layer(layer).and_then(|l| graphics::label(&l.dataset, row)).map(str::to_string);
+        assert!(label.as_deref().is_some_and(|t| t.contains("New")), "{label:?}");
+        assert!(
+            h.state().session.notices.iter().any(|n| n.text.contains("changed after the open was asked for")),
+            "{:?}",
+            h.state().session.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
     }
 
     /// A text typed for a map that is then replaced in view is not saved, and that is said once (#2987);
