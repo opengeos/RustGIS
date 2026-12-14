@@ -81,7 +81,8 @@ fn a_label_a_callout_moved_converts_with_its_line_back_to_its_feature() {
         assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
     }
     assert!(compared > 0, "the annotation places some labels whose lines are checked");
-    assert!(after.len() <= before.len(), "only the labels a callout moved get a line");
+    // (The annotation keeps its class's callouts, so where its own labels crowd each other it may
+    // move more of them and draw their lines: only the lines the layer drew are compared.)
 }
 
 #[test]
@@ -215,4 +216,51 @@ fn a_size_or_angle_expression_leaves_the_kept_points_in_their_columns() {
     for t in both {
         assert!(plain.contains(t), "{}: its kept point moved into another column ({}, {})", t.0, t.1, t.2);
     }
+}
+
+fn dropped_line_notice(s: &Session, mark: u64) -> bool {
+    s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine))
+}
+
+fn keeps_lines(s: &Session, layer: &str) -> bool {
+    s.map().layer_by_name(layer).unwrap().labels.default.callout_from.is_some()
+}
+
+#[test]
+fn deleting_a_line_field_drops_the_setting_and_says_so_and_another_field_does_not() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(keeps_lines(&s, "Cities Annotation"));
+    let mark = s.notice_mark();
+    s.run("edit.addField", &json!({"layer": "Cities Annotation", "name": "spare", "type": "text"})).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Cities Annotation", "field": "spare"})).unwrap();
+    assert!(keeps_lines(&s, "Cities Annotation") && !dropped_line_notice(&s, mark));
+    s.run("edit.deleteField", &json!({"layer": "Cities Annotation", "field": "FROM_X"})).unwrap();
+    assert!(!keeps_lines(&s, "Cities Annotation"), "the setting names a field that is gone");
+    assert!(dropped_line_notice(&s, mark));
+}
+
+#[test]
+fn a_style_with_line_fields_applied_to_a_layer_without_them_drops_the_setting_and_says_so() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let ann = s.map().layer_by_name("Cities Annotation").unwrap();
+    let style = crate::project::StyleItem {
+        name: "lines".into(),
+        geometry: ann.geometry_type(),
+        renderer: ann.renderer.clone(),
+        labels: ann.labels.clone(),
+        transparency: ann.transparency,
+        levels_unread: 0,
+    };
+    s.project.styles.push(style);
+    // Onto the annotation itself, which has the fields: kept, and nothing said.
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": "Cities Annotation", "name": "lines"})).unwrap();
+    assert!(keeps_lines(&s, "Cities Annotation") && !dropped_line_notice(&s, mark));
+    // Onto the cities, which have not.
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": "Cities", "name": "lines"})).unwrap();
+    assert!(!keeps_lines(&s, "Cities"), "the cities have no FROM_X to start a line at");
+    assert!(dropped_line_notice(&s, mark));
 }

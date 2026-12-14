@@ -1707,6 +1707,21 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             clauses_gone.push(c.name.clone());
         }
     }
+    // A class whose callout lines start at the deleted field loses its line setting: the rest of
+    // the setting would draw from each label's own point as if there were none (#4558). Said.
+    let mut lines_gone = Vec::new();
+    for c in std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut()) {
+        if c.callout_from.as_ref().is_some_and(|f| f.iter().any(|n| names_removed(n))) {
+            c.callout_from = None;
+            lines_gone.push(c.name.clone());
+        }
+    }
+    let lines_note = (!lines_gone.is_empty()).then(|| {
+        NoticeText::format(
+            "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",
+            [("layer", l.name.clone().into()), ("classes", lines_gone.join(", ").into()), ("field", removed.clone().into())],
+        )
+    });
     let clause_note = (!clauses_gone.is_empty()).then(|| {
         let key = if clauses_gone.len() == 1 {
             "{layer}: the clause of its label class {classes} read the deleted field {field}, so the class is turned off"
@@ -1933,6 +1948,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     .flatten()
     {
         s.notify_text(note, false);
+    }
+    if let Some(note) = lines_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = diagram_note {
         s.notify(note, false);

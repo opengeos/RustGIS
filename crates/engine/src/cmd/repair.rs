@@ -511,6 +511,8 @@ fn compatible(
         required.extend(d.categories.iter().map(|c| c.field.as_str()));
     }
     required.extend(l.labels.in_order().filter(|c| c.by.text.is_none()).map(|c| c.field.as_str()));
+    // The fields a callout's line starts at (#4558).
+    required.extend(l.labels.in_order().flat_map(|c| c.callout_from.iter().flatten().map(String::as_str)));
     required.extend(l.time.as_ref().map(|t| t.field.as_str()));
     let candidate = Dataset::new("", geometry, fields.to_vec());
     // A name reads the first field it matches ignoring case, as the engine reads it everywhere.
@@ -818,6 +820,22 @@ fn reload_tiles(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use rustgis_data::loss::{Counted, Finder, Note, Notes, Tally};
+
+    #[test]
+    fn a_replacement_without_the_callout_line_fields_is_refused() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        let fields = |names: &[&str]| names.iter().map(|n| Field::new(*n, FieldType::Double)).collect::<Vec<_>>();
+        let mut ds = Dataset::new("lines", GeometryType::Point, fields(&["name", "FROM_X", "FROM_Y"]));
+        ds.fields[0] = Field::new("name", FieldType::Text);
+        let mut layer = rustgis_map::Layer::new(1, ds);
+        layer.labels.default.field = "name".into();
+        layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+        let with = fields(&["name", "FROM_X", "FROM_Y"]);
+        assert!(super::compatible(&layer, GeometryType::Point, &with, "kept.fgb").is_ok());
+        let without = fields(&["name"]);
+        let refused = super::compatible(&layer, GeometryType::Point, &without, "lost.fgb").unwrap_err();
+        assert!(refused.contains("FROM_X") && refused.contains("FROM_Y"), "{refused}");
+    }
 
     #[test]
     fn a_replacement_of_another_geometry_type_is_found_by_its_tally_not_its_words() {

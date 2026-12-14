@@ -835,6 +835,9 @@ pub(super) struct LabelsPut {
     /// Classes whose field the layer doesn't have, labelling another of its fields instead: the
     /// class, the field it named and the field it labels (#4382).
     repointed: Vec<(String, String, String)>,
+    /// Classes whose callout lines started at fields the layer doesn't have: the setting is
+    /// dropped (#4558).
+    callout_lines: usize,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
@@ -848,7 +851,7 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
     l.labels = labels;
-    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new() };
+    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new(), callout_lines: 0 };
     if as_given {
         return put;
     }
@@ -866,6 +869,14 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     for (_, _, now) in &mut put.repointed {
         if l.dataset.field_index(now).is_none() {
             now.clear();
+        }
+    }
+    // Callout lines that start at fields the layer doesn't have would draw from the label's own
+    // point, as if there were no setting: the setting goes, and is said (#4558).
+    for c in std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut()) {
+        if c.callout_from.as_ref().is_some_and(|f| f.iter().any(|n| l.dataset.field_index(n).is_none())) {
+            c.callout_from = None;
+            put.callout_lines += 1;
         }
     }
     put
@@ -924,6 +935,7 @@ impl LabelsPut {
         self.lost = self.lost.saturating_add(other.lost);
         self.relock |= other.relock;
         self.repointed.extend(other.repointed);
+        self.callout_lines = self.callout_lines.saturating_add(other.callout_lines);
     }
 
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
@@ -944,6 +956,13 @@ impl LabelsPut {
         if !self.repointed.is_empty() {
             let text = label_field_notice(what, &self.repointed);
             s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
+        }
+        if self.callout_lines > 0 {
+            let text = format!(
+                "{} label class(es) in {what} had callout lines that start at fields the layer doesn't have, so they are dropped",
+                self.callout_lines
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text.into());
         }
     }
 }
