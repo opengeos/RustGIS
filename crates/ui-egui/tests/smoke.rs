@@ -4193,7 +4193,8 @@ fn a_service_layer_from_the_app_comes_in_with_its_services_symbology() {
     wait_for_ogc(&mut h, |app| app.session.map().layer_by_name("Hydrants").is_some());
     let hydrants = h.state().session.map().layer_by_name("Hydrants").unwrap();
     let Renderer::Single(sym) = hydrants.renderer else { panic!("{:?}", hydrants.renderer) };
-    assert_eq!((sym.marker, sym.fill, sym.size), (Marker::Triangle, Rgba::rgb(0, 112, 255), 12.0));
+    // 12 ArcGIS points are 16 of RustGIS's (#4456).
+    assert_eq!((sym.marker, sym.fill, sym.size), (Marker::Triangle, Rgba::rgb(0, 112, 255), 16.0));
     assert_eq!(hydrants.transparency, 40.0);
 }
 

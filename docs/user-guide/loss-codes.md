@@ -761,6 +761,14 @@ A web style draws part of a layer's symbology differently from the map, such as 
 
 **What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
 
+### `approximated.service-style` { #approximated.service-style }
+
+A map or feature service layer's own symbology was drawn otherwise than the service draws it, or in part left out, such as a symbol size or line width past RustGIS's largest drawn at it, hatched fills or dashed outlines drawn solid, a marker's angle or offset left out, or a picture marker drawn as a circle.
+
+**Where you see it:** adding an ArcGIS map or feature service layer (`service.add`), whose description gives its symbology (`drawingInfo`). Its symbol sizes and line widths, given in points of 1/72 inch, are converted to RustGIS's points of 1/96 inch before they are held to the largest marker (80, which is 60 of ArcGIS's) and the widest line (50, which is 37.5 of ArcGIS's). The notice names the layer and lists each part drawn otherwise, with how many symbols it came up for.
+
+**What to do:** Check the layer against the service's own map, and set its symbology by hand (Symbology pane) where it matters; the notice lists what was drawn otherwise.
+
 ### `approximated.pdf-font` { #approximated.pdf-font }
 
 PDF text may be drawn with a substitute font, or not drawn, because a font the page chooses can't be read or isn't in the file.

@@ -617,7 +617,7 @@ fn added_layers(r: &Value) -> Vec<u32> {
 
 /// Gives the layers an add's result `r` names the symbology their ArcGIS service's description
 /// sets (`drawing`, its `drawingInfo`), and says, by the layer's `name`, what of it RustGIS draws
-/// otherwise (#2080).
+/// otherwise (#2080), as an `approximated.service-style` loss.
 pub(crate) fn apply_drawing_info(s: &mut Session, r: &Value, name: &str, drawing: &Value) {
     let mut notes = rustgis_map::arcgis_style::Notes::default();
     // A new image is checked as `layer.marker` checks one: decoded once for the run, in its
@@ -629,7 +629,10 @@ pub(crate) fn apply_drawing_info(s: &mut Session, r: &Value, name: &str, drawing
         }
     }
     if !notes.is_empty() {
-        s.notify(format!("{name}: the service's symbology came in, except: {}", notes.text()), false);
+        // What was drawn otherwise is a loss (a size past RustGIS's largest drawn at it, a hatch
+        // drawn solid…), coded so that a strict run, Python and MCP see it (#4456).
+        let text = format!("{name}: the service's symbology came in, except: {}", notes.text());
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedServiceStyle, text.into());
     }
 }
 

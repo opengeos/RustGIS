@@ -14969,7 +14969,10 @@ fn a_service_download_is_added_with_the_drawing_info_given() {
     }
     let zones = s.map().layer_by_name("Zones").unwrap();
     let rustgis_map::Renderer::Single(sym) = zones.renderer else { panic!("{:?}", zones.renderer) };
-    assert_eq!((sym.fill, sym.stroke, sym.stroke_width), (rustgis_map::Rgba::rgb(0, 92, 230), rustgis_map::Rgba::rgb(255, 255, 255), 2.0));
+    assert_eq!(
+        (sym.fill, sym.stroke, sym.stroke_width),
+        (rustgis_map::Rgba::rgb(0, 92, 230), rustgis_map::Rgba::rgb(255, 255, 255), (2.0 * 96.0 / 72.0) as f32)
+    );
     let texts: Vec<_> = s.notices.iter().map(|n| n.text.as_str()).collect();
     assert!(texts.contains(&"Zones: the service's symbology came in, except: hatched fills, drawn solid"), "{texts:?}");
     let other = s.map().layer_by_name("Not a service").unwrap();
