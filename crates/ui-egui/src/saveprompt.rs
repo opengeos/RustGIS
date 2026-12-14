@@ -263,6 +263,8 @@ pub(crate) fn saved_off_frame(app: &mut RustGisApp, saved: bool) {
     if !saved {
         return;
     }
+    // Text typed in the Format pane while it wrote is a change too.
+    crate::graphicformat::commit_drafts(app);
     // A read or table edit still to land would change the project after the file was written:
     // the dialog asks again rather than going on without it.
     if app.session.dirty() || crate::readjob::under_way(app).is_some() {
@@ -366,7 +368,8 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     match answer {
         Answer::Save => save_then(app, what),
         Answer::DontSave => proceed(app, what),
-        Answer::Cancel => {}
+        // Cancel cancels a close asked while a save writes as well.
+        Answer::Cancel => app.save_prompt.after_save = None,
     }
 }
 
@@ -695,7 +698,10 @@ mod tests {
         land_save(&mut h);
         frames(&mut h, 2);
         assert!(!h.state().quit_requested && asking(&h) && h.state().save_prompt.changed);
+        // Cancel cancels a close still waiting for a save as well.
+        h.state_mut().save_prompt.after_save = Some(Discard::Quit);
         click(&mut h, "Cancel");
+        assert_eq!(h.state().save_prompt.after_save, None);
         // A quit asked while Save writes waits for it, then closes.
         h.state_mut().run("edit.undo", Value::Null).unwrap();
         edit(&mut h, "Last");

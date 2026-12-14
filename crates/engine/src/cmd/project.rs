@@ -1187,8 +1187,13 @@ fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Wo
     // The edits the file holds: those made while it is written stay counted as unsaved.
     let counted = s.edit_counts.clone();
     Ok(Box::new(move || {
+        // Written a megabyte at a time, counted and stopped by Cancel, whether or not recovery
+        // keeps the file's stamp.
         #[cfg(not(target_arch = "wasm32"))]
-        let (report, stamp) = if stamped { project.save_stamped(&destination)? } else { (project.save(&destination)?, None) };
+        let (report, stamp) = {
+            let (report, stamp) = project.save_stamped(&destination)?;
+            (report, stamp.filter(|_| stamped))
+        };
         #[cfg(target_arch = "wasm32")]
         let report = project.save(&destination)?;
         drop(project);

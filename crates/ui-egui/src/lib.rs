@@ -4638,7 +4638,10 @@ impl RustGisApp {
             // Saving writes the whole project, up to a gigabyte, on a thread of its own, with
             // progress and Cancel; the project is marked saved as it was when Save was asked.
             if matches!(id, "project.save" | "project.saveAs") && self.services.download.is_none() {
-                let command = if id == "project.save" { "project.save" } else { "project.saveAs" };
+                let command = match id {
+                    "project.save" => "project.save",
+                    _ => "project.saveAs",
+                };
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
