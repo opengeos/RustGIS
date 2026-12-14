@@ -518,11 +518,11 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
         s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
     }
     if line_classes > 0 {
-        let text = format!(
-            "{} label class(es) in the refreshed service layers have callout lines that start at fields the service doesn't give now, so their labels are drawn without a line until the fields return",
-            line_classes
+        let text = crate::notice_text::NoticeText::format(
+            "{n} label class(es) in the refreshed service layers have callout lines that start at fields the service doesn't give now, so their labels are drawn without a line until the fields return",
+            [("n", line_classes.to_string().into())],
         );
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text.into());
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
     }
     if !notes.is_empty() {
         let lost: usize = notes.iter().map(|(_, n)| n).sum();

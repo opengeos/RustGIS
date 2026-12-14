@@ -8657,6 +8657,10 @@ fn render_frame_attempt(
                         let from = label_from.get(ci).copied().flatten().filter(|_| class.callout.is_some()).and_then(|[fx, fy]| {
                             let at = |i: usize| ds_ptr.value(row, i).as_f64();
                             let c = Coord::new(at(fx)?, at(fy)?);
+                            // (A NaN or infinite value is no place; the flat branch checks it below.)
+                            if !(c.x.is_finite() && c.y.is_finite()) {
+                                return None;
+                            }
                             let c = if globe.is_some() { Some(c) } else { flat.forward_checked(c) }?;
                             ctx.screen(c)
                         });

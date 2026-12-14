@@ -958,12 +958,11 @@ impl LabelsPut {
             s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
         }
         if self.callout_lines > 0 {
-            let text = format!(
-                "{} label class(es) in {} had callout lines that start at fields the layer doesn't give as numbers, so they are dropped",
-                self.callout_lines,
-                turned_brackets(&crate::clip(what, 100))
+            let text = crate::notice_text::NoticeText::format(
+                "{n} label class(es) in {what} had callout lines that start at fields the layer doesn't give as numbers, so they are dropped",
+                [("n", self.callout_lines.to_string().into()), ("what", turned_brackets(&crate::clip(what, 100)).into())],
             );
-            s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text.into());
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
         }
     }
 }
