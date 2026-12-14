@@ -107,7 +107,7 @@ struct Reading {
     tokens: usize,
     /// A background or frame switched on that names no symbol.
     no_symbol: usize,
-    /// Symbols drawn plainer: dashed, offset, patterned or of several layers.
+    /// Symbols drawn plainer: dashed, offset, arrows, patterned or of several layers.
     plain_symbols: usize,
     /// Markers of other shapes than a circle.
     round_markers: usize,
@@ -259,8 +259,8 @@ impl Reading {
         if self.plain_symbols > 0 {
             approximated(n(
                 self.plain_symbols,
-                "an annotation's symbol of dashes, offsets, patterns or several layers, drawn in one colour and outline",
-                "annotations' symbols of dashes, offsets, patterns or several layers, drawn in one colour and outline",
+                "an annotation's symbol of dashes, offsets, arrows, patterns or several layers, drawn in one colour and outline",
+                "annotations' symbols of dashes, offsets, arrows, patterns or several layers, drawn in one colour and outline",
             ));
         }
         if self.round_markers > 0 {
