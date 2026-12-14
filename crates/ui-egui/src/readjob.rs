@@ -1079,7 +1079,17 @@ fn follow_open(app: &mut RustGisApp, was: u64) {
     let view = std::mem::take(&mut app.reads.start_view);
     if !view.is_empty() {
         for (command, p) in view {
-            let _ = app.run(&command, p);
+            // The extent is fitted by the map view as it next draws, to its real size, as the start
+            // fits its own ([`crate::mapview`]): the window may not have drawn the map yet.
+            let extent = (command == "map.zoomToExtent")
+                .then(|| serde_json::from_value::<[f64; 4]>(p.get("extent").cloned().unwrap_or_default()).ok())
+                .flatten();
+            match extent {
+                Some(e) => app.ui.start_view = Some(e),
+                None => {
+                    let _ = app.run(&command, p);
+                }
+            }
         }
         app.session.clear_history();
     }
@@ -2820,6 +2830,7 @@ mod tests {
         assert_eq!(app.session.path.as_deref(), Some(std::path::Path::new(&path)), "{:?}", app.session.notices);
         assert!(!app.session.notices.iter().any(|n| n.text.contains("changed after")), "{:?}", app.session.notices);
         assert_eq!(app.session.undo_depth(), 0, "the shell's view isn't an edit to undo");
+        assert_eq!(app.ui.start_view, Some([5.0, 45.0, 11.0, 48.0]), "fitted by the map view as it draws");
         let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
         app.ui.start_with = crate::StartWith::File(dir.path().join("gone.rgis").display().to_string());
