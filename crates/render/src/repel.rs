@@ -158,17 +158,22 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
     let n = movers.len();
     let padded: Vec<[f32; 4]> = movers.iter().map(|m| grown(&m.text, m.repel.box_padding / 2.0)).collect();
     let mut hits = Vec::new();
+    let mut pairs_left = MOST_PAIRS;
     // Crowded by too many where it starts: left out, its point still kept off by the others (the
-    // caller's points hold it).
-    let dropped: Vec<bool> = (0..n)
-        .map(|i| {
-            let Some(most) = movers[i].repel.max_overlaps else { return false };
-            hits.clear();
-            fixed(i, &padded[i], movers[i].repel.point_padding, u64::MAX, &mut hits);
-            let others = (0..n).filter(|&j| j != i && overlaps(&padded[i], &padded[j])).count();
-            others + hits.len() > most as usize
-        })
-        .collect();
+    // caller's points hold it). (Its looks count against the steps' bound: one past it keeps none
+    // moved.)
+    let mut dropped = vec![false; n];
+    for i in 0..n {
+        let Some(most) = movers[i].repel.max_overlaps else { continue };
+        hits.clear();
+        let looked = fixed(i, &padded[i], movers[i].repel.point_padding, pairs_left, &mut hits);
+        if looked > pairs_left {
+            return vec![None; n];
+        }
+        pairs_left -= looked;
+        let others = (0..n).filter(|&j| j != i && overlaps(&padded[i], &padded[j])).count();
+        dropped[i] = others + hits.len() > most as usize;
+    }
     let mut at = vec![[0.0f32; 2]; n];
     let mut velocity = vec![[0.0f32; 2]; n];
     // (Each moves in no more steps than its class's most, those without the pull among them.)
@@ -183,7 +188,6 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
     // stay so), or [`STALL`] steps go by without fewer of them overlapping than ever before.
     let mut settle_from = steps.saturating_sub(SETTLE);
     let (mut fewest, mut fewest_at) = (usize::MAX, 0u32);
-    let mut pairs_left = MOST_PAIRS;
     for step in 0u32.. {
         if step >= steps || step >= settle_from.saturating_add(SETTLE) {
             break;
@@ -266,7 +270,8 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
             inside(b[0], b[2], w, 0);
             inside(b[1], b[3], h, 1);
             crowded += usize::from(over);
-            if !over && !settling {
+            // (Pulled but in the last [`SETTLE`] of its own class's steps.)
+            if !over && !settling && step.saturating_add(SETTLE) < m.repel.max_iterations {
                 f[0] -= at[i][0] * PULL;
                 f[1] -= at[i][1] * PULL;
             }
@@ -309,28 +314,36 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
     }
     // Kept in order: each where some of it is in the view and it meets none kept before it,
     // nothing fixed and not its own point (the room round the boxes a little short, as the steps
-    // leave it).
+    // leave it). (Its looks have a bound of their own, as many as the steps': one past it keeps
+    // none moved, as a check not finished can't say one is clear.)
     let mut kept: Vec<[f32; 4]> = Vec::new();
-    (0..n)
-        .map(|i| {
-            if dropped[i] {
-                return None;
-            }
-            let m = &movers[i];
-            let slack = m.repel.box_padding / 2.0 - TOLERANCE;
-            let b = moved(&grown(&m.text, slack), at[i]);
-            hits.clear();
-            fixed(i, &b, (m.repel.point_padding - TOLERANCE).max(0.0), u64::MAX, &mut hits);
-            let text = moved(&m.text, at[i]);
-            let own = m.own.is_some_and(|own| overlaps(&grown(&text, -TOLERANCE), &own));
-            let out_of_view = !overlaps(&text, &[0.0, 0.0, w, h]);
-            if out_of_view || !hits.is_empty() || own || kept.iter().any(|k| overlaps(&b, k)) {
-                return None;
-            }
-            kept.push(b);
-            Some(at[i])
-        })
-        .collect()
+    let mut looks_left = MOST_PAIRS;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if dropped[i] {
+            out.push(None);
+            continue;
+        }
+        let m = &movers[i];
+        let slack = m.repel.box_padding / 2.0 - TOLERANCE;
+        let b = moved(&grown(&m.text, slack), at[i]);
+        hits.clear();
+        let looked = fixed(i, &b, (m.repel.point_padding - TOLERANCE).max(0.0), looks_left, &mut hits);
+        if looked > looks_left {
+            return vec![None; n];
+        }
+        looks_left -= looked;
+        let text = moved(&m.text, at[i]);
+        let own = m.own.is_some_and(|own| overlaps(&grown(&text, -TOLERANCE), &own));
+        let out_of_view = !overlaps(&text, &[0.0, 0.0, w, h]);
+        if out_of_view || !hits.is_empty() || own || kept.iter().any(|k| overlaps(&b, k)) {
+            out.push(None);
+            continue;
+        }
+        kept.push(b);
+        out.push(Some(at[i]));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -437,14 +450,57 @@ mod tests {
     /// what's left, a look past it stops the steps before they move anything.
     #[test]
     fn looking_past_the_bound_stops_the_steps() {
+        // (Only the steps' looks go past it: those before and after them have the whole bound.)
         let most_given = std::cell::Cell::new(u64::MAX);
         let fixed = |_: usize, _: &[f32; 4], _: f32, most: u64, _: &mut Vec<[f32; 4]>| {
             most_given.set(most_given.get().min(most));
-            most.saturating_add(1)
+            if most < MOST_PAIRS { most.saturating_add(1) } else { 0 }
         };
         let movers = [mover([100.0, 100.0, 160.0, 112.0]), mover([110.0, 104.0, 170.0, 116.0])];
         assert_eq!(repel(&movers, &fixed, 400.0, 300.0), [Some([0.0, 0.0]), None]);
         assert!(most_given.get() < MOST_PAIRS, "{}", most_given.get());
+    }
+
+    /// A look that can't finish within its bound, before the steps or after them, keeps none
+    /// moved: those placed one at a time stay.
+    #[test]
+    fn a_look_that_cant_finish_keeps_none_moved() {
+        let movers = |max_overlaps| {
+            let r = LabelRepel { max_overlaps, ..LabelRepel::default() };
+            [Mover { repel: r, ..mover([100.0, 100.0, 160.0, 112.0]) }, Mover { repel: r, ..mover([300.0, 100.0, 360.0, 112.0]) }]
+        };
+        // One look past its bound: the first before the steps, or (with no most overlaps) the
+        // first after them, the two apart taking one step of a look each.
+        for (max_overlaps, past) in [(Some(10), 1), (None, 3)] {
+            let looks = std::cell::Cell::new(0);
+            let fixed = |_: usize, _: &[f32; 4], _: f32, most: u64, _: &mut Vec<[f32; 4]>| {
+                looks.set(looks.get() + 1);
+                if looks.get() == past { most.saturating_add(1) } else { 0 }
+            };
+            assert_eq!(repel(&movers(max_overlaps), &fixed, 400.0, 300.0), [None, None], "{max_overlaps:?}");
+        }
+        // A look that ends at its bound has finished.
+        let fixed = |_: usize, _: &[f32; 4], _: f32, most: u64, _: &mut Vec<[f32; 4]>| most;
+        assert_eq!(repel(&movers(None), &fixed, 400.0, 300.0)[0], Some([0.0, 0.0]));
+    }
+
+    /// A label of a class of few steps moved with others of more takes the last of its own steps
+    /// without the pull: off a wall, it stays off.
+    #[test]
+    fn a_label_settles_in_its_own_class_steps() {
+        let wall = [0.0, 0.0, 400.0, 100.0];
+        let fixed = move |_: usize, b: &[f32; 4], _: f32, _: u64, out: &mut Vec<[f32; 4]>| {
+            if overlaps(b, &wall) {
+                out.push(wall);
+            }
+            1
+        };
+        let few = LabelRepel { max_iterations: 20, ..LabelRepel::default() };
+        let many = LabelRepel { max_iterations: 2000, ..LabelRepel::default() };
+        let movers =
+            [Mover { repel: few, ..mover([100.0, 88.0, 160.0, 100.0]) }, Mover { repel: many, ..mover([100.0, 250.0, 160.0, 262.0]) }];
+        let out = repel(&movers, &fixed, 400.0, 300.0);
+        assert!(out[0].is_some_and(|[_, dy]| 88.0 + dy >= 100.0), "{out:?}");
     }
 
     /// A label that ends with none of it in the view is left out, for its caller to keep where

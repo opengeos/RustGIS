@@ -7197,6 +7197,9 @@ fn render_frame_attempt(
         // The features of the layer, over all its batches, drawn a feature at a time past what
         // memory lets wait for their levels: said with their count once the layer is drawn.
         let levels_past = std::cell::Cell::new(0usize);
+        // Its labels of a class that repels placed one at a time, over all its batches (#4528):
+        // said with their count once the layer is drawn.
+        let not_repelled = std::cell::Cell::new(0usize);
         let mut draw_chunk = |layer: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
             // A stopped frame draws no more of a layer or a streamed chunk (see `cancel`).
             if cancel::requested() {
@@ -8499,8 +8502,6 @@ fn render_frame_attempt(
                 let shape_needed =
                     labels.in_order().any(|c| c.other_positions || c.placement == LabelPlacement::Curved || c.guide.is_some());
                 let mut since_look = 0usize;
-                // Some labels of a class that repels placed one at a time (said once, after them).
-                let mut not_repelled = false;
                 for (row, g) in geoms.iter().enumerate() {
                     // A frame of kept points looks for a stop as one projecting the rows does.
                     if project_per_row && row % cancel::EVERY == 0 && row > 0 && cancel::requested() {
@@ -8731,7 +8732,6 @@ fn render_frame_attempt(
                                 && !class.show_all
                                 && class.remove_duplicates.is_none()
                         });
-                        not_repelled |= class.repel.is_some() && repels.is_none();
                         // The forms a polygon's lock numbers count by, however it is placed now.
                         let numbered = Forms::new(may_stack, csize, class.min_size.filter(|_| may_shrink));
                         // Where it goes, each with its repeat's index: by its feature (0), or along
@@ -9442,7 +9442,7 @@ fn render_frame_attempt(
                             let text = if n == last { std::mem::take(&mut text) } else { text.clone() };
                             // Repelled where it is set by its feature, upright and straight.
                             let repel = repels.filter(|_| glyphs.is_empty() && curves.is_none() && angle.is_none() && anchor.is_some());
-                            not_repelled |= repels.is_some() && repel.is_none();
+                            not_repelled.set(not_repelled.get() + usize::from(class.repel.is_some() && repel.is_none()));
                             label_candidates.push(Candidate {
                                 label: PlacedLabel {
                                     text,
@@ -9510,9 +9510,6 @@ fn render_frame_attempt(
                             }
                         }
                     }
-                }
-                if not_repelled {
-                    note_not_repelled(&layer.name);
                 }
             }
             if keeps_labels
@@ -9796,6 +9793,9 @@ fn render_frame_attempt(
                 log::warn!("cannot render layer '{}': {e}", layer.name);
             }
             return None;
+        }
+        if not_repelled.get() > 0 {
+            note_not_repelled(&layer.name, not_repelled.get());
         }
         if levels_past.get() > 0 {
             approximations::levels_past_memory(&layer.name, levels_past.get());
@@ -11803,15 +11803,15 @@ fn place_labels_with_previews(
     out
 }
 
-/// Says that some of `layer`'s labels whose class repels were placed one at a time (#4528):
+/// Says that `count` of `layer`'s labels whose class repels were placed one at a time (#4528):
 /// repel moves upright, straight labels set by a point or a polygon, not labels along a line,
 /// turned, curved, moved by hand, all shown or whose duplicates are removed.
-fn note_not_repelled(layer: &str) {
+fn note_not_repelled(layer: &str, count: usize) {
     approximations::note_loss(
         format!("repel_one_at_a_time:{layer}"),
         rustgis_data::loss::LossCode::ApproximatedLabelRepel,
         format!(
-            "{layer}: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed were placed one at a time, not moved apart"
+            "{layer}: {count} label(s) along a line, turned, curved, moved by hand, all shown or whose duplicates are removed were placed one at a time, not moved apart"
         ),
     );
 }
@@ -15600,7 +15600,7 @@ mod tests {
         assert_eq!(place(Some(rustgis_map::LabelRepel::default())), place(None));
     }
 
-    /// A class that repels says so when some of its labels are placed one at a time: a line's
+    /// A class that repels says how many of its labels are placed one at a time: two lines'
     /// labels (#4528); straight point labels say nothing.
     #[test]
     fn repel_says_which_labels_it_doesnt_move() {
@@ -15613,7 +15613,8 @@ mod tests {
             } else {
                 Geometry::Point(Coord::new(0.0, 0.0))
             };
-            d.push(Some(shape), vec![Value::Text("Main".into())]);
+            d.push(Some(shape.clone()), vec![Value::Text("Main".into())]);
+            d.push(Some(shape), vec![Value::Text("High".into())]);
             let id = m.add_dataset(d);
             let l = m.layer_mut(id).unwrap();
             l.labels.enabled = true;
@@ -15629,7 +15630,7 @@ mod tests {
         assert_eq!(
             said(true),
             [
-                "Roads: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed were placed one at a time, not moved apart"
+                "Roads: 2 label(s) along a line, turned, curved, moved by hand, all shown or whose duplicates are removed were placed one at a time, not moved apart"
             ]
         );
         assert_eq!(said(false), Vec::<String>::new());
