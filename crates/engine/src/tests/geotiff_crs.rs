@@ -229,3 +229,29 @@ fn the_original_grid_of_a_tiff_placed_by_the_crs_given_is_in_it() {
         assert_eq!(frame.affine, [23_500.0, 0.64, 0.0, 269_500.0, 0.0, -0.64]);
     }
 }
+
+/// A geographic GeoTIFF with no EPSG code is placed by the `"crs"` given the same way whether it is
+/// large enough to try the in-place reader or not: that reader's header would assume WGS 84, which
+/// it doesn't take, so the file is read whole in the system given, and nothing is said set aside.
+#[test]
+fn a_geographic_tiff_without_a_code_is_placed_alike_in_place_or_whole() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    let dir = std::env::temp_dir().join(format!("rustgis-4500-geographic-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("geographic.tif");
+    std::fs::write(&path, example_with(&Example { size: 64, tile: 32, no_epsg: true, ..Example::default() })).unwrap();
+    let etrs89 = Crs::parse("EPSG:4258").unwrap();
+    for in_place in [true, false] {
+        // Large enough to try the in-place reader, or not.
+        let _held = in_place.then(|| super::tiled_files::HeldWhole::at(16));
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path, "crs": "EPSG:4258"})).unwrap();
+        let layer = s.map().layers.last().unwrap().raster.as_ref().unwrap();
+        assert!(!layer.tiled, "in place: {in_place}");
+        let r = shown(&s);
+        assert_eq!((r.crs, r.crs_given, r.crs_assumed), (etrs89, true, false), "in place: {in_place}");
+        assert!(!s.notices.iter().any(|n| n.text.contains("set aside")), "{:?}", s.notices);
+        assert_eq!(layer.crs.as_deref(), Some("EPSG:4258"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

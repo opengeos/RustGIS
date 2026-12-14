@@ -4129,6 +4129,25 @@ mod tests {
         assert!(e.starts_with("it names a local coordinate system") && e.ends_with(IN_PARTS), "{e}");
     }
 
+    /// The parts of a large upload take no system: one that names its own says the `"crs"` given is
+    /// set aside, as a whole read does, and the same system given says nothing (#4500).
+    #[test]
+    fn the_parts_of_a_large_upload_say_a_crs_given_is_set_aside() {
+        let named = placed_tiff((600_000.0, 5_200_000.0), 10.0, Some(&[1, 1, 0, 1, 3072, 0, 1, 25832]));
+        let parts = Sparse::default().with_len(named.len() as u64).with(0, named).container();
+        let read = |crs: &str| {
+            super::super::read_shared_page_with_crs("big.tif", std::sync::Arc::new(parts.clone()), None, true, Some(crs)).unwrap()
+        };
+        let r = read("EPSG:3857");
+        assert_eq!(r.crs, Crs::from_epsg(25832).unwrap());
+        let texts: Vec<_> = r.lost.iter().map(|n| (n.text.as_str(), n.loss)).collect();
+        assert_eq!(
+            texts,
+            [("the \"crs\" given (EPSG:3857) is set aside: the file names its own coordinate system, EPSG:25832, which is used", None)]
+        );
+        assert!(read("EPSG:25832").lost.is_empty());
+    }
+
     /// A scan of a file whose usable system comes with a grid that places nothing (a zero pixel
     /// scale) opens on a scan's stand-in grid, its pixels as stored (#4500).
     #[test]

@@ -2918,7 +2918,8 @@ pub(crate) fn crs_set_aside(given: Crs, own: Crs) -> String {
     format!("the \"crs\" given ({}) is set aside: the file names its own coordinate system, {}, which is used", given.label(), own.label())
 }
 
-/// [`read_shared_page`], using the caller's coordinate system for an ASCII grid. The original
+/// [`read_shared_page`], using the caller's coordinate system for an ASCII grid, or for a TIFF whose
+/// own system doesn't place it (#4500); a TIFF read as a scan when `place` is false. The original
 /// bytes stay shared, including when an embedded grid is reopened with its saved CRS.
 pub fn read_shared_page_with_crs(
     file_name: &str,
@@ -2932,11 +2933,18 @@ pub fn read_shared_page_with_crs(
     }
     // A TIFF opened as a scan, or given a system (#4500), as a file on disk is.
     let given = crs.map(str::trim).filter(|c| !c.is_empty() && place);
-    if is_tiff_name(file_name) && (!place || given.is_some()) && !cog::Sparse::is_container(&bytes) {
+    let sparse = cog::Sparse::is_container(&bytes);
+    if is_tiff_name(file_name) && (!place || given.is_some()) && !sparse {
         let name = Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
         return read_tiff_asked(name, &bytes, given);
     }
-    read_shared_page(file_name, bytes, page, place)
+    let mut r = read_shared_page(file_name, bytes, page, place)?;
+    // The parts of a large upload take no system: one that names its own says the one given is set
+    // aside, as a whole read does (one that names none is refused, saying what opens it).
+    if let Some(text) = given.filter(|_| sparse && is_tiff_name(file_name)) {
+        r.lost.extend(given_crs_set_aside(text, r.crs)?.map(crate::loss::Note::plain));
+    }
+    Ok(r)
 }
 
 /// A TIFF's `bytes` read as a scan (`given` `None`), or with the system `given` placing one whose
