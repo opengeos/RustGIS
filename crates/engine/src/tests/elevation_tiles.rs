@@ -237,7 +237,33 @@ fn a_box_past_the_tiles_is_cut_and_said_and_a_key_is_kept_out() {
     let shown = format!("{out:?}");
     assert!(!shown.contains("SECRETKEY"), "{shown}");
     let notices = s.notices_since(mark);
-    assert!(notices.iter().any(|n| n.text.contains("so it was cut there")), "{notices:?}");
+    let cut: Vec<_> = notices.iter().filter(|n| n.text.contains("so it was cut there")).collect();
+    assert!(cut.len() == 1 && cut[0].loss() == Some(rustgis_data::loss::LossCode::ChangedElevationBox), "{notices:?}");
 }
 
 const WKT_WITH_A_GRID: &str = r#"BOUNDCRS[SOURCECRS[PROJCRS["unknown",BASEGEOGCRS["unknown",DATUM["North American Datum 1927",ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]],ID["EPSG",6267]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8901]]],CONVERSION["UTM zone 17N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",-81,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]],ID["EPSG",16017]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1,ID["EPSG",9001]]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1,ID["EPSG",9001]]]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["unknown to WGS84",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#;
+
+/// Pixels that aren't opaque aren't heights: their cells have no value, and the count is said with
+/// the loss code.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn transparent_pixels_are_not_heights_and_are_counted() {
+    if isolate_process_test("tests::elevation_tiles::transparent_pixels_are_not_heights_and_are_counted") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| {
+        let mut pm = tiny_skia::Pixmap::new(256, 256).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(131, 232, 0, 255));
+        // Ten cells in the top row see through.
+        for px in pm.pixels_mut().iter_mut().take(10) {
+            *px = tiny_skia::PremultipliedColorU8::TRANSPARENT;
+        }
+        done(Ok(pm.encode_png().unwrap()));
+    });
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("raster.elevationFromTiles", &params()).unwrap();
+    let said = s.notices_since(mark);
+    let note = said.iter().find(|n| n.text.contains("were not opaque")).unwrap_or_else(|| panic!("{said:?}"));
+    assert_eq!(note.loss(), Some(rustgis_data::loss::LossCode::DroppedElevationTiles));
+}

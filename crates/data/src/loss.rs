@@ -437,6 +437,12 @@ loss_codes! {
         "Positions were moved to fit the coordinate system they were written in, for example vertices beyond 85.05 degrees north or south in Web Mercator.",
         "Export in a coordinate system that holds the positions, such as WGS 84."
     ),
+    ChangedElevationBox => (
+        "changed.elevation-box",
+        Changed,
+        "The box asked for reached past the area elevation tiles cover (longitudes within 180 degrees, latitudes within 85.05 degrees), so the elevation raster was made for the part of it inside that area.",
+        "Ask for a box inside the area the tiles cover; elevation tiles have none beyond it."
+    ),
     ChangedLabelField => (
         "changed.label-field",
         Changed,

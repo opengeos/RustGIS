@@ -115,11 +115,14 @@ mod desktop {
             let (mosaic, mut notes) = read_tiles(&plan)?;
             notes.extend(plan.warning.clone());
             if plan.cut {
-                notes.push(Note::plain(format!(
+                notes.push(Note::loss(
+                    LossCode::ChangedElevationBox,
+                    format!(
                     "{}: the box reached past what elevation tiles cover (longitudes ±180°, latitudes within ±{}°), so it was cut there",
                     plan.name,
                     round_to(MAX_LAT, 2)
-                )));
+                ),
+                ));
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = warp::project(&mosaic, &plan.grid, warp::Method::Sample(warp::Resampling::Bilinear), plan.name.clone())?;
@@ -341,6 +344,7 @@ mod desktop {
         (columns, rows): (usize, usize),
         encoding: TerrainEncoding,
         mosaic: &mut Option<(usize, Vec<f32>)>,
+        transparent: &mut usize,
     ) -> Result<Tile, String> {
         let Payload::Image(pm) = payload else { return Ok(Tile::NotHeights) };
         let (w, h) = (pm.width(), pm.height());
@@ -366,6 +370,7 @@ mod desktop {
             let c = px.demultiply();
             // A pixel that isn't opaque has no height.
             if c.alpha() < 255 {
+                *transparent += 1;
                 continue;
             }
             if let Some(cell) = band.get_mut((row * side + ty) * width + col * side + tx) {
@@ -387,6 +392,7 @@ mod desktop {
         rustgis_data::progress::begin(ids.len());
         let mut state = vec![Tile::Waiting; ids.len()];
         let mut mosaic: Option<(usize, Vec<f32>)> = None;
+        let mut transparent = 0usize;
         loop {
             let seen = cache::generation();
             let mut pending = 0usize;
@@ -397,7 +403,7 @@ mod desktop {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 match cache::get_tile(url, Want::Image) {
                     State::Ready(payload) => {
-                        state[i] = place(&payload, i, shape, plan.encoding, &mut mosaic)?;
+                        state[i] = place(&payload, i, shape, plan.encoding, &mut mosaic, &mut transparent)?;
                         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
                     }
                     State::Failed(_) => {
@@ -456,6 +462,12 @@ mod desktop {
                     ids.len(),
                     plan.zoom
                 ),
+            ));
+        }
+        if transparent > 0 {
+            notes.push(Note::loss(
+                LossCode::DroppedElevationTiles,
+                format!("{}: {transparent} cells of the tiles read were not opaque, so they are not heights and have no value", plan.name),
             ));
         }
         let tile_m = 2.0 * HALF / f64::from(1u32 << plan.zoom.min(30));
