@@ -192,3 +192,52 @@ fn one_odd_tile_does_not_decide_the_size() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("1 of") && said[0].contains("were not heights"), "{}", said[0]);
 }
+
+/// A typed `crs` that is read with a caveat says it; a plain code says nothing of the kind.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_typed_crs_with_a_caveat_is_said() {
+    if isolate_process_test("tests::elevation_tiles::a_typed_crs_with_a_caveat_is_said") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|url, done| {
+        let (x, y) = xy(&url);
+        done(Ok(tile_png(height(x, y))));
+    });
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("raster.elevationFromTiles", &params()).unwrap();
+    let plain = s.notices_since(mark);
+    assert!(plain.iter().all(|n| !n.text.contains("NTv2")), "{plain:?}");
+    let mark = s.notice_mark();
+    let mut typed = params();
+    typed["name"] = json!("dem2");
+    typed["crs"] = json!(WKT_WITH_A_GRID);
+    s.run("raster.elevationFromTiles", &typed).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("NTv2 transformation to WGS 84 (conus)")), "{said:?}");
+}
+
+/// A box reaching past the tiles' latitudes is cut, and the notice says so; the address's query key
+/// stays out of the answer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_box_past_the_tiles_is_cut_and_said_and_a_key_is_kept_out() {
+    if isolate_process_test("tests::elevation_tiles::a_box_past_the_tiles_is_cut_and_said_and_a_key_is_kept_out") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| done(Ok(tile_png(100.0))));
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let out = s
+        .run(
+            "raster.elevationFromTiles",
+            &json!({"bbox": [10.0, 84.9, 10.5, 89.0], "zoom": 3, "crs": 3857, "cellSize": 20000, "tiles": "https://example.org/{z}/{x}/{y}.png?key=SECRETKEY", "name": "polar"}),
+        );
+    let shown = format!("{out:?}");
+    assert!(!shown.contains("SECRETKEY"), "{shown}");
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("so it was cut there")), "{notices:?}");
+}
+
+const WKT_WITH_A_GRID: &str = r#"BOUNDCRS[SOURCECRS[PROJCRS["unknown",BASEGEOGCRS["unknown",DATUM["North American Datum 1927",ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]],ID["EPSG",6267]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8901]]],CONVERSION["UTM zone 17N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",-81,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]],ID["EPSG",16017]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1,ID["EPSG",9001]]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1,ID["EPSG",9001]]]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],CS[ellipsoidal,2],AXIS["latitude",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["longitude",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["unknown to WGS84",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#;

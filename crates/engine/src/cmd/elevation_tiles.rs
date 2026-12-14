@@ -104,6 +104,8 @@ mod desktop {
         name: String,
         /// What to say of a typed `crs` that is read with a caveat.
         warning: Option<Note>,
+        /// The box asked for reached past the tiles' latitudes or longitudes and was cut.
+        cut: bool,
     }
 
     pub(super) fn work(s: &Session, p: &Value) -> Result<Work, String> {
@@ -112,6 +114,13 @@ mod desktop {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let (mosaic, mut notes) = read_tiles(&plan)?;
             notes.extend(plan.warning.clone());
+            if plan.cut {
+                notes.push(Note::plain(format!(
+                    "{}: the box reached past what elevation tiles cover (longitudes ±180°, latitudes within ±{}°), so it was cut there",
+                    plan.name,
+                    round_to(MAX_LAT, 2)
+                )));
+            }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = warp::project(&mosaic, &plan.grid, warp::Method::Sample(warp::Resampling::Bilinear), plan.name.clone())?;
             let cell = ground_cell(plan.zoom, tile_size_of(&mosaic, &plan), centre_lat(plan.bbox));
@@ -122,8 +131,11 @@ mod desktop {
                 plan.zoom,
                 round_to(cell, 3)
             )));
+            // A key in the address's query stays out of the answer.
+            let mut shown = plan.tiles.clone();
+            rustgis_data::address::redact_query(&mut shown);
             let info = json!({
-                "bbox": plan.bbox, "zoom": plan.zoom, "tiles": plan.tiles, "encoding": plan.encoding.code(),
+                "bbox": plan.bbox, "zoom": plan.zoom, "tiles": shown, "encoding": plan.encoding.code(),
                 "crs": plan.grid.crs.label(), "cellSize": [plan.grid.cell_x, plan.grid.cell_y],
             });
             made_noted(raster, notes, info, |_| {})
@@ -143,8 +155,9 @@ mod desktop {
         if !(west.is_finite() && south.is_finite() && east.is_finite() && north.is_finite()) || west >= east || south >= north {
             return Err("bbox is [west, south, east, north] in degrees, with west below east and south below north".into());
         }
-        // Web Mercator has no tiles past its latitude; a box to the pole is cut there, and said below.
+        // Web Mercator has no tiles past its latitude; a box to the pole is cut there, and said in the notices.
         let bbox = [west.max(-180.0), south.max(-MAX_LAT), east.min(180.0), north.min(MAX_LAT)];
+        let cut = bbox != [west, south, east, north];
         if bbox[1] >= bbox[3] || bbox[0] >= bbox[2] {
             return Err("bbox lies outside the area elevation tiles cover (longitudes ±180°, latitudes within ±85.05°)".into());
         }
@@ -237,7 +250,7 @@ mod desktop {
             None => "Elevation".to_string(),
             Some(v) => super::super::within("name", "the output's name", v.as_str().ok_or("name is text")?.trim(), 200)?,
         };
-        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, grid, name, warning })
+        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, grid, name, warning, cut })
     }
 
     /// The default source's address and finest zoom: the source catalogue's Elevation group.
