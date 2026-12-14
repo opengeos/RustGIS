@@ -2128,6 +2128,9 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
     if block_box.changed() {
         let from_view = if block && tiles { view_box(app) } else { None };
         run(app, from_view.map_or(json!({"block": block}), |e| json!({"block": {"extent": e}})));
+        // The rows below are drawn from the terrain as it was: a number typed there and set as the
+        // click takes the focus would make a new block, or be refused, after this one.
+        return;
     }
     let Some(b) = t.block else { return };
     // A block cut to polygons takes their box: the engine refuses an extent beside it.
@@ -7103,6 +7106,29 @@ mod tests {
         h.key_press(egui::Key::ArrowUp);
         h.run();
         assert_eq!(now(&h), 20.0);
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 0);
+    }
+
+    /// A depth typed but not entered, then Block Diagram turned off: the block stays off (the typed
+    /// number, set as the field loses the focus, must not make a new block from the old snapshot).
+    #[test]
+    fn turning_the_block_off_drops_a_depth_typed_but_not_entered() {
+        let mut app = RustGisApp::with_sample();
+        app.session.view_size = (800.0, 600.0);
+        let block = json!({"extent": [-8412303, 692092, -8403954, 697691], "depth": 100});
+        app.run("map.terrain", json!({"tiles": "https://example.com/{z}/{x}/{y}.png", "block": block})).unwrap();
+        let mut h = tab_harness(app, view_tab);
+        h.get_by_label("Terrain options").click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Depth").focus();
+        h.run();
+        h.event(egui::Event::Text("400".into()));
+        h.run();
+        let mark = h.state().session.notice_mark();
+        h.get_by_label("Block Diagram").click();
+        h.run();
+        h.run();
+        assert!(h.state().session.map().view.terrain.as_ref().unwrap().block.is_none(), "the block stays off");
         assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 0);
     }
 
