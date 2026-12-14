@@ -4055,11 +4055,12 @@ fn spatial_join(s: &mut Session, p: &Value) -> CmdResult {
     run_tool(s, "spatialJoin", p)
 }
 
-/// Calculates raster summary statistics for polygon zones.
+/// Builds a terrain model and a surface model on the same projected grid.
 fn lidar_grid(s: &mut Session, p: &Value) -> CmdResult {
     run_tool(s, "lidarGrid", p)
 }
 
+/// Calculates raster summary statistics for polygon zones.
 fn zonal_stats(s: &mut Session, p: &Value) -> CmdResult {
     run_tool(s, "zonalStats", p)
 }
