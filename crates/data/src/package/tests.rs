@@ -377,6 +377,18 @@ fn a_description_split_by_a_comment_or_cdata_reads_whole() {
 }
 
 #[test]
+fn a_description_nested_past_the_xml_limit_is_refused() {
+    let depth = crate::xml::MAX_DEPTH * 40;
+    let xml = format!(
+        "<pkinfo><name>x</name><type>Project Package</type><version>1</version>{}{}</pkinfo>",
+        "<a>".repeat(depth),
+        "</a>".repeat(depth)
+    );
+    let e = read_pkinfo("Sample.ppkx", xml.as_bytes()).unwrap_err().to_string();
+    assert!(e.contains("isn't XML") && e.contains(crate::xml::TOO_DEEP), "{e}");
+}
+
+#[test]
 fn a_package_named_at_length_reuses_its_folder() {
     let dir = tempfile::tempdir().unwrap();
     let long = "N".repeat(70_000);

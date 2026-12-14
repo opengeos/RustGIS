@@ -20,8 +20,10 @@
 //! only once complete: every file checked on disk at its size and synced, with its marker. A
 //! failed or cancelled unpack (Cancel is looked at between pieces of 64 KiB, with the bytes counted
 //! for the progress) removes that folder, so nothing is left that a later unpack would take for a
-//! finished one. One ended by a crash or a power loss can leave that folder; a later unpack
-//! removes it once no unpack holds its lock.
+//! finished one. One ended by a crash or a power loss can leave that folder; a later unpack of a
+//! package of that name on the same computer removes it once no unpack holds its lock. One the
+//! crash left after its marker was written (in the moment before the rename) is kept, for the user
+//! to remove: it isn't reused, and it isn't removed, as it can't be told from a finished folder.
 //!
 //! Native only: the browser has no folder to unpack to (it can follow later, reading the archive's
 //! entries in memory). The 7z reading is `sevenz-rust2` (Apache-2.0), decoding only.
@@ -960,7 +962,9 @@ impl Drop for Staging {
 pub fn read_pkinfo(shown: &str, bytes: &[u8]) -> Result<PackageInfo> {
     let unreadable = |why: &str| DataError::Format(format!("{shown}: its package description ({PKINFO}) {why}"));
     let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).map_err(|_| unreadable("isn't UTF-8 text"))?;
-    let doc = roxmltree::Document::parse(text).map_err(|e| unreadable(&format!("isn't XML: {e}")))?;
+    // Through `xml::parse`, as every reader of XML: the description is the archive's, so a nesting
+    // or namespace bomb is refused before it is parsed.
+    let doc = crate::xml::parse(text, roxmltree::ParsingOptions::default()).map_err(|e| unreadable(&format!("isn't XML: {e}")))?;
     let root = doc.root_element();
     if !root.tag_name().name().eq_ignore_ascii_case("pkinfo") {
         return Err(unreadable("isn't a package description"));
