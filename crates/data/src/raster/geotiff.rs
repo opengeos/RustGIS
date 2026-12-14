@@ -4174,6 +4174,34 @@ mod tests {
         assert_eq!(Asked::kept(&scan), Some(Asked::Scan));
     }
 
+    /// A scan of a picture of real size opens without coordinates, untagged or with a georeference
+    /// but no system: it leaves before any system is looked for, so its stand-in grid's size isn't
+    /// taken for degrees that don't fit. An untagged one opens so without being asked (#4500).
+    #[test]
+    fn a_scan_of_a_real_sized_picture_opens() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        let picture = |placed: bool| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut enc = TiffEncoder::new(&mut out).unwrap_or_else(|e| panic!("{e}"));
+            let mut img = enc.new_image::<colortype::Gray8>(200, 100).unwrap_or_else(|e| panic!("{e}"));
+            if placed {
+                img.encoder().write_tag(Tag::ModelPixelScaleTag, &[0.64, 0.64, 0.0][..]).unwrap_or_else(|e| panic!("{e}"));
+                img.encoder()
+                    .write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 23_500.0, 269_500.0, 0.0][..])
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            img.write_data(&vec![7u8; 200 * 100]).unwrap_or_else(|e| panic!("{e}"));
+            out.into_inner()
+        };
+        for placed in [false, true] {
+            let r = read_4500(&picture(placed), Some(Asked::Scan)).unwrap();
+            assert_eq!((r.width, r.height, r.georeferenced), (200, 100, false), "placed: {placed}");
+        }
+        let untagged = read_4500(&picture(false), None).unwrap();
+        assert_eq!((untagged.width, untagged.height, untagged.georeferenced), (200, 100, false));
+        assert!(read_4500(&picture(true), None).unwrap_err().to_string().starts_with("it has a georeference but no coordinate system"));
+    }
+
     /// A scan of a file whose usable system comes with a grid that places nothing (a zero pixel
     /// scale) opens on a scan's stand-in grid, its pixels as stored (#4500).
     #[test]
