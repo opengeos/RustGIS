@@ -221,8 +221,6 @@ fn complete_gp_file(result: Result<Value, String>, id: u64, completed: &Result<V
 /// in the window's `Ui` and draws the map with [`RustGisApp::map_view`] in what is left.
 pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
 
-/// Whether opening file `name` replaces the open project (a project, a package or a template),
-/// so a batch opens it before the data that came with it.
 /// Whether a project is being read to open on its own thread (the desktop's read queue).
 fn reading_a_project(app: &RustGisApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -236,6 +234,8 @@ fn reading_a_project(app: &RustGisApp) -> bool {
     }
 }
 
+/// Whether opening file `name` replaces the open project (a project, a package or a template),
+/// so a batch opens it before the data that came with it.
 fn replaces_project(name: &str) -> bool {
     rustgis_engine::project::open_command(name) == "project.open" || name.to_ascii_lowercase().ends_with(".rgistemplate")
 }

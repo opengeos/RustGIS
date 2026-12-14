@@ -461,6 +461,7 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
 
 fn not_run_asked(app: &mut RustGisApp, asked: &Asked, why: String) {
     // A project's read that started set aside the open project's database logins: they come back.
+    // `start` takes `ahead` as the read starts, so none left means it started.
     if asked.command == "project.open" && asked.ahead.is_none() {
         rustgis_engine::cmd::project::open_not_landed(&mut app.session);
     }
@@ -2644,6 +2645,22 @@ mod tests {
         landed(&mut app, 60);
         assert!(app.session.map().layer_by_name("Towns of the world").is_some(), "the changed project stays");
         assert_eq!(said(&app), 2, "{:?}", app.session.notices);
+    }
+
+    /// An open whose thread the system refuses isn't read on the window: it says so, and the open
+    /// project stays.
+    #[test]
+    fn an_open_without_its_thread_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = saved_project(dir.path(), "Towns");
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.reads.fail_spawn = true;
+        let opened = app.session.opened;
+        let error = app.run("project.open", params).unwrap_err();
+        assert!(error.contains("background worker could not start"), "{error}");
+        assert_eq!(app.session.opened, opened);
+        assert!(app.session.map().layer_by_name("Cities").is_some());
     }
 
     /// A second project asked for while the first is read opens instead of it, and the first says

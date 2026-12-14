@@ -14,7 +14,7 @@ pub fn commands() -> Vec<C> {
         // that manage `dirty` and the history themselves.
         C::new("project.new", "New Project", "Project", new).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces)).key("Mod+N").view().params(r#"{"name"?: string}"#),
         C::new("project.sample", "World Atlas Sample", "Project", sample).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces)).view(),
-        C::new("project.open", "Open Project", "Project", open).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files)).key("Mod+O").view().read_ahead("Open Project", false, open_ahead).params(r#"{"path": string}"#),
+        C::new("project.open", "Open Project", "Project", open).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files)).key("Mod+O").view().read_ahead("Open Project", true, open_ahead).params(r#"{"path": string}"#),
         C::new("project.openText", "Open Project (from text)", "Project", open_text).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Project) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Network)).view().params(r#"{"text": project JSON, "fileName"?: string, "package"?: "true for package contents: never restore saved layer secrets"}"#),
         C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().params(r#"{"path"?: string}"#),
         C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().params(r#"{"path": string}"#),
@@ -973,17 +973,19 @@ fn open_key(path: &std::path::Path) -> String {
 }
 
 /// `project.open`'s read, made on a thread of its own in the desktop app: the file read and
-/// parsed, as [`open`] would read it here. A path [`open`] refuses reads nothing ahead, so the
-/// command says why as it runs.
+/// parsed, as [`open`] would read it here. A path [`open`] refuses, or no regular file it can
+/// read, is refused here, before the desktop's queue cancels an open under way for it.
 fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     // Refused here, before the queue cancels an open under way for it: a path it would refuse
     // as it lands, or no file it can read.
     let path = super::ps(p, "path").map(PathBuf::from).ok_or("path is required")?;
     let place = OpenPlace::of(&path)?;
-    let meta = std::fs::File::open(&path).and_then(|file| file.metadata()).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
+    // A regular file first: opening a named pipe would wait for a writer on the window's thread.
+    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    if !std::fs::metadata(&path).map_err(error)?.is_file() {
         return Err(format!("{}: not a file", path.display()));
     }
+    std::fs::File::open(&path).map_err(error)?;
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
     Ok(Some(super::reads::ahead("Open Project", key, move || {
