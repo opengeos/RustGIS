@@ -136,22 +136,32 @@ def check(threads):
 
 
 # An outcome is an explicit human decision, independent of a review bot's wording.
-OUTCOME = re.compile(r"^Review outcome: (fixed|rejected|tracked) (.+)$", re.M)
+OUTCOME = re.compile(r"^Review outcome: (fixed|rejected|tracked)(?:[ \t]+(.*))?$", re.M)
 DEFERRED = re.compile(r"\b(out of scope|follow[- ]up|separate issue)\b", re.I)
 
 
 def outcome_text(body):
     """Ignores quoted/template examples; outcomes are unquoted lines outside fenced code."""
-    lines, fence = [], None
+    lines, fence, quoted = [], None, False
     for line in body.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith(("```", "~~~")):
-            marker = stripped[:3]
-            if fence is None:
-                fence = marker
-            elif fence == marker:
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence is not None:
+            if (marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence)
+                    and not marker[2].strip()):
                 fence = None
-        elif fence is None and not stripped.startswith(">"):
+            continue
+        stripped = line.lstrip()
+        if not stripped:
+            quoted = False
+        if stripped.startswith(">"):
+            quoted = True
+        if marker and not stripped.startswith(">"):
+            quoted = False
+        if quoted:
+            continue  # Includes a lazy continuation of a quoted paragraph.
+        if marker:
+            fence = marker[1]
+        else:
             lines.append(line)
     return "\n".join(lines)
 
@@ -167,15 +177,16 @@ def dispositions(threads, repo, verify_issues):
         opening, replies = comments[0], comments[1:]
         if category(opening) == "security":
             continue  # Public tracking is inappropriate for private vulnerability reports.
-        human = [r for r in replies if (r.get("author") or {}).get("__typename") == "User"
+        human = [r for r in replies if (r.get("author") or {}).get("__typename") in {"User", "EnterpriseUserAccount"}
                  and (r.get("authorAssociation") in MAINTAINERS
-                      or (r.get("author") or {}).get("login") == thread.get("pr_author"))]
+                      or (thread.get("pr_author") and (r.get("author") or {}).get("login") == thread["pr_author"]))]
         # Unknown reviewers still participate through a human's explicit deferral or outcome.
         outcomes = [(r, m) for r in human for m in OUTCOME.finditer(outcome_text(r.get("body") or ""))]
         deferred = any(DEFERRED.search(outcome_text(r.get("body") or "")) for r in human)
-        if not outcomes and category(opening) in MAY_WAIT and any(DEFER in (r.get("body") or "") for r in human):
+        edited = is_reviewer(opening) and edited_by_someone_else(opening)
+        if not outcomes and not edited and category(opening) in MAY_WAIT and any(DEFER in (r.get("body") or "") for r in human):
             continue  # The existing quality-pass disposition is sufficient for a quality point.
-        if not outcomes and category(opening) not in MUST_FIX and not deferred:
+        if not outcomes and category(opening) not in MUST_FIX and not edited and not deferred:
             continue
         where = opening.get("url") or f"{thread.get('path')}:{thread.get('line')}"
         if not outcomes:
@@ -183,6 +194,7 @@ def dispositions(threads, repo, verify_issues):
             continue
         _, outcome = outcomes[-1]
         kind, detail = outcome.groups()
+        detail = detail or ""
         if kind == "tracked":
             match = issue_url.fullmatch(detail.strip())
             if match is None or len(match[1]) > 10 or int(match[1]) > 2_147_483_647:
@@ -221,10 +233,17 @@ def graphql(query, allow_missing=False, **variables):
     for key, value in variables.items():
         args += ["-F" if isinstance(value, int) else "-f", f"{key}={value}"]
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
-    response = json.loads(result.stdout)
+    try:
+        response = json.loads(result.stdout)
+    except ValueError:
+        if result.returncode:
+            print(result.stderr, file=sys.stderr, end="")
+            raise subprocess.CalledProcessError(result.returncode, args) from None
+        raise
     errors = response.get("errors") or []
     missing_only = errors and all(error.get("type") == "NOT_FOUND" for error in errors)
     if result.returncode and not (allow_missing and response.get("data") and missing_only):
+        print(result.stderr, file=sys.stderr, end="")
         raise subprocess.CalledProcessError(result.returncode, args)
     return response["data"]
 
