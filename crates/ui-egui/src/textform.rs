@@ -99,7 +99,7 @@ pub fn stat_layers(ui: &mut Ui, layers: &[StatLayer], pick: &mut impl FnMut(Stri
             };
             add(ui, tl_raw!("Count"), format!("{{count:{}}}", layer.name));
             for field in &layer.fields {
-                crate::widgets::submenu(ui, field, |ui| {
+                crate::widgets::submenu(ui, &crate::i18n::shaped(field), |ui| {
                     for (code, what) in
                         [("sum", tl_raw!("Sum")), ("mean", tl_raw!("Mean")), ("min", tl_raw!("Least")), ("max", tl_raw!("Greatest"))]
                     {
