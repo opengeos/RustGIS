@@ -46862,3 +46862,26 @@ fn ordinary_error_codes_reach_command_results() {
     let missing_raster = session.run("raster.reliefPreset", &serde_json::json!({"layer": 9999, "preset": "alpine"})).unwrap_err();
     assert_eq!(ErrorCode::from_message(&missing_raster), Some(ErrorCode::LayerNotFound));
 }
+
+#[test]
+fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
+    use rustgis_data::error::ErrorCode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::new(Project::default());
+    for (command, file) in [("layer.addData", "missing.geojson"), ("info.fileLayers", "missing.gpx"), ("info.fileColumns", "missing.csv")] {
+        let path = dir.path().join(file);
+        session.diagnostics.clear();
+        let error = session.run(command, &json!({"path": path})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{command}: {error}");
+        assert!(error.contains(file), "{error}");
+        assert!(session.map().layers.is_empty());
+        let records = session.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(record.severity, rustgis_data::diagnostics::Severity::Error);
+        assert_eq!(ErrorCode::from_message(&record.message), Some(ErrorCode::FileNotFound));
+        assert!(record.message.contains(file));
+    }
+    let directory = session.run("info.fileColumns", &json!({"path": dir.path()})).unwrap_err();
+    assert!(directory.contains("not a regular file"), "{directory}");
+    assert_eq!(ErrorCode::from_message(&directory), None);
+}
