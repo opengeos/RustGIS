@@ -1668,6 +1668,33 @@ fn annotations_carry_over_as_graphics() {
     }
 }
 
+/// An annotation's line symbol of an arrow line is drawn as the arrow's body, in one colour.
+#[test]
+fn an_annotations_arrow_line_is_drawn_as_its_body() {
+    // The styled annotations' first line, its simple line swapped for an arrow line with no outline.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    let text = std::fs::read_to_string(root.join("annotations-styled.qgs")).unwrap();
+    let start = text.find(r#"<layer class="SimpleLine" enabled="1" id="{29d5d8ec"#).unwrap();
+    let end = start + text[start..].find("</layer>").unwrap() + "</layer>".len();
+    let arrow = format!(
+        r#"<layer class="ArrowLine" enabled="1" pass="0"><Option type="Map"><Option name="arrow_width" value="2"/><Option name="arrow_start_width" value="1"/></Option>{}</layer>"#,
+        arrow_fill("1", "200,100,0,255", "0,0,0,255", "0.3", "no")
+    );
+    let text = format!("{}{arrow}{}", &text[..start], &text[end..]);
+    let mut report = Report::default();
+    let project = read_project(&text, "/p/qgs", &mut report).unwrap();
+    let layer = project.layers.iter().find(|l| l.kind == "annotation").unwrap();
+    let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
+    assert_eq!(line.graphic.kind, "line");
+    // Its widest body (2 mm), not its outline's width, which it hasn't.
+    assert!((line.graphic.width.unwrap() - 2.0 * 96.0 / 25.4).abs() < 1e-3, "{line:?}");
+    assert!(
+        report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("dashes, offsets, arrows, patterns")),
+        "{:?}",
+        report.notes
+    );
+}
+
 /// A point text without an alignment (a file from before QGIS wrote one) is left aligned, as
 /// QGIS reads it; a picture naming no file and a huge font are noted.
 #[test]

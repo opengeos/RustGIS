@@ -903,7 +903,9 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     let symbol = match top {
         Some(s) => {
             let c = s.color.unwrap_or(Rgba::new(0, 0, 0, 0));
-            Symbol { fill: c, stroke: c, stroke_width: s.width.unwrap_or(1.0), size: 0.0, marker: Marker::Circle }
+            // An arrow's line is its body, filled in its colour (its stroke's width is its outline's).
+            let width = s.arrow.map_or_else(|| s.width.unwrap_or(1.0), |a| a.start_width.max(a.end_width));
+            Symbol { fill: c, stroke: c, stroke_width: width, size: 0.0, marker: Marker::Circle }
         }
         None => hidden(),
     };
