@@ -1109,10 +1109,14 @@ fn animate(app: &mut RustGisApp, ui: &mut Ui) {
     let c = Coord::new(a.center.x + (b.center.x - a.center.x) * s, a.center.y + (b.center.y - a.center.y) * s);
     let sc = rustgis_engine::map::camera::scale_between(a.scale, b.scale, s);
     let m = app.session.map_mut();
+    // A keyframe saved without a bearing or pitch keeps the camera's (#4497).
+    let (bearing, pitch) = rustgis_engine::map::view::Keyframe::turn_between(a, b, s, (m.camera.bearing, m.camera.pitch));
     if let Some(mc) = m.to_map(c) {
         m.camera.center = mc;
     }
     m.set_scale(sc);
+    m.camera.set_bearing(bearing);
+    m.camera.set_pitch(pitch);
     app.ws.playing = if t >= 1.0 { Some((0.0, k + 1)) } else { Some((t, k)) };
     ui.ctx().request_repaint();
 }
