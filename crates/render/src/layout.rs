@@ -799,9 +799,13 @@ fn draw_page(
             LEGEND_SYNCS.with(|n| n.set(n.get() + 1));
             let mut failed_source = None;
             if classes {
+                // Only what lies on the ground the frame shows (#4495): its box at its centre,
+                // scale, size and rotation, so each page of a series lists its own classes.
+                let ground = rustgis_map::ground::Ground::from_lonlat(&frame_outline_lonlat(map, &cam, fw, fh));
                 // Every layer, those a legend leaves out too: the frame draws them, and the legends
                 // of a frame share this read, each leaving out its own as it lists its rows.
-                let Some(entries) = complete_shown_legends(map, scale, *show_no_data, &[], &mut failed_source, env) else {
+                let read = (env, ground.as_ref());
+                let Some(entries) = complete_shown_legends(map, scale, *show_no_data, &[], &mut failed_source, read) else {
                     *source_error = failed_source_error(map, failed_source);
                     return None;
                 };
@@ -1171,6 +1175,7 @@ fn draw_page(
                         counts: show_counts.shown().then(|| Counts {
                             env,
                             streamed: counted.iter().find(|(id, _)| *id == e.id).map_or(&[][..], |(_, c)| c.as_slice()),
+                            framed: true,
                         }),
                         scale,
                         size,

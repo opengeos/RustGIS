@@ -12,6 +12,7 @@ mod legend_breaks;
 mod legend_effects;
 mod legend_flush;
 mod legend_font;
+mod legend_frame;
 mod legend_halo;
 mod legend_hidden;
 mod legend_levels;
@@ -1043,7 +1044,7 @@ fn layout_no_data_legend_follows_the_frame() {
     .unwrap();
     let fallback = l.renderer.symbol_for(&l.dataset, 2);
     let listed = |map: &mut Map, all: bool, show: bool| {
-        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &[], &mut None, &Env::default()).unwrap());
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &[], &mut None, (&Env::default(), None)).unwrap());
         let opts = LegendOptions {
             show_no_data: show,
             hide_other: true,
@@ -3347,7 +3348,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
         (0..pm.height()).filter(|&y| (0..pm.width()).any(|x| pm.pixel(x, y).is_some_and(|p| p.red() < 200))).max().unwrap_or(0)
     };
     let depth = |map: &Map, drawn: Option<&[(u32, Vec<LegendEntry>)]>, hide_other: bool| depth_without(map, drawn, hide_other, &[]);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(drawn.len(), 1, "the empty layer draws nothing: {drawn:?}");
     let (shown, all) = (depth(&map, Some(&drawn), false), depth(&map, None, false));
     // The drawn legend is two rows (the layer's heading and "a"); every class makes it six
@@ -3421,7 +3422,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
     {
         classes.retain(|(k, _)| k != "a");
     }
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert!(depth(&map, Some(&drawn), false) > 0, "<all other values> alone is listed");
     assert_eq!(depth(&map, Some(&drawn), true), 0, "and hidden, the layer is left out");
     // So is one whose drawn features all fall in a fully transparent <all other values>,
@@ -3435,7 +3436,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
         }
     };
     set_other_alpha(&mut map, 0);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(depth(&map, Some(&drawn), false), 0, "the invisible fallback stands for nothing");
     set_other_alpha(&mut map, 255);
     // A class that bears the fallback's name is a class: hiding the fallback keeps it.
@@ -3454,7 +3455,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             rows.iter_mut().for_each(|f| f.attrs = vec![Value::Text(rustgis_map::symbology::OTHER_VALUES.into())]);
         });
     }
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert!(depth(&map, Some(&drawn), true) > 0, "the class named like the fallback is still listed");
     // A Graduated layer with no classes still shows its plain swatch, as before #207.
     if let Some(l) = map.layers.iter_mut().find(|l| l.id == pts) {
@@ -4052,7 +4053,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
     };
     let want = ["[Land cover]", "Forest", "2", "3", "4", "5"];
     assert_eq!(labels(&legend_rows(&map, None, &opts)), want);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(labels(&legend_rows(&map, Some(&drawn), &opts)), want);
     // Its swatches are the pane's colours.
     let pane: Vec<Rgba> = map.layers[0]
@@ -4082,14 +4083,14 @@ fn a_legend_lists_a_classified_rasters_classes() {
     let exclude = ["land cover".to_string()];
     assert!(legend_rows(&map, None, &LegendOptions { exclude: &exclude, ..opts }).is_empty());
     map.layers[0].visible = false;
-    assert!(shown_legends(&map, 1e6, false, &Env::default()).is_empty());
+    assert!(shown_legends(&map, 1e6, false, &Env::default(), None).is_empty());
     assert!(legend_rows(&map, None, &opts).is_empty());
     // A raster on a ramp: a colorbar keys it, the legend doesn't list it.
     let ramp = ramp_map(
         rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Harbour, invert: false },
         rustgis_map::raster::Stretch::MinMax,
     );
-    assert!(legend_rows(&ramp, None, &opts).is_empty() && shown_legends(&ramp, 1e6, false, &Env::default()).is_empty());
+    assert!(legend_rows(&ramp, None, &opts).is_empty() && shown_legends(&ramp, 1e6, false, &Env::default(), None).is_empty());
 }
 
 /// A drawn legend fills each class's swatch with its colour, under the raster's name.
@@ -10825,7 +10826,7 @@ fn a_legend_counts_the_features_of_each_row() {
     let mut own = ClassLabels::default();
     own.by_layer.insert("pts".into(), BTreeMap::from([("c0".into(), "First".into())]));
     let rows = |map: &mut Map, all: bool, counted: bool, own: &ClassLabels| -> Vec<String> {
-        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, false, &[], &mut None, &Env::default()).unwrap());
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, false, &[], &mut None, (&Env::default(), None)).unwrap());
         let opts = LegendOptions {
             show_no_data: false,
             hide_other: false,
@@ -10837,7 +10838,7 @@ fn a_legend_counts_the_features_of_each_row() {
             labels: &NO_LABELS,
             class_labels: own,
             hidden_classes: &NO_HIDDEN_CLASSES,
-            counts: counted.then_some(Counts { env: &env, streamed: &[] }),
+            counts: counted.then_some(Counts { env: &env, streamed: &[], framed: false }),
             scale: 1e6,
             size: 1.0,
             text_size: 9.0,

@@ -527,8 +527,8 @@ fn streamed_legends_keep_row_number_across_chunks() {
             "{name}: counted classes",
         );
 
-        let expected_shown = shown_legends(&loaded, 1e6, false, &Env::default());
-        let got_shown = complete_shown_legends(&mut streamed_map, 1e6, false, &[], &mut failed, &Env::default()).unwrap();
+        let expected_shown = shown_legends(&loaded, 1e6, false, &Env::default(), None);
+        let got_shown = complete_shown_legends(&mut streamed_map, 1e6, false, &[], &mut failed, (&Env::default(), None)).unwrap();
         assert_eq!(failed, None, "{name}");
         assert_eq!(
             got_shown.iter().map(|(id, es)| (*id, es.iter().map(|e| &e.label).collect::<Vec<_>>())).collect::<Vec<_>>(),

@@ -18,6 +18,7 @@ mod geometry_kinds;
 pub mod globe;
 pub mod graphics;
 pub mod graticule;
+pub mod ground;
 pub mod label_by;
 pub mod layout;
 pub mod lod;
@@ -2323,19 +2324,44 @@ impl Layer {
         self.shown_legend_with(scale, &rustgis_data::query::Env::default())
     }
 
+    /// [`Layer::drawn_rows_with`] on the `ground` a layout's map frame shows (#4495), when given:
+    /// a row drawn at 1:`scale` whose shape lies off it is left out, as is one without a shape.
+    /// Every drawn row is kept when the ground has no place in the layer's own coordinates
+    /// ([`ground::Ground::in_own`]). One walk over the drawn rows' shapes, with nothing kept.
+    pub fn drawn_rows_on(&self, scale: f64, env: &rustgis_data::query::Env, ground: Option<&ground::Ground>) -> Vec<bool> {
+        let mut rows = self.drawn_rows_with(scale, env);
+        if let Some(own) = ground.and_then(|g| g.in_own(&self.dataset)) {
+            for (r, keep) in rows.iter_mut().enumerate() {
+                *keep = *keep && self.dataset.features.geometry(r).is_some_and(|g| own.meets(g));
+            }
+        }
+        rows
+    }
+
     /// Legend classes present in the drawn rows, using the page for filtering and classing.
     pub fn shown_legend_with(&self, scale: f64, env: &rustgis_data::query::Env) -> Option<Vec<symbology::LegendEntry>> {
+        self.shown_legend_on(scale, env, None)
+    }
+
+    /// [`Layer::shown_legend_with`] of the rows on the `ground` a layout's map frame shows, when
+    /// given ([`Layer::drawn_rows_on`], #4495).
+    pub fn shown_legend_on(
+        &self,
+        scale: f64,
+        env: &rustgis_data::query::Env,
+        ground: Option<&ground::Ground>,
+    ) -> Option<Vec<symbology::LegendEntry>> {
         if !self.in_scale_range(scale) {
             return None;
         }
         // Nothing to filter: every feature is drawn, and no row list needs building.
         let query = self.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty());
         let timed = self.time.as_ref().is_some_and(|t| t.window.is_some());
-        if !query && !timed && self.display_filters.is_empty() {
+        if !query && !timed && self.display_filters.is_empty() && ground.is_none() {
             return (!self.dataset.features.is_empty())
                 .then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &[], env.at_scale(Some(scale)))));
         }
-        let rows = self.drawn_rows_with(scale, env);
+        let rows = self.drawn_rows_on(scale, env, ground);
         rows.contains(&true).then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &rows, env.at_scale(Some(scale)))))
     }
 
@@ -2358,7 +2384,19 @@ impl Layer {
     /// Adds the features this layer holds and draws at 1:`scale` to a legend's `count`: a layer's
     /// own, or each chunk of a source read whole (#3238).
     pub fn count_for_legend(&self, scale: f64, env: &rustgis_data::query::Env, count: &mut LegendCount) {
-        let rows = self.drawn_rows_with(scale, env);
+        self.count_for_legend_on(scale, env, None, count);
+    }
+
+    /// [`Layer::count_for_legend`] of the rows on the `ground` a layout's map frame shows, when
+    /// given ([`Layer::drawn_rows_on`], #4495).
+    pub fn count_for_legend_on(
+        &self,
+        scale: f64,
+        env: &rustgis_data::query::Env,
+        ground: Option<&ground::Ground>,
+        count: &mut LegendCount,
+    ) {
+        let rows = self.drawn_rows_on(scale, env, ground);
         count.total += rows.iter().filter(|r| **r).count() as u64;
         // Bounded over every feature counted, however many chunks they come in.
         count.features = count.features.saturating_add(self.dataset.features.len());
