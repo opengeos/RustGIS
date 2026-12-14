@@ -922,11 +922,16 @@ mod tests {
         };
         let upright = GlyphHatch { angle: std::f32::consts::FRAC_PI_2, spacing: 0.5, width: 0.1, slant: 0.0 };
         let (plain, hatched) = (cost(None), cost(Some(upright)));
-        // Some sixty lines across a 60-pixel H, half a pixel apart: as many as the label font's H
-        // is wide: the system's interface face, which differs by platform.
-        let lines = run(None).outline().and_then(|p| GlyphRun::hatch_count(&p, upright)).unwrap();
+        // Lines across the H, half a pixel apart: about its width over the spacing. The label font
+        // is the system's interface face, whose H differs by platform, so only a floor is asserted.
+        let count = |h: GlyphHatch| run(None).outline().and_then(|p| GlyphRun::hatch_count(&p, h)).unwrap();
+        let lines = count(upright);
         assert!(lines > 50, "{lines}");
         assert!(hatched >= plain + lines * HATCH_LINE_COST, "{plain} {hatched} {lines}");
+        // Each line is charged: twice the spacing costs exactly the lines it leaves out (the
+        // outlines' charge is the same for both).
+        let wide = GlyphHatch { spacing: 1.0, ..upright };
+        assert_eq!(hatched - cost(Some(wide)), (lines - count(wide)) * HATCH_LINE_COST);
         // Past the cap it is filled, and charged as filled letters are.
         assert!(cost(Some(GlyphHatch { spacing: 1e-4, ..upright })) < hatched);
         crate::approximations::take();
