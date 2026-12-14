@@ -4320,6 +4320,14 @@ fn shaded_relief_keeps_its_z_factor_adjusted_to_the_scale() {
     assert!(saved(&mut s).contains("shaded-relief-z-scaling"), "required by name once set");
     s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
     assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT), "left out, kept");
+    // Undone like any symbology change: back to the one before, then to none.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 1.0})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT), "the power undone");
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(adjust(&s), None, "the adjustment undone");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted"})).unwrap();
     s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 0.8, "zPixelFactor": 0.05})).unwrap();
     assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.05 }), "kept adjusted, new numbers");
     for bad in [

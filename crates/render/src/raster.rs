@@ -1124,7 +1124,7 @@ struct SampleClip {
 /// the raster's centre on screen, never less than one of its cells: no detail finer than a cell is
 /// drawn (#4000). The raster cells that a logical pixel spans there along each way, in the ground
 /// size of a cell of that way.
-/// `None` where the centre has no place in the raster.
+/// `None` where the centre, or a step from it, has no place in the raster, or the size isn't a number.
 fn pixel_ground_m(
     r: &Raster,
     view: &View,
@@ -1221,7 +1221,12 @@ fn draw_region(
         RasterRenderer::ShadedRelief { azimuth, altitude, z_factor, z_adjust, .. } => {
             let z = match z_adjust {
                 Some(adjust) => {
-                    let pixel_m = pixel_ground_m(r, view, place, direct.as_ref(), k, centre, ppp);
+                    // The centre of the raster on screen; where that has no place in it (on a globe it
+                    // can fall off the disc), the first of four other points in it that has.
+                    let (w, h) = (bx - ax, by - ay);
+                    let pixel_m = [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().find_map(|(u, v)| {
+                        pixel_ground_m(r, view, place, direct.as_ref(), k, ((ax + w * u) * ppp, (ay + h * v) * ppp), ppp)
+                    });
                     adjust.z_factor(z_factor, pixel_m.unwrap_or(0.0))
                 }
                 None => z_factor,
