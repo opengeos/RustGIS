@@ -2122,7 +2122,7 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
     let can_cut = block || !tiles || view_box(app).is_some();
     let block_box = ui
         .add_enabled(can_cut, egui::Checkbox::new(&mut block, tl!("Block Diagram")))
-        .on_disabled_hover_text(tl!("Over elevation tiles, a block needs a Web Mercator map"));
+        .on_disabled_hover_text(tl!("Over elevation tiles, a block needs a Web Mercator map and a view of at least 10 m inside the world"));
     if block_box.changed() {
         let from_view = if block && tiles { view_box(app) } else { None };
         run(app, from_view.map_or(json!({"block": block}), |e| json!({"block": {"extent": e}})));
@@ -2145,7 +2145,9 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
         let here = egui::RadioButton::new(b.extent.is_some(), tl!("Current map view"));
         if ui
             .add_enabled(view.is_some() && !polygons, here)
-            .on_disabled_hover_text(tl!("Only on a Web Mercator map, and not for a block cut to polygons"))
+            .on_disabled_hover_text(tl!(
+                "Needs a Web Mercator map and a view of at least 10 m inside the world; not for a block cut to polygons"
+            ))
             .clicked()
             && let Some(e) = view
         {
