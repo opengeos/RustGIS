@@ -1247,8 +1247,8 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         None => l.line_strokes.clone(),
     };
     let (mut strokes, mut new) = (Vec::with_capacity(list.len()), Vec::new());
-    // Strokes drawn as markers or an arrow given a cap, join or dash other than they had, which
-    // they keep but don't draw with.
+    // Strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
+    // (given, or the default for one left out), which they keep but don't draw with.
     let mut undrawn_line_keys = 0;
     // Each stroke's markers, read once every stroke's other fields are: a call refused for any of
     // them checks no new image, so it spends none of the run's image budget.
@@ -1342,7 +1342,7 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
             line_markers(m, None).map_err(|e| format!("stroke {}: markers: {e}", i + 1))?;
         }
     }
-    for (i, (st, m)) in strokes.iter_mut().zip(marks).enumerate() {
+    for (i, (st, m)) in strokes.iter_mut().zip(marks.iter().copied()).enumerate() {
         if let Some(m) = m {
             st.markers = Some(line_markers(m, Some(&mut new)).map_err(|e| format!("stroke {}: markers: {e}", i + 1))?);
         }
@@ -1354,6 +1354,11 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         _ => None,
     });
     keep_pictures(slots, new)?;
+    for (st, m) in strokes.iter_mut().zip(marks) {
+        if let (Some(LineMarkers { mark: LineMark::Marker(marker), .. }), Some(m)) = (st.markers.as_mut(), m) {
+            keep_font(marker, m);
+        }
+    }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let n = strokes.len();
     match class {
@@ -1365,7 +1370,7 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     }
     if undrawn_line_keys > 0 {
         s.notify(
-            format!("{undrawn_line_keys} stroke(s) drawn as markers or an arrow were given a cap, join or dash, which are kept but not drawn with: they apply to a line"),
+            format!("{undrawn_line_keys} stroke(s) drawn as markers or an arrow now hold a cap, join or dash other than before, which the strokes aren't drawn with: they apply to a line"),
             false,
         );
     }
@@ -1802,7 +1807,8 @@ fn fill_layers(s: &mut Session, p: &Value) -> CmdResult {
                     Some(_) if o.get("marker").is_some_and(|m| !m.is_null()) => {
                         return Err(format!("fill {n}: give a marker or a char, not both"));
                     }
-                    Some(c) => Marker::Char(Glyph::new(c, o.get("font").and_then(Value::as_str).unwrap_or_default())),
+                    // In the label font until the call's images are kept ([`keep_font`]).
+                    Some(c) => Marker::Char(Glyph::new(c, "")),
                     None => match picture(v, None).map_err(|e| format!("fill {n}: {e}"))? {
                         Some(img) => {
                             images.push((i, v));
@@ -1931,6 +1937,11 @@ fn fill_layers(s: &mut Session, p: &Value) -> CmdResult {
         _ => None,
     });
     keep_pictures(slots, new)?;
+    for (f, v) in fills.iter_mut().zip(list) {
+        if let FillPattern::Dots { marker, .. } = &mut f.pattern {
+            keep_font(marker, v);
+        }
+    }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     // A fill in the symbol's colour, or the symbol's own fill ([]), asked for after No Fill: the
     // symbols' fills are shown again, or they would draw nothing (#1301). A class's fills show
@@ -2050,6 +2061,14 @@ fn keep_pictures<'a>(slots: impl Iterator<Item = &'a mut Picture>, new: Vec<&str
     Ok(())
 }
 
+/// Gives a character marker read in the label font the font `v` names, kept for the run: once
+/// the call can't be refused any more, so a refused one keeps no font name.
+fn keep_font(m: &mut Marker, v: &Value) {
+    if let Marker::Char(g) = m {
+        *g = Glyph::new(g.ch, v.get("font").and_then(Value::as_str).unwrap_or_default());
+    }
+}
+
 /// A stroke's `arrow` (`layer.lineStrokes`): lengths in points, each from 0 to
 /// [`rustgis_map::symbology::MAX_ARROW_SIZE`] (one outside is refused, so a script learns of it);
 /// what it leaves out takes QGIS's new arrow's. Also gives the keys it doesn't read, to be said.
@@ -2106,8 +2125,6 @@ fn line_arrow(v: &Value) -> Result<(rustgis_map::LineArrow, Vec<&str>), String> 
 
 /// A stroke's `markers`: what it draws along the line instead of a line, and where.
 fn line_markers<'a>(v: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<LineMarkers, String> {
-    // Only read to see it's right (`new: None`): nothing kept for the run, its font either.
-    let checking = new.is_none();
     let o = v.as_object().ok_or("an object, such as {\"mark\": \"circle\", \"interval\": 12}")?;
     let num = |k: &str| -> Result<Option<f32>, String> {
         match o.get(k) {
@@ -2151,10 +2168,8 @@ fn line_markers<'a>(v: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<Line
         (Some(_), _) if o.get("mark").and_then(Value::as_str).is_some_and(|m| !m.trim().eq_ignore_ascii_case("character")) => {
             return Err("give a shape or a char, not both".into());
         }
-        (Some(c), font) => {
-            let font = if checking { "" } else { font.and_then(Value::as_str).unwrap_or_default() };
-            LineMark::Marker(Marker::Char(Glyph::new(c, font)))
-        }
+        // In the label font until the call's images are kept ([`keep_font`]).
+        (Some(c), _) => LineMark::Marker(Marker::Char(Glyph::new(c, ""))),
         (None, _) => picture(v, new)?.map_or(mark, |img| LineMark::Marker(Marker::Picture(img))),
     };
     let bad_at = || format!("at is a placement or a list of them: {}", Placements::all_codes());

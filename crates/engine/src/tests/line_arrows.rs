@@ -118,16 +118,33 @@ fn unread_arrow_keys_and_unseen_arrows_are_said() {
     let mark = s.notice_mark();
     s.run("layer.lineStrokes", &dashed).unwrap();
     assert!(
-        said(&s, mark).iter().any(|n| n.contains("1 stroke(s) drawn as markers or an arrow were given a cap, join or dash")),
+        said(&s, mark)
+            .iter()
+            .any(|n| n.contains("1 stroke(s) drawn as markers or an arrow now hold a cap, join or dash other than before")),
         "{:?}",
         said(&s, mark)
     );
     let mark = s.notice_mark();
     s.run("layer.lineStrokes", &dashed).unwrap();
-    assert!(!said(&s, mark).iter().any(|n| n.contains("were given a cap, join or dash")), "{:?}", said(&s, mark));
+    assert!(!said(&s, mark).iter().any(|n| n.contains("now hold a cap, join or dash")), "{:?}", said(&s, mark));
 
     let mark = s.notice_mark();
     let refused = json!({"layer": line, "strokes": [{"arrow": {"tip": 1, "heads": "middle"}}]});
     assert!(s.run("layer.lineStrokes", &refused).is_err());
     assert!(!said(&s, mark).iter().any(|n| n.contains(" ignores ")), "{:?}", said(&s, mark));
+}
+
+/// A character marker's font is kept only once the call can't be refused: one refused for a
+/// later stroke keeps no font name, and one that goes through keeps its stroke's font.
+#[test]
+fn a_refused_call_keeps_no_markers_font() {
+    let mut s = Session::new(crate::sample::world_project());
+    let line = s.map().layers.iter().find(|l| l.geometry_type() == GeometryType::Polyline && !l.graphics).map(|l| l.name.clone()).unwrap();
+    let font = "Arrow Lines Test Font 9b";
+    let marker = json!({"char": "A", "font": font});
+    let refused = json!({"layer": line, "strokes": [{"markers": marker}, {"markers": {"mark": "circle", "size": "big"}}]});
+    assert!(s.run("layer.lineStrokes", &refused).is_err());
+    s.run("layer.lineStrokes", &json!({"layer": line, "strokes": [{"markers": marker}]})).unwrap();
+    let kept = s.map().layers.iter().find(|l| l.name == line).unwrap().line_strokes[0].markers.unwrap().mark;
+    assert!(matches!(kept, rustgis_map::LineMark::Marker(rustgis_map::Marker::Char(g)) if g.font.as_str() == font), "{kept:?}");
 }

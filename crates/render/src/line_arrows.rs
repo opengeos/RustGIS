@@ -143,10 +143,14 @@ impl Spine {
             Spine::Segment { .. } => 1,
             Spine::Arc { radius, .. } => {
                 let r = radius + right.abs();
-                // The angle one step may turn: its chord then strays the tolerance at its middle.
-                let step = 2.0 * (1.0 - (ARC_TOLERANCE / r).min(1.0)).acos();
+                // The angle one step may turn: its chord then strays the tolerance at its middle. On
+                // a huge circle the tolerance is too small a share of it for `1 - x` to tell, so
+                // the angle's small-angle form is taken there.
+                let x = (ARC_TOLERANCE / r).min(1.0);
+                let step = if x < 1e-8 { 2.0 * (2.0 * x).sqrt() } else { 2.0 * (1.0 - x).acos() };
                 let n = ((s1 - s0).abs() / radius / step).ceil();
-                if n.is_finite() { (n as usize).clamp(1, MAX_ARC_POINTS) } else { 1 }
+                // Past any number (no step at all), the most; of no length, one.
+                if n.is_nan() { 1 } else { (n.min(MAX_ARC_POINTS as f64) as usize).clamp(1, MAX_ARC_POINTS) }
             }
         }
     }

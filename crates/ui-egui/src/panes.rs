@@ -7102,7 +7102,7 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
     ui.end_row();
     ui.label("");
     ui.horizontal(|ui| {
-        let tip = tl!("Bend the arrow along a circle through the line's vertices; otherwise it runs straight");
+        let tip = tl!("Bend the arrow along a circle through the line's vertices; otherwise it runs straight. The preview above draws it straight, on one segment");
         ui.checkbox(&mut cur.curved, tl!("Curved")).on_hover_text(tip);
         let tip = tl!("One arrow per segment (curved, per two segments); otherwise one per part of the line, from its start to its end");
         ui.checkbox(&mut cur.per_segment, tl!("Per segment")).on_hover_text(tip);

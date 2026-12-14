@@ -300,3 +300,13 @@ fn an_outline_round_the_image_takes_no_room_and_a_heads_corner_is_reached() {
         assert!(furthest > 100.0 && furthest <= r, "{heads:?}: {furthest} > {r}");
     }
 }
+
+/// On a circle so big the tolerance is next to nothing of it, an arc still takes as many steps as
+/// it needs: the most for a long one (not one chord across it), one for a short one.
+#[test]
+fn a_huge_circles_arcs_take_the_steps_they_need() {
+    let arc = Spine::Arc { centre: (0.0, 0.0), radius: 1e16, start: 0.0, turn: 1.0, len: 1e16 };
+    assert_eq!(arc.steps(0.0, 1e16, 0.0), MAX_ARC_POINTS);
+    assert_eq!(arc.steps(0.0, 5.0, 0.0), 1);
+    assert_eq!(arc.steps(5.0, 5.0, 0.0), 1);
+}
