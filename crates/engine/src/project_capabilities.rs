@@ -3206,9 +3206,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
     for map in maps {
-        // A keyframe that turns or tilts the view (#4497), which an older reader would play and
-        // export at the camera's own bearing and pitch, and save without.
-        keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::turns_or_tilts);
+        // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
+        // and export it at the camera's own and save it without, so it would follow the camera.
+        keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.

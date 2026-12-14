@@ -493,11 +493,11 @@ pub struct Keyframe {
 }
 
 impl Keyframe {
-    /// Whether the keyframe turns or tilts the view: what a release before keyframes kept their
-    /// bearing and pitch would play and export without.
-    pub fn turns_or_tilts(&self) -> bool {
-        self.bearing.is_some_and(|b| crate::camera::normalize_bearing(b) != 0.0)
-            || self.pitch.is_some_and(|p| crate::camera::normalize_pitch(p) != 0.0)
+    /// Whether the keyframe keeps a bearing or a pitch: what a release before keyframes kept them
+    /// would play at the camera's own and save without, even north-up and untilted (0), which
+    /// this release would then read back as following the camera.
+    pub fn keeps_turn(&self) -> bool {
+        self.bearing.is_some() || self.pitch.is_some()
     }
 
     /// The bearing and pitch `e` (0 to 1, already eased) of the way from keyframe `a` to `b`,

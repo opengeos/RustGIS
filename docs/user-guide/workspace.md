@@ -892,8 +892,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   Between two keyframes the view turns the short way round (from 350° to 10° it turns 20°
   through north) and tilts as smoothly as it moves. A keyframe added before RustGIS kept bearing
   and pitch follows the view's own as it is when the animation plays or is exported. A project
-  with a keyframe that turns or tilts the view requires the `keyframe-turn` capability: an older
-  RustGIS refuses to open it rather than export it unturned.
+  with a keyframe that keeps a bearing and pitch (any added since) requires the `keyframe-turn`
+  capability: an older RustGIS refuses to open it rather than export it unturned.
 - **Time Slider** (View › Time) shows data through time, in a timeline docked under the map.
 
     <figure markdown="span">

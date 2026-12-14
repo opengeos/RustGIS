@@ -134,23 +134,54 @@ fn keyframes_without_bearing_and_pitch_follow_the_camera() {
     assert!(old[0] == still(&mut s, "old-60"));
 }
 
-/// A keyframe that turns or tilts the view requires `keyframe-turn`, so an older reader refuses
-/// the project rather than exporting it unturned and saving it without; north-up, untilted ones
-/// don't, as an older reader draws them the same.
+/// A keyframe keeping a bearing or pitch requires `keyframe-turn`, so an older reader refuses the
+/// project rather than exporting it at the camera's bearing and pitch and saving it without. So
+/// does a north-up, untilted one (0), which saved again without its fields would follow the camera
+/// from then on; only keyframes without them (saved before they were kept) require nothing.
 #[test]
-fn a_turning_keyframe_is_required() {
+fn a_keyframe_keeping_its_turn_is_required() {
     let text = include_str!("../../../../schema/fixtures/keyframe_turn.rgis");
     let mut project = Project::from_json(text).unwrap();
     assert!(project.take_read_notices(&crate::project::ALL_PARTS).is_empty());
     let keys = &project.maps[0].animation;
     assert_eq!(keys.iter().map(|k| (k.bearing, k.pitch)).collect::<Vec<_>>(), [(Some(350.0), Some(0.0)), (Some(10.0), Some(50.0))]);
-    assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!([crate::project::KEYFRAME_TURN]));
+    let requires = |p: &Project| serde_json::to_value(p).unwrap()["requires"].clone();
+    assert_eq!(requires(&project), json!([crate::project::KEYFRAME_TURN]));
     for k in &mut project.maps[0].animation {
         (k.bearing, k.pitch) = (Some(0.0), Some(0.0));
     }
-    assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!(null));
-    project.maps[0].animation[1].pitch = Some(10.0);
-    assert_eq!(serde_json::to_value(&project).unwrap()["requires"], json!([crate::project::KEYFRAME_TURN]));
+    assert_eq!(requires(&project), json!([crate::project::KEYFRAME_TURN]), "north-up and untilted is kept too");
+    for k in &mut project.maps[0].animation {
+        (k.bearing, k.pitch) = (None, None);
+    }
+    assert_eq!(requires(&project), json!(null));
+    project.maps[0].animation[1].pitch = Some(0.0);
+    assert_eq!(requires(&project), json!([crate::project::KEYFRAME_TURN]));
+    // A keyframe `animation.add` makes of a north-up, flat view requires it.
+    let mut s = world();
+    s.run("animation.add", &Value::Null).unwrap();
+    assert_eq!((s.map().camera.bearing, s.map().camera.pitch), (0.0, 0.0));
+    assert!(s.project.required_capabilities().contains(&crate::project::KEYFRAME_TURN));
+}
+
+/// A keyframe without a bearing (saved before keyframes kept one) followed by one at 60°: the
+/// turn starts from the camera's bearing as the export begins, and the export's middle frame is
+/// the view half-way from there.
+#[test]
+fn a_turn_from_an_older_keyframe_starts_at_the_camera() {
+    let mut s = world();
+    s.view_size = (640.0, 400.0);
+    s.run("map.goToXY", &json!({"lon": 10.0, "lat": 45.0, "scale": 20_000_000})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("map.setBearing", &json!({"bearing": 60})).unwrap();
+    s.run("animation.add", &json!({"seconds": 2})).unwrap();
+    (s.map_mut().animation[0].bearing, s.map_mut().animation[0].pitch) = (None, None);
+    s.run("map.setBearing", &json!({"bearing": 20})).unwrap();
+    let turn = frames(&mut s, "older", 1);
+    assert_eq!(turn.len(), 3);
+    assert!(turn[0] == still(&mut s, "older-20"), "the first frame keeps the camera's 20°");
+    s.run("map.setBearing", &json!({"bearing": 40})).unwrap();
+    assert!(turn[1] == still(&mut s, "older-40"), "half way from 20° to 60°");
 }
 
 /// `animation.add` is undone and redone with the bearing and pitch it kept.

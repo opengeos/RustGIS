@@ -64,6 +64,9 @@ pub struct WorkspaceState {
     /// The second map in a window of its own (#3930): [`crate::splitwindow`].
     pub(crate) split_window: crate::detach::Detached,
     pub playing: Option<(f64, usize)>,
+    /// The camera's bearing and pitch as the animation started playing: where a keyframe saved
+    /// without them stays, as the export keeps them (#4497).
+    pub play_held: (f64, f64),
     /// Diagnostics (refreshed every second) and infographics (when the view or data change),
     /// with what they were worked out for.
     pub diagnostics: Option<(f64, Value)>,
