@@ -839,5 +839,5 @@ repository; a privately drafted issue is not tracking. Open and closed issues bo
 follow-up already fixed stays linked. Fixed/rejected explanations are human evidence, not proof
 that CI independently validates. These advisories leave the existing release-quality deferral
 rule in force and do not block merging. Categorized security findings are excluded from these advisories; they stay in private
-reporting and need no public issue or sensitive explanation. Quality-pass deferrals continue
-to use the existing quality marker instead of a defect outcome. The check never creates issues or posts replies.
+reporting and need no public issue or sensitive explanation. Categorized quality points use the
+existing quality marker instead of a defect outcome. The check never creates issues or posts replies.

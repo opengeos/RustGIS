@@ -173,6 +173,8 @@ def dispositions(threads, repo, verify_issues):
         # Unknown reviewers still participate through a human's explicit deferral or outcome.
         outcomes = [(r, m) for r in human for m in OUTCOME.finditer(outcome_text(r.get("body") or ""))]
         deferred = any(DEFERRED.search(outcome_text(r.get("body") or "")) for r in human)
+        if not outcomes and category(opening) in MAY_WAIT and any(DEFER in (r.get("body") or "") for r in human):
+            continue  # The existing quality-pass disposition is sufficient for a quality point.
         if not outcomes and category(opening) not in MUST_FIX and not deferred:
             continue
         where = opening.get("url") or f"{thread.get('path')}:{thread.get('line')}"
@@ -183,7 +185,7 @@ def dispositions(threads, repo, verify_issues):
         kind, detail = outcome.groups()
         if kind == "tracked":
             match = issue_url.fullmatch(detail.strip())
-            if match is None:
+            if match is None or len(match[1]) > 10 or int(match[1]) > 2_147_483_647:
                 notices.append(f"{where}: tracked outcome needs an issue URL in {repo}")
             else:
                 tracked.append((where, int(match[1])))

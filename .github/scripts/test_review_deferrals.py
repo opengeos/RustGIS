@@ -156,7 +156,7 @@ class ReviewOutcomes(unittest.TestCase):
         t = thread(finding(BUG, "bug"), reply("Review outcome: tracked https://github.com/o/r/issues/42"))
         self.assertEqual(self.advisory(t, existing=[42]), [])
         self.assertEqual(len(self.advisory(t)), 1)
-        for url in ["#42", "https://github.com/other/r/issues/42", "https://github.com/o/r/pull/42", "https://github.com/o/r/issues/42evil"]:
+        for url in ["#42", "https://github.com/other/r/issues/42", "https://github.com/o/r/pull/42", "https://github.com/o/r/issues/42evil", "https://github.com/o/r/issues/2147483648", "https://github.com/o/r/issues/" + "9" * 5000]:
             self.assertEqual(len(self.advisory(thread(finding(BUG, "bug"), reply("Review outcome: tracked " + url)))), 1)
 
     def test_only_the_author_or_a_maintainer_can_supply_an_outcome(self):
@@ -193,6 +193,12 @@ class ReviewOutcomes(unittest.TestCase):
 
     def test_private_security_reporting_needs_no_public_outcome(self):
         self.assertEqual(self.advisory(thread(finding(BUG, "security"), reply("A separate issue is inappropriate"))), [])
+
+    def test_quality_pass_is_an_outcome_only_for_categorized_quality(self):
+        answer = reply("Out of scope; left for the release quality pass. <!-- quality-sweep -->")
+        self.assertEqual(self.advisory(thread(finding("An optional refactor", "quality"), answer)), [])
+        self.assertEqual(len(self.advisory(thread(finding(BUG, "bug"), answer))), 1)
+        self.assertEqual(len(self.advisory(thread(comment(CODERABBIT, BUG), answer))), 1)
 
     def test_issue_queries_are_batched(self):
         numbers = list(range(1, 52))
