@@ -3,7 +3,7 @@
 //! `labels.placement`, as the pane's own boxes are, so it holds no state but being open.
 
 use egui::RichText;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::RustGisApp;
 use crate::labelpane::{Class, obstacle_help, shown, weight_box, weight_help};
@@ -25,7 +25,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             // Sized to its rows, scrolling past most of the screen.
             let tall = ctx.content_rect().height() * 0.7;
-            egui::ScrollArea::vertical().max_height(tall).show(ui, |ui| content(app, ui));
+            // Sideways too: a long layer name mustn't push its weight off a narrow screen.
+            let wide = ctx.content_rect().width() * 0.9;
+            egui::ScrollArea::both().max_height(tall).max_width(wide).show(ui, |ui| content(app, ui));
         });
     app.ui.label_weights &= open;
 }
@@ -35,8 +37,6 @@ struct Row {
     id: u32,
     instance: u64,
     name: String,
-    /// The name, unless another layer shares it: how a command, and a recorded step, names it.
-    target: Value,
     /// (Class name for the command, none for Default; as shown; weight), in the engine's order.
     classes: Vec<(Option<String>, String, u8)>,
     obstacle: Option<u8>,
@@ -47,7 +47,6 @@ fn rows(app: &RustGisApp) -> Vec<Row> {
     layers
         .iter()
         .map(|l| {
-            let unique = layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() == 1;
             let classes = l.labels.enabled && !l.is_raster();
             let classes = classes.then(|| l.labels.in_order()).into_iter().flatten().map(|it| {
                 let name = (!std::ptr::eq(it, &l.labels.default)).then_some(it.name.as_str());
@@ -57,7 +56,6 @@ fn rows(app: &RustGisApp) -> Vec<Row> {
                 id: l.id,
                 instance: l.instance_id(),
                 name: l.name.clone(),
-                target: if unique { json!(l.name) } else { json!(l.id) },
                 classes: classes.collect(),
                 obstacle: l.takes_obstacle_weight().then_some(l.labels.obstacle_weight),
             }
@@ -83,7 +81,7 @@ fn content(app: &mut RustGisApp, ui: &mut egui::Ui) {
                     let name = ui.label(shown).id;
                     let key = egui::Id::unique(("label_weights_class", r.instance, r.id, class));
                     if let Some(w) = weight_box(ui, key, &[layer, name], *weight, weight_help()) {
-                        let mut p = json!({"layer": r.target, "weight": w});
+                        let mut p = json!({"layer": r.id, "weight": w});
                         if let (Some(class), Some(o)) = (class, p.as_object_mut()) {
                             o.insert("class".into(), json!(class));
                         }
@@ -109,7 +107,7 @@ fn content(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 let layer = ui.label(&r.name).id;
                 let key = egui::Id::unique(("label_weights_obstacle", r.instance, r.id));
                 if let Some(w) = weight_box(ui, key, &[layer], weight, obstacle_help()) {
-                    set = Some(json!({"layer": r.target, "obstacleWeight": w}));
+                    set = Some(json!({"layer": r.id, "obstacleWeight": w}));
                 }
                 ui.end_row();
             }
@@ -191,6 +189,7 @@ mod tests {
         assert_eq!(number(&h, "Cities"), Some(0.0));
         let y = |h: &egui_kittest::Harness<'_, RustGisApp>, n: &str| h.get_by_role_and_label(Role::SpinButton, n).rect().top();
         assert!(y(&h, "Cities Big") < y(&h, "Cities Default"), "Default last");
+        assert!(y(&h, "Cities Default") < y(&h, "Countries Default"), "layers in the Layers pane's order");
         let order: Vec<String> = h.state().session.map().layers.iter().map(|l| l.name.clone()).collect();
         let mut shown = order.clone();
         shown.sort_by(|a, b| y(&h, a).total_cmp(&y(&h, b)));
@@ -213,6 +212,9 @@ mod tests {
         assert_eq!(m.layer_by_name("Rivers").unwrap().labels.obstacle_weight, 8);
         assert_eq!(h.state().session.undo_depth(), steps + 2);
         assert_eq!(h.state().session.active_layer, active, "the layer in hand stays");
+        run(h.state_mut(), "edit.undo", json!({}));
+        h.run();
+        assert_eq!(number(&h, "Rivers"), Some(0.0), "undo shows in the window");
     }
 
     #[test]
@@ -224,6 +226,18 @@ mod tests {
         let steps = h.state().ws.recording.as_ref().unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].params, json!({"layer": "Cities", "class": "Big", "weight": 9}));
+    }
+
+    /// Two layers of one name: the step keeps the number, which is said, as for a relief preset.
+    #[test]
+    fn a_recorded_weight_of_a_shared_name_is_said() {
+        let mut app = app();
+        run(&mut app, "layer.rename", json!({"layer": "Rivers", "name": "Cities"}));
+        let rivers = app.session.map().layers.iter().filter(|l| l.name == "Cities").nth(1).unwrap().id;
+        app.ws.recording = Some(Vec::new());
+        app.run("labels.placement", json!({"layer": rivers, "obstacleWeight": 4})).unwrap();
+        assert_eq!(app.ws.recording.as_ref().unwrap()[0].params["layer"], json!(rivers));
+        assert!(app.session.notices.iter().any(|n| n.text.starts_with("Two layers are named Cities")));
     }
 
     #[test]

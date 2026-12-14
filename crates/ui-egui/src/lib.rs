@@ -4981,19 +4981,20 @@ impl RustGisApp {
             }
             finished = again;
             (id, &finished)
-        } else if id == "raster.reliefPreset" {
+        } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
             // A preset is named: a saved one lives in this app's preferences, and a built-in one
             // may change between versions. The step holds the settings it applied (those given
             // with it, as they are), so a replay elsewhere lights the layer the same.
             let mut again = params.clone();
-            if params.get("settings").is_none_or(Value::is_null) {
+            if id == "raster.reliefPreset" && params.get("settings").is_none_or(Value::is_null) {
                 let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
                 let settings = rustgis_engine::cmd::relief_presets::settings_of(&self.session, name);
                 if let (Some(o), Some(settings)) = (again.as_object_mut(), settings) {
                     o.insert("settings".into(), Value::Object(settings));
                 }
             }
-            // The pane names the layer by its id, which another map's layer can have: the step
+            // The pane and the Label Weights window name the layer by its id, which another map's
+            // layer can have: the step
             // names it by its name, unless another layer of the map shares that name (case aside).
             // Then a name would replay on the first of them, so the id is kept and that is said,
             // once a recording for each name (on another map the id may be another layer's).
