@@ -355,10 +355,74 @@ fn rings<'a>(polys: impl Iterator<Item = &'a Polygon<f64>>, on: &Grid) -> Vec<Ve
     subject
 }
 
+/// The area `rings` fill by the non-zero rule (outer rings one way round and holes the other, and
+/// overlapping rings as one) grown by `by` all round, or shrunk when it is negative, with round
+/// corners in sides no longer than about `arc` (#3457): its rings, outer ones counterclockwise
+/// (positive area) and holes clockwise. Rings with fewer than three corners or a coordinate that
+/// isn't finite are left out; nothing is left when the shrink takes it all.
+pub fn offset_rings(rings: &[Vec<(f64, f64)>], by: f64, arc: f64) -> Vec<Vec<(f64, f64)>> {
+    use i_overlay9::mesh::float::outline::offset::OutlineOffset;
+    use i_overlay9::mesh::float::style::{LineJoin, OutlineStyle};
+    let paths: Vec<Vec<Point>> = rings
+        .iter()
+        .filter(|r| r.len() > 2 && r.iter().all(|(x, y)| x.is_finite() && y.is_finite()))
+        .map(|r| r.iter().map(|&(x, y)| [x, y]).collect())
+        .collect();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    // The outline takes rings by their way round, so they are filled first.
+    let filled = FloatOverlay::with_subj(&paths).overlay(OverlayRule::Subject, FillRule::NonZero);
+    // An offset that isn't a number leaves them as they are: the outline would panic on it.
+    let grown = if by.is_finite() {
+        // The angle a side of a corner turns through: its length over the radius.
+        let turn = (arc / by.abs()).min(std::f64::consts::FRAC_PI_4);
+        filled.outline(&OutlineStyle::new(by).line_join(LineJoin::Round(turn)))
+    } else {
+        filled
+    };
+    grown.into_iter().flatten().map(|path| path.into_iter().map(|[x, y]| (x, y)).collect()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use geo::Area;
+
+    /// Twice the signed area of each ring.
+    fn areas(rings: &[Vec<(f64, f64)>]) -> Vec<f64> {
+        rings.iter().map(|r| double_area(&r.iter().map(|&(x, y)| [x, y]).collect::<Vec<_>>()) / 2.0).collect()
+    }
+
+    /// A square grown by 2 is 2 wider all round with round corners, shrunk by 2 is 2 narrower, and
+    /// shrunk by more than half its side is gone; a hole narrows as the square grows, and either
+    /// way round in, the rings come out the same.
+    #[test]
+    fn rings_are_offset_all_round_with_round_corners() {
+        let square = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let grown = areas(&offset_rings(std::slice::from_ref(&square), 2.0, 0.01));
+        // 14 × 14 less the four corners' squares, plus a circle of radius 2.
+        let round = 10.0 * 10.0 + 4.0 * 10.0 * 2.0 + std::f64::consts::PI * 4.0;
+        assert_eq!(grown.len(), 1);
+        assert!((grown[0] - round).abs() < 0.01, "{grown:?}");
+        let backwards: Vec<_> = square.iter().rev().copied().collect();
+        assert_eq!(offset_rings(&[backwards], 2.0, 0.01), offset_rings(std::slice::from_ref(&square), 2.0, 0.01));
+        let shrunk = areas(&offset_rings(std::slice::from_ref(&square), -2.0, 0.01));
+        assert_eq!(shrunk.len(), 1);
+        assert!((shrunk[0] - 36.0).abs() < 1e-6, "{shrunk:?}");
+        assert!(offset_rings(std::slice::from_ref(&square), -6.0, 0.01).is_empty());
+        let big = vec![(-10.0, -10.0), (20.0, -10.0), (20.0, 20.0), (-10.0, 20.0)];
+        let holed = areas(&offset_rings(&[big, backwards_of(&square)], 2.0, 0.01));
+        assert_eq!(holed.len(), 2);
+        assert!(holed.iter().any(|a| (a + 36.0).abs() < 1e-6), "the hole is 6 × 6 and clockwise: {holed:?}");
+        assert_eq!(offset_rings(std::slice::from_ref(&square), 0.0, 0.01).len(), 1, "no offset leaves the ring");
+        assert_eq!(offset_rings(std::slice::from_ref(&square), f64::NAN, 0.01).len(), 1, "nor does one that isn't a number");
+        assert!(offset_rings(&[vec![(0.0, 0.0), (f64::NAN, 1.0), (1.0, 1.0)]], 2.0, 0.01).is_empty());
+    }
+
+    fn backwards_of(ring: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        ring.iter().rev().copied().collect()
+    }
 
     /// An exterior with area on a grid of its own but none on the union's is taken without its holes
     /// too, as it is on the union's that they would cut other polygons.

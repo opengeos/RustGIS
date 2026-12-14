@@ -59,25 +59,30 @@ impl Drawn<'_> {
 /// The rings of the polygons a frame `shape`d by a layer of `map` takes (#3457), as the frame drawn
 /// for `view` shows them, in its unit square: [`crate::terrain::Outline::of`]'s, a block diagram's
 /// cut, outer rings one way round and holes the other, so a hole is cut and polygons that overlap
-/// are drawn as one; each cut to the box. `None` for any other shape; an error says why the frame
-/// is drawn as its rectangle instead.
+/// are drawn as one; grown or shrunk by the shape's buffer, millimetres on a frame `size` mm wide
+/// and high on the page; each cut to the box. `None` for any other shape; an error says why the
+/// frame is drawn as its rectangle instead.
 // shortcut: the outline is thinned as a block's (corners closer than 1/2000 of its longer side
 // left out), not at the frame's scale, and in Web Mercator, so it stops at 85.05° north and
 // south; a globe's frame isn't shaped yet.
-pub(super) fn layer_rings(map: &Map, view: &View, shape: &FrameShape) -> Option<Result<Vec<Vec<(f64, f64)>>, String>> {
-    let FrameShape::Layer { layer, filter } = shape else { return None };
-    Some(placed_rings(map, view, layer, filter.as_deref()))
+pub(super) fn layer_rings(map: &Map, view: &View, shape: &FrameShape, size: (f64, f64)) -> Option<Result<Vec<Vec<(f64, f64)>>, String>> {
+    let FrameShape::Layer { layer, filter, buffer } = shape else { return None };
+    Some(placed_rings(map, view, (layer, filter.as_deref()), *buffer, size))
 }
 
-fn placed_rings(map: &Map, view: &View, layer: &str, filter: Option<&str>) -> Result<Vec<Vec<(f64, f64)>>, String> {
+fn placed_rings(
+    map: &Map,
+    view: &View,
+    (layer, filter): (&str, Option<&str>),
+    buffer: f64,
+    size: (f64, f64),
+) -> Result<Vec<Vec<(f64, f64)>>, String> {
     if map.projection.is_globe() {
         return Err("a frame on a globe isn't shaped by polygons yet".into());
     }
     let outline = crate::terrain::Outline::of(map, layer, filter).ok_or_else(|| unshaped_reason(map, layer, filter))?;
     let (w, h) = (view.width.max(1e-9), view.height.max(1e-9));
-    let mut rings = Vec::new();
-    // What the rings hold of the box: outer rings one way round, holes the other.
-    let mut held = 0.0;
+    let mut placed = Vec::new();
     // A world projection's map draws a polygon across its edge in pieces at its two sides; placed
     // whole, the ring would join them across the map, so it is refused.
     let edge = match &map.flat() {
@@ -91,7 +96,7 @@ fn placed_rings(map: &Map, view: &View, layer: &str, filter: Option<&str>) -> Re
         {
             return Err(format!("a polygon of '{layer}' crosses the edge of the frame's map, which draws it in two pieces"));
         }
-        let placed = lonlat
+        let ring = lonlat
             .iter()
             .map(|c| {
                 let at = map.to_map(*c).and_then(|c| view.camera.try_to_screen(c, w, h));
@@ -99,23 +104,68 @@ fn placed_rings(map: &Map, view: &View, layer: &str, filter: Option<&str>) -> Re
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| format!("the frame's map can't place all of '{layer}''s polygons"))?;
-        // Cut to the frame's box, so neither its border nor a recorded map reaches past it: what
-        // is left keeps its way round, and a ring wholly outside the box is dropped.
-        let cut = crate::clip_ring(&placed, &rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0));
-        held += cut.iter().zip(cut.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum::<f64>();
-        if !cut.is_empty() {
-            rings.push(cut);
-        }
+        placed.push(ring);
     }
     // Wholly outside the frame, or round it with the frame in a hole, they would leave it blank.
+    let outside = || format!("the polygons of '{layer}' it takes lie wholly outside the frame");
+    if buffer != 0.0 {
+        let grown = buffered(&placed, buffer, size);
+        if grown.is_empty() {
+            // Only polygons on the frame are shrunk to nothing; polygons off it lie outside it.
+            let shrunk = buffer < 0.0 && in_box(&placed).1.abs() > 1e-9;
+            return Err(if shrunk {
+                format!("an inward buffer of {} mm leaves nothing of the polygons of '{layer}'", -buffer)
+            } else {
+                outside()
+            });
+        }
+        placed = grown;
+    }
+    let (rings, held) = in_box(&placed);
     if held.abs() <= 1e-9 {
-        return Err(format!("the polygons of '{layer}' it takes lie wholly outside the frame"));
+        return Err(outside());
     }
     // What thinning the polygons left out of the shape, said at each draw and export.
     if let Some(lost) = outline.simplified(layer, "map frame") {
         crate::approximations::frame_shape_thinned(&lost);
     }
     Ok(rings)
+}
+
+/// `rings` in a frame's unit square cut to its box, so neither its border nor a recorded map
+/// reaches past it: what is left keeps its way round, and a ring wholly outside the box is dropped.
+/// With twice the area they hold of the box, outer rings one way round and holes the other.
+fn in_box(rings: &[Vec<(f64, f64)>]) -> (Vec<Vec<(f64, f64)>>, f64) {
+    let mut held = 0.0;
+    let mut cut_rings = Vec::new();
+    for ring in rings {
+        let cut = crate::clip_ring(ring, &rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0));
+        held += cut.iter().zip(cut.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum::<f64>();
+        if !cut.is_empty() {
+            cut_rings.push(cut);
+        }
+    }
+    (cut_rings, held)
+}
+
+/// The longest side of a buffer's round corners, in millimetres on the page.
+const BUFFER_ARC_MM: f64 = 0.05;
+
+/// The `rings` of a frame `size` millimetres wide and high, in its unit square, grown by `buffer`
+/// millimetres on the page, or shrunk when it is negative (#3457). They are offset on the page, as
+/// the box needn't be square, and cut first to the box with room past the buffer, so the work stays
+/// near the frame and the cut's own sides stay outside the box whichever way they move.
+fn buffered(rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64)) -> Vec<Vec<(f64, f64)>> {
+    let (w, h) = (w.max(1e-9), h.max(1e-9));
+    let room = buffer.abs() + 1.0;
+    let around = rustgis_geom::Extent::new(-room, -room, w + room, h + room);
+    let on_page: Vec<_> = rings
+        .iter()
+        .map(|r| crate::clip_ring(&r.iter().map(|&(x, y)| (x * w, y * h)).collect::<Vec<_>>(), &around))
+        .filter(|r| !r.is_empty())
+        .collect();
+    let grown = rustgis_data::overlay::offset_rings(&on_page, buffer, BUFFER_ARC_MM);
+    grown.into_iter().map(|r| r.into_iter().map(|(x, y)| (x / w, y / h)).collect()).collect()
 }
 
 /// Whether the closed ring `lonlat` crosses the `edge` where a world projection's map is cut, each

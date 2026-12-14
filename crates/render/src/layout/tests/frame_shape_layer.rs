@@ -41,7 +41,12 @@ fn area_map(polygons: Vec<Vec<Vec<Coord>>>) -> Map {
 
 /// A 100 mm page, red all over, with a frame of `map` 80 mm wide 10 mm in, centred on `center` at
 /// [`SCALE`], of `shape` and `border`, drawn at a pixel a point.
-fn page(map: Map, center: Coord, shape: FrameShape, (border_color, border_width): (Rgba, f64)) -> Pixmap {
+fn page(map: Map, center: Coord, shape: FrameShape, border: (Rgba, f64)) -> Pixmap {
+    page_of(map, center, shape, border, 80.0)
+}
+
+/// [`page`]'s, with a frame `height` mm high.
+fn page_of(map: Map, center: Coord, shape: FrameShape, (border_color, border_width): (Rgba, f64), height: f64) -> Pixmap {
     let mut l = Layout::new("Layout", 100.0, 100.0);
     let paper = ElementKind::Rectangle { fill: RED, outline: Rgba::new(0, 0, 0, 0), width: 0.0, radius: 0.0, dash: None };
     l.add("Paper", (0.0, 0.0, 100.0, 100.0), paper);
@@ -64,7 +69,7 @@ fn page(map: Map, center: Coord, shape: FrameShape, (border_color, border_width)
         bearing: 0.0,
         pitch: 0.0,
     };
-    l.add("Massif", (10.0, 10.0, 80.0, 80.0), frame);
+    l.add("Massif", (10.0, 10.0, 80.0, height), frame);
     render(&l, &mut [map], 96.0, &PageInfo::default()).unwrap()
 }
 
@@ -75,7 +80,12 @@ fn red_at(pm: &Pixmap, (x, y): (f64, f64)) -> bool {
 }
 
 fn shaped(filter: Option<&str>) -> FrameShape {
-    FrameShape::Layer { layer: "Area".into(), filter: filter.map(str::to_string) }
+    FrameShape::Layer { layer: "Area".into(), filter: filter.map(str::to_string), buffer: 0.0 }
+}
+
+/// Shaped by all of "Area", grown by `buffer` mm.
+fn buffered(buffer: f64) -> FrameShape {
+    FrameShape::Layer { layer: "Area".into(), filter: None, buffer }
 }
 
 const NO_BORDER: (Rgba, f64) = (FRAME_BORDER_COLOR, 0.0);
@@ -101,6 +111,55 @@ fn a_frame_shaped_by_a_layer_shows_its_map_inside_the_polygons_and_the_page_outs
     // It follows the map: centred 0.75° east, the square is some 15 mm further left.
     let panned = page(one(), Coord::new(0.75, 0.0), shaped(None), NO_BORDER);
     assert!(red_at(&panned, (62.0, 50.0)) && !red_at(&panned, (20.0, 50.0)));
+}
+
+/// A buffer grows the polygons by its millimetres on the page, with round corners, or shrinks them
+/// when it is negative; the frame's border follows the line it gives.
+#[test]
+fn a_frame_shaped_by_a_layer_is_grown_or_shrunk_by_its_buffer() {
+    let one = || area_map(vec![vec![square((0.0, 0.0), 1.0)]]);
+    let centre = Coord::new(0.0, 0.0);
+    // The square runs from 30 to 70 mm; grown by 4 mm, from 26 to 74.
+    let none = page(one(), centre, shaped(None), NO_BORDER);
+    assert!(red_at(&none, (27.0, 50.0)), "unbuffered, 3 mm left of the square is the page");
+    let grown = page(one(), centre, buffered(4.0), NO_BORDER);
+    assert!(!red_at(&grown, (27.0, 50.0)) && !red_at(&grown, (50.0, 73.0)), "3 mm out is the map");
+    assert!(red_at(&grown, (24.0, 50.0)) && red_at(&grown, (50.0, 76.0)), "6 mm out is the page");
+    // Off the corner at (30, 30), 3.5 mm away is in, and 5 mm away is out: the corner is round.
+    assert!(!red_at(&grown, (27.5, 27.5)) && red_at(&grown, (26.5, 26.5)));
+    // Shrunk by 4 mm, from 34 to 66.
+    let shrunk = page(one(), centre, buffered(-4.0), NO_BORDER);
+    assert!(red_at(&shrunk, (32.0, 50.0)) && red_at(&shrunk, (50.0, 68.0)), "2 mm in is the page");
+    assert!(!red_at(&shrunk, (36.0, 50.0)) && !red_at(&shrunk, (50.0, 50.0)), "6 mm in is the map");
+    // The border is drawn along the grown square, not along the square.
+    let blue = Rgba::rgb(0x1F, 0x4E, 0x9A);
+    let pm = page(one(), centre, buffered(4.0), (blue, 3.0));
+    let bluish = |(x, y): (f64, f64)| {
+        let (r, _, b) = rgb(&pm, (x * PT_PER_MM) as u32, (y * PT_PER_MM) as u32);
+        i32::from(b) - i32::from(r) > 30
+    };
+    assert!(bluish((26.0, 50.0)) && !bluish((30.0, 50.0)));
+}
+
+/// On a frame wider than it is high, the buffer is as wide across as down.
+#[test]
+fn a_buffer_is_as_wide_across_a_frame_as_down_it() {
+    // The frame runs from 10 to 50 mm down; the square, from 40 to 60 mm across and 20 to 40 down.
+    let pm = page_of(area_map(vec![vec![square((0.0, 0.0), 0.5)]]), Coord::new(0.0, 0.0), buffered(4.0), NO_BORDER, 40.0);
+    assert!(!red_at(&pm, (37.0, 30.0)) && red_at(&pm, (35.0, 30.0)), "4 mm across");
+    assert!(!red_at(&pm, (50.0, 17.0)) && red_at(&pm, (50.0, 15.0)), "and 4 mm down");
+}
+
+/// Where the frame's box cuts the polygons, a buffer doesn't move the cut: a C whose back is off
+/// the frame's left side, shrunk, still reaches that side.
+#[test]
+fn a_buffer_leaves_the_frames_side_where_it_cuts_the_polygons() {
+    // The C's lower arm runs from 60 to 80 mm down, past the frame's left side at 10 mm.
+    let c = [(-5.0, -1.5), (1.0, -1.5), (1.0, -0.5), (-4.0, -0.5), (-4.0, 0.5), (1.0, 0.5), (1.0, 1.5), (-5.0, 1.5), (-5.0, -1.5)];
+    let c = c.iter().map(|&(x, y)| Coord::new(x, y)).collect();
+    let pm = page(area_map(vec![vec![c]]), Coord::new(0.0, 0.0), buffered(-2.0), NO_BORDER);
+    assert!(!red_at(&pm, (11.0, 70.0)), "the arm reaches the frame's side");
+    assert!(red_at(&pm, (11.0, 61.0)) && !red_at(&pm, (11.0, 63.0)), "and is 2 mm narrower along it");
 }
 
 #[test]
@@ -168,7 +227,8 @@ fn a_frame_its_polygons_cant_shape_is_drawn_as_its_rectangle_and_says_why() {
     };
     // A square round the frame, with a hole round it too: the frame shows only the hole.
     let holed = || area_map(vec![vec![square((0.0, 0.0), 5.0), square((0.0, 0.0), 3.0)]]);
-    let named = |layer: &str, filter: Option<&str>| FrameShape::Layer { layer: layer.into(), filter: filter.map(str::to_string) };
+    let named =
+        |layer: &str, filter: Option<&str>| FrameShape::Layer { layer: layer.into(), filter: filter.map(str::to_string), buffer: 0.0 };
     for (map, center, shape, why) in [
         (one(), centre, named("Nowhere", None), "the frame's map has no layer named 'Nowhere'"),
         (one(), centre, named("Points", None), "'Points' isn't a polygon layer"),
@@ -178,6 +238,12 @@ fn a_frame_its_polygons_cant_shape_is_drawn_as_its_rectangle_and_says_why() {
         (bent(), centre, named("Area", None), "the polygons of 'Area' it takes lie wholly outside the frame"),
         (holed(), centre, named("Area", None), "the polygons of 'Area' it takes lie wholly outside the frame"),
         (globe, centre, named("Area", None), "a frame on a globe isn't shaped by polygons yet"),
+        (one(), centre, buffered(-25.0), "an inward buffer of 25 mm leaves nothing of the polygons of 'Area'"),
+        // Off the frame, or round it with the frame in a hole, with a buffer either way, they lie
+        // outside it.
+        (one(), Coord::new(60.0, 0.0), buffered(4.0), "the polygons of 'Area' it takes lie wholly outside the frame"),
+        (one(), Coord::new(60.0, 0.0), buffered(-4.0), "the polygons of 'Area' it takes lie wholly outside the frame"),
+        (holed(), centre, buffered(4.0), "the polygons of 'Area' it takes lie wholly outside the frame"),
     ] {
         crate::approximations::take();
         let pm = page(map, center, shape, NO_BORDER);
