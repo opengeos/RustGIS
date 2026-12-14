@@ -315,14 +315,18 @@ fn room_for(shown: &str, packages: &Path, bytes: u64) -> Result<()> {
 }
 
 /// The free and total bytes of the disk holding `folder` (or the nearest folder above it that is
-/// there): the disk mounted at the longest path it lies under.
+/// there): the disk mounted at the longest path it lies under. `None` when the system doesn't say,
+/// and when it lists no disk the folder lies under (a network share named by its server, which the
+/// system's list of disks leaves out, say).
 fn disk_space(folder: &Path) -> Option<(u64, u64)> {
     #[cfg(test)]
     if let Some(space) = tests::DISK_SPACE.with(std::cell::Cell::get) {
         return Some(space);
     }
     let there = folder.ancestors().find(|f| f.exists())?;
-    let there = fs::canonicalize(there).ok()?;
+    // Links resolved on Unix, where a disk is mounted on a folder. Windows' resolved form is
+    // `\\?\C:\…`, which no mount point (`C:\`) prefixes: there the path is only made absolute.
+    let there = if cfg!(unix) { fs::canonicalize(there).ok()? } else { std::path::absolute(there).ok()? };
     let disks = sysinfo::Disks::new_with_refreshed_list_specifics(sysinfo::DiskRefreshKind::nothing().with_storage()).ok()?;
     disks
         .iter()
@@ -610,6 +614,10 @@ fn relative_path(name: &str) -> std::result::Result<Option<PathBuf>, &'static st
         }
         if part.chars().any(|c| c.is_control()) {
             return Err("holds a control character");
+        }
+        // A file name's most on every system RustGIS runs on.
+        if part.len() > 255 {
+            return Err("has a part longer than 255 bytes, more than a file or folder name can be");
         }
         if part.contains(['<', '>', '"', '|', '?', '*']) {
             return Err("holds a character Windows doesn't allow in a file name (< > \" | ? *)");

@@ -270,6 +270,7 @@ fn entries_leading_out_of_the_folder_are_refused_and_nothing_is_written() {
         ("p20/\"quoted\"", "Windows doesn't allow"),
         ("p20/a|b", "Windows doesn't allow"),
         ("p20/*", "Windows doesn't allow"),
+        (&format!("p20/{}.txt", "a".repeat(252)), "longer than 255 bytes"),
         (MARKER, "RustGIS keeps"),
         (STAMP, "RustGIS keeps"),
         (".rustgis-package.json/inside.txt", "RustGIS keeps"),
@@ -413,7 +414,8 @@ fn a_package_the_disk_has_no_room_for_is_refused_before_anything_is_written() {
     DISK_SPACE.with(|d| d.set(None));
     assert!(!unpacked.unwrap().reused);
     // The disk's own space is read here: this folder's disk has room for a small package.
-    assert!(disk_space(dir.path()).is_some_and(|(free, total)| free <= total), "the disk's space is read");
+    // On every system the tests run on (Windows too, where the path's resolved form differs).
+    assert!(disk_space(dir.path()).is_some_and(|(free, total)| free <= total), "the disk holding a folder is found");
 }
 
 #[test]
@@ -663,7 +665,7 @@ fn a_package_with_a_long_name_unpacks() {
 
 #[test]
 fn too_deep_or_too_long_a_path_is_refused() {
-    for name in ["a/".repeat(MAX_DEPTH) + "x", format!("p20/{}", "a".repeat(MAX_PATH_BYTES))] {
+    for name in ["a/".repeat(MAX_DEPTH) + "x", format!("{}/x", "a".repeat(200)).repeat(MAX_PATH_BYTES / 200 + 1)] {
         let dir = tempfile::tempdir().unwrap();
         let mut entries = sample_entries();
         entries.push(file(&name, "deep"));
