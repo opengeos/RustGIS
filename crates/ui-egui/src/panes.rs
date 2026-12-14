@@ -3349,8 +3349,6 @@ pub struct GpForm {
     /// Files picked in the browser for file parameters, which have no paths there: (name,
     /// contents), sent with the run while the parameter still shows that name.
     pub files: HashMap<&'static str, (String, Vec<u8>)>,
-    /// The tool and file parameter the browser's file picker is choosing for.
-    pub pending_file: Option<(&'static str, &'static str)>,
     /// Paths being typed into a layer list, by its parameter (cleared when a tool opens).
     pub drafts: HashMap<&'static str, String>,
     /// Uninstall was pressed once: the button now asks to confirm.
@@ -4974,7 +4972,10 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
     let _ = label;
     let exts = decl.map(|d| d.extensions).unwrap_or_default();
     if let Some(open) = &app.services.open_async {
-        app.gp.pending_file = Some((tool, param));
+        app.ui.pending_tool_file = Some((tool, param));
+        if let Some(snapshot) = &app.services.open_options {
+            snapshot(&app.ui);
+        }
         open(&format!("{}{}", crate::TOOL_FILE_PURPOSE, exts.join(",")));
         return;
     }
@@ -4994,7 +4995,7 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
 /// if that tool is still open.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn picked_path(app: &mut RustGisApp, path: &str) {
-    let Some((_, param)) = app.gp.pending_file.take().filter(|(t, _)| app.gp.tool == Some(*t)) else { return };
+    let Some((_, param)) = app.ui.pending_tool_file.take().filter(|(t, _)| app.gp.tool == Some(*t)) else { return };
     app.gp.files.remove(param);
     app.gp.values.insert(param, path.to_string());
 }
@@ -5002,7 +5003,7 @@ pub(crate) fn picked_path(app: &mut RustGisApp, path: &str) {
 /// A file the browser's picker chose for a tool's file parameter: kept for the run, if that
 /// tool is still open.
 pub fn received_file(app: &mut RustGisApp, name: &str, bytes: &[u8]) {
-    let Some((_, param)) = app.gp.pending_file.take().filter(|(t, _)| app.gp.tool == Some(*t)) else { return };
+    let Some((_, param)) = app.ui.pending_tool_file.take().filter(|(t, _)| app.gp.tool == Some(*t)) else { return };
     if bytes.len() > rustgis_engine::plugins::tools::MAX_FILE {
         let mb = rustgis_engine::plugins::tools::MAX_FILE / (1024 * 1024);
         app.gp.last = Some((false, vec![crate::i18n::fmt("{name} is larger than {mb} MB", &[("name", name), ("mb", &mb.to_string())])]));

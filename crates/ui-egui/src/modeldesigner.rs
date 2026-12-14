@@ -106,6 +106,7 @@ pub struct ModelDesigner {
 enum Pending {
     New,
     Open(String),
+    Import(String),
     Close,
 }
 
@@ -562,14 +563,22 @@ pub(crate) const MODEL_EXTS: &[&str] = &["json", "rgistool"];
 pub(crate) fn import(app: &mut RustGisApp) {
     if let Some(open) = &app.services.open_async {
         app.ui.pending_open = Some("model.import");
+        if let Some(snapshot) = &app.services.open_options {
+            snapshot(&app.ui);
+        }
         open("item");
     } else if let Some(path) = crate::dialogs::pick_open(MODEL_EXTS, tl!("RustGIS model")) {
         import_path(app, &path);
     }
 }
 
-/// Imports the model file at `path` and opens it, logging a failure in Model Designer.
+/// Imports the model file at `path`, asking first if the canvas has changes made meanwhile.
 pub(crate) fn import_path(app: &mut RustGisApp, path: &str) {
+    request(app, Pending::Import(path.to_string()));
+}
+
+/// Imports the model file at `path` and opens it, logging a failure in Model Designer.
+fn import_path_now(app: &mut RustGisApp, path: &str) {
     match app.run("model.import", json!({"path": path})) {
         Ok(v) => imported(app, &v),
         Err(e) => app.mb.log(e, LogKind::Error),
@@ -600,6 +609,7 @@ fn proceed(app: &mut RustGisApp, p: Pending) {
                 app.session.notify(error, true);
             }
         }
+        Pending::Import(path) => import_path_now(app, &path),
         Pending::Close => {
             app.mb.open = false;
             app.mb.active = false;
@@ -1982,6 +1992,16 @@ mod tests {
             },
             app,
         )
+    }
+
+    #[test]
+    fn importing_a_model_asks_before_dropping_canvas_edits() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        assert!(app.mb.dirty() && !app.mb.graph.nodes.is_empty());
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert!(matches!(app.mb.confirm, Some(Pending::Import(_))), "{:?}", app.mb.confirm);
     }
 
     /// A model built on the canvas runs: its tools in flow order, the intermediate result

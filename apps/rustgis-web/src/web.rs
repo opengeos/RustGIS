@@ -1582,6 +1582,7 @@ fn services(
             });
         })),
         path_picker: false,
+        #[cfg(not(target_arch = "wasm32"))]
         path_inbox: None,
         open_options: None,
         // The host page's `save`, when it has one, may answer later: the file is then downloaded

@@ -160,6 +160,9 @@ pub(crate) fn pick(app: &mut RustGisApp, mut marker: MarkerImage) {
         marker.layer = marker.live_layer(app);
         let purpose = format!("marker:{}", marker.request);
         app.ui.pending_marker_image = Some(marker);
+        if let Some(snapshot) = &app.services.open_options {
+            snapshot(&app.ui);
+        }
         open(&purpose);
     } else if let Some(path) = crate::dialogs::pick_open(crate::MARKER_EXTENSIONS, tl!("Pictures")) {
         match read_capped(&path) {

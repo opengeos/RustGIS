@@ -283,9 +283,75 @@ pub fn adds_layers(name: &str) -> bool {
 /// Files read asynchronously (browser uploads, drops) waiting to be opened: (file name, bytes).
 pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
 
-/// Paths chosen by the desktop's asynchronous open picker: (purpose, paths). An empty path list
-/// is a cancelled picker.
-pub type PathInbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<std::path::PathBuf>)>>>;
+/// The pending state one desktop picker request owns, restored before its answer is handled so
+/// two pickers open at once can't run each other's command.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub(crate) struct PickKept {
+    open: Option<&'static str>,
+    csv: Option<Value>,
+    shapefile: Option<Value>,
+    marker: Option<MarkerImage>,
+    layout_picture: bool,
+    layout_picture_for: Option<(u64, u64)>,
+    picture: Option<Vec<rustgis_engine::geom::Coord>>,
+    tool_file: Option<(&'static str, &'static str)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PickKept {
+    pub(crate) fn of(ui: &UiState) -> Self {
+        Self {
+            open: ui.pending_open,
+            csv: ui.pending_csv.clone(),
+            shapefile: ui.pending_shapefile.clone(),
+            marker: ui.pending_marker_image.clone(),
+            layout_picture: ui.pending_layout_picture,
+            layout_picture_for: ui.pending_layout_picture_for,
+            picture: ui.pending_picture.clone(),
+            tool_file: ui.pending_tool_file,
+        }
+    }
+
+    /// Puts back only what `purpose`'s request set: another picker's pending state (an item
+    /// opened while this one was up, say) stays its own.
+    fn restore_for(self, purpose: &str, ui: &mut UiState) {
+        match purpose {
+            "text" => ui.pending_csv = self.csv,
+            "shapefile" => ui.pending_shapefile = self.shapefile,
+            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => ui.pending_open = self.open,
+            "picture" => {
+                ui.pending_layout_picture = self.layout_picture;
+                ui.pending_layout_picture_for = self.layout_picture_for;
+                ui.pending_picture = self.picture;
+                ui.pending_open = self.open;
+            }
+            p if p.starts_with("marker:") => ui.pending_marker_image = self.marker,
+            p if p.starts_with(TOOL_FILE_PURPOSE) => ui.pending_tool_file = self.tool_file,
+            _ => {}
+        }
+    }
+}
+
+/// Paths chosen by the desktop's asynchronous open picker, with the pending state its request
+/// owned. An empty path list is a cancelled picker.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PickedPaths {
+    pub(crate) purpose: String,
+    pub(crate) paths: Vec<std::path::PathBuf>,
+    pub(crate) kept: PickKept,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PickedPaths {
+    #[cfg(test)]
+    pub(crate) fn new(purpose: impl Into<String>, paths: Vec<std::path::PathBuf>) -> Self {
+        Self { purpose: purpose.into(), paths, kept: PickKept::default() }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type PathInbox = std::sync::Arc<std::sync::Mutex<Vec<PickedPaths>>>;
 
 /// Starts the name of a delimited-text picker answer from a shell that snapshots the options
 /// with the request, as the phone shell does.
@@ -812,8 +878,9 @@ pub struct Services {
     /// Whether `open_async` returns chosen paths in [`Self::path_inbox`] (the desktop app), not
     /// bytes in `inbox`.
     pub path_picker: bool,
-    /// Results of the desktop's asynchronous open picker: `(purpose, chosen paths)`; an empty list
-    /// is a cancelled picker.
+    /// Results of the desktop's asynchronous open picker: each purpose's chosen paths and the
+    /// pending state its request owned; an empty path list is a cancelled picker.
+    #[cfg(not(target_arch = "wasm32"))]
     pub path_inbox: Option<PathInbox>,
     /// Snapshot the pending options immediately before a picker is submitted. Phone shells
     /// retain these only on admission, so a refused picker cannot overwrite an active request.
@@ -1584,10 +1651,15 @@ pub struct UiState {
     pub zarr: zarrui::State,
     /// Independent Zarr reads for imported GeoLibre layers; does not share the picker state.
     pub geolibre_zarr: Vec<geolibreui::Read>,
-    /// A layout picture waiting for its image file (web).
+    /// A layout picture waiting for its image file (web or desktop).
     pub pending_layout_picture: bool,
+    /// The project and layout instance a layout picture waits for: a picked picture is added to
+    /// that layout, or rejected if it left the project meanwhile.
+    pub pending_layout_picture_for: Option<(u64, u64)>,
     /// The corners of a picture graphic waiting for its image file.
     pub pending_picture: Option<Vec<rustgis_engine::geom::Coord>>,
+    /// The tool and file parameter a desktop Browse request is choosing for.
+    pub pending_tool_file: Option<(&'static str, &'static str)>,
     /// A marker whose «Image…» waits for its file (web and phone), which comes back marked
     /// ([`MARKER_PICK`]).
     pub pending_marker_image: Option<MarkerImage>,
@@ -1720,6 +1792,8 @@ impl Default for UiState {
             pending_picture: None,
             pending_marker_image: None,
             pending_layout_picture: false,
+            pending_layout_picture_for: None,
+            pending_tool_file: None,
             pending_open: None,
             style_with_next: None,
             web_file: None,
@@ -2706,13 +2780,19 @@ impl RustGisApp {
         let inbox: PathInbox = Default::default();
         self.services.path_inbox = Some(inbox.clone());
         self.services.path_picker = true;
+        let kept: std::sync::Arc<std::sync::Mutex<Option<PickKept>>> = Default::default();
+        let snapshot = kept.clone();
+        self.services.open_options = Some(Box::new(move |ui| {
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(PickKept::of(ui));
+        }));
         let repaint = ctx.clone();
         self.services.open_async = Some(Box::new(move |purpose: &str| {
+            let kept = kept.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
             let inbox = inbox.clone();
             let ctx = repaint.clone();
             let purpose_text = purpose.to_string();
             filedialog::open_async(purpose, move |paths| {
-                inbox.lock().unwrap_or_else(|e| e.into_inner()).push((purpose_text, paths));
+                inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PickedPaths { purpose: purpose_text, paths, kept });
                 ctx.request_repaint();
             });
         }));
@@ -3447,10 +3527,12 @@ impl RustGisApp {
         // A layout picture needs the layout still open.
         if self.session.active_layout.is_none() {
             self.ui.pending_layout_picture = false;
+            self.ui.pending_layout_picture_for = None;
         }
         if self.ui.pending_layout_picture && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
             use base64::Engine;
             self.ui.pending_layout_picture = false;
+            self.ui.pending_layout_picture_for = None;
             let image = base64::engine::general_purpose::STANDARD.encode(bytes);
             return self.run("layout.addElement", json!({"kind": "picture", "image": image}));
         }
@@ -3542,6 +3624,7 @@ impl RustGisApp {
             "item" | "geolibre" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
             "picture" => {
                 self.ui.pending_layout_picture = false;
+                self.ui.pending_layout_picture_for = None;
                 self.ui.pending_picture = None;
                 self.ui.pending_open = None;
             }
@@ -3551,7 +3634,7 @@ impl RustGisApp {
                     self.ui.pending_marker_image = None;
                 }
             }
-            p if p.starts_with(TOOL_FILE_PURPOSE) => self.gp.pending_file = None,
+            p if p.starts_with(TOOL_FILE_PURPOSE) => self.ui.pending_tool_file = None,
             _ => {}
         }
     }
@@ -3559,12 +3642,16 @@ impl RustGisApp {
     /// Takes paths the desktop's asynchronous picker returned and opens them in the window.
     #[cfg(not(target_arch = "wasm32"))]
     fn take_picked_paths(&mut self, ctx: &egui::Context) {
-        let arrived: Vec<(String, Vec<std::path::PathBuf>)> = match &self.services.path_inbox {
+        let arrived: Vec<PickedPaths> = match &self.services.path_inbox {
             Some(inbox) => std::mem::take(&mut *inbox.lock().unwrap_or_else(|e| e.into_inner())),
             None => return,
         };
         let mut held = 0usize;
-        for (purpose, paths) in arrived {
+        for picked in arrived {
+            let PickedPaths { purpose, paths, kept } = picked;
+            // The answer owns the state its request set, even when another picker overwrote the
+            // single pending slots meanwhile.
+            kept.restore_for(&purpose, &mut self.ui);
             if paths.is_empty() {
                 self.picked_paths_cancelled(&purpose);
                 continue;
@@ -3593,8 +3680,13 @@ impl RustGisApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn paths_picked(&mut self, purpose: &str, paths: &[std::path::PathBuf], ctx: &egui::Context) -> Result<Value, String> {
         if purpose == "assistantPicture" {
-            let names = paths.iter().map(|p| p.display().to_string()).collect();
-            assistantpictures::attach_paths(self, names);
+            // A picture picked while the extension is off waits, as the byte-result path does.
+            if extensionsui::hidden(self, "ui.pane.assistant") {
+                self.assistant.late_pictures += paths.len();
+            } else {
+                let names = paths.iter().map(|p| p.display().to_string()).collect();
+                assistantpictures::attach_paths(self, names);
+            }
             return Ok(Value::Null);
         }
         let Some(path) = paths.first() else { return Ok(Value::Null) };
@@ -3652,7 +3744,17 @@ impl RustGisApp {
                 }
                 if self.ui.pending_layout_picture {
                     self.ui.pending_layout_picture = false;
-                    let li = self.session.active_layout.ok_or("open a layout first")?;
+                    let Some((opened, layout)) = self.ui.pending_layout_picture_for.take() else { return Ok(Value::Null) };
+                    if opened != self.session.opened {
+                        self.session
+                            .notify(tl!("The layout the picture was for is no longer open: choose the picture again.").to_string(), false);
+                        return Ok(Value::Null);
+                    }
+                    let Some(li) = self.session.project.layouts.iter().position(|l| l.instance_id() == layout) else {
+                        self.session
+                            .notify(tl!("The layout the picture was for is no longer open: choose the picture again.").to_string(), false);
+                        return Ok(Value::Null);
+                    };
                     let v = self.run("layout.addElement", json!({"layout": li, "kind": "picture", "path": path}))?;
                     self.layout.selected = v["element"].as_u64().map(|v| v as u32);
                     return Ok(Value::Null);
@@ -6564,6 +6666,8 @@ impl RustGisApp {
                 let li = self.session.active_layout.ok_or("open a layout first")?;
                 if let Some(open) = &self.services.open_async {
                     self.ui.pending_layout_picture = true;
+                    self.ui.pending_layout_picture_for =
+                        self.session.project.layouts.get(li).map(|layout| (self.session.opened, layout.instance_id()));
                     self.ui.pending_picture = None;
                     self.ui.pending_open = None;
                     if let Some(snapshot) = &self.services.open_options {
@@ -6906,6 +7010,9 @@ impl RustGisApp {
                     self.ui.open_right(RightPane::Presentation);
                 } else if let Some(open) = &self.services.open_async {
                     self.ui.pending_open = Some("presentation.videoPage");
+                    if let Some(snapshot) = &self.services.open_options {
+                        snapshot(&self.ui);
+                    }
                     open("video");
                 } else if let Some(path) = dialogs::pick_open(&["mp4", "webm", "ogv", "mov"], tl!("Videos")) {
                     return self.run("presentation.videoPage", json!({"source": path}));
@@ -14788,7 +14895,7 @@ mod desktop_path_picker_tests {
         app.run("ui.open", Value::Null).unwrap();
         assert_eq!(*asked.lock().unwrap(), ["project"]);
         assert_eq!(app.session.project.name, "World Atlas", "nothing opens until the picker answers");
-        inbox.lock().unwrap().push(("project".into(), vec![path.clone()]));
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec![path.clone()]));
         app.take_picked_paths(&egui::Context::default());
         assert_eq!(app.session.project.name, "from-picker");
         assert_eq!(app.session.path.as_ref().and_then(|p| p.file_name()), path.file_name());
@@ -14800,13 +14907,15 @@ mod desktop_path_picker_tests {
         let ctx = egui::Context::default();
         app.run("ui.addDelimited", Value::Null).unwrap();
         assert!(app.ui.pending_csv.is_some());
-        inbox.lock().unwrap().push(("text".into(), Vec::new()));
+        let kept = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose: "text".into(), paths: Vec::new(), kept });
         app.take_picked_paths(&ctx);
         assert!(app.ui.pending_csv.is_none());
         app.run("ui.addDxf", Value::Null).unwrap();
         assert_eq!(app.ui.pending_dxf.len(), 1);
         let purpose = asked.lock().unwrap().last().cloned().unwrap();
-        inbox.lock().unwrap().push((purpose, Vec::new()));
+        let kept = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose, paths: Vec::new(), kept });
         app.take_picked_paths(&ctx);
         assert!(app.ui.pending_dxf.is_empty());
     }
@@ -14820,7 +14929,7 @@ mod desktop_path_picker_tests {
         let (mut app, inbox, asked) = app_with_path_picker();
         app.run("ui.addData", Value::Null).unwrap();
         assert_eq!(*asked.lock().unwrap(), ["data"]);
-        inbox.lock().unwrap().push(("data".into(), vec![path]));
+        inbox.lock().unwrap().push(PickedPaths::new("data", vec![path]));
         app.take_picked_paths(&egui::Context::default());
         assert!(app.session.map().layers.iter().any(|layer| layer.name == "points"), "{:?}", app.session.notices);
     }
@@ -14831,6 +14940,51 @@ mod desktop_path_picker_tests {
         app.run("ui.presentationVideo", Value::Null).unwrap();
         assert_eq!(*asked.lock().unwrap(), ["video"]);
         assert_ne!(app.ui.right, Some(RightPane::Presentation));
+    }
+
+    #[test]
+    fn overlapping_browse_requests_keep_their_own_parameter() {
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.gp.tool = Some("buffer");
+        app.ui.pending_tool_file = Some(("buffer", "first"));
+        let first = PickKept::of(&app.ui);
+        app.ui.pending_tool_file = Some(("buffer", "second"));
+        let second = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose: "toolfile:".into(), paths: vec!["first.nc".into()], kept: first });
+        inbox.lock().unwrap().push(PickedPaths { purpose: "toolfile:".into(), paths: vec!["second.nc".into()], kept: second });
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.gp.values.get("first").map(String::as_str), Some("first.nc"));
+        assert_eq!(app.gp.values.get("second").map(String::as_str), Some("second.nc"));
+    }
+
+    #[test]
+    fn overlapping_open_items_keep_their_own_command() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.pending_open = Some("style.add");
+        let first = PickKept::of(&app.ui);
+        app.ui.pending_open = Some("ramp.add");
+        let second = PickKept::of(&app.ui);
+        first.restore_for("item", &mut app.ui);
+        assert_eq!(app.ui.pending_open, Some("style.add"));
+        second.restore_for("item", &mut app.ui);
+        assert_eq!(app.ui.pending_open, Some("ramp.add"));
+    }
+
+    #[test]
+    fn a_layout_picture_for_a_layout_that_left_is_rejected() {
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.ui.pending_layout_picture = true;
+        app.ui.pending_layout_picture_for = Some((app.session.opened, 999_999));
+        let kept = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose: "picture".into(), paths: vec!["missing.png".into()], kept });
+        app.take_picked_paths(&egui::Context::default());
+        assert!(app.ui.pending_layout_picture_for.is_none());
+        assert_eq!(app.layout.selected, None);
+        assert!(
+            app.session.notices.iter().any(|notice| notice.text.contains("layout the picture was for is no longer open")),
+            "{:?}",
+            app.session.notices
+        );
     }
 }
 
