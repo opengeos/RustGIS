@@ -429,18 +429,6 @@ it have no class of the same name. The moves of the labels' own class (Default i
 **What to do:** Move the labels again, or put on labels that have a class of the same name as the one
 the moves belong to.
 
-### `dropped.callout-line` { #dropped.callout-line }
-
-Convert To Annotation could not keep the line of a callout back to its feature, because the
-feature's point has no longitude and latitude: the annotation has the label's text where the map
-drew it, with no line.
-
-**Where you see it:** converting a layer's labels (`labels.convert`) whose class has callouts, for
-a label the callout moved.
-
-**What to do:** Convert the layer again in a system that can be given in longitude and latitude, or
-draw the line yourself.
-
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
 Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.

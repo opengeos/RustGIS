@@ -3279,9 +3279,10 @@ pub struct LabelClass {
     /// none keeps every label in its spot. Labels along lines aren't moved.
     #[serde(default, deserialize_with = "de_callout", skip_serializing_if = "Option::is_none")]
     pub callout: Option<f32>,
-    /// Where a callout's line starts, per feature (#4558): the fields holding its x and y in the
-    /// layer's coordinates, as a converted annotation keeps its feature's point (the label itself
-    /// is on the annotation's point). A feature with either empty starts it at its own point.
+    /// Where a callout's line starts, per feature (#4558): the fields holding its longitude and
+    /// latitude (WGS 84, as a moved label's place is kept), as a converted annotation keeps its
+    /// feature's place (the label itself is on the annotation's point). A feature with either
+    /// empty starts it at its own point.
     #[serde(default, deserialize_with = "de_callout_from", skip_serializing_if = "Option::is_none")]
     pub callout_from: Option<[String; 2]>,
     /// The line layer a point's label is turned square to when placed

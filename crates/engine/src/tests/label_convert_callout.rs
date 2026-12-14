@@ -15,7 +15,8 @@ fn lines(s: &Session, layer: &str) -> Vec<(String, [f32; 4])> {
         .keyed_labels()
         .filter(|(k, _)| k.0 == id)
         .filter_map(|(_, l)| {
-            let [x0, y0, x1, y1] = rustgis_render::callout_to(l)?;
+            // The line as drawn (`collide.callout`), not the one a drag would preview.
+            let [x0, y0, x1, y1] = l.collide.callout?;
             Some((l.text.clone(), [l.x + x0, l.y + y0, l.x + x1, l.y + y1]))
         })
         .collect()
@@ -51,11 +52,10 @@ fn a_label_a_callout_moved_converts_with_its_line_back_to_its_feature() {
     let from = ds.field_index("FROM_X").unwrap();
     let held = (0..ds.features.len()).filter(|row| !ds.value(*row, from).is_null()).count();
     assert_eq!(n, held, "{said}");
-    assert!(held >= before.len() && held <= before.len() + 10, "{held} held, {} drawn", before.len());
+    assert_eq!(held, before.len(), "a point is kept for each line the map draws, and for no other label");
     let text = ds.field_index("TEXT").unwrap();
     let names: Vec<String> = (0..ds.features.len()).map(|row| ds.value(row, text).to_string()).collect();
     assert!(before.iter().all(|(t, _)| names.iter().filter(|n| *n == t).count() == 1), "a text is shared by two labels");
-    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedCalloutLine)));
     let after = lines(&s, "Cities Annotation");
     for (text, [fx, fy, ..]) in &before {
         let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
@@ -119,14 +119,14 @@ fn the_fixture_reads_back_and_a_conversion_saves_with_its_capability() {
 fn symbology_with_a_line_from_fields_is_not_pasted_where_they_are_missing() {
     let mut s = crowded();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
-    assert!(s.map().layer_by_name("Cities Annotation").unwrap().labels.default.callout_from.is_some());
+    // Another annotation with a TEXT field (as the copied class reads) but no FROM_X and FROM_Y.
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    let target = s.map().layer_by_name("Countries Annotation").unwrap();
+    assert!(target.dataset.field_index("TEXT").is_some() && target.dataset.field_index("FROM_X").is_none());
     s.run("layer.copySymbology", &json!({"layer": "Cities Annotation"})).unwrap();
-    s.run("layer.pasteSymbology", &json!({"layer": "Rivers"})).ok();
-    s.run("layer.pasteSymbology", &json!({"layer": "Cities"})).ok();
-    for name in ["Cities", "Rivers"] {
-        let class = &s.map().layer_by_name(name).unwrap().labels.default;
-        assert!(class.callout_from.is_none(), "{name} took a line it has no fields for");
-    }
+    let refused = s.run("layer.pasteSymbology", &json!({"layer": "Countries Annotation"})).unwrap_err();
+    assert!(refused.contains("Countries Annotation"), "{refused}");
+    assert!(s.map().layer_by_name("Countries Annotation").unwrap().labels.default.callout_from.is_none());
 }
 
 #[test]

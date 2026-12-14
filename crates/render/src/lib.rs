@@ -9474,6 +9474,7 @@ fn render_frame_attempt(
                                         },
                                         callout_anchor: anchor.map(|(ax, ay)| [ax as f32 - lx, ay as f32 - ly]),
                                         callout_offset: lock.as_ref().and_then(|k| k.get(&key)).and_then(|won| won.callout),
+                                        callout_kept: from.is_some(),
                                         pinned: moved.is_some(),
                                         source: fid.map(|id| (lid, id, ci as u32)),
                                         ..Default::default()
@@ -11726,6 +11727,14 @@ fn place_labels_with_previews(
                     show_text = true;
                     l.collide.callout = Some(relative(&l, line));
                 }
+            }
+            // Its feature's place kept with it and no callout moved it: its line from there.
+            if collide.callout_kept
+                && l.collide.callout.is_none()
+                && let Some(f) = feature.filter(|_| collide.callout_reach > 0.0)
+                && let Some(line) = callout_line(&text_edges(&l), f)
+            {
+                l.collide.callout = Some(relative(&l, line));
             }
             // Checked where it ends up, after a callout moved it: a duplicate takes no room and isn't
             // shown as unplaced, even when it was also short of room, as being a duplicate comes first.
