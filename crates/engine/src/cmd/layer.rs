@@ -2930,7 +2930,7 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         // An SRTM tile or DTED file has no subdataset or coordinate system to choose: said. Nor
         // has a scan, which has no coordinates.
         let ignored = rustgis_data::raster::elevation_ignores(path, ps(p, "layer"), ps(p, "crs"))
-            .or_else(|| super::raster::scan_ignores_crs(p, scan));
+            .or_else(|| super::raster::scan_ignores_crs(p, path, scan));
         // A PDF with layers: a group of them (#3442).
         if super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
             return super::raster::add_pdf(s, path, name, page.as_deref(), ignored);
@@ -8346,7 +8346,23 @@ pub(crate) fn add_cog_with(s: &mut Session, p: &Value, url: &str, strict: bool, 
     look.cube |= b(p, "cube") == Some(true);
     let dated = rustgis_data::time::is_template(file) || ["start", "end", "unit", "interval", "dates"].iter().any(|k| given(k).is_some());
     if !dated && !look.aef && !look.cube {
-        return add_in_place(s, name, file, &look, strict, b(p, "zoom"), probed, anonymous, scaled(p));
+        // Read in place, it takes its system from its header: a `"crs"` given isn't applied, said,
+        // and a refusal for want of one points to a download, which takes it (#4500).
+        let crs_given = ps(p, "crs").is_some_and(|c| !c.trim().is_empty());
+        if crs_given {
+            s.notify(
+                format!("{name}: the \"crs\" given isn't applied: a GeoTIFF read in place at a web address takes its coordinate system from its header; add it with \"whole\": true to download it, which takes the \"crs\""),
+                false,
+            );
+        }
+        return add_in_place(s, name, file, &look, strict, b(p, "zoom"), probed, anonymous, scaled(p)).map_err(|e| {
+            let ways = format!("{}{}", rustgis_data::raster::geotiff::GIVE_CRS, rustgis_data::raster::geotiff::OR_SCAN);
+            if crs_given && e.contains(&ways) {
+                e.replace(&ways, "add it with \"whole\": true and the \"crs\" given (read in place, a web address takes none), or open it with \"as\": \"scan\"")
+            } else {
+                e
+            }
+        });
     }
     // A tile layer's values are drawn as stored unless `"scaled": true` asks for physical units
     // (#3955), its stretch and a range it is given then in those units; said either way

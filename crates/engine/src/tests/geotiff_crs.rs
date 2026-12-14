@@ -340,3 +340,44 @@ fn a_prj_beside_a_tiff_placed_by_the_crs_given_is_said_set_aside() {
         assert!(!s.notices.iter().any(|n| n.text.contains(".prj")), "{:?}", s.notices);
     }
 }
+
+/// A `"crs"` given for a GeoTIFF read in place at a web address isn't applied, which is said, with
+/// the download that takes it; without one nothing is said (#4500).
+#[test]
+fn a_crs_given_for_a_geotiff_read_in_place_by_address_is_said_not_applied() {
+    let (base, _) = super::serve_ranges(rustgis_data::raster::cog::example(512, 128));
+    let url = format!("{base}/scene.tif");
+    let said = |p: Value| {
+        let mut s = Session::new(Project::default());
+        crate::cmd::layer::add_cog(&mut s, &p, &url, true).unwrap();
+        s.notices
+            .iter()
+            .filter(|n| n.text.contains("the \"crs\" given isn't applied"))
+            .map(|n| (n.text.clone(), n.loss()))
+            .collect::<Vec<_>>()
+    };
+    let with = said(json!({"crs": "EPSG:31255"}));
+    assert_eq!(with.len(), 1, "{with:?}");
+    assert!(with[0].0.contains("add it with \"whole\": true") && with[0].1.is_none(), "{with:?}");
+    assert!(said(json!({})).is_empty());
+}
+
+/// A `"crs"` given for a PNG (or JPEG, or PDF page) added as a picture isn't used: it is placed by a
+/// world file and .prj, or not at all, and a notice says so; without one nothing is said.
+#[test]
+fn a_crs_given_for_a_png_is_said_ignored() {
+    let file = TiffFile::new("picture", System::Untagged);
+    let png = file.0.with_extension("png");
+    let img = tiny_skia::Pixmap::new(4, 4).unwrap();
+    img.save_png(&png).unwrap();
+    for crs in [Some("EPSG:31255"), None] {
+        let mut p = json!({"path": png});
+        if let Some(c) = crs {
+            p["crs"] = json!(c);
+        }
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &p).unwrap();
+        let said = s.notices.iter().filter(|n| n.text.contains("the \"crs\" given is ignored: a PNG, JPEG or PDF page")).count();
+        assert_eq!(said, usize::from(crs.is_some()), "{:?}", s.notices);
+    }
+}

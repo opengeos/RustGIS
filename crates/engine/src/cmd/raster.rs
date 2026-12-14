@@ -1132,10 +1132,23 @@ fn keeps_crs(name: &str, scan: bool, read: &Raster) -> bool {
     !scan && (!raster::is_tiff_name(name) || read.crs_given)
 }
 
-/// What a scan says of a `"crs"` given: a picture opened as a scan has no coordinates.
-pub(crate) fn scan_ignores_crs(p: &Value, scan: bool) -> Option<String> {
-    (scan && ps(p, "crs").is_some_and(|c| !c.trim().is_empty()))
-        .then(|| "the \"crs\" given is ignored: a picture opened as a scan has no coordinates".to_string())
+/// What a picture says of a `"crs"` given (`name` its file's): a scan has no coordinates, and a PNG,
+/// JPEG or PDF page takes none from it.
+pub(crate) fn scan_ignores_crs(p: &Value, name: &str, scan: bool) -> Option<String> {
+    if !ps(p, "crs").is_some_and(|c| !c.trim().is_empty()) {
+        return None;
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if scan {
+        Some("the \"crs\" given is ignored: a picture opened as a scan has no coordinates".to_string())
+    } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "pdf") {
+        Some(
+            "the \"crs\" given is ignored: a PNG, JPEG or PDF page is placed by a world file and .prj beside it, or by its own coordinates (a GeoPDF), not by \"crs\""
+                .to_string(),
+        )
+    } else {
+        None
+    }
 }
 
 /// The `"crs"` parameter's text, trimmed; `None` when absent, null or blank.
@@ -2197,7 +2210,7 @@ pub(crate) fn add_named_bytes_read(
             None if wants_pdf_layers(&name, p, page.as_deref(), scan)? => Some(read_shared_pdf(&name, bytes.clone(), page.as_deref())?),
             drawn => drawn,
         };
-        let ignored = raster::elevation_ignores(&name, ps(p, "layer"), ps(p, "crs")).or_else(|| scan_ignores_crs(p, scan));
+        let ignored = raster::elevation_ignores(&name, ps(p, "layer"), ps(p, "crs")).or_else(|| scan_ignores_crs(p, &name, scan));
         let drawn = match drawn {
             Some(DownloadRead::Layers(all)) => {
                 let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
