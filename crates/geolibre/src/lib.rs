@@ -506,6 +506,23 @@ fn own_system(own: &[Option<Crs>]) -> Option<Crs> {
     (usable && own.iter().all(|c| *c == Some(first))).then_some(first)
 }
 
+/// The unit of a system layers are staged in by their own ([`own_system`]), said when it isn't the
+/// metre: a distance given to the tool is read in it, where a run staged in a UTM zone reads metres.
+fn unit_said(crs: Crs) -> String {
+    let m = crs.metres_per_unit();
+    if (m - 1.0).abs() < 1e-12 {
+        return String::new();
+    }
+    let unit = if (m - 0.3048).abs() < 1e-9 {
+        "feet (0.3048 m)".to_string()
+    } else if (m - 0.304_800_609_601_219_2).abs() < 1e-9 {
+        "US survey feet (0.3048006 m)".to_string()
+    } else {
+        format!("units of {m} m")
+    };
+    format!("; its distances are in {unit}, so a distance given to the tool is read in them, not in metres")
+}
+
 /// What a run says of the system the map's vector layers were staged in with no raster input,
 /// `crs` (converted to by `tf`) for data of extent `e` (longitude/latitude), or why it is refused
 /// (#4195). `own` says the layers are all in `crs` ([`own_system`]). A tool measuring on the plane
@@ -531,7 +548,9 @@ fn staging_note(crs: Crs, own: bool, e: &Extent, tf: &Transformer, refuse: bool)
         _ => None,
     };
     let said = match (own, zone) {
-        (true, _) => format!("the map's vector layers are staged in their own system, {}, as they are all in it", crs.label()),
+        (true, _) => {
+            format!("the map's vector layers are staged in their own system, {}, as they are all in it{}", crs.label(), unit_said(crs))
+        }
         (false, Some(zone)) => {
             format!(
                 "the map's vector layers are staged in WGS 84 / UTM zone {}{} (EPSG:{code}), the zone around their centre",
@@ -1053,13 +1072,23 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // A layer written as a table keeps longitude/latitude, so it takes no part.
     let mut raster_crs = Vec::new();
     let mut vector_extents = Vec::new();
+    // What is staged of each: its selection, else the whole layer. The zone is chosen around whole
+    // layers, as before; how far the data reach from its meridian is measured over what is staged.
+    let mut staged_extents = Vec::new();
     let mut own = Vec::new();
     for p in meta.params.iter().filter(|p| p.role == Role::Input) {
         for n in value_of(&p.name).map(names).transpose()?.unwrap_or_default() {
             if let Some(r) = inputs.raster(n) {
                 raster_crs.push(r.raster.crs);
             } else if let Some(ds) = inputs.dataset(n).filter(|ds| !as_table(ds, p.data)) {
-                vector_extents.push(ds.lonlat_extent());
+                let whole = ds.lonlat_extent();
+                let rows = inputs.selection(n);
+                staged_extents.push(if rows.is_empty() {
+                    whole
+                } else {
+                    ds.lonlat_extent_of(rows.iter().filter_map(|&r| ds.features.geometry(r)))
+                });
+                vector_extents.push(whole);
                 // The system it was read in or projected to; given here in longitude/latitude.
                 own.push(ds.crs);
             }
@@ -1071,7 +1100,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // browser's `external_start` both prepare through this. Reproject Vector converts rather than
     // measures, and is the way out, so it isn't refused.
     let staging = if raster_crs.is_empty() {
-        let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+        let e = staged_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
         let in_own = own_system(&own) == Some(crs);
         staging_note(crs, in_own, &e, &tf, id != REPROJECT_VECTOR)
             .map_err(|e| format!("{}: {e}", spec.name))?

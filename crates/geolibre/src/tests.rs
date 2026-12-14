@@ -2126,13 +2126,14 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
 /// out, the same layers in one projected system that suits the whole area, is staged in it.
 #[test]
 fn a_run_too_wide_for_one_zone_is_refused_with_a_way_out() {
-    struct Layers(Vec<Dataset>);
+    /// Layers, and the rows selected in them (by layer name).
+    struct Layers(Vec<Dataset>, Vec<(&'static str, Vec<usize>)>);
     impl Inputs for Layers {
         fn dataset(&self, layer: &str) -> Option<&Dataset> {
             self.0.iter().find(|d| d.name == layer)
         }
-        fn selection(&self, _: &str) -> &[usize] {
-            &[]
+        fn selection(&self, layer: &str) -> &[usize] {
+            self.1.iter().find(|(n, _)| *n == layer).map_or(&[], |(_, rows)| rows.as_slice())
         }
     }
     // Squares at 22°N, each `size`° wide, their west edges at `wests`, given in longitude/latitude
@@ -2164,7 +2165,7 @@ fn a_run_too_wide_for_one_zone_is_refused_with_a_way_out() {
     let params = rustgis_analysis::resolve_params(&spec, &json!({"polygons": "zones", "input": "lakes"})).unwrap();
     let run = |layers: &Layers| prepare_with(&spec, &meta, layers, &params);
     let wide = |own: Option<Crs>| {
-        Layers(vec![squares("zones", &[69.0, 81.0, 93.0], 1.0, own), squares("lakes", &[69.25, 81.25, 93.25], 0.5, own)])
+        Layers(vec![squares("zones", &[69.0, 81.0, 93.0], 1.0, own), squares("lakes", &[69.25, 81.25, 93.25], 0.5, own)], Vec::new())
     };
 
     // 25° wide, in longitude/latitude: refused, with nothing staged or run.
@@ -2186,7 +2187,7 @@ fn a_run_too_wide_for_one_zone_is_refused_with_a_way_out() {
     assert!(run(&wide(Some(Crs::WebMercator))).is_err());
 
     // 1° wide: runs as before, staged in its zone, saying so.
-    let narrow = Layers(vec![squares("zones", &[69.0], 1.0, None), squares("lakes", &[69.25], 0.5, None)]);
+    let narrow = Layers(vec![squares("zones", &[69.0], 1.0, None), squares("lakes", &[69.25], 0.5, None)], Vec::new());
     let job = run(&narrow).unwrap();
     assert_eq!(job.crs, Crs::from_epsg(32642).unwrap());
     assert_eq!(job.files.len(), 2);
@@ -2225,6 +2226,37 @@ fn a_run_too_wide_for_one_zone_is_refused_with_a_way_out() {
         loss.text,
         "Summarize Within: the map's vector layers are staged in their own system, EPSG:32644, as they are all in it; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
     );
+
+    // A selection of the wide layers near the zone's meridian (81°E) is staged in the zone of the
+    // whole layers, 44N, as before, and runs: how far the data reach is measured over what is
+    // staged, not over features the run leaves out.
+    let mut selected = wide(None);
+    selected.1 = vec![("zones", vec![1]), ("lakes", vec![1])];
+    let job = run(&selected).unwrap();
+    assert_eq!(job.crs, Crs::from_epsg(32644).unwrap());
+    let r = finish(&job, &mut [], &[], None);
+    assert!(r.losses.is_empty(), "{:?}", r.losses);
+    assert_eq!(
+        r.messages.first().map(String::as_str),
+        Some("Summarize Within: the map's vector layers are staged in WGS 84 / UTM zone 44N (EPSG:32644), the zone around their centre")
+    );
+    // A selection far from that meridian (69°E) is still refused, by its own reach (12°, not 13°).
+    selected.1 = vec![("zones", vec![0]), ("lakes", vec![0])];
+    let error = run(&selected).unwrap_err();
+    assert!(error.contains("the data reach 12.0° from its central meridian (81°E)"), "{error}");
+
+    // Layers in a system in feet say so: a distance given to the tool is read in feet, not metres.
+    let feet = Crs::from_epsg(2263).unwrap();
+    assert!((feet.metres_per_unit() - 0.304_800_609_601_219_2).abs() < 1e-9);
+    let job = run(&wide(Some(feet))).unwrap();
+    assert_eq!(job.crs, feet);
+    assert_eq!(
+        finish(&job, &mut [], &[], None).messages.first().map(String::as_str),
+        Some(
+            "Summarize Within: the map's vector layers are staged in their own system, EPSG:2263, as they are all in it; its distances are in US survey feet (0.3048006 m), so a distance given to the tool is read in them, not in metres"
+        )
+    );
+    assert_eq!(unit_said(Crs::from_epsg(32644).unwrap()), "", "metres go unsaid");
 
     // Reproject Vector converts rather than measures, and is the way out: never refused.
     let (spec, meta) = spec_of(&manifest("reproject_vector", "Reproject Vector", &["input"])).unwrap();
