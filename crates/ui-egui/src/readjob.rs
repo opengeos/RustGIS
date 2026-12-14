@@ -424,6 +424,8 @@ fn supersede_opens(app: &mut RustGisApp) {
     for (what, why) in left {
         app.session.notify(crate::i18n::fmt("{what} was left: {why}", &[("what", &what), ("why", &why.to_string())]), false);
     }
+    // What was asked for during the opens left was for them, not the one asked for now.
+    drop_after_open(app);
 }
 
 /// Queues an archive or statistics read already admitted by the relay, without dispatching another command.
@@ -1083,9 +1085,14 @@ pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Re
 /// Data asked for while an open was read, held or waiting to be chosen from, once no open is under
 /// way or waiting and it didn't land: dropped, and said not added.
 fn left_after_open(app: &mut RustGisApp) {
-    if opening(app) {
-        return;
+    if !opening(app) {
+        drop_after_open(app);
     }
+}
+
+/// Drops the data asked for during an open that won't land, held or waiting to be chosen from, and
+/// says how much.
+fn drop_after_open(app: &mut RustGisApp) {
     let n = std::mem::take(&mut app.reads.after_open).len() + crate::layerchooser::open_not_landed(app);
     if n == 0 {
         return;
@@ -2699,6 +2706,9 @@ mod tests {
         // The interface doesn't change the project while another is read to open.
         let refused = app.run("layer.rename", json!({"layer": "Cities", "name": "Towns of the world"})).unwrap_err();
         assert!(refused.contains("A project is opening"), "{refused}");
+        // So is a QGIS project's import, which makes a map of its own.
+        let refused = app.run("project.importQgis", json!({"path": "towns.qgs"})).unwrap_err();
+        assert!(refused.contains("A project is opening"), "{refused}");
         // And says so, for controls that don't show what they're answered (the Format pane's).
         assert!(app.session.notices.iter().any(|n| n.error && n.text.contains("A project is opening")), "{:?}", app.session.notices);
         // The Assistant or a script changes it on the session: the open is left.
@@ -2759,7 +2769,7 @@ mod tests {
         std::fs::write(&broken, "not a project").unwrap();
         let layers = app.session.map().layers.len();
         app.run("project.open", json!({"path": broken.display().to_string()})).unwrap();
-        app.run("layer.addData", add).unwrap();
+        app.run("layer.addData", add.clone()).unwrap();
         // A file whose layers are to be chosen (Add Data asks whether to link a GeoJSON file) is
         // dropped too: it was for the project that didn't open.
         let linked = dir.path().join("towns.geojson");
@@ -2770,6 +2780,16 @@ mod tests {
         assert_eq!(app.session.map().layers.len(), layers);
         assert!(app.ui.choosing.is_empty(), "the file asked for the project that didn't open isn't asked about");
         assert!(app.session.notices.iter().any(|n| n.text.starts_with("2 additions asked for")), "{:?}", app.session.notices);
+        // Asked for during an open that another replaces: for that one, so not added to the other.
+        let other = saved_project(dir.path(), "Other");
+        app.run("project.open", params).unwrap();
+        app.run("layer.addData", add.clone()).unwrap();
+        let mark = app.session.notice_mark();
+        app.run("project.open", other).unwrap();
+        landed(&mut app, 60);
+        assert_eq!(app.session.project.name, "Other");
+        assert!(app.session.map().layer_by_name("sites").is_none(), "data asked for the open that was replaced");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("wasn't added")), "{:?}", app.session.notices);
     }
 
     /// An open whose thread the system refuses isn't read on the window: it says so, and the open

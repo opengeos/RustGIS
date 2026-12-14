@@ -4463,13 +4463,14 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
-            // Data asked for while a project opens waits for it, to go into it. Repairing a source
-            // or adding a service's layer changes the project the open replaces: refused.
+            // Data asked for while a project opens waits for it, to go into it. Repairing a source,
+            // adding a service's layer or importing a QGIS project changes the project the open
+            // replaces: refused.
             if readjob::opening(self) {
                 if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase") {
                     return readjob::hold_for_open(self, id, params);
                 }
-                if matches!(id, "service.add" | "layer.repairSource") {
+                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis") {
                     return Err(self.refused_while_opening(id));
                 }
             }
