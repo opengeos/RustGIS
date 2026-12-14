@@ -25,7 +25,9 @@ of its organization or a collaborator, as GitHub labels the reply. The author ma
 override is a deliberate, recorded decision, not a second opinion.
 
 CI runs this on each push and again in the merge queue, which sees replies posted after the last
-push. It needs GH_TOKEN (read access to pull requests), GITHUB_REPOSITORY, and PR_NUMBER or, in the
+push. Explicit human review outcomes are also checked as advisories (see
+`docs/maintaining.md`, Review outcomes); these never change the blocking deferral rule.
+It needs GH_TOKEN (read access to pull requests), GITHUB_REPOSITORY, and PR_NUMBER or, in the
 merge queue, MERGE_GROUP_REF.
 """
 
@@ -50,6 +52,7 @@ THREADS = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      author { login }
       reviewThreads(first: 50, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
         nodes { id path line originalLine comments(first: 100) { %s } }
@@ -132,13 +135,96 @@ def check(threads):
     return refused, unclassified
 
 
-def graphql(query, **variables):
+# An outcome is an explicit human decision, independent of a review bot's wording.
+OUTCOME = re.compile(r"^Review outcome: (fixed|rejected|tracked) (.+)$", re.M)
+DEFERRED = re.compile(r"\b(out of scope|follow[- ]up|separate issue)\b", re.I)
+
+
+def outcome_text(body):
+    """Ignores quoted/template examples; outcomes are unquoted lines outside fenced code."""
+    lines, fence = [], None
+    for line in body.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if fence is None:
+                fence = marker
+            elif fence == marker:
+                fence = None
+        elif fence is None and not stripped.startswith(">"):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def dispositions(threads, repo, verify_issues):
+    """Advisory gaps in accepted outcomes; never guesses that an unclassified finding is a bug."""
+    notices, tracked = [], []
+    issue_url = re.compile(r"https://github\.com/" + re.escape(repo) + r"/issues/([1-9][0-9]*)", re.I)
+    for thread in threads:
+        comments = thread.get("comments") or []
+        if not comments:
+            continue
+        opening, replies = comments[0], comments[1:]
+        if category(opening) == "security":
+            continue  # Public tracking is inappropriate for private vulnerability reports.
+        human = [r for r in replies if (r.get("author") or {}).get("__typename") == "User"
+                 and (r.get("authorAssociation") in MAINTAINERS
+                      or (r.get("author") or {}).get("login") == thread.get("pr_author"))]
+        # Unknown reviewers still participate through a human's explicit deferral or outcome.
+        outcomes = [(r, m) for r in human for m in OUTCOME.finditer(outcome_text(r.get("body") or ""))]
+        deferred = any(DEFERRED.search(outcome_text(r.get("body") or "")) for r in human)
+        if not outcomes and category(opening) not in MUST_FIX and not deferred:
+            continue
+        where = opening.get("url") or f"{thread.get('path')}:{thread.get('line')}"
+        if not outcomes:
+            notices.append(f"{where}: no explicit review outcome; use fixed with evidence, rejected with a reason, or tracked with an issue URL")
+            continue
+        _, outcome = outcomes[-1]
+        kind, detail = outcome.groups()
+        if kind == "tracked":
+            match = issue_url.fullmatch(detail.strip())
+            if match is None:
+                notices.append(f"{where}: tracked outcome needs an issue URL in {repo}")
+            else:
+                tracked.append((where, int(match[1])))
+        elif not detail.strip():
+            notices.append(f"{where}: {kind} outcome needs evidence or a reason")
+    if tracked:
+        try:
+            existing = verify_issues(repo, sorted({number for _, number in tracked}))
+        except (subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            notices.extend(f"{where}: could not verify the tracked issue; check its link" for where, _ in tracked)
+        else:
+            notices.extend(f"{where}: tracked issue does not exist or is not accessible" for where, number in tracked if number not in existing)
+
+    return notices
+
+
+def verify_issues(repo, numbers):
+    """Verifies same-repository issues in batches; a repeated link costs no extra query."""
+    owner, name = repo.split("/", 1)
+    existing = set()
+    for at in range(0, len(numbers), 50):
+        batch = numbers[at:at + 50]
+        fields = " ".join(f"i{n}: issue(number: {n}) {{ number }}" for n in batch)
+        query = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { " + fields + " } }"
+        result = graphql(query, allow_missing=True, owner=owner, name=name)["repository"]
+        existing.update(n for n in batch if result[f"i{n}"])
+    return existing
+
+
+def graphql(query, allow_missing=False, **variables):
     """Runs one GraphQL query through the gh CLI and returns its data."""
     args = ["gh", "api", "graphql", "-f", f"query={query}"]
     for key, value in variables.items():
         args += ["-F" if isinstance(value, int) else "-f", f"{key}={value}"]
-    out = subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True, timeout=120).stdout
-    return json.loads(out)["data"]
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    response = json.loads(result.stdout)
+    errors = response.get("errors") or []
+    missing_only = errors and all(error.get("type") == "NOT_FOUND" for error in errors)
+    if result.returncode and not (allow_missing and response.get("data") and missing_only):
+        raise subprocess.CalledProcessError(result.returncode, args)
+    return response["data"]
 
 
 def fetch(repo, number):
@@ -154,7 +240,7 @@ def fetch(repo, number):
             while more["hasNextPage"]:
                 rest = graphql(MORE_COMMENTS % COMMENTS, id=node["id"], endCursor=more["endCursor"])["node"]["comments"]
                 comments, more = comments + rest["nodes"], rest["pageInfo"]
-            threads.append({**node, "comments": comments})
+            threads.append({**node, "comments": comments, "pr_author": (pr.get("author") or {}).get("login")})
         if not page["pageInfo"]["hasNextPage"]:
             return threads
         cursor = page["pageInfo"]["endCursor"]
@@ -178,7 +264,11 @@ def escape(text):
 def main():
     """Checks the pull request and exits 1 if it defers a finding that must be fixed."""
     number = pr_number()
-    refused, unclassified = check(fetch(os.environ["GITHUB_REPOSITORY"], number))
+    repo = os.environ["GITHUB_REPOSITORY"]
+    threads = fetch(repo, number)
+    refused, unclassified = check(threads)
+    for line in dispositions(threads, repo, verify_issues):
+        print(f"::notice::Review outcome advisory: {escape(line)}")
     for line in unclassified:
         print(f"::notice::Deferred without a review category, not checked: {escape(line)}")
     for line in refused:
