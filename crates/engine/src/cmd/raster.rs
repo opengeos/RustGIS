@@ -3133,8 +3133,17 @@ pub(crate) fn relief_z_adjust(p: &Value, current: Option<ZAdjust>) -> Result<Opt
         }
         return Ok(None);
     }
+    // Left out, a number keeps the layer's; null (or a new adjustment) is the default.
     let base = current.unwrap_or(ZAdjust::DEFAULT);
-    Ok(Some(ZAdjust { power: power.unwrap_or(base.power), factor: factor.unwrap_or(base.factor) }))
+    let pick = |k: &str, given: Option<f64>, kept: f64, default: f64| match p.get(k) {
+        None => kept,
+        Some(Value::Null) => default,
+        Some(_) => given.unwrap_or(default),
+    };
+    Ok(Some(ZAdjust {
+        power: pick("zPower", power, base.power, ZAdjust::DEFAULT.power),
+        factor: pick("zPixelFactor", factor, base.factor, ZAdjust::DEFAULT.factor),
+    }))
 }
 
 /// A Shaded Relief's `"adapt"` (#3149, see `raster.symbology`), `v` being the number of degrees

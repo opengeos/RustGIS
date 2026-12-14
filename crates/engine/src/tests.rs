@@ -4336,6 +4336,12 @@ fn shaded_relief_keeps_its_z_factor_adjusted_to_the_scale() {
         assert!(e.contains("\"z"), "{bad}: {e}");
         assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.05 }), "{bad}: refused, nothing changed");
     }
+    // A null number is its default, not the layer's own, so a preset lights every layer alike.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted", "zPower": null, "zPixelFactor": null})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT));
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 0.8})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPixelFactor": null})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.024 }), "only the null one goes to its default");
     s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": null})).unwrap();
     assert_eq!(adjust(&s), None);
     assert!(!saved(&mut s).contains("shaded-relief-z-scaling"));

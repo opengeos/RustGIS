@@ -6304,10 +6304,6 @@ mod tests {
         assert!(hillshade(&wall, 50.0, 50.0, 270.0, 45.0, 2.0) > 0, "lit without a terrain type");
     }
 
-    /// Flat ground's detail (#3143): a metre above the neighbourhood brightens by 40 at full
-    /// amount, kept within ±80, scaled by the amount and by a weight fading from flat ground to
-    /// none at 4°; past that, and for what isn't a number, nothing moves. A project from before it
-    /// reads as none and saves as it was.
     /// A Shaded Relief that adjusts its Z factor to the scale (#4000) keeps it through a round trip,
     /// and one that doesn't saves without the key and reads from files that never had it.
     #[test]
@@ -6339,6 +6335,10 @@ mod tests {
         assert_eq!(ZAdjust { power: 2.0, factor: f64::MAX }.z_factor(1.0, 1e300), 1.0);
     }
 
+    /// Flat ground's detail (#3143): a metre above the neighbourhood brightens by 40 at full
+    /// amount, kept within ±80, scaled by the amount and by a weight fading from flat ground to
+    /// none at 4°; past that, and for what isn't a number, nothing moves. A project from before it
+    /// reads as none and saves as it was.
     #[test]
     fn flat_ground_detail_moves_the_light_by_height_on_flat_ground_only() {
         let shift = |amount, degrees, above| Flats { amount, size: 6 }.shift(degrees, above);
