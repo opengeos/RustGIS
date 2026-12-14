@@ -548,8 +548,8 @@ loss_codes! {
     ApproximatedStagingScale => (
         "approximated.staging-scale",
         Approximated,
-        "A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.",
-        "Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`)."
+        "A GeoLibre tool's vector layers were staged in the UTM zone they are in, though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.",
+        "Give the layers in a projected system that suits the whole area (Reproject Vector, or `share.exportLayer` with a `crs` and add the file back), such as an equal-area one for areas; or make a layer of the part within a few degrees of the zone's meridian (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it."
     ),
     ApproximatedOverlayShare => (
         "approximated.overlay-share",

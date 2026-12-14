@@ -1965,29 +1965,31 @@ fn assign_projection_vector_is_refused_for_define_projection() {
     assert_eq!((staged.crs, staged.transform), (f.dem.crs, f.dem.transform), "the DEM as it is, in its own system");
 }
 
-/// A run says which system the map's vector layers were staged in, and by how much a tool that measures
-/// on the plane measures too large where the data reach far from the zone's meridian (#4195).
+/// A run says which system the map's vector layers were staged in, and is refused where the data
+/// reach far enough from the zone's meridian that a tool that measures on the plane measures too
+/// large (#4195).
 #[test]
 fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
     let e = |min_x, min_y, max_x, max_y| Extent { min_x, min_y, max_x, max_y };
     let staged_as = |x: Extent| {
-        let crs = working_crs(&[], &[x]);
-        staging_note(crs, &x, &crs.transformer().unwrap())
+        let crs = working_crs(&[], &[x], &[None]);
+        staging_note(crs, false, &x, &crs.transformer().unwrap(), true)
     };
-    let note = |x: Extent| staged_as(x).map(|n| n.text);
-    // The loss code each says with, for `--strict`, Python and MCP.
-    let code = |x: Extent| staged_as(x).map(|n| n.loss);
+    let note = |x: Extent| staged_as(x).unwrap().map(|n| n.text);
+    let refused = |x: Extent| staged_as(x).unwrap_err();
+    // None says it with a loss code: they are plain notes, or a refusal.
+    let code = |x: Extent| staged_as(x).unwrap().map(|n| n.loss);
     let staged = "the map's vector layers are staged in WGS 84 / UTM zone";
+    let way_out = "more than the 0.5% in length allowed. Make a layer of the part in one UTM zone (within about 6° of its central meridian; Make Layer From Selected Features, `select.layerFromSelection`, as a selection alone is staged in its whole layer's zone) and run the tool on it, one zone at a time; or give the layers in one projected system that suits the whole area (an equal-area one for areas), which layers all in one projected system are staged in: Reproject Vector each, or export it with `share.exportLayer` and \"crs\" and add the file back";
     // The issue's zones and lakes, 69°E to 94°E at 22°N–23°N: zone 44N, 13° from its meridian.
     // Lengths there come out 2.22% too large and areas 4.49% (Snyder's series for the ellipsoid's
-    // transverse Mercator scale), said rounded up.
+    // transverse Mercator scale), said rounded up: refused.
     assert_eq!(
-        note(e(69.0, 22.0, 94.0, 23.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
-        ))
+        refused(e(69.0, 22.0, 94.0, 23.0)),
+        format!(
+            "refused: {staged} 44N (EPSG:32644), the zone around their centre, but the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large, {way_out}"
+        )
     );
-    assert_eq!(code(e(69.0, 22.0, 94.0, 23.0)), Some(Some(LossCode::ApproximatedStagingScale)));
     // The west zone alone is in its own zone, near its meridian: only the zone is said, as no loss.
     assert_eq!(note(e(69.0, 22.0, 70.0, 23.0)).as_deref(), Some(&*format!("{staged} 42N (EPSG:32642), the zone around their centre")));
     assert_eq!(code(e(69.0, 22.0, 70.0, 23.0)), Some(None));
@@ -1995,32 +1997,17 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
     // (0.51%, areas 1.03%).
     assert_eq!(note(e(-80.5, -1.0, -75.0, 1.0)).as_deref(), Some(&*format!("{staged} 18N (EPSG:32618), the zone around their centre")));
     assert_eq!(
-        note(e(-81.0, -1.0, -75.0, 1.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 18N (EPSG:32618), the zone around their centre; the data reach 6.0° from its central meridian (75°W), where a tool that measures on the plane measures lengths up to 0.6% and areas up to 1.1% too large"
-        ))
+        refused(e(-81.0, -1.0, -75.0, 1.0)),
+        format!(
+            "refused: {staged} 18N (EPSG:32618), the zone around their centre, but the data reach 6.0° from its central meridian (75°W), where a tool that measures on the plane measures lengths up to 0.6% and areas up to 1.1% too large, {way_out}"
+        )
     );
     // Measured at the latitude nearest the equator: 10°, not 40° (2.52%, 5.11%).
-    assert_eq!(
-        note(e(68.0, 10.0, 94.0, 40.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44N (EPSG:32644), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.6% and areas up to 5.2% too large"
-        ))
-    );
+    assert!(refused(e(68.0, 10.0, 94.0, 40.0)).contains("13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.6% and areas up to 5.2% too large"));
     // South of the equator, likewise.
-    assert_eq!(
-        note(e(68.0, -30.0, 94.0, -22.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
-        ))
-    );
+    assert!(refused(e(68.0, -30.0, 94.0, -22.0)).starts_with(&format!("refused: {staged} 44S (EPSG:32744)")));
     // Across the equator, measured on it (2.61%, 5.28%).
-    assert_eq!(
-        note(e(68.0, -30.0, 94.0, 22.0)).as_deref(),
-        Some(&*format!(
-            "{staged} 44S (EPSG:32744), the zone around their centre; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.7% and areas up to 5.3% too large"
-        ))
-    );
+    assert!(refused(e(68.0, -30.0, 94.0, 22.0)).contains("lengths up to 2.7% and areas up to 5.3% too large"));
     // Wider than 40° of longitude, longitude/latitude; no data, nothing.
     assert_eq!(
         note(e(-100.0, 0.0, -50.0, 10.0)).as_deref(),
@@ -2120,17 +2107,6 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
         finish(&job, &mut [], &[], None).messages,
         [format!("Join Points: {staged} 17N (EPSG:32617), the zone around their centre"), "Join Points finished without output".into()]
     );
-    // A second point 20° east of the first: zone 19N, 12° from its meridian at 42°N. The warning
-    // keeps its loss code under the tool's name, and isn't taken for output either.
-    let mut wide = Fixture::new();
-    let Some(Geometry::Point(first)) = wide.points.features.first().and_then(|f| f.geometry.clone()) else { panic!() };
-    let east = Coord::new(first.x + 20.0, first.y);
-    wide.points.features.push_row(Feature { id: 2, geometry: Some(Geometry::Point(east)), attrs: vec![rustgis_data::Value::Int(2)] });
-    let r = run(&wide, json!({"points": "pts"}), &[]);
-    let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
-    assert!(loss.text.starts_with(&format!("Extract Values: {staged} 19N (EPSG:32619)")), "{}", loss.text);
-    assert_eq!(loss.code, LossCode::ApproximatedStagingScale);
-    assert_eq!(r.messages, [nothing]);
     // It comes before what staging found, which, as before, counts as something said.
     let job = Job {
         tool: "extract_values".into(),
@@ -2143,6 +2119,122 @@ fn a_run_says_the_system_its_vector_inputs_were_staged_in() {
         staging: Some(Note::plain("staged")),
     };
     assert_eq!(finish(&job, &mut [], &[], None).messages, ["staged", "pts: 1 feature left out"]);
+}
+
+/// The issue's runs (#4195): Summarize Within on zones and lakes 25° wide is refused before anything
+/// is staged, saying how far they reach and how to proceed; 1° wide, it runs as before; and the way
+/// out, the same layers in one projected system that suits the whole area, is staged in it.
+#[test]
+fn a_run_too_wide_for_one_zone_is_refused_with_a_way_out() {
+    struct Layers(Vec<Dataset>);
+    impl Inputs for Layers {
+        fn dataset(&self, layer: &str) -> Option<&Dataset> {
+            self.0.iter().find(|d| d.name == layer)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+    // Squares at 22°N, each `size`° wide, their west edges at `wests`, given in longitude/latitude
+    // as a run is given them; `own` is the system each was read in, or projected to.
+    let squares = |name: &str, wests: &[f64], size: f64, own: Option<Crs>| {
+        let mut ds = Dataset::new(name, rustgis_data::GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+        for (i, &w) in wests.iter().enumerate() {
+            let ring = vec![
+                Coord::new(w, 22.0),
+                Coord::new(w + size, 22.0),
+                Coord::new(w + size, 22.0 + size),
+                Coord::new(w, 22.0 + size),
+                Coord::new(w, 22.0),
+            ];
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![rustgis_data::Value::Int(i as i64 + 1)]);
+        }
+        ds.crs = own;
+        ds
+    };
+    let manifest = |id: &str, name: &str, inputs: &[&str]| {
+        let mut params: Vec<Value> = inputs
+            .iter()
+            .map(|p| json!({"name": p, "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}}))
+            .collect();
+        params.push(json!({"name": "output", "io_role": "output", "data_kind": "vector", "required": true, "schema": {"kind": "output"}}));
+        json!({"id": id, "display_name": name, "category": "Vector", "summary": "", "params": params})
+    };
+    let (spec, meta) = spec_of(&manifest("summarize_within", "Summarize Within", &["polygons", "input"])).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"polygons": "zones", "input": "lakes"})).unwrap();
+    let run = |layers: &Layers| prepare_with(&spec, &meta, layers, &params);
+    let wide = |own: Option<Crs>| {
+        Layers(vec![squares("zones", &[69.0, 81.0, 93.0], 1.0, own), squares("lakes", &[69.25, 81.25, 93.25], 0.5, own)])
+    };
+
+    // 25° wide, in longitude/latitude: refused, with nothing staged or run.
+    let error = run(&wide(None)).unwrap_err();
+    assert!(
+        error.starts_with(
+            "Summarize Within: refused: the map's vector layers are staged in WGS 84 / UTM zone 44N (EPSG:32644), the zone around their centre, but the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large, more than the 0.5% in length allowed."
+        ),
+        "{error}"
+    );
+    assert!(error.contains("`select.layerFromSelection`") && error.contains("one projected system that suits the whole area"), "{error}");
+    // Layers in mixed systems, or one in Web Mercator, are staged in a zone as before: refused.
+    let albers = Crs::from_epsg(6933).unwrap();
+    let mut mixed = wide(Some(albers));
+    if let Some(lakes) = mixed.0.get_mut(1) {
+        lakes.crs = None;
+    }
+    assert!(run(&mixed).is_err());
+    assert!(run(&wide(Some(Crs::WebMercator))).is_err());
+
+    // 1° wide: runs as before, staged in its zone, saying so.
+    let narrow = Layers(vec![squares("zones", &[69.0], 1.0, None), squares("lakes", &[69.25], 0.5, None)]);
+    let job = run(&narrow).unwrap();
+    assert_eq!(job.crs, Crs::from_epsg(32642).unwrap());
+    assert_eq!(job.files.len(), 2);
+    let said = finish(&job, &mut [], &[], None).messages;
+    assert_eq!(
+        said.first().map(String::as_str),
+        Some("Summarize Within: the map's vector layers are staged in WGS 84 / UTM zone 42N (EPSG:32642), the zone around their centre")
+    );
+
+    // The way out: the same layers, both in one projected system that suits the whole area (an
+    // equal-area one, EPSG:6933), are staged in it, with no refusal and no loss.
+    let job = run(&wide(Some(albers))).unwrap();
+    assert_eq!(job.crs, albers);
+    let r = finish(&job, &mut [], &[], None);
+    assert!(r.losses.is_empty(), "{:?}", r.losses);
+    assert_eq!(
+        r.messages.first().map(String::as_str),
+        Some("Summarize Within: the map's vector layers are staged in their own system, EPSG:6933, as they are all in it")
+    );
+    let staged = job.files.iter().map(|(_, b)| String::from_utf8_lossy(b).into_owned()).collect::<Vec<_>>();
+    assert!(
+        staged.iter().all(|t| t.starts_with(r#"{"crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::6933"}}"#)),
+        "{staged:?}"
+    );
+    // In metres of that system, as exporting them there gives.
+    let to = albers.transformer().unwrap();
+    let corner = to.from_lonlat(Coord::new(69.0, 22.0)).unwrap();
+    assert!(staged.iter().any(|t| t.contains(&format!("[{},{}]", corner.x, corner.y))), "{corner:?} {staged:?}");
+    // Layers the user put in one UTM zone of their own, too far from it: staged in it as chosen,
+    // with the loss said, not refused.
+    let job = run(&wide(Crs::from_epsg(32644))).unwrap();
+    let r = finish(&job, &mut [], &[], None);
+    let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
+    assert_eq!(loss.code, LossCode::ApproximatedStagingScale);
+    assert_eq!(
+        loss.text,
+        "Summarize Within: the map's vector layers are staged in their own system, EPSG:32644, as they are all in it; the data reach 13.0° from its central meridian (81°E), where a tool that measures on the plane measures lengths up to 2.3% and areas up to 4.5% too large"
+    );
+
+    // Reproject Vector converts rather than measures, and is the way out: never refused.
+    let (spec, meta) = spec_of(&manifest("reproject_vector", "Reproject Vector", &["input"])).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "lakes"})).unwrap();
+    let job = prepare_with(&spec, &meta, &wide(None), &params).unwrap();
+    assert_eq!(job.crs, Crs::from_epsg(32644).unwrap());
+    assert_eq!(
+        finish(&job, &mut [], &[], None).messages.first().map(String::as_str),
+        Some("Reproject Vector: the map's vector layers are staged in WGS 84 / UTM zone 44N (EPSG:32644), the zone around their centre")
+    );
 }
 
 /// Mosaic's summary from runner 1.8.3 says it blends where its inputs overlap, but it keeps one

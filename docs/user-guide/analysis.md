@@ -1832,17 +1832,23 @@ text already uses that separator). Follow the parameter's help if its runner nee
 list syntax, and check the tool's own help for what a weight field left blank means.
 
 - Raster inputs are passed as their own files; vector layers (or their selection) are written
-  in the first raster input's coordinate system, or, with no raster input, the UTM zone around
-  the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
-  With no raster input, the run's messages name that system. A tool that measures on the plane
-  measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
-  of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and
-  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths gain more than 0.5%,
-  the message also says how far, and by how much at most. To measure such data, make a layer of
-  the part within a few degrees of one zone with **Make Layer From Selected Features**
-  (`select.layerFromSelection`) and run the tool on it, since a selection alone is staged in its
-  whole layer's zone; or measure lengths and areas on the ellipsoid with **Calculate Geometry**
-  (`edit.calculateGeometry`).
+  in the first raster input's coordinate system. With no raster input, layers all in one
+  projected system of their own (the one they were read in, or projected to; not Web Mercator)
+  are written in it; otherwise in the UTM zone around the data, in metres, and data spanning more
+  than 40° of longitude stays in degrees. The run's messages name that system. A tool that
+  measures on the plane measures in it, so in a UTM zone a feature far from the zone's central
+  meridian comes out too large: at 22° of latitude, lengths gain about 0.4% at 6° from the
+  meridian, 1.9% at 12° and 5.4% at 20°, and areas 0.9%, 3.8% and 11%. Where the data reach far
+  enough from the zone RustGIS picked that lengths would gain more than 0.5% (about 6° from the
+  meridian at the equator, 6.4° at 22°), the run is refused, saying how far they reach and by how
+  much. To run it, either make a layer of the part in one zone with **Make Layer From Selected
+  Features** (`select.layerFromSelection`) and run the tool on it, one zone at a time (a selection
+  alone is staged in its whole layer's zone); or give the layers in one projected system that
+  suits the whole area, such as an equal-area one for areas, with **Reproject Vector** (never
+  refused itself) or by exporting each with `share.exportLayer` and a `crs` and adding the file
+  back. Layers you put in a UTM zone yourself are staged in it as you chose; far from its meridian,
+  an [`approximated.staging-scale`](loss-codes.md#approximated.staging-scale) notice says by how
+  much they come out too large.
 - The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
   **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
   code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
