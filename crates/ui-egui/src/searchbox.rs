@@ -362,7 +362,7 @@ fn describe(st: &State, row: &Row) -> (String, &'static str, String, Option<Stri
             Some(Hit::Feature { layer, layer_name, field, value, name, .. }) => {
                 let partial = st.results.partial.contains(layer);
                 let group = if partial {
-                    crate::i18n::fmt("{layer} (first rows only)", &[("layer", layer_name)])
+                    crate::i18n::shaped(&crate::i18n::fmt_raw("{layer} (first rows only)", &[("layer", layer_name)]))
                 } else {
                     crate::i18n::shaped(layer_name)
                 };
