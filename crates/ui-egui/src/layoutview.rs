@@ -8,6 +8,7 @@ use crate::RustGisApp;
 use crate::theme::{Tokens, regular, semibold};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rustgis_engine::map::layout::{ElementKind, FrameShape, Layout, PT_PER_MM, frame_camera, line_length};
+use rustgis_engine::render::layout::{frame_map_preview_with, without_graticule};
 use serde_json::json;
 
 mod actions;
@@ -380,7 +381,6 @@ fn pan_pixmap(
     let env = rustgis_engine::render::layout::series_env(layout, maps).ok()?;
     let m = maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(map))?;
     let cam = frame_camera(m, *center, *scale, *bearing, *pitch);
-    use rustgis_engine::render::layout::{frame_map_preview_with, without_graticule};
     without_graticule(m, kind.hides_graticule(), |m| frame_map_preview_with(m, cam, w, h, ppp, &env))
 }
 

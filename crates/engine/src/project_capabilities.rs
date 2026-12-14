@@ -5441,6 +5441,25 @@ mod tests {
         }
     }
 
+    /// A saved step that opens a project from its text requires `layout-map-graticule` when that
+    /// project hides a frame's map graticule, header or not, in a script too.
+    #[test]
+    fn an_opened_project_that_hides_a_map_graticule_requires_it() {
+        let text = include_str!("../../../schema/fixtures/layout_map_graticule.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let on = project.to_string();
+        let off = on.replace("\"hide_graticule\":true", "\"hide_graticule\":false");
+        assert_ne!(on, off);
+        let needs =
+            |id: &str, params: Value| model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&"layout-map-graticule");
+        for (text, wanted) in [(&on, true), (&off, false)] {
+            assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
+            let line = format!("project.openText {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
     /// A saved step that opens a project from its text requires `layout-extent-fill` when that
     /// project fills an outline, header or not, in a script too; and nothing when it doesn't.
     #[test]
