@@ -581,6 +581,12 @@ loss_codes! {
         "An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt) or a style (.stylx, .style) that RustGIS does not use, so it was left out.",
         "Use the toolbox or the style in ArcGIS; the package's data is added without them."
     ),
+    DroppedElement => (
+        "dropped.element",
+        Dropped,
+        "An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.",
+        "Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them."
+    ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
         Approximated,
