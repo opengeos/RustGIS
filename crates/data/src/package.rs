@@ -80,17 +80,24 @@ pub struct Limits {
     pub entries: usize,
     /// The most bytes all files take together, unpacked.
     pub bytes: u64,
-    /// The most bytes the entries' paths take, with every folder they lie in, as the check before
-    /// writing keeps them: what bounds that check's memory and time.
+    /// The most memory, in bytes, the check before writing may take for the entries' paths and
+    /// every folder they lie in: each path's bytes and [`KEY_COST`] for keeping it. This bounds
+    /// that check's memory and time.
     pub names: usize,
 }
+
+/// What keeping one path costs the check before writing beyond its bytes, in memory: its place in
+/// a hash set (with the room the set grows into) and its allocation. Measured at about 100 bytes a
+/// path in the memory a process holds (4 million short paths in a `HashSet<String>`, 64-bit Linux).
+pub const KEY_COST: usize = 112;
 
 impl Default for Limits {
     /// 200,000 entries (a package of a hundred geodatabases has a few thousand) and 64 GiB: room
     /// for a national dataset, refusing an archive that would fill the disk on a bogus header.
-    /// 64 MiB of paths: a package of a few thousand entries takes well under one.
+    /// For the paths, what the computer has room for now ([`memory::planned`]) within 16 MiB and
+    /// 256 MiB: a package of a few thousand entries takes well under 1 MiB.
     fn default() -> Self {
-        Limits { entries: 200_000, bytes: 64 << 30, names: 64 << 20 }
+        Limits { entries: 200_000, bytes: 64 << 30, names: memory::planned(16 << 20, 256 << 20, 1) }
     }
 }
 
@@ -122,16 +129,17 @@ pub struct Unpacked {
 /// The folder `package` unpacks to: beside it, named after it without its extension.
 pub fn folder_for(package: &Path) -> Result<PathBuf> {
     // Without an extension, the folder would have the package's own name.
-    if package.extension().is_none_or(|e| e.is_empty()) {
+    if package.extension().is_none() {
         return Err(DataError::Format(format!(
             "{}: a package's name ends in its extension (.ppkx, .mpkx, .lpkx, .mpk or .lpk), which names \
              the folder it unpacks to; rename the file with its extension",
             package.display()
         )));
     }
+    // `..ppkx` has the stem `.`: the folder the package is in.
     let stem = package
         .file_stem()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .ok_or_else(|| DataError::Format(format!("{}: a package needs a file name to name the folder it unpacks to", package.display())))?;
     Ok(package.with_file_name(stem))
 }
@@ -368,7 +376,9 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
             kept = kept.saturating_add(bytes);
             if kept > limits.names {
                 return Err(DataError::Format(format!(
-                    "{shown}: the package's entries have more or longer names than can be unpacked (over {} MiB of paths)",
+                    "{shown}: checking the package's entries needs more memory than there is room for now (over {} MiB \
+                     for their names and folders); free some memory and open it again, or unpack it with 7-Zip and \
+                     open the data inside",
                     limits.names >> 20
                 )));
             }
@@ -383,7 +393,7 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
             if files.contains(above) {
                 return Err(refused("lies inside a file another entry names, as though it were a folder"));
             }
-            keep(above.len())?;
+            keep(above.len() + KEY_COST)?;
             folders.insert(above.to_string());
         }
         if files.contains(&key) {
@@ -395,7 +405,7 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
         }
         if entry.is_directory() {
             if folders.insert(key.clone()) {
-                keep(key.len())?;
+                keep(key.len() + KEY_COST)?;
             }
             continue;
         }
@@ -408,7 +418,7 @@ fn plan(shown: &str, entries: &[ArchiveEntry], limits: Limits) -> Result<Plan> {
             }
             pkinfo = Some(index);
         }
-        keep(key.len())?;
+        keep(key.len() + KEY_COST)?;
         files.insert(key);
     }
     let pkinfo = pkinfo.ok_or_else(|| {

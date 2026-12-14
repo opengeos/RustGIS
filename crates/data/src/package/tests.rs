@@ -290,7 +290,7 @@ fn past_the_bytes_of_names_is_refused_and_cancel_while_checking_leaves_nothing()
     let dir = tempfile::tempdir().unwrap();
     let package = package_in(dir.path(), sample_entries());
     // A small bound on the paths kept while checking: refused before anything is written.
-    refused(&package, Limits { names: 100, ..Limits::default() }, "more or longer names than can be unpacked");
+    refused(&package, Limits { names: 100, ..Limits::default() }, "or unpack it with 7-Zip");
 
     // Many entries deep in one chain: each folder is kept once, so the default bound holds them.
     let dir = tempfile::tempdir().unwrap();
@@ -574,6 +574,28 @@ fn a_computer_failure_names_the_package() {
     let text = e.to_string();
     assert!(text.contains("Sample.ppkx: reading the package failed"), "{text}");
     assert!(text.contains("isn't allowed"), "the advice for its kind is kept: {text}");
+}
+
+#[test]
+fn many_short_names_deep_are_refused_within_the_memory_they_are_given() {
+    // 200,000 entries, each in its own chain 63 folders deep of one-letter names: millions of
+    // paths, each costing more to keep than its few bytes.
+    let entries: Vec<ArchiveEntry> = (0..199_999u32)
+        .map(|i| ArchiveEntry::new_file(&format!("{i}/{}f", "a/".repeat(MAX_DEPTH - 2))))
+        .chain([ArchiveEntry::new_file(PKINFO)])
+        .collect();
+    let names = 16 << 20;
+    let e = plan("Sample.ppkx", &entries, Limits { names, ..Limits::default() }).err().unwrap().to_string();
+    assert!(e.contains("more memory than there is room for"), "{e}");
+}
+
+#[test]
+fn a_package_named_only_by_its_extension_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("..ppkx");
+    fs::write(&package, archive(sample_entries())).unwrap();
+    let e = unpack(&package).unwrap_err().to_string();
+    assert!(e.contains("needs a file name"), "{e}");
 }
 
 #[test]
