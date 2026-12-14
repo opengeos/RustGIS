@@ -3676,12 +3676,16 @@ impl GpForm {
         for p in spec.params {
             let v = match p.kind {
                 ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::RasterLayer | ParamKind::VectorLayer
-                    if external && !p.required =>
+                    if (external || spec.id == "traceNetwork") && !p.required =>
                 {
                     // A layer it names as its default is what a run without one uses (the
                     // default is filled in then): shown, so the form runs with what it shows.
                     serde_json::from_str::<String>(p.default).ok().filter(|n| !n.is_empty())
                 }
+                ParamKind::VectorLayer if spec.id == "traceNetwork" => active
+                    .filter(|l| l.geometry_type() == GeometryType::Polyline)
+                    .or_else(|| s.map().layers.iter().find(|l| l.geometry_type() == GeometryType::Polyline))
+                    .map(|l| l.name.clone()),
                 ParamKind::Layer => active.map(|l| l.name.clone()),
                 ParamKind::PolygonLayer => active
                     .filter(|l| l.geometry_type() == GeometryType::Polygon)
@@ -10761,6 +10765,17 @@ pub(crate) mod tests {
             &fold(crate::i18n::Lang::from_code("pt").map(|pt| crate::i18n::tr_raw(pt, dissolve.name)).unwrap_or("")),
             dissolve
         ));
+    }
+
+    #[test]
+    fn trace_network_starts_without_barriers() {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        app.run("ui.gp.open", json!({"tool":"traceNetwork"})).unwrap();
+        assert_eq!(app.gp.values.get("starts").map(String::as_str), Some("Cities"));
+        assert!(!app.gp.values.contains_key("barriers"));
+        let layer = app.session.map().layer_by_name(&app.gp.values["network"]).unwrap();
+        assert_eq!(layer.geometry_type(), GeometryType::Polyline);
     }
 
     /// An external tool's optional layer inputs stay empty until they're picked, and its required

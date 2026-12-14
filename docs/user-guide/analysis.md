@@ -500,6 +500,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Buffer | `buffer` | Analysis › Proximity |
 | Near | `near` | Analysis › Proximity |
 | Service Area | `serviceArea` | Analysis › Network |
+| Trace Network | `traceNetwork` | Analysis › Network |
 | OD Cost Matrix | `odCostMatrix` | Analysis › Network |
 | Clip | `clip` | Analysis › Extract |
 | Split | `split` | Analysis › Extract |
@@ -1505,6 +1506,31 @@ instead.
   before it's covered, with the count in the message.
 
 ### Network tools
+
+**Trace Network** (`traceNetwork` in **Run Tool**)
+follows a line layer from a point layer. For example, to find where a spill can reach in 500 metres:
+
+```text
+gp.run={"tool":"traceNetwork","params":{"network":"streams","starts":"spill","direction":"downstream","limit":500}}
+```
+
+Lines join at shared vertices. By default flow follows the vertices from first to last.
+Use `upstream` to reverse the walk or `connected` to travel both ways regardless of flow.
+Select features to restrict the inputs. Starts and optional `barriers`
+snap to the nearest segment within `snapDistance` metres (default 1000). A barrier stops the walk
+at the point itself. Set `includeBarriers` to false to omit the line the barrier snapped to from
+the result. A barrier at a shared vertex stops all onward travel there.
+
+Leave `limit` empty to trace without a limit. A positive distance clips reached segments, measured
+on the WGS 84 ellipsoid in `units` (Meters by default, or Kilometers, Miles or Feet).
+
+
+The default `features` result combines the reached pieces in a multipart line without counting
+shared segments twice. It records `start_fid` (empty for several starts), `length` in the chosen
+units and `line_count` for distinct input features. Set `perStart` to true to separate the traces.
+Empty traces are counted and omitted. A cycle notice counts back edges in the reached graph.
+Alternatively, `"result":"selection"` selects whole reached features on the network layer.
+
 
 **Service Area** (`serviceArea`) and **OD Cost Matrix** (`odCostMatrix`) search a line layer as a
 network, as the Network Analysis workflow's route does: lines join where their vertices meet, each
