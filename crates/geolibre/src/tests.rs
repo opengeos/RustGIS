@@ -2206,7 +2206,7 @@ fn check_glr_report(job: &Job, report: &str) {
     if report.contains("NaN") {
         let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
         assert_eq!(loss.code, LossCode::DroppedValue);
-        assert_eq!(loss.text, "glr report term: 1 value the tool wrote as NaN or infinite in a column of numbers, read as empty");
+        assert_eq!(loss.text, "glr report: 1 value the tool wrote as NaN or infinite in a column of numbers, read as empty");
     } else {
         assert!(r.losses.is_empty(), "{:?}", r.losses);
     }
@@ -2353,4 +2353,52 @@ fn the_passes_over_a_staged_csv_stop_for_cancel() {
     assert!(t.features.value(0, 0).is_null(), "{:?}", t.features.value(0, 0));
     assert_eq!(t.features.value(1, 0), &rustgis_data::Value::Int(1));
     assert_eq!(r.losses.len(), 1, "{:?}", r.losses);
+}
+
+/// A report whose tables each hold a non-finite number gives one notice for the output with the
+/// count of all of them; a table that can't be read is left out of the note, which says why.
+#[test]
+fn a_split_report_says_its_emptied_values_once_and_lists_only_tables_read() {
+    let job = Job {
+        tool: "t".into(),
+        name: "T".into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        outputs: vec![("out.csv".into(), "Out".into())],
+        crs: Crs::LonLat,
+        notes: Vec::new(),
+        staging: None,
+    };
+    let report = "a,b\nx,NaN\ny,2\nterm,c,d\nz,inf,1\nw,NaN,2\n";
+    let r = finish(&job, &mut [("out.csv".into(), report.as_bytes().to_vec())], &[], None);
+    let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
+    assert_eq!(loss.code, LossCode::DroppedValue);
+    assert_eq!(loss.text, "Out: 3 values the tool wrote as NaN or infinite in a column of numbers, read as empty");
+    assert_eq!(r.messages, ["Out: the report holds 2 tables of different widths, each read under its own header: 'Out', 'Out term'"]);
+    // Cancelled while its second table is read, the first is kept and the note lists it alone.
+    struct CancelAfter(std::sync::atomic::AtomicUsize);
+    impl rustgis_data::progress::Probe for CancelAfter {
+        fn cancelled(&self) -> bool {
+            let left = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            self.0.store(left.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
+            left == 0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    let said: Vec<_> = (0..32)
+        .map(|asked| {
+            let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(CancelAfter(asked.into()))));
+            let r = finish(&job, &mut [("out.csv".into(), report.as_bytes().to_vec())], &[], None);
+            let Output::Layers(layers) = r.output else { panic!("expected tables") };
+            (layers.len(), r.messages)
+        })
+        .collect();
+    let one = said.iter().find(|(n, _)| *n == 1).unwrap_or_else(|| panic!("{said:?}"));
+    assert!(one.1.iter().any(|m| m.starts_with("Out term:") && m.contains("cancel")), "{:?}", one.1);
+    assert!(
+        one.1.contains(&"Out: the report holds 2 tables of different widths, each read under its own header: 'Out'".to_string()),
+        "{:?}",
+        one.1
+    );
 }

@@ -1952,15 +1952,17 @@ fn block_name(output: &str, bytes: &[u8], block: &std::ops::Range<usize>, taken:
     (taken.len() + 1..).map(|n| format!("{output} {n}")).find(|n| !taken.contains(n)).unwrap_or(name)
 }
 
-/// What a split report says: the tables it was read as.
-fn blocks_note(output: &str, added: &[String]) -> String {
-    let names: Vec<String> = added.iter().map(|n| format!("'{n}'")).collect();
-    format!("{output}: the report holds {} tables of different widths, each read under its own header: {}", added.len(), names.join(", "))
+/// What a split report says: how many tables it holds, and the ones read (one that couldn't be
+/// read says why).
+fn blocks_note(output: &str, tables: usize, read: &[String]) -> String {
+    let names: Vec<String> = read.iter().map(|n| format!("'{n}'")).collect();
+    format!("{output}: the report holds {tables} tables of different widths, each read under its own header: {}", names.join(", "))
 }
 
 /// [`load`], for a staged `.csv` output (or one table of it) first with its cells that aren't a
-/// finite number emptied in numeric columns ([`non_finite_cells_emptied`]), which is said with
-/// the count. Any other output is read as it is.
+/// finite number emptied in numeric columns ([`non_finite_cells_emptied`]), counted in `emptied`
+/// for the output's one notice ([`emptied_note`]). Any other output is read as it is.
+#[expect(clippy::too_many_arguments, reason = "load's arguments, and the count for the output's one notice")]
 fn load_csv_part(
     file_name: &str,
     bytes: &mut Vec<u8>,
@@ -1969,18 +1971,12 @@ fn load_csv_part(
     dir: Option<&Path>,
     messages: &mut Vec<String>,
     losses: &mut Vec<LossMessage>,
+    emptied: &mut usize,
 ) -> Option<OutputLayer> {
     let csv = Path::new(file_name).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
     if csv {
         match non_finite_cells_emptied(bytes) {
-            Ok(0) => {}
-            Ok(n) => {
-                let what = if n == 1 { "value" } else { "values" };
-                losses.push(LossMessage {
-                    code: LossCode::DroppedValue,
-                    text: format!("{layer_name}: {n} {what} the tool wrote as NaN or infinite in a column of numbers, read as empty"),
-                });
-            }
+            Ok(n) => *emptied += n,
             Err(e) => {
                 messages.push(format!("{layer_name}: {e}"));
                 return None;
@@ -1988,6 +1984,19 @@ fn load_csv_part(
         }
     }
     load(file_name, bytes, layer_name, job, dir, messages, losses)
+}
+
+/// The one notice for an output's cells read as empty ([`load_csv_part`]), all its tables
+/// together, with the count: none when there are none.
+fn emptied_note(output: &str, emptied: usize, losses: &mut Vec<LossMessage>) {
+    if emptied == 0 {
+        return;
+    }
+    let what = if emptied == 1 { "value" } else { "values" };
+    losses.push(LossMessage {
+        code: LossCode::DroppedValue,
+        text: format!("{output}: {emptied} {what} the tool wrote as NaN or infinite in a column of numbers, read as empty"),
+    });
 }
 
 /// Turns a finished run into layers and messages. `files` are the new files in the working
@@ -2035,26 +2044,34 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
         } else {
             Vec::new()
         };
+        let mut emptied = 0;
         if blocks.len() < 2 {
-            if let Some(l) = load_csv_part(f, bytes, name, job, dir, &mut messages, &mut losses) {
+            if let Some(l) = load_csv_part(f, bytes, name, job, dir, &mut messages, &mut losses, &mut emptied) {
                 layers.push(l);
             }
+            emptied_note(name, emptied, &mut losses);
             continue;
         }
         // A report made of tables of different widths (Generalized Linear Regression's model
         // block, then its terms, #4501): each is read as its own table under its own header, so
         // none loses the columns past the first's. The first keeps the output's name; the others
         // are named after their header's first cell.
-        let mut added = Vec::new();
+        // The names given (each block's, read or not) and the tables read, which the note lists:
+        // one that wasn't read has said why.
+        let (mut given, mut read) = (Vec::new(), Vec::new());
         for (i, block) in blocks.iter().enumerate() {
-            let block_name = if i == 0 { name.clone() } else { block_name(name, bytes, block, &added) };
+            let block_name = if i == 0 { name.clone() } else { block_name(name, bytes, block, &given) };
             let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
-            if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses) {
+            if let Some(l) = load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied) {
                 layers.push(l);
+                read.push(block_name.clone());
             }
-            added.push(block_name);
+            given.push(block_name);
         }
-        messages.push(blocks_note(name, &added));
+        emptied_note(name, emptied, &mut losses);
+        if !read.is_empty() {
+            messages.push(blocks_note(name, blocks.len(), &read));
+        }
     }
     // Statistics and other results the tool returns rather than writes (paths of the outputs,
     // which came back as layers, are left out).
