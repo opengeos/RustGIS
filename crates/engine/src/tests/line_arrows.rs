@@ -107,6 +107,30 @@ fn unread_arrow_keys_and_unseen_arrows_are_said() {
         "{notes:?}"
     );
 
+    // Every key the arrow reads is one it doesn't say it ignores.
+    let mark = s.notice_mark();
+    let every: serde_json::Map<String, serde_json::Value> = [
+        ("startWidth", json!(2)),
+        ("endWidth", json!(3)),
+        ("headLength", json!(4)),
+        ("headThickness", json!(5)),
+        ("heads", json!("both")),
+        ("half", json!("left")),
+        ("curved", json!(false)),
+        ("perSegment", json!(false)),
+        ("outline", json!("#336699")),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(every.len(), crate::cmd::layer::ARROW_KEYS.len());
+    s.run("layer.lineStrokes", &json!({"layer": line, "strokes": [{"arrow": every}]})).unwrap();
+    assert!(!said(&s, mark).iter().any(|n| n.contains(" ignores ")), "{:?}", said(&s, mark));
+    let a = s.map().layers.iter().find(|l| l.name == line).unwrap().line_strokes[0].arrow.unwrap();
+    assert_eq!((a.start_width, a.end_width, a.head_length, a.head_thickness), (2.0, 3.0, 4.0, 5.0));
+    assert_eq!((a.heads, a.half, a.curved, a.per_segment), (rustgis_map::ArrowHeads::Both, rustgis_map::ArrowHalf::Left, false, false));
+    assert_eq!(a.outline, Some(Rgba::rgb(0x33, 0x66, 0x99)));
+
     let mark = s.notice_mark();
     let on_points = json!({"layer": point, "strokes": [{"arrow": {}, "markers": {"mark": "circle"}}]});
     s.run("layer.lineStrokes", &on_points).unwrap();
