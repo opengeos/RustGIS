@@ -423,9 +423,17 @@ pub enum Asked {
 }
 
 impl Asked {
-    /// What a raster shown from a file asks of a later read of the same file.
-    pub fn kept(shown: &Raster) -> Asked {
-        if shown.georeferenced { Asked::Kept(shown.crs) } else { Asked::Scan }
+    /// What a raster shown from a file asks of a later read of the same file: a scan is read as
+    /// one, and one the `"crs"` given placed is read in it again. `None` for a file shown in its own
+    /// system, or one assumed (WGS 84 for degrees), read as a fresh read reads it, which says so.
+    pub fn kept(shown: &Raster) -> Option<Asked> {
+        if !shown.georeferenced {
+            Some(Asked::Scan)
+        } else if shown.crs_given {
+            Some(Asked::Kept(shown.crs))
+        } else {
+            None
+        }
     }
 }
 
@@ -2265,7 +2273,7 @@ pub(super) fn read_file_part(
         return Ok(None);
     }
     // Placed as the raster it is a part of is.
-    read_file_revision_part(path, name, pam, file, revision, Some(part), max, same_as.map(Asked::kept))
+    read_file_revision_part(path, name, pam, file, revision, Some(part), max, same_as.and_then(Asked::kept))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4146,6 +4154,24 @@ mod tests {
             [("the \"crs\" given (EPSG:3857) is set aside: the file names its own coordinate system, EPSG:25832, which is used", None)]
         );
         assert!(read("EPSG:25832").lost.is_empty());
+    }
+
+    /// A later read of a file shown in its own system, or one assumed, reads it as a fresh read
+    /// does, saying the assumption again; only one the `"crs"` given placed is read in it again,
+    /// and a scan as one (#4500).
+    #[test]
+    fn a_later_read_keeps_only_a_system_the_crs_given_placed() {
+        let degrees = placed_tiff((7.4, 47.0), 0.01, None);
+        let shown = read_4500(&degrees, None).unwrap();
+        assert!(shown.crs_assumed);
+        assert_eq!(Asked::kept(&shown), None);
+        let again = read_4500(&degrees, Asked::kept(&shown)).unwrap();
+        assert!(again.crs_assumed && again.lost.iter().any(|n| n.loss == Some(LossCode::AssumedCrs)), "{:?}", again.lost);
+        let mgi = Crs::from_epsg(31255).unwrap();
+        let given = read_4500(&issue_4500_tiff(false), Some(Asked::Given(mgi))).unwrap();
+        assert_eq!(Asked::kept(&given), Some(Asked::Kept(mgi)));
+        let scan = read_4500(&issue_4500_tiff(false), Some(Asked::Scan)).unwrap();
+        assert_eq!(Asked::kept(&scan), Some(Asked::Scan));
     }
 
     /// A scan of a file whose usable system comes with a grid that places nothing (a zero pixel

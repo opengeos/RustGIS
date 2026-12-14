@@ -2120,6 +2120,7 @@ fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Rast
             let mut r = geotiff::read_file_with_pam(path, &name, pam, None, asked)?;
             #[cfg(target_arch = "wasm32")]
             let mut r = geotiff::read_asked_with_pam(std::io::BufReader::new(crate::provenance::open(path)?), &name, pam, asked)?;
+            r.lost.extend(given.as_ref().and_then(|_| untagged_ignores_crs(&r, UNTAGGED_FILE)));
             // What reading the system given approximated, when it is the one used.
             if let Some((c, note)) = given
                 && r.crs == c
@@ -2216,7 +2217,7 @@ pub fn read_displayed_tiff(path: &Path, displayed: &Raster) -> Result<Raster> {
     let snapshot = displayed.original_pam_snapshot().map_err(DataError::Format)?;
     snapshot.record_inputs(path);
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster");
-    let mut raster = geotiff::read_file_with_pam(path, name, snapshot.metadata(), Some(displayed), Some(geotiff::Asked::kept(displayed)))?;
+    let mut raster = geotiff::read_file_with_pam(path, name, snapshot.metadata(), Some(displayed), geotiff::Asked::kept(displayed))?;
     snapshot.check(path).map_err(DataError::Format)?;
     if let Some(pam) = snapshot.metadata() {
         raster.apply_tiff_pam(pam);
@@ -2913,6 +2914,18 @@ pub fn given_crs_set_aside(text: &str, own: Crs) -> Result<Option<String>> {
     Ok((given != own).then(|| crs_set_aside(given, own)))
 }
 
+/// What a TIFF with no GeoTIFF tags (read without coordinates) says of a `"crs"` given: there is
+/// nothing for it to place (#4500). `None` for one that has coordinates.
+fn untagged_ignores_crs(read: &Raster, why: &str) -> Option<crate::loss::Note> {
+    (!read.georeferenced).then(|| crate::loss::Note::plain(format!("the \"crs\" given is ignored: {why}")))
+}
+
+/// Why a file on disk with no GeoTIFF tags takes no `"crs"`.
+const UNTAGGED_FILE: &str =
+    "the TIFF has no GeoTIFF tags (no coordinates for it to place), so it opens as a scan, unless a world file and .prj beside it place it";
+/// Why an upload with no GeoTIFF tags takes no `"crs"`.
+const UNTAGGED_UPLOAD: &str = "the TIFF has no GeoTIFF tags (no coordinates for it to place), so it opens as a scan";
+
 /// What a file naming its own usable coordinate system, `own`, says of a `"crs"` given that differs.
 pub(crate) fn crs_set_aside(given: Crs, own: Crs) -> String {
     format!("the \"crs\" given ({}) is set aside: the file names its own coordinate system, {}, which is used", given.label(), own.label())
@@ -2956,6 +2969,7 @@ fn read_tiff_asked(name: &str, bytes: &[u8], given: Option<&str>) -> Result<Rast
         None => geotiff::Asked::Scan,
     };
     let mut r = geotiff::read_asked_with_pam(std::io::Cursor::new(bytes), name, None, Some(asked))?;
+    r.lost.extend(given.as_ref().and_then(|_| untagged_ignores_crs(&r, UNTAGGED_UPLOAD)));
     if let Some((c, note)) = given
         && r.crs == c
     {

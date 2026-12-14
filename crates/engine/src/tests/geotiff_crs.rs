@@ -24,6 +24,8 @@ fn tiff(system: System) -> Vec<u8> {
         (33922, 12, 6, double(&[0.0, 0.0, 0.0, 23_500.0, 269_500.0, 0.0])),
     ];
     match system {
+        // No GeoTIFF tags at all: not even a transform.
+        System::Untagged => entries.retain(|(tag, ..)| *tag < 33550),
         System::None => {}
         System::Local => {
             let keys = [1, 1, 0, 3, 1025, 0, 1, 1, 1026, 34737, 8, 0, 3076, 0, 1, 9001];
@@ -76,6 +78,7 @@ fn tiff(system: System) -> Vec<u8> {
 
 #[derive(Clone, Copy)]
 enum System {
+    Untagged,
     None,
     Local,
     Mgi,
@@ -254,4 +257,60 @@ fn a_geographic_tiff_without_a_code_is_placed_alike_in_place_or_whole() {
         assert_eq!(layer.crs.as_deref(), Some("EPSG:4258"));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `"crs"` given for a TIFF with no GeoTIFF tags has nothing to place: it opens as a scan, and a
+/// notice says the system given is ignored and why, by path and upload alike (#4500).
+#[test]
+fn a_crs_given_for_a_tiff_without_geotiff_tags_is_said_ignored() {
+    use base64::Engine;
+    let file = TiffFile::new("untagged", System::Untagged);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:31255"})).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(tiff(System::Untagged));
+    let mut uploaded = Session::new(Project::default());
+    uploaded.run("layer.addDataBytes", &json!({"fileName": "untagged.tif", "data": data, "crs": "EPSG:31255"})).unwrap();
+    for s in [&s, &uploaded] {
+        assert!(!shown(s).georeferenced);
+        let said: Vec<_> =
+            s.notices.iter().filter(|n| n.text.contains("the \"crs\" given is ignored: the TIFF has no GeoTIFF tags")).collect();
+        assert_eq!(said.len(), 1, "{:?}", s.notices);
+        assert_eq!(said[0].loss(), None);
+        assert_eq!(s.map().layers.last().unwrap().raster.as_ref().unwrap().crs, None);
+    }
+    // Without "crs", nothing of the kind is said.
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file.0})).unwrap();
+    assert!(!s.notices.iter().any(|n| n.text.contains("\"crs\"")), "{:?}", s.notices);
+}
+
+/// A layer placed by the `"crs"` given keeps it only while it places the file: once the file is
+/// replaced by one naming its own system, a reload or a repair reads that and drops the request,
+/// so the project doesn't save a system its file sets aside (#4500).
+#[test]
+fn a_reload_of_a_file_that_now_names_its_system_drops_the_crs_given() {
+    let file = TiffFile::new("replaced", System::None);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:32633"})).unwrap();
+    assert_eq!(s.map().layers.last().unwrap().raster.as_ref().unwrap().crs.as_deref(), Some("EPSG:32633"));
+    std::fs::write(&file.0, tiff(System::Mgi)).unwrap();
+    let mgi = Crs::parse("EPSG:31255").unwrap();
+    // A repair to the same file.
+    let path = file.0.display().to_string();
+    let repaired = s.map().layers.last().unwrap().raster.as_ref().unwrap().relinked(&path, None).unwrap();
+    assert_eq!((repaired.data.as_ref().unwrap().crs, repaired.crs.as_deref()), (mgi, None));
+    // Reload Data.
+    let layer = s.project.maps[0].layers.last_mut().unwrap().raster.as_mut().unwrap();
+    layer.reload().unwrap();
+    assert_eq!((layer.data.as_ref().unwrap().crs, layer.crs.as_deref()), (mgi, None));
+    assert!(layer.data.as_ref().unwrap().lost.iter().any(|n| n.text.contains("the \"crs\" given (EPSG:32633) is set aside")));
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert!(!saved["requires"].as_array().is_some_and(|r| r.contains(&json!("geotiff-crs"))), "{saved}");
+    // The file named none again: still placed by it while kept.
+    let file = TiffFile::new("kept", System::Local);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file.0, "crs": "EPSG:32633"})).unwrap();
+    let layer = s.project.maps[0].layers.last_mut().unwrap().raster.as_mut().unwrap();
+    layer.reload().unwrap();
+    assert_eq!(layer.crs.as_deref(), Some("EPSG:32633"));
 }
