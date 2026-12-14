@@ -584,7 +584,7 @@ pub(crate) fn import_path(app: &mut RustGisApp, path: &str) {
         return;
     }
     // A hidden canvas would draw its discard prompt nowhere; bring it forward first.
-    if app.mb.open && app.mb.dirty() && !app.mb.graph.nodes.is_empty() {
+    if app.mb.open && app.mb.dirty() {
         show_view(app);
     }
     request(app, Pending::Import(path.to_string()));
@@ -641,7 +641,10 @@ fn proceed(app: &mut RustGisApp, p: Pending) {
 
 fn request(app: &mut RustGisApp, p: Pending) {
     // A confirmation is drawn inside the designer: a closed canvas gets no prompt to show.
-    if app.mb.open && app.mb.dirty() && !app.mb.graph.nodes.is_empty() {
+    // An import protects any dirty canvas, even one whose last node was deleted; the other
+    // actions keep their existing empty-canvas rule.
+    let asks = app.mb.dirty() && (!app.mb.graph.nodes.is_empty() || matches!(&p, Pending::Import(_)));
+    if app.mb.open && asks {
         app.mb.confirm = Some(p);
     } else {
         proceed(app, p);
@@ -2092,6 +2095,21 @@ mod tests {
         assert!(!app.mb.shown());
         import_path(&mut app, "/does/not/matter.model.json");
         assert!(app.mb.shown(), "the canvas comes forward so its discard prompt is visible");
+        assert!(matches!(app.mb.confirm, Some(Pending::Import(_))), "{:?}", app.mb.confirm);
+    }
+
+    #[test]
+    fn importing_into_a_dirty_empty_canvas_asks_and_shows_the_designer() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.saved = app.mb.graph.clone();
+        app.mb.graph.nodes.clear();
+        app.mb.graph.edges.clear();
+        app.mb.active = false;
+        assert!(app.mb.dirty() && app.mb.graph.nodes.is_empty() && !app.mb.shown());
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert!(app.mb.shown(), "the hidden canvas comes forward for its discard prompt");
         assert!(matches!(app.mb.confirm, Some(Pending::Import(_))), "{:?}", app.mb.confirm);
     }
 
