@@ -617,7 +617,7 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
         return Err(Gone::Project);
     }
     // Changed since in any way, saved or not: what was read may be older than what was saved.
-    if asked.replaces.is_some_and(|asked| asked != revision(app)) {
+    if asked.replaces.is_some_and(|then| then != revision(app)) {
         return Err(Gone::Edited);
     }
     // A project's import makes a map of its own, and an open replaces them all: neither needs the
@@ -2815,6 +2815,7 @@ mod tests {
         let start = crate::Start { extent: Some("5,45,11,48".into()), ..Default::default() };
         app.start(&start).unwrap();
         assert!(opening(&app), "read on its thread");
+        assert!(app.ui.start_view.is_none(), "the shell's extent waits for the project being read");
         landed(&mut app, 60);
         assert_eq!(app.session.path.as_deref(), Some(std::path::Path::new(&path)), "{:?}", app.session.notices);
         assert!(!app.session.notices.iter().any(|n| n.text.contains("changed after")), "{:?}", app.session.notices);

@@ -1009,8 +1009,11 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
 /// commands on the session, one after another, so the next one sees the project opened. The copy
 /// a script or model runs ahead on ([`super::workflows::ahead_on_copy`]) records what its tools
 /// read and made for the session to take; an open is no tool's result but replaces the session
-/// itself, so it can't be taken that way. Either way the project is put in place here: its repairs, notices and logins as before. A package is one read, and a field package's unpacking one write of each
-/// file it holds (its tile archives, up to its limit), with no Cancel between them.
+/// itself, so it can't be taken that way. Either way the project is put in place here: its repairs,
+/// notices and logins as before.
+///
+/// A package is one read, and a field package's unpacking one write of each file it holds (its
+/// tile archives, up to its limit), with no Cancel between them.
 fn open(s: &mut Session, p: &Value) -> CmdResult {
     let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
     let place = OpenPlace::of(&path)?;

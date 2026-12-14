@@ -4053,7 +4053,11 @@ impl RustGisApp {
         };
         if let Some(e) = extent {
             deferred.push(("map.zoomToExtent", serde_json::json!({"extent": e})));
-            self.ui.start_view = Some(e);
+            // The map view fits it to its size on its first draw: only for the project shown now,
+            // not one still being read, whose view is set as it lands.
+            if !queued {
+                self.ui.start_view = Some(e);
+            }
         } else if projected {
             deferred.push(("map.zoomFull", Value::Null));
         }
