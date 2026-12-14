@@ -905,14 +905,22 @@ fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
         "extras/more/c.shp",
         "empty/readme.txt",
         "parcels.gpkg",
+        "extras/old.aprx",
+        "house.stylx",
+        "p30/legacy.mdb",
+        "p30/a.prj",
         &deep,
         &deep_outside,
     ]);
     let found = contents(dir.path());
     assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
     // Two datasets in `extras` and one beside the folders (an empty folder and the older version
-    // aren't counted), and a folder past the depth in p30 and in `extras`.
-    assert_eq!(found.left_out, [(LeftOut::Outside, 3), (LeftOut::TooDeep, 2)]);
+    // aren't counted), a folder past the depth in p30 and in `extras`, a project in `extras` and a
+    // style beside the folders, and a file no reader opens (not the `.prj`, a companion).
+    assert_eq!(
+        found.left_out,
+        [(LeftOut::Document, 1), (LeftOut::Style, 1), (LeftOut::Outside, 3), (LeftOut::TooDeep, 2), (LeftOut::Unrecognised, 1)]
+    );
     // Without them, nothing.
     let dir = folder_of(&["p30/a.geojson", "p20/old.geojson"]);
     assert!(contents(dir.path()).left_out.is_empty());
@@ -937,13 +945,23 @@ fn a_text_file_is_a_table_when_it_reads_as_one() {
 
 #[test]
 fn every_folder_that_couldn_t_be_removed_is_counted() {
-    let _ = take_unremoved();
+    // A tracker of its own: the program's may be given folders by other tests meanwhile.
+    let tracker = Unremoved::new();
     for i in 0..40 {
-        unremoved(PathBuf::from(format!("/p/.x.unpacking-1-{i}")));
+        tracker.record(PathBuf::from(format!("/p/.x.unpacking-1-{i}")));
     }
-    let (named, total) = take_unremoved();
+    let (named, total) = tracker.take();
     assert_eq!((named.len(), total), (MAX_UNREMOVED_NAMED, 40));
-    assert_eq!(take_unremoved(), (Vec::new(), 0));
+    assert_eq!(tracker.take(), (Vec::new(), 0));
+}
+
+#[test]
+fn a_text_file_that_can_t_be_read_is_counted_as_unreadable() {
+    let dir = folder_of(&["p30/a.geojson"]);
+    let gone = dir.path().join("p30/gone.txt");
+    assert!(looks_tabular(&gone).is_err());
+    assert!(matches!(judge("gone", "txt", &HashSet::new(), &gone), Judged::Unreadable));
+    assert!(matches!(judge("a", "e00", &HashSet::new(), &gone), Judged::Unrecognised));
 }
 
 #[test]

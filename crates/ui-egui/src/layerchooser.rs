@@ -138,7 +138,8 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
         return add(app, json!({"path": path}));
     }
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let slot = list_in_background(path, stop.clone(), |slot, work| crate::work_off_frame("rustgis-list-layers", slot, work));
+    let wake = app.frame_ctx.clone();
+    let slot = list_in_background(path, stop.clone(), wake, |slot, work| crate::work_off_frame("rustgis-list-layers", slot, work));
     let opened = app.session.opened;
     #[cfg(not(target_arch = "wasm32"))]
     let follows_open = crate::reading_a_project(app);
@@ -165,6 +166,7 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
 fn list_in_background(
     path: &str,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: Option<egui::Context>,
     start: impl FnOnce(&crate::Slot<Result<Value, String>>, Box<dyn FnOnce() + Send>),
 ) -> crate::Slot<Result<Value, String>> {
     let slot: crate::Slot<Result<Value, String>> = crate::Slot::default();
@@ -175,6 +177,11 @@ fn list_in_background(
         Box::new(move || {
             let result = list_layers(&listed, stop);
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            // Done, cancelled or failed: the window draws again, so what it says (a folder left
+            // from unpacking a package) is said with the app idle too.
+            if let Some(wake) = wake {
+                wake.request_repaint();
+            }
         }),
     );
     slot
@@ -811,10 +818,13 @@ mod tests {
         let gpkg = gpkg.display().to_string();
         let inline = |_: &crate::Slot<Result<Value, String>>, work: Box<dyn FnOnce() + Send>| work();
         let landed = |slot: crate::Slot<Result<Value, String>>| slot.lock().unwrap().take().expect("the work ran").unwrap();
-        let told = landed(list_in_background(&gpkg, Arc::new(AtomicBool::new(true)), inline));
+        // Stopped (as on Cancel), it still wakes the window, which then says what it left.
+        let wake = egui::Context::default();
+        let told = landed(list_in_background(&gpkg, Arc::new(AtomicBool::new(true)), Some(wake.clone()), inline));
+        assert!(wake.has_requested_repaint(), "the window is woken when the listing ends");
         assert_eq!(told["layers"], json!(["a", "b"]));
         assert!(told.get("link").is_none(), "stopped: no question made: {told}");
-        let free = landed(list_in_background(&gpkg, Arc::new(AtomicBool::new(false)), inline));
+        let free = landed(list_in_background(&gpkg, Arc::new(AtomicBool::new(false)), None, inline));
         assert_eq!(free["link"], json!({"linked": false, "copy": true}), "not stopped: a question: {free}");
     }
 

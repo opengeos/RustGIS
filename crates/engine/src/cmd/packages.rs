@@ -76,16 +76,21 @@ fn item_name(item: &Path) -> String {
     item.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-/// Whether the dataset at `item` can hold several layers, one picked by its name (`"layer"`): a
-/// geodatabase, a GeoPackage, a spreadsheet, a database, a file of a format with layers (GPX, KML,
-/// a drawing) or a raster read through GDAL (its subdatasets).
-fn holds_layers(item: &Path) -> bool {
-    let name = item.to_string_lossy().to_ascii_lowercase();
-    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    ext == "gdb"
-        || matches!(ext, "gpkg" | "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" | "duckdb" | "ddb" | "dwg" | "osm" | "tab" | "gmt")
-        || rustgis_data::formats::by_extension(ext).is_some_and(|f| f.multi_layer_name)
-        || rustgis_data::raster::gdal::is_gdal_raster_name(&name)
+/// Whether `layer` names a layer of the dataset at `dataset`: one `info.fileLayers` lists for it
+/// (as the layer picker offers them), or a PDF's page, which its reader checks itself. Of a
+/// dataset of one layer (a GeoJSON), whose reader would pass the name over, it names nothing.
+fn names_a_layer(dataset: &Path, layer: &str) -> bool {
+    if dataset.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return true;
+    }
+    let mut s = Session::new(crate::Project::default());
+    let Ok(listed) = super::layer::listed_layers(&mut s, &json!({"path": dataset.display().to_string()})) else { return false };
+    ["layers", "rasters"]
+        .iter()
+        .filter_map(|key| listed.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|name| name.eq_ignore_ascii_case(layer))
 }
 
 /// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
@@ -137,7 +142,8 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
             });
             // What is left names a layer only of a dataset that holds several: of another (a
             // GeoJSON), whose reader would pass it over, it names nothing.
-            let found = found.filter(|(item, _, layer)| layer.is_none() || holds_layers(item));
+            let found =
+                found.filter(|(item, _, layer)| layer.as_deref().is_none_or(|layer| names_a_layer(&unpacked.folder.join(item), layer)));
             let Some((item, name, layer)) = found else {
                 let mut listed = names.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
                 if names.len() > MAX_NAMED {
@@ -168,36 +174,66 @@ fn planned() -> Option<u64> {
     memory::share(memory::physical(), memory::held(), memory::available())
 }
 
-/// The bytes the dataset at `path` takes on disk: a folder's files (a geodatabase's), or the file
-/// with those of its name beside it (a Shapefile's `.dbf`).
-fn disk_bytes(path: &Path) -> u64 {
-    let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| if m.is_file() { m.len() } else { 0 });
-    let in_folder = |folder: &Path, keep: &dyn Fn(&Path) -> bool| {
-        std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| keep(p)).map(|p| len(&p)).sum()
+/// How many times its size on disk a dataset may take once read, at most, as the sizing assumes:
+/// a Shapefile's or a geodatabase's features, their attribute columns and geometry as RustGIS
+/// holds them. Fixed and generous rather than measured format by format; a package refused that
+/// would fit can still be added a dataset at a time.
+const READ_FACTOR: u64 = 4;
+
+/// The bytes the datasets at `paths` take on disk, each file counted once: a folder's files (a
+/// geodatabase's), or a file with those of its name beside it (a Shapefile's `.dbf`). Each folder
+/// is listed once; Cancel is looked at between them.
+fn disk_bytes(paths: &[&Path]) -> Result<u64, String> {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    let mut counted: HashSet<PathBuf> = HashSet::new();
+    let mut total = 0u64;
+    let mut add = |path: PathBuf, len: u64| {
+        if counted.insert(path) {
+            total = total.saturating_add(len);
+        }
     };
-    if path.is_dir() {
-        return in_folder(path, &|_| true);
+    // The stems wanted in each folder, and the folders taken whole.
+    let mut stems: BTreeMap<&Path, BTreeSet<std::ffi::OsString>> = BTreeMap::new();
+    for path in paths {
+        if path.is_dir() {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                if let Some(meta) = entry.metadata().ok().filter(std::fs::Metadata::is_file) {
+                    add(entry.path(), meta.len());
+                }
+            }
+        } else if let (Some(folder), Some(stem)) = (path.parent(), path.file_stem()) {
+            stems.entry(folder).or_default().insert(stem.to_ascii_lowercase());
+        }
     }
-    let stem = path.file_stem().map(|s| s.to_ascii_lowercase());
-    match path.parent() {
-        Some(folder) => in_folder(folder, &|p: &Path| p.file_stem().map(|s| s.to_ascii_lowercase()) == stem),
-        None => len(path),
+    for (folder, wanted) in stems {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.file_stem().is_some_and(|stem| wanted.contains(&stem.to_ascii_lowercase()))
+                && let Some(meta) = entry.metadata().ok().filter(std::fs::Metadata::is_file)
+            {
+                add(path, meta.len());
+            }
+        }
     }
+    Ok(total)
 }
 
-/// `opened`, or a refusal when its datasets, read ahead together before any lands, would take
-/// more than the memory planned for ([`planned`]): their size on disk, which a layer's features
-/// take at least once read. One dataset is read by itself, as Add Data reads any file.
+/// `opened`, or a refusal when its datasets, all read before the last lands and all held after,
+/// would take more than the memory planned for ([`planned`]): their size on disk, each file once,
+/// [`READ_FACTOR`] times. One dataset is read by itself, as Add Data reads any file.
 fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
     if opened.members.len() < 2 {
         return Ok(opened);
     }
-    let bytes: u64 = opened.members.iter().filter_map(|m| ps(&m.params, "path")).map(|p| disk_bytes(Path::new(p))).sum();
+    let paths: Vec<&Path> = opened.members.iter().filter_map(|m| ps(&m.params, "path")).map(Path::new).collect();
+    let bytes = disk_bytes(&paths)?;
     match planned() {
-        Some(room) if bytes > room => {
+        Some(room) if bytes.saturating_mul(READ_FACTOR) > room => {
             let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
             Err(format!(
-                "{shown}: its {} datasets take {} on disk, more than the {} of memory RustGIS plans for reading them together; add them one at a time by name with \"layer\" (Add Data's layer picker lists them)",
+                "{shown}: its {} datasets take {} on disk, and up to {READ_FACTOR} times that once read: more than the {} of memory RustGIS plans for reading them together; add them one at a time by name with \"layer\" (Add Data's layer picker lists them)",
                 opened.members.len(),
                 crate::grids::size_text(bytes),
                 crate::grids::size_text(room)
@@ -241,7 +277,11 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     let path = super::layer::s_req(p, "path")?;
     let read = match super::reads::take::<PackageRead>(s, &key(p)) {
         Some(read) => read,
-        None => PackageRead { opened: folder(s, path).and_then(|packages| open(path, &packages, p)) },
+        // Bounded as the read made ahead is: here each dataset is read and added in turn, but the
+        // whole of it is held by the project after (#4159).
+        None => PackageRead {
+            opened: folder(s, path).and_then(|packages| open(path, &packages, p)).and_then(|opened| within_memory(path, opened)),
+        },
     };
     s.say_packages_left_behind();
     let Opened { unpacked, contents, members } = read.opened?;
@@ -262,7 +302,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
             Ok(result) => {
                 match result.get("layers").and_then(Value::as_array) {
                     Some(names) => layers.extend(names.iter().cloned()),
-                    None => layers.extend(result.get("layer").cloned()),
+                    None => layers.extend(result.get("layer").filter(|l| !l.is_null()).cloned()),
                 }
                 added.push(json!({"item": item, "result": result}));
             }
@@ -347,6 +387,10 @@ fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
                 LossCode::DroppedPackageData,
                 if one { "folder or file that couldn't be read" } else { "folders or files that couldn't be read" },
             ),
+            LeftOut::Unrecognised => (
+                LossCode::DroppedPackageData,
+                if one { "file no reader of RustGIS opens (or a link)" } else { "files no reader of RustGIS opens (or links)" },
+            ),
         };
         let part = format!("{n} {what}");
         match said.iter_mut().find(|(c, _)| *c == code) {
@@ -394,6 +438,7 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let mut layers = Vec::new();
     let mut rasters = Vec::new();
     for item in &contents.items {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let name = item_name(item);
         let listing = super::layer::listed_layers(s, &json!({"path": unpacked.folder.join(item).display().to_string()}));
         let own: Vec<String> = listing
@@ -506,7 +551,27 @@ mod tests {
         let one = json!({"path": path.display().to_string(), "layer": "p30/towns.geojson"});
         let ready = ahead(&s, &one, true).unwrap().run_here().unwrap();
         assert!(ready.value.downcast_ref::<PackageRead>().unwrap().opened.is_ok());
+        // Added without a read made ahead (the command line, Python, a script): refused the same.
+        let error = add(&mut s, &p).unwrap_err();
+        assert!(error.contains("add them one at a time by name"), "{error}");
+        assert!(s.map().layers.is_empty());
         PLANNED.with(|planned| planned.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two datasets of one name in a folder (`a.geojson`, `a.csv`) are each counted once, not
+    /// once for each; a Shapefile's parts with it.
+    #[test]
+    fn a_package_s_datasets_are_sized_each_file_once() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, len) in [("a.geojson", 1000), ("a.csv", 1000), ("roads.shp", 300), ("roads.dbf", 200), ("other.txt", 5000)] {
+            std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
+        }
+        let (a, csv, roads) = (dir.join("a.geojson"), dir.join("a.csv"), dir.join("roads.shp"));
+        assert_eq!(disk_bytes(&[&a, &csv]).unwrap(), 2000, "under a limit they fit together");
+        assert_eq!(disk_bytes(&[&a, &csv, &roads]).unwrap(), 2500);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

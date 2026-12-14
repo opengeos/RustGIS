@@ -873,7 +873,9 @@ impl OpenPlace {
         // An Esri package isn't a project RustGIS opens: said by name, with how to get at its data
         // (#4159): on the desktop, Add Data opens it.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(what) = path.extension().and_then(|e| e.to_str()).and_then(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase())) {
+        if let Some(what) =
+            path.extension().and_then(|e| e.to_str()).and_then(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase()))
+        {
             return Err(format!(
                 "{}: {what}: it isn't a RustGIS project; add it with Add Data (layer.addData), which unpacks it and adds the data it holds",
                 path.display()

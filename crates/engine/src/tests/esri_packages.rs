@@ -276,3 +276,32 @@ fn esri_packages_by_address_are_refused_before_anything_is_fetched() {
     assert!(s.map().layers.is_empty());
     assert!(asked.lock().unwrap().is_empty());
 }
+
+#[test]
+fn a_layer_is_picked_by_the_name_its_dataset_lists() {
+    let dir = dir("package-city");
+    let path = dir.0.join("City.mpkx");
+    let model = r#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],"CityObjects":{"r":{"type":"Road","geometry":[{"type":"MultiPoint","lod":"0","boundaries":[0,1]}]},"b":{"type":"Building","geometry":[{"type":"MultiSurface","lod":"0","boundaries":[[[0,1,2,3]]]}]}}}"#;
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", &PKINFO.replace("Project Package", "Map Package")),
+            ("p30/m.city.json", model),
+            ("p30/towns.geojson", &point("A", 1.0, 2.0)),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    let layers: Vec<&str> = listed["layers"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(layers.contains(&"p30/m.city.json/m Road"), "{layers:?}");
+    // A layer the model lists is added by that name.
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/m.city.json/m Road"})).unwrap();
+    assert_eq!(s.map().layers.len(), 1, "{:?}", names(&s));
+    // One it doesn't list, or anything after a GeoJSON's name, is refused with what the package holds.
+    for wrong in ["p30/m.city.json/m Lake", "p30/towns.geojson/nothing"] {
+        let error = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": wrong})).unwrap_err();
+        assert!(error.contains(&format!("no layer '{wrong}' in the package (it holds:")), "{error}");
+    }
+    assert_eq!(s.map().layers.len(), 1);
+}

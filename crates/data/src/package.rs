@@ -1126,28 +1126,45 @@ fn damaged(shown: &str, e: sevenz_rust2::Error) -> DataError {
     }
 }
 
-/// The hidden unpacking folders unpacks couldn't remove (the first few), and how many in all
-/// ([`take_unremoved`]). Kept for the whole program, not the thread that unpacked: an unpack
-/// cancelled on a read thread leaves them for the app to say.
-static UNREMOVED: std::sync::Mutex<(Vec<PathBuf>, usize)> = std::sync::Mutex::new((Vec::new(), 0));
+/// Hidden unpacking folders that couldn't be removed: the first few, and how many in all.
+struct Unremoved(std::sync::Mutex<(Vec<PathBuf>, usize)>);
+
+impl Unremoved {
+    const fn new() -> Self {
+        Unremoved(std::sync::Mutex::new((Vec::new(), 0)))
+    }
+
+    fn record(&self, folder: PathBuf) {
+        let mut u = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (named, total) = &mut *u;
+        *total = total.saturating_add(1);
+        if named.len() < MAX_UNREMOVED_NAMED {
+            named.push(folder);
+        }
+    }
+
+    fn take(&self) -> (Vec<PathBuf>, usize) {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+}
+
+/// The hidden unpacking folders unpacks couldn't remove ([`take_unremoved`]). Kept for the whole
+/// program, not the thread that unpacked: an unpack cancelled on a read thread leaves them for the
+/// app to say.
+static UNREMOVED: Unremoved = Unremoved::new();
 
 /// The most unremoved folders kept by name; a disk refusing them all would otherwise grow the list.
 const MAX_UNREMOVED_NAMED: usize = 16;
 
 fn unremoved(folder: PathBuf) {
-    let mut u = UNREMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (named, total) = &mut *u;
-    *total = total.saturating_add(1);
-    if named.len() < MAX_UNREMOVED_NAMED {
-        named.push(folder);
-    }
+    UNREMOVED.record(folder);
 }
 
 /// The hidden unpacking folders that unpacks, on any thread, couldn't remove since the last call
 /// (their own after an error or Cancel, or one a killed unpack left): the first few, and how many
 /// in all. They take room until someone removes them; the caller says so.
 pub fn take_unremoved() -> (Vec<PathBuf>, usize) {
-    std::mem::take(&mut *UNREMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    UNREMOVED.take()
 }
 
 /// What an unpacked package holds to open: its datasets, in `commondata/` and in one version
@@ -1184,6 +1201,9 @@ pub enum LeftOut {
     TooDeep,
     /// A folder, or an entry in one, that couldn't be read: what it holds isn't known.
     Unreadable,
+    /// A file no reader of RustGIS opens (`.mdb`, `.e00`), or a link, which isn't followed: not
+    /// a companion of a dataset, notes or metadata, or a picture nothing places.
+    Unrecognised,
 }
 
 impl LeftOut {
@@ -1239,17 +1259,16 @@ pub fn contents(folder: &Path) -> Contents {
                 if !outside.is_empty() {
                     *left.entry(LeftOut::Outside).or_default() += outside.len();
                 }
-                // What is nested too deep there, or couldn't be read, may hold data too.
-                for kind in [LeftOut::TooDeep, LeftOut::Unreadable] {
-                    if let Some(n) = ignored.get(&kind) {
-                        *left.entry(kind).or_default() += n;
-                    }
+                // What else is there is left out too: projects, toolboxes, files nested too deep,
+                // unreadable or no reader opens.
+                for (kind, n) in ignored {
+                    *left.entry(kind).or_default() += n;
                 }
             }
         }
         // Datasets beside the folders, at the package's top, are counted too.
         let mut outside = Vec::new();
-        walk_files(folder, Path::new(""), &top, &mut outside, &mut Counts::new());
+        walk_files(folder, Path::new(""), &top, &mut outside, &mut left);
         if !outside.is_empty() {
             *left.entry(LeftOut::Outside).or_default() += outside.len();
         }
@@ -1340,59 +1359,108 @@ fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &
     // Every name there, links among them, for a file's companions (a world file, a `.shp`).
     let beside: HashSet<String> = entries.iter().map(|(name, _)| name.to_lowercase()).collect();
     // Hidden files, RustGIS's own marker among them, aren't the package's data.
-    for (file, _) in entries.iter().filter(|(name, kind)| *kind == Kind::File && !name.starts_with('.')) {
+    for (file, kind) in entries.iter().filter(|(name, _)| !name.starts_with('.')) {
+        // A link isn't followed: counted, not opened.
+        if *kind == Kind::Other {
+            *left.entry(LeftOut::Unrecognised).or_default() += 1;
+            continue;
+        }
+        if *kind != Kind::File {
+            continue;
+        }
         let lowered = file.to_lowercase();
-        let Some((stem, ext)) = lowered.rsplit_once('.') else { continue };
+        let (stem, ext) = lowered.rsplit_once('.').unwrap_or((&lowered, ""));
         if let Some(kind) = LeftOut::of(ext) {
             *left.entry(kind).or_default() += 1;
             continue;
         }
-        if is_data_file(stem, ext, &beside, &path.join(file)) {
-            items.push(relative.join(file));
+        match judge(stem, ext, &beside, &path.join(file)) {
+            Judged::Data => items.push(relative.join(file)),
+            Judged::Passed => {}
+            Judged::Unreadable => *left.entry(LeftOut::Unreadable).or_default() += 1,
+            Judged::Unrecognised => *left.entry(LeftOut::Unrecognised).or_default() += 1,
         }
     }
 }
 
-/// Whether a file of lowercase `stem` and `ext`, among the lowercase names `beside`, is a dataset
-/// of its own.
-fn is_data_file(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> bool {
-    // Metadata and notes, which packages hold beside their data, and a raster's companions.
-    if matches!(ext, "xml" | "html" | "htm" | "ovr" | "aux" | "rrd" | "lock") {
-        return false;
+/// What a file of a package is to [`contents`].
+enum Judged {
+    /// A dataset of its own.
+    Data,
+    /// A part of one (a Shapefile's `.dbf`, a world file), notes or metadata, or a picture nothing
+    /// places: passed over.
+    Passed,
+    /// A text file that couldn't be read to tell.
+    Unreadable,
+    /// A file no reader opens.
+    Unrecognised,
+}
+
+/// What a file of lowercase `stem` and `ext`, among the lowercase names `beside`, is ([`Judged`]).
+fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged {
+    let data = |yes: bool| if yes { Judged::Data } else { Judged::Passed };
+    // Metadata and notes, which packages hold beside their data, and a raster's or a dataset's
+    // companions: its overviews, world file, coordinate system, header, code page, spatial index
+    // or style.
+    if matches!(
+        ext,
+        "xml"
+            | "html"
+            | "htm"
+            | "ovr"
+            | "aux"
+            | "rrd"
+            | "lock"
+            | "prj"
+            | "cpg"
+            | "hdr"
+            | "sbn"
+            | "sbx"
+            | "qix"
+            | "atx"
+            | "fix"
+            | "qml"
+            | "sld"
+            | "md"
+    ) || matches!(ext, "tfw" | "tifw" | "tiffw" | "pgw" | "pngw" | "jgw" | "jpgw" | "jpegw" | "wld" | "gfw" | "j2w" | "bpw")
+    {
+        return Judged::Passed;
     }
     // A text file is a table when it looks like one; otherwise it is notes (a README).
     if ext == "txt" {
-        return looks_tabular(path);
+        return match looks_tabular(path) {
+            Ok(tabular) => data(tabular),
+            Err(_) => Judged::Unreadable,
+        };
     }
     // A Shapefile's companions (its `.dbf` too) belong to its `.shp`.
     if crate::formats::is_companion(ext) && beside.contains(&format!("{stem}.shp")) {
-        return false;
+        return Judged::Passed;
     }
     if matches!(ext, "png" | "jpg" | "jpeg") {
         // A picture is a raster only where a world file beside it places it on the map: looked
         // for among the names there first, so a folder of photos isn't listed again for each.
         let world = crate::raster::world::names(Path::new(&format!("{stem}.{ext}")));
         let named = world.iter().any(|w| beside.contains(&w.to_string_lossy().to_lowercase()));
-        return named && crate::raster::world::places(path);
+        return data(named && crate::raster::world::places(path));
     }
     let name = format!("x.{ext}");
-    crate::formats::by_extension(ext).is_some()
+    let read = crate::formats::by_extension(ext).is_some()
         || crate::raster::is_raster_name(&name)
         // A raster read through GDAL (ERDAS Imagine, JPEG 2000, netCDF…); a geodatabase is a
         // folder, listed by itself.
-        || crate::raster::gdal::is_gdal_raster_name(&name)
+        || crate::raster::gdal::is_gdal_raster_name(&name);
+    if read { Judged::Data } else { Judged::Unrecognised }
 }
 
 /// Whether the text file at `path` begins like a delimited table: its first two lines split into
 /// the same number (two or more) of columns by a comma, tab, semicolon or bar.
-fn looks_tabular(path: &Path) -> bool {
+fn looks_tabular(path: &Path) -> std::io::Result<bool> {
     let mut head = Vec::new();
-    if File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head)).is_err() {
-        return false;
-    }
+    File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head))?;
     let text = String::from_utf8_lossy(&head);
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let (Some(first), Some(second)) = (lines.next(), lines.next()) else { return false };
+    let (Some(first), Some(second)) = (lines.next(), lines.next()) else { return Ok(false) };
     // Each separator counted outside quotes (`1,"A,B",10`), as the delimited-text reader splits.
     let count = |line: &str, d: char| {
         let mut quoted = false;
@@ -1405,10 +1473,10 @@ fn looks_tabular(path: &Path) -> bool {
             })
             .count()
     };
-    [',', '\t', ';', '|'].iter().any(|&d| {
+    Ok([',', '\t', ';', '|'].iter().any(|&d| {
         let n = count(first, d);
         n >= 1 && count(second, d) == n
-    })
+    }))
 }
 
 /// Whether `path` names a file geodatabase's folder (`….gdb`).
