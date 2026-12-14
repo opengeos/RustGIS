@@ -302,7 +302,7 @@ An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pa
 
 ### `dropped.package-data` { #dropped.package-data }
 
-An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), in folders nested too deep to look through, in folders or files that couldn't be read, or in files it doesn't add with the rest (text files, which can't surely be told tables, and files no reader of RustGIS opens), so it was left out.
+An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), in folders nested too deep to look through, in folders or files that couldn't be read, in text files, which may be tables (each is read as one when added by itself), or in files no reader of RustGIS opens, so it was left out.
 
 **What to do:** Add that data by itself: by its path in the package with Add Data's "layer", or from the folder the package was unpacked to, in the packages folder.
 

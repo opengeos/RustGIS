@@ -327,11 +327,31 @@ fn a_text_file_in_a_package_is_counted_and_added_by_itself() {
     assert_eq!(names(&s), ["towns"]);
     let notices = s.notices_since(mark);
     let said = notices.iter().find(|n| n.loss() == Some(LossCode::DroppedPackageData)).map(|n| n.text.clone()).unwrap_or_default();
-    assert!(said.contains("2 files not added with the rest (text files") && said.contains("\"layer\""), "{notices:?}");
+    assert!(
+        said.contains("2 text files, which may be tables: add each by itself to read it as one") && said.contains("\"layer\""),
+        "{notices:?}"
+    );
     // By itself, by its path in the package, it is read as a table.
     s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/stations.txt"})).unwrap();
     assert_eq!(s.map().layers.len(), 2, "{:?}", names(&s));
     // Not a path out of the folder.
     let out = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "../Stations.lpkx"})).unwrap_err();
     assert!(out.contains("no layer '../Stations.lpkx' in the package"), "{out}");
+}
+
+#[test]
+fn a_package_s_left_out_parts_are_said_once_however_often_it_is_listed() {
+    let dir = dir("package-said-once");
+    let path = dir.0.join("Chile.ppkx");
+    std::fs::write(&path, chile()).unwrap();
+    let mut s = session(&dir);
+    let p = json!({"path": path.display().to_string()});
+    let said = |s: &crate::Session, mark| s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedPackageItem)).count();
+    let mark = s.notice_mark();
+    s.run("info.fileLayers", &p).unwrap();
+    assert_eq!(said(&s, mark), 1, "said by the first listing");
+    let mark = s.notice_mark();
+    s.run("info.fileLayers", &p).unwrap();
+    s.run("layer.addData", &p).unwrap();
+    assert_eq!(said(&s, mark), 0, "not again by another listing or the add");
 }

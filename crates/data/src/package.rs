@@ -1201,9 +1201,13 @@ pub enum LeftOut {
     TooDeep,
     /// A folder, or an entry in one, that couldn't be read: what it holds isn't known.
     Unreadable,
-    /// A file no reader of RustGIS opens (`.mdb`, `.e00`), or a link, which isn't followed: not
-    /// a companion of a dataset, notes or metadata, or a picture nothing places.
+    /// A file no reader of RustGIS opens (`.mdb`, `.e00`), an `.xml` that isn't a dataset's
+    /// metadata, a link, which isn't followed, or a hidden folder holding something: not a
+    /// companion of a dataset, notes or metadata, or a picture nothing places.
     Unrecognised,
+    /// A text file (`.txt`, `.dat`), which may be a table or notes: not told apart, so not added
+    /// with the rest; added by itself, it is read as a table.
+    Text,
 }
 
 impl LeftOut {
@@ -1237,7 +1241,14 @@ pub fn contents(folder: &Path) -> Result<Contents> {
     let mut left: Counts = Counts::new();
     let top = listing(folder, &mut left)?;
     for (name, kind) in top.iter().map(|(name, kind)| (name.clone(), *kind)) {
-        if kind != Kind::Folder || name.starts_with('.') {
+        if kind != Kind::Folder {
+            continue;
+        }
+        // A hidden folder isn't looked through; one holding something is counted.
+        if name.starts_with('.') {
+            if holds_any(&folder.join(&name)) {
+                *left.entry(LeftOut::Outside).or_default() += 1;
+            }
             continue;
         }
         if let Some(n) = version_number(&name) {
@@ -1347,6 +1358,12 @@ fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, le
     }
     let entries = listing(&root.join(relative), left)?;
     walk_files(root, relative, &entries, items, left)?;
+    // A hidden folder isn't looked through; one holding something is counted.
+    let hidden = entries.iter().filter(|(name, kind)| *kind == Kind::Folder && name.starts_with('.'));
+    let held = hidden.filter(|(name, _)| holds_any(&root.join(relative).join(name))).count();
+    if held > 0 {
+        *left.entry(LeftOut::Unrecognised).or_default() += held;
+    }
     let mut folders: Vec<PathBuf> = entries
         .iter()
         .filter(|(name, kind)| *kind == Kind::Folder && !name.starts_with('.'))
@@ -1385,9 +1402,15 @@ fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &
             Judged::Data => items.push(relative.join(file)),
             Judged::Passed => {}
             Judged::Unrecognised => *left.entry(LeftOut::Unrecognised).or_default() += 1,
+            Judged::Text => *left.entry(LeftOut::Text).or_default() += 1,
         }
     }
     Ok(())
+}
+
+/// Whether the folder at `path` holds anything: one entry is enough to tell.
+fn holds_any(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// What a file of a package is to [`contents`].
@@ -1397,9 +1420,10 @@ enum Judged {
     /// A part of one (a Shapefile's `.dbf`, a world file, its metadata), notes, or a picture
     /// nothing places: passed over.
     Passed,
-    /// A file no reader opens, or one that can't be told a dataset (a text file, an `.xml` that
-    /// isn't a dataset's metadata): counted, and added by itself if it is one.
+    /// A file no reader opens, or an `.xml` that isn't a dataset's metadata: counted.
     Unrecognised,
+    /// A text file, which may be a table: counted, and added by itself to read it as one.
+    Text,
 }
 
 /// What a file of lowercase `stem` and `ext`, among the lowercase names `beside`, is ([`Judged`]).
@@ -1440,7 +1464,7 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
     // A text file may be a table or notes, which can't be told apart surely (a quoted field may
     // hold separators or lines): counted, and added by itself if it is a table.
     if matches!(ext, "txt" | "dat") {
-        return Judged::Unrecognised;
+        return Judged::Text;
     }
     // A Shapefile's companions (its `.dbf` too) belong to its `.shp`.
     if crate::formats::is_companion(ext) && beside.contains(&format!("{stem}.shp")) {

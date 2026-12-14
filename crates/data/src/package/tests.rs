@@ -878,7 +878,7 @@ fn a_package_s_contents_are_its_common_data_and_its_newest_version_folder() {
     // notes, a text file, are counted too: they may be a table.
     assert_eq!(
         found.left_out,
-        [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1), (LeftOut::Outside, 1), (LeftOut::Unrecognised, 1)]
+        [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1), (LeftOut::Outside, 1), (LeftOut::Text, 1)]
     );
 }
 
@@ -895,8 +895,9 @@ fn versions_are_told_apart_by_number_and_a_package_without_them_is_looked_throug
     let found = contents(dir.path()).unwrap();
     assert_eq!(found.version, None);
     assert_eq!(found.items, [PathBuf::from("data/roads.geojson"), PathBuf::from("parcels.gpkg")]);
-    // The text file is counted (it may be a table); the marker and hidden files aren't.
-    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 1)]);
+    // The text file is counted (it may be a table), and the hidden folder holding a dataset; the
+    // marker isn't.
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1), (LeftOut::Text, 1)]);
 }
 
 #[test]
@@ -925,7 +926,14 @@ fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
     // `.prj`, a companion).
     assert_eq!(
         found.left_out,
-        [(LeftOut::Document, 1), (LeftOut::Style, 1), (LeftOut::Outside, 3), (LeftOut::TooDeep, 2), (LeftOut::Unrecognised, 2)]
+        [
+            (LeftOut::Document, 1),
+            (LeftOut::Style, 1),
+            (LeftOut::Outside, 3),
+            (LeftOut::TooDeep, 2),
+            (LeftOut::Unrecognised, 1),
+            (LeftOut::Text, 1)
+        ]
     );
     // Without them, nothing.
     let dir = folder_of(&["p30/a.geojson", "p20/old.geojson"]);
@@ -934,7 +942,16 @@ fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
 
 #[test]
 fn a_text_file_or_an_xml_that_isn_t_metadata_is_counted_not_guessed() {
-    let dir = folder_of(&["p30/a.geojson", "p30/roads.shp", "p30/roads.dbf", "p30/roads.shp.xml", "p30/dem.tif", "p30/dem.tif.aux.xml"]);
+    let dir = folder_of(&[
+        "p30/a.geojson",
+        "p30/roads.shp",
+        "p30/roads.dbf",
+        "p30/roads.shp.xml",
+        "p30/dem.tif",
+        "p30/dem.tif.aux.xml",
+        "p30/.cache/x.geojson",
+        "p30/.empty/",
+    ]);
     let write = |name: &str, text: &str| fs::write(dir.path().join("p30").join(name), text).unwrap();
     write("stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n");
     write("readme.txt", "Surveyed in 2019, by Ana, Luis and Pedro.\nChecked, approved, filed.\n");
@@ -943,9 +960,11 @@ fn a_text_file_or_an_xml_that_isn_t_metadata_is_counted_not_guessed() {
     write("a.geojson.xml", "<metadata/>");
     let found = contents(dir.path()).unwrap();
     let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-    // Neither text file, nor the CityGML model, is added; the datasets' metadata is passed over.
+    // Neither text file, nor the CityGML model, nor what the hidden folder holds is added; the
+    // datasets' metadata is passed over.
     assert_eq!(names, ["p30/a.geojson", "p30/dem.tif", "p30/roads.shp"]);
-    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 4)]);
+    // The hidden folder holding a dataset is counted, the empty one isn't.
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 2), (LeftOut::Text, 3)]);
 }
 
 #[test]
@@ -972,7 +991,7 @@ fn every_folder_that_couldn_t_be_removed_is_counted() {
 fn a_file_no_reader_opens_is_unrecognised() {
     let gone = Path::new("/nowhere/a.e00");
     assert!(matches!(judge("a", "e00", &HashSet::new(), gone), Judged::Unrecognised));
-    assert!(matches!(judge("a", "txt", &HashSet::new(), gone), Judged::Unrecognised));
+    assert!(matches!(judge("a", "txt", &HashSet::new(), gone), Judged::Text));
 }
 
 #[test]

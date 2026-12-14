@@ -427,9 +427,17 @@ fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
             LeftOut::Unrecognised => (
                 LossCode::DroppedPackageData,
                 if one {
-                    "file not added with the rest (a text file, which may be a table or notes, one no reader opens, or a link)"
+                    "file no reader of RustGIS opens (or a link, or a hidden folder)"
                 } else {
-                    "files not added with the rest (text files, which may be tables or notes, ones no reader opens, or links)"
+                    "files no reader of RustGIS opens (or links, or hidden folders)"
+                },
+            ),
+            LeftOut::Text => (
+                LossCode::DroppedPackageData,
+                if one {
+                    "text file, which may be a table: add it by itself to read it as one"
+                } else {
+                    "text files, which may be tables: add each by itself to read it as one"
                 },
             ),
         };
@@ -475,7 +483,10 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     s.say_packages_left_behind();
     let Opened { contents, unpacked, .. } = opened?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-    say_contents(s, &shown, &contents);
+    // Said once a session for each package, as Add Data says them.
+    if s.packages_said.insert(unpacked.folder.clone()) {
+        say_contents(s, &shown, &contents);
+    }
     let mut layers = Vec::new();
     let mut rasters = Vec::new();
     for item in &contents.items {
