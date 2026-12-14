@@ -922,6 +922,17 @@ impl OpenRead {
 
     /// Reads and parses the file: the long part of an open, which needs no session.
     fn read(self) -> Result<Opened, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rustgis_data::source::duckdb::with_isolated_passwords(|| self.read_file())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.read_file()
+        }
+    }
+
+    fn read_file(self) -> Result<Opened, String> {
         let Self {
             path,
             is_field,
@@ -960,13 +971,6 @@ impl OpenRead {
     }
 }
 
-/// A desktop open whose read started but whose command never ran (cancelled, left, or its read
-/// failed before it): the open project's database logins, set aside as the read started, are
-/// back in use.
-pub fn open_not_landed(s: &mut Session) {
-    super::connections::restore_active(s);
-}
-
 /// The key `project.open` takes its read by: the file as asked for.
 fn open_key(path: &std::path::Path) -> String {
     format!("project.open {}", path.display())
@@ -990,14 +994,7 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
     std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
-    Ok(Some(super::reads::ahead("Open Project", key, move || {
-        // Nothing the file names is read with the open project's database logins: set aside as
-        // the read starts (not while it waits behind another), back if it never lands
-        // ([`open_not_landed`]), as an open here sets them aside before it reads.
-        super::connections::clear_active();
-        read.read()
-    }))
-    .into())
+    Ok(Some(super::reads::ahead("Open Project", key, move || read.read())).into())
 }
 
 /// `project.open`: a project file, or a package (`.rgispkg`, or a field package, `.rgisfield`)
@@ -1017,7 +1014,6 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
 fn open(s: &mut Session, p: &Value) -> CmdResult {
     let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
     let place = OpenPlace::of(&path)?;
-    super::connections::clear_active();
     let read = match super::reads::take::<Result<Opened, String>>(s, &open_key(&path)) {
         Some(read) => read,
         None => OpenRead::new(s, p, path.clone(), &place).read(),
@@ -1028,13 +1024,7 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
         notes,
         #[cfg(not(target_arch = "wasm32"))]
         stamp,
-    } = match read {
-        Ok(opened) => opened,
-        Err(error) => {
-            super::connections::restore_active(s);
-            return Err(error);
-        }
-    };
+    } = read?;
     let OpenPlace { is_field, is_package, origin } = place;
     reset(s, proj)?;
     // The rows a package from home gave are kept on this device. The app keeps them on a thread of
