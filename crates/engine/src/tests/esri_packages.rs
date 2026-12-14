@@ -355,3 +355,50 @@ fn a_package_s_left_out_parts_are_said_once_however_often_it_is_listed() {
     s.run("layer.addData", &p).unwrap();
     assert_eq!(said(&s, mark), 0, "not again by another listing or the add");
 }
+
+#[test]
+fn a_package_of_a_text_table_alone_says_how_to_add_it() {
+    let dir = dir("package-text-alone");
+    let path = dir.0.join("Gauges.lpkx");
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", &PKINFO.replace("Project Package", "Layer Package")),
+            ("p30/stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n"),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    // Whole, it says what it holds and how to add it.
+    let error = s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap_err();
+    assert!(error.contains("holds no dataset RustGIS adds with the rest, but 1 text file, which may be a table"), "{error}");
+    assert!(error.contains("\"layer\" and its path in the package"), "{error}");
+    // By its path, it is added.
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/stations.txt"})).unwrap();
+    assert_eq!(s.map().layers.len(), 1, "{:?}", names(&s));
+}
+
+#[test]
+fn datasets_whose_layers_can_t_be_listed_are_said_in_one_notice() {
+    let dir = dir("package-unlisted");
+    let path = dir.0.join("Broken.ppkx");
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", PKINFO),
+            ("p30/a.gpkg", "not a GeoPackage"),
+            ("p30/b.gpkg", "not one either"),
+            ("p30/towns.geojson", &point("A", 1.0, 2.0)),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(listed["count"], 3, "{listed}");
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).filter(|t| t.contains("couldn't be listed")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("the layers of 2 datasets couldn't be listed") && said[0].contains("p30/a.gpkg") && said[0].contains("p30/b.gpkg")
+    );
+}

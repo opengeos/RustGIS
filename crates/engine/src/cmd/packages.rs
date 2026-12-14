@@ -127,8 +127,17 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
     let contents = package::contents(&unpacked.folder).map_err(|e| e.to_string())?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     let names: Vec<String> = contents.items.iter().map(|item| item_name(item)).collect();
-    if names.is_empty() {
-        return Err(if unpacked.reused {
+    let wanted = ps(p, "layer").map(|l| l.trim().replace('\\', "/")).filter(|l| !l.is_empty());
+    // With nothing to add with the rest, a file named by `"layer"` (a text table) is still added.
+    if names.is_empty() && wanted.is_none() {
+        let texts = contents.left_out.iter().find(|(kind, _)| *kind == LeftOut::Text).map_or(0, |(_, n)| *n);
+        return Err(if texts > 0 {
+            let what = if texts == 1 { "1 text file, which may be a table" } else { &format!("{texts} text files, which may be tables") };
+            format!(
+                "{shown}: the package holds no dataset RustGIS adds with the rest, but {what}, in {}: add one by itself with \"layer\" and its path in the package (p30/stations.txt)",
+                unpacked.folder.display()
+            )
+        } else if unpacked.reused {
             // Its datasets removed from the folder since: unpacked again once the folder is gone.
             format!(
                 "{shown}: the folder it was unpacked to, {}, holds none of its data now; remove that folder to unpack the package again",
@@ -151,7 +160,7 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
         }
         q
     };
-    let members = match ps(p, "layer").map(|l| l.trim().replace('\\', "/")).filter(|l| !l.is_empty()) {
+    let members = match wanted {
         None => contents
             .items
             .iter()
@@ -489,13 +498,14 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     }
     let mut layers = Vec::new();
     let mut rasters = Vec::new();
+    let mut unlisted: Vec<String> = Vec::new();
     for item in &contents.items {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let name = item_name(item);
         let listing = super::layer::listed_layers(s, &listing_params(&unpacked.folder.join(item), p));
-        // Listed by its name still, for Add Data to say what is wrong with it; said here too.
+        // Listed by its name still, for Add Data to say what is wrong with it; said after, once.
         if let Err(e) = &listing {
-            s.notify(format!("{shown}: {name}: its layers couldn't be listed: {e}"), false);
+            unlisted.push(format!("{name} ({e})"));
         }
         let own: Vec<String> = listing
             .as_ref()
@@ -510,6 +520,17 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
         } else {
             layers.push(name);
         }
+    }
+    // One notice for the datasets whose layers couldn't be listed, with how many and the first few.
+    if let Some(first) = unlisted.first() {
+        let text = if unlisted.len() == 1 {
+            format!("{shown}: the layers of 1 dataset couldn't be listed, so it is listed by its name: {first}")
+        } else {
+            let named = unlisted.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join("; ");
+            let more = if unlisted.len() > MAX_NAMED { "; …" } else { "" };
+            format!("{shown}: the layers of {} datasets couldn't be listed, so each is listed by its name: {named}{more}", unlisted.len())
+        };
+        s.notify(text, false);
     }
     let mut out = json!({"count": layers.len(), "layers": layers, "folder": unpacked.folder.display().to_string()});
     if !rasters.is_empty() {
