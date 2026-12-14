@@ -2989,12 +2989,12 @@ fn covers_most(b: &Extent, layer: &Extent) -> bool {
 /// misses the frame's cull extent, so that it can read only the features near the view (#1065).
 /// The draw loop draws a polygon, a line without stacked strokes, and a point without marks or an
 /// image only when its box meets the cull extent (`marked_in`). Labels, diagrams, aggregation
-/// bins, extrusions, graphics, a shore band and a selection drawn with the chunks
-/// ([`selection_apart`]) reach in from beyond the view, so a layer with any of them reads every
-/// feature. The layer's geometry type stands for each feature's: the sources drawn this way
+/// bins, extrusions, graphics, a shore band and a selection drawn with the chunks (one not
+/// `apart`, [`selection_apart`]) reach in from beyond the view, so a layer with any of them reads
+/// every feature. The layer's geometry type stands for each feature's: the sources drawn this way
 /// ([`FeatureSource::streams_chunks`](rustgis_data::source::FeatureSource::streams_chunks),
 /// Shapefiles) hold one kind of shape.
-fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: bool) -> bool {
+fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: bool, apart: bool) -> bool {
     // (A layer with only an obstacle weight reads its view alone: its plain markers, the ones this
     // reads by, count as obstacles where the drawing's cull has their point.)
     let plain = !(labels_drawn && layer.labels.enabled)
@@ -3003,7 +3003,7 @@ fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: boo
         && layer.extrusion.is_none()
         && layer.diagram.is_none()
         && !layer.graphics
-        && (layer.selection.is_empty() || selection_apart(layer))
+        && (layer.selection.is_empty() || apart)
         && !numbers_rows(layer);
     plain
         && match layer.geometry_type() {
@@ -6878,6 +6878,13 @@ fn render_frame_attempt(
         }
         let source = layer.source.as_ref().and_then(|s| s.chunk_source());
         let complete_source = source.is_some();
+        // Whether its selection is drawn as a pass of its own ([`selection_apart`]): not once its
+        // file has changed since it was opened, when the rows it holds may be of another version
+        // than the frame reads, so that each chunk highlights what it draws, as it reads it.
+        let apart = complete_source
+            && !layer.selection.is_empty()
+            && selection_apart(layer)
+            && source.as_ref().is_some_and(|s| s.same_as_opened().is_ok_and(|same| same));
         // A complete chunk traversal can draw even if the window refused row numbering.
         // A window-only export must report that refusal.
         if full_res_rasters
@@ -6911,7 +6918,7 @@ fn render_frame_attempt(
             let view_only = globe.is_none()
                 && !gpu
                 && matches!(labels_to, Labels::Own | Labels::Turned(_))
-                && draws_in_view_only(layer, !display.paused, shore.is_some());
+                && draws_in_view_only(layer, !display.paused, shore.is_some(), apart);
             // On a map drawn in the file's own system.
             let own_map = globe.is_none()
                 && crs != rustgis_data::raster::Crs::LonLat
@@ -6972,7 +6979,7 @@ fn render_frame_attempt(
             let sampling = !full_res_rasters
                 && !record
                 && matches!(labels_to, Labels::Own)
-                && (layer.selection.is_empty() || selection_apart(layer))
+                && (layer.selection.is_empty() || apart)
                 && layer.definition_query.is_none()
                 && layer.display_filters.is_empty()
                 && layer.time.is_none()
@@ -7129,7 +7136,6 @@ fn render_frame_attempt(
         // whole layer, which avoids a second full-size canvas and transparent-intermediate
         // rounding differences: from the rows the layer holds ([`held_selection`]), or from those
         // its chunks kept.
-        let apart = complete_source && selection_apart(layer);
         let selected_order: std::collections::HashMap<u64, usize> = if complete_source && !apart {
             layer.selection.iter().enumerate().filter_map(|(rank, row)| layer.dataset.features.row(*row).map(|f| (f.id(), rank))).collect()
         } else {
@@ -9882,6 +9888,8 @@ fn render_frame_attempt(
                 clip,
                 upright: upright.contains(&layer.id),
                 cull: ctx.cull,
+                ppp: ctx.ppp,
+                map_per_px,
             };
             held_selection::draw(layer, &frame, |g, symbol, strokes, turn| {
                 ctx.highlight(&mut pm, g, symbol, strokes, turn);

@@ -30,6 +30,10 @@ pub(crate) struct Frame<'a> {
     pub upright: bool,
     /// The map extent the frame culls by (none on the globe).
     pub cull: Extent,
+    /// Its pixels a point (scaled by the layer's size factor), and map units a pixel, for how far
+    /// a highlight's marks and strokes reach past its shape.
+    pub ppp: f32,
+    pub map_per_px: f64,
 }
 
 /// Paints, with `paint`, the highlights of `layer`'s selected rows that the frame draws, in the
@@ -53,8 +57,9 @@ pub(crate) fn draw(layer: &mut Layer, frame: &Frame, mut paint: impl FnMut(&Geom
     if let Some((centre, d)) = frame.clip {
         rustgis_map::within_view_distance(&mut rows, &layer.dataset, centre, d);
     }
-    // A selected shape is highlighted if any of it is within a view's width of the view: no mark
-    // or stroke reaches further, and one held far beyond the view isn't drawn for nothing.
+    // A selected shape within a view's width of the view is highlighted without further ado; one
+    // farther off only when its marks or strokes reach the view (an offset mark can), so one held
+    // far beyond the view isn't drawn for nothing.
     let near = frame.cull.padded(1.0, 0.0);
     let shapes = layer.projected_cache();
     let extents = layer.projected_extents();
@@ -78,13 +83,18 @@ pub(crate) fn draw(layer: &mut Layer, frame: &Frame, mut paint: impl FnMut(&Geom
         if frame.upright && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
             continue;
         }
-        if !frame.globe {
-            let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
-            if !e.is_empty() && !e.intersects(&near) {
+        let e = if frame.globe { None } else { Some(extents.get(row).copied().unwrap_or_else(|| g.extent())) };
+        let far = e.filter(|e| !e.is_empty() && !e.intersects(&near));
+        let (symbol, strokes) = styler.style(row);
+        let (marks, turn) = (styler.marks(row, strokes), styler.marker_turn(row));
+        if let Some(e) = far {
+            let strokes = marks.iter().map(|s| s.offset.abs() + s.width.unwrap_or(0.0)).fold(0.0f32, f32::max);
+            let reach = crate::point_marks::reach_turned(&symbol, &marks, turn).max(strokes).max(symbol.size) + symbol.stroke_width + 4.0;
+            let r = f64::from(reach * frame.ppp) * frame.map_per_px;
+            if !Extent::new(e.min_x - r, e.min_y - r, e.max_x + r, e.max_y + r).intersects(&frame.cull) {
                 continue;
             }
         }
-        let (symbol, strokes) = styler.style(row);
-        paint(g, &symbol, &styler.marks(row, strokes), styler.marker_turn(row));
+        paint(g, &symbol, &marks, turn);
     }
 }
