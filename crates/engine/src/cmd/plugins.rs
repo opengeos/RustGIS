@@ -579,7 +579,7 @@ impl Bridge<'_> {
     /// Large layers can therefore hold the window; there is no feature or vertex size cap.
     /// The loop checks a run's Cancel ([`rustgis_data::progress`]) every [`CANCEL_EVERY`] features
     /// only when the caller carries a progress probe; on the window thread that check is a no-op.
-    fn features(&self, p: &Value) -> CmdResult {
+    fn features(&mut self, p: &Value) -> CmdResult {
         let id = self.s.layer_id(p)?;
         let l = self.s.map().layer(id).ok_or("no such layer")?;
         if l.is_raster() {
@@ -687,6 +687,9 @@ impl Bridge<'_> {
                     o.insert("row".into(), json!(row));
                 }
             }
+        }
+        if let Some(note) = rustgis_data::io::geojson_names_note(&ds, &ds.name) {
+            self.s.say(note.prefixed("host.features"));
         }
         Ok(gj)
     }
@@ -1456,6 +1459,36 @@ mod tests {
         assert!(s.undo());
         let undone = seen(&mut s, &view);
         assert_ne!(edited.layers, undone.layers);
+    }
+
+    /// Only properties actually returned to the plugin can have a changed name.
+    #[test]
+    fn geojson_input_renames_are_reported_by_host_features() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-rename", &[])).unwrap();
+        let plugin = rustgis_plugins::load(pkg, "test").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        let fetches = fetch::Calls::for_plugin("eng-rename");
+        let mut bridge = Bridge { s: &mut s, plugin, fetches };
+        for second in ["v_1", "v"] {
+            let fields = ["v", second].map(|n| Field::new(n, FieldType::Integer)).to_vec();
+            let mut ds = Dataset::new("pts", GeometryType::Point, fields);
+            for _ in 0..2 {
+                ds.push(None, (3..=4).map(rustgis_data::Value::Int).collect());
+            }
+            let id = crate::cmd::layer::add_dataset(bridge.s, ds);
+            for limit in [0, 2] {
+                let mark = bridge.s.notice_mark();
+                let fc = bridge.call("host.features", &json!({"layer":id,"limit":limit})).unwrap();
+                if limit > 0 {
+                    assert_eq!(fc["features"][0]["properties"], json!({"v":3,"v_1":4}));
+                }
+                let changed =
+                    bridge.s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedFieldName));
+                assert_eq!(changed.count(), usize::from(limit > 0 && second == "v"));
+            }
+        }
+        rustgis_plugins::unload("eng-rename");
     }
 
     /// The declaration check sees a plugin's host call too (#2696): a command declared as not
