@@ -215,6 +215,36 @@ fn another_package_of_the_name_goes_to_a_numbered_folder_and_each_is_found_again
 }
 
 #[test]
+fn a_package_whose_name_differs_only_in_case_or_form_counts_the_folder_as_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    // `Chile`, a folder of the user's; then `chile.ppkx` and `CHILE.ppkx` (two other packages), and
+    // `Chile` written with an `é`-like combining mark in another Unicode form.
+    fs::create_dir_all(dir.path().join("Packages/Chile")).unwrap();
+    let make = |name: &str, extra: &str| {
+        let mut entries = sample_entries();
+        entries.push(file("p20/which.txt", extra));
+        let package = dir.path().join(name);
+        fs::write(&package, archive(entries)).unwrap();
+        package
+    };
+    let lower = make("chile.ppkx", "lower");
+    let first = unpack(&lower).unwrap();
+    assert_eq!(first.folder, dir.path().join("Packages/chile (2)"));
+    let upper = make("CHILE.ppkx", "upper");
+    assert_eq!(unpack(&upper).unwrap().folder, dir.path().join("Packages/CHILE (3)"));
+    // Each is found again, and the user's folder is left as it is.
+    assert!(unpack(&lower).unwrap().reused);
+    assert_eq!(unpack(&upper).unwrap().folder, dir.path().join("Packages/CHILE (3)"));
+    assert!(fs::read_dir(dir.path().join("Packages/Chile")).unwrap().next().is_none());
+
+    assert_eq!(Place::number("caf\u{e9}", "cafe\u{301} (4)"), Some(4));
+    assert_eq!(Place::number("Chile", "CHILE"), Some(1));
+    assert_eq!(Place::number("Chile", "Chile (1)"), None);
+    assert_eq!(Place::number("Chile", "Chile (x)"), None);
+    assert_eq!(Place::number("Chile", "Chilean"), None);
+}
+
+#[test]
 fn entries_leading_out_of_the_folder_are_refused_and_nothing_is_written() {
     for (name, why) in [
         ("../evil.txt", "leads out of the folder"),

@@ -333,12 +333,17 @@ impl Place {
     }
 
     /// Which of the names for packages called `name` `found` is, if it is one.
+    ///
+    /// Names are compared as one file on Windows and macOS: without regard to case or Unicode form
+    /// (`Chile`, `chile` and `CHILE` are one name).
     fn number(name: &str, found: &str) -> Option<u32> {
-        if found == name {
+        let name = folded_name(name);
+        if folded_name(found) == name {
             return Some(1);
         }
-        let n: u32 = found.strip_prefix(name)?.strip_prefix(" (")?.strip_suffix(')')?.parse().ok()?;
-        (2..=MAX_SAME_NAME).contains(&n).then_some(n)
+        let (base, n) = found.strip_suffix(')')?.rsplit_once(" (")?;
+        let n: u32 = n.parse().ok()?;
+        (folded_name(base) == name && (2..=MAX_SAME_NAME).contains(&n)).then_some(n)
     }
 }
 
@@ -574,6 +579,15 @@ fn relative_path(name: &str) -> std::result::Result<Option<PathBuf>, &'static st
     Ok(Some(path))
 }
 
+/// Syncs a folder's list of names to the disk, as `io.rs` does: best effort, and not on Windows,
+/// which can't open a folder without `unsafe` code.
+fn sync_folder(folder: &Path) {
+    #[cfg(unix)]
+    let _ = File::open(folder).and_then(|f| f.sync_all());
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
 /// Whether `part` is a device name Windows keeps (`CON`, `aux.txt`, `COM1`…), in any case.
 fn reserved_on_windows(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
@@ -588,9 +602,14 @@ fn reserved_on_windows(part: &str) -> bool {
 /// a system that ignores case or the form (`é` written as one character or as two) are told apart
 /// from two files.
 fn folded(path: &Path) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    let parts: Vec<String> = path.iter().map(|p| p.to_string_lossy().nfc().collect::<String>().to_lowercase()).collect();
+    let parts: Vec<String> = path.iter().map(|p| folded_name(&p.to_string_lossy())).collect();
     parts.join("/")
+}
+
+/// One part of a path, folded as [`folded`] does.
+fn folded_name(part: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    part.nfc().collect::<String>().to_lowercase()
 }
 
 /// Writes one entry inside `root` (a folder this unpack made, so nothing in it is a link), copying
@@ -865,7 +884,9 @@ impl Staging {
     /// marker can't leave it without them (each file was synced as it was written). The folders
     /// are synced as `io.rs` syncs one: best effort, and not on Windows, which can't open one.
     fn check_and_sync(&self, shown: &str, entries: &[ArchiveEntry]) -> Result<()> {
-        let mut folders = HashSet::from([self.path.clone()]);
+        // The folders from the root down to the last entry's, each synced once the walk leaves it
+        // (again, if the archive comes back to it): at most a path's depth held at a time.
+        let mut open: Vec<PathBuf> = vec![self.path.clone()];
         for (index, entry) in entries.iter().enumerate() {
             if index % 1024 == 0 {
                 progress::check()?;
@@ -881,14 +902,19 @@ impl Staging {
                     relative.display()
                 )));
             }
-            folders.extend(path.parent().map(Path::to_path_buf));
+            let Some(parent) = path.parent() else { continue };
+            while open.last().is_some_and(|last| !parent.starts_with(last)) {
+                open.pop().inspect(|folder| sync_folder(folder));
+            }
+            let mut down = open.last().cloned().unwrap_or_else(|| self.path.clone());
+            for part in parent.strip_prefix(&down).map(|rest| rest.iter().collect::<Vec<_>>()).unwrap_or_default() {
+                down.push(part);
+                open.push(down.clone());
+            }
         }
-        #[cfg(unix)]
-        for folder in folders {
-            let _ = File::open(&folder).and_then(|f| f.sync_all());
+        while let Some(folder) = open.pop() {
+            sync_folder(&folder);
         }
-        #[cfg(not(unix))]
-        let _ = folders;
         Ok(())
     }
 
