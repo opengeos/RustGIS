@@ -305,3 +305,33 @@ fn a_layer_is_picked_by_the_name_its_dataset_lists() {
     }
     assert_eq!(s.map().layers.len(), 1);
 }
+
+#[test]
+fn a_text_file_in_a_package_is_counted_and_added_by_itself() {
+    let dir = dir("package-text");
+    let path = dir.0.join("Stations.lpkx");
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", &PKINFO.replace("Project Package", "Layer Package")),
+            ("p30/stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n"),
+            ("p30/readme.txt", "Surveyed in 2019, by Ana, Luis and Pedro.\nChecked, approved, filed.\n"),
+            ("p30/towns.geojson", &point("A", 1.0, 2.0)),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    // Neither text file is added with the rest; both are said, with how to add one.
+    assert_eq!(names(&s), ["towns"]);
+    let notices = s.notices_since(mark);
+    let said = notices.iter().find(|n| n.loss() == Some(LossCode::DroppedPackageData)).map(|n| n.text.clone()).unwrap_or_default();
+    assert!(said.contains("2 files not added with the rest (text files") && said.contains("\"layer\""), "{notices:?}");
+    // By itself, by its path in the package, it is read as a table.
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/stations.txt"})).unwrap();
+    assert_eq!(s.map().layers.len(), 2, "{:?}", names(&s));
+    // Not a path out of the folder.
+    let out = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "../Stations.lpkx"})).unwrap_err();
+    assert!(out.contains("no layer '../Stations.lpkx' in the package"), "{out}");
+}

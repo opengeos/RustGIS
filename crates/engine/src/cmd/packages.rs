@@ -79,25 +79,52 @@ fn item_name(item: &Path) -> String {
 /// Whether `layer` names a layer of the dataset at `dataset`: one `info.fileLayers` lists for it
 /// (as the layer picker offers them), or a PDF's page, which its reader checks itself. Of a
 /// dataset of one layer (a GeoJSON), whose reader would pass the name over, it names nothing.
-fn names_a_layer(dataset: &Path, layer: &str) -> bool {
+/// Listed with `p`'s options (its `crs`, which a model file may need); a listing that fails is
+/// the error.
+fn names_a_layer(dataset: &Path, layer: &str, p: &Value) -> Result<bool, String> {
     if dataset.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-        return true;
+        return Ok(true);
     }
     let mut s = Session::new(crate::Project::default());
-    let Ok(listed) = super::layer::listed_layers(&mut s, &json!({"path": dataset.display().to_string()})) else { return false };
-    ["layers", "rasters"]
+    let listed = super::layer::listed_layers(&mut s, &listing_params(dataset, p))?;
+    Ok(["layers", "rasters"]
         .iter()
         .filter_map(|key| listed.get(*key).and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)
-        .any(|name| name.eq_ignore_ascii_case(layer))
+        .any(|name| name.eq_ignore_ascii_case(layer)))
+}
+
+/// `info.fileLayers`'s parameters for the dataset at `dataset`, with the options `p` gives it
+/// (`crs`).
+fn listing_params(dataset: &Path, p: &Value) -> Value {
+    let mut q = json!({"path": dataset.display().to_string()});
+    if let Some(crs) = p.get("crs").filter(|c| !c.is_null()) {
+        q["crs"] = crs.clone();
+    }
+    q
+}
+
+/// A file inside the folder `unpacked` named by `want` (a path inside the package, `/` between its
+/// parts), when it is one: a file the package holds that isn't added with the rest (a text file,
+/// data outside the folders looked through), added by itself. Not a link, a hidden file, or a path
+/// out of the folder.
+fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = want.split('/').collect();
+    let plain = parts.iter().all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':']));
+    if !plain {
+        return None;
+    }
+    let relative: PathBuf = parts.iter().collect();
+    let full = unpacked.join(&relative);
+    std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()).then_some(relative)
 }
 
 /// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
 /// `"layer"` names, or every dataset.
 fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
     let unpacked = package::unpack_within(Path::new(path), packages, package::Limits::default()).map_err(|e| e.to_string())?;
-    let contents = package::contents(&unpacked.folder);
+    let contents = package::contents(&unpacked.folder).map_err(|e| e.to_string())?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     let names: Vec<String> = contents.items.iter().map(|item| item_name(item)).collect();
     if names.is_empty() {
@@ -138,12 +165,20 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
             let found = contents.items.iter().zip(&names).find_map(|(item, name)| {
                 let own: Vec<&str> = name.split('/').collect();
                 let same = own.len() <= parts.len() && own.iter().zip(&parts).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
-                same.then(|| (item, name, parts.get(own.len()..).map(|rest| rest.join("/")).filter(|rest| !rest.is_empty())))
+                same.then(|| {
+                    (item.clone(), name.clone(), parts.get(own.len()..).map(|rest| rest.join("/")).filter(|rest| !rest.is_empty()))
+                })
             });
             // What is left names a layer only of a dataset that holds several: of another (a
             // GeoJSON), whose reader would pass it over, it names nothing.
-            let found =
-                found.filter(|(item, _, layer)| layer.as_deref().is_none_or(|layer| names_a_layer(&unpacked.folder.join(item), layer)));
+            let found = match found {
+                Some((item, name, Some(layer))) => {
+                    names_a_layer(&unpacked.folder.join(&item), &layer, p)?.then_some((item, name, Some(layer)))
+                }
+                Some(found) => Some(found),
+                // A file the package holds that isn't added with the rest (a text file), by itself.
+                None => file_inside(&unpacked.folder, &want).map(|item| (item, want.clone(), None)),
+            };
             let Some((item, name, layer)) = found else {
                 let mut listed = names.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
                 if names.len() > MAX_NAMED {
@@ -151,7 +186,7 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 }
                 return Err(format!("{shown}: no layer '{want}' in the package (it holds: {listed})"));
             };
-            vec![Member { item: name.clone(), params: given(item, layer.as_deref()), ready: None, geodatabase: None }]
+            vec![Member { item: name, params: given(&item, layer.as_deref()), ready: None, geodatabase: None }]
         }
     };
     Ok(Opened { unpacked, contents, members })
@@ -194,10 +229,12 @@ fn disk_bytes(paths: &[&Path]) -> Result<u64, String> {
     };
     // The stems wanted in each folder, and the folders taken whole.
     let mut stems: BTreeMap<&Path, BTreeSet<std::ffi::OsString>> = BTreeMap::new();
+    let check = || rustgis_data::progress::check().map_err(|e| e.to_string());
     for path in paths {
+        check()?;
         if path.is_dir() {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                check()?;
                 if let Some(meta) = entry.metadata().ok().filter(std::fs::Metadata::is_file) {
                     add(entry.path(), meta.len());
                 }
@@ -207,8 +244,8 @@ fn disk_bytes(paths: &[&Path]) -> Result<u64, String> {
         }
     }
     for (folder, wanted) in stems {
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            check()?;
             let path = entry.path();
             if path.file_stem().is_some_and(|stem| wanted.contains(&stem.to_ascii_lowercase()))
                 && let Some(meta) = entry.metadata().ok().filter(std::fs::Metadata::is_file)
@@ -389,7 +426,11 @@ fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
             ),
             LeftOut::Unrecognised => (
                 LossCode::DroppedPackageData,
-                if one { "file no reader of RustGIS opens (or a link)" } else { "files no reader of RustGIS opens (or links)" },
+                if one {
+                    "file not added with the rest (a text file, which may be a table or notes, one no reader opens, or a link)"
+                } else {
+                    "files not added with the rest (text files, which may be tables or notes, ones no reader opens, or links)"
+                },
             ),
         };
         let part = format!("{n} {what}");
@@ -404,7 +445,7 @@ fn say_contents(s: &mut Session, shown: &str, contents: &Contents) {
             _ => parts.concat(),
         };
         let after = if code == LossCode::DroppedPackageData {
-            "add what they hold by itself from the folder the package was unpacked to"
+            "add any of it by itself, by its path in the package with \"layer\" or from the folder the package was unpacked to"
         } else {
             "its data is added without them"
         };
@@ -440,7 +481,11 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     for item in &contents.items {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let name = item_name(item);
-        let listing = super::layer::listed_layers(s, &json!({"path": unpacked.folder.join(item).display().to_string()}));
+        let listing = super::layer::listed_layers(s, &listing_params(&unpacked.folder.join(item), p));
+        // Listed by its name still, for Add Data to say what is wrong with it; said here too.
+        if let Err(e) = &listing {
+            s.notify(format!("{shown}: {name}: its layers couldn't be listed: {e}"), false);
+        }
         let own: Vec<String> = listing
             .as_ref()
             .ok()

@@ -859,7 +859,7 @@ fn a_package_s_contents_are_its_common_data_and_its_newest_version_folder() {
         "p30/styles/house.stylx",
         "other/stray.shp",
     ]);
-    let found = contents(dir.path());
+    let found = contents(dir.path()).unwrap();
     let items: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
     assert_eq!(
         items,
@@ -874,24 +874,29 @@ fn a_package_s_contents_are_its_common_data_and_its_newest_version_folder() {
     assert_eq!(found.version.as_deref(), Some("p30"));
     assert_eq!(found.other_versions, ["p20"]);
     // In the folders looked through: the project and map, a toolbox, a style; not p20's project.
-    // `other/stray.shp` lies outside them and is counted; p20's data isn't (an older version).
-    assert_eq!(found.left_out, [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1), (LeftOut::Outside, 1)]);
+    // `other/stray.shp` lies outside them and is counted; p20's data isn't (an older version). The
+    // notes, a text file, are counted too: they may be a table.
+    assert_eq!(
+        found.left_out,
+        [(LeftOut::Document, 2), (LeftOut::Toolbox, 1), (LeftOut::Style, 1), (LeftOut::Outside, 1), (LeftOut::Unrecognised, 1)]
+    );
 }
 
 #[test]
 fn versions_are_told_apart_by_number_and_a_package_without_them_is_looked_through_whole() {
     let dir = folder_of(&["v10/a.shp", "v107/b.shp", "V9/c.shp"]);
-    let found = contents(dir.path());
+    let found = contents(dir.path()).unwrap();
     assert_eq!(found.version.as_deref(), Some("v107"));
     assert_eq!(found.other_versions, ["v10", "V9"]);
     assert_eq!(found.items, [PathBuf::from("v107/b.shp")]);
 
     // RustGIS's own marker, and other hidden files and folders, aren't the package's data.
     let dir = folder_of(&["esriinfo/item.pkinfo", "data/roads.geojson", "parcels.gpkg", "readme.txt", MARKER, ".hidden/x.geojson"]);
-    let found = contents(dir.path());
+    let found = contents(dir.path()).unwrap();
     assert_eq!(found.version, None);
     assert_eq!(found.items, [PathBuf::from("data/roads.geojson"), PathBuf::from("parcels.gpkg")]);
-    assert!(found.left_out.is_empty());
+    // The text file is counted (it may be a table); the marker and hidden files aren't.
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 1)]);
 }
 
 #[test]
@@ -912,45 +917,43 @@ fn data_outside_the_folders_looked_through_or_too_deep_is_counted() {
         &deep,
         &deep_outside,
     ]);
-    let found = contents(dir.path());
+    let found = contents(dir.path()).unwrap();
     assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
     // Two datasets in `extras` and one beside the folders (an empty folder and the older version
     // aren't counted), a folder past the depth in p30 and in `extras`, a project in `extras` and a
-    // style beside the folders, and a file no reader opens (not the `.prj`, a companion).
+    // style beside the folders, and a file no reader opens and a text file in `empty` (not the
+    // `.prj`, a companion).
     assert_eq!(
         found.left_out,
-        [(LeftOut::Document, 1), (LeftOut::Style, 1), (LeftOut::Outside, 3), (LeftOut::TooDeep, 2), (LeftOut::Unrecognised, 1)]
+        [(LeftOut::Document, 1), (LeftOut::Style, 1), (LeftOut::Outside, 3), (LeftOut::TooDeep, 2), (LeftOut::Unrecognised, 2)]
     );
     // Without them, nothing.
     let dir = folder_of(&["p30/a.geojson", "p20/old.geojson"]);
-    assert!(contents(dir.path()).left_out.is_empty());
+    assert!(contents(dir.path()).unwrap().left_out.is_empty());
 }
 
 #[test]
-fn a_text_file_is_a_table_when_it_reads_as_one() {
-    let dir = tempfile::tempdir().unwrap();
+fn a_text_file_or_an_xml_that_isn_t_metadata_is_counted_not_guessed() {
+    let dir = folder_of(&["p30/a.geojson", "p30/roads.shp", "p30/roads.dbf", "p30/roads.shp.xml", "p30/dem.tif", "p30/dem.tif.aux.xml"]);
     let write = |name: &str, text: &str| fs::write(dir.path().join("p30").join(name), text).unwrap();
-    fs::create_dir_all(dir.path().join("p30")).unwrap();
-    write("stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n3,C,12,22\n4,D,13,23\n5,E,14,24\n");
-    write("tabbed.txt", "id\tname\n1\tA\n2\tB\n");
-    // Commas in quotes aren't columns: a header of two and rows of two.
-    write("quoted.txt", "name,note\n\"A\",\"one, two\"\n\"B\",\"three\"\n");
-    // A header longer than 4096 bytes.
-    let wide: Vec<String> = (0..600).map(|i| format!("column{i}")).collect();
-    let row = vec!["1"; 600].join(",");
-    write("wide.txt", &format!("{}\n{row}\n{row}\n", wide.join(",")));
-    // Two lines of prose agreeing by chance, a line alone, and a ragged table: not tables, but
-    // with separators, so counted as left out.
+    write("stations.txt", "id,name,x,y\n1,A,10,20\n2,B,11,21\n");
     write("readme.txt", "Surveyed in 2019, by Ana, Luis and Pedro.\nChecked, approved, filed.\n");
-    write("one.txt", "just one line, with a comma\n");
-    write("ragged.txt", "a,b,c\n1,2,3\n4,5\n");
-    // Notes without a separator outside quotes: passed over.
-    write("said.txt", "He said \"a, b\"\nand left\n");
-    write("notes.txt", "Made for the survey.\nSee the project.\n");
-    let found = contents(dir.path());
+    write("gauges.dat", "id|level\n1|2.5\n");
+    write("city.xml", "<CityModel/>");
+    write("a.geojson.xml", "<metadata/>");
+    let found = contents(dir.path()).unwrap();
     let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-    assert_eq!(names, ["p30/quoted.txt", "p30/stations.txt", "p30/tabbed.txt", "p30/wide.txt"]);
-    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 3)]);
+    // Neither text file, nor the CityGML model, is added; the datasets' metadata is passed over.
+    assert_eq!(names, ["p30/a.geojson", "p30/dem.tif", "p30/roads.shp"]);
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 4)]);
+}
+
+#[test]
+fn cancel_stops_the_look_through_a_package() {
+    let dir = folder_of(&["p30/a.geojson", "p30/b.geojson"]);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _stop = crate::progress::also_stop_when(stop);
+    assert!(matches!(contents(dir.path()), Err(DataError::Cancelled)));
 }
 
 #[test]
@@ -966,18 +969,16 @@ fn every_folder_that_couldn_t_be_removed_is_counted() {
 }
 
 #[test]
-fn a_text_file_that_can_t_be_read_is_counted_as_unreadable() {
-    let dir = folder_of(&["p30/a.geojson"]);
-    let gone = dir.path().join("p30/gone.txt");
-    assert!(looks_tabular(&gone).is_err());
-    assert!(matches!(judge("gone", "txt", &HashSet::new(), &gone), Judged::Unreadable));
-    assert!(matches!(judge("a", "e00", &HashSet::new(), &gone), Judged::Unrecognised));
+fn a_file_no_reader_opens_is_unrecognised() {
+    let gone = Path::new("/nowhere/a.e00");
+    assert!(matches!(judge("a", "e00", &HashSet::new(), gone), Judged::Unrecognised));
+    assert!(matches!(judge("a", "txt", &HashSet::new(), gone), Judged::Unrecognised));
 }
 
 #[test]
 fn a_raster_read_through_gdal_is_a_dataset_and_a_picture_without_a_world_file_isn_t() {
     let dir = folder_of(&["p30/elevation.img", "p30/elevation.rrd", "p30/scan.jp2", "p30/photo.png", "p30/photo.txt"]);
-    let found = contents(dir.path());
+    let found = contents(dir.path()).unwrap();
     assert_eq!(found.items, [PathBuf::from("p30/elevation.img"), PathBuf::from("p30/scan.jp2")]);
 }
 
@@ -986,12 +987,12 @@ fn a_folder_that_can_t_be_read_is_counted() {
     let dir = folder_of(&["p30/a.geojson"]);
     let mut left = Counts::new();
     // Not a folder, and a folder that isn't there: neither can be listed.
-    assert!(listing(&dir.path().join("p30/a.geojson"), &mut left).is_empty());
-    assert!(listing(&dir.path().join("gone"), &mut left).is_empty());
+    assert!(listing(&dir.path().join("p30/a.geojson"), &mut left).unwrap().is_empty());
+    assert!(listing(&dir.path().join("gone"), &mut left).unwrap().is_empty());
     assert_eq!(left.into_iter().collect::<Vec<_>>(), [(LeftOut::Unreadable, 2)]);
     // One that can be read counts nothing.
     let mut left = Counts::new();
-    assert_eq!(listing(&dir.path().join("p30"), &mut left).len(), 1);
+    assert_eq!(listing(&dir.path().join("p30"), &mut left).unwrap().len(), 1);
     assert!(left.is_empty());
-    assert!(contents(dir.path()).left_out.is_empty());
+    assert!(contents(dir.path()).unwrap().left_out.is_empty());
 }

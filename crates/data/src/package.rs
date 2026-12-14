@@ -1226,14 +1226,16 @@ const MAX_CONTENT_DEPTH: usize = 8;
 /// package without version folders is looked through whole, but for `esriinfo/`. Each dataset is
 /// listed once: a file geodatabase (a `.gdb` folder) as itself, a Shapefile by its `.shp` (its
 /// `.dbf`, `.shx` and the like are its own), a raster by its file, and any other file RustGIS reads
-/// by itself. Metadata (`.xml`), thumbnails and pictures with nothing placing them on the map are
-/// passed over; projects, maps, layers, toolboxes and styles are counted in [`Contents::left_out`].
-pub fn contents(folder: &Path) -> Contents {
+/// by itself. A dataset's metadata (`.shp.xml`, `.aux.xml`), thumbnails and pictures with nothing
+/// placing them on the map are passed over; projects, maps, layers, toolboxes and styles, and text
+/// files (`.txt`, `.dat`: a table or notes, which can't be told apart surely), are counted in
+/// [`Contents::left_out`]. Cancel is looked at entry by entry; a cancelled look is an error.
+pub fn contents(folder: &Path) -> Result<Contents> {
     let mut found = Contents::default();
     let mut versions: Vec<(u64, String)> = Vec::new();
     let mut tops: Vec<PathBuf> = Vec::new();
     let mut left: Counts = Counts::new();
-    let top = listing(folder, &mut left);
+    let top = listing(folder, &mut left)?;
     for (name, kind) in top.iter().map(|(name, kind)| (name.clone(), *kind)) {
         if kind != Kind::Folder || name.starts_with('.') {
             continue;
@@ -1251,11 +1253,11 @@ pub fn contents(folder: &Path) -> Contents {
         // counted, not opened.
         for top in &tops {
             if top.as_os_str().eq_ignore_ascii_case("commondata") {
-                walk(folder, top, 0, &mut found.items, &mut left);
+                walk(folder, top, 0, &mut found.items, &mut left)?;
             } else {
                 let mut outside = Vec::new();
                 let mut ignored = Counts::new();
-                walk(folder, top, 0, &mut outside, &mut ignored);
+                walk(folder, top, 0, &mut outside, &mut ignored)?;
                 if !outside.is_empty() {
                     *left.entry(LeftOut::Outside).or_default() += outside.len();
                 }
@@ -1268,23 +1270,23 @@ pub fn contents(folder: &Path) -> Contents {
         }
         // Datasets beside the folders, at the package's top, are counted too.
         let mut outside = Vec::new();
-        walk_files(folder, Path::new(""), &top, &mut outside, &mut left);
+        walk_files(folder, Path::new(""), &top, &mut outside, &mut left)?;
         if !outside.is_empty() {
             *left.entry(LeftOut::Outside).or_default() += outside.len();
         }
-        walk(folder, Path::new(&newest), 0, &mut found.items, &mut left);
+        walk(folder, Path::new(&newest), 0, &mut found.items, &mut left)?;
         found.version = Some(newest);
     } else {
         for top in &tops {
-            walk(folder, top, 0, &mut found.items, &mut left);
+            walk(folder, top, 0, &mut found.items, &mut left)?;
         }
         // Files at the top too.
-        walk_files(folder, Path::new(""), &top, &mut found.items, &mut left);
+        walk_files(folder, Path::new(""), &top, &mut found.items, &mut left)?;
     }
     found.items.sort();
     found.items.dedup();
     found.left_out = left.into_iter().collect();
-    found
+    Ok(found)
 }
 
 /// The number of a version folder's name (`p20` → 20, `V107` → 107), or `None` for another name.
@@ -1306,14 +1308,16 @@ enum Kind {
 }
 
 /// The entries of the folder at `path`, by name, with what each is. A folder that can't be read,
-/// or an entry in it that can't, is counted as [`LeftOut::Unreadable`] in `left`.
-fn listing(path: &Path, left: &mut Counts) -> Vec<(String, Kind)> {
+/// or an entry in it that can't, is counted as [`LeftOut::Unreadable`] in `left`. Cancel is looked
+/// at entry by entry.
+fn listing(path: &Path, left: &mut Counts) -> Result<Vec<(String, Kind)>> {
     let Ok(entries) = fs::read_dir(path) else {
         *left.entry(LeftOut::Unreadable).or_default() += 1;
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for entry in entries {
+        crate::progress::check()?;
         let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|t| (e, t))) else {
             *left.entry(LeftOut::Unreadable).or_default() += 1;
             continue;
@@ -1327,21 +1331,22 @@ fn listing(path: &Path, left: &mut Counts) -> Vec<(String, Kind)> {
         };
         out.push((entry.file_name().to_string_lossy().into_owned(), kind));
     }
-    out
+    Ok(out)
 }
 
 /// Looks through `relative` (a folder inside `root`) and the folders in it, `depth` deep so far.
-fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, left: &mut Counts) {
+fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, left: &mut Counts) -> Result<()> {
+    crate::progress::check()?;
     if depth > MAX_CONTENT_DEPTH {
         *left.entry(LeftOut::TooDeep).or_default() += 1;
-        return;
+        return Ok(());
     }
     if is_geodatabase_name(relative) {
         items.push(relative.to_path_buf());
-        return;
+        return Ok(());
     }
-    let entries = listing(&root.join(relative), left);
-    walk_files(root, relative, &entries, items, left);
+    let entries = listing(&root.join(relative), left)?;
+    walk_files(root, relative, &entries, items, left)?;
     let mut folders: Vec<PathBuf> = entries
         .iter()
         .filter(|(name, kind)| *kind == Kind::Folder && !name.starts_with('.'))
@@ -1349,17 +1354,19 @@ fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, le
         .collect();
     folders.sort();
     for folder in folders {
-        walk(root, &folder, depth + 1, items, left);
+        walk(root, &folder, depth + 1, items, left)?;
     }
+    Ok(())
 }
 
 /// The datasets among the files (not folders) of `entries`, those of `relative` inside `root`.
-fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &mut Vec<PathBuf>, left: &mut Counts) {
+fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &mut Vec<PathBuf>, left: &mut Counts) -> Result<()> {
     let path = root.join(relative);
     // Every name there, links among them, for a file's companions (a world file, a `.shp`).
     let beside: HashSet<String> = entries.iter().map(|(name, _)| name.to_lowercase()).collect();
     // Hidden files, RustGIS's own marker among them, aren't the package's data.
     for (file, kind) in entries.iter().filter(|(name, _)| !name.starts_with('.')) {
+        crate::progress::check()?;
         // A link isn't followed: counted, not opened.
         if *kind == Kind::Other {
             *left.entry(LeftOut::Unrecognised).or_default() += 1;
@@ -1377,22 +1384,21 @@ fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &
         match judge(stem, ext, &beside, &path.join(file)) {
             Judged::Data => items.push(relative.join(file)),
             Judged::Passed => {}
-            Judged::Unreadable => *left.entry(LeftOut::Unreadable).or_default() += 1,
             Judged::Unrecognised => *left.entry(LeftOut::Unrecognised).or_default() += 1,
         }
     }
+    Ok(())
 }
 
 /// What a file of a package is to [`contents`].
 enum Judged {
     /// A dataset of its own.
     Data,
-    /// A part of one (a Shapefile's `.dbf`, a world file), notes or metadata, or a picture nothing
-    /// places: passed over.
+    /// A part of one (a Shapefile's `.dbf`, a world file, its metadata), notes, or a picture
+    /// nothing places: passed over.
     Passed,
-    /// A text file that couldn't be read to tell.
-    Unreadable,
-    /// A file no reader opens.
+    /// A file no reader opens, or one that can't be told a dataset (a text file, an `.xml` that
+    /// isn't a dataset's metadata): counted, and added by itself if it is one.
     Unrecognised,
 }
 
@@ -1404,8 +1410,7 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
     // or style.
     if matches!(
         ext,
-        "xml"
-            | "html"
+        "html"
             | "htm"
             | "ovr"
             | "aux"
@@ -1426,16 +1431,16 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
     {
         return Judged::Passed;
     }
-    // A text file is a table when it looks like one; notes (a README) without separators are passed
-    // over, and one with them that isn't clearly a table is counted.
-    if ext == "txt" {
-        return match looks_tabular(path) {
-            Ok(Some(true)) => Judged::Data,
-            // Separators that don't make a table this can tell: said, as it may be one.
-            Ok(Some(false)) => Judged::Unrecognised,
-            Ok(None) => Judged::Passed,
-            Err(_) => Judged::Unreadable,
-        };
+    // An `.xml` beside the dataset it describes (`roads.shp.xml`, `dem.tif.aux.xml`) is its
+    // metadata; another may be a dataset (a CityGML model) or not, and is counted, not guessed.
+    if ext == "xml" {
+        let companion = stem.ends_with(".aux") || stem.ends_with(".shp") || beside.contains(stem);
+        return if companion { Judged::Passed } else { Judged::Unrecognised };
+    }
+    // A text file may be a table or notes, which can't be told apart surely (a quoted field may
+    // hold separators or lines): counted, and added by itself if it is a table.
+    if matches!(ext, "txt" | "dat") {
+        return Judged::Unrecognised;
     }
     // A Shapefile's companions (its `.dbf` too) belong to its `.shp`.
     if crate::formats::is_companion(ext) && beside.contains(&format!("{stem}.shp")) {
@@ -1455,48 +1460,6 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
         // folder, listed by itself.
         || crate::raster::gdal::is_gdal_raster_name(&name);
     if read { Judged::Data } else { Judged::Unrecognised }
-}
-
-/// The most of a text file [`looks_tabular`] reads.
-const TABULAR_HEAD: u64 = 64 << 10;
-
-/// Whether the text file at `path` begins like a delimited table: its first lines (three to five,
-/// not empty, within [`TABULAR_HEAD`]) each split into the same number (two or more) of columns by
-/// a comma, tab, semicolon or bar, counted outside quotes. `Some(false)` when it has one of them
-/// but doesn't (perhaps a table this can't tell, said as left out), `None` when it has none (notes).
-fn looks_tabular(path: &Path) -> std::io::Result<Option<bool>> {
-    let mut head = Vec::new();
-    File::open(path).and_then(|f| f.take(TABULAR_HEAD).read_to_end(&mut head))?;
-    let text = String::from_utf8_lossy(&head);
-    let mut lines: Vec<&str> = text.lines().collect();
-    // A line the read cut isn't whole.
-    if head.len() as u64 == TABULAR_HEAD {
-        lines.pop();
-    }
-    let lines: Vec<&str> = lines.into_iter().filter(|l| !l.trim().is_empty()).take(5).collect();
-    // Each separator counted outside quotes (`1,"A,B",10`), as the delimited-text reader splits.
-    let count = |line: &str, d: char| {
-        let mut quoted = false;
-        line.chars()
-            .filter(|&c| {
-                if c == '"' {
-                    quoted = !quoted;
-                }
-                c == d && !quoted
-            })
-            .count()
-    };
-    let separators = [',', '\t', ';', '|'];
-    if !lines.iter().any(|line| separators.iter().any(|&d| count(line, d) > 0)) {
-        return Ok(None);
-    }
-    // A header and two rows at least: two lines of prose can agree by chance.
-    let table = lines.len() >= 3
-        && separators.iter().any(|&d| {
-            let n = lines.first().map_or(0, |first| count(first, d));
-            n >= 1 && lines.iter().all(|line| count(line, d) == n)
-        });
-    Ok(Some(table))
 }
 
 /// Whether `path` names a file geodatabase's folder (`….gdb`).

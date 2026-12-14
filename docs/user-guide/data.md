@@ -118,7 +118,10 @@ What isn't data is left out and said once, with its
 RustGIS's own symbols, and its toolboxes and styles (`dropped.package-item`). A QGIS style
 (`.qml`) beside a dataset inside a package isn't applied either, as it is when the dataset is
 added by itself. Data the package holds outside those folders, or in folders nested too deep or that can't be
-read, is counted and said too (`dropped.package-data`). The browser has no folder to unpack to,
+read, is counted and said too (`dropped.package-data`), as are its text files (`.txt`, `.dat`) and
+an `.xml` that isn't a dataset's metadata: a text file may be a table or notes, which can't be told
+apart surely, so it isn't guessed. Add one by itself with `"layer"` and its path in the package
+(`p30/stations.txt`). The browser has no folder to unpack to,
 and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
 to a format the browser reads (such as a GeoPackage) and add that.
 
