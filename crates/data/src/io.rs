@@ -5839,6 +5839,7 @@ where
         let (mut lost, mut placed, mut beyond) = (0usize, 0usize, 0usize);
         let (mut all, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
         for g in ds.features.rows().filter_map(|f| f.geometry()) {
+            crate::progress::check()?;
             let (e, ok) = places_lonlat(g, &t);
             all = all.union(&e);
             if ok {
