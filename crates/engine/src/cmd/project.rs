@@ -16,8 +16,8 @@ pub fn commands() -> Vec<C> {
         C::new("project.sample", "World Atlas Sample", "Project", sample).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces)).view(),
         C::new("project.open", "Open Project", "Project", open).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Files)).key("Mod+O").view().read_ahead("Open Project", true, open_ahead).params(r#"{"path": string}"#),
         C::new("project.openText", "Open Project (from text)", "Project", open_text).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Project) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Replaces).with(crate::policy::Effect::Network)).view().params(r#"{"text": project JSON, "fileName"?: string, "package"?: "true for package contents: never restore saved layer secrets"}"#),
-        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().params(r#"{"path"?: string}"#),
-        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().params(r#"{"path": string}"#),
+        C::new("project.save", "Save Project", "Project", save).inputs(save_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+S").view().export("Save Project", save_work).params(r#"{"path"?: string}"#),
+        C::new("project.saveAs", "Save Project As", "Project", save_as).inputs(save_as_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).key("Mod+Shift+S").view().export("Save Project As", save_as_work).params(r#"{"path": string}"#),
         C::new("project.rename", "Rename Project", "Project", rename).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": string}"#),
         C::new("project.coordinateSystem", "Project Coordinate System", "Project", coordinate_system).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
@@ -165,7 +165,7 @@ pub(crate) fn reset_to(s: &mut Session, p: Project) -> Result<(), String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn install_replayed_project(s: &mut Session, p: Project) -> Result<(), String> {
     // The replay session already reported opening-time view notices.
-    reset_with_reports(s, p, false)
+    reset_with_reports(s, p, false, true)
 }
 
 /// One kind of loss on opening, gathered over the layers that said it.
@@ -404,15 +404,28 @@ pub(crate) fn say_block_layers(s: &mut Session, range: std::ops::Range<usize>) {
 
 /// Replaces project authority, clearing the exchange record, item trust and active connections.
 fn reset(s: &mut Session, p: Project) -> Result<(), String> {
-    reset_with_reports(s, p, true)
+    reset_with_reports(s, p, true, true)
 }
 
-fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Result<(), String> {
+/// [`reset`] for Open Project, which leaves the open project's logins in place while it reads:
+/// nothing was set aside, so a landing that fails has nothing to give back, and a password
+/// typed meanwhile (the desktop reads on a thread) stays.
+fn reset_opened(s: &mut Session, p: Project) -> Result<(), String> {
+    reset_with_reports(s, p, true, false)
+}
+
+fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_aside: bool) -> Result<(), String> {
+    // A reader that set the open project's logins aside gives them back if the landing fails.
+    let give_back = |s: &mut Session| {
+        if set_aside {
+            super::connections::restore_active(s);
+        }
+    };
     // Complete the new project's point cloud opens under the authority that started them.
     let warnings = match Session::wait_in_place_point_clouds(&mut p, s.in_place_wait) {
         Ok(warnings) => warnings,
         Err(error) => {
-            super::connections::restore_active(s);
+            give_back(s);
             return Err(error);
         }
     };
@@ -426,7 +439,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
             use rustgis_data::source::remote::{check_still, current_still};
 
             if let Err(error) = check_still(&current_still()) {
-                super::connections::restore_active(s);
+                give_back(s);
                 return Err(error);
             }
             let still = s.replacement_still();
@@ -922,6 +935,17 @@ impl OpenRead {
 
     /// Reads and parses the file: the long part of an open, which needs no session.
     fn read(self) -> Result<Opened, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rustgis_data::source::duckdb::with_isolated_passwords(|| self.read_file())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.read_file()
+        }
+    }
+
+    fn read_file(self) -> Result<Opened, String> {
         let Self {
             path,
             is_field,
@@ -960,13 +984,6 @@ impl OpenRead {
     }
 }
 
-/// A desktop open whose read started but whose command never ran (cancelled, left, or its read
-/// failed before it): the open project's database logins, set aside as the read started, are
-/// back in use.
-pub fn open_not_landed(s: &mut Session) {
-    super::connections::restore_active(s);
-}
-
 /// The key `project.open` takes its read by: the file as asked for.
 fn open_key(path: &std::path::Path) -> String {
     format!("project.open {}", path.display())
@@ -990,14 +1007,7 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
     std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let key = open_key(&path);
     let read = OpenRead::new(s, p, path, &place);
-    Ok(Some(super::reads::ahead("Open Project", key, move || {
-        // Nothing the file names is read with the open project's database logins: set aside as
-        // the read starts (not while it waits behind another), back if it never lands
-        // ([`open_not_landed`]), as an open here sets them aside before it reads.
-        super::connections::clear_active();
-        read.read()
-    }))
-    .into())
+    Ok(Some(super::reads::ahead("Open Project", key, move || read.read())).into())
 }
 
 /// `project.open`: a project file, or a package (`.rgispkg`, or a field package, `.rgisfield`)
@@ -1017,7 +1027,6 @@ fn open_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Resul
 fn open(s: &mut Session, p: &Value) -> CmdResult {
     let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
     let place = OpenPlace::of(&path)?;
-    super::connections::clear_active();
     let read = match super::reads::take::<Result<Opened, String>>(s, &open_key(&path)) {
         Some(read) => read,
         None => OpenRead::new(s, p, path.clone(), &place).read(),
@@ -1028,15 +1037,9 @@ fn open(s: &mut Session, p: &Value) -> CmdResult {
         notes,
         #[cfg(not(target_arch = "wasm32"))]
         stamp,
-    } = match read {
-        Ok(opened) => opened,
-        Err(error) => {
-            super::connections::restore_active(s);
-            return Err(error);
-        }
-    };
+    } = read?;
     let OpenPlace { is_field, is_package, origin } = place;
-    reset(s, proj)?;
+    reset_opened(s, proj)?;
     // The rows a package from home gave are kept on this device. The app keeps them on a thread of
     // its own (it runs `offline.keepRows` next); a script or the command line keeps them here.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1160,40 +1163,110 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
     Ok(s)
 }
 
-/// Saves the project to `path` (`.rgis` added when it has no extension) and makes it the
-/// project's file. The project as it is now is the saved state undo can return to.
+/// Save's work ([`save`], and Save As with `rename`): writes a copy of the project as it is now
+/// to `path` (`.rgis` added when it has no extension), which becomes the project's file once
+/// written. The state copied is the saved state undo can return to; a change made while it is
+/// written stays unsaved. The desktop writes it on a thread of its own, with progress and
+/// Cancel; elsewhere it is written in place. The copy shares the layers' rows with the project.
 ///
 /// The path must name a project file (`.rgis`, or the legacy `.rgisx`, in any case), so a save
 /// never goes over a data file, a package or any other kind of file, including when the
 /// project was opened from a file with another extension.
-fn write(s: &mut Session, path: PathBuf) -> CmdResult {
+fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Work, String> {
+    let path = if rename { PathBuf::from(ps(p, "path").ok_or("path is required")?) } else { save_path(s, p)? };
     let path = project_path(path)?;
     let destination = std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     let construction_notes = s.construction_output_notes()?;
-    #[cfg(not(target_arch = "wasm32"))]
-    let report = if s.capture_recovery_file && s.policy_user() {
-        let (report, stamp) = s.project.save_stamped(&destination)?;
-        s.remember_recovery_file(&destination, stamp);
-        report
-    } else {
-        let report = s.project.save(&destination)?;
-        s.remember_recovery_file(&destination, None);
-        report
-    };
-    #[cfg(target_arch = "wasm32")]
-    let report = s.project.save(&destination)?;
-    let stripped = report.layer_addresses();
-    s.mark_saved();
-    s.edit_counts.clear();
-    let written = s.notice_mark();
-    s.notify_written(format!("Saved {}", path.display()));
-    crate::durable::notify(s, &report);
-    for note in construction_notes {
-        s.say(note);
+    let mut project = s.project.clone();
+    // The file holds the name Save As gives the project; the project takes it once written.
+    let named = path.file_stem().and_then(|x| x.to_str()).filter(|_| rename).map(str::to_string);
+    if let Some(name) = &named {
+        project.name.clone_from(name);
     }
-    s.retain_written_notices(written);
-    s.path = Some(destination);
-    Ok(json!({"path": path.display().to_string(), "stripped": stripped}))
+    let was = s.project.name.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let stamped = s.capture_recovery_file && s.policy_user();
+    let snapshot = s.save_snapshot();
+    // The edits the file holds: those made while it is written stay counted as unsaved.
+    let counted = s.edit_counts.clone();
+    Ok(Box::new(move || {
+        // Written a megabyte at a time, counted and stopped by Cancel, whether or not recovery
+        // keeps the file's stamp.
+        #[cfg(not(target_arch = "wasm32"))]
+        let (report, stamp) = {
+            let (report, stamp) = project.save_stamped(&destination)?;
+            (report, stamp.filter(|_| stamped))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let report = project.save(&destination)?;
+        drop(project);
+        let destination_text = destination.display().to_string();
+        let shown = path.display().to_string();
+        let answer = json!({"path": shown, "stripped": report.layer_addresses()});
+        let then: super::exports::Then = Box::new(move |s: &mut Session, _: &mut Value| {
+            // Another project opened while this one was written: the file is written, and the
+            // project open now is neither saved nor given it.
+            if let Some(name) = &named {
+                s.name_saved_snapshot(&snapshot, &was, name);
+            }
+            if s.mark_snapshot_saved(snapshot) {
+                if let Some(name) = named.filter(|_| s.project.name == was) {
+                    s.project.name = name;
+                }
+                // Recovery replays from the file only at the state it holds: not once the
+                // project changed while it was written.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let held = !s.dirty();
+                    s.remember_recovery_file(&destination, stamp.filter(|_| held));
+                }
+                for (layer, saved) in counted {
+                    if let Some(now) = s.edit_counts.get_mut(&layer) {
+                        now.added = now.added.saturating_sub(saved.added);
+                        now.modified = now.modified.saturating_sub(saved.modified);
+                        now.deleted = now.deleted.saturating_sub(saved.deleted);
+                        if *now == super::design::EditCounts::default() {
+                            s.edit_counts.remove(&layer);
+                        }
+                    }
+                }
+                s.path = Some(destination);
+            }
+            let written = s.notice_mark();
+            s.notify_written(format!("Saved {shown}"));
+            crate::durable::notify(s, &report);
+            for note in construction_notes {
+                s.say(note);
+            }
+            s.retain_written_notices(written);
+            Ok(())
+        });
+        Ok(super::exports::Wrote {
+            answer,
+            notes: Default::default(),
+            diagnostics: Vec::new(),
+            refused_notes: Vec::new(),
+            written_path: Some(destination_text),
+            download: None,
+            then: Some(then),
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            crs_used: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            crs_converted: Vec::new(),
+        })
+    }))
+}
+
+/// [`write_work`] for Save.
+pub(crate) fn save_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    write_work(s, p, false)
+}
+
+/// [`write_work`] for Save As.
+pub(crate) fn save_as_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    write_work(s, p, true)
 }
 
 /// `path` as the project file a save writes (`.rgis` added when it has no extension), refused
@@ -1274,30 +1347,22 @@ fn name_from_file(s: &mut Session, file: &std::path::Path) {
     }
 }
 
-/// Saves the project to the path given, else to its own file.
+/// Saves the project to the path given, else to its own file ([`write_work`]).
 fn save(s: &mut Session, p: &Value) -> CmdResult {
     let path = save_path(s, p)?;
     if s.downloads_files() {
         return download(s, "project.save", path, false);
     }
-    write(s, path)
+    super::exports::write_here(s, p, "project.save")
 }
 
-/// Saves with the destination's name, restoring the current name if writing fails.
+/// Saves with the destination's name ([`write_work`]).
 fn save_as(s: &mut Session, p: &Value) -> CmdResult {
     let path = PathBuf::from(super::ps(p, "path").ok_or("path is required")?);
     if s.downloads_files() {
         return download(s, "project.saveAs", path, true);
     }
-    let previous_name = path.file_stem().and_then(|x| x.to_str()).map(|stem| std::mem::replace(&mut s.project.name, stem.to_string()));
-    let result = write(s, path);
-    // Only undoable commands get a Session snapshot; restore this view command's name by hand.
-    if result.is_err()
-        && let Some(name) = previous_name
-    {
-        s.project.name = name;
-    }
-    result
+    super::exports::write_here(s, p, "project.saveAs")
 }
 
 fn rename(s: &mut Session, p: &Value) -> CmdResult {
