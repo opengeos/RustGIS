@@ -4,8 +4,10 @@
 //! or layer and its data: file geodatabases, shapefiles, rasters, point clouds.
 //!
 //! A file geodatabase is a folder of many files, so [`unpack`] writes the package out to a folder
-//! beside it named after it (`Chile.ppkx` → `Chile/`), and the readers open what is inside. A
-//! second unpack of the same package finds the folder it made ([`MARKER`]) and reuses it.
+//! of its own in the packages folder ([`dirs::packages_dir`], among the user's documents, as ArcGIS
+//! Pro does), named after it (`Chile.ppkx` → `Packages/Chile/`), and the readers open what is
+//! inside. A different package of the same name goes to `Chile (2)/`, and so on. A second unpack
+//! of the same package finds the folder it made by its marker ([`MARKER`]) and reuses it.
 //!
 //! The archive is hostile input. Before anything is written, every entry's name is checked to
 //! stay inside the folder (no `..`, no absolute or drive paths, no links or other special files,
@@ -14,11 +16,12 @@
 //! decoders' memory (the header and each dictionary) is limited with [`memory::planned`]. Entries
 //! are streamed to their files; the archive isn't held in memory.
 //!
-//! The unpack is written to a hidden folder beside the package first and renamed into place only
-//! once complete, with its marker. A failed or cancelled unpack (Cancel is looked at between
-//! pieces of 64 KiB, with the bytes counted for the progress) removes that folder, so nothing is
-//! left that a later unpack would take for a finished one. One ended by a crash or a power loss
-//! can leave that folder; the next unpack of the package removes it.
+//! The unpack is written to a hidden folder in the packages folder first, and renamed into place
+//! only once complete: every file checked on disk at its size and synced, with its marker. A
+//! failed or cancelled unpack (Cancel is looked at between pieces of 64 KiB, with the bytes counted
+//! for the progress) removes that folder, so nothing is left that a later unpack would take for a
+//! finished one. One ended by a crash or a power loss can leave that folder; a later unpack
+//! removes it once no unpack holds its lock.
 //!
 //! Native only: the browser has no folder to unpack to (it can follow later, reading the archive's
 //! entries in memory). The 7z reading is `sevenz-rust2` (Apache-2.0), decoding only.
@@ -30,19 +33,19 @@ use std::path::{Component, Path, PathBuf};
 
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, EntryDecision, Password};
 
-use crate::{DataError, Result, memory, progress};
+use crate::{DataError, Result, dirs, memory, progress};
 
 /// The file an unpacked folder holds to say which package it was unpacked from (see
 /// [`Fingerprint`]). No entry of a package may have this name.
 pub const MARKER: &str = ".rustgis-package.json";
 
-/// The file a hidden unpacking folder holds while it is written, naming the computer and the
-/// process writing it, so that one left by a killed process can be told from one still in use.
-/// No entry of a package may have this name either.
+/// The file a hidden unpacking folder holds while it is written, locked by the unpack writing it
+/// (and naming the computer and process, for a person looking), so that one left by a killed
+/// process can be told from one still in use. No entry of a package may have this name either.
 const STAMP: &str = ".rustgis-unpacking.json";
 
-/// How long a hidden unpacking folder must have gone unchanged before one left by a killed process
-/// is removed: a backstop beside the stamp.
+/// How long a hidden unpacking folder must have gone unchanged before one nobody holds is removed:
+/// a backstop beside the lock, for a shared folder whose system doesn't share locks.
 const LEFT_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// The largest marker read; one that would be larger is written without the description.
@@ -66,6 +69,12 @@ const MAX_PATH_BYTES: usize = 4096;
 /// The most bytes of the package's name a hidden unpacking folder's name keeps, so that it stays
 /// within what a file name may be (255 bytes) whatever the package is called.
 const MAX_STAGING_STEM: usize = 64;
+
+/// The most bytes of the package's name its folder's name keeps, leaving room for ` (1000)`.
+const MAX_FOLDER_NAME: usize = 240;
+
+/// The most folders of one name (`Name`, `Name (2)`, … `Name (1000)`) the packages folder holds.
+const MAX_SAME_NAME: u32 = 1000;
 
 /// The most characters of an unknown package type an error shows.
 const MAX_SHOWN_KIND: usize = 80;
@@ -115,7 +124,7 @@ pub struct PackageInfo {
 /// A package unpacked, or found unpacked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unpacked {
-    /// The folder holding its contents, beside the package.
+    /// The folder holding its contents, in the packages folder.
     pub folder: PathBuf,
     pub info: PackageInfo,
     /// Whether the folder was there already, from an earlier unpack of the same package.
@@ -126,31 +135,44 @@ pub struct Unpacked {
     pub bytes: u64,
 }
 
-/// The folder `package` unpacks to: beside it, named after it without its extension.
-pub fn folder_for(package: &Path) -> Result<PathBuf> {
-    // Without an extension, the folder would have the package's own name.
+/// The name of the folder `package` unpacks to: its own name without its extension, cut short to
+/// leave room for a number told apart from another package's of the same name.
+pub fn folder_name(package: &Path) -> Result<String> {
+    // Without an extension, the name would be the package's own.
     if package.extension().is_none() {
         return Err(DataError::Format(format!(
-            "{}: a package's name ends in its extension (.ppkx, .mpkx, .lpkx, .mpk or .lpk), which names \
-             the folder it unpacks to; rename the file with its extension",
+            "{}: a package's name ends in its extension (.ppkx, .mpkx, .lpkx, .mpk or .lpk); rename the file \
+             with its extension",
             package.display()
         )));
     }
-    // `..ppkx` has the stem `.`: the folder the package is in.
-    let stem = package
-        .file_stem()
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .ok_or_else(|| DataError::Format(format!("{}: a package needs a file name to name the folder it unpacks to", package.display())))?;
-    Ok(package.with_file_name(stem))
+    // `..ppkx` has the stem `.`, which names no folder of its own.
+    let stem =
+        package.file_stem().filter(|s| !s.is_empty() && *s != "." && *s != "..").map(|s| s.to_string_lossy().into_owned()).ok_or_else(
+            || DataError::Format(format!("{}: a package needs a file name to name the folder it unpacks to", package.display())),
+        )?;
+    let mut cut = stem.len().min(MAX_FOLDER_NAME);
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Ok(stem.get(..cut).unwrap_or_default().trim_end_matches(['.', ' ']).to_string())
 }
 
-/// Unpacks the package at `package` to [`folder_for`] it within the default [`Limits`], or reuses
-/// the folder an earlier unpack of the same package made.
+/// Unpacks the package at `package` within the default [`Limits`] to a folder of its own in the
+/// packages folder ([`dirs::packages_dir`]), or reuses the folder an earlier unpack of the same
+/// package made there.
 pub fn unpack(package: &Path) -> Result<Unpacked> {
-    unpack_within(package, Limits::default())
+    let packages = dirs::packages_dir().ok_or_else(|| {
+        DataError::Format(format!(
+            "{}: there is no folder to unpack packages to (no documents folder); name one with {}",
+            package.display(),
+            dirs::PACKAGES_ENV
+        ))
+    })?;
+    unpack_within(package, &packages, Limits::default())
 }
 
-/// [`unpack`] within `limits`.
+/// [`unpack`] to a folder in `packages` (made when missing), within `limits`.
 ///
 /// Cancel is looked at for each entry while the entries are checked, and between pieces of 64 KiB
 /// while the description is read and the entries are written; the written bytes are counted for
@@ -159,30 +181,30 @@ pub fn unpack(package: &Path) -> Result<Unpacked> {
 /// like the others') and removing a folder a killed unpack left behind.
 ///
 /// An unpack ended by a crash or a power loss, rather than an error or Cancel, can leave its hidden
-/// folder (`.Name.unpacking-<process>-<n>`) beside the package. The next unpack of that package on
-/// the same computer removes it once the process that made it is gone and the folder has gone an
-/// hour unchanged. One it can't prove left behind is kept for the user to remove: from another
-/// computer (on a shared folder), without a readable stamp, or with no way to see the process.
+/// folder (`.Name.unpacking-<process>-<n>`) in `packages`. A later unpack removes it once no unpack
+/// holds the lock on its stamp and it has gone an hour unchanged. A finished folder, one without a
+/// stamp and a locked one are kept. Should another unpack remove a folder this one is still writing
+/// anyway (on a shared folder whose system doesn't share locks), this one fails rather than finish
+/// without its files: the folder is never made again, and every file is checked on disk before the
+/// marker is written.
 ///
 /// A second unpack of a package whose folder is there already takes what it needs from the folder's
 /// marker and doesn't decode the archive.
-pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
+pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<Unpacked> {
     let shown = package.file_name().map_or_else(|| package.display().to_string(), |n| n.to_string_lossy().into_owned());
     let in_words = |e: sevenz_rust2::Error| damaged(&shown, e);
-    let target = folder_for(package)?;
+    let name = folder_name(package)?;
     crate::open_guard::check(package)?;
     let mut file = File::open(package).map_err(|e| failed(&shown, "opening the package", e))?;
     let fingerprint = Fingerprint::of(&mut file).map_err(|e| match e.kind() {
         std::io::ErrorKind::UnexpectedEof => not_a_package(&shown),
         _ => failed(&shown, "reading the package", e),
     })?;
+    Staging::remove_left_behind(packages, LEFT_FOR);
+    let place = Place::find(packages, &name, &fingerprint, &shown)?;
     // A folder this package was unpacked to, whose marker holds the description: nothing to decode.
-    if fs::symlink_metadata(&target).is_ok()
-        && let Some(Marker { fingerprint: found, entries, bytes, info: Some(info) }) = Marker::read(&target)
-        && found == fingerprint
-    {
-        Staging::remove_left_behind(&target, LEFT_FOR);
-        return Ok(Unpacked { folder: target, info, reused: true, entries, bytes });
+    if let Place::Unpacked(folder, Marker { entries, bytes, info: Some(info), .. }) = place {
+        return Ok(Unpacked { folder, info, reused: true, entries, bytes });
     }
     // The header and each decoder's dictionary within what the computer has room for.
     // Decoding stays on this thread: with a memory limit set, sevenz-rust2 0.28 always builds the
@@ -198,26 +220,14 @@ pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
     let pkinfo = read_description(&shown, &reader, &plan, memory_kb, &mut description)?;
     let info = read_pkinfo(&shown, &pkinfo)?;
 
-    if fs::symlink_metadata(&target).is_ok() {
-        return match Marker::read(&target) {
-            Some(marker) if marker.fingerprint == fingerprint => {
-                Staging::remove_left_behind(&target, LEFT_FOR);
-                Ok(Unpacked { folder: target, info, reused: true, entries: marker.entries, bytes: marker.bytes })
-            }
-            Some(_) => Err(DataError::Format(format!(
-                "{shown}: the folder {} beside it was unpacked from a different package of that name; \
-                 move or rename the folder to unpack this one",
-                target.display()
-            ))),
-            None => Err(DataError::Format(format!(
-                "{shown}: a folder or file named {} is already beside it, so the package can't be unpacked \
-                 there; move or rename it",
-                target.display()
-            ))),
-        };
-    }
+    let target = match place {
+        Place::Unpacked(folder, marker) => {
+            return Ok(Unpacked { folder, info, reused: true, entries: marker.entries, bytes: marker.bytes });
+        }
+        Place::Free(target) => target,
+    };
 
-    Staging::remove_left_behind(&target, LEFT_FOR);
+    fs::create_dir_all(packages).map_err(|e| failed(&shown, &format!("making the folder {}", packages.display()), e))?;
     let staging = Staging::create(&shown, &target)?;
     progress::begin(usize::try_from(plan.bytes).unwrap_or(usize::MAX));
     let mut stopped: Option<DataError> = None;
@@ -250,10 +260,70 @@ pub fn unpack_within(package: &Path, limits: Limits) -> Result<Unpacked> {
         return Err(inconsistent(&shown));
     }
     progress::check()?;
+    staging.check_and_sync(&shown, reader.archive().files.as_slice())?;
     let marker = Marker { fingerprint, entries: plan.entries, bytes: plan.bytes, info: Some(info.clone()) };
     marker.write(&staging.path).map_err(|e| failed(&shown, "writing the unpacked folder", e))?;
-    staging.finish(&shown, &target)?;
-    Ok(Unpacked { folder: target, info, reused: false, entries: marker.entries, bytes: marker.bytes })
+    match staging.finish(&shown, &target, &marker.fingerprint)? {
+        // Another unpack of this same package finished first: its folder is as good as this one.
+        Finished::Already => Ok(Unpacked { folder: target, info, reused: true, entries: marker.entries, bytes: marker.bytes }),
+        Finished::Here => Ok(Unpacked { folder: target, info, reused: false, entries: marker.entries, bytes: marker.bytes }),
+    }
+}
+
+/// Where a package goes in the packages folder.
+enum Place {
+    /// The folder an earlier unpack of it made, with its marker.
+    Unpacked(PathBuf, Marker),
+    /// The first free name: `Name`, else `Name (2)`, `Name (3)`…
+    Free(PathBuf),
+}
+
+impl Place {
+    /// Looks through the folders named `name` and `name (n)` in `packages` for one unpacked from
+    /// the package of `fingerprint`, and otherwise takes the first free name. A folder of one of
+    /// those names that isn't this package's (another package's, the user's own) is left as it is.
+    fn find(packages: &Path, name: &str, fingerprint: &Fingerprint, shown: &str) -> Result<Place> {
+        let listing = match fs::read_dir(packages) {
+            Ok(listing) => listing,
+            // Made when the first package is unpacked to it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Place::Free(packages.join(name))),
+            Err(e) => return Err(failed(shown, &format!("reading the folder {}", packages.display()), e)),
+        };
+        let mut taken = HashSet::new();
+        for item in listing.flatten() {
+            let Some(found) = item.file_name().to_str().map(str::to_string) else { continue };
+            let Some(n) = Self::number(name, &found) else { continue };
+            taken.insert(n);
+            let folder = item.path();
+            if item.file_type().is_ok_and(|t| t.is_dir())
+                && let Some(marker) = Marker::read(&folder)
+                && marker.fingerprint == *fingerprint
+            {
+                return Ok(Place::Unpacked(folder, marker));
+            }
+        }
+        let free = (1..=MAX_SAME_NAME).find(|n| !taken.contains(n)).ok_or_else(|| {
+            DataError::Format(format!(
+                "{shown}: the folder {} holds {MAX_SAME_NAME} folders named {name}; remove some to unpack this package",
+                packages.display()
+            ))
+        })?;
+        Ok(Place::Free(packages.join(Self::named(name, free))))
+    }
+
+    /// The folder name for the `n`th package called `name`: `name`, then `name (2)`…
+    fn named(name: &str, n: u32) -> String {
+        if n == 1 { name.to_string() } else { format!("{name} ({n})") }
+    }
+
+    /// Which of the names for packages called `name` `found` is, if it is one.
+    fn number(name: &str, found: &str) -> Option<u32> {
+        if found == name {
+            return Some(1);
+        }
+        let n: u32 = found.strip_prefix(name)?.strip_prefix(" (")?.strip_suffix(')')?.parse().ok()?;
+        (2..=MAX_SAME_NAME).contains(&n).then_some(n)
+    }
 }
 
 /// Reads `item.pkinfo` from the block that holds it, through `source` (a second handle on the
@@ -507,18 +577,27 @@ fn folded(path: &Path) -> String {
 }
 
 /// Writes one entry inside `root` (a folder this unpack made, so nothing in it is a link), copying
-/// its data in pieces and counting them for the progress.
+/// its data in pieces and counting them for the progress, and syncs it to the disk. `root` itself
+/// is never made again: when something removed it, the entry fails.
 fn write_entry(shown: &str, root: &Path, relative: &Path, entry: &ArchiveEntry, data: &mut dyn Read) -> Result<()> {
     progress::check()?;
     let path = root.join(relative);
     let writing = format!("writing {}", relative.display());
     let failed = |e: std::io::Error| failed(shown, &writing, e);
-    if entry.is_directory() {
-        fs::create_dir_all(&path).map_err(failed)?;
-        return Ok(());
+    let folders = if entry.is_directory() { Some(relative) } else { relative.parent() };
+    if let Some(folders) = folders {
+        let mut folder = root.to_path_buf();
+        for part in folders.iter() {
+            folder.push(part);
+            match fs::create_dir(&folder) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) => {}
+                Err(e) => return Err(failed(e)),
+            }
+        }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(failed)?;
+    if entry.is_directory() {
+        return Ok(());
     }
     let mut out = match OpenOptions::new().write(true).create_new(true).open(&path) {
         Ok(out) => out,
@@ -543,7 +622,7 @@ fn write_entry(shown: &str, root: &Path, relative: &Path, entry: &ArchiveEntry, 
         out.write_all(buf.get(..n).unwrap_or_default()).map_err(failed)?;
         progress::step(n)?;
     }
-    out.flush().map_err(failed)?;
+    out.sync_all().map_err(failed)?;
     Ok(())
 }
 
@@ -627,12 +706,23 @@ impl Marker {
     }
 }
 
-/// The hidden folder an unpack is written to, beside its target; removed unless [`finish`]ed.
+/// The hidden folder an unpack is written to, in the packages folder beside its target; removed
+/// unless [`finish`]ed. Its stamp is locked while it is written.
 ///
 /// [`finish`]: Staging::finish
 struct Staging {
     path: PathBuf,
+    /// The stamp, locked while this unpack writes the folder.
+    lock: Option<File>,
     done: bool,
+}
+
+/// How [`Staging::finish`] ended.
+enum Finished {
+    /// The unpack is in place.
+    Here,
+    /// Another unpack of the same package put its own in place first; this one was removed.
+    Already,
 }
 
 impl Staging {
@@ -640,31 +730,36 @@ impl Staging {
         Self::create_as(shown, target, std::process::id())
     }
 
-    /// [`create`] for process `pid`, which the stamp names.
+    /// [`create`] in the name of process `pid`, which the folder's name and its stamp give.
     ///
     /// [`create`]: Staging::create
     fn create_as(shown: &str, target: &Path, pid: u32) -> Result<Staging> {
-        let making = |e| failed(shown, "making a folder beside it to unpack to", e);
+        let making = |e| failed(shown, "making a folder to unpack to", e);
         let prefix = Self::prefix(target);
         for n in 0..1000u32 {
             let path = target.with_file_name(format!("{prefix}{pid}-{n}"));
             match fs::create_dir(&path) {
                 Ok(()) => {
-                    let staging = Staging { path, done: false };
+                    let mut staging = Staging { path, lock: None, done: false };
                     let stamp = serde_json::json!({
                         "host": sysinfo::System::host_name().ok(),
                         "pid": pid,
                         "package": Self::stem(target),
                     });
-                    let mut out = OpenOptions::new().write(true).create_new(true).open(staging.path.join(STAMP)).map_err(making)?;
+                    let mut out =
+                        OpenOptions::new().read(true).write(true).create_new(true).open(staging.path.join(STAMP)).map_err(making)?;
                     out.write_all(stamp.to_string().as_bytes()).map_err(making)?;
+                    // A system that can't lock files (some shared folders) leaves the folder to the
+                    // hour's backstop alone; the unpack goes on.
+                    let _ = out.try_lock();
+                    staging.lock = Some(out);
                     return Ok(staging);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(making(e)),
             }
         }
-        Err(DataError::Format(format!("{shown}: no free name for a folder to unpack to beside it")))
+        Err(DataError::Format(format!("{shown}: no free name for a folder to unpack to")))
     }
 
     /// The name of `target` (the folder unpacked to), which a stamp records.
@@ -688,61 +783,39 @@ impl Staging {
         format!(".{}~{hash:016x}.unpacking-", stem.get(..cut).unwrap_or_default())
     }
 
-    /// Removes the hidden folders beside `target` that unpacks of it on this computer left when
-    /// their process ended without cleaning up (killed, or the computer lost power). It removes
-    /// only a folder it can prove was left: its stamp names this computer and a process that is no
-    /// longer running, and it has gone `left_for` unchanged ([`LEFT_FOR`]). Any other is kept: one from another
-    /// computer (on a shared folder), one without a readable stamp, a link, a young one, and one
-    /// whose process this one can't see.
-    fn remove_left_behind(target: &Path, left_for: std::time::Duration) {
-        let Some(dir) = target.parent() else { return };
-        let Ok(host) = sysinfo::System::host_name() else { return };
-        let stem = Self::stem(target);
-        let prefix = Self::prefix(target);
-        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        let Ok(listing) = fs::read_dir(dir) else { return };
-        let own = std::process::id();
-        let mut system = None;
+    /// Whether `name` is a hidden unpacking folder's: `.….unpacking-<process>-<n>`.
+    fn is_stage_name(name: &str) -> bool {
+        name.starts_with('.')
+            && name.rsplit_once(".unpacking-").is_some_and(|(_, rest)| {
+                rest.split_once('-').is_some_and(|(pid, n)| pid.parse::<u32>().is_ok() && n.parse::<u32>().is_ok())
+            })
+    }
+
+    /// Removes the hidden unpacking folders in `packages` that unpacks left when they ended without
+    /// cleaning up (killed, or the computer lost power): those whose stamp no unpack holds locked
+    /// and that have gone `left_for` unchanged ([`LEFT_FOR`]). Any other is kept: a finished folder
+    /// (with its marker), one without a stamp, a link, a young one, a locked one, and one on a
+    /// system that can't say whether it is locked.
+    fn remove_left_behind(packages: &Path, left_for: std::time::Duration) {
+        let Ok(listing) = fs::read_dir(packages) else { return };
         for item in listing.flatten() {
-            let name = item.file_name();
-            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix.as_str())) else { continue };
-            let Some((pid, n)) = rest.split_once('-') else { continue };
-            let (Ok(pid), Ok(_)) = (pid.parse::<u32>(), n.parse::<u32>()) else { continue };
-            if pid == own || !item.file_type().is_ok_and(|t| t.is_dir()) {
+            if !item.file_name().to_str().is_some_and(Self::is_stage_name) || !item.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             let folder = item.path();
-            // A finished folder is never a stage, whatever its name (another package's, say).
+            let stamp = folder.join(STAMP);
             if fs::symlink_metadata(folder.join(MARKER)).is_ok()
-                || !Self::stamped_by(&folder, &host, pid, &stem)
+                || !fs::symlink_metadata(&stamp).is_ok_and(|m| m.is_file())
                 || !Self::unchanged_for(&folder, left_for)
             {
                 continue;
             }
-            let system = system.get_or_insert_with(|| sysinfo::System::new().ok());
-            let Some(system) = system.as_mut() else { return };
-            let process = sysinfo::Pid::from_u32(pid);
-            system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[process]), true, sysinfo::ProcessRefreshKind::nothing());
-            if system.process(process).is_none() {
+            let free = OpenOptions::new().read(true).write(true).open(&stamp).is_ok_and(|f| f.try_lock().is_ok());
+            if free {
                 // `remove_dir_all` doesn't follow links. A failure leaves it for the next unpack.
                 let _ = fs::remove_dir_all(&folder);
             }
         }
-    }
-
-    /// Whether `folder`'s stamp says this computer's process `pid` made it to unpack to `stem`.
-    fn stamped_by(folder: &Path, host: &str, pid: u32, stem: &str) -> bool {
-        let path = folder.join(STAMP);
-        let Ok(meta) = fs::symlink_metadata(&path) else { return false };
-        if !meta.is_file() || meta.len() > 4 << 10 {
-            return false;
-        }
-        let Some(stamp) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
-            return false;
-        };
-        stamp.get("host").and_then(|h| h.as_str()) == Some(host)
-            && stamp.get("pid").and_then(|p| p.as_u64()) == Some(u64::from(pid))
-            && stamp.get("package").and_then(|p| p.as_str()) == Some(stem)
     }
 
     /// Whether `folder` and its stamp have gone `age` unchanged (a clock that can't say keeps it).
@@ -752,15 +825,54 @@ impl Staging {
         })
     }
 
-    /// Moves the finished unpack to `target`.
+    /// Checks that every entry is in the folder as the archive lists it (each folder a folder,
+    /// each file a file of its size), so that nothing removed or cut short while it was written
+    /// is taken for finished, and syncs the folders that hold them, so that a power cut after the
+    /// marker can't leave it without them (each file was synced as it was written). The folders
+    /// are synced as `io.rs` syncs one: best effort, and not on Windows, which can't open one.
+    fn check_and_sync(&self, shown: &str, entries: &[ArchiveEntry]) -> Result<()> {
+        let mut folders = HashSet::from([self.path.clone()]);
+        for (index, entry) in entries.iter().enumerate() {
+            if index % 1024 == 0 {
+                progress::check()?;
+            }
+            let Ok(Some(relative)) = relative_path(entry.name()) else { continue };
+            let path = self.path.join(&relative);
+            let there = fs::symlink_metadata(&path)
+                .is_ok_and(|m| if entry.is_directory() { m.is_dir() } else { m.is_file() && m.len() == entry.size() });
+            if !there {
+                return Err(DataError::Format(format!(
+                    "{shown}: {} is missing or cut short in the folder being unpacked to; something else changed \
+                     the folder while it was written, so nothing was unpacked; open the package again",
+                    relative.display()
+                )));
+            }
+            folders.extend(path.parent().map(Path::to_path_buf));
+        }
+        #[cfg(unix)]
+        for folder in folders {
+            let _ = File::open(&folder).and_then(|f| f.sync_all());
+        }
+        #[cfg(not(unix))]
+        let _ = folders;
+        Ok(())
+    }
+
+    /// Moves the finished unpack to `target`, unlocking it first (its marker, written before,
+    /// keeps a cleanup from taking it for one left behind). When another unpack of the package of
+    /// `fingerprint` put its folder at `target` first, this one is removed and that one stands.
     ///
     /// The standard library has no rename that refuses to replace, so another program that makes
     /// an empty folder at `target` between the look just before the rename and the rename itself
     /// has it replaced (a folder with anything in it is never replaced: the rename fails).
-    fn finish(mut self, shown: &str, target: &Path) -> Result<()> {
+    fn finish(mut self, shown: &str, target: &Path, fingerprint: &Fingerprint) -> Result<Finished> {
         let finishing = |e| failed(shown, "finishing the unpacked folder", e);
+        drop(self.lock.take());
         fs::remove_file(self.path.join(STAMP)).map_err(finishing)?;
         if fs::symlink_metadata(target).is_ok() {
+            if Marker::read(target).is_some_and(|m| m.fingerprint == *fingerprint) {
+                return Ok(Finished::Already);
+            }
             return Err(DataError::Format(format!(
                 "{shown}: the folder {} appeared while the package was unpacked; open the package again",
                 target.display()
@@ -768,12 +880,15 @@ impl Staging {
         }
         fs::rename(&self.path, target).map_err(finishing)?;
         self.done = true;
-        Ok(())
+        crate::io::sync_folder(target);
+        Ok(Finished::Here)
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
+        // Closed first: a system that keeps an open file's name keeps its folder too.
+        drop(self.lock.take());
         if !self.done {
             // Ours alone, made by this unpack; `remove_dir_all` doesn't follow links.
             let _ = fs::remove_dir_all(&self.path);

@@ -99,6 +99,22 @@ fn package_in(dir: &Path, entries: Vec<Entry>) -> PathBuf {
     path
 }
 
+/// The packages folder the tests unpack to: `Packages` beside the package.
+fn packages(package: &Path) -> PathBuf {
+    package.parent().unwrap().join("Packages")
+}
+
+/// [`super::unpack`], to [`packages`] rather than the user's documents.
+fn unpack(package: &Path) -> Result<Unpacked> {
+    unpack_within(package, &packages(package), Limits::default())
+}
+
+/// The names in `dir`'s packages folder, sorted; none when it hasn't been made.
+fn in_packages(dir: &Path) -> Vec<String> {
+    let folder = dir.join("Packages");
+    if folder.exists() { names(&folder) } else { Vec::new() }
+}
+
 /// The names in `dir`, sorted.
 fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -107,26 +123,29 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 /// Asserts `unpack` of `package` failed with a message holding `words`, and wrote nothing beside
-/// it.
+/// it or in the packages folder.
 fn refused(package: &Path, limits: Limits, words: &str) {
     let dir = package.parent().unwrap();
-    let before = names(dir);
-    let e = unpack_within(package, limits).unwrap_err().to_string();
+    // The packages folder itself may be made: it is RustGIS's.
+    let beside = || names(dir).into_iter().filter(|n| n != "Packages").collect::<Vec<_>>();
+    let before = (beside(), in_packages(dir));
+    let e = unpack_within(package, &packages(package), limits).unwrap_err().to_string();
     assert!(e.contains(words), "{e:?} should say {words:?}");
     assert!(e.contains("Sample.ppkx"), "{e:?} names the package");
-    assert_eq!(names(dir), before, "nothing written beside the package");
+    assert_eq!((beside(), in_packages(dir)), before, "nothing written");
 }
 
 #[test]
-fn a_package_unpacks_beside_itself_and_its_data_reads() {
+fn a_package_unpacks_to_the_packages_folder_and_its_data_reads() {
     let dir = tempfile::tempdir().unwrap();
     let package = package_in(dir.path(), sample_entries());
     let unpacked = unpack(&package).unwrap();
-    assert_eq!(unpacked.folder, dir.path().join("Sample"));
+    assert_eq!(unpacked.folder, dir.path().join("Packages/Sample"));
     assert_eq!(unpacked.info, PackageInfo { name: "Sample".into(), kind: "Project Package".into(), version: "3.1".into() });
     assert!(!unpacked.reused);
     assert_eq!(unpacked.entries, sample_entries().len());
-    assert_eq!(names(dir.path()), ["Sample", "Sample.ppkx"], "no unpacking folder is left");
+    assert_eq!(names(dir.path()), ["Packages", "Sample.ppkx"], "nothing beside the package");
+    assert_eq!(in_packages(dir.path()), ["Sample"], "no unpacking folder is left");
     assert!(!unpacked.folder.join(STAMP).exists(), "nor its stamp");
     let p20 = unpacked.folder.join("p20");
     assert_eq!(names(&p20), ["dem.tif", "sample.aprx", "sample.gdb"]);
@@ -164,27 +183,35 @@ fn a_second_open_reuses_the_folder() {
     assert_eq!((second.folder.as_path(), second.entries, second.bytes), (first.folder.as_path(), first.entries, first.bytes));
     assert_eq!(second.info, first.info);
     assert_eq!(fs::read_to_string(first.folder.join("p20/note.txt")).unwrap(), "mine");
-    assert_eq!(names(dir.path()), ["Sample", "Sample.ppkx"]);
+    assert_eq!(in_packages(dir.path()), ["Sample"]);
 }
 
 #[test]
-fn a_folder_not_unpacked_from_this_package_is_left_as_it_is() {
+fn another_package_of_the_name_goes_to_a_numbered_folder_and_each_is_found_again() {
     let dir = tempfile::tempdir().unwrap();
-    // A folder of the user's, of the package's name.
-    fs::create_dir(dir.path().join("Sample")).unwrap();
-    fs::write(dir.path().join("Sample/mine.txt"), "mine").unwrap();
+    // A folder of the user's, of the package's name, in the packages folder.
+    fs::create_dir_all(dir.path().join("Packages/Sample")).unwrap();
+    fs::write(dir.path().join("Packages/Sample/mine.txt"), "mine").unwrap();
     let package = package_in(dir.path(), sample_entries());
-    refused(&package, Limits::default(), "already beside it");
-    assert_eq!(names(&dir.path().join("Sample")), ["mine.txt"]);
+    let first = unpack(&package).unwrap();
+    assert_eq!(first.folder, dir.path().join("Packages/Sample (2)"));
+    assert_eq!(names(&dir.path().join("Packages/Sample")), ["mine.txt"], "the user's folder is left as it is");
 
-    // A folder unpacked from another package of that name: a new download, say.
-    fs::remove_dir_all(dir.path().join("Sample")).unwrap();
-    unpack(&package).unwrap();
+    // Another package of that name: a new download, say.
+    let other_dir = dir.path().join("downloads");
+    fs::create_dir(&other_dir).unwrap();
     let mut other = sample_entries();
     other.push(file("p20/extra.txt", "new"));
-    fs::write(&package, archive(other)).unwrap();
-    refused(&package, Limits::default(), "different package");
-    assert!(!dir.path().join("Sample/p20/extra.txt").exists());
+    let other_package = other_dir.join("Sample.ppkx");
+    fs::write(&other_package, archive(other)).unwrap();
+    let second = unpack_within(&other_package, &packages(&package), Limits::default()).unwrap();
+    assert_eq!(second.folder, dir.path().join("Packages/Sample (3)"));
+    assert!(second.folder.join("p20/extra.txt").exists());
+
+    // Each is found again by its marker.
+    assert_eq!(unpack(&package).unwrap().folder, first.folder);
+    assert_eq!(unpack_within(&other_package, &packages(&package), Limits::default()).unwrap().folder, second.folder);
+    assert_eq!(in_packages(dir.path()), ["Sample", "Sample (2)", "Sample (3)"]);
 }
 
 #[test]
@@ -282,7 +309,7 @@ fn past_the_entry_or_size_limit_is_refused_before_anything_is_written() {
     let bytes: u64 = sample_entries().iter().map(|e| e.data.as_ref().map_or(0, |d| d.len() as u64)).sum();
     refused(&package, Limits { bytes: bytes - 1, ..Limits::default() }, &format!("unpacks to {bytes} bytes"));
     // At the limits exactly, it unpacks.
-    assert!(unpack_within(&package, Limits { entries: count, bytes, ..Limits::default() }).is_ok());
+    assert!(unpack_within(&package, &packages(&package), Limits { entries: count, bytes, ..Limits::default() }).is_ok());
 }
 
 #[test]
@@ -310,6 +337,7 @@ fn past_the_bytes_of_names_is_refused_and_cancel_while_checking_leaves_nothing()
     }
     assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 1, "cancelled at the first entry's check");
     assert_eq!(names(dir.path()), ["Sample.ppkx"]);
+    assert!(in_packages(dir.path()).is_empty());
 }
 
 #[test]
@@ -399,7 +427,7 @@ fn a_cancelled_unpack_leaves_nothing_and_the_next_one_unpacks() {
         assert!(matches!(unpack(&package), Err(DataError::Cancelled)));
     }
     assert!(probe.total.load(std::sync::atomic::Ordering::Relaxed) > 0, "the bytes are counted");
-    assert_eq!(names(dir.path()), ["Sample.ppkx"], "no folder, finished or not");
+    assert!(in_packages(dir.path()).is_empty(), "no folder, finished or not");
     let unpacked = unpack(&package).unwrap();
     assert!(!unpacked.reused);
     assert!(unpacked.folder.join("p20/dem.tif").is_file());
@@ -420,18 +448,21 @@ fn a_description_after_a_large_entry_in_a_solid_block_reads_and_cancels() {
         assert!(matches!(unpack(&package), Err(DataError::Cancelled)));
     }
     assert_eq!(probe.total.load(std::sync::atomic::Ordering::Relaxed), 0, "cancelled before the entries were written");
-    assert_eq!(names(dir.path()), ["Sample.ppkx"]);
+    assert!(in_packages(dir.path()).is_empty());
 
     let unpacked = unpack(&package).unwrap();
     assert_eq!(unpacked.info.name, "Sample");
     assert_eq!(fs::read(unpacked.folder.join("p20/large.bin")).unwrap(), large);
 }
 
-/// A stage of an unpack to `dir/Sample` by process `pid` that ended without cleaning up: made as
-/// an unpack makes it, with half its data written.
-fn abandoned(dir: &Path, pid: u32) -> PathBuf {
-    let staging = Staging::create_as("Sample.ppkx", &dir.join("Sample"), pid).unwrap();
+/// A stage of an unpack to `dir/Packages/Sample` that ended without cleaning up: made as an unpack
+/// makes it, with half its data written, and no longer locked.
+fn abandoned(dir: &Path) -> PathBuf {
+    let packages = dir.join("Packages");
+    fs::create_dir_all(&packages).unwrap();
+    let mut staging = Staging::create_as("Sample.ppkx", &packages.join("Sample"), u32::MAX).unwrap();
     let folder = staging.path.clone();
+    drop(staging.lock.take());
     std::mem::forget(staging);
     fs::create_dir_all(folder.join("p20")).unwrap();
     fs::write(folder.join("p20/half.bin"), "half").unwrap();
@@ -448,51 +479,39 @@ fn age(folder: &Path) {
 }
 
 #[test]
-fn only_a_stage_provably_left_by_a_dead_process_here_is_removed() {
-    let host = sysinfo::System::host_name().unwrap();
+fn only_a_stage_no_unpack_holds_is_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("Sample");
-    // No process has the largest id; this one is running, as is the one that started the tests.
-    let dead = u32::MAX;
-    let ours_dead = abandoned(dir.path(), dead);
-    let own = abandoned(dir.path(), std::process::id());
-    #[cfg(unix)]
-    let parent = abandoned(dir.path(), std::os::unix::process::parent_id());
-    // Stamped for another computer, for another package, and not at all.
-    let restamped = |pid: u32, stamp: Option<serde_json::Value>| {
-        let folder = dir.path().join(format!(".Sample.unpacking-{pid}-9"));
-        fs::create_dir_all(&folder).unwrap();
-        if let Some(stamp) = stamp {
-            fs::write(folder.join(STAMP), stamp.to_string()).unwrap();
-        }
-        folder
-    };
-    let elsewhere = restamped(dead - 1, Some(serde_json::json!({"host": "another-computer", "pid": dead - 1, "package": "Sample"})));
-    let other_package = restamped(dead - 2, Some(serde_json::json!({"host": host, "pid": dead - 2, "package": "Other"})));
-    let unstamped = restamped(dead - 3, None);
+    let packages = dir.path().join("Packages");
+    let left = abandoned(dir.path());
+    // One an unpack is writing: its stamp is locked.
+    let busy = Staging::create_as("Other.ppkx", &packages.join("Other"), u32::MAX - 1).unwrap();
+    // One without a stamp, and a finished folder named like a stage.
+    let unstamped = packages.join(".Sample.unpacking-7-0");
+    fs::create_dir_all(&unstamped).unwrap();
+    let finished = packages.join(".Sample.unpacking-8-0");
+    fs::create_dir_all(&finished).unwrap();
+    fs::write(finished.join(MARKER), "{}").unwrap();
+    fs::write(finished.join(STAMP), "{}").unwrap();
 
-    Staging::remove_left_behind(&target, LEFT_FOR);
-    assert!(ours_dead.exists(), "a stage changed within the hour is kept");
+    Staging::remove_left_behind(&packages, LEFT_FOR);
+    assert!(left.exists(), "a stage changed within the hour is kept");
 
-    Staging::remove_left_behind(&target, std::time::Duration::ZERO);
-    assert!(!ours_dead.exists(), "this computer's, of a process gone, is removed");
-    assert!(own.exists(), "a running process's is kept");
-    #[cfg(unix)]
-    assert!(parent.exists(), "a running process's is kept");
-    assert!(elsewhere.exists(), "another computer's is kept");
-    assert!(other_package.exists(), "another package's is kept");
+    Staging::remove_left_behind(&packages, std::time::Duration::ZERO);
+    assert!(!left.exists(), "one no unpack holds is removed");
+    assert!(busy.path.exists(), "one an unpack holds is kept");
     assert!(unstamped.exists(), "one without a stamp is kept");
+    assert!(finished.exists(), "a finished folder is kept");
 }
 
 #[test]
 fn a_finished_folder_named_like_a_stage_is_kept() {
     let dir = tempfile::tempdir().unwrap();
-    // A package whose name is a stage's of `Sample`: its folder is finished, with its marker.
+    // A package whose name is a stage's: its folder is finished, with its marker.
     let odd = dir.path().join(format!(".Sample.unpacking-{}-0.ppkx", u32::MAX));
     fs::write(&odd, archive(sample_entries())).unwrap();
     let finished = unpack(&odd).unwrap().folder;
     fs::write(finished.join("p20/edits.txt"), "the user's").unwrap();
-    Staging::remove_left_behind(&dir.path().join("Sample"), std::time::Duration::ZERO);
+    Staging::remove_left_behind(&packages(&odd), std::time::Duration::ZERO);
     let package = package_in(dir.path(), sample_entries());
     unpack(&package).unwrap();
     assert!(finished.join("p20/edits.txt").exists(), "a finished folder is never a stage");
@@ -504,10 +523,42 @@ fn a_reuse_removes_a_stage_left_behind_too() {
     let dir = tempfile::tempdir().unwrap();
     let package = package_in(dir.path(), sample_entries());
     unpack(&package).unwrap();
-    let left = abandoned(dir.path(), u32::MAX);
+    let left = abandoned(dir.path());
     age(&left);
     assert!(unpack(&package).unwrap().reused);
     assert!(!left.exists());
+}
+
+#[test]
+fn a_stage_removed_while_it_is_written_fails_the_unpack() {
+    /// Removes the stage being written to once some bytes are counted, as another computer's
+    /// cleanup could.
+    struct Remover(PathBuf, std::sync::atomic::AtomicBool);
+    impl progress::Probe for Remover {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {
+            if !self.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                for item in fs::read_dir(&self.0).unwrap().flatten() {
+                    if item.file_name().to_string_lossy().contains(".unpacking-") {
+                        fs::remove_dir_all(item.path()).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let package = package_in(dir.path(), sample_entries());
+    let remover = Arc::new(Remover(packages(&package), Default::default()));
+    {
+        let _g = progress::install(Some(remover.clone() as Arc<dyn progress::Probe>));
+        assert!(unpack(&package).is_err(), "an unpack whose folder went doesn't finish");
+    }
+    assert!(remover.1.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(in_packages(dir.path()).is_empty(), "no folder is taken for finished");
+    assert!(!unpack(&package).unwrap().reused, "the next open unpacks it whole");
 }
 
 #[test]
@@ -655,8 +706,8 @@ fn hostile_bytes_never_panic_or_leave_a_folder() {
         }
         fs::write(&package, &bytes).unwrap();
         if unpack(&package).is_ok() {
-            fs::remove_dir_all(dir.path().join("Sample")).unwrap();
+            fs::remove_dir_all(dir.path().join("Packages/Sample")).unwrap();
         }
-        assert_eq!(names(dir.path()), ["Sample.ppkx"], "round {round}");
+        assert!(in_packages(dir.path()).is_empty(), "round {round}");
     }
 }

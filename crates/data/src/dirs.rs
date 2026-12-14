@@ -1,17 +1,24 @@
 //! The app's own folders on this computer: settings, app data and cache, each in the platform's
-//! usual place unless an environment variable names it (a portable install, a test).
+//! usual place unless an environment variable names it (a portable install, a test), and the
+//! folder ArcGIS packages are unpacked to, among the user's documents.
 //!
 //! | Folder | Override | Windows | macOS | Linux |
 //! |---|---|---|---|---|
 //! | [`config_dir`] | `RUSTGIS_CONFIG_DIR` | `%APPDATA%\RustGIS` | `~/Library/Application Support/RustGIS` | `$XDG_CONFIG_HOME/rustgis` (`~/.config/rustgis`) |
 //! | [`app_data_dir`] | `RUSTGIS_APP_DATA_DIR` | `%LOCALAPPDATA%\RustGIS` | `~/Library/Application Support/RustGIS` | `$XDG_DATA_HOME/rustgis` (`~/.local/share/rustgis`) |
 //! | [`cache_dir`] | `RUSTGIS_CACHE_DIR` | `%LOCALAPPDATA%\RustGIS\cache` | `~/Library/Caches/RustGIS` | `$XDG_CACHE_HOME/rustgis` (`~/.cache/rustgis`) |
+//! | [`packages_dir`] | `RUSTGIS_PACKAGES_DIR` | `%USERPROFILE%\Documents\RustGIS\Packages` | `~/Documents/RustGIS/Packages` | `$XDG_DOCUMENTS_DIR/RustGIS/Packages` (`~/Documents/RustGIS/Packages`) |
+//!
+//! The packages folder is among the user's documents, not the cache, because a saved project
+//! points into it and a cache may be cleared; it is the user's to keep, move or delete, as ArcGIS
+//! Pro's own `Documents\ArcGIS\Packages` is. Linux's documents folder is `$XDG_DOCUMENTS_DIR`
+//! when the environment names it (the `user-dirs.dirs` file isn't read).
 //!
 //! An override is used as is. There are none in the browser, where these give `None`.
 //!
 //! An app whose system gives it one folder of its own and no environment to name it in (Android)
-//! calls [`set_root`] once at start-up: the folders are then `config`, `data` and `cache` in it,
-//! unless an override names one.
+//! calls [`set_root`] once at start-up: the folders are then `config`, `data`, `cache` and
+//! `packages` in it, unless an override names one.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -39,6 +46,8 @@ pub const CONFIG_ENV: &str = "RUSTGIS_CONFIG_DIR";
 pub const APP_DATA_ENV: &str = "RUSTGIS_APP_DATA_DIR";
 /// The environment variable that names the cache folder.
 pub const CACHE_ENV: &str = "RUSTGIS_CACHE_DIR";
+/// The environment variable that names the folder ArcGIS packages are unpacked to.
+pub const PACKAGES_ENV: &str = "RUSTGIS_PACKAGES_DIR";
 
 /// One of the app's folders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +55,7 @@ enum Kind {
     Config,
     AppData,
     Cache,
+    Packages,
 }
 
 /// The operating systems with their own conventions; every other one follows Linux's.
@@ -79,6 +89,12 @@ pub fn cache_dir() -> Option<PathBuf> {
     rooted(Kind::Cache, OS, &env, ROOT.get().map(PathBuf::as_path))
 }
 
+/// Where ArcGIS packages are unpacked, each to a folder of its own (`rustgis_data::package`):
+/// among the user's documents, as ArcGIS Pro does.
+pub fn packages_dir() -> Option<PathBuf> {
+    rooted(Kind::Packages, OS, &env, ROOT.get().map(PathBuf::as_path))
+}
+
 /// An environment variable, unless it is unset or empty.
 fn env(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())
@@ -90,6 +106,7 @@ fn override_name(kind: Kind) -> &'static str {
         Kind::Config => CONFIG_ENV,
         Kind::AppData => APP_DATA_ENV,
         Kind::Cache => CACHE_ENV,
+        Kind::Packages => PACKAGES_ENV,
     }
 }
 
@@ -101,6 +118,7 @@ fn rooted(kind: Kind, os: Os, env: &dyn Fn(&str) -> Option<OsString>, root: Opti
             Kind::Config => "config",
             Kind::AppData => "data",
             Kind::Cache => "cache",
+            Kind::Packages => "packages",
         })),
         _ => resolve(kind, os, env),
     }
@@ -118,18 +136,21 @@ fn resolve(kind: Kind, os: Os, env: &dyn Fn(&str) -> Option<OsString>) -> Option
             Kind::Config => var("APPDATA").map(|d| d.join("RustGIS")),
             Kind::AppData => var("LOCALAPPDATA").or_else(|| var("APPDATA")).map(|d| d.join("RustGIS")),
             Kind::Cache => var("LOCALAPPDATA").map(|d| d.join("RustGIS").join("cache")),
+            Kind::Packages => var("USERPROFILE").map(|d| d.join("Documents").join("RustGIS").join("Packages")),
         },
         Os::Mac => home().map(|h| match kind {
             Kind::Config | Kind::AppData => h.join("Library/Application Support/RustGIS"),
             Kind::Cache => h.join("Library/Caches/RustGIS"),
+            Kind::Packages => h.join("Documents/RustGIS/Packages"),
         }),
         Os::Other => {
-            let (xdg, fallback) = match kind {
-                Kind::Config => ("XDG_CONFIG_HOME", ".config"),
-                Kind::AppData => ("XDG_DATA_HOME", ".local/share"),
-                Kind::Cache => ("XDG_CACHE_HOME", ".cache"),
+            let (xdg, fallback, ours) = match kind {
+                Kind::Config => ("XDG_CONFIG_HOME", ".config", "rustgis"),
+                Kind::AppData => ("XDG_DATA_HOME", ".local/share", "rustgis"),
+                Kind::Cache => ("XDG_CACHE_HOME", ".cache", "rustgis"),
+                Kind::Packages => ("XDG_DOCUMENTS_DIR", "Documents", "RustGIS/Packages"),
             };
-            var(xdg).or_else(|| home().map(|h| h.join(fallback))).map(|d| d.join("rustgis"))
+            var(xdg).or_else(|| home().map(|h| h.join(fallback))).map(|d| d.join(ours))
         }
     }
 }
@@ -198,6 +219,33 @@ mod tests {
         // An empty override is no override.
         let env = with(&[("HOME", "/home/a"), (CONFIG_ENV, "")]);
         assert_eq!(resolve(Kind::Config, Os::Other, &env), Some(PathBuf::from("/home/a/.config/rustgis")));
+    }
+
+    #[test]
+    fn packages_go_among_the_documents_unless_overridden() {
+        let packages = |os, env: &dyn Fn(&str) -> Option<OsString>| resolve(Kind::Packages, os, env);
+        assert_eq!(
+            packages(Os::Windows, &with(&[("USERPROFILE", r"C:\U"), ("LOCALAPPDATA", r"C:\U\Local")])),
+            Some(PathBuf::from(r"C:\U").join("Documents").join("RustGIS").join("Packages"))
+        );
+        assert_eq!(packages(Os::Mac, &with(&[("HOME", "/Users/a")])), Some(PathBuf::from("/Users/a/Documents/RustGIS/Packages")));
+        assert_eq!(packages(Os::Other, &with(&[("HOME", "/home/a")])), Some(PathBuf::from("/home/a/Documents/RustGIS/Packages")));
+        assert_eq!(
+            packages(Os::Other, &with(&[("HOME", "/home/a"), ("XDG_DOCUMENTS_DIR", "/home/a/Docs")])),
+            Some(PathBuf::from("/home/a/Docs/RustGIS/Packages"))
+        );
+        assert_eq!(packages(Os::Other, &with(&[])), None);
+        for os in [Os::Windows, Os::Mac, Os::Other] {
+            assert_eq!(
+                packages(os, &with(&[("HOME", "/h"), ("USERPROFILE", "/h"), (PACKAGES_ENV, "/p/packages")])),
+                Some(PathBuf::from("/p/packages"))
+            );
+        }
+        // On a phone, in the app's own folder.
+        assert_eq!(
+            rooted(Kind::Packages, Os::Other, &with(&[]), Some(Path::new("/app/files"))),
+            Some(PathBuf::from("/app/files/packages"))
+        );
     }
 
     #[test]
