@@ -45,13 +45,19 @@ struct Row {
 fn rows(app: &RustGisApp) -> Vec<Row> {
     let map = app.session.map();
     // As the Layers pane lists them: a service's layers together at its topmost one, by name.
-    let mut layers: Vec<_> = map.layers.iter().enumerate().collect();
-    layers.sort_by_cached_key(|&(at, l)| {
-        let holds = |g: &&rustgis_engine::map::ServiceGroup, id| g.children.iter().any(|c| c.layer == id);
-        match map.service_groups.iter().find(|g| holds(g, l.id)) {
-            Some(g) => (map.layers.iter().position(|o| holds(&g, o.id)), l.name.to_lowercase(), l.id),
-            None => (Some(at), String::new(), l.id),
+    // Each child's topmost layer is found once here, not per layer: this runs every frame.
+    let mut topmost = std::collections::HashMap::new();
+    for g in &map.service_groups {
+        if let Some(at) = map.layers.iter().position(|o| g.children.iter().any(|c| c.layer == o.id)) {
+            for c in &g.children {
+                topmost.entry(c.layer).or_insert(at);
+            }
         }
+    }
+    let mut layers: Vec<_> = map.layers.iter().enumerate().collect();
+    layers.sort_by_cached_key(|&(at, l)| match topmost.get(&l.id) {
+        Some(&top) => (top, l.name.to_lowercase(), l.id),
+        None => (at, String::new(), l.id),
     });
     layers
         .into_iter()

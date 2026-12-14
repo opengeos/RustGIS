@@ -4982,9 +4982,9 @@ impl RustGisApp {
             finished = again;
             (id, &finished)
         } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
-            // A preset is named: a saved one lives in this app's preferences, and a built-in one
-            // may change between versions. The step holds the settings it applied (those given
-            // with it, as they are), so a replay elsewhere lights the layer the same.
+            // For a relief preset, which is named: a saved one lives in this app's preferences, and a
+            // built-in one may change between versions. The step holds the settings it applied (those
+            // given with it, as they are), so a replay elsewhere lights the layer the same.
             let mut again = params.clone();
             if id == "raster.reliefPreset" && params.get("settings").is_none_or(Value::is_null) {
                 let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
