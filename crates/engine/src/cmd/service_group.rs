@@ -382,6 +382,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let mut area_notes = Vec::new();
     // Label classes moved off a field the service dropped, by layer (#4382).
     let mut relabelled: Vec<(String, String, String)> = Vec::new();
+    let mut line_classes: Vec<String> = Vec::new();
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
         let existing = existing.and_then(|id| s.map_mut().layer_mut(id));
@@ -473,10 +474,11 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             if lost > 0 {
                 notes.push((layer.name.clone(), lost));
             }
-            let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
+            let (moved_classes, lines) = layer.labels.repoint_missing_fields(&layer.dataset);
+            let name = crate::clip(&layer.name, 60);
+            line_classes.extend(lines.into_iter().map(|class| format!("{name} \u{203a} {class}")));
             if !moved_classes.is_empty() {
                 // Named with its layer, for one notice for the refresh.
-                let name = crate::clip(&layer.name, 60);
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));
             }
             if layer.definition_query.as_deref().is_some_and(|q| rustgis_data::query::parse_fields(q, &layer.dataset).is_err()) {
@@ -513,6 +515,13 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     if !relabelled.is_empty() {
         let text = crate::cmd::items::label_field_notice("the refreshed service layers", &relabelled);
         s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
+    }
+    if !line_classes.is_empty() {
+        let text = format!(
+            "{} label class(es) in the refreshed service layers had callout lines that start at fields the service no longer has, so they are dropped",
+            line_classes.len()
+        );
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text.into());
     }
     if !notes.is_empty() {
         let lost: usize = notes.iter().map(|(_, n)| n).sum();

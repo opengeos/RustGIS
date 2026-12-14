@@ -864,19 +864,13 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
             put.repointed.push((default.name.clone(), named, default.field.clone()));
         }
     }
-    put.repointed.extend(l.labels.repoint_missing_fields(&l.dataset));
+    let (repointed, lines) = l.labels.repoint_missing_fields(&l.dataset);
+    put.repointed.extend(repointed);
+    put.callout_lines = lines.len();
     // A field the layer doesn't have either (its own label field deleted) labels nothing.
     for (_, _, now) in &mut put.repointed {
         if l.dataset.field_index(now).is_none() {
             now.clear();
-        }
-    }
-    // Callout lines that start at fields the layer doesn't have would draw from the label's own
-    // point, as if there were no setting: the setting goes, and is said (#4558).
-    for c in std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut()) {
-        if c.callout_from.as_ref().is_some_and(|f| f.iter().any(|n| l.dataset.field_index(n).is_none())) {
-            c.callout_from = None;
-            put.callout_lines += 1;
         }
     }
     put

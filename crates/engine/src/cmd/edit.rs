@@ -1707,21 +1707,6 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             clauses_gone.push(c.name.clone());
         }
     }
-    // A class whose callout lines start at the deleted field loses its line setting: the rest of
-    // the setting would draw from each label's own point as if there were none (#4558). Said.
-    let mut lines_gone = Vec::new();
-    for c in std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut()) {
-        if c.callout_from.as_ref().is_some_and(|f| f.iter().any(|n| names_removed(n))) {
-            c.callout_from = None;
-            lines_gone.push(c.name.clone());
-        }
-    }
-    let lines_note = (!lines_gone.is_empty()).then(|| {
-        NoticeText::format(
-            "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",
-            [("layer", l.name.clone().into()), ("classes", lines_gone.join(", ").into()), ("field", removed.clone().into())],
-        )
-    });
     let clause_note = (!clauses_gone.is_empty()).then(|| {
         let key = if clauses_gone.len() == 1 {
             "{layer}: the clause of its label class {classes} read the deleted field {field}, so the class is turned off"
@@ -1771,7 +1756,14 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     }
     // Another class on the deleted field labels with Default's field instead, said (#1955). One
     // whose text is an expression shows the same text either way.
-    let moved = l.labels.repoint_fields(&l.dataset, names_removed);
+    // A class whose callout lines start at the deleted field loses its line setting there too.
+    let (moved, lines_gone) = l.labels.repoint_fields(&l.dataset, names_removed);
+    let lines_note = (!lines_gone.is_empty()).then(|| {
+        NoticeText::format(
+            "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",
+            [("layer", l.name.clone().into()), ("classes", lines_gone.join(", ").into()), ("field", removed.clone().into())],
+        )
+    });
     let moved_note = (!moved.is_empty()).then(|| {
         let on = match l.labels.classes.iter().find(|c| moved.contains(&c.name)).map(|c| c.field.as_str()) {
             Some(f) if !f.is_empty() => NoticeText::format("field {field}", [("field", f.to_string().into())]),

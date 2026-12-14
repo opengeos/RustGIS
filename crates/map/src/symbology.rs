@@ -4289,8 +4289,9 @@ impl Labeling {
     /// name-like one when Default's is gone too (a field deleted, a style from another layer, a
     /// service's fields changed). The class is kept, with its clause and text symbol. Returns each
     /// class moved whose text came from its field (an expression's text doesn't change) as its
-    /// name, the field it was on and the field it is on now, for the caller to say (#4382).
-    pub fn repoint_missing_fields(&mut self, ds: &Dataset) -> Vec<(String, String, String)> {
+    /// name, the field it was on and the field it is on now, for the caller to say (#4382), and the
+    /// classes whose callout lines were dropped (see [`Labeling::repoint_fields`]).
+    pub fn repoint_missing_fields(&mut self, ds: &Dataset) -> (Vec<(String, String, String)>, Vec<String>) {
         let was: Vec<(usize, String)> = self
             .classes
             .iter()
@@ -4298,19 +4299,25 @@ impl Labeling {
             .filter(|(_, c)| ds.field_index(&c.field).is_none() && !labels_by_text(c, ds))
             .map(|(i, c)| (i, c.field.clone()))
             .collect();
-        self.repoint_fields(ds, |_| false);
-        was.into_iter()
+        let (_, lines) = self.repoint_fields(ds, |_| false);
+        let moved = was
+            .into_iter()
             .filter_map(|(i, named)| self.classes.get(i).map(|c| (c.name.clone(), named, c.field.clone())))
             // A class on no field (one a layer without fields had) that stays on none moved nowhere.
             .filter(|(_, named, now)| named != now)
-            .collect()
+            .collect();
+        (moved, lines)
     }
 
     /// As [`Labeling::repoint_missing_fields`], and also every class on a field name `gone` says
     /// was deleted, even when the name now finds another field (one named the same but for case)
     /// or its text is an expression. Returns the names of the classes `gone` moved whose text came
-    /// from their field (an expression's text doesn't change).
-    pub fn repoint_fields(&mut self, ds: &Dataset, gone: impl Fn(&str) -> bool) -> Vec<String> {
+    /// from their field (an expression's text doesn't change), and the names of the classes whose
+    /// callout line setting was dropped because a field it starts at is `gone` or `ds` doesn't
+    /// have it: the rest of the setting would draw from each label's own point as if there were
+    /// none (#4558). Every route that changes a layer's fields or takes a style from another layer
+    /// ends here, so the caller only says what came back.
+    pub fn repoint_fields(&mut self, ds: &Dataset, gone: impl Fn(&str) -> bool) -> (Vec<String>, Vec<String>) {
         // Default's field, or (it is gone too, cleared by a refresh) the first name-like one, so
         // a class isn't left on no field.
         let fallback = match ds.field_index(&self.default.field) {
@@ -4321,6 +4328,13 @@ impl Labeling {
         // label from, unless it was deleted.)
         let by_text = |c: &LabelClass| labels_by_text(c, ds);
         let mut moved = Vec::new();
+        let mut lines = Vec::new();
+        for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
+            if c.callout_from.as_ref().is_some_and(|f| f.iter().any(|n| gone(n) || ds.field_index(n).is_none())) {
+                c.callout_from = None;
+                lines.push(c.name.clone());
+            }
+        }
         for c in &mut self.classes {
             // A class on a deleted field labels another field now, even if it's named alike; one
             // whose text is an expression shows the same text, so it isn't counted.
@@ -4333,7 +4347,7 @@ impl Labeling {
                 c.field.clone_from(&fallback);
             }
         }
-        moved
+        (moved, lines)
     }
 
     /// Off, on the first text field that looks like a name, with only its Default class.

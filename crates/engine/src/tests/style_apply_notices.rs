@@ -139,6 +139,31 @@ fn a_service_refresh_says_which_label_classes_moved_off_a_dropped_field() {
     assert!(notes[0].ends_with("in place of 'dropped'"), "{notes:?}");
 }
 
+/// A service refresh that leaves a class's callout line fields without their columns drops the
+/// setting and says so, coded; a class whose fields are still there keeps it (#4558).
+#[test]
+fn a_service_refresh_drops_callout_lines_that_start_at_fields_the_service_dropped() {
+    let server = super::ogc_server::Server::group_fixture();
+    let mut s = Session::new(crate::Project::default());
+    s.run("service.import", &json!({"url": server.root()})).unwrap();
+    let id = s.map().layer_by_name("Places").unwrap().id;
+    let own = s.map().layer(id).unwrap().dataset.fields[0].name.clone();
+    let line = |names: [&str; 2]| Some(names.map(String::from));
+    s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = line([&own, &own]);
+    let mark = s.notice_mark();
+    s.run("service.refresh", &json!({"layer": id})).unwrap();
+    assert!(coded(&s, mark, LossCode::DroppedCalloutLine).is_empty(), "{:?}", said(&s, mark));
+    assert!(s.map().layer(id).unwrap().labels.default.callout_from.is_some());
+
+    s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = line(["dropped_x", "dropped_y"]);
+    let mark = s.notice_mark();
+    s.run("service.refresh", &json!({"layer": id})).unwrap();
+    let notes = coded(&s, mark, LossCode::DroppedCalloutLine);
+    assert_eq!(notes.len(), 1, "{:?}", said(&s, mark));
+    assert!(notes[0].starts_with("1 label class(es) in the refreshed service layers"), "{notes:?}");
+    assert!(s.map().layer(id).unwrap().labels.default.callout_from.is_none());
+}
+
 /// Many classes on missing fields, with long names, are said in a notice of bounded size that the
 /// redactor keeps whole: the first five named, the rest counted. A class that named no field says
 /// so rather than quoting a blank name.
