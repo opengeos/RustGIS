@@ -208,6 +208,10 @@ pub fn unpack(package: &Path) -> Result<Unpacked> {
 ///
 /// A second unpack of a package whose folder is there already takes what it needs from the folder's
 /// marker and doesn't decode the archive.
+///
+/// Before anything is written, the unpacked size the archive declares is compared with the free
+/// space of the disk holding `packages` (keeping the larger of 1 GiB and 5% of it spare), and an
+/// unpack it hasn't room for is refused; when the free space can't be read, the unpack goes on.
 pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<Unpacked> {
     let shown = package.file_name().map_or_else(|| package.display().to_string(), |n| n.to_string_lossy().into_owned());
     let in_words = |e: sevenz_rust2::Error| damaged(&shown, e);
@@ -245,6 +249,7 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
         Place::Free(target) => target,
     };
 
+    room_for(&shown, packages, plan.bytes)?;
     fs::create_dir_all(packages).map_err(|e| failed(&shown, &format!("making the folder {}", packages.display()), e))?;
     let staging = Staging::create(&shown, &target)?;
     progress::begin(usize::try_from(plan.bytes).unwrap_or(usize::MAX));
@@ -286,6 +291,49 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
         Finished::Already => Ok(Unpacked { folder: target, info, reused: true, entries: marker.entries, bytes: marker.bytes }),
         Finished::Here => Ok(Unpacked { folder: target, info, reused: false, entries: marker.entries, bytes: marker.bytes }),
     }
+}
+
+/// Refuses an unpack of `bytes` the disk holding `packages` hasn't room for, keeping the larger of
+/// 1 GiB and 5% of the disk free for everything else: a small download that unpacks to far more
+/// would otherwise fill the disk before anything noticed. When the free space can't be read (the
+/// system doesn't say, or no disk holds the folder), the unpack goes on, within [`Limits::bytes`].
+fn room_for(shown: &str, packages: &Path, bytes: u64) -> Result<()> {
+    let Some((free, total)) = disk_space(packages) else { return Ok(()) };
+    let spare = (1u64 << 30).max(total / 20);
+    if bytes.saturating_add(spare) <= free {
+        return Ok(());
+    }
+    Err(DataError::Format(format!(
+        "{shown}: unpacking needs {} and the disk holding {} has {} free, {} of which is kept spare; free some \
+         space, or set {} to a folder on a larger disk",
+        size_text(bytes),
+        packages.display(),
+        size_text(free),
+        size_text(spare),
+        dirs::PACKAGES_ENV
+    )))
+}
+
+/// The free and total bytes of the disk holding `folder` (or the nearest folder above it that is
+/// there): the disk mounted at the longest path it lies under.
+fn disk_space(folder: &Path) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if let Some(space) = tests::DISK_SPACE.with(std::cell::Cell::get) {
+        return Some(space);
+    }
+    let there = folder.ancestors().find(|f| f.exists())?;
+    let there = fs::canonicalize(there).ok()?;
+    let disks = sysinfo::Disks::new_with_refreshed_list_specifics(sysinfo::DiskRefreshKind::nothing().with_storage()).ok()?;
+    disks
+        .iter()
+        .filter(|d| there.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| (d.available_space(), d.total_space()))
+}
+
+/// `bytes` for a person: in GiB from 1 GiB, else in MiB.
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 30 { format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30)) } else { format!("{} MiB", bytes.div_ceil(1 << 20)) }
 }
 
 /// Where a package goes in the packages folder.

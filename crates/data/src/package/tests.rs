@@ -10,6 +10,11 @@ use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
 use super::*;
 use crate::progress::tests::Counted;
 
+thread_local! {
+    /// The free and total bytes [`disk_space`] gives on this thread, instead of the disk's.
+    pub(super) static DISK_SPACE: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 const PKINFO_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <pkinfo Culture="en-US">
 <ID>00000000-0000-0000-0000-000000000000</ID>
@@ -386,6 +391,29 @@ fn a_description_nested_past_the_xml_limit_is_refused() {
     );
     let e = read_pkinfo("Sample.ppkx", xml.as_bytes()).unwrap_err().to_string();
     assert!(e.contains("isn't XML") && e.contains(crate::xml::TOO_DEEP), "{e}");
+}
+
+#[test]
+fn a_package_the_disk_has_no_room_for_is_refused_before_anything_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = package_in(dir.path(), sample_entries());
+    let bytes: u64 = sample_entries().iter().map(|e| e.data.as_ref().map_or(0, |d| d.len() as u64)).sum();
+    let gib = 1u64 << 30;
+    // Free space for the package and less than the spare 1 GiB: refused, with nothing made.
+    DISK_SPACE.with(|d| d.set(Some((bytes + gib - 1, 10 * gib))));
+    let e = unpack(&package).unwrap_err().to_string();
+    assert!(e.contains("Sample.ppkx: unpacking needs") && e.contains(dirs::PACKAGES_ENV), "{e}");
+    assert_eq!(names(dir.path()), ["Sample.ppkx"], "not even the packages folder");
+    // On a large disk the spare is 5% of it.
+    DISK_SPACE.with(|d| d.set(Some((bytes + 2 * gib, 100 * gib))));
+    assert!(unpack(&package).unwrap_err().to_string().contains("5.0 GiB of which is kept spare"));
+    // With room, it unpacks.
+    DISK_SPACE.with(|d| d.set(Some((bytes + 6 * gib, 100 * gib))));
+    let unpacked = unpack(&package);
+    DISK_SPACE.with(|d| d.set(None));
+    assert!(!unpacked.unwrap().reused);
+    // The disk's own space is read here: this folder's disk has room for a small package.
+    assert!(disk_space(dir.path()).is_some_and(|(free, total)| free <= total), "the disk's space is read");
 }
 
 #[test]
