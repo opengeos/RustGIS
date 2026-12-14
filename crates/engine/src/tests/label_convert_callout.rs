@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// Each placed label's callout line as the map draws it (from the feature to the text), in the
-/// command's view, by text.
-fn lines(s: &Session, layer: &str) -> Vec<(String, [f32; 4])> {
+/// Every placed label of the layer in the command's view, by text, with the callout line the map
+/// draws for it (from the feature to the text) when it has one.
+fn placed(s: &Session, layer: &str) -> Vec<(String, Option<[f32; 4]>)> {
     let mut map = s.map().detached();
     let id = map.layer_by_name(layer).unwrap().id;
     map.layer_mut(id).unwrap().labels.enabled = true;
@@ -14,12 +14,17 @@ fn lines(s: &Session, layer: &str) -> Vec<(String, [f32; 4])> {
     frame
         .keyed_labels()
         .filter(|(k, _)| k.0 == id)
-        .filter_map(|(_, l)| {
+        .map(|(_, l)| {
             // The line as drawn (`collide.callout`), not the one a drag would preview.
-            let [x0, y0, x1, y1] = l.collide.callout?;
-            Some((l.text.clone(), [l.x + x0, l.y + y0, l.x + x1, l.y + y1]))
+            let line = l.collide.callout.map(|[x0, y0, x1, y1]| [l.x + x0, l.y + y0, l.x + x1, l.y + y1]);
+            (l.text.clone(), line)
         })
         .collect()
+}
+
+/// The lines the map draws, by text.
+fn lines(s: &Session, layer: &str) -> Vec<(String, [f32; 4])> {
+    placed(s, layer).into_iter().filter_map(|(t, line)| Some((t, line?))).collect()
 }
 
 /// A world whose city labels are crowded enough that callouts move some.
@@ -63,10 +68,19 @@ fn a_label_a_callout_moved_converts_with_its_line_back_to_its_feature() {
     let names: Vec<String> = (0..ds.features.len()).map(|row| ds.value(row, text).to_string()).collect();
     assert!(before.iter().all(|(t, _)| names.iter().filter(|n| *n == t).count() == 1), "a text is shared by two labels");
     let after = lines(&s, "Cities Annotation");
+    assert!(!firm(&before).is_empty(), "some line is long enough to check");
+    let kept = placed(&s, "Cities Annotation");
+    let mut compared = 0;
     for (text, [fx, fy, ..]) in firm(&before) {
+        // (The annotation's own labels crowd each other, so a font's widths can leave one out whole.)
+        if !kept.iter().any(|(t, _)| t == text) {
+            continue;
+        }
+        compared += 1;
         let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
         assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
     }
+    assert!(compared > 0, "the annotation places some labels whose lines are checked");
     assert!(after.len() <= before.len(), "only the labels a callout moved get a line");
 }
 
@@ -96,10 +110,19 @@ fn a_label_moved_by_hand_keeps_its_line_too() {
     assert!(!before.is_empty(), "the map draws lines for labels moved by hand");
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     let after = lines(&s, "Cities Annotation");
+    assert!(!firm(&before).is_empty(), "some line is long enough to check");
+    let kept = placed(&s, "Cities Annotation");
+    let mut compared = 0;
     for (text, [fx, fy, ..]) in firm(&before) {
+        // (The annotation's own labels crowd each other, so a font's widths can leave one out whole.)
+        if !kept.iter().any(|(t, _)| t == text) {
+            continue;
+        }
+        compared += 1;
         let got = after.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: its annotation draws no line"));
         assert!(near([got.1[0], got.1[1]], [*fx, *fy]), "{text}: the line starts at {:?}, not its feature {:?}", &got.1[..2], [fx, fy]);
     }
+    assert!(compared > 0, "the annotation places some labels whose lines are checked");
 }
 
 #[test]
