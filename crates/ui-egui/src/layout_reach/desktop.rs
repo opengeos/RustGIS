@@ -138,8 +138,11 @@ fn surfaces() -> Vec<Surface> {
             a.ui.tab == "View" && a.session.map().view.terrain.as_ref().is_some_and(|t| t.block.is_some())
         })
         .whole()
-        // The status bar's own notice of the terrain command is not this surface's: it is tested with the notices.
-        .then(|app, _| app.session.notices.clear()),
+        // The terrain command's own notice is not this surface's, but a refused command is: say it, then clear.
+        .then(|app, _| {
+            assert!(!app.session.notices.iter().any(|n| n.error), "the terrain surface's commands were refused");
+            app.session.notices.clear();
+        }),
     );
     for pane in PANES {
         let commands = pane_command(pane).map(|id| vec![cities.clone(), (id, Value::Null)]).unwrap_or_default();

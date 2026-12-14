@@ -2122,9 +2122,11 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
     let mut block = t.block.is_some();
     // Over tiles on another projection there is no box to start from: only turning a block off works.
     let can_cut = block || !tiles || view_box(app).is_some();
-    let block_box = ui
-        .add_enabled(can_cut, egui::Checkbox::new(&mut block, tl!("Block Diagram")))
-        .on_disabled_hover_text(tl!("Over elevation tiles, a block needs a Web Mercator map and a view of at least 10 m inside the world"));
+    let block_box =
+        ui.add_enabled(can_cut, egui::Checkbox::new(&mut block, tl!("Block Diagram"))).on_disabled_hover_text(crate::i18n::fmt(
+            "Over elevation tiles, a block needs a Web Mercator map and a view of at least {side} m inside the world",
+            &[("side", &rustgis_engine::map::view::BLOCK_MIN_SIDE.to_string())],
+        ));
     if block_box.changed() {
         let from_view = if block && tiles { view_box(app) } else { None };
         run(app, from_view.map_or(json!({"block": block}), |e| json!({"block": {"extent": e}})));
@@ -2150,8 +2152,9 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
         let here = egui::RadioButton::new(b.extent.is_some(), tl!("Current map view"));
         if ui
             .add_enabled(view.is_some() && !polygons, here)
-            .on_disabled_hover_text(tl!(
-                "Needs a Web Mercator map and a view of at least 10 m inside the world; not for a block cut to polygons"
+            .on_disabled_hover_text(crate::i18n::fmt(
+                "Needs a Web Mercator map and a view of at least {side} m inside the world; not for a block cut to polygons",
+                &[("side", &rustgis_engine::map::view::BLOCK_MIN_SIDE.to_string())],
             ))
             .clicked()
             && let Some(e) = view
@@ -7147,8 +7150,19 @@ mod tests {
         h.get_by_label("Terrain options").click();
         h.run();
         assert!(h.query_by_label("Wall Color").is_some());
-        let drags = h.query_all_by_role(egui::accesskit::Role::SpinButton).count();
-        assert!(drags >= 2, "the exaggeration and the picker's own numbers: {drags}");
+        // The picker has no label to find: a press inside it, under the "Wall Color" row, picks a colour.
+        let at = h.get_by_label("Wall Color").rect().left_bottom() + egui::vec2(40.0, 110.0);
+        let before = h.state().session.map().view.terrain.clone().unwrap().block.unwrap().walls.hex();
+        h.hover_at(at);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run();
+        }
+        h.run();
+        let after = h.state().session.map().view.terrain.clone().unwrap().block.unwrap().walls.hex();
+        assert_ne!(before, after, "a press in the picker sends the walls' colour");
+        assert!(h.query_by_label("Wall Color").is_some(), "and the menu stays open");
     }
 
     /// A new wall colour keeps the layer that colours the walls (a plain colour would take it off).
