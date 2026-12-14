@@ -16140,7 +16140,7 @@ fn select_by_attributes_on_a_streamed_layer_says_how_much_it_searched() {
     let r = s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
     assert_eq!(r, json!({"selected": 0, "matched": 0}));
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|m| m.starts_with("Only the 0 of the layer's 2500 features read for the view were searched")), "{said:?}");
+    let first = said;
     // A corner in view: the count of those read is said.
     let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 20.0, 20.0));
     crate::render::render_png(s.map_mut(), &v).unwrap();
@@ -16149,8 +16149,10 @@ fn select_by_attributes_on_a_streamed_layer_says_how_much_it_searched() {
     let mark = s.notice_mark();
     s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|m| m.starts_with(&format!("Only the {read} of the layer's 2500 features"))), "{said:?}");
+    // Removed before the checks, so a failure leaves no file.
     let _ = std::fs::remove_file(path);
+    assert!(first.iter().any(|m| m.starts_with("Only the 0 of the layer's 2500 features read for the view were searched")), "{first:?}");
+    assert!(said.iter().any(|m| m.starts_with(&format!("Only the {read} of the layer's 2500 features"))), "{said:?}");
 }
 
 #[test]

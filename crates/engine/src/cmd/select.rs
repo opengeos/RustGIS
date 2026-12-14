@@ -288,7 +288,7 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
         ),
         Some((read, None)) => s.notify_text(
             NoticeText::format(
-                "Only the {read} features read for the view were searched, and the layer's total isn't known: Load All Features (layer.loadAll) to search them all",
+                "{read} features read for the view were searched; the layer's total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
                 [("read", read.to_string().into())],
             ),
             false,
