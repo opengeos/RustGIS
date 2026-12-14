@@ -1104,7 +1104,7 @@ fn follow_open(app: &mut RustGisApp, was: u64) {
 /// ([`follow_open`]), as what is asked for in one project may not land in another.
 pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Result<Value, String> {
     app.reads.after_open.push((command.to_string(), p));
-    Ok(json!({"waiting": tl!("added once the project being opened opens").to_string()}))
+    Ok(json!({"waiting": app.reads.after_open.len(), "afterOpen": true}))
 }
 
 /// The start-up view for the start-up project being read: set once it opens ([`follow_open`]).
@@ -2852,7 +2852,8 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         app.reads_off_frame = true;
         app.run("project.open", params.clone()).unwrap();
-        app.run("layer.addData", add.clone()).unwrap();
+        let held = app.run("layer.addData", add.clone()).unwrap();
+        assert_eq!(held, json!({"waiting": 1, "afterOpen": true}));
         landed(&mut app, 60);
         assert_eq!(app.session.path.as_deref().map(|p| p.display().to_string()).as_deref(), params["path"].as_str());
         assert!(app.session.map().layer_by_name("sites").is_some(), "{:?}", app.session.notices);
