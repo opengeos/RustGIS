@@ -1234,6 +1234,8 @@ pub struct Session {
     undo: Vec<Step>,
     redo: Vec<Step>,
     undo_memory: undo_memory::Budget,
+    /// Whole reads of layers read in place, kept for the tools that follow ([`cmd::kept_read`]).
+    pub(crate) kept_read: cmd::kept_read::KeptRead,
     /// History set aside for edits running in the background, and the project's state then
     /// ([`Session::remember_room`]).
     rooms: Vec<(undo_memory::AsideSlot, (u64, usize), usize, String)>,
@@ -1838,6 +1840,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             undo_memory: undo_memory::Budget::default(),
+            kept_read: cmd::kept_read::KeptRead::default(),
             rooms: Vec::new(),
             merge: None,
             merged: None,
@@ -2452,6 +2455,10 @@ impl Session {
             if !history_deferred && (history_grew || (res.is_ok() && self.history_position() != history_before)) {
                 self.trim_undo_memory();
             }
+            // Reads kept of layers since removed, replaced or loaded go before what is held is counted,
+            // and those that would lower what the next job plans for.
+            self.kept_read.retain_layers(&self.project);
+            self.kept_read.make_way(|_, _| false);
             // What the session holds now, for the limits that plan for what is left (#2431).
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
             // And the coordinate systems that needed a missing datum grid, after every command:
@@ -2816,6 +2823,11 @@ impl Session {
         let full_copy = edit_bytes.saturating_add(keys);
         let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
         drop(features);
+        // Reads kept for tools only save reading their files again: they go before any history,
+        // and before the edit is refused.
+        if self.kept_read.holds() && !self.undo_memory.fits_as_is(&self.project, &self.undo, &self.redo, full_copy, self.state) {
+            self.kept_read.clear();
+        }
         match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, full_copy, calculation, self.state) {
             Ok((aside, copy)) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),

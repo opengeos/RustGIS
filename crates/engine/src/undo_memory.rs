@@ -654,6 +654,19 @@ impl Budget {
         }
     }
 
+    /// Whether an edit copying `copy` bytes of rows fits beside what is held now, with no history
+    /// set aside: [`Budget::make_room`]'s first check. Always where the memory isn't known.
+    pub(crate) fn fits_as_is(&mut self, live: &Project, undo: &[Step], redo: &[Step], copy: u64, state: u64) -> bool {
+        let Some(memory) = self.memory else { return true };
+        let Some(usable) = rustgis_data::memory::usable(Some(memory)) else { return true };
+        let running = self.in_flight.load(Ordering::Relaxed);
+        let free = (self.free)();
+        let live_buffers = self.live_buffer_bytes(live, state);
+        let held = self.held_with_live_buffers(live, undo, redo, live_buffers);
+        held.saturating_add(running).saturating_add(copy) <= usable
+            && free.is_none_or(|free| copy <= free.saturating_sub(rustgis_data::memory::margin(memory)))
+    }
+
     /// Makes room for an edit that copies `copy` bytes of rows (#2431 fix 3): when what the session
     /// holds, the copies of edits still running in the background and this copy pass the memory
     /// it plans to use ([`rustgis_data::memory::usable`]), or the copy passes what the computer has

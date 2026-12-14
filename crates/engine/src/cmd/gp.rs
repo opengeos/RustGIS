@@ -1407,6 +1407,8 @@ struct Snapshot<'a> {
     /// The project's coordinate system ([`crate::project::Project::coordinate_system`]): the one
     /// outputs made in longitude/latitude are held in ([`MapInputs::hold_results`]).
     project: Option<Crs>,
+    /// The session's kept whole reads ([`super::kept_read`]), shared with the run.
+    kept: super::kept_read::KeptRead,
 }
 
 impl<'a> Snapshot<'a> {
@@ -1419,6 +1421,7 @@ impl<'a> Snapshot<'a> {
             env: Borrowed(&s.project.gp_env),
             view_size: s.view_size,
             project: s.project.coordinate_system,
+            kept: s.kept_read.clone(),
         }
     }
 
@@ -1433,6 +1436,7 @@ impl<'a> Snapshot<'a> {
             env: Owned(s.project.gp_env.clone()),
             view_size: s.view_size,
             project: s.project.coordinate_system,
+            kept: s.kept_read.clone(),
         }
     }
 }
@@ -1702,7 +1706,7 @@ fn inputs_of<'a>(
     params: &Value,
     tiled: Tiled,
 ) -> Result<MapInputs<'a>, String> {
-    let (full, said) = streamed_inputs(&snap.map, spec, params, snap.env.extent.is_some())?;
+    let (full, said) = streamed_inputs(&snap.map, spec, params, snap.env.extent.is_some(), Some(&snap.kept))?;
     let (mut messages, mut losses) = (Vec::new(), Vec::new());
     for m in said {
         match m.loss {
@@ -2365,12 +2369,14 @@ fn reads_whole(tool: &str, param: &str) -> bool {
 
 /// Streamed inputs without selections, plus selected PMTiles inputs. Clip can read a complete
 /// subset of its input. Selected window rows are remapped in `map_inputs`. With each read,
-/// return the same reader diagnostics as a whole read.
+/// return the same reader diagnostics as a whole read. A whole read comes from `kept` when an
+/// earlier tool's read of the layer is kept there, and is kept there for the tools that follow.
 fn streamed_inputs(
     map: &rustgis_map::Map,
     spec: Option<&rustgis_analysis::ToolSpec>,
     params: &Value,
     has_environment_extent: bool,
+    kept: Option<&super::kept_read::KeptRead>,
 ) -> Result<(std::collections::HashMap<String, Dataset>, rustgis_data::loss::Notes), String> {
     let mut full = std::collections::HashMap::new();
     let mut said = rustgis_data::loss::Notes::new();
@@ -2391,7 +2397,19 @@ fn streamed_inputs(
             (reads_full_source(input, spec) && input.definition_query.is_none() && input.id != mask.id).then_some((input, mask))
         })
         .flatten();
-    let whole = |l: &rustgis_map::Layer| l.load_all_counted().map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &l.name));
+    // Reads kept of layers this run doesn't read give way when they would lower what it plans for.
+    if let Some(kept) = kept {
+        let named: Vec<(u32, u64)> =
+            layer_names(spec, params).into_iter().filter_map(|n| map.layer_by_name(n)).map(|l| (l.id, l.instance_id())).collect();
+        kept.make_way(|id, instance| named.contains(&(id, instance)));
+    }
+    let whole = |l: &rustgis_map::Layer| {
+        match kept {
+            Some(kept) => kept.read(l, || l.load_all_counted()),
+            None => l.load_all_counted(),
+        }
+        .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &l.name))
+    };
     let mut loaded_mask = None;
     for n in layer_names(spec, params) {
         let key = n.to_ascii_lowercase();
@@ -9558,7 +9576,7 @@ mod clip_read_tests {
 
         let p = params();
         let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "clip");
-        let (data, _) = streamed_inputs(narrowed.map(), spec, &p, false).unwrap();
+        let (data, _) = streamed_inputs(narrowed.map(), spec, &p, false, None).unwrap();
         assert_eq!(data["roads"].features.len(), 3);
         let cmd = json!({"tool": "clip", "params": p});
         narrowed.run("gp.run", &cmd).unwrap();
@@ -9651,7 +9669,7 @@ mod fields_alone_tests {
             ),
         ] {
             let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == tool);
-            let (data, _) = streamed_inputs(streamed.map(), spec, &params, false).unwrap();
+            let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
             let names: Vec<&str> = data["pts"].fields.iter().map(|f| f.name.as_str()).collect();
             assert_eq!(names, read, "{tool}");
             assert_eq!(data["pts"].features.len(), 300, "{tool}");
@@ -9673,7 +9691,7 @@ mod fields_alone_tests {
         streamed.map_mut().layer_mut(id).unwrap().definition_query = Some("note <> 'n0'".into());
         let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "summaryStatistics");
         let params = json!({"input": "pts", "field": "value"});
-        let (data, _) = streamed_inputs(streamed.map(), spec, &params, false).unwrap();
+        let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
         assert_eq!(data["pts"].fields.len(), 4);
         drop((streamed, whole));
         std::fs::remove_dir_all(dir).unwrap();
