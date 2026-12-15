@@ -2482,9 +2482,10 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let read = match rustgis_data::filegdb::read_dir(Path::new(path), layer) {
         Ok(read) => read,
         Err(e) if rustgis_data::source::gdal::available() => {
-            return add_gdal(s, p, path).map_err(|g| format!("{path}: {e}; through GDAL: {g}"));
+            return add_gdal(s, p, path)
+                .map_err(|g| rustgis_data::error::ErrorCode::with_context(&g, format!("{path}: {e}; through GDAL")));
         }
-        Err(e) => return Err(format!("{path}: {e}")),
+        Err(e) => return Err(e.with_context(path)),
     };
     if read.rasters.is_empty() {
         scaled_ignored(s, p, SCALED_NO_BANDS);
@@ -3032,7 +3033,7 @@ fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
                     ));
                 }
             }
-            Err(e) => return Err(format!("{path}: {e}")),
+            Err(e) => return Err(e.with_context(path)),
         }
     }
     // A Shapefile past what the whole-file reader takes is kept in place however few its records
@@ -4523,7 +4524,7 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
         return Err(format!("{path}: not a regular file"));
     }
     if rustgis_data::sheets::is_sheet_name(path) {
-        let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
+        let meta = &metadata;
         if meta.len() > super::raster::MAX_UPLOAD_BYTES as u64 {
             return Err(rustgis_data::io::file_size_error(path, super::raster::MAX_UPLOAD_BYTES as u64));
         }
@@ -4538,7 +4539,7 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A DXF drawing's own layers (the ones it draws on), picked with "layer".
     if rustgis_data::dxf::is_dxf_name(path) {
-        let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
+        let meta = &metadata;
         let max = rustgis_data::io::max_bytes();
         if meta.len() > max {
             return Err(rustgis_data::io::file_size_error(path, max));
@@ -4549,11 +4550,10 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Sniff a plain .json before considering a whole-file city-model read.
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    let model_json = path.to_ascii_lowercase().ends_with(".json")
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= rustgis_data::io::BYTES_FLOOR)
-        && may_be_city_model_path(path);
+    let model_json =
+        path.to_ascii_lowercase().ends_with(".json") && metadata.len() <= rustgis_data::io::BYTES_FLOOR && may_be_city_model_path(path);
     if rustgis_data::io::is_multi_layer_name(path) || model_json {
-        let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
+        let meta = &metadata;
         // Listed within the size Add Data takes it at.
         if let Some(e) = past_read_as_added(path, meta.len()) {
             return Err(e);
@@ -5271,7 +5271,7 @@ fn large_osm(path: &str) -> bool {
 fn add_gdal(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (converted, failed) =
-        rustgis_data::source::gdal::convert(Path::new(path), ps(p, "layer"), crs).map_err(|e| format!("{path}: {e}"))?;
+        rustgis_data::source::gdal::convert(Path::new(path), ps(p, "layer"), crs).map_err(|e| e.with_context(path))?;
     // Layers GDAL couldn't convert are said, so the file isn't taken for whole.
     for f in failed {
         s.notify(format!("{path}: {f}"), true);
@@ -6373,7 +6373,7 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
         let added = match &c.origin {
             ConvertedOrigin::Gdal(_) => {
                 rustgis_data::source::fgb::FgbSource::open_converted_path(&c.path, &c.name, Path::new(original), None)
-                    .map_err(|e| format!("{original}: {e}"))
+                    .map_err(|e| e.with_context(original))
                     .and_then(|opened| add_source_with(s, &q, Origin::Path(&file), Some(Box::new(opened)), None))
             }
             ConvertedOrigin::Duckdb(d) => {
@@ -6384,14 +6384,14 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
                     _ => None,
                 };
                 ParquetSource::open_converted_path(&c.path, &c.name, original, None)
-                    .map_err(|e| format!("{file}: {e}"))
+                    .map_err(|e| e.with_context(&file))
                     .and_then(|opened| add_source_with(s, &q, Origin::Path(&file), Some(Box::new(opened)), None))
             }
         };
         let r = match added {
             Ok(r) => r,
             Err(e) if !single => {
-                s.notify(format!("{}: {e}", c.name), true);
+                s.notify(rustgis_data::error::ErrorCode::with_context(&e, &c.name), true);
                 continue;
             }
             Err(e) => return Err(e),
@@ -6709,7 +6709,7 @@ pub fn columns_in_file(path: &str, p: &Value) -> CmdResult {
     // Add Data's limits: a spreadsheet is read whole, delimited text within the text readers' limit.
     let sheet = rustgis_data::sheets::is_sheet_name(path);
     let limit = if sheet { super::raster::MAX_UPLOAD_BYTES as u64 } else { rustgis_data::io::max_bytes() };
-    let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
+    let meta = &metadata;
     if meta.len() > limit {
         return Err(rustgis_data::io::file_size_error(path, limit));
     }

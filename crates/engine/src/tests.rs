@@ -46876,10 +46876,19 @@ fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-file-error-codes-{}-{nanos}", std::process::id())));
     std::fs::create_dir(&dir.0).unwrap();
     let mut session = Session::new(Project::default());
-    for (command, file) in [("layer.addData", "missing.geojson"), ("info.fileLayers", "missing.gpx"), ("info.fileColumns", "missing.csv")] {
+    for (command, file, stream) in [
+        ("layer.addData", "missing.geojson", false),
+        ("layer.addData", "streamed-missing.geojson", true),
+        ("info.fileLayers", "missing.gpx", false),
+        ("info.fileColumns", "missing.csv", false),
+    ] {
         let path = dir.0.join(file);
         session.diagnostics.clear();
-        let error = session.run(command, &json!({"path": path})).unwrap_err();
+        let mut params = json!({"path": path});
+        if stream {
+            params["stream"] = json!(true);
+        }
+        let error = session.run(command, &params).unwrap_err();
         assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{command}: {error}");
         assert!(error.contains(file), "{error}");
         assert!(session.map().layers.is_empty());
