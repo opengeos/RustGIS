@@ -38,6 +38,9 @@ mod esri_packages;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/grads_url.rs"]
 mod grads_url;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/shapefile_url_moved.rs"]
+mod shapefile_url_moved;
 
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
@@ -71,6 +74,8 @@ mod said_not_silent;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/cancellation.rs"]
 mod cancellation;
+#[path = "tests/change_notices.rs"]
+mod change_notices;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/refused_download.rs"]
@@ -98,9 +103,11 @@ mod plugin_summaries;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
 mod keyframe_turn;
+mod label_convert_callout;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
+mod label_repel;
 mod label_shrink;
 mod label_stack;
 mod line_arrows;
@@ -42144,7 +42151,17 @@ fn change_detection_leaves_out_see_through_cells() {
     // Moved: the first's columns 0 to 4 are off the second, 5 to 9 see-through in the first, and
     // 35 to 39 the second's see-through 30 to 34; 10 to 34 of every row compare, 5 apart. Its alpha
     // read at the first's cells would hide 30 to 39 instead (800 cells, and 7s compared).
+    let mark = s.notice_mark();
     s.run("raster.change", &json!({"before": "before", "after": "after moved", "method": "difference", "name": "moved change"})).unwrap();
+    // None is counted as outside the second (#4580): columns 0 to 4, off it, are see-through in the
+    // first, and 35 to 39 are inside it, see-through in it.
+    let outside: Vec<String> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedOutsideInput))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(outside, Vec::<String>::new());
     let r = s.map().layer_by_name("moved change").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     let kept: Vec<usize> = (0..1600).filter(|i| r.is_valid(r.bands[0].data[*i])).collect();
     assert_eq!(kept.len(), 25 * 40);
@@ -47145,6 +47162,63 @@ fn required_text_error_codes_keep_text_and_layer_failures_separate() {
     ] {
         let error = session.run("layer.defineProjection", &params).unwrap_err();
         assert_eq!(error, code.message(detail));
+    }
+}
+
+#[test]
+fn bytes_required_parameters_distinguish_missing_and_invalid() {
+    use rustgis_data::error::ErrorCode::{InvalidParameter, MissingParameter};
+    let mut session = Session::new(Project::default());
+    for (params, code, detail) in [
+        (json!({}), MissingParameter, "fileName is required"),
+        (json!({"fileName": null}), InvalidParameter, "fileName must be a string"),
+        (json!({"fileName": 7}), InvalidParameter, "fileName must be a string"),
+        (json!({"fileName": "points.geojson"}), MissingParameter, "data is required"),
+        (json!({"fileName": "points.geojson", "data": null}), InvalidParameter, "data must be a base64 string"),
+        (json!({"fileName": "points.geojson", "data": []}), InvalidParameter, "data must be a base64 string"),
+    ] {
+        assert_eq!(session.run("layer.addDataBytes", &params).unwrap_err(), code.message(detail));
+    }
+}
+
+#[test]
+fn uploaded_and_text_file_names_require_a_usable_leaf() {
+    use rustgis_data::error::ErrorCode::InvalidParameter;
+    let mut session = Session::new(Project::default());
+    for name in ["", "  ", "/", "\\", "/\\/", ".", "..", "folder/.", "folder/..", "folder/", "folder\\"] {
+        for command in ["layer.addDataBytes", "layer.addDataText"] {
+            // Filename validation still precedes the missing content check.
+            let error = session.run(command, &json!({"fileName": name})).unwrap_err();
+            assert_eq!(error, InvalidParameter.message("fileName must have a usable file name"), "{command}: {name:?}");
+        }
+    }
+}
+
+#[test]
+fn accepted_upload_names_and_contents_reach_the_reader() {
+    use base64::Engine;
+    use rustgis_data::error::ErrorCode;
+    let text =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[12,34]}}]}"#;
+    for name in ["points.geojson", " /folder/points.geojson ", "C:\\folder\\points.geojson"] {
+        for command in ["layer.addDataBytes", "layer.addDataText"] {
+            let mut session = Session::new(Project::default());
+            let params = json!({"fileName": name, "data": base64::engine::general_purpose::STANDARD.encode(text), "text": text});
+            session.run(command, &params).unwrap();
+            assert_eq!(session.map().layers.len(), 1);
+        }
+    }
+    let mut session = Session::new(Project::default());
+    let id = session.download_started();
+    assert!(session.download_landed(id, text.as_bytes().to_vec()));
+    // Download names come from the URL/content, not the upload's fileName parameter.
+    session.run("layer.addDownload", &json!({"id": id, "url": "https://example.org/points.geojson", "fileName": ".."})).unwrap();
+    assert_eq!(session.map().layers.len(), 1);
+    let mut session = Session::new(Project::default());
+    for data in ["", "%%%"] {
+        let error = session.run("layer.addDataBytes", &json!({"fileName": "points.geojson", "data": data})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), None, "{error}");
+        assert!(!error.contains("is required"), "{error}");
     }
 }
 
