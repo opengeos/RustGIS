@@ -546,13 +546,14 @@ struct Bridge<'a> {
     plugin: Arc<Plugin>,
     /// What this call fetched (`host.fetch`).
     fetches: fetch::Calls,
-    /// Count each response: the plugin may change the schema between calls.
+    /// Each layer and ordered field list once. The plugin can edit the schema between reads.
+    counted: std::collections::HashSet<(u64, [u8; 32])>,
     renames: rustgis_data::io::FieldRenames,
 }
 
 impl<'a> Bridge<'a> {
     fn new(s: &'a mut Session, plugin: Arc<Plugin>, fetches: fetch::Calls) -> Self {
-        Self { s, plugin, fetches, renames: Default::default() }
+        Self { s, plugin, fetches, counted: Default::default(), renames: Default::default() }
     }
 
     fn finish(self) {
@@ -700,7 +701,18 @@ impl<'a> Bridge<'a> {
                 }
             }
         }
-        self.renames.add_geojson(&ds);
+        if !ds.features.is_empty() {
+            // Keep a fixed-size key, with name boundaries included in the digest.
+            use sha2::Digest as _;
+            let mut names = sha2::Sha256::new();
+            for field in &ds.fields {
+                names.update(field.name.len().to_le_bytes());
+                names.update(field.name.as_bytes());
+            }
+            if self.counted.insert((l.instance_id(), names.finalize().into())) {
+                self.renames.add_geojson(&ds);
+            }
+        }
         Ok(gj)
     }
 
@@ -1474,7 +1486,7 @@ mod tests {
         assert_ne!(edited.layers, undone.layers);
     }
 
-    /// One notice per command counts each response with changed names: A twice and B once.
+    /// One notice counts each layer's changed names once, even when A is read twice.
     #[test]
     fn geojson_input_renames_are_reported_by_host_features() {
         use rustgis_data::{Dataset, Field, FieldType, GeometryType};
@@ -1483,6 +1495,7 @@ mod tests {
         let wasm = testing::wasm_with_host_calls_by_command(&[
             ('h', &[read("A", 0), read("Clean", 2)]),
             ('f', &[read("A", 0), read("A", 1), read("A", 2), read("B", 2)]),
+            ('e', &[read("A", 1), json!({"op":"edit.addField","params":{"layer":"A","name":"v_1","type":"long"}}), read("A", 1)]),
             ('g', &[read("A", 1), json!({"op":"layer.addUrl","params":{"url":"https://example.invalid/points.csv"}})]),
         ]);
         let manifest = testing::manifest("eng-rename", &["edit", "network"]);
@@ -1505,7 +1518,14 @@ mod tests {
         assert_eq!(fc["features"][0]["properties"], json!({"v":3,"v_1":4}));
         let notes: Vec<_> = s.notices_since(mark).iter().filter(changed).collect();
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].text.contains("3 field names were") && notes[0].text.matches("A: ").count() == 2 && notes[0].text.contains("B: "));
+        assert!(notes[0].text.contains("2 field names were") && notes[0].text.matches("A: ").count() == 1 && notes[0].text.contains("B: "));
+        // Adding v_1 reserves that spelling, so the second v now has to become v_2.
+        let mark = s.notice_mark();
+        let fc = s.run("plugin:eng-rename/e", &json!({})).unwrap();
+        assert_eq!(fc["features"][0]["properties"]["v_2"], 4);
+        let notes: Vec<_> = s.notices_since(mark).iter().filter(changed).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].text.contains("A: 'v' → 'v_1'") && notes[0].text.contains("A: 'v' → 'v_2'"));
         let mark = s.notice_mark();
         let pending = s.run_leaving_downloads("plugin:eng-rename/g", &json!({})).unwrap();
         assert_eq!(pending["pending"], true);
