@@ -62,7 +62,8 @@ pub(super) fn read_taking(node: Node, reference: Option<f64>, layer: &str, repor
     let mut unsaid = Report::default();
     let mut unread: Vec<&'static str> = Vec::new();
     let mut source = false;
-    let mut over_source = false;
+    // Whether the stack's first shadow and first glow are drawn over its symbols.
+    let mut over_source = (false, false);
     let mut second = false;
     for e in list.iter().filter(|e| on(e)) {
         let p = props(*e);
@@ -70,20 +71,20 @@ pub(super) fn read_taking(node: Node, reference: Option<f64>, layer: &str, repor
         let draws = prop(&p, "draw_mode").is_none_or(|m| m.trim() != "0");
         match e.attribute("type").unwrap_or_default() {
             "drawSource" => source |= draws,
-            "dropShadow" if draws => {
-                over_source |= source;
-                match out.shadow {
-                    None => out.shadow = Some(shadow(&p, reference, layer, if take.0 { &mut *report } else { &mut unsaid })),
-                    Some(_) => second = true,
+            "dropShadow" if draws => match out.shadow {
+                None => {
+                    over_source.0 = source;
+                    out.shadow = Some(shadow(&p, reference, layer, if take.0 { &mut *report } else { &mut unsaid }));
                 }
-            }
-            "outerGlow" if draws => {
-                over_source |= source;
-                match out.glow {
-                    None => out.glow = Some(glow(&p, reference, layer, if take.1 { &mut *report } else { &mut unsaid })),
-                    Some(_) => second = true,
+                Some(_) => second = true,
+            },
+            "outerGlow" if draws => match out.glow {
+                None => {
+                    over_source.1 = source;
+                    out.glow = Some(glow(&p, reference, layer, if take.1 { &mut *report } else { &mut unsaid }));
                 }
-            }
+                Some(_) => second = true,
+            },
             "dropShadow" | "outerGlow" => unread.push("drop shadows and outer glows that only change the next effect"),
             "innerShadow" => unread.push("inner shadows"),
             "innerGlow" => unread.push("inner glows"),
@@ -102,12 +103,11 @@ pub(super) fn read_taking(node: Node, reference: Option<f64>, layer: &str, repor
     if second {
         dropped(report, layer, "a second drop shadow or outer glow in one effect stack");
     }
-    // How the stack is drawn, said where the layer takes one of its effects.
-    let taken = (out.shadow.is_some() && take.0) || (out.glow.is_some() && take.1);
-    if over_source && taken {
+    // Drawn over the symbols: said of a shadow or glow the layer takes.
+    if (over_source.0 && take.0) || (over_source.1 && take.1) {
         approximated(report, layer, "drop shadows and outer glows drawn over its symbols, drawn under them");
     }
-    if taken && !source {
+    if !out.is_empty() && !source {
         approximated(report, layer, "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them");
     }
     (!out.is_empty()).then_some(out)

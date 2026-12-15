@@ -5973,8 +5973,12 @@ fn a_cluster_or_displacement_round_a_renderer_that_draws_nothing_groups_nothing(
     let centre = r#"<symbol type="marker" name="centerSymbol" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map">
         <Option type="QString" name="color" value="255,0,0,255"/></Option></layer></symbol>"#;
     let off = rule_renderer(r#"<rule key="{r1}" symbol="0" active="0" label="off"/>"#);
+    // Categories by an expression that doesn't read, none switched on: every feature drawn as
+    // nothing, said.
+    let categories = r#"<renderer-v2 type="categorizedSymbol" attr=""><categories><category value="a" symbol="0" render="false"/></categories>
+        <symbols><symbol type="marker" name="0"><layer class="SimpleMarker" enabled="1"/></symbol></symbols></renderer-v2>"#;
     for wrapper in ["pointCluster", "pointDisplacement"] {
-        for inner in [off.as_str(), r#"<renderer-v2 type="nullSymbol"/>"#] {
+        for inner in [off.as_str(), r#"<renderer-v2 type="nullSymbol"/>"#, categories] {
             let qml = format!(
                 r#"<qgis version="3.34.0"><renderer-v2 type="{wrapper}" tolerance="10" toleranceUnit="MM">{inner}{centre}</renderer-v2></qgis>"#
             );
@@ -5982,7 +5986,15 @@ fn a_cluster_or_displacement_round_a_renderer_that_draws_nothing_groups_nothing(
             let s = read_style(&qml, "pts", &mut report).unwrap();
             assert!(s.cluster.is_none() && s.displacement.is_none() && s.grouping_notes.is_empty(), "{wrapper}: {:?}", s.grouping_notes);
             assert_eq!(s.renderer.as_ref(), Some(&hidden), "{wrapper}");
-            assert!(report.notes.is_empty(), "{wrapper}: {:?}", report.notes);
+            let said = if inner == categories {
+                vec![
+                    "its classes by the expression ``, empty or too long to read: every feature drawn as nothing: no category is drawn"
+                        .to_string(),
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(report.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>(), said, "{wrapper}");
             // A layer grouped before is grouped no more: it draws nothing.
             let mut l = rule_points(&[("a", 1, "p"), ("a", 2, "q")]);
             l.aggregation = Some(crate::effects::Aggregation {
@@ -6047,5 +6059,22 @@ fn a_shadow_left_out_is_said_only_to_be_left_out() {
     let glow = r#"<effect type="outerGlow"><Option type="Map"><Option name="enabled" value="1"/></Option></effect>"#;
     let (s, coded) = read(&normal, &stack("", glow));
     assert!(s.glow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // The one left out drawn over the symbols, the one taken under them: nothing said of drawing
+    // over them, nor the other way round (the wrapper's glow, the inner shadow taken).
+    let shadow_fx = r#"<effect type="dropShadow"><Option type="Map"><Option name="enabled" value="1"/><Option name="blend_mode" value="0"/></Option></effect>"#;
+    let source = format!(r#"<effect type="drawSource">{on}</effect>"#);
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{glow}{source}{shadow_fx}</effect>"#);
+    let (s, coded) = read(&normal, &inner);
+    assert!(s.glow.flatten().is_some());
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // The one taken drawn over the symbols: said.
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{source}{glow}{shadow_fx}</effect>"#);
+    let over = (LossCode::ApproximatedStyleEffect, "drop shadows and outer glows drawn over its symbols, drawn under them".to_string());
+    assert_eq!(read(&normal, &inner).1, [over, left_out.clone()]);
+    let outer_glow = format!(r#"<effect enabled="1" type="effectStack">{glow}{source}</effect>"#);
+    let inner = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{source}{glow}</effect>"#);
+    let (s, coded) = read(&outer_glow, &inner);
+    assert!(s.shadow.flatten().is_some());
     assert_eq!(coded, [left_out]);
 }

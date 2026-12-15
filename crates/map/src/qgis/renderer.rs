@@ -1052,7 +1052,10 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
                     layer,
                     format!("its classes by the expression `{shown}`, empty or too long to read: every feature drawn {drawn}"),
                 );
-                single(style, &c.unwrap_or_else(switched_off));
+                match c {
+                    Some(c) => single(style, &c),
+                    None => nothing_drawn(style),
+                }
                 return;
             };
             // Its first drawn category is taken below, for where the expression can't be read.
