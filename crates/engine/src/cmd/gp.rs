@@ -4338,7 +4338,7 @@ pub(crate) fn execute(
     };
     pin.current()?;
     continuation.check()?;
-    let keeps = keeps_selection(spec.id, &params);
+    let keeps = keeps_selection(spec.id, params);
     fit_to_windows(s, &mut res, &ids, keeps);
     let applied = apply_with(s, run_of(t0), kept(), res, millis, opts);
     #[cfg(not(target_arch = "wasm32"))]
