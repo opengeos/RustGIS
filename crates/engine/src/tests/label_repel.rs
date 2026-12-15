@@ -134,6 +134,8 @@ fn the_command_turns_repel_on_and_off() {
         s.run("labels.placement", &json!({"layer": "Cities", "repel": off})).unwrap();
         assert_eq!(repel(&s, "Cities"), None, "{off}: off");
     }
+    s.run("labels.placement", &json!({"layer": "Cities", "repel": {}})).unwrap();
+    assert_eq!(repel(&s, "Cities"), Some(LabelRepel::default()), "no settings: on, as true");
 }
 
 #[test]
@@ -147,6 +149,8 @@ fn the_command_sets_repel_settings_over_the_ones_before() {
     assert_eq!(repel(&s, "Cities"), Some(second));
     s.run("labels.placement", &json!({"layer": "Cities", "repel": true})).unwrap();
     assert_eq!(repel(&s, "Cities"), Some(second), "true keeps them");
+    s.run("labels.placement", &json!({"layer": "Cities", "repel": {}})).unwrap();
+    assert_eq!(repel(&s, "Cities"), Some(second), "and so does an object with none");
     s.run("labels.placement", &json!({"layer": "Cities", "repel": {"boxPadding": "6"}})).unwrap();
     assert_eq!(repel(&s, "Cities"), Some(LabelRepel { box_padding: 6.0, ..second }), "a number given as text");
 }
