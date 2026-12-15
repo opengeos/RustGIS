@@ -77,6 +77,15 @@ fn accumulate(
     })
 }
 
+fn window(g: Grid, radius: f64, (col, row): (f64, f64)) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let range = |pos: f64, step: f64, end: usize| {
+        let delta = radius / step;
+        // Form the exclusive end before the cast saturates negative indices to zero.
+        ((pos - delta).floor() as usize)..(((pos + delta).floor() + 1.0) as usize).min(end)
+    };
+    (range(col, g.cell_x, g.width), range(row, g.cell_y, g.height))
+}
+
 pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let crs = ds.crs.filter(|c| crate::works_in(*c)).ok_or("Use points with a known local projected CRS")?;
@@ -156,13 +165,6 @@ pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let inside = |x: usize, y: usize| mask.is_none_or(|r| r.value(0, x as i64, y as i64).is_some());
     let elevation_at = |i| ds.value(i, elevation).as_f64().filter(|v| (*v as f32).is_finite());
     let position = |q: Coord| ((q.x - g.min_x) / g.cell_x, (g.max_y - q.y) / g.cell_y);
-    let window = |(col, row)| {
-        let range = |pos: f64, step: f64, end: usize| {
-            let delta = radius / step;
-            ((pos - delta).floor() as usize)..(((pos + delta).floor() as usize).saturating_add(1).min(end))
-        };
-        (range(col, g.cell_x, g.width), range(row, g.cell_y, g.height))
-    };
     let mut surface = vec![f32::NAN; len];
     let mut ignored = 0usize;
     let mut work = 0usize;
@@ -197,7 +199,7 @@ pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
         // Price the clipped windows while binning the surface, before any IDW work.
         if code == 2.0 {
-            let (cols, rows) = window((col, row));
+            let (cols, rows) = window(g, radius, (col, row));
             work += cols.len() * rows.len();
             if work > MAX_IDW_WORK {
                 return Err(format!(
@@ -223,7 +225,7 @@ pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         }
         let Some(z) = elevation_at(i) else { continue };
         let q = point(i)?;
-        let (cols, rows) = window(position(q));
+        let (cols, rows) = window(g, radius, position(q));
         if cols.is_empty() || rows.is_empty() {
             continue;
         }
@@ -487,6 +489,18 @@ mod tests {
             cells.iter().map(|c| (c.nearest.to_bits(), c.sum.to_bits(), c.weight.to_bits())).collect::<Vec<_>>()
         };
         assert_eq!(sums(1), sums(3));
+    }
+
+    #[test]
+    fn windows_beyond_each_edge_cost_no_candidate_pairs() {
+        let g = Grid { crs: Crs::Epsg(32618), min_x: 0., max_y: 3., cell_x: 1., cell_y: 1., width: 3, height: 3 };
+        for pos in [(-1.25, 1.5), (4.25, 1.5), (1.5, -1.25), (1.5, 4.25)] {
+            let (cols, rows) = window(g, 1., pos);
+            assert_eq!(cols.len() * rows.len(), 0, "{pos:?}");
+        }
+        // A return exactly one radius from the first centre still reaches it.
+        assert_eq!(window(g, 1., (-0.5, 1.5)), (0..1, 0..3));
+        assert_eq!(window(g, 1., (1.5, -0.5)), (0..3, 0..1));
     }
 
     #[test]
