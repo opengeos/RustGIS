@@ -5950,6 +5950,11 @@ fn rules_none_of_which_draws_draw_nothing() {
         assert_ne!(l.renderer, hidden);
         s.apply(&mut l);
         assert_eq!(l.renderer, hidden, "{rules}");
+        // A polygon layer raised before lies flat: nothing of it is drawn.
+        let mut l = crate::Layer::new(1, rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Polygon, Vec::new()));
+        l.extrusion = Some(crate::effects::Extrusion::default());
+        s.apply(&mut l);
+        assert!(l.extrusion.is_none() && l.renderer == hidden, "{rules}");
     }
     // One rule that draws beside one switched off: its symbol.
     let qml = format!(
@@ -6076,5 +6081,15 @@ fn a_shadow_left_out_is_said_only_to_be_left_out() {
     let inner = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{source}{glow}</effect>"#);
     let (s, coded) = read(&outer_glow, &inner);
     assert!(s.shadow.flatten().is_some());
-    assert_eq!(coded, [left_out]);
+    assert_eq!(coded, std::slice::from_ref(&left_out));
+    // An inner stack with no Source effect, both of its kinds the wrapper's: only left out. Taken,
+    // it is said to be drawn with its symbols.
+    let both = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{glow}{source}</effect>"#);
+    let no_source = format!(r#"<effect enabled="1" type="effectStack">{shadow_fx}{glow}</effect>"#);
+    assert_eq!(read(&both, &no_source).1, std::slice::from_ref(&left_out));
+    let without = (
+        LossCode::ApproximatedStyleEffect,
+        "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them".to_string(),
+    );
+    assert_eq!(read("", &no_source).1, [without]);
 }

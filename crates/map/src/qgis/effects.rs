@@ -107,7 +107,7 @@ pub(super) fn read_taking(node: Node, reference: Option<f64>, layer: &str, repor
     if (over_source.0 && take.0) || (over_source.1 && take.1) {
         approximated(report, layer, "drop shadows and outer glows drawn over its symbols, drawn under them");
     }
-    if !out.is_empty() && !source {
+    if !source && ((out.shadow.is_some() && take.0) || (out.glow.is_some() && take.1)) {
         approximated(report, layer, "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them");
     }
     (!out.is_empty()).then_some(out)

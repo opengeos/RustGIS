@@ -366,7 +366,8 @@ Each layer keeps its look:
   rule whose filter can't be read on the layer is left out, noted by its label; when none can be,
   or there are more than 200 rules, or they are too long for one expression, every feature is
   drawn with the first rule's symbol, noted; when no rule draws (each switched off, or none with
-  a symbol), nothing is drawn, as with QGIS's null renderer. The inverted polygon and merged feature renderers
+  a symbol), nothing is drawn, as with QGIS's null renderer (an extrusion the layer had is taken
+  off). The inverted polygon and merged feature renderers
   are drawn by the renderer inside them, noted. The point cluster renderer becomes
   [clusters](cartography.md#layer-effects) on a point layer and the point displacement renderer
   [displacement](cartography.md#layer-effects), each drawing its points with the renderer inside

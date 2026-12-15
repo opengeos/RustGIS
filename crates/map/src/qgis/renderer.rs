@@ -1372,11 +1372,14 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
     }
 }
 
-/// No feature drawn: QGIS's null renderer, and a rule-based one with no rule that draws.
+/// No feature drawn: QGIS's null renderer, a rule-based one with no rule that draws, and
+/// categories by an expression that doesn't read with none switched on. An extrusion the layer
+/// had is taken off: its roofs and walls would still be drawn.
 fn nothing_drawn(style: &mut Style) {
     style.renderer = Some(Renderer::Single(symbol::hidden()));
     style.line_strokes = Some(Vec::new());
     style.fill_layers = Some(Vec::new());
+    style.extrusion = Some(None);
     style.draws_nothing = true;
 }
 
