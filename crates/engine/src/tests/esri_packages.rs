@@ -266,7 +266,10 @@ fn what_isn_t_a_package_or_a_project_says_so() {
         // The browser's upload, refused before its bytes are decoded: it has nowhere to unpack.
         let name = format!("Chile.{ext}");
         let bytes = json!({"fileName": name, "data": "N3q8ryccAAQ="});
-        assert_eq!(s.run("layer.addDataBytes", &bytes).unwrap_err(), format!("{name}: unsupported file type: {what}{HOW}"));
+        assert_eq!(
+            s.run("layer.addDataBytes", &bytes).unwrap_err(),
+            format!("[error.unsupported-package] {name}: unsupported file type: {what}{HOW}")
+        );
     }
     assert!(s.map().layers.is_empty());
 }
@@ -281,6 +284,7 @@ fn esri_packages_by_address_are_refused_before_anything_is_fetched() {
     for (ext, what) in PACKAGES {
         for url in [format!("{base}/d/Chile.{ext}?token=1"), format!("{base}/d/Chile.{}#x", ext.to_ascii_uppercase())] {
             let error = s.run("layer.addUrl", &json!({"url": url})).unwrap_err();
+            assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::UnsupportedPackage));
             assert!(error.ends_with(&format!(": unsupported file type: {what}{HOW}")) && error.contains("Chile."), "{error}");
         }
     }
@@ -294,6 +298,7 @@ fn esri_packages_by_address_are_refused_before_anything_is_fetched() {
     assert!(s.download_landed(id, SEVEN_ZIP.to_vec()));
     let error = s.run("layer.addDownload", &json!({"id": id, "url": "https://x.org/Chile.lpk?k=1"})).unwrap_err();
     assert!(error.ends_with(&format!(": unsupported file type: an ArcMap layer package (an archive that 7-Zip opens){HOW}")), "{error}");
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::UnsupportedPackage));
     assert!(s.downloaded.is_empty());
     assert!(s.map().layers.is_empty());
     assert!(asked.lock().unwrap().is_empty());
@@ -468,4 +473,20 @@ fn datasets_whose_layers_can_t_be_listed_are_said_in_one_notice() {
     assert!(
         said[0].contains("the layers of 2 datasets couldn't be listed") && said[0].contains("p30/a.gpkg") && said[0].contains("p30/b.gpkg")
     );
+}
+
+#[test]
+fn package_code_keeps_valid_uploads_and_other_read_failures_separate() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataText", &json!({"fileName": "accepted.csv", "text": "lon,lat\n1,2\n"})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
+    for (name, text) in [("bad.geojson", "not JSON"), ("unknown.bin", "not a vector file")] {
+        let error = s.run("layer.addDataText", &json!({"fileName": name, "text": text})).unwrap_err();
+        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedPackage), "{error}");
+    }
+    // The broad typed variant also represents unsupported operations and CRS, and stays plain.
+    let unrelated = rustgis_data::DataError::Unsupported("operation or CRS".into());
+    assert_eq!(unrelated.code(), None);
+    assert_eq!(unrelated.to_string(), "unsupported file type: operation or CRS");
 }

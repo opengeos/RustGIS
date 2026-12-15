@@ -463,8 +463,6 @@ pub(crate) fn add_data_extensions() -> Vec<&'static str> {
     exts
 }
 
-/// Extensions Open offers: projects, and on the desktop ArcGIS packages, whose data is added as
-/// Add Data adds it (#4159).
 /// What Open's file filter is called, in the interface's language.
 pub(crate) fn open_filter() -> String {
     if cfg!(target_arch = "wasm32") {
@@ -474,6 +472,8 @@ pub(crate) fn open_filter() -> String {
     }
 }
 
+/// Extensions Open offers: projects, and on the desktop ArcGIS packages, whose data is added as
+/// Add Data adds it (#4159).
 pub(crate) fn open_extensions() -> Vec<&'static str> {
     #[cfg(not(target_arch = "wasm32"))]
     return [PROJECT_EXTS, &ESRI_PACKAGE_EXTS[..]].concat();

@@ -7,6 +7,12 @@ Use `rustgis-cli explain CODE` for the same explanation offline.
 These are separate from [loss codes](loss-codes.md): they do not use `--allow` or turn into
 Python data-loss warnings. Not every ordinary error has a code yet.
 
+### `error.unsupported-document-version` { #error.unsupported-document-version }
+
+The saved document uses a format version this RustGIS cannot read.
+
+**What to do:** Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.
+
 ### `error.unknown-command` { #error.unknown-command }
 
 The command identifier is not registered in this RustGIS session.
@@ -30,6 +36,12 @@ The command needs a layer, but no existing layer is selected.
 A requested file, folder or program could not be found.
 
 **What to do:** Check the path and whether the file was moved or removed. Restore it or choose an existing path.
+
+### `error.source-access-denied` { #error.source-access-denied }
+
+A database source requires a login or refused the supplied login.
+
+**What to do:** Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.
 
 ### `error.permission-denied` { #error.permission-denied }
 
@@ -61,11 +73,23 @@ The operating system reported that an allocation could not be satisfied.
 
 **What to do:** Close other programs or work on a smaller part of the data, for example by filtering or clipping first.
 
+### `error.invalid-expression` { #error.invalid-expression }
+
+An expression could not be read because its syntax is invalid.
+
+**What to do:** Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.
+
 ### `error.missing-parameter` { #error.missing-parameter }
 
 A required command parameter was not supplied.
 
 **What to do:** Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.
+
+### `error.invalid-crs` { #error.invalid-crs }
+
+The supplied coordinate system identifier is malformed or ambiguous.
+
+**What to do:** Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.
 
 ### `error.invalid-parameter` { #error.invalid-parameter }
 
@@ -78,6 +102,12 @@ A supplied command parameter has an unsupported type, value or size.
 The requested field is not in the resolved layer or standalone table.
 
 **What to do:** Check the field name in the target data. Choose an existing field or add it before retrying.
+
+### `error.unsupported-package` { #error.unsupported-package }
+
+RustGIS recognises this project, map or layer package but cannot read its package format.
+
+**What to do:** Unpack the archive with a compatible archive program, then add the data inside. See the diagnostic for the package type and suggested files.
 
 ### `error.table-not-found` { #error.table-not-found }
 

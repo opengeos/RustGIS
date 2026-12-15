@@ -29,6 +29,11 @@ pub struct ErrorSpec {
 }
 
 error_codes! {
+    UnsupportedPackage => (
+        "error.unsupported-package",
+        "RustGIS recognises this project, map or layer package but cannot read its package format.",
+        "Unpack the archive with a compatible archive program, then add the data inside. See the diagnostic for the package type and suggested files.",
+    ),
     UnknownCommand => (
         "error.unknown-command",
         "The command identifier is not registered in this RustGIS session.",
@@ -43,6 +48,11 @@ error_codes! {
         "error.no-active-layer",
         "The command needs a layer, but no existing layer is selected.",
         "Select a layer in the Layers pane, or give the command a layer name or id.",
+    ),
+    InvalidExpression => (
+        "error.invalid-expression",
+        "An expression could not be read because its syntax is invalid.",
+        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
     ),
     FieldNotFound => (
         "error.field-not-found",
@@ -74,10 +84,20 @@ error_codes! {
         "A write failed because the disk was full or its storage quota was used up.",
         "Free space or quota, or save to another disk. Check the result before relying on an incomplete output.",
     ),
+    UnsupportedDocumentVersion => (
+        "error.unsupported-document-version",
+        "The saved document uses a format version this RustGIS cannot read.",
+        "Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.",
+    ),
     ReadOnly => (
         "error.read-only",
         "A write targeted a read-only disk or folder.",
         "Choose a writable location, or make the intended disk or folder writable before retrying.",
+    ),
+    InvalidCrs => (
+        "error.invalid-crs",
+        "The supplied coordinate system identifier is malformed or ambiguous.",
+        "Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.",
     ),
     FileTooLarge => (
         "error.file-too-large",
@@ -88,6 +108,11 @@ error_codes! {
         "error.out-of-memory",
         "The operating system reported that an allocation could not be satisfied.",
         "Close other programs or work on a smaller part of the data, for example by filtering or clipping first.",
+    ),
+    SourceAccessDenied => (
+        "error.source-access-denied",
+        "A database source requires a login or refused the supplied login.",
+        "Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.",
     ),
     MissingParameter => (
         "error.missing-parameter",

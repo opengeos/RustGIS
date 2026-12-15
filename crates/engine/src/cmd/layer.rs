@@ -773,7 +773,7 @@ pub fn commands() -> Vec<C> {
             if !q.is_empty()
                 && let Some(l) = s.map().layer(id)
             {
-                rustgis_data::query::parse(&q, &l.dataset)?;
+                rustgis_data::query::parse_with_diagnostics(&q, &l.dataset)?;
             }
             // A crowded view of a source that isn't walked with the query can leave matches out:
             // a sample of every row filtered, of the rows matching the part a database applies,
@@ -1210,7 +1210,8 @@ fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
             if matches!(key, "size" | "angle") && l.geometry_type() != GeometryType::Point {
                 return Err(format!("{key} works on point layers"));
             }
-            rustgis_data::query::parse(t, &l.dataset).map_err(|e| format!("{key}: {e}"))?;
+            rustgis_data::query::parse_with_diagnostics(t, &l.dataset)
+                .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, key))?;
         }
         let slot = match key {
             "size" => &mut by.size,
@@ -2989,9 +2990,6 @@ fn file_io_error(path: &str, error: std::io::Error) -> String {
     rustgis_data::DataError::from(error).with_context(path)
 }
 
-/// Opens a file through its format's reader. A Shapefile CRS override is applied before any
-/// conversion in both whole-file and streamed paths; the source file is never rewritten.
-/// DBF picks with geometry follow the full Shapefile import path.
 /// What Add Data checks of `p` for the file at `path` before reading it: its `encoding`, which
 /// only a dBASE table takes (said when it is ignored), its `fields`, which only a Parquet file
 /// takes, and its `columns`; gives the encoding. A package's dataset read ahead is checked by it too.
@@ -3007,6 +3005,9 @@ pub(crate) fn add_data_checks<'a>(s: &mut Session, p: &'a Value, path: &str) -> 
     Ok(encoding)
 }
 
+/// Opens a file through its format's reader. A Shapefile CRS override is applied before any
+/// conversion in both whole-file and streamed paths; the source file is never rewritten.
+/// DBF picks with geometry follow the full Shapefile import path.
 pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
     // An Esri package: unpacked and its datasets added (#4159); the browser has no folder to
@@ -3016,7 +3017,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         return super::packages::add(s, p);
     }
     if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)) {
-        return Err(format!("{path}: {refused}"));
+        return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{path}: {refused}")));
     }
     let encoding = add_data_checks(s, p, path)?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -3384,12 +3385,12 @@ fn read_layers_file(p: &Value, path: &str) -> LayersRead {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let reads = match crs {
         _ if full.to_ascii_lowercase().ends_with(".zip") => {
-            let crs = crs.map(rustgis_data::raster::Crs::parse).transpose()?;
+            let crs = crs.map(rustgis_data::raster::Crs::parse_coded).transpose()?;
             rustgis_data::io::read_zip_layers_with_encoding(&full, &bytes, &zip_options(p, crs)?, dbf_encoding(p)?.as_deref())
                 .map_err(|e| e.to_string())?
         }
         Some(text) if rustgis_data::io::is_city_model(&full, &bytes) => {
-            city_reads(&full, &bytes, Some(rustgis_data::raster::Crs::parse(text)?))?
+            city_reads(&full, &bytes, Some(rustgis_data::raster::Crs::parse_coded(text)?))?
         }
         _ => rustgis_data::io::read_layers(&full, &bytes).map_err(|e| e.to_string())?,
     };
@@ -3456,7 +3457,7 @@ fn read_dxf_file(p: &Value, path: &str) -> LayersRead {
         rustgis_data::provenance::buffer(Path::new(path), &file, &bytes);
     }
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
-    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(rustgis_data::raster::Crs::parse).transpose()?;
+    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(rustgis_data::raster::Crs::parse_coded).transpose()?;
     Ok((full.clone(), dxf_reads(p, &full, &bytes, crs)?))
 }
 
@@ -5334,7 +5335,7 @@ pub(super) fn lidar_crs_text(p: &Value) -> Option<&str> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn parse_lidar_crs(p: &Value) -> Result<Option<rustgis_data::raster::Crs>, String> {
-    lidar_crs_text(p).map(rustgis_data::raster::Crs::parse).transpose()
+    lidar_crs_text(p).map(rustgis_data::raster::Crs::parse_coded).transpose()
 }
 
 /// ASPRS's standard classes, coloured as LiDAR viewers commonly show them.
@@ -7199,7 +7200,15 @@ pub(crate) fn add_url(s: &mut Session, p: &Value) -> CmdResult {
     let p = paged_params(p);
     let p = p.as_ref();
     let url = ps(p, "url").map(str::trim).unwrap_or("");
-    let out = add_url_as_given(s, p).map_err(|e| crate::sources::message_with_address(url, &e))?;
+    let out = add_url_as_given(s, p).map_err(|e| {
+        // Only the package guard below is a classified cause here; fetched text cannot supply a code.
+        match rustgis_data::error::ErrorCode::from_message(&e).zip(e.split_once("] ")) {
+            Some((code, (_, detail))) if code == rustgis_data::error::ErrorCode::UnsupportedPackage && package_address(url).is_some() => {
+                code.message(crate::sources::message_with_address(url, detail))
+            }
+            _ => crate::sources::message_with_address(url, &e),
+        }
+    })?;
     s.check_continuation(&owner)?;
     Ok(out)
 }
@@ -7354,7 +7363,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
     let url = ps(p, "url").map(str::trim).filter(|u| !u.is_empty()).ok_or("url is required")?;
     // An Esri package is refused by its address's file name, before anything is fetched (#4159).
     if let Some(refused) = package_address(url) {
-        return Err(refused.to_string());
+        return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(refused.to_string()));
     }
     let encoding = dbf_encoding(p)?;
     url_fields_heard(p, url)?;
@@ -10004,7 +10013,9 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(refused) = package_address(&url) {
         s.downloaded.retain(|(d, _)| *d != id);
         s.downloaded_reach.retain(|(d, _)| *d != id);
-        return Err(format!("{}: {refused}", crate::sources::address_in_message(&url)));
+        return Err(
+            rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", crate::sources::address_in_message(&url)))
+        );
     }
     let encoding = dbf_encoding(p)?;
     // Read before the download is taken, so a bad one leaves it to be added again.
@@ -12364,6 +12375,28 @@ mod tests {
         assert!(with_crs.iter().any(|r| r.dataset.geometry_type == rustgis_data::GeometryType::Point));
         let (_, plain) = super::read_layers_file(&json!({"path": path}), &path).unwrap();
         assert!(plain.iter().all(|r| r.dataset.geometry_type == rustgis_data::GeometryType::None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn zip_and_dxf_crs_refusals_match_inline_reads() {
+        let dir = std::env::temp_dir().join(format!("rustgis-ahead-crs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = rustgis_data::zip::write(&[("points.csv".into(), b"x,y\n1,2\n".to_vec())]).unwrap();
+        for (name, bytes) in [("points.zip", zip), ("drawing.dxf", b"0\nEOF\n".to_vec())] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let path = path.to_str().unwrap();
+            let params = json!({"path": path, "crs": "EPSG:bogus"});
+            let mut session = Session::new(crate::Project::default());
+            let inline = session.run("layer.addData", &params).unwrap_err();
+            let ahead = if name.ends_with(".zip") { super::read_layers_file(&params, path) } else { super::read_dxf_file(&params, path) }
+                .err()
+                .unwrap();
+            assert_eq!(rustgis_data::error::ErrorCode::from_message(&ahead), Some(rustgis_data::error::ErrorCode::InvalidCrs));
+            assert_eq!(ahead, inline, "{name}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
