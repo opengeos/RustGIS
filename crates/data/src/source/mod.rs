@@ -1522,12 +1522,15 @@ fn materialize_within(src: &dyn FeatureSource, limit: Option<(u64, &str)>) -> Re
 /// Reads every matching feature and any rows without geometry, within the row and memory caps.
 /// An extent read can refuse a request a chunked whole read could satisfy: it has a row cap
 /// and holds read buffers across groups. On a source that can be walked, retry with the
-/// whole reader and its memory budget. Cancellation stops either path.
+/// whole reader and its memory budget; when that fails too, the area read's own error is the one
+/// given. Cancellation stops either path.
 pub fn materialize_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request) -> Result<(Dataset, ReadReport)> {
     match materialize_bounded_extent(src, req) {
         Err(error) if src.visits_chunks() && !matches!(error, DataError::Cancelled) => {
             crate::progress::check()?;
-            materialize(src.as_ref())
+            // The area read's own error says what to make smaller; a refused whole read would
+            // tell someone who is clipping to clip first.
+            materialize(src.as_ref()).map_err(|whole| if matches!(whole, DataError::Cancelled) { whole } else { error })
         }
         result => result,
     }
@@ -1708,6 +1711,10 @@ fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>
     DataError::Format(refusal.map_or_else(|| whole_read_refusal(info, budget, None), str::to_string))
 }
 
+/// What a refused whole read advises ([`whole_read_refusal`]), so a caller that is already clipping
+/// can say instead what would let it read less.
+pub const WHOLE_READ_ADVICE: &str = "Clip or filter it first";
+
 /// What refusing a whole read past `budget` says: where the cap is changed, and, when the cap set
 /// as the read started (`cap`) was more, that the budget is less.
 fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> String {
@@ -1722,7 +1729,7 @@ fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> Strin
     let lowered = cap
         .filter(|&cap| budget < cap)
         .map_or_else(String::new, |cap| format!(", less than the {} MiB cap: the most the memory allowed", cap >> 20));
-    format!("{}: the whole-read budget is {limit}{lowered}. Clip or filter it first, or change the cap in {change}.", info.name)
+    format!("{}: the whole-read budget is {limit}{lowered}. {WHOLE_READ_ADVICE}, or change the cap in {change}.", info.name)
 }
 
 fn read_whole_rows(
