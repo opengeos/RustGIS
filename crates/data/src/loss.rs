@@ -296,7 +296,7 @@ loss_codes! {
     DroppedSymbolLayers => (
         "dropped.symbol-layers",
         Dropped,
-        "Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline.",
+        "Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline, and a symbol nested more than 64 elements deep in its file (pattern fills' and arrow lines' symbols inside one another).",
         "Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it; for outlines, keep one per fill symbol, or draw the others as a line layer of the polygons' outlines.",
     ),
     DroppedStyleEffect => (
@@ -512,7 +512,7 @@ loss_codes! {
     ApproximatedArrowLine => (
         "approximated.arrow-line",
         Approximated,
-        "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour, and an arrow line in a line pattern fill as a plain line as wide as its body, without heads or outline.",
+        "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour, and an arrow line in a line pattern fill or an annotation as a plain line as wide as its body, without heads or outline.",
         "Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.",
     ),
     ApproximatedResolution => (

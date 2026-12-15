@@ -14,11 +14,12 @@
 
 use roxmltree::Node;
 
-use super::{Report, child, color, labels, symbol};
+use super::{NoteKind, Report, child, color, labels, symbol};
 use crate::Rgba;
 use crate::graphics::{self, Graphic};
 use crate::layout::TextAlign;
 use rustgis_data::Geometry;
+use rustgis_data::loss::LossCode;
 use rustgis_geom::Coord;
 
 /// The most items read from one annotation layer.
@@ -107,10 +108,12 @@ struct Reading {
     tokens: usize,
     /// A background or frame switched on that names no symbol.
     no_symbol: usize,
-    /// Symbols drawn plainer: dashed, offset, arrows, patterned or of several layers.
+    /// Symbols drawn plainer: dashed, offset, patterned or of several layers.
     plain_symbols: usize,
     /// Markers of other shapes than a circle.
     round_markers: usize,
+    /// Arrow lines, drawn as lines as wide as their bodies.
+    arrows: usize,
     /// Text settings RustGIS's text graphics have no place for, by name.
     unread_text: Vec<&'static str>,
 }
@@ -119,6 +122,18 @@ impl Reading {
     fn notes(&self, layer: &str, report: &mut Report) {
         // One or `count` of them, each in its own words.
         let n = |count: usize, one: &str, many: &str| if count == 1 { one.to_string() } else { format!("{count} {many}") };
+        if self.arrows > 0 {
+            report.lost(
+                layer,
+                NoteKind::Approximated,
+                LossCode::ApproximatedArrowLine,
+                n(
+                    self.arrows,
+                    "an annotation's arrow line, drawn as a line as wide as its body, without heads or outline",
+                    "annotations' arrow lines, drawn as lines as wide as their bodies, without heads or outline",
+                ),
+            );
+        }
         let mut skipped = |text: String| report.skipped(layer, text);
         if self.off > 0 {
             skipped(n(
@@ -259,8 +274,8 @@ impl Reading {
         if self.plain_symbols > 0 {
             approximated(n(
                 self.plain_symbols,
-                "an annotation's symbol of dashes, offsets, arrows, patterns or several layers, drawn in one colour and outline",
-                "annotations' symbols of dashes, offsets, arrows, patterns or several layers, drawn in one colour and outline",
+                "an annotation's symbol of dashes, offsets, patterns or several layers, drawn in one colour and outline",
+                "annotations' symbols of dashes, offsets, patterns or several layers, drawn in one colour and outline",
             ));
         }
         if self.round_markers > 0 {
@@ -323,7 +338,10 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
             let mut g = Graphic::new(shape, geometry);
             if let Some(c) = symbol_of(want, report) {
                 let s = c.symbol;
-                read.plain_symbols += usize::from(c.stacked() || c.fills.len() > 1);
+                // (A lone arrow line is said as an arrow, below; one among other layers as both.)
+                let arrow = matches!(c.strokes.as_slice(), [s] if s.arrow.is_some());
+                read.plain_symbols += usize::from((c.stacked() && !arrow) || c.fills.len() > 1);
+                read.arrows += usize::from(c.strokes.iter().any(|s| s.arrow.is_some()));
                 read.round_markers += usize::from(kind == "marker" && s.marker != crate::Marker::Circle);
                 match kind {
                     "linestring" => {

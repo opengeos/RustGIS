@@ -109,6 +109,10 @@ pub(super) fn left_out<'a>(
     effects
 }
 
+/// The most elements a symbol may be nested in, in its file, to be read: a symbol of a project or
+/// layout sits about 10 deep, and each pattern fill or arrow line around it adds 2.
+pub(super) const MAX_SYMBOL_DEPTH: usize = 64;
+
 /// [`read`] for the symbol inside a pattern fill (its hatch lines, its markers): the shadows and
 /// glows of its layers' draw effects, which RustGIS draws only under a whole layer, are noted.
 fn read_inner(sym: Node, reference: Option<f64>, layer: &str, report: &mut Report) -> Converted {
@@ -130,6 +134,25 @@ pub(super) fn read(sym: Node, reference: Option<f64>, turned: bool, levels: bool
 /// [`read`], its draw effects' shadows and glows drawn (`drawn`) or left out: then how they would
 /// be drawn isn't said, only the effects RustGIS has none of.
 fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn: bool, layer: &str, report: &mut Report) -> Converted {
+    // Symbols inside symbols (pattern fills' and arrow lines' own) are read only so deep, well
+    // within a thread's stack (a document nests at most 256 elements). Said, and drawn as none.
+    if sym.ancestors().filter(|n| n.is_element()).count() > MAX_SYMBOL_DEPTH {
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            LossCode::DroppedSymbolLayers,
+            format!("symbols nested deeper than {MAX_SYMBOL_DEPTH} elements in their file"),
+        );
+        return Converted {
+            symbol: hidden(),
+            strokes: Vec::new(),
+            rotation: None,
+            by: SymbolBy::default(),
+            fills: Vec::new(),
+            outline_level: None,
+            effects: Vec::new(),
+        };
+    }
     // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
     // line's) is see-through.
     let seen = report.noted(layer, NoteKind::Approximated, SEE_THROUGH_IMAGES);
@@ -968,7 +991,20 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
             format!("arrow line widths and heads outside 0 to {MAX_ARROW_SIZE} points, drawn at the nearest"),
         );
     }
-    let on = |k: &str| !matches!(prop(p, k).map(str::trim), Some("0" | "false"));
+    // On unless `0` or `false`, QGIS's default when left out; another value is noted.
+    let on = |k: &str, report: &mut Report| match prop(p, k).map(str::trim) {
+        None | Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        Some(other) => {
+            report.lost(
+                layer,
+                NoteKind::Approximated,
+                LossCode::ApproximatedArrowLine,
+                format!("arrow lines' curve or repeat settings RustGIS doesn't read ({other}), taken as on"),
+            );
+            true
+        }
+    };
     let fill = convert(sym, reference, false, false, false, layer, report);
     if !fill.effects.is_empty() {
         super::effects::dropped(report, layer, "drop shadows and outer glows of an arrow line's fill");
@@ -1064,8 +1100,8 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
                 ArrowHalf::Whole
             }
         },
-        curved: on("is_curved"),
-        per_segment: on("is_repeated"),
+        curved: on("is_curved", report),
+        per_segment: on("is_repeated", report),
         outline,
     };
     let stroke = LineStroke {

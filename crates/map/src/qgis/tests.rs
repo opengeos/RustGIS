@@ -1688,8 +1688,12 @@ fn an_annotations_arrow_line_is_drawn_as_its_body() {
     assert_eq!(line.graphic.kind, "line");
     // Its widest body (2 mm), not its outline's width, which it hasn't.
     assert!((line.graphic.width.unwrap() - 2.0 * 96.0 / 25.4).abs() < 1e-3, "{line:?}");
+    // The fixture's one other plain symbol is said; the arrow isn't counted with it.
+    assert!(report.notes.iter().any(|n| n.text.starts_with("an annotation's symbol of dashes, offsets, patterns")), "{:?}", report.notes);
+    // Said as an arrow alone (not also as a plain symbol): its heads left out, with its code.
     assert!(
-        report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("dashes, offsets, arrows, patterns")),
+        report.notes.iter().any(|n| n.text.contains("arrow line, drawn as a line as wide as its body")
+            && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
         "{:?}",
         report.notes
     );
@@ -2049,6 +2053,16 @@ fn arrow_lines_carry_over_as_arrows() {
     assert_eq!((a.end_width, a.head_length, a.heads), (0.0, crate::symbology::MAX_ARROW_SIZE, ArrowHeads::End));
     assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "heads of a kind RustGIS doesn't read (7)"), "{:?}", report.notes);
+    // As are curve and repeat settings that don't read: taken as on, QGIS's default.
+    let (strokes, report) = read(&arrow_qml(
+        "1",
+        r#"<Option name="is_curved" value="abc"/><Option name="is_repeated" value="true"/>"#,
+        &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid"),
+    ));
+    let a = strokes[0].arrow.unwrap();
+    assert!(a.curved && a.per_segment, "{a:?}");
+    assert!(said(&report, NoteKind::Approximated, "curve or repeat settings RustGIS doesn't read (abc)"), "{:?}", report.notes);
+    assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
     // An outline wider, or an offset further, than any stroke goes is drawn at that limit, as it
     // would read back from a saved project: said.
     let far = r#"<Option name="offset" value="-80"/><Option name="offset_unit" value="MM"/>"#;
@@ -2181,6 +2195,37 @@ fn arrow_lines_carry_over_as_arrows() {
     assert!(strokes.is_empty(), "{strokes:?}");
     assert!(said(&report, NoteKind::Skipped, "arrow lines without their fill symbol"), "{:?}", report.notes);
     assert!(report.notes.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)), "{:?}", report.notes);
+}
+
+/// Symbols inside symbols, nested past any real file (arrow lines in line pattern fills, or fill
+/// symbols in line pattern fills), are read to a depth and left out past it, said, so the reading
+/// stays well within a thread's stack.
+#[test]
+fn symbols_nested_past_a_depth_are_left_out_not_overflowing() {
+    for (open, close) in [
+        (
+            r#"<layer class="LinePatternFill" enabled="1"><symbol type="line" name="l" alpha="1"><layer class="ArrowLine" enabled="1"><symbol type="fill" name="f" alpha="1">"#,
+            "</symbol></layer></symbol></layer>",
+        ),
+        (r#"<layer class="LinePatternFill" enabled="1"><symbol type="fill" name="f" alpha="1">"#, "</symbol></layer>"),
+    ] {
+        // Under the 256 elements a document may nest at all.
+        let deep = 200 / open.matches('<').count();
+        let qml = format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="fill" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+            open.repeat(deep),
+            close.repeat(deep)
+        );
+        let mut report = Report::default();
+        let read = read_style(&qml, "Deep", &mut report);
+        assert!(read.is_ok(), "{:?}", read.err());
+        assert!(
+            report.notes.iter().any(|n| n.text.contains("symbols nested deeper than 64 elements")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedSymbolLayers)),
+            "{:?}",
+            report.notes
+        );
+    }
 }
 
 #[test]
