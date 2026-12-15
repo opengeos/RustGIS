@@ -735,7 +735,19 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
                 // the camera's (#4497).
                 let turn = Keyframe::turn_between(a, b2, e, (saved.bearing, saved.pitch));
                 let Some(mc) = s.map().to_map(c) else {
-                    result = Err(unplaced(c, format!("between keyframes {} and {} of {}", k + 1, k + 2, keys.len())));
+                    // Counted from 1, with the indexes `animation.remove` takes, from 0.
+                    let between = if i == 0 {
+                        format!("at keyframe {} of {} (animation.remove's index {k})", k + 1, keys.len())
+                    } else {
+                        format!(
+                            "between keyframes {} and {} of {} (animation.remove's indexes {k} and {})",
+                            k + 1,
+                            k + 2,
+                            keys.len(),
+                            k + 1
+                        )
+                    };
+                    result = Err(unplaced(c, between));
                     break 'frames;
                 };
                 if let Err(e) = render(s, mc, sc, turn) {
@@ -749,7 +761,9 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
         {
             result = match s.map().to_map(last.center) {
                 Some(mc) => render(s, mc, last.scale, Keyframe::turn_between(last, last, 1.0, (saved.bearing, saved.pitch))),
-                None => Err(unplaced(last.center, format!("at keyframe {0} of {0}", keys.len()))),
+                None => {
+                    Err(unplaced(last.center, format!("at keyframe {0} of {0} (animation.remove's index {1})", keys.len(), keys.len() - 1)))
+                }
             };
         }
         result

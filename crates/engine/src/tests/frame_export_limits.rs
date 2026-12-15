@@ -83,7 +83,7 @@ fn every_frame_export_says_when_it_shows_only_the_middle_of_the_view() {
     s.view_size = (1200.0, 720.0);
     s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 500_000_000})).unwrap();
     let dir = folder("cut");
-    let mut run = |s: &mut Session, cmd: &str, p: Value| {
+    let run = |s: &mut Session, cmd: &str, p: Value| {
         let mark = s.notice_mark();
         s.run(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
         said(s, mark, LossCode::DroppedViewExtent)
@@ -139,7 +139,7 @@ fn an_animation_frame_the_projection_cant_place_is_refused() {
     let dir = folder("unplaced");
     let zip = dir.join("a.zip");
     let e = s.run("animation.export", &json!({"path": zip, "fps": 4, "width": 160, "height": 100})).unwrap_err();
-    assert!(e.contains("between keyframes 2 and 3"), "{e}");
+    assert!(e.contains("between keyframes 2 and 3 of 3 (animation.remove's indexes 1 and 2)"), "{e}");
     assert!(!zip.exists(), "nothing is written");
     // Keyframes it places throughout are drawn as before.
     s.map_mut().animation.truncate(2);
