@@ -856,7 +856,10 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // Callout lines from fields the layer can't give come from another layer, so they can't come
     // back: the setting goes, and is said (#4558), for pasted symbology too (its fields are only
     // checked when its labels are on).
-    put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
+    // (A layer with no fields yet takes them from its source later, as when opening: nothing is dropped.)
+    if !l.dataset.fields.is_empty() {
+        put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
+    }
     if as_given {
         return put;
     }
@@ -903,13 +906,14 @@ fn turned_brackets(t: &str) -> String {
 /// characters (a class) or 100 (a field, longer than any a layer gets), and the rest counted, so
 /// the notice stays within what a notice keeps.
 pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, String)]) -> String {
-    let turned = |t: String| turned_brackets(&t);
-    let safe = |t: &str| turned(crate::clip(t, 100));
+    let safe = |t: &str| turned_brackets(&crate::clip(t, 100));
     let field = |f: &str| if f.is_empty() { "no field".to_string() } else { format!("'{}'", safe(f)) };
     let mut classes: Vec<String> = repointed
         .iter()
         .take(CLASSES_SAID)
-        .map(|(class, named, now)| format!("{} labels {} in place of {}", turned(crate::clip(class, 180)), field(now), field(named)))
+        .map(|(class, named, now)| {
+            format!("{} labels {} in place of {}", turned_brackets(&crate::clip(class, 180)), field(now), field(named))
+        })
         .collect();
     let more = repointed.len().saturating_sub(CLASSES_SAID);
     if more > 0 {

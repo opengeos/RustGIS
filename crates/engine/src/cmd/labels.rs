@@ -1590,10 +1590,11 @@ fn placed_sites(
             let text = label.text.contains('\n').then(|| label.text.clone());
             // A label along a line is laid out its own way and gets no line from a point: the rows
             // below give it none, so it doesn't call for the line fields either.
-            let along_line = mine.is_some_and(|&(_, row)| {
-                l.labels.in_order().nth(k.2).is_some_and(|c| c.placement.along_line())
-                    && matches!(l.dataset.features.row(row).and_then(|f| f.geometry()), Some(Geometry::Line(_)))
-            });
+            let along_line = label.collide.callout.is_some()
+                && mine.is_some_and(|&(_, row)| {
+                    l.labels.in_order().nth(k.2).is_some_and(|c| c.placement.along_line())
+                        && matches!(l.dataset.features.row(row).and_then(|f| f.geometry()), Some(Geometry::Line(_)))
+                });
             let from = label.collide.callout.and(label.collide.callout_anchor).and_then(|[ax, ay]| {
                 let (x, y) = (f64::from(label.x + ax), f64::from(label.y + ay));
                 match &globe {

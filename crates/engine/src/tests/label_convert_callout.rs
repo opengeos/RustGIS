@@ -376,3 +376,27 @@ fn a_class_with_callouts_off_needs_no_line_fields() {
     let target = s.map().layer_by_name("Countries Annotation").unwrap();
     assert!(!target.labels.default.callout_line_unread(&target.dataset));
 }
+
+/// A style put on a layer with no fields yet keeps its line setting: the fields come from the
+/// source later, as when a project opens, so nothing is dropped or said (#4558).
+#[test]
+fn a_style_put_on_a_layer_with_no_fields_yet_keeps_its_line_setting() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let ann = s.map().layer_by_name("Cities Annotation").unwrap();
+    let style = crate::project::StyleItem {
+        name: "lines".into(),
+        geometry: ann.geometry_type(),
+        renderer: ann.renderer.clone(),
+        labels: ann.labels.clone(),
+        transparency: ann.transparency,
+        levels_unread: 0,
+        stroke_repairs: Default::default(),
+    };
+    s.project.styles.push(style);
+    let bare = rustgis_data::Dataset::new("Bare", rustgis_data::GeometryType::Point, vec![]);
+    s.map_mut().add_dataset(bare);
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": "Bare", "name": "lines"})).unwrap();
+    assert!(keeps_lines(&s, "Bare") && !dropped_line_notice(&s, mark));
+}
