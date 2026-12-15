@@ -1529,8 +1529,15 @@ pub fn materialize_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request
         Err(error) if src.visits_chunks() && !matches!(error, DataError::Cancelled) => {
             crate::progress::check()?;
             // The area read's own error says what to make smaller; a refused whole read would
-            // tell someone who is clipping to clip first.
-            materialize(src.as_ref()).map_err(|whole| if matches!(whole, DataError::Cancelled) { whole } else { error })
+            // tell someone who is clipping to clip first. Where the budget refused it, where the
+            // budget is changed is said too.
+            materialize(src.as_ref()).map_err(|whole| match whole {
+                DataError::Cancelled => whole,
+                DataError::Format(text) if text.contains(&format!("{WHOLE_READ_ADVICE}, or change the cap in")) => {
+                    DataError::Format(format!("{error}, or change the read budget in {}", budget_setting()))
+                }
+                _ => error,
+            })
         }
         result => result,
     }
@@ -1715,14 +1722,19 @@ fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>
 /// can say instead what would let it read less.
 pub const WHOLE_READ_ADVICE: &str = "Clip or filter it first";
 
-/// What refusing a whole read past `budget` says: where the cap is changed, and, when the cap set
-/// as the read started (`cap`) was more, that the budget is less.
-fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> String {
-    let change = if cfg!(target_arch = "wasm32") {
+/// Where the whole-read budget is changed.
+fn budget_setting() -> &'static str {
+    if cfg!(target_arch = "wasm32") {
         "Settings › Performance › Whole-Read Memory"
     } else {
         "Settings › Performance › Whole-Read Memory, CLI --read-budget-mib, or Python Session(read_budget_mib=…)"
-    };
+    }
+}
+
+/// What refusing a whole read past `budget` says: where the cap is changed, and, when the cap set
+/// as the read started (`cap`) was more, that the budget is less.
+fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> String {
+    let change = budget_setting();
     let mib = 1 << 20;
     let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
     // A set cap the memory couldn't give in full says so, or the cap would seem ignored.

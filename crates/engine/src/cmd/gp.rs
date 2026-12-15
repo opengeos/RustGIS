@@ -2461,11 +2461,14 @@ fn streamed_inputs(
 /// A refused whole read of Clip's input, saying what would let Clip read only the area it clips,
 /// in place of telling someone who is clipping to clip first. Any other error is kept as it is.
 fn clip_refusal(error: &str) -> String {
-    error.replacen(
-        rustgis_data::source::WHOLE_READ_ADVICE,
-        "Clip reads only the area it clips from a GeoParquet file: save the layer as GeoParquet and clip that, or filter it first",
-        1,
-    )
+    let advice = rustgis_data::source::WHOLE_READ_ADVICE;
+    // The last: the layer's name comes before it, and could hold the same words.
+    match error.rsplit_once(advice) {
+        Some((before, after)) => format!(
+            "{before}Clip reads only the area it clips from a GeoParquet file: save the layer as GeoParquet and clip that, or filter it first{after}"
+        ),
+        None => error.to_string(),
+    }
 }
 
 /// The fields of `l` a tool reads when it reads nothing else of it ([`rustgis_analysis::fields_read`]),

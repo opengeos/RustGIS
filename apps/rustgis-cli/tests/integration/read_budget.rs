@@ -91,5 +91,5 @@ fn a_refused_clip_says_what_would_let_it_read_only_the_area() {
     // GeoParquet: the area read's own refusal (here its row group's), not the whole read's.
     let err = clip("parquet");
     assert!(err.contains("Parquet: row group 0 exceeds"), "{err}");
-    assert!(!err.contains("whole-read budget"), "{err}");
+    assert!(!err.contains("whole-read budget") && err.contains("or change the read budget in"), "{err}");
 }
