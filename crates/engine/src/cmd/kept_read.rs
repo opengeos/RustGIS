@@ -15,10 +15,12 @@
 //! ([`rustgis_data::memory::share`]) as it would be without them, so a read or a tool that fitted
 //! still fits; the least recently used go first ([`KeptRead::make_way`], after each command and
 //! before each tool), and an edit that needs their memory drops them all
-//! (`Session::room_for_edit`). On the parcels (448k rows, 121 fields) one read is about 2.5 GB, so
-//! it is kept on a computer with 16 GB, and not on one with 8. They aren't part of what the session
-//! says it holds, which counts what it can't give back. Where the memory isn't known (the browser)
-//! nothing is kept.
+//! (`Session::room_for_edit`). A read kept holds what the read held: on a parcel layer of 448k
+//! rows and 121 fields, about 460 MiB. They aren't part of what the session says it holds, which
+//! counts what it can't give back. Where the memory isn't known (the browser) nothing is kept.
+//!
+//! Off Unix a file is told changed by its size and time alone, so a rewrite to the same size within
+//! the file system's time step (2 s on FAT) isn't seen.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -44,6 +46,10 @@ struct Kept {
     dataset: Dataset,
     unread: Unreadable,
     bytes: u64,
+    /// The files the read opened, as a command's log records them ([`rustgis_data::provenance`]),
+    /// recorded again for each tool that takes it; `None` when nothing was recording then, and a
+    /// tool recording its inputs reads the file itself.
+    inputs: Option<Vec<rustgis_data::provenance::Fingerprint>>,
 }
 
 /// What a read of a layer depends on beside its header's fields.
@@ -59,6 +65,9 @@ struct Key {
     geometry_type: GeometryType,
     zm_dropped: bool,
     identity: ReadIdentity,
+    /// The file its path leads to, through any links: SQLite keeps a database's write-ahead log
+    /// beside it, not beside a link to it.
+    resolved: Option<std::path::PathBuf>,
     files: Vec<Stamp>,
 }
 
@@ -92,7 +101,11 @@ impl Key {
     /// a web address, or from a file that can't be looked at now.
     fn of(l: &Layer) -> Option<Key> {
         let identity = l.source.as_ref()?.read_identity();
-        let files = if identity.is_embedded() { Vec::new() } else { stamps(std::path::Path::new(identity.path.as_deref()?))? };
+        let resolved = if identity.is_embedded() { None } else { Some(std::fs::canonicalize(identity.path.as_deref()?).ok()?) };
+        let files = match &resolved {
+            Some(path) => stamps(path)?,
+            None => Vec::new(),
+        };
         Some(Key {
             id: l.id,
             instance: l.instance_id(),
@@ -104,6 +117,7 @@ impl Key {
             geometry_type: l.dataset.geometry_type,
             zm_dropped: l.dataset.zm_dropped,
             identity,
+            resolved,
             files,
         })
     }
@@ -144,28 +158,59 @@ fn stamps(path: &std::path::Path) -> Option<Vec<Stamp>> {
     Some(files)
 }
 
+/// Which of the reads kept (`kept`: each one's bytes and whether the job spares it, least recently
+/// used first) to drop, by place in ascending order: the least recently used not spared, one at a
+/// time, while what is still kept lowers the share of memory a job plans for
+/// ([`rustgis_data::memory::share`]) on a computer with `memory` bytes, `free` free (with all of
+/// them held) and `held` held by the session (without them).
+fn dropped(memory: Option<u64>, free: Option<u64>, held: u64, kept: &[(u64, bool)]) -> Vec<usize> {
+    let total: u64 = kept.iter().map(|(bytes, _)| bytes).sum();
+    // The share with only `kept_bytes` of them kept: those count as held, and the rest as free.
+    let share_with = |kept_bytes: u64| {
+        let freed = total.saturating_sub(kept_bytes);
+        rustgis_data::memory::share(memory, held.saturating_add(kept_bytes), free.map(|f| f.saturating_add(freed)))
+    };
+    let full = share_with(0);
+    let mut left = total;
+    let mut gone = Vec::new();
+    for (at, (bytes, spared)) in kept.iter().enumerate() {
+        if left == 0 || share_with(left) >= full {
+            break;
+        }
+        if !spared {
+            left = left.saturating_sub(*bytes);
+            gone.push(at);
+        }
+    }
+    gone
+}
+
 impl KeptRead {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Kept>> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The read kept of `l`, when it is still a read of the layer and its file as they are now.
-    pub(crate) fn get(&self, l: &Layer) -> Option<(Dataset, Unreadable)> {
-        let key = Key::of(l)?;
-        if !self.lock().iter().any(|k| k.key == key) {
+    fn get(&self, l: &Layer, key: &Key) -> Option<(Dataset, Unreadable)> {
+        if !self.lock().iter().any(|k| k.key == *key) {
             return None;
         }
         // Opening the source to look at its header may take a moment: not while others wait.
         let fields = l.whole_read_fields().ok()?;
         let mut kept = self.lock();
-        let at = kept.iter().position(|k| k.key == key && k.fields == fields)?;
+        // A command recording its inputs takes only a read that recorded them.
+        let recording = rustgis_data::provenance::active();
+        let at = kept.iter().position(|k| k.key == *key && k.fields == fields && (!recording || k.inputs.is_some()))?;
         let hit = kept.remove(at);
+        if let Some(inputs) = hit.inputs.as_ref().filter(|_| recording) {
+            rustgis_data::provenance::record(inputs.iter().cloned());
+        }
         let found = (hit.dataset.clone(), hit.unread.clone());
         kept.push(hit);
         Some(found)
     }
 
-    /// `l` read whole: the read kept of it ([`KeptRead::get`]), or `read()`, kept when it fits. An
+    /// `l` read whole: the read kept of it, or `read()`, kept when it fits. An
     /// earlier read of `l` that no longer is goes before `read()` starts, so the two are never
     /// held together.
     pub(crate) fn read(
@@ -173,21 +218,29 @@ impl KeptRead {
         l: &Layer,
         read: impl FnOnce() -> Result<(Dataset, Unreadable), String>,
     ) -> Result<(Dataset, Unreadable), String> {
-        if let Some(found) = self.get(l) {
+        let key = Key::of(l);
+        if let Some(found) = key.as_ref().and_then(|key| self.get(l, key)) {
             return Ok(found);
         }
-        let key = Key::of(l);
         // Stale: its layer as it was, or its file before it changed.
         let stale = self.take(|k| k.key.same_layer(l));
         drop(stale);
         #[cfg(test)]
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (dataset, unread) = read()?;
+        let (read, inputs) = if rustgis_data::provenance::active() {
+            let (read, inputs) = rustgis_data::provenance::snapshot(read);
+            rustgis_data::provenance::record(inputs.iter().cloned());
+            (read, Some(inputs))
+        } else {
+            (read(), None)
+        };
+        let (dataset, unread) = read?;
         // Looked at again after the read: a file that changed while it was read isn't kept.
         if let Some(key) = key.filter(|k| Key::of(l).is_some_and(|now| now == *k))
             && let Ok(fields) = l.whole_read_fields()
         {
-            self.keep(Kept { key, fields, bytes: dataset.features.held_bytes() as u64, dataset: dataset.clone(), unread: unread.clone() });
+            let bytes = dataset.features.held_bytes() as u64;
+            self.keep(Kept { key, fields, bytes, dataset: dataset.clone(), unread: unread.clone(), inputs });
         }
         Ok((dataset, unread))
     }
@@ -226,22 +279,13 @@ impl KeptRead {
             drop(gone);
             return;
         }
-        let total: u64 = kept.iter().map(|k| k.bytes).sum();
-        // The share with only `kept_bytes` of them kept: those count as held (what the session
-        // says it holds leaves them out), and the rest as free (what the system says is free
-        // doesn't count any of them).
-        let share_with = |kept_bytes: u64| {
-            let freed = total.saturating_sub(kept_bytes);
-            rustgis_data::memory::share(memory, held.saturating_add(kept_bytes), free.map(|f| f.saturating_add(freed)))
-        };
-        let full = share_with(0);
+        let sizes: Vec<(u64, bool)> = kept.iter().map(|k| (k.bytes, keeps(k.key.id, k.key.instance))).collect();
         let mut gone = Vec::new();
-        let mut left = total;
-        while left > 0 && share_with(left) < full {
-            let Some(at) = kept.iter().position(|k| !keeps(k.key.id, k.key.instance)) else { break };
-            let old = kept.remove(at);
-            left = left.saturating_sub(old.bytes);
-            gone.push(old);
+        // From the last, so each place still names the read it did.
+        for at in dropped(memory, free, held, &sizes).into_iter().rev() {
+            if at < kept.len() {
+                gone.push(kept.remove(at));
+            }
         }
         drop(kept);
         drop(gone);
@@ -252,16 +296,16 @@ impl KeptRead {
         self.lock().extract_if(.., |k| which(k)).collect()
     }
 
-    /// Drops the reads of layers no map of `project` holds now as they were read: removed, or
-    /// replaced by another of the same id, or loaded into memory.
+    /// Drops the reads of layers no map of `project` holds now as they were read: removed, replaced
+    /// by another of the same id, reloaded, or loaded into memory.
     pub(crate) fn retain_layers(&self, project: &crate::project::Project) {
         let layers = || project.maps.iter().flat_map(|m| &m.layers);
-        drop(self.take(|k| !layers().any(|l| k.key.same_layer(l) && l.is_streamed())));
+        drop(self.take(|k| !layers().any(|l| k.key.same_layer(l) && k.key.revision == l.replacement_revision() && l.is_streamed())));
     }
 
-    /// Whether any read is kept.
-    pub(crate) fn holds(&self) -> bool {
-        !self.lock().is_empty()
+    /// What the reads kept hold, in bytes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.lock().iter().map(|k| k.bytes).sum()
     }
 
     /// Drops every read kept.
@@ -283,6 +327,39 @@ mod tests {
             ds.push_next(Some(Geometry::Point(Coord::new(f64::from(i % 20), f64::from(i / 20)))), vec![Value::Float(f64::from(i))]);
         }
         ds
+    }
+
+    /// A read is kept while the share of memory a job plans for stays as it would be without it;
+    /// otherwise the least recently used not spared go, until it is.
+    #[test]
+    fn reads_are_kept_while_a_jobs_share_stays_whole() {
+        const GIB: u64 = 1 << 30;
+        // 16 GiB, 1 GiB held, 12 GiB free: a 2.5 GiB read leaves the quarter (4 GiB) whole.
+        assert!(super::dropped(Some(16 * GIB), Some(12 * GIB), GIB, &[(5 * GIB / 2, false)]).is_empty());
+        // 4 GiB: 1.5 GiB kept leaves 0.5 GiB of the 3 GiB RustGIS plans to use, under the 1 GiB quarter.
+        assert_eq!(super::dropped(Some(4 * GIB), Some(2 * GIB), GIB, &[(3 * GIB / 2, false)]), [0]);
+        // 8 GiB, 2 GiB held: three 1 GiB reads lower the 2 GiB quarter, two don't. The least recently
+        // used goes, and no more.
+        assert_eq!(super::dropped(Some(8 * GIB), Some(5 * GIB), 2 * GIB, &[(GIB, false), (GIB, true), (GIB, false)]), [0]);
+        // A read the job spares stays, though it lowers the share: the next not spared goes instead.
+        assert_eq!(super::dropped(Some(8 * GIB), Some(5 * GIB), 2 * GIB, &[(GIB, true), (GIB, false), (GIB, false)]), [1]);
+    }
+
+    /// A file's stamp covers its companions: a write-ahead log, not SQLite's shared-memory index
+    /// or another file in the folder.
+    #[test]
+    fn a_companion_file_changes_the_stamp() {
+        let dir = std::env::temp_dir().join(format!("rustgis-kept-stamps-{}-{}", std::process::id(), crate::project_log::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pts.gpkg");
+        std::fs::write(&path, "a").unwrap();
+        let before = super::stamps(&path).unwrap();
+        std::fs::write(dir.join("other.gpkg"), "b").unwrap();
+        std::fs::write(dir.join("pts.gpkg-shm"), "c").unwrap();
+        assert!(super::stamps(&path).unwrap() == before, "another file and the shared-memory index aren't the data");
+        std::fs::write(dir.join("pts.gpkg-wal"), "d").unwrap();
+        assert!(super::stamps(&path).unwrap() != before, "a write-ahead log is");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Tools that follow one another on a layer read in place read its file once, with the same
@@ -309,15 +386,18 @@ mod tests {
             let cmd = json!({"tool": "buffer", "params": {"input": "pts", "distance": 0.25, "output": out}});
             s.run("gp.run", &cmd).unwrap();
             let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.replace(out, "OUT")).collect();
-            (s.map().layer_by_name(out).unwrap().dataset.features.clone(), said)
+            // The file is among the inputs the command's log records, read or taken.
+            let logged = s.log.entries().last().unwrap().inputs.iter().any(|i| i.path.ends_with("pts.gpkg"));
+            (s.map().layer_by_name(out).unwrap().dataset.features.clone(), said, logged)
         };
 
         let first = buffer(&mut s, "b1");
         assert_eq!(reads(), 1);
-        assert!(s.kept_read.holds());
+        assert!(s.kept_read.bytes() > 0);
         let second = buffer(&mut s, "b2");
         assert_eq!(reads(), 1, "the second tool takes the kept read");
         assert_eq!(first.0.len(), 200);
+        assert!(first.2, "the read records the file it opened");
         assert_eq!(first, second);
 
         // The file changes (here only its time): read again.
@@ -326,8 +406,21 @@ mod tests {
         assert_eq!(buffer(&mut s, "b3"), first);
         assert_eq!(reads(), 2, "a changed file is read again");
 
+        // Read while the log was off, it can't say what was read: a logged tool reads again.
+        let touch = |secs| {
+            let later = std::fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        };
+        touch(5);
+        s.log.set_on(false);
+        let _ = buffer(&mut s, "b4");
+        assert_eq!(reads(), 3);
+        s.log.set_on(true);
+        assert_eq!(buffer(&mut s, "b5"), first);
+        assert_eq!(reads(), 4, "a read that recorded no inputs isn't taken by a command that records them");
+
         s.run("layer.remove", &json!({"layer": "pts"})).unwrap();
-        assert!(!s.kept_read.holds(), "a removed layer's read goes");
+        assert_eq!(s.kept_read.bytes(), 0, "a removed layer's read goes");
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -2825,7 +2825,8 @@ impl Session {
         drop(features);
         // Reads kept for tools only save reading their files again: they go before any history,
         // and before the edit is refused.
-        if self.kept_read.holds() && !self.undo_memory.fits_as_is(&self.project, &self.undo, &self.redo, full_copy, self.state) {
+        let kept = self.kept_read.bytes();
+        if kept > 0 && !self.undo_memory.fits_as_is(&self.project, &self.undo, &self.redo, full_copy, kept, self.state) {
             self.kept_read.clear();
         }
         match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, full_copy, calculation, self.state) {
