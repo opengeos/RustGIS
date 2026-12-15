@@ -609,7 +609,7 @@ loss_codes! {
         "dropped.package-data",
         Dropped,
         "An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), in folders nested too deep to look through, in folders or files that couldn't be read, in text files, which may be tables (each is read as one when added by itself), or in files no reader of RustGIS opens, so it was left out.",
-        "Add that data by itself: by its path in the package with Add Data's \"layer\", or from the folder the package was unpacked to, in the packages folder."
+        "Add what RustGIS reads of that data by itself: by its path in the package with Add Data's \"layer\", or from the folder the package was unpacked to, in the packages folder. Data in a format no reader of RustGIS opens stays in that folder: convert it with a program that reads it."
     ),
     DroppedPackageItem => (
         "dropped.package-item",

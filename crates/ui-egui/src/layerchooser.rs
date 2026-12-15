@@ -849,7 +849,12 @@ mod tests {
         let inline = |_: &crate::Slot<Result<Value, String>>, work: Box<dyn FnOnce() + Send>| work();
         let landed = |slot: crate::Slot<Result<Value, String>>| slot.lock().unwrap().take().expect("the work ran").unwrap();
         // Stopped (as on Cancel), it still wakes the window, which then says what it left.
+        // A new context asks for its first frames itself: drawn until it doesn't.
         let wake = egui::Context::default();
+        for _ in 0..4 {
+            wake.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        }
+        assert!(!wake.has_requested_repaint(), "settled");
         let told = landed(list_in_background(&gpkg, Arc::new(AtomicBool::new(true)), Some(wake.clone()), inline));
         assert!(wake.has_requested_repaint(), "the window is woken when the listing ends");
         assert_eq!(told["layers"], json!(["a", "b"]));

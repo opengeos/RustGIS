@@ -1181,9 +1181,10 @@ pub struct Session {
     /// default, the user's documents ([`rustgis_data::dirs::packages_dir`]).
     packages_folder: Option<std::path::PathBuf>,
     /// The unpacked packages whose left-out parts this session has said, so that adding their
-    /// layers one at a time (as the layer picker does) says them once. The browser opens none.
+    /// layers one at a time (as the layer picker does) says them once: each by its folder and what
+    /// tells the package from another that takes the folder. The browser opens none.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) packages_said: std::collections::HashSet<std::path::PathBuf>,
+    pub(crate) packages_said: std::collections::HashSet<(std::path::PathBuf, String)>,
     /// Leaves unpacking folders that couldn't be removed to another session to say
     /// ([`Session::leave_packages_left_behind`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -5432,6 +5433,11 @@ impl Session {
     /// ([`Session::set_packages_folder`]), else the default; `None` when there is none (no
     /// documents folder, or the browser).
     pub fn packages_folder(&self) -> Option<std::path::PathBuf> {
+        // A test's own folder, whatever this computer's `RUSTGIS_PACKAGES_DIR` names.
+        #[cfg(test)]
+        if let Some(own) = &self.packages_folder {
+            return Some(own.clone());
+        }
         let named = std::env::var_os(rustgis_data::dirs::PACKAGES_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
         named.or_else(|| self.packages_folder.clone()).or_else(rustgis_data::dirs::packages_dir)
     }

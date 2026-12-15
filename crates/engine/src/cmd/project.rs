@@ -894,10 +894,10 @@ impl OpenPlace {
         if let Some(what) =
             path.extension().and_then(|e| e.to_str()).and_then(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase()))
         {
-            return Err(format!(
+            return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!(
                 "{}: {what}: it isn't a RustGIS project; add it with Add Data (layer.addData), which unpacks it and adds the data it holds",
                 path.display()
-            ));
+            )));
         }
         if let Some(refused) = rustgis_data::formats::package_refusal(path) {
             return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", path.display())));

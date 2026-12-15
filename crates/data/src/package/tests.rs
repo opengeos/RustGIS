@@ -1066,3 +1066,48 @@ fn an_older_version_s_file_is_judged_among_all_its_folder_holds() {
     let found = contents(dir.path()).unwrap();
     assert_eq!(found.left_out, [(LeftOut::Outside, 1)]);
 }
+
+/// A folder nobody may list while this lives; dropped, it can be listed (and removed) again.
+struct Unlistable(PathBuf);
+
+impl Unlistable {
+    /// `None` where the permission doesn't hold, as for root.
+    fn new(folder: PathBuf) -> Option<Unlistable> {
+        let made = Unlistable(folder);
+        made.allow(false);
+        fs::read_dir(&made.0).is_err().then_some(made)
+    }
+
+    #[cfg(unix)]
+    fn allow(&self, listed: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(if listed { 0o755 } else { 0 })).unwrap();
+    }
+
+    /// For Everyone, by its SID, as its name is translated.
+    #[cfg(windows)]
+    fn allow(&self, listed: bool) {
+        let rule: &[&str] = if listed { &["/remove:d", "*S-1-1-0"] } else { &["/deny", "*S-1-1-0:(RD)"] };
+        assert!(std::process::Command::new("icacls").arg(&self.0).args(rule).output().unwrap().status.success());
+    }
+}
+
+impl Drop for Unlistable {
+    fn drop(&mut self) {
+        self.allow(true);
+    }
+}
+
+#[test]
+fn a_folder_that_can_t_be_listed_is_counted_wherever_it_is() {
+    for folder in ["p30/.hidden", "p30/shut", "p20/.hidden", "p20/shut", ".hidden", "extras/.hidden"] {
+        let dir = folder_of(&["p30/a.geojson", "p20/a.geojson", &format!("{folder}/b.geojson")]);
+        let Some(_shut) = Unlistable::new(dir.path().join(folder)) else { return };
+        let found = contents(dir.path()).unwrap();
+        assert_eq!(found.items, [PathBuf::from("p30/a.geojson")], "{folder}");
+        assert_eq!(found.left_out, [(LeftOut::Unreadable, 1)], "{folder}");
+    }
+    // A hidden folder that can be listed and holds nothing isn't counted.
+    let dir = folder_of(&["p30/a.geojson", "p30/.hidden/", "p20/.hidden/", ".hidden/"]);
+    assert!(contents(dir.path()).unwrap().left_out.is_empty());
+}

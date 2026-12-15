@@ -131,6 +131,9 @@ pub struct Unpacked {
     /// The folder holding its contents, in the packages folder.
     pub folder: PathBuf,
     pub info: PackageInfo,
+    /// What tells this package from another, such as one of the same name that takes its folder
+    /// once it is gone.
+    pub id: String,
     /// Whether the folder was there already, from an earlier unpack of the same package.
     pub reused: bool,
     /// Its files and folders.
@@ -226,8 +229,9 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
     Staging::remove_left_behind(packages, &name, LEFT_FOR);
     let place = Place::find(packages, &name, &fingerprint, &shown)?;
     // A folder this package was unpacked to, whose marker holds the description: nothing to decode.
+    let id = fingerprint.id();
     if let Place::Unpacked(folder, Marker { entries, bytes, info: Some(info), .. }) = place {
-        return Ok(Unpacked { folder, info, reused: true, entries, bytes });
+        return Ok(Unpacked { folder, info, id, reused: true, entries, bytes });
     }
     // The header and each decoder's dictionary within what the computer has room for.
     // Decoding stays on this thread: with a memory limit set, sevenz-rust2 0.28 always builds the
@@ -245,7 +249,7 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
 
     let target = match place {
         Place::Unpacked(folder, marker) => {
-            return Ok(Unpacked { folder, info, reused: true, entries: marker.entries, bytes: marker.bytes });
+            return Ok(Unpacked { folder, info, id, reused: true, entries: marker.entries, bytes: marker.bytes });
         }
         Place::Free(target) => target,
     };
@@ -289,8 +293,8 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
     marker.write(&staging.path).map_err(|e| failed(&shown, "writing the unpacked folder", e))?;
     match staging.finish(&shown, &target, &marker.fingerprint)? {
         // Another unpack of this same package finished first: its folder is as good as this one.
-        Finished::Already => Ok(Unpacked { folder: target, info, reused: true, entries: marker.entries, bytes: marker.bytes }),
-        Finished::Here => Ok(Unpacked { folder: target, info, reused: false, entries: marker.entries, bytes: marker.bytes }),
+        Finished::Already => Ok(Unpacked { folder: target, info, id, reused: true, entries: marker.entries, bytes: marker.bytes }),
+        Finished::Here => Ok(Unpacked { folder: target, info, id, reused: false, entries: marker.entries, bytes: marker.bytes }),
     }
 }
 
@@ -741,6 +745,11 @@ impl Fingerprint {
         file.seek(SeekFrom::Start(0))?;
         let start_header = header.iter().map(|b| format!("{b:02x}")).collect();
         Ok(Fingerprint { length, start_header })
+    }
+
+    /// The fingerprint as one text ([`Unpacked::id`]).
+    fn id(&self) -> String {
+        format!("{}-{}", self.length, self.start_header)
     }
 }
 
@@ -1246,7 +1255,7 @@ pub fn contents(folder: &Path) -> Result<Contents> {
         }
         // A hidden folder isn't looked through; one holding something is counted.
         if name.starts_with('.') {
-            if holds_any(&folder.join(&name)) {
+            if holds_any(&folder.join(&name), &mut left) {
                 *left.entry(LeftOut::Outside).or_default() += 1;
             }
             continue;
@@ -1377,7 +1386,7 @@ fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, le
     walk_files(root, relative, &entries, &|_| false, items, left)?;
     // A hidden folder isn't looked through; one holding something is counted.
     let hidden = entries.iter().filter(|(name, kind)| *kind == Kind::Folder && name.starts_with('.'));
-    let held = hidden.filter(|(name, _)| holds_any(&root.join(relative).join(name))).count();
+    let held = hidden.filter(|(name, _)| holds_any(&root.join(relative).join(name), left)).count();
     if held > 0 {
         *left.entry(LeftOut::Unrecognised).or_default() += held;
     }
@@ -1420,7 +1429,7 @@ fn walk_older(
     walk_files(root, &relative, &entries, &twin, items, left)?;
     // A hidden folder isn't looked through; one holding something the newest doesn't is counted.
     let hidden = entries.iter().filter(|(name, kind)| *kind == Kind::Folder && name.starts_with('.') && !twin(name));
-    let held = hidden.filter(|(name, _)| holds_any(&root.join(&relative).join(name))).count();
+    let held = hidden.filter(|(name, _)| holds_any(&root.join(&relative).join(name), left)).count();
     if held > 0 {
         *left.entry(LeftOut::Unrecognised).or_default() += held;
     }
@@ -1491,9 +1500,16 @@ fn walk_files(
     Ok(())
 }
 
-/// Whether the folder at `path` holds anything: one entry is enough to tell.
-fn holds_any(path: &Path) -> bool {
-    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+/// Whether the folder at `path` holds anything: one entry is enough to tell. One that can't be read
+/// is counted as [`LeftOut::Unreadable`] in `left` instead, as [`listing`] counts it.
+fn holds_any(path: &Path, left: &mut Counts) -> bool {
+    match fs::read_dir(path).and_then(|mut entries| entries.next().transpose()) {
+        Ok(entry) => entry.is_some(),
+        Err(_) => {
+            *left.entry(LeftOut::Unreadable).or_default() += 1;
+            false
+        }
+    }
 }
 
 /// What a file of a package is to [`contents`].
