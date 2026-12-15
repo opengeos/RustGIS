@@ -510,3 +510,25 @@ fn deleting_the_text_field_default_labels_with_says_its_line_setting_went_even_w
     assert!(!keeps_lines(&s, "Cities Annotation"));
     assert!(dropped_line_notice(&s, mark), "the restart cleared the saved setting: it is said");
 }
+
+/// A class whose line started at the deleted field and Default's restart are one kind of loss:
+/// one notice names them both, not two (#4558).
+#[test]
+fn deleting_a_field_that_two_causes_lose_lines_for_says_it_in_one_notice() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    let mut other = s.map().layer_by_name("Cities Annotation").unwrap().labels.default.clone();
+    (other.name, other.callout_from) = ("Other".into(), Some(["TEXT".into(), "FROM_Y".into()]));
+    s.map_mut().layer_mut(id).unwrap().labels.classes.push(other);
+    let mark = s.notice_mark();
+    s.run("edit.deleteField", &json!({"layer": "Cities Annotation", "field": "TEXT"})).unwrap();
+    let said: Vec<_> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("Other"), "{said:?}");
+}

@@ -1736,10 +1736,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // no features, which go on to the next class: it is kept to edit, not dropped with its text
     // symbol; a class whose clause would read its twin was turned off above.
     // A class whose callout lines start at the deleted field loses its line setting: it can't come
-    // back. Counted before Default starts again, which clears its own.
-    let lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
+    // back. Counted before Default starts again, which clears its own (added below).
+    let mut lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let mut restart_note = None;
-    let mut restart_line = false;
     if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
         if by_text {
@@ -1747,9 +1746,11 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         } else {
             let was_on = l.labels.enabled;
             // Starting again clears Default's line setting with the rest of its symbol, though its
-            // fields may be there still: said apart from the count above (#4558).
-            // (Whether or not its callouts are on: the setting is saved data.)
-            restart_line = l.labels.default.callout_from.is_some();
+            // fields may be there still, whether or not its callouts are on: it is saved data, said
+            // in the same notice as the classes whose line started at the field (#4558).
+            if l.labels.default.callout_from.is_some() {
+                lines_gone.push(l.labels.default.name.clone());
+            }
             l.labels.restart_default(&l.dataset);
             let d = &l.labels.default;
             let on = if d.field.is_empty() { "with no field and".to_string() } else { format!("on field {} with", d.field) };
@@ -1767,14 +1768,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let moved = l.labels.repoint_fields(&l.dataset, names_removed);
     let lines_note = (!lines_gone.is_empty()).then(|| {
         NoticeText::format(
-            "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",
-            [("layer", l.name.clone().into()), ("classes", super::items::class_names_said(&lines_gone).into()), ("field", removed.clone().into())],
-        )
-    });
-    let restart_line_note = restart_line.then(|| {
-        NoticeText::format(
-            "{layer}: its label class Default starts again after the deleted field {field}, so its callout line setting is removed",
-            [("layer", l.name.clone().into()), ("field", removed.clone().into())],
+            "{layer}: deleting the field {field} removes the callout line setting of its label class(es) {classes}",
+            [
+                ("layer", l.name.clone().into()),
+                ("classes", super::items::class_names_said(&lines_gone).into()),
+                ("field", removed.clone().into()),
+            ],
         )
     });
     let moved_note = (!moved.is_empty()).then(|| {
@@ -1955,9 +1954,6 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         s.notify_text(note, false);
     }
     if let Some(note) = lines_note {
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
-    }
-    if let Some(note) = restart_line_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = diagram_note {
