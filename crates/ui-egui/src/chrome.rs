@@ -134,7 +134,7 @@ pub fn header(app: &mut RustGisApp, ui: &mut Ui) {
                 let room = right - qat_end;
                 let full_w = (text_w(ui, label, regular(12.0)) + text_w(ui, hint, regular(11.0)) + 70.0).clamp(200.0, 260.0);
                 // Room kept for the title next to the search box.
-                let reserve = (text_w(ui, &app.session.project.name, semibold(12.5)) + 16.0).min(160.0);
+                let reserve = (text_w(ui, &crate::i18n::shaped(&app.session.project.name), semibold(12.5)) + 16.0).min(160.0);
                 let sw = if room >= full_w + reserve + 24.0 {
                     full_w
                 } else if room >= 150.0 + reserve {
@@ -171,7 +171,7 @@ pub fn header(app: &mut RustGisApp, ui: &mut Ui) {
                 }
                 // Title: centred when it fits, otherwise in the free gap; the map name and then the
                 // project name drop out when there is no room.
-                let title = format!("{}{}", app.session.project.name, if app.session.dirty() { " •" } else { "" });
+                let title = crate::i18n::shaped(&format!("{}{}", app.session.project.name, if app.session.dirty() { " •" } else { "" }));
                 let sub = format!("  —  {}", app.session.map().name);
                 let (title_w, sub_w) = (text_w(ui, &title, semibold(12.5)), text_w(ui, &sub, regular(12.0)));
                 let (a, b) = (qat_end + 8.0, sr.min.x - 16.0);
@@ -783,9 +783,10 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
 }
 
-/// The data cubes' summaries plugin commands left to read off the frame (#3183), each naming its
-/// command, with its progress and Cancel: the command runs again once its summary has landed, or
-/// says it was cancelled. In the browser they are read with callbacks, the bar moving as they come.
+/// The data cubes' summaries plugin commands left to read off the frame (#3183), and those asked
+/// for directly in the web app (#3883), each naming its command, with its progress and Cancel: the
+/// command runs again (or its layers are added) once its summary has landed, or says it was
+/// cancelled. In the browser they are read with callbacks, the bar moving as they come.
 fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let under_way = app.session.plugin_summaries();
     if under_way.is_empty() {
@@ -799,8 +800,6 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if size.cancel_first(ui, !summary.cancelled) {
             cancel = Some(summary.id);
         }
-        let reading = crate::i18n::fmt("Reading for {command}…", &[("command", &crate::pluginstart::title(app, &summary.command))]);
-        ui.label(egui::RichText::new(reading).size(size.text).color(t.text_dim));
         // A summary read with callbacks knows its steps once its cube's files are found: until
         // then only the spinner shows it is running.
         if summary.total > 0 {
@@ -809,6 +808,16 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if size.cancel_last(ui, !summary.cancelled) {
             cancel = Some(summary.id);
         }
+        // Its words last, cut short where the bar has no room for them, so its progress and
+        // Cancel always show: a plugin command's, or one asked for directly in the web app
+        // (#3883), by its label.
+        let title = crate::pluginstart::title(app, &summary.command);
+        let reading = if rustgis_engine::plugins::split_id(&summary.command).is_some() {
+            crate::i18n::fmt("Reading for {command}…", &[("command", &title)])
+        } else {
+            crate::i18n::fmt("{command}…", &[("command", &title)])
+        };
+        ui.add(egui::Label::new(egui::RichText::new(reading).size(size.text).color(t.text_dim)).truncate());
     }
     if let Some(id) = cancel {
         app.session.cancel_plugin_summary(id);
