@@ -25,7 +25,7 @@ impl ErrorCode {
             Self::UnknownCommand => ErrorSpec {
                 id: "error.unknown-command",
                 meaning: "The command identifier is not registered in this RustGIS session.",
-                action: "Check the identifier with rustgis-cli commands.",
+                action: "Check the command identifier in Command Search or in the list returned by rustgis-cli commands.",
             },
             Self::LayerNotFound => ErrorSpec {
                 id: "error.layer-not-found",

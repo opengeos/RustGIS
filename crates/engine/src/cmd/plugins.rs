@@ -721,7 +721,11 @@ impl Bridge<'_> {
         {
             return Err(format!("plugins can't use a saved web-service connection's login ('{id}')"));
         }
-        let spec = *self.s.registry.get(id).ok_or_else(|| format!("unknown command '{id}'"))?;
+        let spec = *self
+            .s
+            .registry
+            .get(id)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{id}'")))?;
         let label = spec.label;
         let named = params.get("layer").and_then(|_| self.s.layer_id(params).ok());
         let active = self.s.active_layer;
@@ -1475,6 +1479,9 @@ mod tests {
         );
         let fetches = fetch::Calls::for_plugin("eng-declared");
         let mut bridge = Bridge { s: &mut s, plugin, fetches };
+        let error = bridge.call("noSuchCommand", &json!({})).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::UnknownCommand), "{error}");
+        assert!(error.contains("unknown command 'noSuchCommand'"));
         let _ = bridge.call("test.quietMap", &json!({}));
         assert!(bridge.s.declaration_broken.as_deref().is_some_and(|e| e.contains("test.quietMap")));
         rustgis_plugins::unload("eng-declared");
