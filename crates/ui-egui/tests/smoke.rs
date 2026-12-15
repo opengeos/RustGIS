@@ -1072,10 +1072,16 @@ fn georeference_points_are_typed_in_a_table() {
     assert_eq!(h.state().workflow.georef.len(), 2);
     assert!(h.state().workflow.georef.iter().all(|r| r.0), "a new point is in use");
     assert_eq!(h.query_all_by_label("Use this point").count(), 2, "each point's box is named for a screen reader");
-    // The table's cells are the last text boxes drawn: the other boxes (search, filters) come first.
-    let others = h.query_all_by_role(Role::TextInput).count() - 8;
+    // The table's cells are the text boxes between its "Column" heading and "Add Point": wherever the other
+    // boxes (search, filters) are, and however many rows there are.
+    let cells = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+        let (top, bottom) = (h.get_by_label("Column").rect().bottom(), h.get_by_label("Add Point").rect().top());
+        h.query_all_by_role(Role::TextInput).filter(|n| n.rect().top() > top && n.rect().bottom() < bottom).count()
+    };
+    assert_eq!(cells(&h), 8, "two rows of four");
     for (i, text) in ["0", "0", "10", "50", "2", "2", "10.02", "49.98"].into_iter().enumerate() {
-        let cell = h.query_all_by_role(Role::TextInput).nth(others + i).unwrap();
+        let (top, bottom) = (h.get_by_label("Column").rect().bottom(), h.get_by_label("Add Point").rect().top());
+        let cell = h.query_all_by_role(Role::TextInput).filter(|n| n.rect().top() > top && n.rect().bottom() < bottom).nth(i).unwrap();
         cell.click();
         cell.type_text(text);
         h.step();

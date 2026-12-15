@@ -1420,7 +1420,9 @@ fn errors(r: &georef::Report) -> Value {
 /// The work grows with the points (a spline fit is cubic, Compare All makes seven fits), so the
 /// desktop app makes it ahead on a thread with Cancel ([`gcp_fit_ahead`]) and what is done here is
 /// taking its answer; where nothing was made ahead (the browser, a script) it is made here, bounded
-/// by the 1000 points a fit takes (the spline's leave-one-out only up to 250).
+/// by the 1000 points a fit takes (the spline's leave-one-out only up to 250). Cancel is looked at
+/// where the work grows, the leave-one-out refits (`parallel::try_map_on`, a look at each point);
+/// one fit has no look inside it, and what bounds it is those 1000 points.
 fn gcp_fit(s: &mut Session, p: &Value) -> CmdResult {
     let (pts, kind, leave_one_out) = fit_request(p)?;
     match super::reads::take::<CmdResult>(s, &fit_key(p)) {
