@@ -939,8 +939,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   along the chart to read the distance and elevation there and see that place marked on the map; a
   place with no elevation reads *no data*. On a raster read in place from a file, the pane's profiles
   read the overview the layer holds, and a notice
-  ([`approximated.overview`](loss-codes.md#approximated.overview)) says so; run through MCP or a
-  script outside the app, `profile.*` reads the part of the file under the line.
+  ([`approximated.overview`](loss-codes.md#approximated.overview)) says so; run through
+  `rustgis-cli mcp` (not attached to the app) or a script outside the app, `profile.*` reads the part of the file under the line.
 - **Infographics** (Home tab) summarise what's in view: counts, totals and top categories.
   **Chart this layer…** on a layer's card offers **Bar** and **Scatter**. For a scatter plot,
   choose numeric X and Y fields. Each feature with two finite values adds one point, including

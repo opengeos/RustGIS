@@ -360,11 +360,19 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
 }
 
 /// Runs a workflow's command: on the desktop the slow ones on a thread of their own
-/// ([`background`]), the rest here.
+/// ([`background`]), Line Of Sight over a raster read in place once its file is read on one
+/// (#4597), the rest here.
 fn run(app: &mut RustGisApp, id: &str, p: Value) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((command, name)) = background(id) {
         start(app, command, name, p);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&app.session, &p) {
+        (app.workflow.result, app.workflow.error) = (None, None);
+        // The answer here is only that it started: the section hears how it went as it lands.
+        let _ = crate::readjob::run_then(app, "analysis.lineOfSight", p, Some(|app, landed| landed_in(app, "lineOfSight", landed)));
         return;
     }
     run_now(app, id, p);
@@ -401,7 +409,14 @@ fn run_now(app: &mut RustGisApp, id: &str, p: Value) {
 /// status bar either way).
 #[cfg(not(target_arch = "wasm32"))]
 fn model_ran(app: &mut RustGisApp, landed: crate::Landed) {
-    if app.workflow.section != "models" {
+    landed_in(app, "models", landed);
+}
+
+/// Shows how a command run from `section` through the read queue went, or why it didn't run,
+/// while that section is open.
+#[cfg(not(target_arch = "wasm32"))]
+fn landed_in(app: &mut RustGisApp, section: &str, landed: crate::Landed) {
+    if app.workflow.section != section {
         app.map.invalidate();
         return;
     }
@@ -3191,6 +3206,64 @@ mod tests {
             assert_eq!(serde_json::from_value::<rustgis_engine::box_edit::Frame>(run.ran[0].result.clone()).unwrap(), expected);
             assert!(app.workflow.script_out.iter().all(|(_, error)| !error));
         }
+    }
+
+    /// Line Of Sight from the Workflows pane reads the file of a raster read in place on a thread
+    /// of its own, then shows its answer in the section (#4597): a wall only the file has hides the
+    /// target, and no overview is said. Landing with another section open, it leaves that one alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_line_of_sight_from_the_pane_reads_the_file_first() {
+        use rustgis_engine::data::{loss::LossCode, raster};
+        const N: u32 = 256;
+        let grid = |n: u32, z: Vec<f32>| {
+            let cell = 2560.0 / f64::from(n);
+            let gt = raster::GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: cell, pixel_height: -cell };
+            raster::Raster::new("dem", n, n, vec![z], gt, raster::Crs::from_epsg(32631).unwrap(), None, raster::ColorHint::Gray, "Float32")
+                .unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("rustgis-los-pane-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dem.tif");
+        // The file has a wall two cells wide; the overview the layer holds is flat.
+        let file = grid(N, (0..N * N).map(|i| if matches!(i % N, 128 | 129) { 150.0 } else { 100.0 }).collect());
+        raster::cogwrite::write_file(&file, 0, &path).unwrap();
+        let mut held = grid(64, vec![100.0; 64 * 64]);
+        held.overview = Some((N, N));
+        held.set_embedded_source_revision(raster::FileRevision::of(&path).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.session.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let layer = app.session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+        (layer.tiled, layer.data) = (true, Some(std::sync::Arc::new(held)));
+        app.reads_off_frame = true;
+        let at = |x: f64| {
+            let c = file.transformer().to_lonlat(rustgis_engine::geom::Coord::new(500_000.0 + x, 5_448_725.0)).unwrap();
+            json!([c.x, c.y])
+        };
+        let params = json!({"layer": "dem", "from": at(105.0), "to": at(2455.0)});
+        let landed = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::readjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the line of sight never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+            }
+        };
+        app.workflow.section = "lineOfSight";
+        // This is the window's thread, as `run_inner` marks it: the command waits for no file here.
+        app.session.statistics_need_read_ahead(true);
+        run(&mut app, "analysis.lineOfSight", params.clone());
+        assert_eq!(crate::readjob::under_way(&app), Some("Line Of Sight"), "read on its thread first");
+        assert!(app.workflow.result.is_none(), "the answer comes as it lands: {:?}", app.workflow.result);
+        landed(&mut app);
+        assert_eq!(app.workflow.result.as_ref().map(|r| r["visible"].clone()), Some(json!(false)), "{:?}", app.workflow.error);
+        // Landed with another section open: nothing of it is shown there.
+        run(&mut app, "analysis.lineOfSight", params);
+        app.workflow.section = "interpolate";
+        landed(&mut app);
+        assert!(app.workflow.result.is_none() && app.workflow.error.is_none());
+        assert_eq!(app.session.map().layers.len(), 3, "both lines were added");
+        assert!(app.session.notices.iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)), "{:?}", app.session.notices);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Script pane run works its tools out on a thread of its own: the results say Running…

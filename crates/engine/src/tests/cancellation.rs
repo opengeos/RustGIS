@@ -794,7 +794,7 @@ fn session(fixture: &Session) -> Session {
     // restore recreates the same fixture bytes with new file identities between runs. Refresh
     // only at this fresh-session boundary, never before the immediate retry after Cancel.
     for layer in &mut s.map_mut().layers {
-        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place)
+        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place || r.tiled)
             && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
             && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
         {

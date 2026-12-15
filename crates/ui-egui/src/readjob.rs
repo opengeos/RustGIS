@@ -303,6 +303,7 @@ fn run_presented(
                 | "raster.spectral"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
+                | "analysis.lineOfSight"
                 | "style.importQgis"
         )
         || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))

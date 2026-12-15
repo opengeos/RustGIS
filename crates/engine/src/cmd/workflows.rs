@@ -168,6 +168,9 @@ fn raster_of(s: &Session, name: &str) -> Result<Input, String> {
 #[derive(Clone)]
 pub(crate) struct Input {
     held: std::sync::Arc<Raster>,
+    /// The layer's id, which stays as it is renamed.
+    #[cfg(not(target_arch = "wasm32"))]
+    layer: u32,
     layer_name: String,
     /// The local file, for a raster read in place.
     file: Option<String>,
@@ -179,11 +182,24 @@ impl Input {
     /// The raster layer named `name`.
     pub(crate) fn of(input: &impl super::InputSource, name: &str) -> Result<Input, String> {
         let context = input.input_context();
-        let rl = context.map().layer_by_name(name).and_then(|l| Some((l, l.raster.as_ref()?)));
-        let (l, rl) = rl.ok_or_else(|| format!("no raster layer '{name}'"))?;
-        let held = super::raster::pixels_of(Some(rl), &l.name, || format!("no raster layer '{name}'"))?;
+        let l = context.map().layer_by_name(name).ok_or_else(|| format!("no raster layer '{name}'"))?;
+        Input::of_layer(l)
+    }
+
+    /// The raster layer `l`, for a command given it by its id too, whatever other layers are named.
+    pub(crate) fn of_layer(l: &rustgis_map::Layer) -> Result<Input, String> {
+        let none = || format!("no raster layer '{}'", l.name);
+        let rl = l.raster.as_ref().ok_or_else(none)?;
+        let held = super::raster::pixels_of(Some(rl), &l.name, none)?;
         let file = rl.path.clone().filter(|_| rl.tiled);
-        Ok(Input { held, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
+        Ok(Input {
+            held,
+            #[cfg(not(target_arch = "wasm32"))]
+            layer: l.id,
+            layer_name: l.name.clone(),
+            file,
+            open_guard: rl.open_guard.clone(),
+        })
     }
 
     /// The raster the layer holds: for one read in place from a file, its overview, with the
@@ -288,7 +304,8 @@ impl Input {
 /// as it runs.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Ground {
-    read: Result<Read, String>,
+    /// `None` where the file isn't there now.
+    read: Result<Option<Read>, String>,
     notes: Vec<super::gp::ReadNote>,
 }
 
@@ -314,38 +331,31 @@ impl Along {
     }
 }
 
-/// What a prepared read of `command`'s ground `along` is kept by: the layer, its file and the box,
-/// so a read of another is never taken for it.
+/// What a prepared read of `command`'s ground `along` is kept by: the layer (by its id, which stays
+/// as it is renamed), its file and the box, so a read of another is never taken for it.
 #[cfg(not(target_arch = "wasm32"))]
 fn ground_key(input: &Input, along: &Along, command: &str) -> String {
     let e = along.extent;
     let box_ = [e.min_x, e.min_y, e.max_x, e.max_y];
-    format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer_name, input.file, along.round)
+    format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer, input.file, along.round)
 }
 
-/// Why the ground `along` isn't read from `input`'s file: its file isn't there now (it is read
-/// from the raster the layer holds, as before the file was read, #4597), or the lines go across
-/// 180° or round past a geographic raster's edge, where the raster held reads on round its columns
-/// and a part of the file, which stops at its edges, can't. `None` when it can be.
+/// Whether the lines go across 180°, or lie across a geographic raster's own edge or within half a
+/// cell of it, where the raster held reads on round its columns and a part of the file, which stops
+/// at its edges, can't ([`super::imagery::turns_onto`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn not_from_file(input: &Input, along: &Along) -> Option<&'static str> {
-    let (_, path) = input.file()?;
-    if !std::path::Path::new(path).is_file() {
-        Some(", as its file isn't there now")
-    } else if along.round || wraps(&input.held, &along.extent) {
-        Some(", as the line crosses 180° or goes round past the raster's edge, which a part of its file doesn't")
-    } else {
-        None
-    }
+fn goes_round(input: &Input, along: &Along) -> bool {
+    along.round || super::imagery::turns_onto(&input.held, &along.extent).is_none()
 }
 
 /// The part of `input`'s file under `along` that [`ground_along`] reads, with pixels of the layer's
 /// overview round it ([`super::imagery::extent_part_around`]): `None` for a layer not read in place
-/// from a file, where [`not_from_file`] says why not, and where the box has no part of the raster.
+/// from a file, where the lines go round its edge ([`goes_round`]), and where the box has no part
+/// of the raster. The file isn't looked at: this runs on the app's window thread too.
 #[cfg(not(target_arch = "wasm32"))]
 fn ground_part(input: &Input, along: &Along) -> Option<rustgis_data::raster::Part> {
     input.file()?;
-    if not_from_file(input, along).is_some() {
+    if along.round {
         return None;
     }
     super::imagery::extent_part_around(&input.held, &along.extent)
@@ -355,15 +365,21 @@ fn ground_part(input: &Input, along: &Along) -> Option<rustgis_data::raster::Par
 /// ([`Input::read_part`]), with what its run says of it. One read of the file: the GeoTIFF reader
 /// looks at Cancel between the strips or tiles it decodes, through the progress probe of the run
 /// it is read in (the app's read ahead, a tool's), and gives
-/// [`rustgis_data::DataError::Cancelled`]; a strip or tile being decoded is finished first.
+/// [`rustgis_data::DataError::Cancelled`]; a strip or tile being decoded is finished first. A file
+/// that isn't there now gives no read: the command reads the raster the layer holds, as before the
+/// file was read (#4597).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_ground(input: &Input, part: rustgis_data::raster::Part) -> Ground {
+    if !input.file().is_some_and(|(_, path)| std::path::Path::new(path).is_file()) {
+        return Ground { read: Ok(None), notes: Vec::new() };
+    }
     let mut run = RunReads::start();
+    // Share 1: this run's only read of the file, so the part may take all of what a run holds.
     let read = input.read_part(part, 1);
     if let Ok(read) = &read {
         read.used();
     }
-    Ground { read, notes: run.end().into_iter().map(|r| r.note).collect() }
+    Ground { read: read.map(Some), notes: run.end().into_iter().map(|r| r.note).collect() }
 }
 
 /// [`ground_along`]'s read of a layer read in place from a file, made by the desktop app on a
@@ -381,9 +397,9 @@ pub(crate) fn ground_ahead(input: Input, along: Along, command: &'static str) ->
 /// ([`ground_part`]), at the finest level a run can hold, as the tools that make a
 /// raster read it: read before the command when the app prepared it ([`ground_ahead`]), else as it
 /// runs, except on the app's window thread, which doesn't wait for a file. There, and for any other
-/// layer, and where [`not_from_file`] says why not, the raster the layer holds. Ground read coarser
-/// than its raster, an overview the layer
-/// holds or a level of its file, is said by `command` under
+/// layer, where the file isn't there now and where the lines go round the raster's edge
+/// ([`goes_round`]), the raster the layer holds. Ground read coarser than its raster, an overview
+/// the layer holds or a level of its file, is said by `command` under
 /// [`rustgis_data::loss::LossCode::ApproximatedOverview`], with the size read and the raster's, as
 /// are values rounded as the file was read.
 pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, command: &str) -> Result<Read, String> {
@@ -392,39 +408,40 @@ pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, comman
     // The browser has no files to read by path.
     #[cfg(target_arch = "wasm32")]
     let _ = (along.extent, along.round);
+    #[cfg(target_arch = "wasm32")]
+    let why = "";
+    // Why the raster the layer holds is read and not its file, when it has one.
     #[cfg(not(target_arch = "wasm32"))]
-    let on_window = s.statistics_window_thread == Some(std::thread::current().id());
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(part) = ground_part(input, along)
-        && let Some(Ground { read, notes }) = match super::reads::take::<Ground>(s, &ground_key(input, along, command)) {
-            Some(ready) => Some(ready),
-            None => (!on_window).then(|| read_ground(input, part)),
+    let why = if let Some(part) = ground_part(input, along) {
+        let on_window = s.statistics_window_thread == Some(std::thread::current().id());
+        let ready = super::reads::take::<Ground>(s, &ground_key(input, along, command));
+        match ready.or_else(|| (!on_window).then(|| read_ground(input, part))) {
+            Some(Ground { read, notes }) => {
+                if let Some(read) = read? {
+                    // A level coarser than the file's is a loss here, not a note as a made raster's
+                    // is: a line can miss what is narrower than its cells.
+                    let (levels, losses) = super::gp::tiled_read_said(&notes, "its");
+                    for level in levels {
+                        s.notify_loss(
+                            rustgis_data::loss::LossCode::ApproximatedOverview,
+                            format!("{command}: {level}, so ground narrower than a cell of it can be missed").into(),
+                        );
+                    }
+                    for lost in losses {
+                        s.notify_loss(lost.code, format!("{command}: {}", lost.text).into());
+                    }
+                    return Ok(read);
+                }
+                ", as its file isn't there now"
+            }
+            None => ", as the app's window doesn't wait for its file",
         }
-    {
-        let read = read?;
-        // A level coarser than the file's is a loss here, not a note as a made raster's is: a line
-        // can miss what is narrower than its cells.
-        let (levels, losses) = super::gp::tiled_read_said(&notes, "its");
-        for level in levels {
-            s.notify_loss(
-                rustgis_data::loss::LossCode::ApproximatedOverview,
-                format!("{command}: {level}, so ground narrower than a cell of it can be missed").into(),
-            );
-        }
-        for lost in losses {
-            s.notify_loss(lost.code, format!("{command}: {}", lost.text).into());
-        }
-        return Ok(read);
-    }
+    } else if input.file.is_some() && goes_round(input, along) {
+        ", as the line crosses 180° or lies at or past the raster's edge, where a part of its file stops"
+    } else {
+        ""
+    };
     if let Some((fw, fh)) = full {
-        #[cfg(not(target_arch = "wasm32"))]
-        let why = match not_from_file(input, along) {
-            Some(why) => why,
-            None if on_window && input.file.is_some() => ", as the app's window doesn't wait for its file",
-            None => "",
-        };
-        #[cfg(target_arch = "wasm32")]
-        let why = "";
         s.notify_loss(
             rustgis_data::loss::LossCode::ApproximatedOverview,
             format!(
@@ -440,15 +457,6 @@ pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, comman
         #[cfg(not(target_arch = "wasm32"))]
         place: None,
     })
-}
-
-/// Whether some of `along` lies on the geographic raster `r` only a whole turn of 360° round,
-/// past its own columns' longitudes: the raster held reads it there ([`Raster::wrap_col`]); a part
-/// of its file, which goes no further than its edges, can't.
-#[cfg(not(target_arch = "wasm32"))]
-fn wraps(r: &Raster, along: &Extent) -> bool {
-    let e = r.extent();
-    r.transformer().is_geographic() && [-360.0, 360.0].iter().any(|turn| along.min_x + turn < e.max_x && along.max_x + turn > e.min_x)
 }
 
 /// A raster a command's work reads ([`Input::read`]), counted in
@@ -2925,6 +2933,12 @@ fn line_of_sight_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork>
         let _ = (s, p);
         None
     }
+}
+
+/// Whether the desktop app reads a file before `analysis.lineOfSight` with `p` ([`line_of_sight_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn line_of_sight_reads_ahead(s: &Session, p: &Value) -> bool {
+    line_of_sight_ahead(s, p).is_some()
 }
 
 /// `analysis.lineOfSight`: the line from `from` to `to` over the elevation raster, split where it

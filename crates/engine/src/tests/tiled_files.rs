@@ -88,7 +88,8 @@ fn red_difference(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> f64 {
 }
 
 /// Added past the size held whole, the file is read in place: the layer holds the 512 overview,
-/// says so (and that geoprocessing tools and the commands that make a raster read the file), and draws zoomed in as the file held whole
+/// says so (and that geoprocessing tools, Line Of Sight and the commands that make a raster read the
+/// file), and draws zoomed in as the file held whole
 /// does, its single-pixel checks and all; drawn from the overview it holds, the checks are gone.
 #[test]
 fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
@@ -113,7 +114,8 @@ fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
     let notes = said(&s, mark);
     assert!(
         notes.iter().any(|n| n.starts_with("checks: read in place: the map draws its 1024 × 1024 pixels")
-            && n.contains("geoprocessing tools and the commands that make a raster read the file")
+            && n.contains("geoprocessing tools, Line Of Sight and the commands that make a raster read the file")
+            && n.contains("the Profile pane")
             && n.contains("Polygons to Raster's template grid")
             && n.contains("read a 512 × 512 overview")),
         "{notes:?}"
@@ -1566,6 +1568,60 @@ fn line_of_sight_and_profiles_read_the_file_along_their_line() {
     let los = crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert_eq!(los["visible"], false, "the file, read ahead");
     assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
+    // Renamed while its file is read: still the same layer, and what was read of it.
+    let id = s.map().layer_by_name("dem").unwrap().id;
+    let by_id = json!({"layer": id, "from": eye, "to": far, "observerHeight": 60});
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "analysis.lineOfSight", &by_id)
+        .unwrap()
+        .run(&crate::analysis::control::Control::new())
+        .unwrap();
+    s.run("layer.rename", &json!({"layer": id, "name": "hills"})).unwrap();
+    let los = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(los["visible"], false, "the file, read ahead, under the layer's new name");
+    assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
+}
+
+/// A raster read in place that goes all the way round from 0° to 360°: a line in western
+/// longitudes, or across 180°, has the part of its file under it read, where its columns are; one
+/// across 0°, the grid's own edge, reads the overview the layer holds, and says so (#4597).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lines_on_a_raster_from_0_to_360_read_the_file_away_from_its_own_edge() {
+    let d = dir("4597-0-360");
+    const W: u32 = 2049;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| (i % W) as f32).collect();
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 90.0, pixel_width: 360.0 / f64::from(W), pixel_height: -180.0 / f64::from(H) };
+    let r = Raster::new("globe", W, H, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("globe.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(raster(&s, "globe").tiled);
+    // Where each line starts and ends, and whether it reaches the grid's edge at 0°.
+    for (from, to, edge) in [(-100.0, -90.0, false), (175.0, 185.0, false), (20.0, 30.0, false), (-5.0, 5.0, true), (5.0, -5.0, true)] {
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "globe", "points": [[from, 0.0], [to, 0.0]], "samples": 50})).unwrap();
+        let heights: Vec<f64> = p["samples"].as_array().unwrap().iter().filter_map(|x| x["elevation"].as_f64()).collect();
+        assert!(heights.len() >= 50, "{from}° to {to}°: ground at every point: {p}");
+        if !edge {
+            // The height is the column, counted from its centre.
+            let first = f64::rem_euclid(from, 360.0) / 360.0 * f64::from(W) - 0.5;
+            assert!((heights[0] - first).abs() < 0.01, "{from}° to {to}°: {} at column {first}", heights[0]);
+        }
+        let los = s.run("analysis.lineOfSight", &json!({"layer": "globe", "from": [from, 0.0], "to": [to, 0.0]})).unwrap();
+        assert!(los["profile"].as_array().unwrap().iter().all(|r| r["elevation"].is_number()), "{from}° to {to}°: {los}");
+        let said: Vec<String> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect();
+        assert_eq!(said.len(), if edge { 2 } else { 0 }, "{from}° to {to}°: {said:?}");
+        assert!(said.iter().all(|n| n.contains("lies at or past the raster's edge")), "{said:?}");
+    }
 }
 
 /// A profile and a line of sight past the 180° edge of a raster read in place that goes all the
@@ -1607,7 +1663,16 @@ fn lines_round_past_a_whole_turns_edge_read_the_layers_raster() {
     s.run("analysis.lineOfSight", &json!({"layer": "globe", "from": [179.0, 0.0], "to": [181.0, 0.0]})).unwrap();
     let said = overview(&s, mark);
     assert_eq!(said.len(), 4, "{said:?}");
-    assert!(said.iter().all(|n| n.contains("crosses 180° or goes round past the raster's edge")), "{said:?}");
+    assert!(said.iter().all(|n| n.contains("crosses 180° or lies at or past the raster's edge")), "{said:?}");
+    // Inside the raster, but less than half a cell from its edge: the ground there lies between the
+    // last column's centre and the first's (1), which the raster held reads, not the last column's.
+    for (lon, seam) in [(179.99, true), (-179.99, true), (178.0, false), (-178.0, false)] {
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "globe", "points": [[lon, 0.0], [lon, 5.0]], "samples": 5})).unwrap();
+        let z = p["samples"][0]["elevation"].as_f64().unwrap();
+        let between = (500.0..1500.0).contains(&z);
+        assert_eq!((between, overview(&s, mark).len()), (seam, usize::from(seam)), "at {lon}°: {z}");
+    }
     // A file that isn't there now: the raster the layer holds, as before its file was read, said.
     std::fs::remove_file(&path).unwrap();
     let mark = s.notice_mark();
