@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use web_time::Instant;
 
 use crate::cache::{self, Payload, State};
-use crate::style::{LayerKind, Source, Style};
+use crate::style::{LayerKind, Source, Style, StyleLayer};
 use crate::{address, cog, mbtiles, pmtiles, template};
 
 /// The kind of address.
@@ -488,6 +488,27 @@ struct Sources {
     retry: bool,
 }
 
+/// Whether a style layer needs a source it doesn't have.
+fn missing_source(kind: LayerKind, source: Option<&Source>) -> bool {
+    match kind {
+        LayerKind::Background | LayerKind::Other => false,
+        LayerKind::Raster => !matches!(source, Some(Source::Raster { .. } | Source::RasterDem { .. })),
+        LayerKind::Hillshade | LayerKind::ColorRelief => !matches!(source, Some(Source::RasterDem { .. })),
+        LayerKind::Fill | LayerKind::FillExtrusion | LayerKind::Line | LayerKind::Circle | LayerKind::Symbol => {
+            !matches!(source, Some(Source::Vector { .. }))
+        }
+    }
+}
+
+/// Source diagnostics describe the style across zooms, not just the current view.
+fn draws_from(layer: &StyleLayer, src: &Source) -> bool {
+    layer.may_draw_at_some_zoom()
+        && !matches!(layer.kind, LayerKind::Background | LayerKind::Other)
+        && crate::draw::drawable(layer)
+        && !missing_source(layer.kind, Some(src))
+        && (!matches!(src, Source::Vector { .. }) || layer.source_layer.is_some())
+}
+
 /// Resolves the sources of `style` in place: what was left out of it, or `None` while some the
 /// style can't be drawn without are still on their way.
 fn resolve_sources(style: &mut Style, spec: &Spec, base: &address::Origin) -> Result<Option<Sources>, String> {
@@ -498,17 +519,7 @@ fn resolve_sources(style: &mut Style, spec: &Spec, base: &address::Origin) -> Re
     let skipped: Vec<&str> = style
         .layers
         .iter()
-        .filter(|l| {
-            let source = l.source.as_deref().and_then(|id| style.source(id));
-            match l.kind {
-                LayerKind::Background | LayerKind::Other => false,
-                LayerKind::Raster => !matches!(source, Some(Source::Raster { .. } | Source::RasterDem { .. })),
-                LayerKind::Hillshade | LayerKind::ColorRelief => !matches!(source, Some(Source::RasterDem { .. })),
-                LayerKind::Fill | LayerKind::FillExtrusion | LayerKind::Line | LayerKind::Circle | LayerKind::Symbol => {
-                    !matches!(source, Some(Source::Vector { .. }))
-                }
-            }
-        })
+        .filter(|l| missing_source(l.kind, l.source.as_deref().and_then(|id| style.source(id))))
         .map(|l| l.id.as_str())
         .collect();
     if !skipped.is_empty() {
@@ -555,7 +566,7 @@ fn resolve_sources(style: &mut Style, spec: &Spec, base: &address::Origin) -> Re
             Ok(false) => {
                 // A hidden layer may still be waiting for elevation tiles, but its source's
                 // settings don't describe what the map or a raster export draws.
-                let visible = used && style.layers.iter().any(|l| l.visible && l.kind != LayerKind::Other && l.source.as_ref() == Some(id));
+                let visible = used && style.layers.iter().any(|l| l.source.as_ref() == Some(id) && draws_from(l, src));
                 if let Source::Vector { options, .. } | Source::Raster { options, .. } | Source::RasterDem { options, .. } = src {
                     options.used = visible;
                 }
@@ -1459,6 +1470,97 @@ mod tests {
         let notice = crate::draw::left_out(&r, &frame, false).unwrap();
         assert_eq!(notice.split("; ").count(), 1);
         assert_eq!(cached_zoom_error(&layer).as_deref(), Some(r.left_out[0].as_str()));
+    }
+
+    #[test]
+    fn only_layers_that_can_draw_the_source_report_its_zoom_settings() {
+        let _turn = cache::turn();
+        cache::set_fetcher(|url, done| {
+            let mut doc = json!({
+                "version": 8, "sources": {
+                    "base": {"type": "raster", "tiles": ["{z}/{x}/{y}"]},
+                    "roads": {"type": "vector", "tiles": ["{z}/{x}/{y}"], "minzoom": 3, "maxzoom": 1},
+                    "other": {"type": "raster", "tiles": ["{z}/{x}/{y}"], "minzoom": -5}
+                },
+                "layers": [
+                    {"id": "base", "type": "raster", "source": "base"},
+                    {"id": "pattern", "type": "line", "source": "roads", "source-layer": "r", "paint": {"line-pattern": "dots"}},
+                    {"id": "no-data-layer", "type": "fill", "source": "roads"},
+                    {"id": "background", "type": "background", "source": "roads"},
+                    {"id": "wrong", "type": "line", "source": "other", "source-layer": "r"}
+                ]
+            });
+            if url.ends_with("/shared.json") {
+                let layers = doc["layers"].as_array_mut().unwrap();
+                layers.push(json!({"id": "plain", "type": "line", "source": "roads", "source-layer": "r"}));
+                layers.push(json!({"id": "image", "type": "raster", "source": "other"}));
+            }
+            done(Ok(doc.to_string().into_bytes()));
+        });
+        for (file, shared) in [("ignored", false), ("shared", true)] {
+            let layer = spec(Kind::Style, &format!("https://drawable.example/{file}.json"));
+            let Resolve::Ready(r) = resolved_after_waiting(&layer) else { panic!("the style must resolve") };
+            let error = "source roads: minzoom (3) is above maxzoom (1), so its tiles are never drawn";
+            assert_eq!(r.left_out.iter().filter(|s| *s == error).count(), usize::from(shared));
+            assert_eq!(cached_zoom_error(&layer).as_deref(), shared.then_some(error));
+            assert_eq!(cached_source_changes(&layer).as_deref(), shared.then_some("source other: took minzoom -5 as 0"));
+        }
+    }
+
+    #[test]
+    fn elevation_source_notices_need_a_layer_that_can_draw_at_some_zoom() {
+        let _turn = cache::turn();
+        cache::set_fetcher(|url, done| {
+            let mut layers = vec![json!({"id": "base", "type": "raster", "source": "base"})];
+            for id in ["bad", "adj"] {
+                let mut layer = json!({"id": id, "type": "color-relief", "source": id});
+                let blue = json!(["step", ["zoom"], "#00f", 8, "#fff"]);
+                let color = match url.rsplit('/').next() {
+                    Some("stop.json") => json!(["interpolate", ["linear"], ["elevation"], 0, blue, 1000, "nope"]),
+                    Some("first.json") => json!(["step", ["elevation"], "nope", 1000, blue]),
+                    Some("mixed.json") => json!(["case", [">", ["*", ["zoom"], 3], 25.53], "nope", "#00f"]),
+                    Some("zoomroot.json") => json!(["interpolate", ["linear"], ["zoom"], 0, "#00f", 10, "#fff"]),
+                    Some("height.json") => {
+                        // The first stop has a colour only from zoom 8.01 to just below 8.02, between grid samples.
+                        let color = json!(["step", ["*", ["zoom"], 100], "nope", 801, "#00f", 802, "nope"]);
+                        json!(["interpolate", ["linear"], ["elevation"], 0, color, 1000, "#fff"])
+                    }
+                    _ => Value::Null,
+                };
+                if !color.is_null() {
+                    layer["paint"] = json!({"color-relief-color": color});
+                }
+                layers.push(layer);
+                let max = if url.ends_with("/shared.json") { 9 } else { 7 };
+                layers.push(json!({"id": format!("hill-{id}"), "type": "hillshade", "source": id, "minzoom": 7, "maxzoom": max}));
+            }
+            let doc = json!({"version": 8, "layers": layers, "sources": {
+                "base": {"type": "raster", "tiles": ["{z}/{x}/{y}"]},
+                "bad": {"type": "raster-dem", "tiles": ["{z}/{x}/{y}"], "minzoom": 3, "maxzoom": 1},
+                "adj": {"type": "raster-dem", "tiles": ["{z}/{x}/{y}"], "minzoom": -5}
+            }});
+            done(Ok(doc.to_string().into_bytes()));
+        });
+        let cases = ["ignored", "shared", "height", "mixed", "zoomroot", "stop", "first"];
+        let styles = cases.map(|file| {
+            let layer = spec(Kind::Style, &format!("https://relief.example/{file}.json"));
+            let Resolve::Ready(r) = resolved_after_waiting(&layer) else { panic!("the style must resolve") };
+            let relief = r.style.layers.iter().find(|l| l.id == "bad").unwrap();
+            assert_eq!(
+                [0.0, 8.0, 8.015, 12.0].map(|z| relief.color_relief_ramp(z).is_some()),
+                [false, false, file == "height", false],
+                "{file}"
+            );
+            assert!(relief.color_relief_undrawable(), "{file}");
+            (file, layer, r)
+        });
+        for (file, layer, r) in styles {
+            let used = matches!(file, "shared" | "height");
+            let error = "source bad: minzoom (3) is above maxzoom (1), so its tiles are never drawn";
+            assert_eq!(r.left_out.iter().filter(|s| *s == error).count(), usize::from(used), "{file}");
+            assert_eq!(cached_zoom_error(&layer).as_deref(), used.then_some(error), "{file}");
+            assert_eq!(cached_source_changes(&layer).as_deref(), used.then_some("source adj: took minzoom -5 as 0"), "{file}");
+        }
     }
 
     /// A raster address that doesn't answer with a usable TileJSON says so, without the address's

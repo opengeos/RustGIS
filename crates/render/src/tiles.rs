@@ -27,6 +27,8 @@ pub(crate) struct TileOutput {
     pub attribution: Vec<String>,
     pub pending: bool,
     pub errors: Vec<String>,
+    /// Source settings repaired for these pixels, kept with them for cached frames.
+    pub repairs: Vec<String>,
     /// Layers whose server has none of their tiles in view: said with the errors, but drawing
     /// again gives no more, so a frame with one is kept as any other (see `frame_cache`).
     pub absent: Vec<String>,
@@ -48,6 +50,7 @@ impl TileOutput {
         }
         self.pending |= o.pending;
         self.errors.extend(o.errors);
+        self.repairs.extend(o.repairs);
         self.absent.extend(o.absent);
     }
 }
@@ -557,11 +560,7 @@ fn collect(d: rustgis_tiles::Drawn, t: &TileLayer, out: &mut TileOutput) {
     let name = &t.name;
     // Adjusting a tile source setting is a loss, but doesn't mean any part of the map is empty.
     if let Some(changes) = rustgis_tiles::source::cached_source_changes(&spec(t)) {
-        crate::approximations::note_loss(
-            format!("tile settings: {name}: {changes}"),
-            rustgis_data::loss::LossCode::ChangedRepaired,
-            format!("{name}: {changes}"),
-        );
+        out.repairs.push(format!("{name}: {changes}"));
     }
     out.pending |= d.pending;
     for a in d.attribution {
@@ -1128,6 +1127,8 @@ pub(crate) mod tests {
                 } else {
                     done(Ok(color(20, 200, 20)));
                 }
+            } else if url == "https://tiles.test/repaired.json" {
+                done(Ok(br#"{"tiles":["https://tiles.test/red/{z}/{x}/{y}.png"],"minzoom":-5}"#.to_vec()));
             } else if url == "https://tiles.test/style.json" {
                 let style = r##"{"version": 8, "sources": {}, "layers": [{"id": "bg", "type": "background", "paint": {"background-color": "#2050e0"}}]}"##;
                 done(Ok(style.as_bytes().to_vec()));

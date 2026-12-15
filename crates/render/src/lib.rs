@@ -10195,6 +10195,10 @@ fn render_frame_attempt(
             }
         }
     }
+    // A frame can reuse its basemap after the previous frame's notices have been read.
+    for text in tile_out.repairs {
+        approximations::note_loss(format!("tile settings: {text}"), rustgis_data::loss::LossCode::ChangedRepaired, text);
+    }
     // The credits of the map's tile layers, then those of its other layers drawn at this scale.
     let mut attribution = tile_out.attribution;
     add_layer_credits(&mut attribution, map, scale, |_| true);

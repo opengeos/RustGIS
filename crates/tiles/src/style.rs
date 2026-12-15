@@ -285,24 +285,32 @@ impl Expr {
         calls(&self.0, Op::Image)
     }
 
+    /// All required colours of a ramp on height, including the colour below the first step.
+    fn height_colors(&self) -> Option<impl Iterator<Item = &Node>> {
+        let (input, first, stops) = match &self.0 {
+            Node::Interp(_, input, stops) if !stops.is_empty() => (input, None, stops),
+            Node::Step(input, first, stops) => (input, Some(first.as_ref()), stops),
+            _ => return None,
+        };
+        if !matches!(input.as_ref(), Node::Call(Op::Elevation, _)) || !stops.is_sorted_by(|a, b| a.0 <= b.0) {
+            return None;
+        }
+        Some(first.into_iter().chain(stops.iter().map(|(_, n)| n)))
+    }
+
     /// A `color-relief-color` at `zoom` as colours by height: an `interpolate` or `step` on
     /// `["elevation"]` whose stops' colours are worked out once, or a single colour. `None` for
     /// anything else, which a layer can't be drawn from pixel by pixel.
     pub fn elevation_ramp(&self, zoom: f32) -> Option<ElevationRamp> {
         let f = FeatureCtx::zoom_only(zoom);
         let color = |n: &Node| eval(n, &f, &mut Vec::new()).as_color();
-        let height = |n: &Node| matches!(n, Node::Call(Op::Elevation, _));
         let (base, below, stops) = match &self.0 {
-            Node::Interp(base, input, stops) if height(input) => (Some(*base), None, stops),
-            Node::Step(input, first, stops) if height(input) => (None, Some(color(first)?), stops),
+            Node::Interp(base, _, stops) if self.height_colors().is_some() => (Some(*base), None, stops),
+            Node::Step(_, first, stops) if self.height_colors().is_some() => (None, Some(color(first)?), stops),
             Node::Lit(_) => return Some(ElevationRamp { base: None, below: color(&self.0)?, stops: Vec::new() }),
             _ => return None,
         };
         let stops = stops.iter().map(|(h, n)| Some((*h, color(n)?))).collect::<Option<Vec<_>>>()?;
-        // The spec's stops ascend; others have no meaning.
-        if !stops.is_sorted_by(|a, b| a.0 <= b.0) {
-            return None;
-        }
         let below = below.or_else(|| stops.first().map(|s| s.1))?;
         Some(ElevationRamp { base, below, stops })
     }
@@ -1285,7 +1293,7 @@ pub struct SourceOptions {
     scheme: Scheme,
     min_change: Option<String>,
     max_change: Option<String>,
-    /// A visible layer refers to this source in the resolved style.
+    /// A visible layer can draw from this source in the resolved style.
     pub(crate) used: bool,
 }
 
@@ -1702,6 +1710,16 @@ impl StyleLayer {
     /// Visible and `minzoom <= zoom < maxzoom`.
     pub fn visible_at(&self, zoom: f32) -> bool {
         self.visible && zoom >= self.min_zoom && zoom < self.max_zoom
+    }
+
+    /// A height stop's colour may be valid only between sampled zooms.
+    pub(crate) fn may_draw_at_some_zoom(&self) -> bool {
+        self.visible_at(self.min_zoom.clamp(0.0, MAX_STYLE_ZOOM))
+            && (!self.color_relief_undrawable()
+                || self.paint.get("color-relief-color").and_then(Expr::height_colors).is_some_and(|mut colors| {
+                    let f = FeatureCtx::zoom_only(0.0);
+                    colors.all(|n| calls(n, Op::Zoom) || eval(n, &f, &mut Vec::new()).as_color().is_some())
+                }))
     }
 
     /// Raw paint value; `None` when the property is absent.
