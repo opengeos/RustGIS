@@ -2488,6 +2488,23 @@ fn gdal_fallback_error(path: &str, native: &rustgis_data::DataError, fallback: &
     message
 }
 
+/// One notice for the tables a refused geodatabase file left out (shown name, why): the one, or
+/// how many with the first five (#4585).
+#[cfg(not(target_arch = "wasm32"))]
+fn gdb_refused_notice(path: &str, refused: &[(String, String)]) -> Option<String> {
+    const NAMED: usize = 5;
+    match refused {
+        [] => None,
+        [(table, why)] => Some(format!("{path}: {table} not read: {why}")),
+        _ => {
+            let named: Vec<String> = refused.iter().take(NAMED).map(|(table, why)| format!("{table}: {why}")).collect();
+            let more = refused.len().saturating_sub(NAMED);
+            let rest = if more > 0 { format!("; and {more} more") } else { String::new() };
+            Some(format!("{path}: {} tables not read: {}{rest}", refused.len(), named.join("; ")))
+        }
+    }
+}
+
 /// A combined failure has one code only when every failed read has that same code.
 #[cfg(not(target_arch = "wasm32"))]
 fn gdb_failed_error(path: &str, failed: &[String]) -> String {
@@ -2556,11 +2573,12 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     // A file of the geodatabase that isn't a regular file keeps GDAL from all of it: its open
     // would wait on that file (#4585).
     let kept_from_gdal = read.refused.first().map(|(_, why)| why.clone());
-    // Tables a refusal leaves out, said as a loss when anything else is added (#4585).
-    let mut refused: Vec<String> = Vec::new();
+    // Tables a refusal leaves out (shown name, why), said as one loss when anything else is
+    // added (#4585).
+    let mut refused: Vec<(String, String)> = Vec::new();
     for (table, why) in read.unread {
         if let Some(refusal) = &kept_from_gdal {
-            refused.push(format!("{path}: {} not read: {why}; GDAL isn't tried: {refusal}", rustgis_data::loss::shown(&table)));
+            refused.push((rustgis_data::loss::shown(&table), format!("{why}; GDAL isn't tried: {refusal}")));
             continue;
         }
         let mut q = p.clone();
@@ -2581,7 +2599,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     }
     // A table whose file isn't a regular file isn't offered to GDAL: its open would wait on it too.
     for (table, why) in read.refused {
-        refused.push(format!("{path}: {} not read: {why}", rustgis_data::loss::shown(&table)));
+        refused.push((rustgis_data::loss::shown(&table), why));
     }
     let physical = scaled(p);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
@@ -2640,7 +2658,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         }
     }
     if results.is_empty() {
-        failed.extend(refused);
+        failed.extend(refused.iter().map(|(table, why)| format!("{path}: {table} not read: {why}")));
         failed.extend(raster_failed.into_iter().map(|(_, e)| e));
         failed.extend(rasters);
         // What the geodatabase as a whole lost (tables past the limit) is said with the failure.
@@ -2661,7 +2679,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     for e in failed {
         s.notify(e, true);
     }
-    for text in refused {
+    if let Some(text) = gdb_refused_notice(path, &refused) {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
     if let Some(text) = rasters {
@@ -12869,20 +12887,29 @@ mod geodatabase_tests {
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-odd-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         let gdb = dir.0.join("odd.gdb");
-        write_test_gdb(&gdb, &[("t000", TestGdbTable::Text("note", "row")), ("t001", TestGdbTable::Text("note", "row"))]).unwrap();
-        std::fs::remove_file(gdb.join("a00000002.gdbtable")).unwrap();
-        std::fs::create_dir(gdb.join("a00000002.gdbtable")).unwrap();
+        let tables = [
+            ("t000", TestGdbTable::Text("note", "row")),
+            ("t001", TestGdbTable::Text("note", "row")),
+            ("t002", TestGdbTable::Text("note", "row")),
+        ];
+        write_test_gdb(&gdb, &tables).unwrap();
+        for refused in ["a00000002.gdbtable", "a00000004.gdbtable"] {
+            std::fs::remove_file(gdb.join(refused)).unwrap();
+            std::fs::create_dir(gdb.join(refused)).unwrap();
+        }
         let path = gdb.display().to_string();
         let mut s = Session::new(crate::Project::default());
         let mark = s.notice_mark();
         s.run("layer.addData", &json!({"path": path})).unwrap();
         assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["t001"]);
-        // A loss, coded, so `--strict` and scripts see the table left out.
+        // One loss for both, coded, so `--strict` and scripts see the tables left out.
         let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
         assert_eq!(
             notices,
             [(
-                format!("{path}: t000 not read: its file a00000002.gdbtable isn't a regular file"),
+                format!(
+                    "{path}: 2 tables not read: t000: its file a00000002.gdbtable isn't a regular file; t002: its file a00000004.gdbtable isn't a regular file"
+                ),
                 Some(rustgis_data::loss::LossCode::DroppedFeature)
             )]
         );
@@ -12908,6 +12935,15 @@ mod geodatabase_tests {
         assert_eq!(err, format!("{path}: its file a00000001.gdbtablx isn't a regular file"));
         let err = s.run("info.fileLayers", &json!({"path": path})).unwrap_err();
         assert_eq!(err, format!("{path}: its file a00000001.gdbtablx isn't a regular file"));
+        // One table is said alone; past five, the notice counts the rest.
+        let one = [("t0".to_string(), "why".to_string())];
+        assert_eq!(super::gdb_refused_notice("g", &one).as_deref(), Some("g: t0 not read: why"));
+        assert_eq!(super::gdb_refused_notice("g", &[]), None);
+        let seven: Vec<_> = (0..7).map(|i| (format!("t{i}"), "why".to_string())).collect();
+        assert_eq!(
+            super::gdb_refused_notice("g", &seven).as_deref(),
+            Some("g: 7 tables not read: t0: why; t1: why; t2: why; t3: why; t4: why; and 2 more")
+        );
     }
 
     /// A raster-only File Geodatabase lists the raster in `info.fileLayers` marked in `"rasters"`
