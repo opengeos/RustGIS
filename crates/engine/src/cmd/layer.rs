@@ -2525,9 +2525,11 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     // A file of the geodatabase that isn't a regular file keeps GDAL from all of it: its open
     // would wait on that file (#4585).
     let kept_from_gdal = read.refused.first().map(|(_, why)| why.clone());
+    // Tables a refusal leaves out, said as a loss when anything else is added (#4585).
+    let mut refused: Vec<String> = Vec::new();
     for (table, why) in read.unread {
         if let Some(refusal) = &kept_from_gdal {
-            failed.push(format!("{path}: {} not read: {why}; GDAL isn't tried: {refusal}", rustgis_data::loss::shown(&table)));
+            refused.push(format!("{path}: {} not read: {why}; GDAL isn't tried: {refusal}", rustgis_data::loss::shown(&table)));
             continue;
         }
         let mut q = p.clone();
@@ -2548,7 +2550,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     }
     // A table whose file isn't a regular file isn't offered to GDAL: its open would wait on it too.
     for (table, why) in read.refused {
-        failed.push(format!("{path}: {} not read: {why}", rustgis_data::loss::shown(&table)));
+        refused.push(format!("{path}: {} not read: {why}", rustgis_data::loss::shown(&table)));
     }
     let physical = scaled(p);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
@@ -2607,6 +2609,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         }
     }
     if results.is_empty() {
+        failed.extend(refused);
         failed.extend(raster_failed.into_iter().map(|(_, e)| e));
         failed.extend(rasters);
         failed.extend(read.notes.into_iter().map(|n| n.text));
@@ -2621,6 +2624,9 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     }
     for e in failed {
         s.notify(e, true);
+    }
+    for text in refused {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
     }
     if let Some(text) = rasters {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, text.into());
@@ -12764,8 +12770,15 @@ mod geodatabase_tests {
         let mark = s.notice_mark();
         s.run("layer.addData", &json!({"path": path})).unwrap();
         assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["t001"]);
-        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(notices, [format!("{path}: t000 not read: its file a00000002.gdbtable isn't a regular file")]);
+        // A loss, coded, so `--strict` and scripts see the table left out.
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+        assert_eq!(
+            notices,
+            [(
+                format!("{path}: t000 not read: its file a00000002.gdbtable isn't a regular file"),
+                Some(rustgis_data::loss::LossCode::DroppedFeature)
+            )]
+        );
         // Asked for by name, it fails with the same words: the folder isn't handed to GDAL either.
         let err = s.run("layer.addData", &json!({"path": path, "layer": "t000"})).unwrap_err();
         assert_eq!(err, format!("{path}: t000 not read: its file a00000002.gdbtable isn't a regular file"));

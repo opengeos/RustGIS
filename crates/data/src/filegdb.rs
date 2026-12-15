@@ -402,7 +402,10 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         Some((row, _, _, _)) => {
             let file = format!("a{row:08x}");
             match open(&format!("{file}.gdbtable")).and_then(|t| Ok((t, open(&format!("{file}.gdbtablx"))?))) {
-                Ok((Some(t), Some(x))) => items(&t, &x),
+                Ok((Some(t), Some(x))) => items(&t, &x).unwrap_or_else(|why| {
+                    items_unread = Some(why);
+                    Vec::new()
+                }),
                 Ok((t, x)) => {
                     items_unread = Some(missing_files(&file, t.is_none(), x.is_none()));
                     Vec::new()
@@ -545,16 +548,21 @@ fn root_name(def: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-/// Each item `GDB_Items` defines.
-fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
-    let (Ok(table), Ok(rows)) = (Table::parse(t), row_offsets(x)) else { return Vec::new() };
-    let (Some(name_at), Some(def_at)) = (table.field("Name"), table.field("Definition")) else { return Vec::new() };
+/// Each item `GDB_Items` defines; why there are none when its files don't parse or it lacks the
+/// fields that hold them (#4585). One with no rows defines none, without a why.
+fn items(t: &[u8], x: &[u8]) -> std::result::Result<Vec<Item>, String> {
+    let table = Table::parse(t).map_err(|e| format!("its table doesn't parse: {e}"))?;
+    let rows = row_offsets(x).map_err(|e| format!("its row index doesn't parse: {e}"))?;
+    let (Some(name_at), Some(def_at)) = (table.field("Name"), table.field("Definition")) else {
+        return Err("it has no Name and Definition fields".into());
+    };
     let text = |xml: &str, tag: &str| -> Option<String> {
         let open = format!("<{tag}>");
         let start = xml.find(&open)? + open.len();
         Some(xml.get(start..)?.split('<').next()?.trim().to_string())
     };
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .filter_map(|(_, offset)| {
             let values = table.row(t, offset)?;
             let Some(Value::Text(name)) = values.get(name_at).map(|v| v.value.clone()) else { return None };
@@ -566,7 +574,7 @@ fn items(t: &[u8], x: &[u8]) -> Vec<Item> {
                 .then(|| ["AreaFieldName", "LengthFieldName"].iter().filter_map(|tag| text(def, tag)).filter(|n| !n.is_empty()).collect());
             Some(Item { name, wkid: code("LatestWKID").or_else(|| code("WKID")), measures })
         })
-        .collect()
+        .collect::<Vec<_>>())
 }
 
 /// The coordinate system Esri data names: by its EPSG or Esri `code` (a WKID), else from its `wkt`,

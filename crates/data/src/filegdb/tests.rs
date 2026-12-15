@@ -1939,7 +1939,7 @@ fn a_table_file_that_is_a_named_pipe_is_refused_without_waiting() {
 #[test]
 fn item_definitions_that_cant_be_read_are_said() {
     // t000 (row 2) readable, t001 (row 3) without its files, GDB_Items (row 4) refused.
-    let files: Vec<_> = many_tables_then(2, vec![("GDB_Items", table(0, &[F::Oid, F::Text("Name")], &[]))])
+    let files: Vec<_> = many_tables_then(2, vec![("GDB_Items", table(0, &[F::Oid, F::Text("Name"), F::Text("Definition")], &[]))])
         .into_iter()
         .filter(|(n, _)| !n.starts_with("a00000003."))
         .collect();
@@ -1974,6 +1974,30 @@ fn item_definitions_that_cant_be_read_are_said() {
     let plain = read_many(&files, None);
     assert!(plain.notes.is_empty() && plain.refused.is_empty());
     assert_eq!(plain.unread.len(), 1);
+    // Definitions that don't parse, or lack the fields that hold them, are said the same.
+    let with_items = |(t, x): (Vec<u8>, Vec<u8>)| -> Vec<String> {
+        let swapped: Vec<_> = files
+            .iter()
+            .map(|(n, b)| match n.as_str() {
+                "a00000004.gdbtable" => (n.clone(), t.clone()),
+                "a00000004.gdbtablx" => (n.clone(), x.clone()),
+                _ => (n.clone(), b.clone()),
+            })
+            .collect();
+        read_many(&swapped, None).notes.into_iter().map(|n| n.text).collect()
+    };
+    let (_, index) = table(0, &[F::Oid], &[]);
+    let junk = with_items((b"junk".to_vec(), index));
+    assert!(
+        junk.len() == 1 && junk[0].starts_with("many: its item definitions (GDB_Items) couldn't be read: its table doesn't parse: "),
+        "{junk:?}"
+    );
+    assert_eq!(
+        with_items(table(0, &[F::Oid, F::Text("Name")], &[])),
+        [
+            "many: its item definitions (GDB_Items) couldn't be read: it has no Name and Definition fields; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
+        ]
+    );
     // A refused catalog index is an error its callers keep from GDAL; another error isn't one.
     let err = read("many", &refusing("a00000001.gdbtablx"), None).unwrap_err();
     assert_eq!(err.to_string(), "its file a00000001.gdbtablx isn't a regular file");
