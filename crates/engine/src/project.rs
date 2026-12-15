@@ -1847,8 +1847,6 @@ impl Project {
             }
         }
         let mut added_fields: Vec<String> = Vec::new();
-        // Layers whose saved callout lines start at fields they don't have (#4558): said once.
-        let mut unread_lines: Vec<String> = Vec::new();
         let mut notices: Vec<(ReadPart, ReadNotice)> = layout_notices(&self.name, when, layouts_dropped, &repairs)
             .into_iter()
             .map(|(code, text)| (ReadPart::Layouts, ReadNotice { text, loss: Some(code) }))
@@ -2094,12 +2092,6 @@ impl Project {
                     }
                 }
                 l.normalize_selection();
-                // A layer with no saved fields takes them from its source later, so says nothing.
-                // Only on opening, so a later repair doesn't say it again for every old layer. (A layer file
-                // added later carries its own fields, so one reaches this only by being written by hand.)
-                if opened && l.labels.enabled && !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
-                    unread_lines.push(l.name.clone());
-                }
                 let fields = l.dataset.fields.len();
                 // Rows are kept a value per column, the shorter padded with Null: a row loses what
                 // it holds past the fields, not the padding.
@@ -2116,21 +2108,6 @@ impl Project {
             added_fields.truncate(5);
             let more = if more > 0 { format!("; and {more} more layer(s)") } else { String::new() };
             notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
-        }
-        if !unread_lines.is_empty() {
-            let more = unread_lines.len().saturating_sub(5);
-            unread_lines.truncate(5);
-            let more = if more > 0 { format!(" and {more} more layer(s)") } else { String::new() };
-            notices.push((
-                ReadPart::Labels,
-                ReadNotice::loss(
-                    LossCode::DroppedCalloutLine,
-                    NoticeText::format(
-                        "callout lines of label classes in {layers} start at fields the layer doesn't give as numbers, so their labels are drawn without a line until the fields return",
-                        [("layers", format!("{}{more}", unread_lines.join(", ")).into())],
-                    ),
-                ),
-            ));
         }
         notices.extend(done.notices(&self.name, when).into_iter().map(|(part, notice)| (part, notice.into())));
         notices

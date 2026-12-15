@@ -337,15 +337,22 @@ fn pasted_symbology_with_labels_off_does_not_carry_a_line_setting_to_a_layer_wit
     assert!(dropped_line_notice(&s, mark));
 }
 
-/// A saved setting the layer can't read is said as a project opens, not again by a later repair
-/// (a layer file added, maps imported).
+/// A layer file whose callout line setting its layer can't read says so as it is added, once:
+/// another layer file added later, and the layers already in the project, say nothing (#4558).
 #[test]
-fn an_unread_line_setting_is_said_on_opening_and_not_by_a_later_repair() {
-    let mut v: serde_json::Value = serde_json::to_value(&world().project).unwrap();
-    v["maps"][0]["layers"][0]["labels"]["callout_from"] = json!(["no_x", "no_y"]);
-    v["maps"][0]["layers"][0]["labels"]["enabled"] = json!(true);
-    let mut p = Project::from_json(&v.to_string()).unwrap();
-    let said = |notes: Vec<String>| notes.iter().filter(|t| t.contains("drawn without a line")).count();
-    assert_eq!(said(p.normalize_opened(false).into_iter().map(|(_, n)| n.english()).collect()), 1);
-    assert_eq!(said(p.normalize()), 0, "a later repair says nothing again");
+fn a_layer_file_with_an_unread_line_setting_says_so_once_and_a_later_one_does_not() {
+    let mut s = world();
+    let coded = |s: &Session, mark: u64| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).count()
+    };
+    let mut layer = s.map().layers[0].clone();
+    layer.labels.enabled = true;
+    layer.labels.default.callout_from = Some(["no_x".into(), "no_y".into()]);
+    let mark = s.notice_mark();
+    s.run("layer.addLayerFile", &json!({"text": serde_json::to_string(&layer).unwrap()})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "said as it is added");
+    layer.labels.default.callout_from = None;
+    let mark = s.notice_mark();
+    s.run("layer.addLayerFile", &json!({"text": serde_json::to_string(&layer).unwrap()})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "a later, clean one says nothing about the first");
 }

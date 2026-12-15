@@ -791,6 +791,7 @@ pub(crate) fn effect_notices<'a>(
 ) -> Vec<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
     let (mut held, mut raster, mut clusters, mut displaced) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut glow_held, mut glow_raster) = (Vec::new(), Vec::new());
+    let mut unread_lines = Vec::new();
     for l in layers {
         match l.shadow {
             Some(_) if l.is_raster() => raster.push(&l.name),
@@ -808,6 +809,13 @@ pub(crate) fn effect_notices<'a>(
         }
         if l.displacement().is_some_and(|d| d.check().is_err()) {
             displaced.push(&l.name);
+        }
+        // Callout lines that start at fields the layer doesn't give as numbers (a project written
+        // by hand, or fields a source lost): kept, and drawn without a line until they return. A
+        // layer with no saved fields takes them from its source later, and labels that are off
+        // draw nothing, so neither says anything (#4558).
+        if l.labels.enabled && !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
+            unread_lines.push(&l.name);
         }
     }
     use crate::notice_text::NoticeText;
@@ -852,6 +860,13 @@ pub(crate) fn effect_notices<'a>(
             "{n} layer(s) ({names}): the displacement's distance, ring width, gap or center size is out of range, so it is drawn with them held to their ranges (the next change to the displacement keeps that)",
             &displaced,
         ));
+    }
+    if !unread_lines.is_empty() {
+        let text = NoticeText::format(
+            "{n} layer(s) ({names}): callout lines of label classes start at fields the layer doesn't give as numbers, so their labels are drawn without a line until the fields return",
+            [("n", unread_lines.len().to_string().into()), ("names", names_text(&unread_lines))],
+        );
+        notices.push((rustgis_data::loss::LossCode::DroppedCalloutLine, text));
     }
     notices
 }
