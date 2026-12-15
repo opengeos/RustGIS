@@ -398,7 +398,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   with round corners, or narrows it when it is negative, so the margin is the same at any scale;
   where the frame's box cuts the polygons, the cut stays at the box. With a buffer, polygons that
   overlap are joined first, so the border runs round them as one; detail finer than 0.1 mm on the
-  page is left out, and gaps and holes up to 0.3 mm wide are closed, so the hairline gaps thinning
+  page is left out, and gaps and holes up to 0.3 mm wide (twice the buffer, for an outward
+  one under 0.15 mm) are closed, so the hairline gaps thinning
   leaves between neighbours don't open when they are narrowed (wider ones, which polygons reaching
   far past the frame can leave, do). Outside it
   the page and the elements under the frame show through, and the frame's border runs along it.
@@ -408,8 +409,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   (or more than one), whose layer is read in place, whose filter doesn't read or picks no
   polygon, whose polygons lie wholly outside it or can't all be placed, whose inward buffer leaves
   nothing of them in the frame, whose buffer is too much to work out (a wide one round
-  thousands of corners, of many separate polygons or a detailed outline: use a smaller buffer or a
-  filter), or that is on a globe, is
+  thousands of corners, of many separate polygons or a detailed outline, or any round thousands of
+  polygons that overlap: use a smaller buffer, or a filter that takes fewer), or that is on a globe, is
   drawn as its rectangle, and that is said
   ([`changed.frame-shape`](loss-codes.md#changed.frame-shape)). Removing the layer says which
   layout elements named it, as it does for tables and charts, and renaming it renames it in the

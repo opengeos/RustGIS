@@ -1545,11 +1545,12 @@ fn frame_layer_shape_features(e: &rustgis_map::layout::Element) -> bool {
 /// A layout command that shapes a map frame by a layer's polygons with a buffer round them (#3457):
 /// a reader that takes the shape but not its `buffer` ignores it, in the command and in a frame
 /// saved with it, drawing the polygons' own outline. None, or one the command refuses, leaves
-/// nothing to ignore.
+/// nothing to ignore. A layout is read through for its shape's `"Layer"`, as a shape's values can be
+/// given in order, without the key `buffer`.
 fn command_buffers_frame_shapes(id: &str, params: &Value) -> bool {
     match id {
         "layout.addFrame" | "layout.update" => crate::cmd::layout::frame_shape(params).is_ok_and(|shape| buffered_shape(&shape)),
-        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"buffer\""], frame_shape_buffer_features),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Layer\""], frame_shape_buffer_features),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_buffers_frame_shapes)),
         _ => false,
     }
@@ -5651,26 +5652,37 @@ mod tests {
         }
     }
 
-    /// A saved step that opens a project from its text requires `layout-frame-shape-buffer` when
-    /// that project has a frame's polygons buffered, header or not, in a script too; and only
-    /// `layout-frame-layer-shape` when they aren't.
+    /// A saved step that opens a project or imports a layout from its text requires
+    /// `layout-frame-shape-buffer` when a frame's polygons are buffered there, header or not, in a
+    /// script too, its key spelled with escapes or left out (a shape's values in order are read as
+    /// well); and only `layout-frame-layer-shape` when they aren't.
     #[test]
-    fn an_opened_project_that_buffers_a_frames_shape_requires_it() {
-        let text = include_str!("../../../schema/fixtures/layout_frame_shape_buffer.rgis");
-        let mut project: Value = serde_json::from_str(text).unwrap();
+    fn a_step_whose_text_buffers_a_frames_shape_requires_it() {
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/layout_frame_shape_buffer.rgis")).unwrap();
         project.as_object_mut().unwrap().remove("requires");
-        let on = project.to_string();
-        let off = on.replace("\"buffer\":2.5", "\"buffer\":0");
-        assert_ne!(on, off);
         let needs = |id: &str, params: Value| {
             let found = model_capabilities(&[ModelStep { tool: id.into(), params }], None);
             assert!(found.contains(&"layout-frame-layer-shape"), "{found:?}");
             found.contains(&"layout-frame-shape-buffer")
         };
-        for (text, wanted) in [(&on, true), (&off, false), (&on.replace("\"buffer\"", "\"b\\u0075ffer\""), true)] {
-            assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
-            let line = format!("project.openText {}", json!({"text": text}));
-            assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        for (shape, wanted) in [
+            (json!({"layer": "Massif", "buffer": 2.5}), true),
+            (json!({"layer": "Massif", "buffer": 0}), false),
+            (json!({"layer": "Massif"}), false),
+            (json!(["Massif", null, 2.5]), true),
+            (json!(["Massif", null, 0]), false),
+        ] {
+            project["layouts"][0]["elements"][0]["kind"]["MapFrame"]["shape"] = json!({"Layer": shape});
+            let (opened, layout) = (project.to_string(), project["layouts"][0].to_string());
+            for hide in [false, true] {
+                let spelled = |text: &str| if hide { text.replace("\"buffer\"", "\"b\\u0075ffer\"") } else { text.to_string() };
+                let (opened, layout) = (spelled(&opened), spelled(&layout));
+                assert_eq!(needs("project.openText", json!({"text": opened})), wanted, "{opened}");
+                assert_eq!(needs("layout.import", json!({"text": layout})), wanted, "{layout}");
+                assert_eq!(needs("report.existingTemplate", json!({"text": layout})), wanted, "{layout}");
+                let line = format!("project.openText {}", json!({"text": opened}));
+                assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {opened}");
+            }
         }
     }
 

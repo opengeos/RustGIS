@@ -548,9 +548,9 @@ pub fn offset_rings(rings: &[Vec<(f64, f64)>], by: f64, tolerance: f64) -> Vec<V
 }
 
 /// `rings` (closed, their first corner not repeated) without the corners that stray less than
-/// `tolerance` from the line the others draw (Douglas-Peucker). A ring that would keep fewer than
-/// three corners is left as it is. A thinned ring can cross itself:
-/// [`offset_rings`] fills it first.
+/// `tolerance` from the line the others draw: Douglas-Peucker on each run of 256 corners on its own,
+/// so a longer ring keeps every 256th corner, needed or not. A ring that would keep fewer than three
+/// corners is left as it is. A thinned ring can cross itself: [`offset_rings`] fills it first.
 pub fn thinned_rings(rings: Vec<Vec<(f64, f64)>>, tolerance: f64) -> Vec<Vec<(f64, f64)>> {
     use geo::Simplify;
     /// Corners thinned at once, so the work, which can grow with their square, and how deep the

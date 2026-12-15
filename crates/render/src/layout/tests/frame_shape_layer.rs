@@ -171,9 +171,10 @@ fn an_inward_buffer_opens_no_strip_between_neighbours() {
     assert!(red_at(&pm, (50.0, 31.0)) && red_at(&pm, (21.0, 50.0)), "and the outside is 2 mm in");
 }
 
-/// Rectangles in a 100 × 100 mm frame's unit square, each from its left, top, right and bottom in mm.
+/// Rectangles in a 100 × 100 mm frame's unit square, each from its left, top, right and bottom in mm,
+/// anticlockwise on the page as polygons are placed.
 fn boxes(boxes: &[(f64, f64, f64, f64)]) -> Vec<Vec<(f64, f64)>> {
-    boxes.iter().map(|&(l, t, r, b)| [(l, t), (r, t), (r, b), (l, b)].map(|(x, y)| (x / 100.0, y / 100.0)).to_vec()).collect()
+    boxes.iter().map(|&(l, t, r, b)| [(l, t), (l, b), (r, b), (r, t)].map(|(x, y)| (x / 100.0, y / 100.0)).to_vec()).collect()
 }
 
 /// The area of `rings` on that frame, in mm².
@@ -250,6 +251,28 @@ fn a_buffer_too_much_to_work_out_is_refused() {
     assert!(on_page(&buffered(few, 100.0, HUNDRED).unwrap()) > 9_990.0, "a few hundred polygons take the widest");
 }
 
+/// Polygons that lie over one another, as service areas do, are refused before the pass that joins
+/// them when too many of their sides meet, though what they join into has few corners.
+#[test]
+fn too_many_overlapping_polygons_are_refused_before_they_are_joined() {
+    use super::super::frame::buffered;
+    let over = |n: u32| {
+        let ring = |i: u32| {
+            let (x, y) = (40.0 + f64::from(i % 50) * 0.37, 40.0 + f64::from(i / 50) * 0.41);
+            (0..8u32)
+                .map(|k| f64::from(k) / 8.0 * std::f64::consts::TAU)
+                .map(move |a| ((x + 15.0 * a.cos()) / 100.0, (y + 15.0 * a.sin()) / 100.0))
+        };
+        (0..n).map(|i| ring(i).collect()).collect::<Vec<Vec<_>>>()
+    };
+    assert_eq!(buffered(&over(200), 2.0, HUNDRED).map(|r| r.len()), Ok(1));
+    assert_eq!(buffered(&over(2000), 2.0, HUNDRED), Err(16_000));
+    // However many, polygons apart from one another are joined.
+    let apart: Vec<_> =
+        (0..2000u32).map(|i| (f64::from(i % 50) * 2.0, f64::from(i / 50) * 2.0)).map(|(x, y)| (x, y, x + 1.0, y + 1.0)).collect();
+    assert!(buffered(&boxes(&apart), 0.2, HUNDRED).is_ok());
+}
+
 /// On a map zoomed far out, ten thousand polygons within half a millimetre of the page are taken as
 /// the few squares they cover, so growing them doesn't cross each with every other; a larger polygon
 /// beside them stays as it is.
@@ -269,6 +292,19 @@ fn polygons_too_small_to_see_are_grown_as_one() {
     // Half a millimetre across, grown by 3 mm: a circle some 6.5 mm wide.
     let grown = buffered(&crowd, 3.0, HUNDRED).unwrap();
     assert!(grown.len() == 1 && (on_page(&grown) - 34.5).abs() < 3.0, "{}", on_page(&grown));
+}
+
+/// A polygon smaller than the detail kept is grown though it has a hole, which is closed, rather
+/// than lost to it: both lie in one place of the grid, the hole the other way round.
+#[test]
+fn a_speck_with_a_hole_is_grown_as_one() {
+    // 0.06 mm across on the page with a hole of 0.03 mm, a little off the frame's centre.
+    let speck = || vec![square((0.002, 0.002), 0.0015), square((0.002, 0.002), 0.0007)];
+    crate::approximations::take();
+    let pm = page(area_map(vec![speck()]), Coord::new(0.0, 0.0), buffered(3.0), NO_BORDER);
+    assert!(crate::approximations::take().is_empty(), "shaped, nothing is said");
+    assert!(!red_at(&pm, (50.0, 50.0)) && !red_at(&pm, (52.0, 50.0)), "3 mm round it is the map");
+    assert!(red_at(&pm, (54.0, 50.0)) && red_at(&pm, (15.0, 15.0)), "and the rest the page");
 }
 
 /// A drawing no longer wanted gives the polygons back as they were, without the second pass.
