@@ -920,8 +920,9 @@ out of bounds or of the wrong type (`null` too) is an error, never clamped. They
   the octets up to it (one that starts past it is the server's error, usually 416). A server that answers the whole file instead is refused ("the server doesn't answer
   byte-range requests"), unless the whole file fits a range from the start or the tail asked for.
   A partial answer (206) that holds more octets than were asked for is refused too, and so is one whose
-  `Content-Range` names other octets or, unless it names the whole file, more than it holds (on the
-  desktop, and in the web app where the server's CORS rules expose that header).
+  `Content-Range` names other octets, or more than it holds (on the desktop, and in the web app where the
+  server's CORS rules expose that header). One that is the whole file isn't held to its length: stored
+  gzipped, the file decodes to another, so it can answer more octets than were asked for.
   Each range is kept on its own. In the web app the server must allow the `Range` header (CORS).
 - `"encoding": "base64"` answers `{"url", "bytes"}`: the octets in standard padded base64,
   instead of `text`. Use it for a binary file, or for a range that may cut a UTF-8 character in

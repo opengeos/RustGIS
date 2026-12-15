@@ -106,8 +106,10 @@ pub(crate) async fn read(
     // its wire length, which can pass the range while the file fits.
     let range_cap = range.filter(|_| whole).and_then(|(a, b)| range_len(a, b)).map(|n| n.saturating_add(1)).filter(|&n| n <= max);
     // A part answered as one (206) holds no more than was asked for: a longer body isn't that
-    // part, whatever its `Content-Range` says (#4590).
-    let part_cap = part_len(range, tail).filter(|&n| resp.status() == 206 && n <= max);
+    // part, whatever its `Content-Range` says (#4590), unless it is the whole file, stored gzipped.
+    let header = |name| resp.headers().get(name).ok().flatten();
+    let sent = header("content-length").and_then(|v| v.trim().parse().ok());
+    let part_cap = part_len(range, tail, header("content-range").as_deref(), sent).filter(|&n| resp.status() == 206 && n <= max);
     let read_max = range_cap.or(part_cap).unwrap_or(max);
     let no_ranges = whole_tail.is_some() || range_cap.is_some();
     // Fonts are at most about 10 MB and plugins 64 MB; refuse anything larger than allowed, by

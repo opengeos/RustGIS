@@ -1735,10 +1735,15 @@ pub fn other_octets((a, b): (u64, u64), content_range: Option<&str>) -> Option<S
 /// Why a `206 Partial Content` for the file's last `n` octets isn't them (#4590): its
 /// `Content-Range` ends before the file does, holds more than `n`, is inverted, or holds fewer
 /// without starting at the file's first octet (a shorter answer is read as the whole file, see
-/// [`TAIL`]). Where it doesn't give the file's length (`/*`), it isn't known to end before it;
-/// no header, or one that can't be read, says nothing against it.
+/// [`TAIL`]). Where it doesn't give the file's length (`/*`), it isn't known to end before it, nor
+/// fewer from the first octet to be the whole file: refused as a server without ranges, so a
+/// reader that can downloads the file whole ([`NO_RANGES`]). No header, or one that can't be
+/// read, says nothing against it.
 pub fn other_tail(n: u64, content_range: Option<&str>) -> Option<String> {
     let (from, to, total) = content_range.and_then(content_range_span)?;
+    if from == 0 && total.is_none() && range_len(from, to).is_some_and(|len| len < n) {
+        return Some(NO_RANGES.to_string());
+    }
     let fits = range_len(from, to).is_some_and(|len| len == n || (from == 0 && len < n));
     let last = total.is_none_or(|total| to.checked_add(1) == Some(total));
     (!fits || !last).then(|| format!("the server answered octets {from}-{to}, not the last {n} asked for"))
@@ -1754,10 +1759,19 @@ pub fn other_part(range: Option<(u64, u64)>, tail: Option<u64>, content_range: O
     }
 }
 
-/// The most octets a `206 Partial Content` may hold: those of the part asked for. None when no
-/// part was.
-pub fn part_len(range: Option<(u64, u64)>, tail: Option<u64>) -> Option<u64> {
-    range.map_or(tail, |(a, b)| range_len(a, b))
+/// The most octets a `206 Partial Content` may hold, decoded: those of the part asked for. None
+/// when no part was, or when it is the whole file and may be stored gzipped: its range is then
+/// counted in the octets it takes (RFC 9110), and what it decodes to may be more. A page can't
+/// always read `Content-Range`; there, only a body decoded to more than its `Content-Length` passes it.
+pub fn part_len(range: Option<(u64, u64)>, tail: Option<u64>, content_range: Option<&str>, content_length: Option<u64>) -> Option<u64> {
+    let len = range.map_or(tail, |(a, b)| range_len(a, b))?;
+    let whole = match content_range.and_then(content_range_span) {
+        Some((from, to, total)) => {
+            from == 0 && total.is_some_and(|total| to.checked_add(1) == Some(total)) && content_length.is_none_or(|sent| sent <= len)
+        }
+        None => range.is_none_or(|(a, _)| a == 0) && content_length.is_some_and(|sent| sent <= len),
+    };
+    (!whole).then_some(len)
 }
 
 /// Why a `206 Partial Content` whose body is longer than [`part_len`] is refused, whatever its
@@ -4642,11 +4656,11 @@ mod native {
             // (#3936): a longer file is a server without ranges, however large. Only the decoded
             // bytes follow the range: a gzipped answer can take more wire bytes than it decodes to.
             // A part answered as one (206) is read one byte past it too: a longer body isn't the part
-            // asked for (#4590), nor is a gzipped one that decodes to more, as a part is counted in
-            // the file's own bytes.
-            let part = super::part_len(range, tail);
-            let cap = part.map_or(max as u64, |len| len.min(max as u64));
+            // asked for (#4590), unless it is the whole file, stored gzipped. (ureq leaves out the
+            // `Content-Length` of an answer it decodes.)
             let total = body_length(&resp);
+            let part = super::part_len(range, tail, content_range.as_deref().filter(|_| partial), total);
+            let cap = part.map_or(max as u64, |len| len.min(max as u64));
             Wanted::new(resp.body_mut().with_config().limit(max as u64 + 2).reader(), total)
                 .take(cap.saturating_add(1))
                 .read_to_end(&mut buf)
@@ -7498,7 +7512,8 @@ Connection: close
 
     /// The same for the last octets (#4590): a span that doesn't end at the file's, holds more
     /// than asked for, is inverted, or holds fewer without being the whole file is named; with the
-    /// file's length unknown, where the span ends isn't. Either part goes to its own check.
+    /// file's length unknown, where the span ends isn't, and fewer octets aren't taken for the
+    /// whole file. Either part goes to its own check.
     #[test]
     fn a_partial_answer_for_other_last_octets_is_named() {
         for (other, span) in [
@@ -7517,14 +7532,25 @@ Connection: close
             assert_eq!(super::other_tail(4, Some(other)), Some(said.clone()), "{other}");
             assert_eq!(super::other_part(None, Some(4), Some(other)), Some(said), "{other}");
         }
-        for same in ["bytes 6-9/10", "bytes 0-3/4", "bytes 0-2/3", "bytes 6-9/*", "bytes 0-1/*", "bytes */10", "items 0-3/10", ""] {
+        for same in ["bytes 6-9/10", "bytes 0-3/4", "bytes 0-2/3", "bytes 6-9/*", "bytes 0-3/*", "bytes */10", "items 0-3/10", ""] {
             assert_eq!(super::other_tail(4, Some(same)), None, "{same}");
         }
         assert_eq!(super::other_tail(4, None), None);
+        // Fewer from the first octet, not said to be the whole file: never taken for it.
+        assert_eq!(super::other_tail(4, Some("bytes 0-1/*")).as_deref(), Some(super::NO_RANGES));
         assert_eq!(super::other_part(Some((6, 9)), None, Some("bytes 6-9/10")), None);
         assert_eq!(super::other_part(None, None, Some("bytes 0-3/10")), None);
-        assert_eq!(super::part_len(Some((6, 9)), None), Some(4));
-        assert_eq!((super::part_len(None, Some(7)), super::part_len(None, None)), (Some(7), None));
+        assert_eq!(super::part_len(None, None, None, None), None);
+        for (range, tail) in [(Some((0, 3)), None), (None, Some(4))] {
+            let len = |content_range, content_length| super::part_len(range, tail, content_range, content_length);
+            for header in [Some("bytes 0-1/10"), Some("bytes 0-3/*"), Some("bytes 6-9/10"), None] {
+                assert_eq!(len(header, None), Some(4), "{header:?}");
+            }
+            // The whole file, or what may be it, decoded: not where it sends more than was asked for.
+            assert_eq!((len(Some("bytes 0-1/2"), None), len(Some("bytes 0-1/2"), Some(2)), len(None, Some(2))), (None, None, None));
+            assert_eq!((len(Some("bytes 0-1/2"), Some(5)), len(None, Some(5))), (Some(4), Some(4)));
+        }
+        assert_eq!(super::part_len(Some((6, 9)), None, None, Some(2)), Some(4));
         // What it holds against what it names, the whole file aside.
         let said = Some("the server answered 2 octets, not all of the 6-9 it says it did".to_string());
         for cut in ["bytes 6-9/10", "bytes 6-9/*"] {
@@ -7615,6 +7641,8 @@ Connection: close
             ("", format!("{RANGE}2-5"), "more octets than the 2-5 asked for"),
             ("Content-Range: bytes 6-9/10\r\n", format!("{TAIL}4"), "more octets than the last 4 asked for"),
             ("", format!("{TAIL}4"), "more octets than the last 4 asked for"),
+            ("Content-Range: bytes 0-3/4\r\n", format!("{TAIL}4"), "more octets than the last 4 asked for"),
+            ("Content-Range: bytes 0-3/4\r\n", format!("{RANGE}0-3"), "more octets than the 0-3 asked for"),
         ] {
             let base = serve(vec![answer(range, "2345X"), answer(range, "2345")]);
             let f = native::get_detailed(&agent, &format!("{base}/f.bin{marked}")).unwrap_err();
@@ -7628,14 +7656,20 @@ Connection: close
         assert_eq!(e, format!("{base}/f.bin: the server answered more octets than the 2-5 asked for"));
         let e = native::get(&agent, &format!("{}{RANGE}2-5", download_address(&format!("{base}/f.bin"), 3)), &[]).unwrap_err();
         assert_eq!(e, "larger than 3 bytes");
-        // So does a gzipped answer by what it decodes to: 200 octets here, from 24 on the wire.
+        // A file stored gzipped and answered whole, its range counted in the 24 octets it takes, is
+        // read whatever it decodes to: 200 here. Its first 20 octets alone aren't.
         let gzip: [u8; 24] = [31, 139, 8, 0, 0, 0, 0, 0, 2, 10, 171, 168, 24, 30, 0, 0, 166, 107, 203, 126, 200, 0, 0, 0];
         let mut response = b"HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-23/24\r\nContent-Length: 24\r\nConnection: close\r\n\r\n".to_vec();
         response.extend_from_slice(&gzip);
-        let base = serve_bytes(vec![response.clone(), response]);
-        assert_eq!(native::get(&agent, &format!("{base}/f.bin{RANGE}0-199"), &[]).unwrap(), [b'x'; 200]);
-        let e = native::get(&agent, &format!("{base}/f.bin{RANGE}0-99"), &[]).unwrap_err();
-        assert_eq!(e, format!("{base}/f.bin: the server answered more octets than the 0-99 asked for"));
+        let base = serve_bytes(vec![response; 4]);
+        for part in [format!("{RANGE}0-199"), format!("{TAIL}200"), format!("{RANGE}0-99"), format!("{TAIL}100")] {
+            assert_eq!(native::get(&agent, &format!("{base}/f.bin{part}"), &[]).unwrap(), [b'x'; 200], "{part}");
+        }
+        let mut cut = b"HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-19/24\r\nContent-Length: 20\r\nConnection: close\r\n\r\n".to_vec();
+        cut.extend_from_slice(&gzip[..20]);
+        let base = serve_bytes(vec![cut]);
+        let e = native::get(&agent, &format!("{base}/f.bin{RANGE}0-19"), &[]).unwrap_err();
+        assert_eq!(e, format!("{base}/f.bin: the server answered more octets than the 0-19 asked for"));
         // An answer said to be far longer is refused once one byte past the octets asked for is in:
         // the server sends no more than that, and waits for the connection to close.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7643,9 +7677,14 @@ Connection: close
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
-            let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 64 << 20);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-65535/99999999\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                64 << 20
+            );
             stream.write_all(head.as_bytes()).unwrap();
             stream.write_all(&[0u8; 65537]).unwrap();
+            // Only so a client that never closes fails the test rather than hang it.
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let _ = stream.read(&mut [0u8; 1]);
         });
         let e = native::get(&agent, &format!("{DOWNLOAD}http://{addr}/a.tif{RANGE}0-65535"), &[]).unwrap_err();

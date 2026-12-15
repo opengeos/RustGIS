@@ -7,7 +7,7 @@ mod body;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 export async function response(kind) {
-    if (kind === 'gzip') return fetch('/gzip');
+    if (kind.startsWith('gzip')) return fetch('/' + kind);
     globalThis.rangeReads = 0;
     globalThis.rangeCancelled = false;
     if (kind === 'empty') return new Response(null);
@@ -64,6 +64,13 @@ async fn run() -> Result<usize, String> {
     // asked for (#4590); equal-budget prefixes preserve #4007's budget-error behavior.
     let cases = [
         ("gzip", 1024, Some((0, 3)), None, Ok(4)),
+        // A file stored gzipped and answered whole (206), by a `Content-Range` counting the octets it
+        // takes, or with none a page can read; the first ones of a longer file aren't.
+        ("gzip-whole", 1024, Some((0, 99)), None, Ok(200)),
+        ("gzip-whole", 1024, None, Some(100), Ok(200)),
+        ("gzip-hidden", 1024, Some((0, 99)), None, Ok(200)),
+        ("gzip-hidden", 1024, None, Some(100), Ok(200)),
+        ("gzip-part", 1024, Some((0, 99)), None, Err(LongerPart)),
         ("empty", 1024, Some((0, 3)), None, Ok(0)),
         ("fits", 1024, Some((0, 3)), None, Ok(4)),
         ("partial", 1024, Some((1, 4)), None, Ok(4)),
