@@ -9563,10 +9563,10 @@ mod clip_read_tests {
         let mut s = session(mask, handle);
         let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "lidarGrid");
         let p = json!({"input":"Roads"});
-        let (full, _) = streamed_inputs(s.map(), spec, &p, false).unwrap();
+        let (full, _) = streamed_inputs(s.map(), spec, &p, false, None).unwrap();
         assert_eq!(full["roads"].features.len(), 4);
         s.map_mut().layers.iter_mut().find(|l| l.name == "Roads").unwrap().selection = vec![0];
-        let Err(e) = streamed_inputs(s.map(), spec, &p, false) else { panic!("used display selection") };
+        let Err(e) = streamed_inputs(s.map(), spec, &p, false, None) else { panic!("used display selection") };
         assert!(e.contains("Clear the selection"));
     }
 
