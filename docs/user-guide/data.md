@@ -112,6 +112,8 @@ over `p20`, `v107` over `v10`: ArcGIS keeps a copy of the data for each version 
 and says which folder it took. When Add Data asks which layers to add, it lists each dataset by its
 path inside the package (`p30/chile.gdb`), and a layer of one holding several by that path and its
 own name (`p30/chile.gdb/roads`); `"layer"` takes those names, and `info.fileLayers` lists them.
+`"name"` names the layer when one dataset is added; when several are, they keep their own names and
+a notice says so.
 What isn't data is left out and said once, with its
 [loss code](loss-codes.md): the package's project, maps and layers (`.aprx`, `.mapx`, `.lyrx`,
 `dropped.package-document`), which RustGIS doesn't read yet, so the layers are added with

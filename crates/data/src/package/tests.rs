@@ -1046,6 +1046,7 @@ fn what_only_an_older_version_holds_is_counted_by_kind_and_a_copy_once() {
 
 #[test]
 fn an_older_version_s_file_is_judged_among_all_its_folder_holds() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
     // Each file only p20 holds belongs to one p30 has a copy of: a Shapefile's table, a GeoJSON's
     // metadata. Neither is a dataset, nor a file no reader opens.
     let dir =
@@ -1054,12 +1055,14 @@ fn an_older_version_s_file_is_judged_among_all_its_folder_holds() {
     assert_eq!(found.items, [PathBuf::from("p30/roads.shp"), PathBuf::from("p30/towns.geojson")]);
     assert!(found.left_out.is_empty(), "{:?}", found.left_out);
 
-    // A picture only p20 holds is a dataset by the world file beside it there, though p30 has a
-    // copy of that world file.
-    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson", "p20/scan.png"]);
+    // A picture only p20 holds is a dataset by the world file and system beside it there, though
+    // p30 has copies of both.
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson"]);
     for version in ["p20", "p30"] {
         fs::write(dir.path().join(version).join("scan.pgw"), "1\n0\n0\n-1\n0\n0\n").unwrap();
+        fs::write(dir.path().join(version).join("scan.prj"), WGS84).unwrap();
     }
+    image::RgbImage::new(4, 4).save(dir.path().join("p20/scan.png")).unwrap();
     let found = contents(dir.path()).unwrap();
     assert_eq!(found.left_out, [(LeftOut::Outside, 1)]);
 }

@@ -126,7 +126,7 @@ fn a_package_s_data_is_added_from_its_newest_version_and_what_isn_t_data_is_said
         std::fs::remove_dir_all(folder.join(gone)).unwrap();
     }
     let error = s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap_err();
-    assert!(error.contains("holds none of its data now; remove that folder to unpack the package again"), "{error}");
+    assert!(error.contains("if its data was removed from there, remove that folder to unpack the package again"), "{error}");
     std::fs::remove_dir_all(&folder).unwrap();
     assert_eq!(s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap()["package"]["reused"], false);
 }
@@ -239,8 +239,8 @@ fn a_style_beside_a_package_is_read_on_the_read_s_thread() {
         // Gone before the read lands: the command has only what the read's thread read.
         std::fs::remove_file(&style).unwrap();
         crate::cmd::reads::read_land(&mut s, read).unwrap();
-        let drawn: Vec<f32> = s.map().layers.iter().map(|l| l.opacity() as f32).collect();
-        assert_eq!(drawn, [opacity as f32; 5], "qgisStyle {given}");
+        let drawn: Vec<f64> = s.map().layers.iter().map(|l| f64::from(l.opacity())).collect();
+        assert!(drawn.len() == 5 && drawn.iter().all(|o| (o - opacity).abs() < 1e-6), "qgisStyle {given}: {drawn:?}");
     }
 }
 
@@ -489,4 +489,100 @@ fn package_code_keeps_valid_uploads_and_other_read_failures_separate() {
     let unrelated = rustgis_data::DataError::Unsupported("operation or CRS".into());
     assert_eq!(unrelated.code(), None);
     assert_eq!(unrelated.to_string(), "unsupported file type: operation or CRS");
+}
+
+#[test]
+fn a_package_without_data_says_so_each_time_it_is_opened() {
+    let dir = dir("package-no-data");
+    let path = dir.0.join("Services.lpkx");
+    std::fs::write(
+        &path,
+        package(&[("esriinfo/item.pkinfo", &PKINFO.replace("Project Package", "Layer Package")), ("p30/services.lyrx", "layer")]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let p = json!({"path": path.display().to_string()});
+    // The second open finds the folder the first unpacked, which never held data either.
+    for opened in ["first", "second"] {
+        let error = s.run("layer.addData", &p).unwrap_err();
+        assert!(error.contains("holds no data RustGIS opens"), "{opened}: {error}");
+    }
+}
+
+#[test]
+fn a_name_is_the_one_dataset_s_or_is_said_to_be_set_aside() {
+    let dir = dir("package-name");
+    let path = dir.0.join("Chile.ppkx");
+    std::fs::write(&path, chile()).unwrap();
+    let mut s = session(&dir);
+    let mut p = json!({"path": path.display().to_string(), "layer": "p30/chile/towns.geojson", "name": "Cities"});
+    let mark = s.notice_mark();
+    s.run("layer.addData", &p).unwrap();
+    assert_eq!(names(&s), ["Cities"]);
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("was not used")), "{:?}", s.notices_since(mark));
+    // Of the several a whole package adds, each keeps its own.
+    p.as_object_mut().unwrap().remove("layer");
+    let mark = s.notice_mark();
+    s.run("layer.addData", &p).unwrap();
+    assert_eq!(names(&s).iter().filter(|n| *n == "Cities").count(), 1, "{:?}", names(&s));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("name 'Cities' was not used")), "{:?}", s.notices_since(mark));
+}
+
+#[test]
+fn a_raster_gdal_reads_is_listed_by_its_name_and_its_subdataset_is_gdal_s_to_find() {
+    let dir = dir("package-gdal");
+    let path = dir.0.join("Climate.mpkx");
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", &PKINFO.replace("Project Package", "Map Package")),
+            ("p30/elevation.img", "not an image"),
+            ("p30/climate.nc", "not a netCDF file"),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(listed["layers"], json!(["p30/climate.nc", "p30/elevation.img"]));
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("couldn't be listed")), "{:?}", s.notices_since(mark));
+    // As for the file added by itself: what its reader says of it, or that GDAL isn't installed.
+    let whole = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/climate.nc/temp"})).unwrap_err();
+    let file = dir.0.join("Packages/Climate/p30/climate.nc");
+    let alone = s.run("layer.addData", &json!({"path": file.display().to_string(), "layer": "temp"})).unwrap_err();
+    let reason = |e: &str| e.rsplit("climate.nc: ").next().unwrap().to_string();
+    assert_eq!(reason(&whole), reason(&alone));
+}
+
+#[test]
+fn a_geodatabase_outside_the_folders_taken_is_added_by_its_path() {
+    let dir = dir("package-outside-gdb");
+    let path = dir.0.join("Roads.mpkx");
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", &PKINFO.replace("Project Package", "Map Package")),
+            ("p30/towns.geojson", &point("A", 1.0, 2.0)),
+            ("extras/roads.gdb/a00000001.gdbtable", "not a table"),
+            ("extras/roads.gdb/a00000001.gdbtablx", "not an index"),
+            ("extras/notes/readme.md", "notes"),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let add = |s: &mut Session, layer: &str| s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": layer}));
+    // Found, and refused as the junk it is, not as something the package doesn't hold.
+    let error = add(&mut s, "extras/roads.gdb").unwrap_err();
+    assert!(error.contains("Roads.mpkx: extras/roads.gdb: "), "{error}");
+    // Another folder isn't a dataset.
+    assert!(add(&mut s, "extras/notes").unwrap_err().contains("no layer 'extras/notes' in the package"));
+}
+
+#[test]
+fn a_package_that_isn_t_there_keeps_the_error_s_code() {
+    let dir = dir("package-missing");
+    let mut s = session(&dir);
+    let error = s.run("layer.addData", &json!({"path": dir.0.join("Gone.ppkx").display().to_string()})).unwrap_err();
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::FileNotFound), "{error}");
+    assert!(error.contains("Gone.ppkx"), "{error}");
 }

@@ -77,12 +77,13 @@ fn item_name(item: &Path) -> String {
 }
 
 /// Whether `layer` names a layer of the dataset at `dataset`: one `info.fileLayers` lists for it
-/// (as the layer picker offers them), or a PDF's page, which its reader checks itself. Of a
+/// (as the layer picker offers them), or a PDF's page or a subdataset of a raster GDAL reads,
+/// which its reader checks itself. Of a
 /// dataset of one layer (a GeoJSON), whose reader would pass the name over, it names nothing.
 /// Listed with `p`'s options (its `crs`, which a model file may need); a listing that fails is
 /// the error.
 fn names_a_layer(dataset: &Path, layer: &str, p: &Value) -> Result<bool, String> {
-    if dataset.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+    if dataset.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) || is_gdal_raster(dataset) {
         return Ok(true);
     }
     let mut s = Session::new(crate::Project::default());
@@ -95,6 +96,12 @@ fn names_a_layer(dataset: &Path, layer: &str, p: &Value) -> Result<bool, String>
         .any(|name| name.eq_ignore_ascii_case(layer)))
 }
 
+/// Whether the dataset at `dataset` is a raster GDAL reads (an ERDAS Imagine image, a netCDF file),
+/// whose subdatasets `info.fileLayers` doesn't list.
+fn is_gdal_raster(dataset: &Path) -> bool {
+    rustgis_data::raster::gdal::is_gdal_raster_name(&dataset.to_string_lossy())
+}
+
 /// `info.fileLayers`'s parameters for the dataset at `dataset`, with the options `p` gives it
 /// (`crs`).
 fn listing_params(dataset: &Path, p: &Value) -> Value {
@@ -105,9 +112,9 @@ fn listing_params(dataset: &Path, p: &Value) -> Value {
     q
 }
 
-/// A file inside the folder `unpacked` named by `want` (a path inside the package, `/` between its
-/// parts), when it is one: a file the package holds that isn't added with the rest (a text file,
-/// data outside the folders looked through), added by itself. Not a link, nor a file reached
+/// A file or file geodatabase inside the folder `unpacked` named by `want` (a path inside the
+/// package, `/` between its parts), when it is one: what the package holds that isn't added with
+/// the rest (a text file, data outside the folders looked through), added by itself. Not a link, nor a file reached
 /// through one (a symbolic link or a Windows junction at any part of `want`, which may lead out of
 /// the folder), a hidden file, or a path out of the folder.
 fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
@@ -126,14 +133,18 @@ fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    std::fs::symlink_metadata(unpacked.join(&relative)).is_ok_and(|m| m.is_file()).then_some(relative)
+    let full = unpacked.join(&relative);
+    let found = std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file() || (m.is_dir() && rustgis_data::filegdb::is_geodatabase(&full)));
+    found.then_some(relative)
 }
 
 /// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
 /// `"layer"` names, or every dataset.
 fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
-    let unpacked = package::unpack_within(Path::new(path), packages, package::Limits::default()).map_err(|e| e.to_string())?;
-    let contents = package::contents(&unpacked.folder).map_err(|e| e.to_string())?;
+    // Each error names the package or the file it is about; its cause's code goes in front.
+    let in_words = |e: rustgis_data::DataError| e.code().map_or_else(|| e.to_string(), |code| code.message(&e));
+    let unpacked = package::unpack_within(Path::new(path), packages, package::Limits::default()).map_err(in_words)?;
+    let contents = package::contents(&unpacked.folder).map_err(in_words)?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     let names: Vec<String> = contents.items.iter().map(|item| item_name(item)).collect();
     let wanted = ps(p, "layer").map(|l| l.trim().replace('\\', "/")).filter(|l| !l.is_empty());
@@ -147,20 +158,25 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 unpacked.folder.display()
             )
         } else if unpacked.reused {
-            // Its datasets removed from the folder since: unpacked again once the folder is gone.
+            // It never held any, or its datasets were removed from the folder since: unpacked again
+            // once the folder is gone.
             format!(
-                "{shown}: the folder it was unpacked to, {}, holds none of its data now; remove that folder to unpack the package again",
+                "{shown}: the folder it was unpacked to before, {}, holds no data RustGIS opens; if its data was removed from there, remove that folder to unpack the package again",
                 unpacked.folder.display()
             )
         } else {
             format!("{shown}: the package holds no data RustGIS opens")
         });
     }
-    // What each dataset is given: Add Data's own parameters but for the package's path and pick.
+    // What each dataset is given: Add Data's own parameters but for the package's path and pick,
+    // and for the name when it adds several ([`add`] says it isn't used).
+    let several = wanted.is_none() && names.len() > 1;
     let given = |item: &Path, layer: Option<&str>| {
         let mut q = p.clone();
         if let Some(q) = q.as_object_mut() {
-            q.remove("name");
+            if several {
+                q.remove("name");
+            }
             q.remove("layer");
             q.insert("path".into(), json!(unpacked.folder.join(item).display().to_string()));
             if let Some(layer) = layer {
@@ -366,6 +382,9 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     s.say_packages_left_behind();
     let Opened { unpacked, contents, members } = read.opened?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+    if let Some(name) = ps(p, "name").map(str::trim).filter(|name| !name.is_empty() && members.len() > 1) {
+        s.notify(format!("{shown}: the name '{name}' was not used: the package's {} datasets keep their own names", members.len()), false);
+    }
     let mut added = Vec::new();
     let mut layers = Vec::new();
     let mut failed = Vec::new();
@@ -543,6 +562,11 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     for item in &contents.items {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let name = item_name(item);
+        // Listed by its name: its subdatasets aren't `info.fileLayers`'s to list.
+        if is_gdal_raster(item) {
+            layers.push(name);
+            continue;
+        }
         let listing = super::layer::listed_layers(s, &listing_params(&unpacked.folder.join(item), p));
         // Listed by its name still, for Add Data to say what is wrong with it; said after, once.
         if let Err(e) = &listing {
@@ -677,8 +701,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two datasets of one name in a folder (`a.geojson`, `a.csv`) are each counted once, not
-    /// once for each; a Shapefile's parts with it.
     /// Memory not known: a package is sized against a floor, not let through whole.
     #[test]
     fn a_package_is_sized_against_a_floor_when_memory_isn_t_known() {
@@ -733,6 +755,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two datasets of one name in a folder (`a.geojson`, `a.csv`) are each counted once, not
+    /// once for each; a Shapefile's parts with it.
     #[test]
     fn a_package_s_datasets_are_sized_each_file_once() {
         let dir = std::env::temp_dir().join(format!("rustgis-package-sizes-{}", std::process::id()));
