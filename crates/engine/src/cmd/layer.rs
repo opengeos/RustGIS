@@ -2482,10 +2482,9 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let read = match rustgis_data::filegdb::read_dir(Path::new(path), layer) {
         Ok(read) => read,
         Err(e) if rustgis_data::source::gdal::available() => {
-            return add_gdal(s, p, path)
-                .map_err(|g| rustgis_data::error::ErrorCode::with_context(&g, format!("{path}: {e}; through GDAL")));
+            return add_gdal(s, p, path).map_err(|g| format!("{path}: {e}; through GDAL: {g}"));
         }
-        Err(e) => return Err(e.with_context(path)),
+        Err(e) => return Err(format!("{path}: {e}")),
     };
     if read.rasters.is_empty() {
         scaled_ignored(s, p, SCALED_NO_BANDS);
@@ -5271,7 +5270,7 @@ fn large_osm(path: &str) -> bool {
 fn add_gdal(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (converted, failed) =
-        rustgis_data::source::gdal::convert(Path::new(path), ps(p, "layer"), crs).map_err(|e| e.with_context(path))?;
+        rustgis_data::source::gdal::convert(Path::new(path), ps(p, "layer"), crs).map_err(|e| format!("{path}: {e}"))?;
     // Layers GDAL couldn't convert are said, so the file isn't taken for whole.
     for f in failed {
         s.notify(format!("{path}: {f}"), true);

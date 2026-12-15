@@ -110,7 +110,10 @@ impl ErrorCode {
     pub fn with_context(message: &str, context: impl std::fmt::Display) -> String {
         match Self::split_message(message) {
             Some((code, detail)) => code.message(format!("{context}: {detail}")),
-            None => format!("{context}: {message}"),
+            None => {
+                let context = context.to_string();
+                if context.starts_with('[') { format!("\"{context}\": {message}") } else { format!("{context}: {message}") }
+            }
         }
     }
 
@@ -149,6 +152,14 @@ mod tests {
         assert_eq!(once, "[error.permission-denied] parcels.gpkg: system detail");
         assert_eq!(ErrorCode::with_context(&once, "Add Data"), "[error.permission-denied] Add Data: parcels.gpkg: system detail");
         assert_eq!(ErrorCode::with_context("plain diagnostic", "path"), "path: plain diagnostic");
+        for code in ErrorCode::ALL {
+            let context = code.message("parcels.geojson");
+            let message = ErrorCode::with_context("plain diagnostic", &context);
+            assert_eq!(ErrorCode::from_message(&message), None, "{message}");
+            assert!(message.contains(&context));
+            let message = ErrorCode::with_context(&coded, &context);
+            assert_eq!(ErrorCode::from_message(&message), Some(ErrorCode::PermissionDenied));
+        }
     }
 
     #[test]
