@@ -12402,6 +12402,29 @@ fn a_warp_made_ahead_says_a_typed_systems_note_once() {
     assert_eq!(said(&s, mark), here);
 }
 
+/// #4714: a warp made ahead on a thread says what the conversions it made say, as the one made here does:
+/// a system whose most accurate transformation needs a datum grid RustGIS doesn't have (NAD27 to WGS 84)
+/// places the points less accurately, and that is said (Never silent), however the warp was made.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_warp_made_ahead_says_a_missing_datum_grid() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::loss::LossCode::ApproximatedTransformation;
+    let mut s = world();
+    scan_layer(&mut s, "scan");
+    let map = |c: f64, r: f64| (-80.0 + c * 1e-4, 40.0 - r * 1e-4);
+    let asked = |name: &str| json!({"layer": "scan", "transform": "affine", "pointsCrs": 4267, "crs": 4326, "points": points_of(map), "name": name});
+    let said = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.loss() == Some(ApproximatedTransformation)).count();
+    let mark = s.notice_mark();
+    s.run("raster.georeference", &asked("here")).unwrap();
+    let here = said(&s, mark);
+    assert!(here > 0, "the grid is said where the warp is made here");
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("ahead")).unwrap().run(&Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(said(&s, mark), here);
+}
+
 /// #4714: Check Fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
 /// lands is what the command answers here, a Cancel stops it, and a wrong request is refused as it starts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -12430,6 +12453,19 @@ fn a_fit_made_ahead_lands_what_the_command_answers_here() {
     let here = s.run("raster.gcpFit", &few).unwrap_err();
     let read = crate::cmd::reads::read_ahead(&mut s, "raster.gcpFit", &few).unwrap().run(&Control::new()).unwrap();
     assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap_err(), here);
+    // A true/false parameter that can't be read is said once, as the command says it here: the read is made
+    // as the request starts, not on the thread, whose notices nothing says.
+    let typo = json!({"points": points_of(map), "transform": "affine", "leaveOneOut": "ture"});
+    let said =
+        |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("leaveOneOut = \"ture\" (read as false)")).count();
+    let mark = s.notice_mark();
+    s.run("raster.gcpFit", &typo).unwrap();
+    let here = said(&s, mark);
+    assert_eq!(here, 1, "said where the fit is made here");
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.gcpFit", &typo).unwrap().run(&Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(said(&s, mark), here);
 }
 
 /// #4714: a warp made ahead on a thread (the desktop app, with Cancel) lands the layer the command

@@ -460,6 +460,10 @@ struct Warped {
     used: String,
     /// What the command answers of the warp: its transform, systems, size, cell and extent.
     info: Value,
+    /// The systems a warp made on a thread asked for and converted through (a missing datum grid
+    /// placed some less accurately): its own thread's, said by the command as it lands.
+    crs_used: Vec<(String, String)>,
+    crs_converted: Vec<(String, String)>,
 }
 
 impl WarpPlan {
@@ -486,7 +490,7 @@ impl WarpPlan {
         } else {
             WarpOut::Raster(Box::new(out))
         };
-        Ok(Warped { out, used, info })
+        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new() })
     }
 }
 
@@ -550,7 +554,17 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
         }
         let r = raster(s, p)?;
         let (plan, ..) = warp_plan(s, p, &r)?;
-        Ok(Some(super::reads::ahead("Georeference", warp_key(p), move || plan.run(true))))
+        Ok(Some(super::reads::ahead("Georeference", warp_key(p), move || {
+            // The conversions this thread makes are its own: taken here, said by the command as it lands.
+            let _ = rustgis_data::raster::crs::take_used();
+            let _ = rustgis_data::raster::crs::take_approximated();
+            let mut done = rustgis_data::raster::crs::on_worker(|| plan.run(true));
+            if let Ok(warped) = &mut done {
+                warped.crs_used = rustgis_data::raster::crs::take_used();
+                warped.crs_converted = rustgis_data::raster::crs::take_approximated();
+            }
+            done
+        })))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -572,7 +586,9 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         Some(done) => done?,
         None => plan.run(path.is_none())?,
     };
-    let Warped { out, used, mut info } = warped;
+    let Warped { out, used, mut info, crs_used, crs_converted } = warped;
+    s.crs_used_elsewhere.extend(crs_used);
+    s.crs_converted_elsewhere.extend(crs_converted);
     {
         let held = match &out {
             WarpOut::Layer(rl) => rl.data.as_deref(),
@@ -1406,10 +1422,10 @@ fn errors(r: &georef::Report) -> Value {
 /// taking its answer; where nothing was made ahead (the browser, a script) it is made here, bounded
 /// by the 1000 points a fit takes (the spline's leave-one-out only up to 250).
 fn gcp_fit(s: &mut Session, p: &Value) -> CmdResult {
-    let (pts, kind) = fit_request(p)?;
+    let (pts, kind, leave_one_out) = fit_request(p)?;
     match super::reads::take::<CmdResult>(s, &fit_key(p)) {
         Some(done) => done,
-        None => fit_answer(&pts, kind, p),
+        None => fit_answer(&pts, kind, leave_one_out),
     }
 }
 
@@ -1420,17 +1436,19 @@ fn fit_key(p: &Value) -> String {
 
 /// The points and the transform `p` asks for (none to compare them all), checked: a request that is
 /// wrong is refused here, as it starts and as the command runs.
-fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Option<Kind>), String> {
+fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Option<Kind>, bool), String> {
     let pts = gcps(p)?;
+    // Read here, as the request starts: a value that can't be read is said by the command, not by a thread.
+    let leave_one_out = b(p, "leaveOneOut").unwrap_or(true);
     if b(p, "compare").unwrap_or(false) {
-        return Ok((pts, None));
+        return Ok((pts, None, leave_one_out));
     }
     let kind = match ps(p, "transform") {
         Some(t) => Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))?,
         None if pts.iter().filter(|g| g.on).count() < 3 => Kind::Similarity,
         None => Kind::Affine,
     };
-    Ok((pts, Some(kind)))
+    Ok((pts, Some(kind), leave_one_out))
 }
 
 /// `raster.gcpFit` made ahead on a thread of its own, with Cancel, for the command to take as it
@@ -1439,9 +1457,8 @@ fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Option<Kind>), String> {
 pub(super) fn gcp_fit_ahead(_: &mut Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let (pts, kind) = fit_request(p)?;
-        let asked = p.clone();
-        Ok(Some(super::reads::ahead("Control Point Fit", fit_key(p), move || fit_answer(&pts, kind, &asked))))
+        let (pts, kind, leave_one_out) = fit_request(p)?;
+        Ok(Some(super::reads::ahead("Control Point Fit", fit_key(p), move || fit_answer(&pts, kind, leave_one_out))))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1451,11 +1468,11 @@ pub(super) fn gcp_fit_ahead(_: &mut Session, p: &Value) -> Result<Option<super::
 }
 
 /// The fit of `pts` under `kind`, or of every transform when `kind` is none.
-fn fit_answer(pts: &[Gcp], kind: Option<Kind>, p: &Value) -> CmdResult {
+fn fit_answer(pts: &[Gcp], kind: Option<Kind>, leave_one_out: bool) -> CmdResult {
     let Some(kind) = kind else {
         return compare_answer(pts);
     };
-    let r = georef::assess(kind, pts, b(p, "leaveOneOut").unwrap_or(true))?;
+    let r = georef::assess(kind, pts, leave_one_out)?;
     fit_report(&r)
 }
 

@@ -3326,8 +3326,8 @@ mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
 
-    /// #4714: the control points box takes four numbers a line; blank lines are skipped and the first
-    /// line that isn't four numbers is named.
+    /// #4714: the control points table gives a row of four numbers and its switch; a row whose cell isn't
+    /// a number (a blank one too, switched off or not) is named by its point and its column.
     #[test]
     fn georef_points_reads_the_table_and_names_the_cell_that_isnt_a_number() {
         let row = |on: bool, c: [&str; 4]| (on, c.map(String::from));
