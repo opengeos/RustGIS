@@ -29,7 +29,7 @@ The command needs a layer, but no existing layer is selected.
 
 The target layer is not the feature or raster layer required by the command.
 
-**What to do:** Choose a layer of the type required by the command: a feature layer or a raster layer.
+**What to do:** Choose the layer type named in the diagnostic, then retry the command.
 
 ### `error.file-not-found` { #error.file-not-found }
 

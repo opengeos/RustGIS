@@ -47,7 +47,7 @@ error_codes! {
     WrongLayerType => (
         "error.wrong-layer-type",
         "The target layer is not the feature or raster layer required by the command.",
-        "Choose a layer of the type required by the command: a feature layer or a raster layer.",
+        "Choose the layer type named in the diagnostic, then retry the command.",
     ),
     FieldNotFound => (
         "error.field-not-found",

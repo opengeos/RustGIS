@@ -1348,11 +1348,17 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
             ))
         })?;
         // As when run directly, a step naming a layer is checked against that layer.
+        let active_before_conditions = s.active_layer;
         if let Some(id) = s.named_condition_layer(&spec, &st.params) {
             s.active_layer = Some(id);
         }
         // And a step naming a standalone table, against that table.
-        let blocked = s.check_conditions(&spec, &st.params).0.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let blocked = s.check_conditions(&spec, &st.params).0;
+        // An array's condition target must not replace the handler's execution default.
+        if st.params.get("layer").is_some_and(serde_json::Value::is_array) {
+            s.active_layer = active_before_conditions;
+        }
+        let blocked = blocked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if let Some(why) = blocked {
             return Err(ErrorCode::with_context(&s.condition_error(&spec, &st.params, why), format!("step {} ({})", i + 1, st.title)));
         }

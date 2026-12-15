@@ -47004,6 +47004,37 @@ fn task_and_script_conditions_use_the_first_named_layer() {
 }
 
 #[test]
+fn composite_array_conditions_preserve_visibility_toggle_default() {
+    let mut outcomes = Vec::new();
+    for scripted in [false, true] {
+        let mut s = Session::new(Project::default());
+        let a =
+            s.map_mut().add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("A", rustgis_data::GeometryType::Point, vec![])));
+        let b =
+            s.map_mut().add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("B", rustgis_data::GeometryType::Point, vec![])));
+        s.active_layer = Some(b);
+        s.map_mut().layer_mut(b).unwrap().visible = false;
+        let params = json!({"layer": ["A", "B"]});
+        s.run("layer.visibility", &params).unwrap();
+        assert!(s.map().layer(a).unwrap().visible && s.map().layer(b).unwrap().visible);
+        assert_eq!(s.active_layer, Some(b));
+        s.map_mut().layer_mut(b).unwrap().visible = false;
+        if scripted {
+            s.run("script.run", &json!({"script": format!("layer.visibility {params}")})).unwrap();
+        } else {
+            s.run(
+                "task.new",
+                &json!({"name": "Visibility", "steps": [{"title": "Toggle", "command": "layer.visibility", "params": params}]}),
+            )
+            .unwrap();
+            s.run("task.run", &json!({"task": "Visibility"})).unwrap();
+        }
+        outcomes.push((scripted, s.map().layer(a).unwrap().visible, s.map().layer(b).unwrap().visible, s.active_layer == Some(b)));
+    }
+    assert_eq!(outcomes, [(false, true, true, true), (true, true, true, true)]);
+}
+
+#[test]
 fn named_table_failures_precede_wrong_layer_type() {
     use rustgis_data::error::ErrorCode;
     let mut session = with_raster();
