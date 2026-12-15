@@ -29,6 +29,9 @@ mod symbology_copy;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/geotiff_crs.rs"]
+mod geotiff_crs;
 
 #[path = "tests/esri_packages.rs"]
 mod esri_packages;
@@ -94,6 +97,7 @@ mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod keyframe_turn;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
@@ -223,6 +227,9 @@ mod tile_fetch_error;
 
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
+
+#[path = "tests/layout_legend_frame.rs"]
+mod layout_legend_frame;
 
 #[path = "tests/layout_legend_hidden_classes.rs"]
 mod layout_legend_hidden_classes;
@@ -1734,6 +1741,76 @@ fn a_symbol_point_is_a_ninety_sixth_of_an_inch_and_the_help_says_so() {
     let strokes = entry("layer.lineStrokes", "strokes");
     for named in [r#""width"?: points|null (1/96 inch;"#, r#""offset"?: points (1/96 inch;"#] {
         assert!(strokes.contains(named), "{named} in {strokes:?}");
+    }
+    // So do the other symbol lengths (#4205): line marks, fill patterns, diagrams, effects,
+    // aggregations, graphics, layout outlines, and the three label lengths drawn as a symbol's.
+    for (cmd, key) in [
+        ("layer.symbolBy", "size"),
+        ("layer.symbolBy", "strokeWidth"),
+        ("layer.diagram", "size"),
+        ("layer.diagram", "outline"),
+        ("layer.shadow", "dx"),
+        ("layer.shadow", "dy"),
+        ("layer.shadow", "blur"),
+        ("layer.glow", "spread"),
+        ("layer.glow", "blur"),
+        ("layer.aggregation", "size"),
+        ("layer.aggregation", "distance"),
+        ("layer.aggregation", "ringWidth"),
+        ("layer.aggregation", "gap"),
+        ("layer.aggregation", "centerSize"),
+        ("layer.aggregation", "symbolSize"),
+        ("layer.aggregation", "radius"),
+        ("graphics.add", "width"),
+        ("graphics.add", "size"),
+        ("graphics.style", "width"),
+        ("graphics.style", "size"),
+        ("graphics.edit", "width"),
+        ("graphics.edit", "size"),
+        ("labels.placement", "clearance"),
+        ("labels.placement", "removeDuplicates"),
+        ("labels.placement", "callout"),
+        ("layout.addElement", "barOutline"),
+        ("layout.update", "barOutline"),
+        ("layout.update", "border"),
+        ("layout.update", "extentIndicator"),
+        ("layout.addElement", "dash"),
+        ("layout.update", "dash"),
+        ("layout.addElement", "background"),
+        ("layout.addElement", "patchHeight"),
+        ("layout.addElement", "patchWidth"),
+        ("layout.update", "patchWidth"),
+        ("layout.addElement", "of"),
+        ("layer.aggregation", "radiusUnit"),
+        ("layout.addElement", "lineWidth"),
+    ] {
+        let text = entry(cmd, key);
+        assert!(text.contains("1/96 inch"), "{cmd} {key}: {text:?}");
+    }
+    for named in [
+        r#""dash"?: [points (1/96 inch)"#,
+        r#""size"?: points (1/96 inch; a marker's size"#,
+        r#""interval"?: points (1/96 inch;"#,
+        r#""offsetAlong"?: points (1/96 inch;"#,
+        r#""averageAngle"?: points (1/96 inch;"#,
+        r#""startWidth"?: points (1/96 inch;"#,
+        r#""endWidth"?: points (1/96 inch;"#,
+        r#""headLength"?: points (1/96 inch;"#,
+        r#""headThickness"?: points (1/96 inch;"#,
+    ] {
+        assert!(strokes.contains(named), "{named} in {strokes:?}");
+    }
+    let fills = entry("layer.fillLayers", "fills");
+    for named in [
+        r#""spacing"?: points (1/96 inch)"#,
+        r#""width"?: a hatch line's width in points of 1/96 inch"#,
+        r#""offset"?: points (1/96 inch)"#,
+        r#""size"?: a marker's size in points of 1/96 inch"#,
+        r#""outlineWidth"?: points (1/96 inch)"#,
+        r#""displacement"?: [across, down] points (1/96 inch)"#,
+        r#""distance"?: points|null (1/96 inch;"#,
+    ] {
+        assert!(fills.contains(named), "{named} in {fills:?}");
     }
 }
 
@@ -8157,6 +8234,7 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
+        stroke_repairs: Default::default(),
         levels_unread: 0,
     };
     s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
@@ -8487,6 +8565,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let rows = legend_sizes(&mut s, frame, &asked)[0];
     let title = crate::render::layout::legend_title_mm(9.0);
@@ -8536,6 +8615,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -8597,6 +8677,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -8685,6 +8766,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -8759,6 +8841,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -16221,6 +16304,34 @@ fn view_of(s: &mut Session, e: rustgis_geom::Extent) -> crate::render::View {
     s.view_size = (800.0, 600.0);
     s.zoom_to(&e);
     crate::render::View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false }
+}
+
+/// Select By Attributes on a layer read in place tried the clause on the part read for the view
+/// only, and says so, instead of "0 features selected" alone (#4498).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn select_by_attributes_on_a_streamed_layer_says_how_much_it_searched() {
+    let path = grid_fgb("bysearched", 50);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    // Nothing is read yet: the clause saw no feature.
+    let mark = s.notice_mark();
+    let r = s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
+    assert_eq!(r, json!({"selected": 0, "matched": 0}));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let first = said;
+    // A corner in view: the count of those read is said.
+    let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 20.0, 20.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let read = s.map().layers[0].dataset.features.len();
+    assert!(read > 0 && read < 2500, "{read}");
+    let mark = s.notice_mark();
+    s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    // Removed before the checks, so a failure leaves no file.
+    let _ = std::fs::remove_file(path);
+    assert!(first.iter().any(|m| m.starts_with("Only the 0 of the layer's 2500 features read for the view were searched")), "{first:?}");
+    assert!(said.iter().any(|m| m.starts_with(&format!("Only the {read} of the layer's 2500 features"))), "{said:?}");
 }
 
 #[test]
@@ -46264,6 +46375,55 @@ fn database_project(dsn: &str, layers: usize, before: usize) -> String {
     serde_json::to_string(&s.project).unwrap()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connections_open_read_has_its_own_passwords() {
+    if isolate_process_test("tests::connections_open_read_has_its_own_passwords") {
+        return;
+    }
+    use rustgis_data::source::duckdb;
+    for activated in [true, false] {
+        let server = HeldPostgres::start(1);
+        let address = server.dsn();
+        let (duckdb::Database::Postgres(dsn), _) = duckdb::Database::parse_secret(&address) else {
+            panic!("expected a PostgreSQL address");
+        };
+        let path = temp_path(&format!("rustgis-open-logins-{}-{}.rgis", std::process::id(), server.port));
+        std::fs::write(&path, database_project(&address, 1, 0)).unwrap();
+        if activated {
+            duckdb::set_connection_password(&dsn, "open-project", Some("test password"));
+        } else {
+            duckdb::remember_password(&dsn, "test password");
+        }
+
+        let mut session = Session::new(Project::default());
+        // Open this layer during the read, as a session that waits for its layers would.
+        session.in_place_wait = true;
+        let ahead = crate::cmd::reads::read_ahead(&mut session, "project.open", &json!({"path":path})).unwrap();
+        let worker = std::thread::spawn(move || ahead.run(&rustgis_analysis::control::Control::new()));
+        server.wait_accepted(1);
+        let password_available = duckdb::has_password(&dsn);
+        server.let_go();
+        // Discard the read as the window would on Cancel, without landing a replacement.
+        drop(worker.join().unwrap().unwrap());
+        std::fs::remove_file(path).unwrap();
+
+        assert!(password_available, "the open project's password must be available while the read waits");
+        assert!(duckdb::has_password(&dsn), "discarding the read must leave the password available");
+        let sent = server.passwords.lock().unwrap().clone();
+        if activated {
+            assert!(sent.is_empty(), "the read must send no password from the open project's saved connections");
+        } else {
+            // A password typed for the address serves the read, as it did before it was isolated,
+            // so a session that opens its layers as it reads (the command line, Python) has them.
+            assert!(
+                !sent.is_empty() && sent.iter().all(|p| p == "test password"),
+                "the read uses the password typed for its address: {sent:?}"
+            );
+        }
+    }
+}
+
 /// Lets the window's database opens land, taking them as each frame does.
 #[cfg(not(target_arch = "wasm32"))]
 fn land_databases(t: &mut Session) {
@@ -46766,4 +46926,22 @@ fn band_math_functions_conditions_and_other_rasters() {
             .unwrap_err()
             .contains("2 arguments")
     );
+}
+
+#[test]
+fn ordinary_error_codes_reach_command_results() {
+    use rustgis_data::error::ErrorCode;
+    let mut session = Session::new(Project::default());
+    let unknown = session.run("not-a-command", &serde_json::json!({})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&unknown), Some(ErrorCode::UnknownCommand));
+    let absent = session.run("layer.zoomTo", &serde_json::json!({"layer": "missing layer"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&absent), Some(ErrorCode::LayerNotFound));
+    assert!(absent.contains("missing layer"));
+    let no_selection = session.run("layer.zoomTo", &serde_json::json!({})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&no_selection), Some(ErrorCode::NoActiveLayer));
+    let missing_id = session.run("info.infographic", &serde_json::json!({"layer": "9999"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&missing_id), Some(ErrorCode::LayerNotFound));
+    assert!(missing_id.contains("no layer with id 9999"));
+    let missing_raster = session.run("raster.reliefPreset", &serde_json::json!({"layer": 9999, "preset": "alpine"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&missing_raster), Some(ErrorCode::LayerNotFound));
 }
