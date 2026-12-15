@@ -916,7 +916,7 @@ fn export_series_csv(app: &mut RustGisApp) {
         let Some(path) = picked else { return Ok(Value::Null) };
         app.ws.message = Some(match std::fs::write(&path, text) {
             Ok(()) => (crate::i18n::fmt("Saved {path}", &[("path", &path)]), false),
-            Err(e) => (format!("{path}: {e}"), true),
+            Err(e) => (crate::i18n::fmt("{path}: {error}", &[("path", &path), ("error", &e.to_string())]), true),
         });
         Ok(Value::Null)
     });
