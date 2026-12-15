@@ -12358,12 +12358,43 @@ fn shift_and_scale_leaves_out_the_points_switched_off() {
     let with_off = json!([[0, 0, 10.0, 50.0], [50, 40, 99.0, -5.0, false], [100, 80, 10.1, 49.92]]);
     s.run("raster.georeference", &json!({"layer": "again", "points": with_off})).unwrap();
     assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
+    // With neither points nor an extent, it says what to give.
+    assert!(s.run("raster.georeference", &json!({"layer": "again"})).unwrap_err().contains("give control points or an extent"));
     // What isn't a switch is refused, as with a transform, and so are more points than a fit takes: none is cut off unsaid.
     for points in [json!([[0, 0, 10.0, 50.0, "no"], [100, 80, 10.1, 49.92]]), Value::Array(vec![json!([0, 0, 10.0, 50.0]); 1001])] {
         let error = s.run("raster.georeference", &json!({"layer": "again", "points": points})).unwrap_err();
         let with_transform = s.run("raster.georeference", &json!({"layer": "again", "points": points, "transform": "affine"})).unwrap_err();
         assert_eq!(error, with_transform);
     }
+}
+
+/// #4714: a typed coordinate system's note is said once for a warp made ahead, as for one made here: the
+/// request is checked as it starts and again as it lands, and only the landing says it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_warp_made_ahead_says_a_typed_systems_note_once() {
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    scan_layer(&mut s, "scan");
+    // A definition read with a note (an equidistant cylindrical on method 1028).
+    let wkt = include_str!("../../data/src/raster/wkt2_corpus.tsv")
+        .lines()
+        .find(|row| row.starts_with("EPSG:4087\t"))
+        .unwrap()
+        .split('\t')
+        .nth(5)
+        .unwrap();
+    let map = |c: f64, r: f64| (1_000_000.0 + 1000.0 * c, 5_000_000.0 - 1000.0 * r);
+    let asked = |name: &str| json!({"layer": "scan", "transform": "affine", "pointsCrs": wkt, "points": points_of(map), "name": name});
+    let said = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("EPSG method 1028")).count();
+    let mark = s.notice_mark();
+    s.run("raster.georeference", &asked("here")).unwrap();
+    let here = said(&s, mark);
+    assert_eq!(here, 1, "the note is said where the warp is made here");
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("ahead")).unwrap().run(&Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(said(&s, mark), here);
 }
 
 /// #4714: a warp made ahead on a thread (the desktop app, with Cancel) lands the layer the command

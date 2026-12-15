@@ -325,6 +325,9 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         if crs_param_read(p, "crs")?.0.is_some() || crs_param_read(p, "pointsCrs")?.0.is_some() {
             return Err("control points without a transform are longitude and latitude: give transform to use pointsCrs and crs".into());
         }
+        if p.get("points").is_none_or(Value::is_null) {
+            return Err("give control points or an extent".into());
+        }
         // The points in use, read as a transform reads them: one left out ([…, false]) isn't used.
         let pts: Vec<[f64; 4]> = gcps(p)?.into_iter().filter(|g| g.on).map(|g| [g.col, g.row, g.x, g.y]).collect();
         if pts.len() < 2 {
@@ -487,22 +490,30 @@ impl WarpPlan {
     }
 }
 
-/// What the app is told a warp's work is, and the key its result is kept under for the command.
+/// The key a warp made ahead is kept under, for the command to take it as it lands.
 fn warp_key(p: &Value) -> String {
     format!("raster.georeference {p}")
 }
 
 /// The warp `p` asks for, its parameters checked: the plan, the file to write if any and the
 /// layer to add the result as, if any.
-fn warp_plan(s: &mut Session, p: &Value, r: &Arc<Raster>) -> Result<(WarpPlan, Option<String>, Option<String>), String> {
+fn warp_plan(
+    s: &mut Session,
+    p: &Value,
+    r: &Arc<Raster>,
+) -> Result<(WarpPlan, Option<String>, Option<String>, Vec<rustgis_data::loss::Note>), String> {
     let kind = ps(p, "transform")
         .and_then(Kind::parse)
         .ok_or("transform is similarity, affine, projective, polynomial2, polynomial3 or spline")?;
     let points = gcps(p)?;
     // Points are longitude/latitude unless said otherwise, and the output stays in their system
     // unless asked to reproject.
-    let points_crs = crs_param(s, p, "pointsCrs")?.unwrap_or(Crs::LonLat);
-    let crs = crs_param(s, p, "crs")?.unwrap_or(points_crs);
+    // Their notes are the command's to say, once: the plan is made twice for a warp made ahead.
+    let (points_crs, points_note) = crs_param_read(p, "pointsCrs")?;
+    let points_crs = points_crs.unwrap_or(Crs::LonLat);
+    let (crs, crs_note) = crs_param_read(p, "crs")?;
+    let crs = crs.unwrap_or(points_crs);
+    let notes: Vec<_> = points_note.into_iter().chain(crs_note).collect();
     let resampling = match p.get("resampling") {
         None | Some(Value::Null) => warp::Resampling::Bilinear,
         Some(v) => v.as_str().and_then(warp::Resampling::parse).ok_or("resampling is nearest, bilinear or cubic")?,
@@ -520,7 +531,7 @@ fn warp_plan(s: &mut Session, p: &Value, r: &Arc<Raster>) -> Result<(WarpPlan, O
         ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(|n| super::within("name", "a layer's name", n, 200)).transpose()?;
     let name = new_layer.clone().unwrap_or_else(|| r.name.clone());
     let options = warp::Options { crs, points_crs, resampling, cell, name };
-    Ok((WarpPlan { source: r.clone(), kind, points, options }, path, new_layer))
+    Ok((WarpPlan { source: r.clone(), kind, points, options }, path, new_layer, notes))
 }
 
 /// The warp of a `raster.georeference` that asks for one and writes no file, made ahead on a thread
@@ -537,7 +548,7 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
             return Ok(None);
         }
         let r = raster(s, p)?;
-        let (plan, _, _) = warp_plan(s, p, &r)?;
+        let (plan, ..) = warp_plan(s, p, &r)?;
         Ok(Some(super::reads::ahead("Georeference", warp_key(p), move || plan.run(true))))
     }
     #[cfg(target_arch = "wasm32")]
@@ -552,7 +563,10 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
 /// work that grows with the raster: the desktop app makes it ahead on a thread ([`georeference_ahead`]),
 /// and what is done here is putting its layer in the session.
 fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdResult {
-    let (plan, path, new_layer) = warp_plan(s, p, r)?;
+    let (plan, path, new_layer, notes) = warp_plan(s, p, r)?;
+    for note in notes {
+        s.say_warning(note);
+    }
     let warped = match super::reads::take::<Result<Warped, String>>(s, &warp_key(p)) {
         Some(done) => done?,
         None => plan.run(path.is_none())?,
