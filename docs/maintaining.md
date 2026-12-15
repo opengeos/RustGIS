@@ -277,6 +277,11 @@ A label class that repels its crowded labels (its `repel` settings) requires `la
 layer or a saved style: an older reader would place the labels one at a time and save the layer
 again without the setting.
 
+A label class starting its callout lines at fields (`callout_from`, set by Convert To Annotation for
+the labels the map draws a line from) requires `label-callout-from`, in a layer or a saved style: an older
+reader would start every line at the annotation's own point, drawing none, and save the layer again
+without the setting.
+
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
 blended and saving it again without the setting. So do projects with a saved `map.addTiles` or

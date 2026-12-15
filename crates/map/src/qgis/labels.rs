@@ -329,6 +329,7 @@ fn class(
         remove_duplicates: None,
         callout: None,
         repel: None,
+        callout_from: None,
         square_to: None,
         guide: None,
         fit: Default::default(),

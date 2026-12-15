@@ -323,6 +323,12 @@ loss_codes! {
         "A layer's saved label moves were dropped because the label class they belong to isn't in the labels put on the layer (a saved style applied, or symbology pasted): the labels are drawn where the placement puts them.",
         "Move the labels again, or put on labels that have a class of the same name as the one the moves belong to.",
     ),
+    DroppedCalloutLine => (
+        "dropped.callout-line",
+        Dropped,
+        "A callout's line back to its feature was left out: Convert To Annotation could not give the feature's point in longitude and latitude, a saved callout line setting of a label class did not read when a project was opened, the fields its lines start at were deleted or are missing from the layer a style was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer file added). The label is drawn without that line.",
+        "Convert the layer again in a coordinate system that can give longitude and latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.",
+    ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",
         Dropped,
@@ -369,7 +375,7 @@ loss_codes! {
         "changed.field-name",
         Changed,
         "A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.",
-        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage. For CSV, use names that do not need spreadsheet protection."
+        "Use distinct names for GeoJSON. For a GeoPackage or Shapefile, use names that are unique ignoring case. A Shapefile also limits names to 10 bytes. For CSV, use names that do not need spreadsheet protection."
     ),
     ChangedCut => (
         "changed.cut",
@@ -592,6 +598,12 @@ loss_codes! {
         Approximated,
         "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.",
         "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
+    ),
+    ApproximatedServiceStyle => (
+        "approximated.service-style",
+        Approximated,
+        "A map or feature service layer's own symbology was drawn otherwise than the service draws it, or left out in part or in whole, such as a symbol size or line width past RustGIS's largest drawn at it, hatched fills or dashed outlines drawn solid, a marker's angle or offset left out, a picture marker drawn as a circle, or a description that couldn't be read, so the layer has RustGIS's single symbol.",
+        "Check the layer against the service's own map, and set its symbology by hand (Symbology pane) where it matters; the notice lists what was drawn otherwise."
     ),
     AssumedNullMarker => (
         "assumed.null-marker",

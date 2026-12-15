@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use rustgis_data::error::ErrorCode;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
 use rustgis_map::color::RampKind;
 use rustgis_map::palette::{RampFormat, read_ramps};
@@ -280,7 +281,7 @@ pub fn commands() -> Vec<C> {
             };
             for st in &steps {
                 if s.registry.get(&st.command).is_none() {
-                    return Err(format!("step '{}' runs an unknown command '{}'", st.title, st.command));
+                    return Err(ErrorCode::UnknownCommand.message(format!("step '{}' runs an unknown command '{}'", st.title, crate::project_log::log_identifier(&st.command))));
                 }
             }
             // A task from the history leaves out the runs it can't replay, and keeps its first
@@ -836,6 +837,9 @@ pub(super) struct LabelsPut {
     /// Classes whose field the layer doesn't have, labelling another of its fields instead: the
     /// class, the field it named and the field it labels (#4382).
     repointed: Vec<(String, String, String)>,
+    /// Classes whose callout lines started at fields the layer doesn't have: the setting is
+    /// dropped (#4558).
+    callout_lines: usize,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
@@ -849,7 +853,15 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
     l.labels = labels;
-    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new() };
+    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new(), callout_lines: 0 };
+    // Callout lines from fields the layer can't give come from another layer, so they can't come
+    // back: the setting goes whatever state the layer's labels are in (kept, it would name fields
+    // that aren't there), and is said, as saved data (#4558). Pasted symbology is
+    // dropped here too: the paste refuses a missing field only when the copied labels are on.
+    // (A layer whose fields come later, from its source, as when opening: nothing is dropped.)
+    if !l.fields_come_later() {
+        put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
+    }
     if as_given {
         return put;
     }
@@ -872,6 +884,22 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     put
 }
 
+/// `t` with its brackets turned into look-alikes: the redactor reads `<Null>` or `{"a":1}` as the
+/// start of a body and cuts a notice there (#4220).
+fn turned_brackets(t: &str) -> String {
+    t.chars()
+        .map(|c| match c {
+            '<' => '\u{2039}',
+            '>' => '\u{203a}',
+            '{' => '\u{ff5b}',
+            '}' => '\u{ff5d}',
+            '[' => '\u{ff3b}',
+            ']' => '\u{ff3d}',
+            c => c,
+        })
+        .collect()
+}
+
 /// The notice, coded [`LossCode::ChangedLabelField`](rustgis_data::loss::LossCode::ChangedLabelField),
 /// for label classes in `what` ("style Roads") on a field the layer doesn't have (or on none):
 /// each class, the field it named and the field it labels now (blank: none). Names are said with
@@ -880,25 +908,14 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
 /// characters (a class) or 100 (a field, longer than any a layer gets), and the rest counted, so
 /// the notice stays within what a notice keeps.
 pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, String)]) -> String {
-    let turned = |t: String| {
-        t.chars()
-            .map(|c| match c {
-                '<' => '\u{2039}',
-                '>' => '\u{203a}',
-                '{' => '\u{ff5b}',
-                '}' => '\u{ff5d}',
-                '[' => '\u{ff3b}',
-                ']' => '\u{ff3d}',
-                c => c,
-            })
-            .collect::<String>()
-    };
-    let safe = |t: &str| turned(crate::clip(t, 100));
+    let safe = |t: &str| turned_brackets(&crate::clip(t, 100));
     let field = |f: &str| if f.is_empty() { "no field".to_string() } else { format!("'{}'", safe(f)) };
     let mut classes: Vec<String> = repointed
         .iter()
         .take(CLASSES_SAID)
-        .map(|(class, named, now)| format!("{} labels {} in place of {}", turned(crate::clip(class, 180)), field(now), field(named)))
+        .map(|(class, named, now)| {
+            format!("{} labels {} in place of {}", turned_brackets(&crate::clip(class, 180)), field(now), field(named))
+        })
         .collect();
     let more = repointed.len().saturating_sub(CLASSES_SAID);
     if more > 0 {
@@ -909,6 +926,15 @@ pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, Strin
 
 /// The most label classes [`label_field_notice`] names.
 const CLASSES_SAID: usize = 4;
+
+/// Class names for a notice's argument: the first few, each clipped, and how many more.
+pub(crate) fn class_names_said(names: &[String]) -> String {
+    let mut said: Vec<String> = names.iter().take(CLASSES_SAID).map(|n| turned_brackets(&crate::clip(n, 100))).collect();
+    if names.len() > CLASSES_SAID {
+        said.push(format!("and {} more", names.len() - CLASSES_SAID));
+    }
+    said.join(", ")
+}
 
 impl LabelsPut {
     /// Put back on the layer they were copied from: the moves left out name its own features,
@@ -925,6 +951,7 @@ impl LabelsPut {
         self.lost = self.lost.saturating_add(other.lost);
         self.relock |= other.relock;
         self.repointed.extend(other.repointed);
+        self.callout_lines = self.callout_lines.saturating_add(other.callout_lines);
     }
 
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
@@ -945,6 +972,13 @@ impl LabelsPut {
         if !self.repointed.is_empty() {
             let text = label_field_notice(what, &self.repointed);
             s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
+        }
+        if self.callout_lines > 0 {
+            let text = crate::notice_text::NoticeText::format(
+                "{n} label class(es) in {what} had callout line settings that start at fields the layer doesn't give as numbers, so they are dropped",
+                [("n", self.callout_lines.to_string().into()), ("what", turned_brackets(&crate::clip(what, 100)).into())],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
         }
     }
 }
@@ -1198,6 +1232,7 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
     parts.push("history.json".to_string(), history)?;
     let mut files = std::collections::HashSet::new();
     let mut unplaced = (0usize, Vec::new());
+    let mut renames = rustgis_data::io::FieldRenames::default();
     for (_, l) in gp_result_layers(s) {
         // Names that clean up to the same file name get a number.
         let base = safe(&l.name);
@@ -1215,12 +1250,16 @@ fn package_gp(s: &mut Session, out: Output<'_>) -> Result<Vec<u8>, String> {
             lost = rustgis_data::io::write_geojson_in_lonlat(&l.dataset, w).map_err(|e| e.to_string())?;
             Ok(())
         })?;
+        renames.add_geojson(&l.dataset);
         if lost > 0 {
             unplaced.0 += lost;
             unplaced.1.push(l.name.clone());
         }
     }
     let archive = parts.zip()?;
+    if let Some(note) = renames.geojson_note("Geoprocessing package") {
+        s.say(note);
+    }
     if let Some(said) = rustgis_data::unplaced_note("Geoprocessing package", &unplaced.1.join(", "), unplaced.0) {
         s.say(said);
     }
@@ -1334,7 +1373,13 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
                 st.command
             ));
         }
-        let spec = *s.registry.get(&st.command).ok_or_else(|| format!("step {} runs an unknown command '{}'", i + 1, st.command))?;
+        let spec = *s.registry.get(&st.command).ok_or_else(|| {
+            ErrorCode::UnknownCommand.message(format!(
+                "step {} runs an unknown command '{}'",
+                i + 1,
+                crate::project_log::log_identifier(&st.command)
+            ))
+        })?;
         // As when run directly, a step naming a layer is checked against that layer.
         if st.params.get("layer").is_some()
             && let Ok(id) = s.layer_id(&st.params)
@@ -1344,7 +1389,7 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
         // And a step naming a standalone table, against that table.
         let blocked = s.check_conditions(&spec, &st.params).0.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if let Some(why) = blocked {
-            return Err(format!("step {} ({}): {why}", i + 1, st.title));
+            return Err(ErrorCode::with_context(&s.condition_error(&spec, &st.params, why), format!("step {} ({})", i + 1, st.title)));
         }
         // A step that panics fails the task instead of the app (the whole task is one undo step).
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1352,7 +1397,7 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
             s.invoke(op, crate::policy::Txn::Shared)
         }))
         .unwrap_or_else(|payload| Err(crate::bug(&st.command, payload.as_ref())))
-        .map_err(|e| format!("step {} ({}): {e}", i + 1, st.title))?;
+        .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.title)))?;
         done.push(json!({"step": i, "title": st.title, "result": r}));
     }
     // An undo step only when a step edited ([`Session::shared_step`]); run inside a script, the
