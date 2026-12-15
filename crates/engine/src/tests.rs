@@ -47088,3 +47088,44 @@ fn parameter_error_codes_reach_command_results() {
     assert!(session.run("map.move", &json!({"name": map_name, "to": "0"})).is_ok());
     assert!(session.run("map.basemap", &json!({"name": "none", "color": null})).is_ok());
 }
+
+#[test]
+fn unsupported_document_version_is_coded_before_changing_the_project() {
+    use rustgis_data::error::ErrorCode;
+    let supported = serde_json::to_value(Project::default()).unwrap();
+    let mut future = supported.clone();
+    let version = u64::from(crate::project::READ_FORMAT) + 1;
+    future["format"] = json!(version);
+    let future = future.to_string();
+    let error = Project::from_json(&future).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion));
+    assert!(error.contains(&format!("format {version}")), "{error}");
+    Project::from_json(&supported.to_string()).unwrap();
+
+    for (command, package) in [("project.openText", false), ("project.openText", true), ("project.fromTemplate", false)] {
+        let mut session = Session::new(Project::default());
+        session.project.name = "Keep this project".into();
+        let before = serde_json::to_value(&session.project).unwrap();
+        let error = session.run(command, &json!({"text": future, "package": package})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion), "{command}: {error}");
+        assert_eq!(serde_json::to_value(&session.project).unwrap(), before);
+        session.run(command, &json!({"text": supported.to_string(), "package": package})).unwrap();
+    }
+    for command in ["map.import", "style.import", "task.import"] {
+        let mut session = Session::new(Project::default());
+        let before = serde_json::to_value(&session.project).unwrap();
+        let error = session.run(command, &json!({"text": future})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion), "{command}: {error}");
+        assert_eq!(serde_json::to_value(&session.project).unwrap(), before);
+    }
+    let mut peer = Session::new(Project::default());
+    let before = serde_json::to_value(&peer.project).unwrap();
+    let error = peer.open_peer_text(crate::Peer::Embedder, &future).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion));
+    assert_eq!(serde_json::to_value(&peer.project).unwrap(), before);
+    peer.open_peer_text(crate::Peer::Embedder, &supported.to_string()).unwrap();
+    for text in ["not JSON", r#"{"format":"future"}"#, r#"{"format":2,"requires":["future-capability"]}"#] {
+        let error = Project::from_json(text).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), None, "{error}");
+    }
+}

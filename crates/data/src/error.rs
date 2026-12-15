@@ -79,6 +79,11 @@ error_codes! {
         "A required command parameter was not supplied.",
         "Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.",
     ),
+    UnsupportedDocumentVersion => (
+        "error.unsupported-document-version",
+        "The saved document uses a format version this RustGIS cannot read.",
+        "Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.",
+    ),
     InvalidParameter => (
         "error.invalid-parameter",
         "A supplied command parameter has an unsupported type, value or size.",

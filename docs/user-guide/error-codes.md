@@ -72,3 +72,9 @@ A required command parameter was not supplied.
 A supplied command parameter has an unsupported type, value or size.
 
 **What to do:** Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.
+
+### `error.unsupported-document-version` { #error.unsupported-document-version }
+
+The saved document uses a format version this RustGIS cannot read.
+
+**What to do:** Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.
