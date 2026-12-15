@@ -11961,6 +11961,9 @@ struct Repelled {
     placed: std::collections::HashMap<rustgis_map::LabelKey, RepelPlaced>,
     /// Those left out for want of room.
     crowded: std::collections::HashSet<rustgis_map::LabelKey>,
+    /// Those of a class that repels whose feature is out of sight (in a tilted view), which the
+    /// pass can't move: it has no point to start from.
+    unstarted: std::collections::HashSet<rustgis_map::LabelKey>,
     /// Those whose preview View Unplaced shows, in the order of the placement's.
     unplaced: Vec<rustgis_map::LabelKey>,
 }
@@ -11974,8 +11977,14 @@ impl Repelled {
         // (As many as the placement reads.)
         for c in cands.iter().take(MOST_HEADS) {
             let l = &c.label;
-            let Some(feature) = l.collide.callout_anchor.map(|[ax, ay]| [l.x + ax, l.y + ay]) else { continue };
-            if !(c.marks_point || c.repel.is_some()) || !feature.iter().all(|v| v.is_finite()) {
+            let Some(feature) = l.collide.callout_anchor.map(|[ax, ay]| [l.x + ax, l.y + ay]).filter(|f| f.iter().all(|v| v.is_finite()))
+            else {
+                if c.repel.is_some() {
+                    out.unstarted.insert(c.key);
+                }
+                continue;
+            };
+            if !(c.marks_point || c.repel.is_some()) {
                 continue;
             }
             let Some(repel) = c.repel else {
@@ -12016,6 +12025,16 @@ impl Repelled {
     /// that shows more of them than the placement did: their places in `out` then, with a line
     /// back to the feature of each that ends away from it, and the rest shown as unplaced.
     fn apply(self, out: &mut Placement, obstacles: &Obstacles, w: f32, h: f32, show_unplaced: bool) {
+        // Crowded ones the pass can't move are left out as one at a time leaves them: counted
+        // (but one a tilted view's other band placed).
+        let unmoved = self.crowded.intersection(&self.unstarted).filter(|k| !self.placed.contains_key(k)).count();
+        if unmoved > 0 {
+            approximations::note_loss(
+                "repel_unstarted".into(),
+                rustgis_data::loss::LossCode::ApproximatedLabelRepel,
+                format!("{unmoved} crowded label(s) whose feature is out of sight were placed one at a time"),
+            );
+        }
         let crowded = |s: &RepelStart| self.crowded.contains(&s.key) || self.placed.get(&s.key).is_some_and(|p| !p.own && !p.reshaped);
         let round = |s: &RepelStart| repel::grown(&s.text, 2.0 * (s.text[3] - s.text[1]));
         // Round a crowded one: within twice their heights of it, placed where they are.
@@ -15559,6 +15578,29 @@ mod tests {
         let own = s.own.expect("its marker");
         assert!(own[2] <= s.text[0] && own[1] >= s.text[3], "{own:?} off {:?}", s.text);
     }
+
+    /// A crowded label whose feature is out of sight (a tilted view's), which the pass can't move,
+    /// is counted as placed one at a time (#4528); one whose feature is in sight is moved and says
+    /// nothing.
+    #[test]
+    fn repel_counts_crowded_labels_it_cant_start() {
+        let said = |in_sight: bool| {
+            let cands = (0..2u64).map(|i| {
+                let mut l = label("Crowded", 100.0, None, 0.0);
+                l.collide.callout_anchor = (i == 0 || in_sight).then_some([0.0, 30.0]);
+                Candidate { repel: Some(rustgis_map::LabelRepel::default()), marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+            });
+            let _ = approximations::take();
+            place_labels_with_previews(cands, Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+            approximations::take().into_iter().filter(|n| n.contains("whose feature is out of sight")).collect::<Vec<_>>()
+        };
+        let notes = said(false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].text, "1 crowded label(s) whose feature is out of sight were placed one at a time");
+        assert_eq!(notes[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel));
+        assert!(said(true).is_empty());
+    }
+
     /// A look at the grid stops at the first cell that takes it past its bound, saying so and
     /// telling none; within it, it says how many entries it went through.
     #[test]
