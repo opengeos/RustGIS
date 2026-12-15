@@ -52,9 +52,9 @@ A date-time was written to a date field, which keeps only the day, so the time o
 
 An exported frame shows only the middle of the map view, because fitting the whole view into it would zoom the map out past its farthest zoom.
 
-**Where you see it:** an animation exported as frames (`animation.export`) smaller than the map view, with keyframes near the map's farthest zoom. The notice gives how much of the view's width and height the frames hold.
+**Where you see it:** an animation exported as frames (`animation.export`) smaller than the map view, with keyframes near the map's farthest zoom; likewise a map (`share.exportMap`, PNG or GeoTIFF), an orbit (`map.exportOrbit`) or a time animation (`time.export`) given a size smaller than a view zoomed out near the farthest zoom. The notice gives how much of the view's width and height the frames hold (for a turned view's GeoTIFF, drawn north up, of the box around the view).
 
-**What to do:** Set the keyframes at a closer scale, or export larger frames (up to 1920 × 1080).
+**What to do:** Set the keyframes at a closer scale, or export larger frames (up to 1920 × 1080). A map can be exported up to 8000 points a side, and an orbit up to 4096; zoom in before exporting them.
 
 ### `dropped.column` { #dropped.column }
 
@@ -451,13 +451,14 @@ the moves belong to.
 ### `dropped.callout-line` { #dropped.callout-line }
 
 A callout's line back to its feature was left out: Convert To Annotation could not give the feature's
-point in longitude and latitude, a saved callout line setting of a label class did not read when a
-project was opened, the fields its lines start at were deleted or are missing from the layer a style
-was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a
-project opened or a layer file added). The label is drawn without that line.
+point in longitude and latitude, or converted labels moved apart (repel) whose class has callouts
+off, a saved callout line setting of a label class did not read when a project was opened, the
+fields its lines start at were deleted or are missing from the layer a style was put on, or a layer
+no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer
+file added). The label is drawn without that line.
 
-**Where you see it:** converting a layer's labels (`labels.convert`) whose class has callouts, for
-a label with a line; opening a project whose label class holds a callout line setting that is
+**Where you see it:** converting a layer's labels (`labels.convert`) whose class has callouts or
+repels, for a label with a line; opening a project whose label class holds a callout line setting that is
 not two field names; deleting `FROM_X` or `FROM_Y` from an annotation; or applying a style or
 pasting symbology onto a layer without the annotation fields (repairing a data source without them,
 or with them as text, is refused instead). Refreshing a service, replacing a GeoPackage table's
@@ -466,7 +467,8 @@ keeps the setting and says so: the labels are drawn without a line, and the line
 the fields do.
 
 **What to do:** Convert the layer again in a coordinate system that can give longitude and
-latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.
+latitude, or draw the line yourself; for a saved setting, convert the layer's labels again; for
+labels moved apart (repel), undo the conversion, turn the class's callouts on and convert again.
 
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
