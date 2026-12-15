@@ -11811,7 +11811,7 @@ mod tests {
         assert_eq!(C::from_message(&combined), None, "{combined}");
         let combined = super::gdal_fallback_error(path, &unclassified, &final_message);
         assert_eq!(C::from_message(&combined), Some(C::FileNotFound));
-        let other = DataError::Io(Error::new(ErrorKind::Other, "other system failure"));
+        let other = DataError::Io(Error::other("other system failure"));
         let combined = super::gdal_fallback_error(path, &other, &unknown.with_context(path));
         assert_eq!(C::from_message(&combined), None, "{combined}");
     }
