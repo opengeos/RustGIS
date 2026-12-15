@@ -354,6 +354,7 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
         app.ask_save(&name, &[ext.as_str()], tl!("Converted data"), move |app, picked| {
             let Some(path) = picked else { return Ok(Value::Null) };
             if app.session.opened != opened || app.workflow.layer != layer || app.workflow.format != format {
+                crate::stale_pick(app, "the project, layer or format");
                 return Ok(Value::Null);
             }
             params["path"] = json!(path);
@@ -1865,10 +1866,11 @@ fn mosaic_section(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
                 let opened = app.session.opened;
                 let before = path.clone();
                 let _ = app.ask_save(&file, &["tif", "tiff"], tl!("GeoTIFF"), move |app, picked| {
-                    if let Some(path) = picked
-                        && app.session.opened == opened
-                        && app.workflow.mosaic.path == before
-                    {
+                    if let Some(path) = picked {
+                        if app.session.opened != opened || app.workflow.mosaic.path != before {
+                            crate::stale_pick(app, "the project or mosaic output");
+                            return Ok(Value::Null);
+                        }
                         app.workflow.mosaic.path = path;
                     }
                     Ok(Value::Null)
@@ -1898,6 +1900,7 @@ fn mosaic_section(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
         let _ = app.ask_open_file(None, rustgis_engine::data::raster::READ_EXTENSIONS, Some(tl!("Rasters")), move |app, picked| {
             let Some(path) = picked else { return Ok(Value::Null) };
             if app.session.opened != owner.0 || app.session.map().name.to_ascii_lowercase() != owner.1 {
+                crate::stale_pick(app, "the project or map");
                 return Ok(Value::Null);
             }
             if !app.workflow.mosaic.inputs.iter().any(|(n, f)| *f && *n == path) {

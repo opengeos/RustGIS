@@ -653,13 +653,16 @@ fn pick_path_field(
     let field_name = f.name.clone();
     let then = move |app: &mut RustGisApp, picked: Option<String>| -> Result<Value, String> {
         if let Some(path) = picked {
-            match app.ui.plugin_dialog.open.as_mut() {
-                Some(d) if d.id == dialog => {
+            let open = app.ui.plugin_dialog.open.as_ref().map(|d| d.id);
+            if open == Some(dialog) {
+                if let Some(d) = app.ui.plugin_dialog.open.as_mut() {
                     d.values.insert(field_name, json!(path));
                 }
+            } else if open.is_none() {
                 // No open dialog while this frame draws it (sync test picker).
-                None => *slot.borrow_mut() = Some(path),
-                Some(_) => {}
+                *slot.borrow_mut() = Some(path);
+            } else {
+                crate::stale_pick(app, "the plugin dialog");
             }
         }
         Ok(Value::Null)

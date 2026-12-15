@@ -4424,6 +4424,7 @@ fn finish_tool_run(
                 }
                 let Some(path) = picked else { return Ok(Value::Null) };
                 if app.session.opened != opened || app.gp.tool != Some(spec.id) {
+                    crate::stale_pick(app, "the tool or project");
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);
@@ -4886,9 +4887,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
                 let tool = spec.id;
                 let _ = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
-                    if let Some(path) = picked
-                        && app.gp.tool == Some(tool)
-                    {
+                    if let Some(path) = picked {
+                        if app.gp.tool != Some(tool) {
+                            crate::stale_pick(app, "the tool");
+                            return Ok(Value::Null);
+                        }
                         app.gp.values.insert(param, path);
                     }
                     Ok(Value::Null)
@@ -5024,9 +5027,11 @@ fn pick_tool_folder_or_save(
 ) {
     if d.kind == "folder" {
         let _ = app.ask_folder(None, move |app, picked| {
-            if let Some(path) = picked
-                && app.gp.tool == Some(tool)
-            {
+            if let Some(path) = picked {
+                if app.gp.tool != Some(tool) {
+                    crate::stale_pick(app, "the tool");
+                    return Ok(Value::Null);
+                }
                 app.gp.values.insert(param, path);
             }
             Ok(Value::Null)
@@ -5035,9 +5040,11 @@ fn pick_tool_folder_or_save(
         let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
         let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
         let _ = app.ask_save(&name, &exts, label, move |app, picked| {
-            if let Some(path) = picked
-                && app.gp.tool == Some(tool)
-            {
+            if let Some(path) = picked {
+                if app.gp.tool != Some(tool) {
+                    crate::stale_pick(app, "the tool");
+                    return Ok(Value::Null);
+                }
                 app.gp.values.insert(param, path);
             }
             Ok(Value::Null)

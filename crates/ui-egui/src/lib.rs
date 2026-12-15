@@ -1943,6 +1943,11 @@ const CAPTURE_MIN_DPI: f64 = 36.0;
 /// hands over on coming back is taken whole into a track.
 pub const FIXES_KEPT: usize = 200_000;
 
+/// Says a path picked for an action was not used because what it was for changed meanwhile.
+pub(crate) fn stale_pick(app: &mut RustGisApp, what: &str) {
+    app.session.notify(i18n::fmt("Not used: {what} changed while the picker was open. Choose it again.", &[("what", what)]), true);
+}
+
 /// Whether an export target captured with a picker is still the same one in the same project/map.
 fn export_target_alive(app: &RustGisApp, table: bool, id: u32, instance: Option<u64>, opened: u64, owner: &dialogs::MapOwner) -> bool {
     if table {
@@ -2165,6 +2170,9 @@ pub struct RustGisApp {
     path_thens: std::collections::HashMap<u64, PathThen>,
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     next_path_then: u64,
+    /// Counts Export Orbit picker requests so a stale answer cannot clear a newer one's state.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the browser has no system file picker"))]
+    orbit_request_next: u64,
     /// Live Symbology class-colour picker drag preview (#314, #889), held on the app so external
     /// commands (MCP relay, plugins, file bridge, `run`) never capture an uncommitted preview in
     /// undo history and map switches clean up the preview in its originating map.
@@ -2528,6 +2536,7 @@ impl RustGisApp {
             path_thens: std::collections::HashMap::new(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             next_path_then: 1,
+            orbit_request_next: 1,
             class_color_drag: None,
             label_color_drag: None,
             label_size_drag: None,
@@ -6858,6 +6867,7 @@ impl RustGisApp {
                         return Ok(Value::Null);
                     };
                     if app.session.opened != opened {
+                        stale_pick(app, "the project");
                         clear(app);
                         return Ok(Value::Null);
                     }
@@ -6922,6 +6932,7 @@ impl RustGisApp {
                             if app.session.opened != opened
                                 || app.session.project.layouts.get(li).map(|l| l.instance_id()) != layout_instance
                             {
+                                stale_pick(app, "the project or layout");
                                 return Ok(Value::Null);
                             }
                             // Drawn on a thread of its own, with progress and Cancel in the status bar.
@@ -6966,6 +6977,7 @@ impl RustGisApp {
                     return self.ask_save(&suggested, &["pdf", "png"], tl!("PDF or PNG"), move |app, picked| {
                         if let Some(path) = picked {
                             if app.session.opened != opened || app.session.project.reports.get(i).map(|r| r.name.clone()) != report_name {
+                                stale_pick(app, "the project or report");
                                 return Ok(Value::Null);
                             }
                             // Drawn on a thread of its own, with progress and Cancel in the status bar: a
@@ -6994,6 +7006,7 @@ impl RustGisApp {
                             if app.session.opened != opened
                                 || app.session.project.layouts.get(li).map(|l| l.instance_id()) != Some(layout_instance)
                             {
+                                stale_pick(app, "the project or layout");
                                 return Ok(Value::Null);
                             }
                             return app.run("layout.save", json!({"layout": li, "path": path}));
@@ -7060,6 +7073,7 @@ impl RustGisApp {
                     return self.ask_save(&name, &["rgisfield"], tl!("RustGIS field package"), move |app, picked| {
                         let Some(path) = picked else { return Ok(Value::Null) };
                         if !owner.holds(&app.session) {
+                            stale_pick(app, "the project or map");
                             return Ok(Value::Null);
                         }
                         let mut params = p;
@@ -7082,6 +7096,7 @@ impl RustGisApp {
                             rustgis_engine::cmd::field::forget_new_areas(&mut self.session, areas);
                             self.session.notify(e.clone(), true);
                         })?;
+                let made_areas: Vec<String> = self.session.project.offline_areas.iter().skip(areas).map(|a| a.name.clone()).collect();
                 if self.services.download.is_some() {
                     // Not handed over (the failure is said): the area made for it goes too.
                     if self.download(&name, bytes) {
@@ -7089,11 +7104,11 @@ impl RustGisApp {
                             self.session.say(note);
                         }
                     } else {
-                        rustgis_engine::cmd::field::forget_new_areas(&mut self.session, areas);
+                        rustgis_engine::cmd::field::forget_areas(&mut self.session, &made_areas);
                     }
                     // An offline area made for the package is a change to the project, to be saved:
                     // Bring Back needs it. (Saving here runs no command, so nothing else marks it.)
-                    if self.session.project.offline_areas.len() > areas {
+                    if !made_areas.is_empty() {
                         self.session.mark_unsaved();
                     }
                 } else {
@@ -7101,22 +7116,25 @@ impl RustGisApp {
                         rustgis_engine::cmd::items::ITEMS.iter().find(|i| i.0 == kind).map_or(("json", "File"), |i| (i.1, i.2));
                     let label = tl!(label).to_string();
                     return self.ask_save(&name, &[ext], &label, move |app, picked| {
-                        if app.session.opened != opened {
-                            return Ok(Value::Null);
-                        }
                         let Some(path) = picked else {
-                            rustgis_engine::cmd::field::forget_new_areas(&mut app.session, areas);
+                            if app.session.opened == opened {
+                                rustgis_engine::cmd::field::forget_areas(&mut app.session, &made_areas);
+                            }
                             return Ok(Value::Null);
                         };
+                        if app.session.opened != opened {
+                            stale_pick(app, "the project");
+                            return Ok(Value::Null);
+                        }
                         if let Err(e) = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
-                            rustgis_engine::cmd::field::forget_new_areas(&mut app.session, areas);
+                            rustgis_engine::cmd::field::forget_areas(&mut app.session, &made_areas);
                             return Err(e.to_string());
                         }
                         for note in notes {
                             app.session.say(note);
                         }
                         app.session.notify(i18n::fmt("Saved {name}", &[("name", &path)]), false);
-                        if app.session.project.offline_areas.len() > areas {
+                        if made_areas.iter().any(|name| app.session.project.offline_areas.iter().any(|a| a.name == *name)) {
                             app.session.mark_unsaved();
                         }
                         Ok(Value::Null)
@@ -7147,9 +7165,11 @@ impl RustGisApp {
                 {
                     let opened = self.session.opened;
                     return self.ask_folder(None, move |app, picked| {
-                        if let Some(dir) = picked
-                            && app.session.opened == opened
-                        {
+                        if let Some(dir) = picked {
+                            if app.session.opened != opened {
+                                stale_pick(app, "the project");
+                                return Ok(Value::Null);
+                            }
                             return app.run("project.addFolder", json!({"path": dir}));
                         }
                         Ok(Value::Null)
@@ -7355,9 +7375,11 @@ impl RustGisApp {
                 let suggested = format!("{name}.{ext}");
                 let owner = dialogs::MapOwner::of(&self.session);
                 return self.ask_save(&suggested, &[ext], tl!(label), move |app, picked| {
-                    if let Some(path) = picked
-                        && owner.holds(&app.session)
-                    {
+                    if let Some(path) = picked {
+                        if !owner.holds(&app.session) {
+                            stale_pick(app, "the project or map");
+                            return Ok(Value::Null);
+                        }
                         return app.run(cmd, json!({"path": path}));
                     }
                     Ok(Value::Null)
@@ -7417,6 +7439,7 @@ impl RustGisApp {
                             if app.session.opened != opened
                                 || app.session.project.presentations.get(i).map(|r| r.name.clone()) != presentation_name
                             {
+                                stale_pick(app, "the project or presentation");
                                 return Ok(Value::Null);
                             }
                             return app.run("presentation.export", json!({"presentation": i, "path": path}));
@@ -7550,9 +7573,11 @@ impl RustGisApp {
                 let name = format!("{} animation.zip", self.session.map().name);
                 let owner = dialogs::MapOwner::of(&self.session);
                 return self.ask_save(&name, &["zip"], tl!("PNG frames (zip)"), move |app, picked| {
-                    if let Some(path) = picked
-                        && owner.holds(&app.session)
-                    {
+                    if let Some(path) = picked {
+                        if !owner.holds(&app.session) {
+                            stale_pick(app, "the project or map");
+                            return Ok(Value::Null);
+                        }
                         return app.run("animation.export", json!({"path": path}));
                     }
                     Ok(Value::Null)
@@ -7583,24 +7608,29 @@ impl RustGisApp {
                 let dialog = self.dialogs.open == Some("exportOrbit");
                 let opened = self.dialogs.opened;
                 let owner = dialogs::MapOwner::of(&self.session);
+                let request = self.orbit_request_next;
+                self.orbit_request_next = self.orbit_request_next.wrapping_add(1);
                 if dialog {
                     self.dialogs.orbit_picking = true;
+                    self.dialogs.orbit_request = Some(request);
                 }
                 return self.ask_save(&name, &["gif", "zip"], tl!("Animated GIF or PNG frames (zip)"), move |app, picked| {
                     if !dialog {
                         let Some(path) = picked else { return Ok(Value::Null) };
                         if !owner.holds(&app.session) {
+                            stale_pick(app, "the project or map");
                             return Ok(Value::Null);
                         }
                         args["path"] = json!(path);
                         return exportjob::start(app, "map.exportOrbit", args);
                     }
-                    if app.dialogs.opened != opened {
-                        return Ok(Value::Null);
+                    if app.dialogs.orbit_request == Some(request) {
+                        app.dialogs.orbit_picking = false;
+                        app.dialogs.orbit_request = None;
                     }
-                    app.dialogs.orbit_picking = false;
                     let Some(path) = picked else { return Ok(Value::Null) };
-                    if app.dialogs.open != Some("exportOrbit") || !owner.holds(&app.session) {
+                    if app.dialogs.opened != opened || app.dialogs.open != Some("exportOrbit") || !owner.holds(&app.session) {
+                        stale_pick(app, "the project, map or Export Orbit dialog");
                         return Ok(Value::Null);
                     }
                     args["path"] = json!(path);
@@ -7714,6 +7744,7 @@ impl RustGisApp {
                 return self.ask_save(&name, &["tif", "tiff"], tl!("GeoTIFF"), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
+                            stale_pick(app, "the project or map");
                             return Ok(Value::Null);
                         }
                         let alive = if let Some((i, id, kind)) = &tile_target {
@@ -7724,6 +7755,7 @@ impl RustGisApp {
                             false
                         };
                         if !alive {
+                            stale_pick(app, "the layer or tile layer");
                             return Ok(Value::Null);
                         }
                         let params = match tile {
@@ -7746,6 +7778,7 @@ impl RustGisApp {
                 return self.ask_save(&name, &["png", "tif", "tiff"], tl!("PNG image or GeoTIFF"), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
+                            stale_pick(app, "the project or map");
                             return Ok(Value::Null);
                         }
                         // 192 DPI, or the most a view too large for it holds (the export says so).
@@ -7792,6 +7825,7 @@ impl RustGisApp {
                     return self.ask_open_file(None, &["gpkg"], Some(label), move |app, picked| {
                         if let Some(path) = picked {
                             if !export_target_alive(app, table, id, target_instance, opened, &owner) {
+                                stale_pick(app, if table { "the project or table" } else { "the project, map or layer" });
                                 return Ok(Value::Null);
                             }
                             let mut args = json!({"path": path});
@@ -7813,6 +7847,7 @@ impl RustGisApp {
                 return self.ask_save(&name, &[ext.as_str()], label, move |app, picked| {
                     if let Some(path) = picked {
                         if !export_target_alive(app, table, id, target_instance, opened, &owner) {
+                            stale_pick(app, if table { "the project or table" } else { "the project, map or layer" });
                             return Ok(Value::Null);
                         }
                         // The format chosen decides: its extension is added unless it was typed (a dot
@@ -15645,6 +15680,41 @@ mod desktop_path_picker_tests {
         inbox.lock().unwrap().push(PickedPaths::new(purpose, vec!["/tmp/stale-layout.png".into()]));
         app.take_picked_paths(&egui::Context::default());
         assert!(app.export_job.is_none(), "a replaced project's layout is not exported");
+        assert!(
+            app.session
+                .notices
+                .iter()
+                .any(|notice| notice.text.contains("Not used: the project or layout changed while the picker was open")),
+            "{:?}",
+            app.session.notices
+        );
+    }
+
+    #[test]
+    fn a_stale_orbit_answer_does_not_clear_a_newer_picker() {
+        let (mut app, inbox, asked) = app_with_path_picker();
+        let ctx = egui::Context::default();
+        app.run("ui.dialog", json!({"name": "exportOrbit"})).unwrap();
+        app.run("ui.exportOrbit", json!({"frames": 3, "turn": 90, "width": 96, "height": 64})).unwrap();
+        let old = asked.lock().unwrap().last().cloned().unwrap();
+        // The dialog is reopened and a second picker starts before the first answers.
+        app.run("ui.dialog", json!({"name": "exportOrbit"})).unwrap();
+        assert!(!app.dialogs.orbit_picking);
+        app.run("ui.exportOrbit", json!({"frames": 3, "turn": 90, "width": 96, "height": 64})).unwrap();
+        let new = asked.lock().unwrap().last().cloned().unwrap();
+        assert!(app.dialogs.orbit_picking);
+        inbox.lock().unwrap().push(PickedPaths::new(old, vec!["/tmp/old.gif".into()]));
+        app.take_picked_paths(&ctx);
+        assert!(app.dialogs.orbit_picking, "the newer picker still owns the disabled button");
+        assert_eq!(app.dialogs.open, Some("exportOrbit"));
+        assert!(
+            app.session.notices.iter().any(|notice| notice.text.contains("Not used: the project, map or Export Orbit dialog")),
+            "{:?}",
+            app.session.notices
+        );
+        inbox.lock().unwrap().push(PickedPaths::new(new, Vec::new()));
+        app.take_picked_paths(&ctx);
+        assert!(!app.dialogs.orbit_picking);
     }
 
     #[test]

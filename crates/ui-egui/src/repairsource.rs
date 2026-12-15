@@ -158,14 +158,19 @@ fn repair_path_picked(
     saved: &str,
 ) -> Result<serde_json::Value, String> {
     let Some(path) = picked else { return Ok(serde_json::Value::Null) };
-    match app.dialogs.repair.as_mut() {
-        Some(form) if app.dialogs.open == Some("repairSource") && form.owner == *owner && form.target == target && form.saved == saved => {
+    let open = app.dialogs.open == Some("repairSource");
+    let matched =
+        app.dialogs.repair.as_ref().is_some_and(|form| open && form.owner == *owner && form.target == target && form.saved == saved);
+    if matched {
+        if let Some(form) = app.dialogs.repair.as_mut() {
             form.path = path;
             form.reset_listing();
         }
+    } else if app.dialogs.repair.is_none() && open {
         // The form is taken out of the app while this frame draws it (sync test picker).
-        None => *slot.borrow_mut() = Some(path),
-        Some(_) => {}
+        *slot.borrow_mut() = Some(path);
+    } else {
+        crate::stale_pick(app, "the repair dialog");
     }
     Ok(serde_json::Value::Null)
 }

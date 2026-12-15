@@ -109,6 +109,9 @@ pub struct Dialogs {
     pub gpkg_mode: &'static str,
     /// Export Orbit's file picker is open: the button stays disabled until it answers.
     pub orbit_picking: bool,
+    /// The request id owning `orbit_picking`, so a stale answer cannot clear a newer picker.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the browser has no system file picker"))]
+    pub(crate) orbit_request: Option<u64>,
     /// The layer Export Features was opened on (its id and instance), exported whatever is
     /// selected while the dialog stays open.
     pub export_layer: Option<(u32, u64)>,
@@ -2700,10 +2703,11 @@ fn add_for_editing(app: &mut RustGisApp, address: String) -> Result<(), String> 
 fn pick_gpkg_file(app: &mut RustGisApp) {
     let opened = app.dialogs.opened;
     let _ = app.ask_open_file(None, &["gpkg"], Some(tl!("GeoPackage")), move |app, picked| {
-        if app.dialogs.open == Some("gpkgAddLayer")
-            && app.dialogs.opened == opened
-            && let Some(path) = picked
-        {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("gpkgAddLayer") || app.dialogs.opened != opened {
+                crate::stale_pick(app, "the dialog");
+                return Ok(Value::Null);
+            }
             app.dialogs.a = path;
         }
         Ok(Value::Null)
@@ -2952,10 +2956,11 @@ fn gpkg_discard(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
 fn pick_tile_archive(app: &mut RustGisApp) {
     let opened = app.dialogs.opened;
     let _ = app.ask_open_file(None, &["pmtiles", "mbtiles"], Some(tl!("Tile archive")), move |app, picked| {
-        if app.dialogs.open == Some("addTiles")
-            && app.dialogs.opened == opened
-            && let Some(path) = picked
-        {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
+                crate::stale_pick(app, "the dialog");
+                return Ok(Value::Null);
+            }
             app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
             app.dialogs.text = path;
         }
@@ -2968,10 +2973,11 @@ fn pick_tile_archive(app: &mut RustGisApp) {
 fn pick_style_file(app: &mut RustGisApp) {
     let opened = app.dialogs.opened;
     let _ = app.ask_open_file(None, &["json"], Some(tl!("MapLibre style")), move |app, picked| {
-        if app.dialogs.open == Some("addTiles")
-            && app.dialogs.opened == opened
-            && let Some(path) = picked
-        {
+        if let Some(path) = picked {
+            if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
+                crate::stale_pick(app, "the dialog");
+                return Ok(Value::Null);
+            }
             app.dialogs.mode = "style";
             app.dialogs.text = path;
         }
