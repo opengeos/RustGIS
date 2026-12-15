@@ -283,6 +283,7 @@ fn a_style_with_line_fields_applied_to_a_layer_without_them_drops_the_setting_an
         labels: ann.labels.clone(),
         transparency: ann.transparency,
         levels_unread: 0,
+        stroke_repairs: Default::default(),
     };
     s.project.styles.push(style);
     // Onto the annotation itself, which has the fields: kept, and nothing said.
