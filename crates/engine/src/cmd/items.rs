@@ -854,8 +854,9 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     l.labels = labels;
     let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new(), callout_lines: 0 };
     // Callout lines from fields the layer can't give come from another layer, so they can't come
-    // back: the setting goes, and is said (#4558), for pasted symbology too (its fields are only
-    // checked when its labels are on).
+    // back: the setting goes whatever state the layer's labels are in (kept, it would name fields
+    // that aren't there), and is said when its class drew lines (#4558). Pasted symbology is
+    // dropped here too: the paste refuses a missing field only when the copied labels are on.
     // (A layer with no fields yet takes them from its source later, as when opening: nothing is dropped.)
     if !l.dataset.fields.is_empty() {
         put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
