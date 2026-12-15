@@ -38,6 +38,32 @@ fn the_read_budget_option_reaches_whole_chunked_reads() {
 }
 
 #[test]
+fn an_indexed_geopackage_clip_reports_an_area_over_the_read_budget() {
+    let dir = TempDir::new("gpkg-clip-budget");
+    let mut data = Dataset::new("points", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
+    for x in 0..50 {
+        data.push_next(Some(Geometry::Point(Coord::new(f64::from(x), 0.0))), vec![Value::Text("x".repeat(40_000))]);
+    }
+    let input = dir.0.join("points.gpkg");
+    io::write_path(&data, &input).unwrap();
+
+    let mut mask = Dataset::new("mask", GeometryType::Polygon, vec![]);
+    let ring = [(-1.0, -1.0), (30.0, -1.0), (30.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(x, y)| Coord::new(x, y));
+    mask.push_next(Some(Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![]);
+    let mask_path = dir.0.join("mask.geojson");
+    io::write_path(&mask, &mask_path).unwrap();
+
+    let add = format!("layer.addData={}", json!({"path": input, "stream": true, "name": "points"}));
+    let mask = format!("layer.addData={}", json!({"path": mask_path, "name": "mask"}));
+    let run = format!("gp.run={}", json!({"tool": "clip", "params": {"input": "points", "clip": "mask"}}));
+    let args = ["run", "--no-plugins", "--worldview", "default", "--read-budget-mib", "1", "--cmd", &add, "--cmd", &mask, "--cmd", &run];
+    let out = command(&dir, &args).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the area exceeded the read budget");
+    assert!(err.contains("the requested area exceeds the read budget; use a smaller clip area"), "{err}");
+}
+
+#[test]
 fn a_set_read_budget_is_given_up_to_the_room_and_a_lower_one_is_said() {
     let dir = TempDir::new("read-budget-room");
     // On a 2 GiB computer Automatic plans for a quarter, 512 MiB; a set cap gets up to three
