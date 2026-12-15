@@ -1481,7 +1481,7 @@ fn kept_line(drawn: Option<&Site>) -> (Option<Coord>, bool) {
 /// The notice for `n` callout lines of layer `name` that couldn't be kept.
 fn lost_lines_note(name: &str, n: usize) -> NoticeText {
     NoticeText::format(
-        "{name}: {n} callout line(s) couldn't be kept (the feature's point has no longitude and latitude), so those labels have no line",
+        "{name}: {n} callout line(s) couldn't be kept (the feature's point couldn't be given in longitude and latitude), so those labels have no line",
         [("name", name.to_string().into()), ("n", n.to_string().into())],
     )
 }
