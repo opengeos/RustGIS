@@ -1,11 +1,13 @@
 //! The production decoded Fetch-body reader, also exercised by the Chrome regression fixture.
 //! Range/budget decisions follow #4007; cancellation must not delay or replace a refusal.
-use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::range_len;
+use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::{part_len, range_len};
 use wasm_bindgen::JsCast as _;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Error {
     Range,
+    /// A part answered as one (206) with more octets than asked for (#4590).
+    LongerPart,
     TooLarge(u64),
     HeaderTooLarge(u64),
     Stalled,
@@ -103,7 +105,10 @@ pub(crate) async fn read(
     // without ranges, however large. The decoded bytes only: a gzipped answer's header gives
     // its wire length, which can pass the range while the file fits.
     let range_cap = range.filter(|_| whole).and_then(|(a, b)| range_len(a, b)).map(|n| n.saturating_add(1)).filter(|&n| n <= max);
-    let read_max = range_cap.unwrap_or(max);
+    // A part answered as one (206) holds no more than was asked for: a longer body isn't that
+    // part, whatever its `Content-Range` says (#4590).
+    let part_cap = part_len(range, tail).filter(|&n| resp.status() == 206 && n <= max);
+    let read_max = range_cap.or(part_cap).unwrap_or(max);
     let no_ranges = whole_tail.is_some() || range_cap.is_some();
     // Fonts are at most about 10 MB and plugins 64 MB; refuse anything larger than allowed, by
     // header when there is one and by the downloaded size otherwise.
@@ -114,6 +119,9 @@ pub(crate) async fn read(
         // the desktop, so it is downloaded whole.
         if no_ranges {
             return Err(Error::Range);
+        }
+        if part_cap.is_some() {
+            return Err(Error::LongerPart);
         }
         return Err(Error::HeaderTooLarge(len));
     }
@@ -155,6 +163,9 @@ pub(crate) async fn read(
                 cancel(reader.cancel());
                 if no_ranges {
                     return Err(Error::Range);
+                }
+                if part_cap.is_some() {
+                    return Err(Error::LongerPart);
                 }
                 return Err(Error::TooLarge(max));
             }

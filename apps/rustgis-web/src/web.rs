@@ -921,10 +921,10 @@ async fn fetch_reached(
             if !resp.ok() {
                 return Err(refused(&resp));
             }
-            // A range answered (206) with other octets than asked for: never read as the range
-            // (#4126), and its body let go, as `body::read` does with the answers it refuses.
+            // A range or the last bytes answered (206) with other octets than asked for: never read
+            // as them (#4126, #4590), and its body let go, as `body::read` does with the answers it refuses.
             let content_range = resp.headers().get("content-range").ok().flatten();
-            if let Some(why) = crate::request::other_octets_refused(&url, range, resp.status(), content_range.as_deref()) {
+            if let Some(why) = crate::request::other_octets_refused(&url, range, tail, resp.status(), content_range.as_deref()) {
                 if let Some(stream) = resp.body() {
                     body::cancel(stream.cancel());
                 }
@@ -932,6 +932,7 @@ async fn fetch_reached(
             }
             let bytes = body::read(&resp, max, range, tail, abort.as_ref(), deadline, err).await.map_err(|error| match error {
                 body::Error::Range => message_with_address(&url, cache::NO_RANGES),
+                body::Error::LongerPart => message_with_address(&url, &cache::longer_part(range, tail)),
                 body::Error::TooLarge(limit) => format!("{LARGER_THAN} {limit} bytes"),
                 body::Error::HeaderTooLarge(len) => format!("{len} bytes is too large"),
                 body::Error::Stalled => {
