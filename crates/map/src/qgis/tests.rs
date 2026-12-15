@@ -2067,6 +2067,10 @@ fn arrow_lines_carry_over_as_arrows() {
     assert_eq!((a.end_width, a.head_length, a.heads), (0.0, crate::symbology::MAX_ARROW_SIZE, ArrowHeads::End));
     assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "heads of a kind RustGIS doesn't read (7)"), "{:?}", report.notes);
+    // A long unread value is quoted in part.
+    let long = format!(r#"<Option name="arrow_type" value="{}"/>"#, "x".repeat(500));
+    let (_, report) = read(&arrow_qml("1", &long, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert!(said(&report, NoteKind::Approximated, &format!("({}…), drawn whole", "x".repeat(16))), "{:?}", report.notes);
     // As are curve and repeat settings that don't read: taken as on, QGIS's default.
     let (strokes, report) = read(&arrow_qml(
         "1",
@@ -3245,9 +3249,32 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     );
     let mut report = Report::default();
     let s = read_style(&arrow, "roads", &mut report).unwrap();
+    // Beside another stroke too: the colour may be the arrow's.
+    let beside = arrow.replace(
+        r#"<layer class="ArrowLine" enabled="1">"#,
+        r#"<layer class="SimpleLine" enabled="1"><Option type="Map"/></layer><layer class="ArrowLine" enabled="1">"#,
+    );
+    let mut two = Report::default();
+    read_style(&beside, "roads", &mut two).unwrap();
+    assert!(
+        two.notes.iter().any(|n| n.text == "data-defined colours and widths of lines with arrow lines"
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        two.notes
+    );
+    // (And its own settings by expression, such as its width: left out, coded as an arrow's.)
+    let widths = arrow.replace("outlineWidth", "arrowWidth");
+    let mut wide = Report::default();
+    read_style(&widths, "roads", &mut wide).unwrap();
+    assert!(
+        wide.notes.iter().any(|n| n.text.starts_with("data-defined settings of arrow lines")
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        wide.notes
+    );
     assert!(s.line_strokes.is_some_and(|l| l.len() == 1 && l[0].arrow.is_some()));
     assert!(
-        report.notes.iter().any(|n| n.text == "data-defined colours and widths of arrow lines"
+        report.notes.iter().any(|n| n.text == "data-defined colours and widths of lines with arrow lines"
             && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
         "{:?}",
         report.notes

@@ -109,6 +109,16 @@ pub(super) fn left_out<'a>(
     effects
 }
 
+/// A file's value as a note quotes it: its first 16 characters, so a long one neither fills the
+/// note nor keeps a note of its own for each.
+fn echoed(value: &str) -> String {
+    let mut shown: String = value.chars().take(16).collect();
+    if value.chars().nth(16).is_some() {
+        shown.push('…');
+    }
+    shown
+}
+
 /// The most elements a symbol may be nested in, in its file, to be read: a symbol of a project or
 /// layout sits about 10 deep, and each pattern fill or arrow line around it adds 2.
 pub(super) const MAX_SYMBOL_DEPTH: usize = 64;
@@ -218,6 +228,13 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
                         report.approximated(layer, "data-defined settings of one symbol layer, applied to the whole symbol");
                     }
                 }
+                // An arrow line's own (its widths, heads, offset, kinds): with the arrow's code.
+                None if node.attribute("class") == Some("ArrowLine") => report.lost(
+                    layer,
+                    NoteKind::Skipped,
+                    LossCode::DroppedArrowLine,
+                    "data-defined settings of arrow lines (colours, widths, heads, offsets, kinds)",
+                ),
                 None => report.skipped(layer, "data-defined symbol settings (from fields or expressions)"),
             }
         }
@@ -293,9 +310,10 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
     }
     // A line of stacked strokes draws each with its own colour and width.
     if sym.attribute("type") == Some("line") && out.stacked() && (by.stroke.is_some() || by.stroke_width.is_some()) {
-        // (A lone arrow is stacked too: its own colour and outline are its fill symbol's.)
-        if matches!(out.strokes.as_slice(), [s] if s.arrow.is_some()) {
-            report.lost(layer, NoteKind::Skipped, LossCode::DroppedArrowLine, "data-defined colours and widths of arrow lines");
+        // (A lone arrow is stacked too, and its colour and outline are its fill symbol's: with an
+        // arrow among the strokes, the setting may be its own, so it is said with the arrow's code.)
+        if out.strokes.iter().any(|s| s.arrow.is_some()) {
+            report.lost(layer, NoteKind::Skipped, LossCode::DroppedArrowLine, "data-defined colours and widths of lines with arrow lines");
         } else {
             report.skipped(layer, "data-defined colours and widths of a line of several strokes");
         }
@@ -1005,7 +1023,7 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
                 layer,
                 NoteKind::Approximated,
                 LossCode::ApproximatedArrowLine,
-                format!("arrow lines' curve or repeat settings RustGIS doesn't read ({other}), taken as on"),
+                format!("arrow lines' curve or repeat settings RustGIS doesn't read ({}), taken as on", echoed(other)),
             );
             true
         }
@@ -1088,7 +1106,7 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
                     layer,
                     NoteKind::Approximated,
                     LossCode::ApproximatedArrowLine,
-                    format!("arrow lines' heads of a kind RustGIS doesn't read ({other}), drawn at the end"),
+                    format!("arrow lines' heads of a kind RustGIS doesn't read ({}), drawn at the end", echoed(other)),
                 );
                 ArrowHeads::End
             }
@@ -1102,7 +1120,7 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
                     layer,
                     NoteKind::Approximated,
                     LossCode::ApproximatedArrowLine,
-                    format!("arrow lines of a kind RustGIS doesn't read ({other}), drawn whole"),
+                    format!("arrow lines of a kind RustGIS doesn't read ({}), drawn whole", echoed(other)),
                 );
                 ArrowHalf::Whole
             }

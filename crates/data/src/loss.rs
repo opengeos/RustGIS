@@ -308,7 +308,7 @@ loss_codes! {
     DroppedArrowLine => (
         "dropped.arrow-line",
         Dropped,
-        "Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined colours and widths of an arrow line or of its fill symbol.",
+        "Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined settings of an arrow line (its colours, widths, heads, offset and kinds), of its fill symbol, or of a line symbol holding an arrow line.",
         "Set the arrow's colours and outline width in the source style without data-defined overrides and give it a fill symbol, or set the layer's arrow in RustGIS (its Symbology).",
     ),
     DroppedPresetSetting => (

@@ -396,7 +396,7 @@ Draw effects of an imported style were left out: the drop shadows and outer glow
 
 ### `dropped.arrow-line` { #dropped.arrow-line }
 
-Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined colours and widths of an arrow line or of its fill symbol.
+Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined settings of an arrow line (its colours, widths, heads, offset and kinds), of its fill symbol, or of a line symbol holding an arrow line.
 
 **Where you see it:** importing a QGIS project or style with arrow lines (`.qgs`, `.qgz`, `.qml`).
 
