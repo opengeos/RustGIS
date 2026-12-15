@@ -8250,8 +8250,8 @@ pub fn download_data_from(url: &str, public: bool, max: usize, done: crate::rend
             };
             let parts: Vec<_> = after.parts.into_iter().map(|(ext, u)| (ext, crate::service_logins::fetch_url(anonymous, &u))).collect();
             let left = max.saturating_sub(f.bytes.len());
-            let public = after.reach == crate::render::rustgis_tiles::address::Reach::Public;
-            download_parts(name, f.bytes, parts.into_iter(), Vec::new(), left, public, done);
+            let public_parts = after.reach == crate::render::rustgis_tiles::address::Reach::Public;
+            download_parts(name, f.bytes, parts.into_iter(), Vec::new(), left, public_parts, done);
         }
         // Name the complete known address before the app or session redacts this again.
         Err(e) => {

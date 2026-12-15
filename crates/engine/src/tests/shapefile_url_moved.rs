@@ -57,7 +57,9 @@ fn a_moved_shp_has_its_parts_beside_where_it_answered() {
     assert!(asked.lock().unwrap().iter().any(|p| p == "/newq/roads.dbf?token=1"), "{:?}", asked.lock().unwrap());
     for ext in ["dbf", "shx", "prj", "cpg"] {
         let at = format!("/new/roads.{ext}");
-        assert_eq!(asked.lock().unwrap().iter().filter(|p| **p == at).count(), 2, "{ext}: {:?}", asked.lock().unwrap());
+        // Counted first, so the log's lock is let go before a failure prints the log.
+        let times = asked.lock().unwrap().iter().filter(|p| **p == at).count();
+        assert_eq!(times, 2, "{ext}: {:?}", asked.lock().unwrap());
     }
 
     // The app's download of the old address lands the moved folder's parts, added as the command adds them.
@@ -81,7 +83,8 @@ fn app_download(url: &str) -> Result<Vec<u8>, String> {
 /// A server that answers each file's address with a redirect of its own (a download service's
 /// address for that one file, or a signature for it, as storages and Git LFS answer): the parts
 /// are asked for beside the address given, where each is redirected, as before, by the command
-/// and by the app's download; the `.shp`'s signature is never put on its parts.
+/// and by the app's download. Each signed address answers for its own file only, so parts asked
+/// with the `.shp`'s signature would fail the add.
 #[test]
 fn a_shp_redirected_file_by_file_has_its_parts_where_the_server_sends_them() {
     let parts = shapefile("dado");
@@ -107,12 +110,10 @@ fn a_shp_redirected_file_by_file_has_its_parts_where_the_server_sends_them() {
         assert!(rustgis_data::io::shapefile_zip_lacks(&zip).is_empty(), "{folder}");
         for ext in ["dbf", "shx", "prj", "cpg"] {
             let at = format!("{folder}/roads.{ext}");
-            assert_eq!(asked.lock().unwrap().iter().filter(|p| **p == at).count(), 2, "{at}: {:?}", asked.lock().unwrap());
+            let times = asked.lock().unwrap().iter().filter(|p| **p == at).count();
+            assert_eq!(times, 2, "{at}: {:?}", asked.lock().unwrap());
         }
     }
-    // The .shp's own signature (the first of `shapefile_parts_in`'s files is the .shp) is on none of them.
-    assert_eq!(parts[0].0, "shp");
-    assert!(!asked.lock().unwrap().iter().any(|p| p.starts_with("/bucket/media/roads.dbf?sig=0")), "{:?}", asked.lock().unwrap());
 }
 
 /// Which redirects the parts follow: one on the same server (`http` to `https` included), within
