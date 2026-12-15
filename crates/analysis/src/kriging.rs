@@ -346,9 +346,7 @@ fn kriging_on(
             None => "kriging needs at least two points with values".into(),
         });
     }
-    if !(cell.is_finite() && cell > 0.0) {
-        return Err("the cell size must be positive".into());
-    }
+    crate::rasterops::usable_cell(cell, crs)?;
     if extent.is_empty() {
         return Err("the area to interpolate over is empty".into());
     }

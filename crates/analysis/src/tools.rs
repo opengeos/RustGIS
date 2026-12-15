@@ -7087,10 +7087,28 @@ pub fn min_pad(crs: Crs) -> f64 {
 fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Extent, Option<String>)>, String> {
     let placed =
         |e: String| format!("the extent of '{name}' can't be placed in {}: {e}; give the extent as xmin,ymin,xmax,ymax", crs.label());
+    // A system in another unit, such as grads, is held to the same angles in that unit (100 grads
+    // are the pole), allowing for the rounding of the unit as a WKT writes it, a degree's included.
     let in_degrees = |e: &Extent, held: Crs, whose: &str| {
-        if held.is_geographic() && beyond_degrees(e) {
+        if !held.is_geographic() {
+            return Ok(());
+        }
+        let unit = held.degrees_per_unit();
+        let degrees = (unit - 1.0).abs() < 1e-9;
+        let deg = |v: f64| if degrees { v } else { (v * unit * 1e9).round() / 1e9 };
+        if beyond_degrees(&Extent::new(deg(e.min_x), deg(e.min_y), deg(e.max_x), deg(e.max_y))) {
+            let units = if degrees {
+                format!("degrees ({DEGREES_HOLD})")
+            } else {
+                let angle = |d: f64| (d / unit * 1e6).round() / 1e6;
+                let (pole, turn) = (angle(90.0), angle(360.0));
+                format!(
+                    "units of {}° (latitude within -{pole}..{pole}, longitude within -{turn}..{turn} and at most {turn} across)",
+                    (unit * 1e9).round() / 1e9
+                )
+            };
             return Err(format!(
-                "the extent of '{name}' reaches {},{},{},{}, which is not in degrees ({DEGREES_HOLD}), the units of {whose} ({}); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection",
+                "the extent of '{name}' reaches {},{},{},{}, which is not in {units}, the units of {whose} ({}); if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection",
                 e.min_x,
                 e.min_y,
                 e.max_x,
@@ -7165,13 +7183,10 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Ext
 /// box taken into it is cut there, and the grid covers less than was asked for (#4592). A box
 /// wholly past the limit is refused: nothing of it is left to make a grid over.
 pub fn mercator_cut(what: &str, south: f64, north: f64, crs: Crs) -> Result<Option<String>, String> {
-    let lim = rustgis_geom::MAX_LAT;
-    // The limit written to a millionth of a degree (85.051129) is a hair past it: nothing of note
-    // is cut, and the latitudes asked for and covered would read the same.
-    const HAIR: f64 = 1e-6;
-    if crs != Crs::WebMercator || (south >= -lim - HAIR && north <= lim + HAIR) {
+    if crs != Crs::WebMercator {
         return Ok(None);
     }
+    let lim = rustgis_geom::MAX_LAT;
     let lat = crate::rasterops::latitude;
     // A box from the limit on, or wholly past it, has no height left in the system.
     if south >= lim || north <= -lim {
@@ -7180,6 +7195,12 @@ pub fn mercator_cut(what: &str, south: f64, north: f64, crs: Crs) -> Result<Opti
             lat(south),
             lat(north)
         ));
+    }
+    // The limit written to a millionth of a degree (85.051129) is a hair past it: nothing of note
+    // is cut, and the latitudes asked for and covered would read the same.
+    const HAIR: f64 = 1e-6;
+    if south >= -lim - HAIR && north <= lim + HAIR {
+        return Ok(None);
     }
     Ok(Some(format!(
         "{what} reaches {} to {}, and Web Mercator stops at {lim:.2}° north and south: the grid covers {} to {}",
@@ -16004,6 +16025,14 @@ mod tests {
             let (g, _, cut) = run(&m, tool, &serde_json::json!({"input": "south", "field": "v", "crs": "EPSG:4326"}));
             let (top, bottom) = centres(&g);
             assert!((top + 90.0).abs() < 1e-9 && top == bottom && cut.is_empty(), "{tool}: {top}..{bottom} {cut:?}");
+            // A cell wider than the world, as one given in metres, is refused: its one cell was
+            // centred thousands of degrees east, and from about 1e17 rounding put it past the pole.
+            for cell in [10_000.0, 5e17] {
+                let p =
+                    serde_json::json!({"input": "south", "field": "v", "extent": "0,-90,10,-89.9", "pixelSize": cell, "crs": "EPSG:4326"});
+                let e = crate::run(tool, &m, &p).err().unwrap_or_default();
+                assert!(e.starts_with(&format!("a cell of {cell}° is wider than the world")), "{tool}: {e}");
+            }
             // 2: the whole world in 25° cells: 7 rows, not 8 with the last centred at 97.5° S.
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-90,180,90", "pixelSize": 25, "crs": "EPSG:4326"});
             let (g, _, cut) = run(&m, tool, &p);
@@ -16101,11 +16130,20 @@ mod tests {
             boxed("nad83", 80.0, 89.0, Crs::Epsg(4269)),
             boxed("at_limit", -lim, 10.1, Crs::Epsg(4269)),
             boxed("rounded", -85.051_129, 85.051_129, Crs::LonLat),
+            boxed("cut_at_94", 92.0, 95.0, ntf),
+            boxed("to_the_pole", 80.0, 100.0, ntf),
+            boxed("all_past", 96.0, 99.0, ntf),
+            boxed("no_place", 99.0, 101.0, ntf),
+            boxed("hair_north", 85.051_128_98, 85.051_129_58, Crs::LonLat),
+            boxed("hair_south", -85.051_129_58, -85.051_128_98, Crs::LonLat),
         ]);
         let gt = rustgis_data::raster::GeoTransform { origin_x: 0.0, origin_y: 89.0, pixel_width: 0.5, pixel_height: -0.5 };
         let gray = rustgis_data::raster::ColorHint::Gray;
         let held = rustgis_data::raster::Raster::new("held", 2, 6, vec![vec![1.0; 12]], gt, ntf, None, gray, "Float32").unwrap();
-        let m = RasterMap { datasets, rasters: HashMap::from([("held".to_string(), &held)]) };
+        let high = rustgis_data::raster::GeoTransform { origin_y: 95.0, ..gt };
+        let gray = rustgis_data::raster::ColorHint::Gray;
+        let high = rustgis_data::raster::Raster::new("high", 2, 6, vec![vec![1.0; 12]], high, ntf, None, gray, "Float32").unwrap();
+        let m = RasterMap { datasets, rasters: HashMap::from([("held".to_string(), &held), ("high".to_string(), &high)]) };
         // The grid's top, in degrees, and the texts of its losses of cells (`dropped.cells`).
         let run = |tool: &str, extent: &str| {
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": extent, "pixelSize": 200000, "crs": "EPSG:3857"});
@@ -16134,6 +16172,28 @@ mod tests {
                 let (_, cut) = run(tool, extent);
                 assert!(cut.is_empty(), "{tool} {extent}: {cut:?}");
             }
+            // Past 90 grads, 81° N, up to the pole at 100: no more refused as past what degrees
+            // hold. 92 to 95 grads are 82.8° N to 85.5° N, cut at the limit; NTF's own pole is
+            // 89.998° N on WGS 84, its datum's centre being elsewhere.
+            for (extent, from, to) in [("cut_at_94", "82.8", "85.5"), ("high", "82.8", "85.5"), ("to_the_pole", "72.0", "89.99")] {
+                let (top, cut) = run(tool, extent);
+                assert!((top - lim).abs() < 1e-6, "{tool} {extent}: the grid starts at {top}");
+                assert_eq!(cut.len(), 1, "{tool} {extent}: {cut:?}");
+                assert!(cut[0].starts_with(&format!("the extent of '{extent}' reaches {from}")), "{tool}: {cut:?}");
+                assert!(cut[0].contains(&format!("°N to {to}")) && cut[0].ends_with("to 85.051129°N"), "{tool}: {cut:?}");
+            }
+            let refused = |extent: &str| {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": extent, "pixelSize": 200000, "crs": "EPSG:3857"});
+                crate::run(tool, &m, &p).err().unwrap_or_default()
+            };
+            // Wholly past the limit, if only by a hair, north or south: nothing is left of it.
+            for extent in ["all_past", "hair_north", "hair_south"] {
+                let e = refused(extent);
+                assert!(e.contains("wholly past Web Mercator's limit"), "{tool} {extent}: {e}");
+            }
+            // Past the pole in the system's own unit: still refused, in that unit's terms.
+            let e = refused("no_place");
+            assert!(e.contains("reaches 0,99,1,101, which is not in units of 0.9° (latitude within -100..100,"), "{tool}: {e}");
         }
     }
 

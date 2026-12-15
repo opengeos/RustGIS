@@ -1187,12 +1187,28 @@ fn viewshed_on(
     Ok(Viewshed { cells: out, through_gaps: through_gaps.into_inner(), read_nearest: read_nearest.into_inner() })
 }
 
+/// Refuses a cell size an interpolation's grid can't be made with: one that isn't above zero and,
+/// in degrees, one wider than the world, such as one given in metres. Its one cell was centred
+/// far past the world's longitudes, and rounding could put it past a pole too (#4592).
+pub(crate) fn usable_cell(cell: f64, crs: Crs) -> Result<(), String> {
+    if !(cell.is_finite() && cell > 0.0) {
+        return Err("the cell size must be positive".into());
+    }
+    if crs.is_geographic() && cell > 360.0 {
+        return Err(format!(
+            "a cell of {cell}° is wider than the world (360°); give the cell size in degrees, the units of the system the raster is made in ({})",
+            crs.label()
+        ));
+    }
+    Ok(())
+}
+
 /// A grid of `cell` over `extent`, laid from its top-left corner: its columns and rows, the
 /// northing or latitude of its top edge, and what it leaves out. The rows are rounded up to whole
 /// cells. In degrees, a row whose centre would lie past a pole is left out, and the note says
 /// where the grid stops instead (#4592): rounding up reached past the south pole, and a raster
 /// named as the extent can reach half its cell past the north one. Under a cell so large that no
-/// row would be centred within the poles, one row is, on the pole: it covers the extent.
+/// row would be centred within the poles, one row is, on the pole: it covers the extent up to it.
 pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> (usize, usize, f64, Option<String>) {
     let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
     if !crs.is_geographic() {
@@ -1229,7 +1245,7 @@ pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> (usize, usize, 
 /// A latitude as a notice gives it: degrees north or south, to a millionth.
 pub(crate) fn latitude(y: f64) -> String {
     let v = (y.abs() * 1e6).round() / 1e6;
-    format!("{v}°{}", if y < 0.0 { "S" } else { "N" })
+    format!("{v}°{}", if y < 0.0 && v > 0.0 { "S" } else { "N" })
 }
 
 /// Inverse distance weighted interpolation of point values onto a grid in `crs`, from each cell's
@@ -1453,9 +1469,7 @@ fn idw_on(
             None => "interpolation needs at least two points with values".into(),
         });
     }
-    if !(cell.is_finite() && cell > 0.0) {
-        return Err("the cell size must be positive".into());
-    }
+    usable_cell(cell, crs)?;
     if extent.is_empty() {
         return Err("the area to interpolate over is empty".into());
     }
@@ -4002,9 +4016,12 @@ mod tests {
         let (w, h, _, note) = grid_over(&Extent::new(0.0, 0.0, 1.0, 1.0), 1e-300, Crs::LonLat);
         assert_eq!((w, h, note), (usize::MAX, usize::MAX, None));
         // An extent by a pole under a cell larger than it is high, whose one row would be centred
-        // past the pole: it is centred on it, and nothing of the extent is left out.
+        // past the pole: it is centred on it, and covers the extent as far as the pole. What the
+        // second one asks for past 90.5° is no place, and no tool passes such an extent.
         assert_eq!(grid_over(&Extent::new(0.0, -90.0, 10.0, -89.9), 1.0, Crs::LonLat), (10, 1, -89.5, None));
         assert_eq!(grid_over(&Extent::new(0.0, 89.9, 10.0, 90.6), 1.0, Crs::LonLat), (10, 1, 90.5, None));
+        // A latitude that rounds to the equator is on neither side of it.
+        assert_eq!((latitude(-1e-7), latitude(-1e-6)), ("0°N".to_string(), "0.000001°S".to_string()));
     }
 
     /// [`band_math_guarded`] on `threads` threads (none: as many as pay off).
