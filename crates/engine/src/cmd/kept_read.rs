@@ -70,13 +70,13 @@ struct Key {
     geometry_type: GeometryType,
     zm_dropped: bool,
     identity: ReadIdentity,
-    /// The file its path leads to, through any links: SQLite keeps a database's write-ahead log
-    /// beside it, not beside a link to it.
+    /// The file its path leads to, through any links: another file with the same name.
     resolved: Option<std::path::PathBuf>,
     files: Vec<Stamp>,
 }
 
-/// A file as it was when it was read: its name, size and time of last change, and on Unix which
+/// A file as it was when it was read (for a path through a link, both the link's companions and
+/// the file's): its name, size and time of last change, and on Unix which
 /// file it is and when its status changed, so a file replaced by one of the same size and time
 /// isn't taken for it.
 #[derive(PartialEq)]
@@ -106,11 +106,18 @@ impl Key {
     /// a web address, or from a file that can't be looked at now.
     fn of(l: &Layer) -> Option<Key> {
         let identity = l.source.as_ref()?.read_identity();
-        let resolved = if identity.is_embedded() { None } else { Some(std::fs::canonicalize(identity.path.as_deref()?).ok()?) };
-        let files = match &resolved {
-            Some(path) => stamps(path)?,
-            None => Vec::new(),
-        };
+        let given = if identity.is_embedded() { None } else { Some(std::path::Path::new(identity.path.as_deref()?)) };
+        let resolved = given.map(std::fs::canonicalize).transpose().ok()?;
+        // The companions beside the path as given (a Shapefile's reader opens those) and beside the
+        // file it leads to (SQLite's write-ahead log).
+        let mut files = Vec::new();
+        for path in given.into_iter().chain(resolved.as_deref().filter(|r| Some(*r) != given)) {
+            files.extend(stamps(path)?);
+        }
+        // A file with no time of last change can be rewritten at the same size unseen.
+        if files.iter().any(|f| f.modified.is_none()) {
+            return None;
+        }
         Some(Key {
             id: l.id,
             instance: l.instance_id(),
@@ -142,7 +149,8 @@ fn stamps(path: &std::path::Path) -> Option<Vec<Stamp>> {
     if meta.is_dir() {
         for entry in std::fs::read_dir(path).ok()? {
             let entry = entry.ok()?;
-            files.push(stamp(entry.file_name(), &entry.metadata().ok()?));
+            // Through a link to what it names, as the reader opens it.
+            files.push(stamp(entry.file_name(), &std::fs::metadata(entry.path()).ok()?));
         }
     } else {
         let own = path.file_name()?;
@@ -155,7 +163,7 @@ fn stamps(path: &std::path::Path) -> Option<Vec<Stamp>> {
             let Some(lower) = name.to_str().map(str::to_lowercase) else { continue };
             // SQLite's shared-memory index changes as readers come and go, not with the data.
             if name != own && lower.starts_with(&stem) && !lower.ends_with("-shm") {
-                files.push(stamp(name, &entry.metadata().ok()?));
+                files.push(stamp(name, &std::fs::metadata(entry.path()).ok()?));
             }
         }
     }
@@ -276,6 +284,8 @@ impl KeptRead {
         }
         // Asks the system: not under the lock.
         let (memory, free, held) = (rustgis_data::memory::physical(), rustgis_data::memory::available(), rustgis_data::memory::held());
+        // Output jobs running now have reserved isn't free yet, whatever the system says.
+        let free = free.map(|free| free.saturating_sub(rustgis_data::memory::reserved()));
         let mut kept = self.lock();
         // Where the memory isn't known, nothing says what keeping costs: nothing is kept.
         if memory.is_none() {
