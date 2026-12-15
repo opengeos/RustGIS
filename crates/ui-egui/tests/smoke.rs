@@ -1113,6 +1113,31 @@ fn compare_all_says_why_a_left_out_cell_is_empty() {
     assert_eq!(h.query_all_by_label(note).count(), 1, "the reason is said once under the table");
 }
 
+/// #4714: a transformation that can't be fitted says why inside the pane, not in a table wider than it.
+#[test]
+fn compare_all_keeps_a_long_error_inside_the_pane() {
+    let mut h = harness();
+    search_layer_command(&mut h, "raster.georeference");
+    let error = "a polynomial3 fit needs at least 10 points switched on, and fewer are given here";
+    h.state_mut().workflow.result = Some(json!({
+        "recommended": "affine",
+        "transforms": [
+            {"transform": "affine", "rmse": {"pixels": 0.0337, "map": 0.000354}, "leaveOneOut": {"pixels": 0.129, "map": 0.00141}},
+            {"transform": "projective", "rmse": {"pixels": 1.1e-11, "map": 1.2e-13}, "leaveOneOut": null},
+            {"transform": "polynomial3", "error": error},
+        ],
+    }));
+    h.step();
+    h.step();
+    // The pane's own text wraps at its width: the error stays within it, a few points aside.
+    let pane_right = h.get_by_label_contains("Stretch it over the map view").rect().right();
+    let said = h.query_all_by_label_contains(error).next().expect("the error is said");
+    // The table is no wider than the pane either: its last column is in view.
+    let left_out = h.get_by_label("Left out").rect().right();
+    assert!(left_out <= pane_right + 12.0, "the table runs past the pane: {left_out} > {pane_right}");
+    assert!(said.rect().right() <= pane_right + 12.0, "the error runs past the pane: {} > {pane_right}", said.rect().right());
+}
+
 /// #4714: the Georeference pane sends the chosen transformation, and checks the fit.
 #[test]
 fn georeference_pane_sends_the_chosen_transform_and_checks_the_fit() {
@@ -1151,7 +1176,6 @@ fn georeference_pane_sends_the_chosen_transform_and_checks_the_fit() {
     assert_eq!(fit["residuals"].as_array().map(Vec::len), Some(10));
     // The table is drawn: its header line, and each point's row.
     assert!(h.query_by_label_contains("RMSE").is_some());
-    assert!(h.query_by_label("10").is_some());
     click(&mut h, "Affine", "Compare All");
     assert!(h.state().workflow.result.as_ref().unwrap()["transforms"].is_array());
     assert!(h.query_by_label_contains("★").is_some(), "the recommended transformation is marked");

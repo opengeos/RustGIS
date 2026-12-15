@@ -2398,9 +2398,13 @@ fn result_view(ui: &mut Ui, r: &Value, t: &Tokens) {
 /// What `raster.gcpFit` answered: one transform's RMSE and each point's residual, or a row per
 /// transform with the recommended one marked.
 fn fit_view(ui: &mut Ui, r: &Value) {
-    // Three significant digits: a residual in degrees is far below 0.01.
+    // Three significant digits: a residual in degrees is far below 0.01; a smaller one (an exact fit's) in
+    // powers of ten, not a row of zeros.
     let n = |v: &Value| {
         v.as_f64().map_or(String::new(), |x| {
+            if x != 0.0 && x.abs() < 1e-4 {
+                return format!("{x:.1e}");
+            }
             let decimals = if x == 0.0 { 0 } else { (2 - x.abs().log10().floor() as i32).clamp(0, 12) as usize };
             format!("{x:.decimals$}")
         })
@@ -2408,6 +2412,11 @@ fn fit_view(ui: &mut Ui, r: &Value) {
     let small = |s: String| egui::RichText::new(s).small();
     let pair = |v: &Value| crate::i18n::fmt("{px} px / {map}", &[("px", &n(&v["pixels"])), ("map", &n(&v["map"]))]);
     let cell = |ui: &mut Ui, v: &Value| drop(ui.label(small(pair(v))));
+    // The comparison is narrow: pixels, and the map's units on hover.
+    let px_cell = |ui: &mut Ui, v: &Value| {
+        ui.label(small(crate::i18n::fmt("{px} px", &[("px", &n(&v["pixels"]))])))
+            .on_hover_text(crate::i18n::fmt("{map} in map units", &[("map", &n(&v["map"]))]));
+    };
     if let Some(rows) = r["transforms"].as_array() {
         egui::Grid::new("wf_fit_all").striped(true).spacing(vec2(8.0, 2.0)).show(ui, |ui| {
             for h in [tl!("Transformation"), tl!("RMSE"), tl!("Left out")] {
@@ -2419,15 +2428,30 @@ fn fit_view(ui: &mut Ui, r: &Value) {
                 let mark = if r["recommended"].as_str() == Some(id) { " ★" } else { "" };
                 ui.label(small(format!("{id}{mark}")));
                 match row["error"].as_str() {
-                    Some(e) => drop(ui.label(small(e.to_string()))),
+                    // Why it can't be fitted is said under the table: a long text would widen it past the pane.
+                    Some(_) => {
+                        ui.label(small("–".into()));
+                        ui.label(small("–".into()));
+                    }
                     None => {
-                        cell(ui, &row["rmse"]);
-                        if row["leaveOneOut"].is_null() { drop(ui.label(small("–".into()))) } else { cell(ui, &row["leaveOneOut"]) }
+                        px_cell(ui, &row["rmse"]);
+                        if row["leaveOneOut"].is_null() { drop(ui.label(small("–".into()))) } else { px_cell(ui, &row["leaveOneOut"]) }
                     }
                 }
                 ui.end_row();
             }
         });
+        for row in rows {
+            if let Some(e) = row["error"].as_str() {
+                ui.add(
+                    egui::Label::new(small(crate::i18n::fmt(
+                        "{id}: {error}",
+                        &[("id", row["transform"].as_str().unwrap_or("")), ("error", e)],
+                    )))
+                    .wrap(),
+                );
+            }
+        }
         // Why a "Left out" cell is empty, once each, as the engine says it.
         let mut notes: Vec<&str> = rows.iter().filter_map(|row| row["leaveOneOutNote"].as_str()).collect();
         notes.dedup();
