@@ -535,7 +535,6 @@ def test_a_layer_read_in_place_exports_its_whole_source(tmp_path):
     assert [text for text, _ in session.notices() if "1 row couldn't be read and was left out" in text]
 
 
-
 @pytest.mark.parametrize("state", ["missing", "changed"])
 def test_streamed_export_keeps_typed_reread_code(tmp_path, state):
     session = rustgis.Session()

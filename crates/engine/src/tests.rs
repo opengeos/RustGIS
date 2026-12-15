@@ -47078,7 +47078,10 @@ fn streamed_whole_reread_preserves_missing_file_code() {
             "changed" => std::fs::write(&path, "{}").unwrap(),
             _ => {}
         }
+        let tool_params = json!({"tool": "buffer", "params": {"input": "Parcels", "distance": 1, "output": "Buffered"}});
         if state == "present" {
+            s.run("gp.run", &tool_params).unwrap();
+            assert!(s.map().layer_by_name("Buffered").is_some());
             assert_eq!(s.run("layer.loadAll", &json!({"layer": id})).unwrap()["features"], 1);
             assert!(!s.map().layer(id).unwrap().is_streamed());
             continue;
@@ -47091,8 +47094,12 @@ fn streamed_whole_reread_preserves_missing_file_code() {
         if state == "changed" {
             assert!(error.contains("changed on disk"), "{error}");
         }
+        let tool_error = s.run("gp.run", &tool_params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&tool_error), expected, "{tool_error}");
+        assert!(tool_error.contains("Parcels"), "{tool_error}");
+        assert!(s.map().layer_by_name("Buffered").is_none());
         // Whole-layer consumers add the layer name at this wrapper.
-        let error = match crate::cmd::whole::Whole::of(layer).read() {
+        let error = match crate::cmd::whole::Whole::of(s.map().layer(id).unwrap()).read() {
             Err(error) => error,
             Ok(_) => panic!("the reread should fail"),
         };
