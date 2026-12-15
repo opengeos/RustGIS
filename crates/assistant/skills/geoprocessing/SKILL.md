@@ -35,7 +35,14 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
    them all among the layers it added: pick the layer the next step needs, or run that step on
    each.
 3. **The selection:** clear a selection only if it limits the tool's input and the user wants the
-   whole layer or table. For layer `L`, use `select.rows` `{"layer": L, "rows": [], "mode": "subset"}`.
+   whole layer or table. For any layer whose selection could limit the features read (including
+   the `select` layer below), check `list_layers` first if the user wants all its features.
+   If it reports `"streamed": true` for that layer, stop before clearing or running the tool.
+   Explain that a selection can return on the next read even when `"selected": 0`. Ask before
+   using Load All Features (`layer.loadAll`), which loads the whole layer into memory and clears
+   its selection.
+   To clear the selection on a fully loaded layer `L` alone, use
+   `select.rows` `{"layer": L, "rows": [], "mode": "subset"}`.
    The default mode clears other layers' selections too.
    For a standalone table `T` (for example, the input to `xyTableToPoint`), clear only its selection
    with `select.byAttributes` `{"table": T, "where": "1 = 0", "mode": "subset"}`.
