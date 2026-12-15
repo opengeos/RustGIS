@@ -930,6 +930,25 @@ pub(crate) fn levels_by_batch(name: &str) {
     );
 }
 
+/// Layer `name`, set to draw its features merged, draws them apart on the globe.
+pub(crate) fn merged_on_the_globe(name: &str) {
+    note_loss(
+        format!("{name}\0merged on the globe"),
+        LossCode::ApproximatedMergedFeatures,
+        format!("{name}: on the globe it draws its features apart, not merged: the flat map merges them"),
+    );
+}
+
+/// Layer `name`, read in place from its source, is set to draw its features merged and draws them
+/// apart: its batches and the features of each view change from frame to frame.
+pub(crate) fn merged_read_in_place(name: &str) {
+    note_loss(
+        format!("{name}\0merged in place"),
+        LossCode::ApproximatedMergedFeatures,
+        format!("{name}: read in place from its file, it draws its features apart, not merged: load all its features to merge them"),
+    );
+}
+
 /// Displaced points of layer `name`, drawn in symbol levels, whose marks went down a point at a
 /// time: a displacement group's points are drawn after the layer's other features, each whole.
 pub(crate) fn displaced_marks_unlevelled(name: &str) {

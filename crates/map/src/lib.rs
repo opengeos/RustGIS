@@ -23,6 +23,7 @@ pub mod label_by;
 pub mod layout;
 pub mod lod;
 pub mod look;
+pub mod merge;
 pub mod palette;
 pub mod paths;
 pub mod planets;
@@ -259,6 +260,12 @@ pub struct Layer {
     /// Polygons drawn extruded.
     #[serde(default)]
     pub extrusion: Option<effects::Extrusion>,
+    /// Its features of one class merged before they're drawn ([`merge`], #882 piece 8d):
+    /// polygons as one shape without the outlines between neighbours, lines joined end to end.
+    /// Selection, labels and editing keep the features themselves. Drawn only by polygon and line
+    /// layers without per-feature styles ([`Layer::merges`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
     /// A line layer's stacked strokes, drawn bottom first in place of its single stroke (none:
     /// the renderer's stroke alone). A point layer's are its marks: each stroke of markers draws
     /// its marker at the point, bottom first, in place of the symbol's (see
@@ -397,6 +404,10 @@ pub struct Layer {
     /// The coordinate system the cache was projected from ([`Dataset::coord_crs`]).
     #[serde(skip)]
     projected_crs: Option<Crs>,
+    /// Its features merged as last drawn ([`Layer::merged`]), shared with its copies drawn off the
+    /// window's thread.
+    #[serde(skip)]
+    merged_shapes: std::sync::Arc<std::sync::Mutex<merge::Kept>>,
     /// Its geometry in longitude/latitude for the globe, when held in another system
     /// ([`Layer::lonlat_in`]): a slot of its own, so the globe and a flat projection (hit-testing,
     /// snapping) don't evict each other.
@@ -552,6 +563,7 @@ impl Layer {
             display_filters: _,
             aggregation: _,
             extrusion: _,
+            merged: _,
             line_strokes: _,
             fill_layers: _,
             no_fill: _,
@@ -588,6 +600,7 @@ impl Layer {
             projected_shapes: _,
             projected_for: _,
             projected_crs: _,
+            merged_shapes: _,
             lonlat: _,
             unplaced: _,
             flat_unplaced: _,
@@ -856,6 +869,7 @@ impl Layer {
             display_filters: Vec::new(),
             aggregation: None,
             extrusion: None,
+            merged: false,
             line_strokes: Vec::new(),
             fill_layers: Vec::new(),
             no_fill: None,
@@ -890,6 +904,7 @@ impl Layer {
             projected_shapes: Default::default(),
             projected_for: String::new(),
             projected_crs: None,
+            merged_shapes: Default::default(),
             lonlat: LonLatCopy::default(),
             unplaced: Unplaced::default(),
             flat_unplaced: Unplaced::default(),
@@ -1524,6 +1539,41 @@ impl Layer {
     /// expressions applied, compiled once here.
     pub fn styler(&self, map_scale: Option<f64>) -> symbol_by::Styler<'_> {
         self.styler_with(rustgis_data::query::Env::default().at_scale(map_scale))
+    }
+
+    /// Whether its features are drawn merged ([`Layer::merged`]): set, on a polygon or line layer
+    /// whose features of one class all look alike (no per-feature expressions or size mapping, no
+    /// Proportional Symbols), and not a graphics layer.
+    pub fn merges(&self) -> bool {
+        self.merged
+            && !self.graphics
+            && self.symbol_by.is_empty()
+            && self.size_by.is_none()
+            && self.extrusion.is_none()
+            && !matches!(self.renderer, Renderer::Proportional { .. })
+            && matches!(self.geometry_type(), rustgis_data::GeometryType::Polygon | rustgis_data::GeometryType::Polyline)
+    }
+
+    /// Its features of `rows` merged class by class ([`merge::merge`]; `styler` gives each row's
+    /// class, `geometry` its drawn shape), kept for the next drawing of the same rows from the same
+    /// shapes (`shapes`: the drawn shapes' allocation and count) on the same map (`view`).
+    pub fn merged_shapes<'g>(
+        &self,
+        rows: &[usize],
+        geometry: impl Fn(usize) -> Option<&'g Geometry>,
+        shapes: (usize, usize),
+        view: String,
+        styler: &symbol_by::Styler<'_>,
+    ) -> std::sync::Arc<Vec<merge::Shape>> {
+        let key = merge::Key {
+            shapes: shapes.0,
+            count: shapes.1,
+            view,
+            rows: merge::digest(rows, |r| styler.class_key(r)),
+            revs: (self.geometry_rev, self.projected_rev),
+        };
+        let mut kept = self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.get_or_make(key, || merge::merge(rows, geometry, |r| styler.class_key(r)))
     }
 
     /// Per-row styling with the drawing scale and series page available to expressions.
@@ -5167,6 +5217,7 @@ impl Layer {
             display_filters: _,
             aggregation: _,
             extrusion: _,
+            merged: _,
             line_strokes: _,
             fill_layers: _,
             no_fill: _,
@@ -5201,6 +5252,7 @@ impl Layer {
             projected_shapes: _,
             projected_for: _,
             projected_crs: _,
+            merged_shapes: _,
             lonlat: _,
             unplaced: _,
             flat_unplaced: _,

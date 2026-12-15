@@ -3059,3 +3059,24 @@ fn displaced_marks_of_a_layer_read_in_place_are_said() {
     assert!(said(true), "levels on");
     assert!(!said(false), "levels off");
 }
+
+/// A layer read in place, set to merge its features, draws them apart and says so (#882 piece 8d).
+#[test]
+fn a_layer_read_in_place_draws_its_features_apart_saying_so() {
+    let mut m = super::merge_tests::parcels("a", "a", true);
+    let layer = streamed(&m.layers[0], 1);
+    m.layers[0] = layer;
+    let v = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
+    settle(&mut m, &v);
+    approximations::take();
+    let r = render(&mut m, &v).unwrap();
+    let edge = r.pixmap.pixels()[(100 * 200 + 100) as usize];
+    assert!(edge.alpha() > 200 && edge.red() < 80, "outlined apart: {edge:?}");
+    let notes = approximations::take();
+    assert!(
+        notes.iter().any(
+            |n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedMergedFeatures) && n.text.contains("draws its features apart")
+        ),
+        "{notes:?}"
+    );
+}

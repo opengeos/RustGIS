@@ -461,6 +461,28 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
         .params(r#"{"layer"?, "on"?: bool (draw every feature's stacked strokes (a point layer's marks, a polygon layer's fills) of one level before the next, so casings join under the cores; a point with no marks draws its marker at level 0, a polygon with no stacked fills its fill; a layer read in place from its file draws its levels a batch of features at a time, and displaced points their marks a point at a time, both said), "outlineLevel"?: 0..255|null (a polygon layer's: the level its outlines draw at, over that level's fills, so they lie over every neighbour's fill; null: each with its own top fill)} (one of on and outlineLevel at least; the answer gives both)"#),
+        C::new("layer.mergeFeatures", "Merge Features", "Style › Drawing", |s, p| {
+            let on = b(p, "on").ok_or("give on (true or false)")?;
+            let id = s.layer_id(p)?;
+            let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+            if !matches!(l.geometry_type(), GeometryType::Polygon | GeometryType::Polyline) || l.graphics || l.is_raster() {
+                return Err("this works on line and polygon layers".into());
+            }
+            l.merged = on;
+            // Where it is kept but not drawn: features of one class that look different.
+            let why = if !on || l.merges() {
+                None
+            } else if matches!(l.renderer, rustgis_map::Renderer::Proportional { .. }) {
+                Some("Proportional Symbols size each feature")
+            } else if l.extrusion.is_some() {
+                Some("an extruded layer stands each feature up on its own")
+            } else {
+                Some("symbols by expression or sizes by field style each feature")
+            };
+            Ok(json!({"on": l.merged, "drawn": l.merges(), "why": why}))
+        }).roles(&[]).effects(crate::policy::Effects::NONE)
+        .when(need_feature_layer)
+        .params(r#"{"layer"?, "on": bool (merge the features of each class before drawing them: a polygon layer's into one shape without the outlines between neighbours, a line layer's lines joined end to end where two meet, so dashes and markers run on; selection, identify, labels and editing keep the features themselves; kept but not drawn while symbols by expression, sizes by field or Proportional Symbols style each feature or the layer is extruded, which the answer's drawn and why say; a layer read in place from its file draws its features apart, said)}"#),
         C::new("layer.marker", "Marker", "Style › Drawing", |s, p| {
             let shape = ps(p, "shape").map(|n| Marker::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(n)).ok_or("unknown marker shape")).transpose()?;
             let asked = f(p, "size");

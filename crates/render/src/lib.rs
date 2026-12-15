@@ -7263,6 +7263,8 @@ fn render_frame_attempt(
         // Its labels of a class that repels placed one at a time, over all its batches (#4528):
         // said with their count once the layer is drawn.
         let not_repelled = std::cell::Cell::new(0usize);
+        // Drawn a batch or a view at a time from its source (no merging, see below).
+        let in_place = source.is_some() && stream.is_some();
         let mut draw_chunk = |layer: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
             // A stopped frame draws no more of a layer or a streamed chunk (see `cancel`).
             if cancel::requested() {
@@ -7425,6 +7427,45 @@ fn render_frame_attempt(
                     is_selected,
                 );
             }
+            // Merged features ([`rustgis_map::Layer::merged`]): each class's polygons, and its lines,
+            // drawn as one shape in place of its first such row's feature, with its style, the
+            // class's other polygons and lines drawing nothing (its points draw as they are); kept
+            // with the layer while the rows, their shapes and the map stay. Fills, strokes, levels
+            // and label obstacles draw from `drawn` and `drawn_extents`; labels, diagrams and the
+            // selection from the features themselves. On the flat map: the globe draws the features.
+            // A layer read in place draws apart, as its batches and views change every frame.
+            if layer.merges() && globe.is_some() {
+                approximations::merged_on_the_globe(&layer.name);
+            }
+            let merging = layer.merges() && globe.is_none();
+            if merging && in_place {
+                approximations::merged_read_in_place(&layer.name);
+            }
+            let merged = (merging && !in_place).then(|| {
+                let kept: Vec<usize> =
+                    (0..drawn.len()).filter(|&r| rows.get(r) == Some(&true) && drawn.get(r).is_some_and(Option::is_some)).collect();
+                let first = drawn.iter().flatten().next().map_or(0, |g| std::ptr::from_ref::<Geometry>(g) as usize);
+                let view = format!("{key}\0{:?}\0{display_only}", rustgis_map::lod::level(thin_tol));
+                layer.merged_shapes(&kept, |r| drawn.get(r).copied().flatten(), (first, drawn.len()), view, &styler)
+            });
+            let (drawn, merged_extents): (Vec<Option<&Geometry>>, Vec<Extent>) = match &merged {
+                Some(shapes) => {
+                    let point = |g: &&Geometry| matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_));
+                    let mut d: Vec<Option<&Geometry>> = drawn.iter().map(|g| g.filter(point)).collect();
+                    let mut e: Vec<Extent> = (0..drawn.len())
+                        .map(|r| extents.get(r).copied().unwrap_or_else(|| d[r].map_or(Extent::EMPTY, Geometry::extent)))
+                        .collect();
+                    for s in shapes.iter() {
+                        if let (Some(g), Some(x)) = (d.get_mut(s.row), e.get_mut(s.row)) {
+                            *g = Some(&s.geometry);
+                            *x = s.extent;
+                        }
+                    }
+                    (d, e)
+                }
+                None => (drawn, Vec::new()),
+            };
+            let drawn_extents: &[Extent] = if merged.is_some() { &merged_extents } else { extents };
             // GPU-eligible: a plain vector layer drawn at full opacity with no mask, blend,
             // aggregation, extrusion or per-row graphics (an inert aggregation/extrusion on the
             // "wrong" geometry type still falls back — conservative and correct).
@@ -7435,6 +7476,8 @@ fn render_frame_attempt(
                 && layer.aggregation.is_none()
                 && layer.extrusion.is_none()
                 && !layer.graphics
+                // Merged shapes are drawn by the CPU, from the merge kept with the layer.
+                && merged.is_none()
                 && !layer.has_strokes()
                 && !layer.has_fills()
                 // Outlines at a level of their own go down after every fill below it.
@@ -7695,7 +7738,7 @@ fn render_frame_attempt(
                             continue;
                         }
                         since_look += rustgis_map::lod::vertices(g);
-                        let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
+                        let e = drawn_extents.get(row).copied().unwrap_or_else(|| g.extent());
                         // A point's marks, shifted from it, or a tall image may show while the point is
                         // off the view; a line's stacked strokes, shifted sideways, or its markers too.
                         let marked_in = || {
@@ -7766,7 +7809,7 @@ fn render_frame_attempt(
                             && !layer.graphics
                             && strokes.is_empty()
                             && !(fill_levels && matches!(g, Geometry::Polygon(_)) && stacked.len() < level_room)
-                            && let Some(e) = extents.get(row)
+                            && let Some(e) = drawn_extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym)
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
                         {
@@ -7863,7 +7906,7 @@ fn render_frame_attempt(
                         // A polygon's fills at this level, then its outline if it is at it; one
                         // under a pixel across as the coverage each would have (see `splat`).
                         if let Geometry::Polygon(polys) = g {
-                            let e = extents.get(*row).copied().unwrap_or_else(|| g.extent());
+                            let e = drawn_extents.get(*row).copied().unwrap_or_else(|| g.extent());
                             let splat =
                                 |ctx: &Ctx, dest: &mut Canvas, s: &Symbol| globe.is_none() && !layer.graphics && ctx.splat(dest, &e, g, s);
                             let (sym, _, fills) =
@@ -8181,7 +8224,9 @@ fn render_frame_attempt(
                         Geometry::MultiPoint(v) => (v.as_slice(), false),
                         Geometry::Line(_) | Geometry::Polygon(_) => (&[][..], true),
                     };
-                    if rows.get(row) != Some(&true) || (globe.is_none() && extents.get(row).is_some_and(|e| !e.intersects(&reach_cull))) {
+                    if rows.get(row) != Some(&true)
+                        || (globe.is_none() && drawn_extents.get(row).is_some_and(|e| !e.intersects(&reach_cull)))
+                    {
                         continue;
                     }
                     #[cfg(test)]
@@ -8245,7 +8290,7 @@ fn render_frame_attempt(
                             let grown = grown + if bulges { line_arrows::bulge(e) } else { 0.0 };
                             !Extent::new(e.min_x - grown, e.min_y - grown, e.max_x + grown, e.max_y + grown).intersects(drawn_cull)
                         };
-                        if globe.is_none() && extents.get(row).is_some_and(culled) {
+                        if globe.is_none() && drawn_extents.get(row).is_some_and(culled) {
                             continue;
                         }
                         // On a globe, only lines it may show, as the drawing has it.
@@ -8290,8 +8335,10 @@ fn render_frame_attempt(
                             Geometry::Polygon(polys) => {
                                 let edge = lanes.first().map(|&(_, reach)| reach * size_factor);
                                 if edge.is_some() || painted {
-                                    let size = extents.get(row).map_or(f64::INFINITY, |e| e.width().max(e.height()) / ctx.view.camera.res);
-                                    let middle = extents.get(row).map(|e| Coord::new((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0));
+                                    let size =
+                                        drawn_extents.get(row).map_or(f64::INFINITY, |e| e.width().max(e.height()) / ctx.view.camera.res);
+                                    let middle =
+                                        drawn_extents.get(row).map(|e| Coord::new((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0));
                                     // (A mask may hide all of a small one's outline and show its
                                     // middle: walked along its rings, each place is asked.)
                                     if globe.is_none()
@@ -8304,7 +8351,7 @@ fn render_frame_attempt(
                                         // As far as half its box's diagonal, however the view is turned:
                                         // a turned view gathers north up and turns the places after.
                                         let half =
-                                            extents.get(row).map_or(0.0, |e| e.width().hypot(e.height()) / 2.0 / ctx.view.camera.res);
+                                            drawn_extents.get(row).map_or(0.0, |e| e.width().hypot(e.height()) / 2.0 / ctx.view.camera.res);
                                         take(x as f32, y as f32, half as f32 + edge.unwrap_or(0.0));
                                     } else {
                                         // Along its rings and over its inside as the drawing paths
@@ -24036,6 +24083,8 @@ mod heat_tests;
 mod cluster_tests;
 #[cfg(test)]
 mod displacement_tests;
+#[cfg(test)]
+mod merge_tests;
 
 #[cfg(test)]
 mod budget_tests;
