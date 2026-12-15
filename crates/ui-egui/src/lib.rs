@@ -2635,7 +2635,9 @@ impl RustGisApp {
         if let Some(d) = self.services.load_pref.as_ref().and_then(|load| load(RASTER_DEFAULTS_PREF))
             && let Ok(d) = serde_json::from_str::<rustgis_engine::map::RasterDefaults>(&d)
         {
-            self.session.raster_defaults = d.sanitized();
+            // Said when past its ranges, at each start: the preference is kept as it was saved (a
+            // newer version may take it) until another default is chosen.
+            rustgis_engine::cmd::raster::use_default_style(&mut self.session, d);
         }
         self.ui.raster_defaults_saved = self.session.raster_defaults.clone();
         // The arrangements saved by name, before the favourite, which may name one; those this
