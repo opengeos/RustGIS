@@ -2397,17 +2397,10 @@ fn streamed_inputs(
             (reads_full_source(input, spec) && input.definition_query.is_none() && input.id != mask.id).then_some((input, mask))
         })
         .flatten();
-    // Reads kept of layers this run doesn't read whole give way when they would lower what it plans
-    // for: a layer read for its fields alone, and Clip's input read for its area, don't take theirs.
+    // Reads kept give way, least recently used first, when they would lower what this run plans
+    // for: one of its own layers too, which it then reads again, as it would without them.
     if let Some(kept) = kept {
-        let named: Vec<(u32, u64)> = layer_names(spec, params)
-            .into_iter()
-            .filter_map(|n| map.layer_by_name(n))
-            .filter(|l| fields_alone(l, spec, params, has_environment_extent).is_none())
-            .filter(|l| clip.is_none_or(|(input, _)| input.id != l.id))
-            .map(|l| (l.id, l.instance_id()))
-            .collect();
-        kept.make_way(|id, instance| named.contains(&(id, instance)));
+        kept.make_way(|_, _| false);
     }
     let whole = |l: &rustgis_map::Layer| {
         match kept {

@@ -277,16 +277,16 @@ impl KeptRead {
         kept.push(new);
         drop(kept);
         drop(gone);
+        // The others give way first. This one is spared while the reading tool holds it (`in_use`);
+        // the pass after the command judges it again.
         self.make_way(|i, n| (i, n) == (id, instance));
-        // Still lowering it with only this one: not kept either.
-        self.make_way(|_, _| false);
     }
 
     /// Drops the least recently used read of a layer `keeps` doesn't accept while what is kept
     /// lowers the share of memory a job plans for ([`rustgis_data::memory::share`]), so keeping
     /// reads never turns a run that fitted into a refusal. Run after each command, as what the
-    /// session holds and the computer has free change, and before a tool reads, sparing the
-    /// layers it reads.
+    /// session holds and the computer has free change, before a tool reads, and as a read is kept,
+    /// sparing that read. A read a running tool holds is spared too: dropping it frees nothing.
     pub(crate) fn make_way(&self, keeps: impl Fn(u32, u64) -> bool) {
         if self.lock().is_empty() {
             return;
