@@ -144,7 +144,8 @@ impl Key {
 }
 
 /// The file at `path` and its companions (the files beside it whose names start with its name
-/// before the extension, such as a Shapefile's `.dbf` or a GeoPackage's `-wal`), or every file in
+/// before the extension and a dot, such as a Shapefile's `.dbf`, or with its whole name and a dash,
+/// such as SQLite's `-wal`), or every file in
 /// it for a folder (a File Geodatabase); `None` when it can't be looked at.
 fn stamps(path: &std::path::Path) -> Option<Vec<Stamp>> {
     let stamp = Stamp::of;
@@ -160,13 +161,15 @@ fn stamps(path: &std::path::Path) -> Option<Vec<Stamp>> {
         let own = path.file_name()?;
         files.push(stamp(own.to_os_string(), &meta));
         let stem = format!("{}.", path.file_stem()?.to_str()?.to_lowercase());
+        // SQLite names its log and journal after the whole name (`data-wal` for `data`).
+        let sqlite = format!("{}-", own.to_str()?.to_lowercase());
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         for entry in std::fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
             let name = entry.file_name();
             let Some(lower) = name.to_str().map(str::to_lowercase) else { continue };
             // SQLite's shared-memory index changes as readers come and go, not with the data.
-            if name != own && lower.starts_with(&stem) && !lower.ends_with("-shm") {
+            if name != own && (lower.starts_with(&stem) || lower.starts_with(&sqlite)) && !lower.ends_with("-shm") {
                 files.push(stamp(name, &std::fs::metadata(entry.path()).ok()?));
             }
         }
@@ -301,7 +304,9 @@ impl KeptRead {
             drop(gone);
             return;
         }
-        let sizes: Vec<(u64, bool)> = kept.iter().map(|k| (k.bytes, keeps(k.key.id, k.key.instance))).collect();
+        // A read a running tool still holds frees nothing when dropped: it stays, and counts as held.
+        let in_use = |k: &Kept| k.dataset.features.allocation_key().strong_count() > 1;
+        let sizes: Vec<(u64, bool)> = kept.iter().map(|k| (k.bytes, keeps(k.key.id, k.key.instance) || in_use(k))).collect();
         let mut gone = Vec::new();
         // From the last, so each place still names the read it did.
         for at in dropped(memory, free, held, reserved, &sizes).into_iter().rev() {
@@ -389,6 +394,14 @@ mod tests {
         assert!(super::stamps(&path).unwrap() == before, "another file and the shared-memory index aren't the data");
         std::fs::write(dir.join("pts.gpkg-wal"), "d").unwrap();
         assert!(super::stamps(&path).unwrap() != before, "a write-ahead log is");
+        // A file without an extension: SQLite's log is named after the whole name.
+        let bare = dir.join("data");
+        std::fs::write(&bare, "e").unwrap();
+        let before = super::stamps(&bare).unwrap();
+        std::fs::write(dir.join("data-shm"), "f").unwrap();
+        assert!(super::stamps(&bare).unwrap() == before, "the shared-memory index isn't the data");
+        std::fs::write(dir.join("data-wal"), "g").unwrap();
+        assert!(super::stamps(&bare).unwrap() != before, "the log of a file without an extension is");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
