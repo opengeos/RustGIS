@@ -1944,7 +1944,8 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         c.line_offset = 0.0;
         c.overrun = None;
         // The line of a label a callout moved starts at its feature's point (#4558).
-        c.callout_from = callout_fields.then(|| ["FROM_X".to_owned(), "FROM_Y".to_owned()]);
+        // Only a class that draws lines: one with callouts off has none to start.
+        c.callout_from = (callout_fields && c.callout.is_some()).then(|| ["FROM_X".to_owned(), "FROM_Y".to_owned()]);
         // The annotations' ids aren't the features': each moved label is already at its place.
         c.moved.clear();
         // Each class picks the points it labelled, Default too once there are others (#732):

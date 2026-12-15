@@ -402,3 +402,22 @@ fn a_style_put_on_a_layer_with_no_fields_yet_keeps_its_line_setting() {
     s.run("style.apply", &json!({"layer": "Bare", "name": "lines"})).unwrap();
     assert!(keeps_lines(&s, "Bare") && !dropped_line_notice(&s, mark));
 }
+
+/// A class with callouts off draws no line, so the annotation gives it no line setting; a class
+/// with them on keeps its own (#4558).
+#[test]
+fn a_class_with_callouts_off_gets_no_line_setting_in_the_annotation() {
+    let mut s = crowded();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let mut quiet = s.map().layer_by_name("Cities").unwrap().labels.default.clone();
+    (quiet.name, quiet.callout) = ("Quiet".into(), None);
+    s.map_mut().layer_mut(id).unwrap().labels.classes.push(quiet);
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let ann = &s.map().layer_by_name("Cities Annotation").unwrap().labels;
+    assert!(ann.default.callout_from.is_some(), "the class with callouts on keeps its line setting");
+    assert!(
+        ann.classes.iter().all(|c| c.callout.is_some() || c.callout_from.is_none()),
+        "{:?}",
+        ann.classes.iter().map(|c| (&c.name, c.callout, &c.callout_from)).collect::<Vec<_>>()
+    );
+}
