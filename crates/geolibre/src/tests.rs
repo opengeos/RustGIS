@@ -2013,7 +2013,8 @@ fn assign_projection_vector_on_a_raster_names_assign_projection_raster() {
             )
         );
     }
-    assert!(refused("pts").contains("use Define Projection (`layer.defineProjection`"), "{}", refused("pts"));
+    let vector = refused("pts");
+    assert!(vector.contains("use Define Projection (`layer.defineProjection`"), "{vector}");
 }
 
 /// A run says which system the map's vector layers were staged in, and is refused where the data
