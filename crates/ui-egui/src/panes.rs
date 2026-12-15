@@ -4400,10 +4400,18 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
 
 /// A resolved input binding for a tool form, kept across its asynchronous output pickers.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum GpBinding {
-    Layer(u32, u64),
-    Table(u32, u64),
+    /// A layer input the tool resolves by this name; also keeps the id/instance it resolved to.
+    Layer {
+        id: u32,
+        instance: u64,
+        name: String,
+    },
+    Table {
+        id: u32,
+        instance: u64,
+    },
 }
 
 /// Resolves the tool form's non-empty layer/table inputs to live identities before a picker opens.
@@ -4417,14 +4425,15 @@ fn input_bindings(app: &RustGisApp, spec: &'static rustgis_engine::analysis::Too
             match p.kind {
                 ParamKind::Layer => {
                     if let Some(id) = app.gp.tables.get(p.name).copied() {
-                        app.session.project.table(id).map(|t| (p.name, GpBinding::Table(id, t.instance_id())))
+                        app.session.project.table(id).map(|t| (p.name, GpBinding::Table { id, instance: t.instance_id() }))
                     } else {
-                        map.layer_by_name(value).map(|l| (p.name, GpBinding::Layer(l.id, l.instance_id())))
+                        map.layer_by_name(value)
+                            .map(|l| (p.name, GpBinding::Layer { id: l.id, instance: l.instance_id(), name: value.clone() }))
                     }
                 }
-                ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::RasterLayer | ParamKind::VectorLayer => {
-                    map.layer_by_name(value).map(|l| (p.name, GpBinding::Layer(l.id, l.instance_id())))
-                }
+                ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::RasterLayer | ParamKind::VectorLayer => map
+                    .layer_by_name(value)
+                    .map(|l| (p.name, GpBinding::Layer { id: l.id, instance: l.instance_id(), name: value.clone() })),
                 _ => None,
             }
         })
@@ -4436,8 +4445,11 @@ fn input_bindings(app: &RustGisApp, spec: &'static rustgis_engine::analysis::Too
 fn bindings_alive(app: &RustGisApp, bindings: &[(&'static str, GpBinding)]) -> bool {
     let map = app.session.map();
     bindings.iter().all(|(_, binding)| match binding {
-        GpBinding::Layer(id, instance) => map.layer(*id).is_some_and(|l| l.instance_id() == *instance),
-        GpBinding::Table(id, instance) => app.session.project.table(*id).is_some_and(|t| t.instance_id() == *instance),
+        GpBinding::Layer { id, instance, name } => {
+            map.layer(*id).is_some_and(|l| l.instance_id() == *instance)
+                && map.layer_by_name(name).is_some_and(|l| l.id == *id && l.instance_id() == *instance)
+        }
+        GpBinding::Table { id, instance } => app.session.project.table(*id).is_some_and(|t| t.instance_id() == *instance),
     })
 }
 
