@@ -553,6 +553,7 @@ pub(crate) fn take_unread_bools() -> Option<String> {
 pub(crate) const NO_ACTIVE_LAYER: &str = "select a layer in the Layers pane first";
 pub(crate) const NO_ACTIVE_RASTER: &str = "select a raster layer in the Layers pane first";
 pub(crate) const FEATURE_LAYER_REQUIRED: &str = "this works on feature layers, not rasters";
+pub(crate) const RASTER_LAYER_REQUIRED: &str = "this works on raster layers";
 pub(crate) const NO_ACTIVE_POLYGONS: &str = "select a layer containing polygons in the Layers pane first";
 
 pub(crate) fn need_layer(s: &Session) -> Option<&'static str> {

@@ -2656,13 +2656,13 @@ impl Session {
                 None => None,
             }
         };
-        // A command accepting a standalone table must report its failed lookup before the
-        // selection prompt that ran without that missing table as its condition target.
-        if why == cmd::NO_ACTIVE_LAYER
+        // Preserve an explicit standalone-table error before classifying a layer selection
+        // or type refusal that ran without that table as its condition target.
+        if matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
             && params.get("layer").is_none_or(Value::is_null)
+            && params.get("table").is_some_and(|table| !table.is_null())
             && spec.param_keys().is_some_and(|keys| keys.contains(&"table"))
             && let Err(error) = self.table_index(params)
-            && rustgis_data::error::ErrorCode::from_message(&error) == Some(rustgis_data::error::ErrorCode::TableNotFound)
         {
             return error;
         }
@@ -2672,7 +2672,7 @@ impl Session {
             rustgis_data::error::ErrorCode::NoActiveLayer.message(detail)
         } else if !table
             && target.is_some_and(|layer| match why {
-                cmd::NO_ACTIVE_RASTER => !layer.is_raster(),
+                cmd::NO_ACTIVE_RASTER | cmd::RASTER_LAYER_REQUIRED => !layer.is_raster(),
                 cmd::FEATURE_LAYER_REQUIRED => layer.is_raster(),
                 _ => false,
             })
