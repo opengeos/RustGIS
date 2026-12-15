@@ -892,8 +892,7 @@ impl ParquetSource {
         let checked = complete_extent || (req.extent.is_some() && native.is_none());
         // What to make smaller: Clip's area (which keeps rows without a location), or the box drawn.
         let smaller = if keep_unlocated { "clip area" } else { "box" };
-        let area_too_large =
-            || DataError::Format(format!("GeoParquet: the requested area exceeds the read budget; use a smaller {smaller}"));
+        let area_too_large = || DataError::Format(format!("GeoParquet: {}; use a smaller {smaller}", super::AREA_OVER_BUDGET));
         let feature_budget = std::cell::LazyCell::new(super::read_budget::bytes);
         // Preserve ordinary candidate counts; a refused view needs a geometry scan to count.
         if limit == 0 && req.extent.is_some() && native.is_none() {

@@ -1528,20 +1528,33 @@ pub fn materialize_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request
     match materialize_bounded_extent(src, req) {
         Err(error) if src.visits_chunks() && !matches!(error, DataError::Cancelled) => {
             crate::progress::check()?;
-            // The area read's own error says what to make smaller; a refused whole read would
-            // tell someone who is clipping to clip first. Where the budget refused it, where the
-            // budget is changed is said too.
-            materialize(src.as_ref()).map_err(|whole| match whole {
-                DataError::Cancelled => whole,
-                DataError::Format(text) if text.contains(&format!("{WHOLE_READ_ADVICE}, or change the cap in")) => {
-                    DataError::Format(format!("{error}, or change the read budget in {}", budget_setting()))
-                }
-                _ => error,
-            })
+            materialize(src.as_ref()).map_err(|whole| area_or_whole(error, whole))
         }
         result => result,
     }
 }
+
+/// The error of an area read that failed (`area`) and the whole read tried after it (`whole`).
+/// When the whole read was refused for the budget, the area read's error says what to make
+/// smaller, where the refusal would tell someone who is clipping to clip first; if the area read
+/// was refused for the same budget, where it is changed is said too. Any other failure of the
+/// whole read (Cancel, a damaged file) is its own, and given as it is.
+fn area_or_whole(area: DataError, whole: DataError) -> DataError {
+    let refused = matches!(&whole, DataError::Format(text) if text.contains(&format!("{WHOLE_READ_ADVICE}, or change the cap in")));
+    if !refused {
+        return whole;
+    }
+    match area {
+        DataError::Format(text) if text.contains(AREA_OVER_BUDGET) => {
+            DataError::Format(format!("{text}, or change the read budget in {}", budget_setting()))
+        }
+        area => area,
+    }
+}
+
+/// What an area read past the whole-read budget says ([`read_budget::bytes`]), so
+/// [`area_or_whole`] can tell it from the other ways an area read fails.
+pub(crate) const AREA_OVER_BUDGET: &str = "the requested area exceeds the read budget";
 
 fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Request) -> Result<(Dataset, ReadReport)> {
     let budget = read_budget::bytes();
@@ -1572,10 +1585,7 @@ fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64, smaller: &s
         return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
     }
     if chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64 > budget {
-        return Err(DataError::Format(format!(
-            "{}: the requested area exceeds the feature memory budget; use a smaller {smaller}",
-            src.info().name
-        )));
+        return Err(DataError::Format(format!("{}: {AREA_OVER_BUDGET}; use a smaller {smaller}", src.info().name)));
     }
     materialize_batch(src, batch, None)
 }

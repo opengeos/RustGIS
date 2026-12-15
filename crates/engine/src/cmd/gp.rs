@@ -2410,9 +2410,10 @@ fn streamed_inputs(
         .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &l.name))
     };
     let mut loaded_mask = None;
-    // Whether Clip's input can be read for an area alone; when it can't and its whole read is
-    // refused, the refusal says which format would let Clip read less.
-    let mut area_read = false;
+    // Whether an area read of Clip's input was tried (its format has one, though the mask may not
+    // let it ask for an area); when it wasn't and the input's whole read is refused, the refusal
+    // says which format would let Clip read less.
+    let mut area_attempted = false;
     for n in layer_names(spec, params) {
         let key = n.to_ascii_lowercase();
         if full.contains_key(&key) {
@@ -2422,7 +2423,7 @@ fn streamed_inputs(
             let narrowed = match clip {
                 Some((input, mask)) if l.id == input.id => {
                     l.load_extent_counted(|crs, bounds| {
-                        area_read = true;
+                        area_attempted = true;
                         // Only the indexed input path needs a mask read ahead of its place
                         // in the list. Keep the mask's read and notices for that place.
                         if reads_full_source(mask, spec) {
@@ -2447,7 +2448,7 @@ fn streamed_inputs(
             let (ds, unread) = match narrowed {
                 Some(read) => read,
                 None => whole(l).map_err(|e| match clip {
-                    Some((input, _)) if l.id == input.id && !area_read => clip_refusal(&e),
+                    Some((input, _)) if l.id == input.id && !area_attempted => clip_refusal(&e),
                     _ => e,
                 })?,
             };
