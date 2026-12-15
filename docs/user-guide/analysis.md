@@ -2904,10 +2904,17 @@ outputs. Ground points outside the mask can still contribute within the search r
 If the reference opens at reduced resolution, load a smaller crop at full resolution
 so the output retains the original cell size.
 
-The surface (DSM) records the highest elevation in each cell. Terrain (DTM) uses
+The surface (DSM) records the highest valid elevation in each cell, excluding
+noise classes 7 and 18. The tool reports how many points the DSM skipped,
+counting noise first, then points outside the grid and points on NoData.
+Missing or invalid elevations are reported separately. Terrain (DTM) uses
 class 2 points within the radius of each centre, weighted by inverse squared distance.
 Exact matches take precedence and ties are averaged. Both outputs preserve the
 source elevation units. Empty cells remain NoData in the respective model.
+
+For each ground point, the tool checks a rectangular search window clipped to
+the grid. If these windows total more than 400 million candidate cell-point
+pairs, reduce the search radius, choose a coarser grid or clip the input.
 
 For example, run `lidar.grid` with
 `{"input":"points","cellSize":1,"radius":1.5}`.

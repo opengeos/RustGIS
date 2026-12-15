@@ -1,6 +1,6 @@
 //! One geometry for the highest return and ground IDW.
 use super::*;
-use crate::{control, warp::Grid};
+use crate::{control, parallel, rasterops::MAX_IDW_WORK, warp::Grid};
 use rustgis_data::raster::{ColorHint, Raster, geotiff};
 
 #[derive(Clone, Copy, Default)]
@@ -26,6 +26,55 @@ impl Ground {
         self.sum += w * z;
         self.weight += w;
     }
+}
+
+struct Return {
+    point: Coord,
+    z: f64,
+    cols: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+}
+
+// Each band owns its cells and sees every batch in input order. Splitting the
+// points between workers instead would change the order of floating-point sums.
+fn accumulate(
+    ground: &mut [Ground],
+    g: Grid,
+    radius: f64,
+    batch: &[Return],
+    inside: impl Fn(usize, usize) -> bool + Sync,
+    threads: usize,
+) -> Result<(), control::Cancelled> {
+    let height = g.height.div_ceil(threads);
+    let t = g.transform();
+    control::uncounted(|| {
+        parallel::for_each_row(
+            ground.chunks_mut(height * g.width),
+            threads,
+            || (),
+            |_, band, cells| {
+                let first = band * height;
+                let end = first + cells.len() / g.width;
+                for p in batch {
+                    for j in p.rows.start.max(first)..p.rows.end.min(end) {
+                        if control::cancelled() {
+                            return;
+                        }
+                        for k in p.cols.clone() {
+                            if k % 1024 == 0 && control::cancelled() {
+                                return;
+                            }
+                            let c = t.to_world(k as f64 + 0.5, j as f64 + 0.5);
+                            let d = (p.point.x - c.x).hypot(p.point.y - c.y);
+                            if d <= radius && inside(k, j) {
+                                cells[(j - first) * g.width + k].add(d, p.z);
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    })
 }
 
 pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
@@ -54,7 +103,7 @@ pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         _ => return Err("Choose a reference raster by name".into()),
     };
     let mut mask = None;
-    control::begin(count.saturating_mul(2));
+    control::begin(count.saturating_mul(3));
     let g = if reference.is_empty() {
         let size =
             num(p, "cellSize").filter(|v| v.is_finite() && *v > 0.0).ok_or("Set a positive cell size or choose a reference raster")?;
@@ -105,16 +154,26 @@ pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         return Err("Grid spacing is too small or invalid".into());
     }
     let inside = |x: usize, y: usize| mask.is_none_or(|r| r.value(0, x as i64, y as i64).is_some());
-    let mut ground = vec![Ground::default(); len];
+    let elevation_at = |i| ds.value(i, elevation).as_f64().filter(|v| (*v as f32).is_finite());
+    let position = |q: Coord| ((q.x - g.min_x) / g.cell_x, (g.max_y - q.y) / g.cell_y);
+    let window = |(col, row)| {
+        let range = |pos: f64, step: f64, end: usize| {
+            let delta = radius / step;
+            ((pos - delta).floor() as usize)..(((pos + delta).floor() as usize).saturating_add(1).min(end))
+        };
+        (range(col, g.cell_x, g.width), range(row, g.cell_y, g.height))
+    };
     let mut surface = vec![f32::NAN; len];
     let mut ignored = 0usize;
+    let mut work = 0usize;
+    let (mut noise, mut outside, mut nodata) = (0usize, 0usize, 0usize);
     for (n, i) in rows().enumerate() {
         if n % 256 == 0 {
             control::check()?;
             control::reached(count + n);
         }
         let q = point(i)?;
-        let Some(z) = ds.value(i, elevation).as_f64().filter(|v| (*v as f32).is_finite()) else {
+        let Some(z) = elevation_at(i) else {
             ignored += 1;
             continue;
         };
@@ -123,35 +182,63 @@ pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .as_f64()
             .filter(|v| (0.0..=255.0).contains(v) && v.fract() == 0.0)
             .ok_or_else(|| format!("Invalid classification at row {}", i + 1))?;
-        let col = (q.x - g.min_x) / g.cell_x;
-        let row = (g.max_y - q.y) / g.cell_y;
+        let (col, row) = position(q);
         let (x, y) = (col as usize, row as usize);
-        if col >= 0.0 && row >= 0.0 && x < g.width && y < g.height && inside(x, y) {
+        // Count each return once. The reference clips DSM bins, not the DTM neighbourhood.
+        if code == 7.0 || code == 18.0 {
+            noise += 1;
+        } else if col < 0.0 || row < 0.0 || x >= g.width || y >= g.height {
+            outside += 1;
+        } else if !inside(x, y) {
+            nodata += 1;
+        } else {
             let cell = &mut surface[y * g.width + x];
             *cell = cell.max(z as f32);
         }
-        if code != 2.0 {
-            continue;
-        }
-        let range = |pos: f64, step: f64, end: usize| {
-            let delta = radius / step;
-            ((pos - delta).floor() as usize)..(((pos + delta).floor() as usize).saturating_add(1).min(end))
-        };
-        for j in range(row, g.cell_y, g.height) {
-            control::check()?;
-            for k in range(col, g.cell_x, g.width) {
-                if k % 1024 == 0 {
-                    control::check()?;
-                }
-                let c = t.to_world(k as f64 + 0.5, j as f64 + 0.5);
-                let d = (q.x - c.x).hypot(q.y - c.y);
-                if d <= radius && inside(k, j) {
-                    ground[j * g.width + k].add(d, z);
-                }
+        // Price the clipped windows while binning the surface, before any IDW work.
+        if code == 2.0 {
+            let (cols, rows) = window((col, row));
+            work += cols.len() * rows.len();
+            if work > MAX_IDW_WORK {
+                return Err(format!(
+                    "Over {MAX_IDW_WORK} candidate cell-point pairs. Reduce the radius, use a coarser grid or clip the input."
+                ));
             }
         }
     }
-    control::reached(count * 2);
+    const BATCH: usize = 4096;
+    let mut ground = vec![Ground::default(); len];
+    let mut batch = Vec::with_capacity(count.min(BATCH));
+    let mut batch_work = 0usize;
+    let flush = |ground: &mut [Ground], batch: &[Return], work| {
+        accumulate(ground, g, radius, batch, inside, parallel::threads_for_rows(g.height, work, 0))
+    };
+    for (n, i) in rows().enumerate() {
+        if n % 256 == 0 {
+            control::check()?;
+            control::reached(count * 2 + n);
+        }
+        if ds.value(i, class).as_f64() != Some(2.) {
+            continue;
+        }
+        let Some(z) = elevation_at(i) else { continue };
+        let q = point(i)?;
+        let (cols, rows) = window(position(q));
+        if cols.is_empty() || rows.is_empty() {
+            continue;
+        }
+        batch_work += cols.len() * rows.len();
+        batch.push(Return { point: q, z, cols, rows });
+        if batch.len() == BATCH {
+            flush(&mut ground, &batch, batch_work)?;
+            batch.clear();
+            batch_work = 0;
+        }
+    }
+    if !batch.is_empty() {
+        flush(&mut ground, &batch, batch_work)?;
+    }
+    control::finish();
     let mut terrain = Vec::with_capacity(len);
     for (i, cell) in ground.into_iter().enumerate() {
         if i % 1024 == 0 {
@@ -173,6 +260,16 @@ pub(super) fn grid(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedValue,
             text: format!("{}: skipped {ignored} points with missing or invalid z values", ds.name),
+        });
+    }
+    let skipped = noise + outside + nodata;
+    if skipped > 0 {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedFeature,
+            text: format!(
+                "{}: DSM skipped {skipped} points ({noise} noise, {outside} outside the grid, {nodata} on NoData). Nearby ground can still support the DTM.",
+                ds.name
+            ),
         });
     }
     Ok(ToolResult {
@@ -328,7 +425,79 @@ mod tests {
         let lost = losses(&input);
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].code, rustgis_data::loss::LossCode::DroppedValue);
-        assert!(lost[0].text.contains("points: skipped 2"));
+        assert_eq!(lost[0].text, "points: skipped 2 points with missing or invalid z values");
+    }
+
+    #[test]
+    fn surface_exclusions_do_not_remove_ground_neighbours() {
+        let mut input = cloud();
+        for (x, code) in [(0., 18), (2., 7)] {
+            input.0.push(Some(Geometry::Point(Coord::new(500000.25 + x, 4500000.25))), vec![Value::Float(999.), Value::Int(code)]);
+        }
+        let t = GeoTransform { origin_x: 500000.75, origin_y: 4500000.75, pixel_width: 1., pixel_height: -1. };
+        input.1 = Some(
+            Raster::new("ref", 2, 1, vec![vec![1., f32::NAN]], t, Crs::Epsg(32618), Some(f64::NAN), ColorHint::Gray, "Float32")
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let p = json!({"input":"points","grid":"ref","radius":1});
+        let (r, _) = run(&input, p.clone());
+        // The two class 2 neighbours are outside and on NoData respectively.
+        assert_eq!(r[0].value(0, 0, 0), Some(11.));
+        assert_eq!(r[1].value(0, 0, 0), Some(40.));
+        assert_eq!(r[1].value(0, 1, 0), None);
+        let lost = crate::run("lidarGrid", &input, &p).unwrap_or_else(|e| panic!("{e}")).losses;
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].code, rustgis_data::loss::LossCode::DroppedFeature);
+        assert_eq!(
+            lost[0].text,
+            "points: DSM skipped 5 points (2 noise, 2 outside the grid, 1 on NoData). Nearby ground can still support the DTM."
+        );
+    }
+
+    #[test]
+    fn noise_never_sets_the_surface_or_shrinks_the_grid() {
+        let mut input = cloud();
+        for (x, code) in [(1., 18), (2., 7), (5., 18)] {
+            input.0.push(Some(Geometry::Point(Coord::new(500000.25 + x, 4500000.25))), vec![Value::Float(999.), Value::Int(code)]);
+        }
+        let p = json!({"input":"points","cellSize":1,"radius":1});
+        let (r, _) = run(&input, p.clone());
+        assert_eq!(r[1].width, 6);
+        assert_eq!(r[1].value(0, 1, 0), Some(40.));
+        assert_eq!(r[1].value(0, 2, 0), Some(12.));
+        assert_eq!(r[1].value(0, 5, 0), None);
+        let lost = crate::run("lidarGrid", &input, &p).unwrap_or_else(|e| panic!("{e}")).losses;
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].code, rustgis_data::loss::LossCode::DroppedFeature);
+        assert_eq!(
+            lost[0].text,
+            "points: DSM skipped 3 points (3 noise, 0 outside the grid, 0 on NoData). Nearby ground can still support the DTM."
+        );
+    }
+
+    #[test]
+    fn row_bands_preserve_the_bits_of_every_accumulator() {
+        let g = Grid { crs: Crs::Epsg(32618), min_x: 0., max_y: 5., cell_x: 1., cell_y: 1., width: 7, height: 5 };
+        let batch: Vec<_> =
+            (0..100).map(|i| Return { point: Coord::new(i as f64 / 19., 2.25), z: (i % 9) as f64, cols: 1..7, rows: 1..5 }).collect();
+        let sums = |threads| {
+            let mut cells = vec![Ground::default(); 35];
+            assert!(accumulate(&mut cells, g, 4., &batch, |_, _| true, threads).is_ok());
+            assert!(cells[34].weight > 0.);
+            cells.iter().map(|c| (c.nearest.to_bits(), c.sum.to_bits(), c.weight.to_bits())).collect::<Vec<_>>()
+        };
+        assert_eq!(sums(1), sums(3));
+    }
+
+    #[test]
+    fn refuses_excessive_candidate_work_before_scanning_the_first_batch() {
+        let mut ds = empty_points();
+        for i in 0..4096 {
+            let point = if i == 0 { Coord::new(329., 299.) } else { Coord::new(0., 0.) };
+            ds.push(Some(Geometry::Point(point)), vec![Value::Float(10.), Value::Int(2)]);
+        }
+        let result = crate::run("lidarGrid", &Cloud(ds, None), &json!({"input":"points","cellSize":1,"radius":500}));
+        assert!(matches!(result, Err(e) if e.contains("candidate cell-point pairs") && e.contains("Reduce the radius")));
     }
 
     #[test]

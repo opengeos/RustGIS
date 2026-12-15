@@ -968,7 +968,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::PointLayer,
                 required: true,
                 default: "",
-                help: "Complete point layer with numeric z and classification fields. Class 2 is ground.",
+                help: "Complete point layer with numeric z and classification fields. Class 2 is ground. The surface excludes noise classes 7 and 18.",
             },
             P {
                 name: "grid",
