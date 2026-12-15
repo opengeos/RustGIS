@@ -593,11 +593,6 @@ fn count<'a>(
     if least > 0 {
         messages.push(format!("{name}: {least} label minimum size(s) not a number from 4 to 72 adjusted while opening {what}"));
     }
-    if repels > 0 {
-        messages.push(format!(
-            "{name}: {repels} label repel setting(s) that didn't read turned off or left at their defaults while opening {what}"
-        ));
-    }
     if weights > 0 {
         messages.push(format!("{name}: {weights} label weight(s) not a whole number from 0 to 10 adjusted while opening {what}"));
     }
@@ -625,6 +620,18 @@ fn count<'a>(
         messages.push(format!("{name}: {stretches} label stretch setting(s) out of range or not a number adjusted while opening {what}"));
     }
     let mut coded = Vec::new();
+    if repels > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::ChangedRepaired,
+                format!(
+                    "{name}: {repels} label repel setting(s) that didn't read turned off or left at their defaults while opening {what}"
+                )
+                .into(),
+            ),
+        ));
+    }
     if classes.expressions > 0 {
         coded.push((
             ReadPart::Labels,

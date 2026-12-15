@@ -55,6 +55,9 @@ fn a_files_repel_that_doesnt_read_is_off_or_left_at_its_defaults() {
     let clean = LabelRepel { box_padding: 4.0, max_overlaps: None, ..LabelRepel::default() };
     assert_eq!(read.map().layers[2].labels.default.repel, Some(clean));
     let notes: Vec<_> = read.notices.iter().filter(|n| n.text.contains("repel")).map(|n| n.text.clone()).collect();
+    let coded =
+        read.notices.iter().filter(|n| n.text.contains("repel")).all(|n| n.loss == Some(rustgis_data::loss::LossCode::ChangedRepaired));
+    assert!(coded, "said with its loss code");
     assert!(
         notes.len() == 1
             && notes[0].contains(": 7 label repel setting(s) that didn't read turned off or left at their defaults while opening "),
