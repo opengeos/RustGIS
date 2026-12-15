@@ -2054,16 +2054,41 @@ fn arrow_lines_carry_over_as_arrows() {
     assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
     assert!(said(&report, NoteKind::Approximated, "outlines wider than 50 points, drawn 50 wide"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "offsets past 100 points, drawn 100 points to their side"), "{:?}", report.notes);
-    // An outline or offset too large to turn into points is past the limit, not a hairline or none.
+    // An offset too large to turn into points is past the limit, not none; an outline width too
+    // large to turn isn't used (here, a hairline), said.
     let huge = r#"<Option name="offset" value="-1e308"/><Option name="offset_unit" value="MM"/>"#;
     let (strokes, report) = read(&arrow_qml("1", huge, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e308", "solid")));
-    assert_eq!((strokes[0].width, strokes[0].offset), (Some(crate::symbology::MAX_STROKE_WIDTH), -crate::symbology::MAX_STROKE_OFFSET));
+    assert_eq!((strokes[0].width, strokes[0].offset), (Some(1.0), -crate::symbology::MAX_STROKE_OFFSET));
     assert!(
-        said(&report, NoteKind::Approximated, "outlines wider than") && said(&report, NoteKind::Approximated, "offsets past"),
+        said(&report, NoteKind::Approximated, "outline widths too large or not a number")
+            && said(&report, NoteKind::Approximated, "offsets past"),
         "{:?}",
         report.notes
     );
-    assert!(!said(&report, NoteKind::Approximated, "hairline"), "{:?}", report.notes);
+    // So is one too large for a float either way, one not a number, a simple line's in the fill
+    // symbol, or a transparent layer's below a shown hairline (which stays a hairline).
+    let infinite = arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e400", "solid");
+    let below = arrow_fill("1", "255,0,0,255", "0,0,255,255", "-1e400", "solid");
+    let nan = arrow_fill("1", "255,0,0,255", "0,0,255,255", "NaN", "solid");
+    let line = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleLine\" enabled=\"1\"><Option type=\"Map\"><Option name=\"line_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    let hidden = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0", "solid").replace(
+        "<layer class=\"SimpleFill\"",
+        "<layer class=\"SimpleFill\" enabled=\"1\"><Option type=\"Map\"><Option name=\"outline_color\" value=\"0,0,0,0\"/><Option name=\"outline_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
+    );
+    for fill in [&infinite, &below, &nan, &line, &hidden] {
+        let (strokes, report) = read(&arrow_qml("1", "", fill));
+        assert!(strokes[0].width.is_some_and(|w| w < 1.2), "{strokes:?}");
+        assert!(said(&report, NoteKind::Approximated, "outline widths too large or not a number"), "{:?}", report.notes);
+    }
+    assert_eq!(read(&arrow_qml("1", "", &hidden)).0[0].width, Some(1.0));
+    // An offset that isn't a number is none, said.
+    let (strokes, report) =
+        read(&arrow_qml("1", r#"<Option name="offset" value="abc"/>"#, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
+    assert_eq!(strokes[0].offset, 0.0);
+    assert!(said(&report, NoteKind::Approximated, "offsets that don't read as a number"), "{:?}", report.notes);
     // As is one too large for a float, which reads as infinite.
     let past = r#"<Option name="offset" value="-1e400"/><Option name="head_length" value="1e400"/>"#;
     let (strokes, report) = read(&arrow_qml("1", past, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
@@ -2126,6 +2151,7 @@ fn arrow_lines_carry_over_as_arrows() {
     assert_eq!(color, Some(Rgba::rgb(255, 0, 0)));
     assert!(near(width, 2.0 * mm), "{width}");
     assert!(said(&report, NoteKind::Approximated, "arrow lines in line pattern fills"), "{:?}", report.notes);
+    assert!(said(&report, NoteKind::Approximated, "without heads or outline"), "{:?}", report.notes);
     // A body wider than a hatch goes: the widest hatch, as the note says.
     let wide = fill.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
     let fills = read_style(&wide, "Areas", &mut Report::default()).unwrap().fill_layers.unwrap_or_default();

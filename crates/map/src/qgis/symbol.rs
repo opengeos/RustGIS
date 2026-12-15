@@ -558,7 +558,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                             report.approximated(
                                 layer,
                                 format!(
-                                    "arrow lines in line pattern fills, drawn as lines as wide as the arrow's body (at most {} points)",
+                                    "arrow lines in line pattern fills, drawn as plain lines as wide as the arrow's body (at most {} points), without heads or outline",
                                     crate::fills::MAX_HATCH_WIDTH
                                 ),
                             );
@@ -968,24 +968,25 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
         report.approximated(layer, "arrow lines filled with a pattern or several fills, filled in one colour");
     }
     let s = fill.symbol;
-    // An outline given a width too large to turn into points (read as 0 then) is no hairline: it
-    // goes past the widest, which the clamp below says.
+    // An outline width too large to turn into points (`1e308` mm, `-1e400`) or not a number (`NaN`)
+    // isn't used: `fill` reads it as 0 (a hairline) or as QGIS's default. Said, not guessed at, for
+    // any layer of the fill symbol.
     let unit = sym.attribute("outputUnit");
-    // (Only a width that doesn't turn: a shown outline's own width of 0 is still a hairline.)
-    let overflowed = sym
-        .children()
-        .filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"))
-        .map(|c| settings(c, unit))
-        .filter(|p| prop(p, "outline_style") != Some("no"))
-        .filter_map(|p| {
-            let v = prop(&p, "outline_width")?.trim().parse::<f64>().ok().filter(|v| *v > 0.0)?;
-            let unit = prop(&p, "outline_width_unit").or(prop(&p, SYMBOL_UNIT));
-            Some(super::in_points(v, unit, reference, layer, &mut Report::default()))
-        })
-        .any(|pt| !pt.is_finite());
+    let unreadable =
+        sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).map(|c| settings(c, unit)).any(|p| {
+            [("outline_width", "outline_style"), ("line_width", "line_style")].iter().any(|(k, style)| {
+                prop(&p, style) != Some("no")
+                    && prop(&p, k).and_then(|v| v.trim().parse::<f64>().ok()).is_some_and(|v| {
+                        let unit = prop(&p, &format!("{k}_unit")).or(prop(&p, SYMBOL_UNIT));
+                        v != 0.0 && !super::in_points(v, unit, reference, layer, &mut Report::default()).is_finite()
+                    })
+            })
+        });
+    if unreadable {
+        report.approximated(layer, "arrow line outline widths too large or not a number, drawn as a hairline or QGIS's default width");
+    }
     let (outline, width) = match (s.stroke.a() > 0, s.stroke_width > 0.0) {
         (true, true) => (Some(s.stroke), s.stroke_width),
-        (true, false) if overflowed => (Some(s.stroke), f32::MAX),
         // QGIS's outline of no width is a hairline: one pixel at 96 dpi is a point.
         (true, false) => {
             report.approximated(layer, "hairline outlines of arrow lines, drawn 1 point wide");
@@ -1026,10 +1027,17 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
         // Positive to the right of the line's direction, as a simple line's.
         // (Turned here, not by `offset`, which takes one too large to turn as none: it goes past
         // the furthest, which the clamp below says.)
-        offset: prop(p, "offset").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| !v.is_nan()).map_or(0.0, |v| {
-            let pt = super::in_points(v, prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT)), reference, layer, report);
-            if pt.is_nan() { 0.0 } else { pt.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32 }
-        }),
+        offset: match prop(p, "offset").map(|v| v.trim().parse::<f64>().ok().filter(|v| !v.is_nan())) {
+            None => 0.0,
+            Some(None) => {
+                report.approximated(layer, "arrow line offsets that don't read as a number, drawn on the line");
+                0.0
+            }
+            Some(Some(v)) => {
+                let pt = super::in_points(v, prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT)), reference, layer, report);
+                if pt.is_nan() { 0.0 } else { pt.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32 }
+            }
+        },
         level: pass_of(l, levels, layer, report),
         arrow: Some(arrow),
         ..LineStroke::default()
