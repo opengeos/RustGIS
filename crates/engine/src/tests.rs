@@ -8501,6 +8501,47 @@ fn a_measured_grid_can_be_labelled_as_mgrs() {
     opened.run("layout.update", &json!({"element": frame, "grid": {"color": "#FF0000"}})).unwrap();
 }
 
+#[test]
+fn unsupported_document_version_is_coded_before_changing_the_project() {
+    use rustgis_data::error::ErrorCode;
+    let supported = serde_json::to_value(Project::default()).unwrap();
+    let mut future = supported.clone();
+    let version = u64::from(crate::project::READ_FORMAT) + 1;
+    future["format"] = json!(version);
+    let future = future.to_string();
+    let error = Project::from_json(&future).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion));
+    assert!(error.contains(&format!("format {version}")), "{error}");
+    Project::from_json(&supported.to_string()).unwrap();
+
+    for (command, package) in [("project.openText", false), ("project.openText", true), ("project.fromTemplate", false)] {
+        let mut session = Session::new(Project::default());
+        session.project.name = "Keep this project".into();
+        let before = serde_json::to_value(&session.project).unwrap();
+        let error = session.run(command, &json!({"text": future, "package": package})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion), "{command}: {error}");
+        assert_eq!(serde_json::to_value(&session.project).unwrap(), before);
+        session.run(command, &json!({"text": supported.to_string(), "package": package})).unwrap();
+    }
+    for command in ["map.import", "style.import", "task.import"] {
+        let mut session = Session::new(Project::default());
+        let before = serde_json::to_value(&session.project).unwrap();
+        let error = session.run(command, &json!({"text": future})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion), "{command}: {error}");
+        assert_eq!(serde_json::to_value(&session.project).unwrap(), before);
+    }
+    let mut peer = Session::new(Project::default());
+    let before = serde_json::to_value(&peer.project).unwrap();
+    let error = peer.open_peer_text(crate::Peer::Embedder, &future).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion));
+    assert_eq!(serde_json::to_value(&peer.project).unwrap(), before);
+    peer.open_peer_text(crate::Peer::Embedder, &supported.to_string()).unwrap();
+    for text in ["not JSON", r#"{"format":"future"}"#, r#"{"format":2,"requires":["future-capability"]}"#] {
+        let error = Project::from_json(text).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), None, "{error}");
+    }
+}
+
 /// A hand-edited project whose text has a block setting out of range, of the wrong kind or not a
 /// name opens, the setting repaired, and says so.
 #[test]
@@ -47078,6 +47119,74 @@ fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
 }
 
 #[test]
+fn streamed_whole_reread_preserves_missing_file_code() {
+    use rustgis_data::error::ErrorCode;
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-reread-code-{}-{nanos}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("[error.permission-denied] waiting for the file's bytes-backing.geojson");
+    let points =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#;
+    for state in ["present", "missing", "changed"] {
+        std::fs::write(&path, points).unwrap();
+        let mut s = Session::new(Project::default());
+        let id =
+            s.run("layer.addData", &json!({"path": path, "stream": true, "name": "Parcels"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let layer = s.map().layer(id).unwrap();
+        assert!(layer.is_streamed());
+        assert!(layer.source.as_ref().unwrap().is_open());
+        assert_eq!(layer.load_all_reported().unwrap().0.features.len(), 1);
+        match state {
+            "missing" => std::fs::remove_file(&path).unwrap(),
+            "changed" => std::fs::write(&path, "{}").unwrap(),
+            _ => {}
+        }
+        let tool_params = json!({"tool": "buffer", "params": {"input": "Parcels", "distance": 1, "output": "Buffered"}});
+        if state == "present" {
+            s.run("gp.run", &tool_params).unwrap();
+            assert!(s.map().layer_by_name("Buffered").is_some());
+            assert_eq!(s.run("layer.loadAll", &json!({"layer": id})).unwrap()["features"], 1);
+            assert!(!s.map().layer(id).unwrap().is_streamed());
+            continue;
+        }
+        let expected = (state == "missing").then_some(ErrorCode::FileNotFound);
+        let layer = s.map().layer(id).unwrap();
+        let error = layer.load_all_reported().unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        if state == "changed" {
+            assert!(error.contains("changed on disk"), "{error}");
+        }
+        let tool_error = s.run("gp.run", &tool_params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&tool_error), expected, "{tool_error}");
+        assert!(tool_error.contains("Parcels"), "{tool_error}");
+        assert!(s.map().layer_by_name("Buffered").is_none());
+        // Whole-layer consumers add the layer name at this wrapper.
+        let error = match crate::cmd::whole::Whole::of(s.map().layer(id).unwrap()).read() {
+            Err(error) => error,
+            Ok(_) => panic!("the reread should fail"),
+        };
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("Parcels"), "{error}");
+        s.diagnostics.clear();
+        let error = s.run("layer.loadAll", &json!({"layer": id})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        assert!(s.map().layer(id).unwrap().is_streamed());
+        let records = s.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(record.severity, rustgis_data::diagnostics::Severity::Error);
+        assert_eq!(ErrorCode::from_message(&record.message), expected);
+    }
+}
+
+#[test]
 fn parameter_error_codes_reach_command_results() {
     use rustgis_data::error::ErrorCode::{self, InvalidParameter, MissingParameter};
     let mut session = Session::new(Project::default());
@@ -47219,46 +47328,5 @@ fn accepted_upload_names_and_contents_reach_the_reader() {
         let error = session.run("layer.addDataBytes", &json!({"fileName": "points.geojson", "data": data})).unwrap_err();
         assert_eq!(ErrorCode::from_message(&error), None, "{error}");
         assert!(!error.contains("is required"), "{error}");
-    }
-}
-
-#[test]
-fn unsupported_document_version_is_coded_before_changing_the_project() {
-    use rustgis_data::error::ErrorCode;
-    let supported = serde_json::to_value(Project::default()).unwrap();
-    let mut future = supported.clone();
-    let version = u64::from(crate::project::READ_FORMAT) + 1;
-    future["format"] = json!(version);
-    let future = future.to_string();
-    let error = Project::from_json(&future).unwrap_err();
-    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion));
-    assert!(error.contains(&format!("format {version}")), "{error}");
-    Project::from_json(&supported.to_string()).unwrap();
-
-    for (command, package) in [("project.openText", false), ("project.openText", true), ("project.fromTemplate", false)] {
-        let mut session = Session::new(Project::default());
-        session.project.name = "Keep this project".into();
-        let before = serde_json::to_value(&session.project).unwrap();
-        let error = session.run(command, &json!({"text": future, "package": package})).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion), "{command}: {error}");
-        assert_eq!(serde_json::to_value(&session.project).unwrap(), before);
-        session.run(command, &json!({"text": supported.to_string(), "package": package})).unwrap();
-    }
-    for command in ["map.import", "style.import", "task.import"] {
-        let mut session = Session::new(Project::default());
-        let before = serde_json::to_value(&session.project).unwrap();
-        let error = session.run(command, &json!({"text": future})).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion), "{command}: {error}");
-        assert_eq!(serde_json::to_value(&session.project).unwrap(), before);
-    }
-    let mut peer = Session::new(Project::default());
-    let before = serde_json::to_value(&peer.project).unwrap();
-    let error = peer.open_peer_text(crate::Peer::Embedder, &future).unwrap_err();
-    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::UnsupportedDocumentVersion));
-    assert_eq!(serde_json::to_value(&peer.project).unwrap(), before);
-    peer.open_peer_text(crate::Peer::Embedder, &supported.to_string()).unwrap();
-    for text in ["not JSON", r#"{"format":"future"}"#, r#"{"format":2,"requires":["future-capability"]}"#] {
-        let error = Project::from_json(text).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), None, "{error}");
     }
 }

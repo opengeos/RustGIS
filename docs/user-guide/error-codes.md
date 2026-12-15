@@ -7,6 +7,12 @@ Use `rustgis-cli explain CODE` for the same explanation offline.
 These are separate from [loss codes](loss-codes.md): they do not use `--allow` or turn into
 Python data-loss warnings. Not every ordinary error has a code yet.
 
+### `error.unsupported-document-version` { #error.unsupported-document-version }
+
+The saved document uses a format version this RustGIS cannot read.
+
+**What to do:** Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.
+
 ### `error.unknown-command` { #error.unknown-command }
 
 The command identifier is not registered in this RustGIS session.
@@ -85,8 +91,8 @@ The requested standalone table is not in the current project.
 
 **What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
 
-### `error.unsupported-document-version` { #error.unsupported-document-version }
+### `error.missing-program` { #error.missing-program }
 
-The saved document uses a format version this RustGIS cannot read.
+A required external program or its launch dependency could not be found when starting it.
 
-**What to do:** Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.
+**What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.
