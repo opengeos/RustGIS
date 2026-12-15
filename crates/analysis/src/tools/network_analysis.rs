@@ -113,16 +113,6 @@ fn network<'a>(inp: &'a dyn Inputs, p: &Json, tool: &str) -> Result<Network<'a>,
     Ok(Network { ds, graph, unit_m, snap_m, notes, losses })
 }
 
-// Placing the same points for two roles would report each omission twice. Compare the
-// resolved layers and their selections, since different layers can share a display name.
-fn same_points(inp: &dyn Inputs, p: &Json, first: &str, second: &str) -> Result<bool, String> {
-    let ds = input(inp, p, first)?;
-    if !std::ptr::eq(ds, input(inp, p, second)?) {
-        return Ok(false);
-    }
-    Ok(selection_of(inp, p, first) == selection_of(inp, p, second) || point_rows(inp, p, first, ds) == point_rows(inp, p, second, ds))
-}
-
 fn point_rows(inp: &dyn Inputs, p: &Json, key: &str, ds: &Dataset) -> Vec<usize> {
     let mut rows = rows(inp, p, key, ds);
     rows.sort_unstable();
@@ -130,15 +120,56 @@ fn point_rows(inp: &dyn Inputs, p: &Json, key: &str, ds: &Dataset) -> Vec<usize>
     rows
 }
 
+type Places = Vec<(u64, Placed)>;
+
+/// Place each selected row once per dataset so each omission is counted once.
+/// Identical roles share the first result. Distinct layers can have the same name.
+fn place_roles(
+    inp: &dyn Inputs,
+    p: &Json,
+    first: &str,
+    second: &str,
+    net: &mut Network<'_>,
+    tool: &str,
+) -> Result<(Places, Option<Places>), String> {
+    let ds = input(inp, p, first)?;
+    if !std::ptr::eq(ds, input(inp, p, second)?) {
+        return Ok((place(inp, p, first, None, net, tool)?.0, Some(place(inp, p, second, None, net, tool)?.0)));
+    }
+    place(inp, p, first, Some(second), net, tool)
+}
+
 /// The features of a point layer moved onto the network, in layer order, as (feature id, place),
 /// with a notice for each kind left out: no point, several points, or too far from the network.
 /// An error when no required point is left. Barriers are optional.
-fn place(inp: &dyn Inputs, p: &Json, key: &str, net: &mut Network<'_>, tool: &str) -> Result<Vec<(u64, Placed)>, String> {
+/// Sorting and deduplicating each selection and their union runs to completion between checks.
+fn place(
+    inp: &dyn Inputs,
+    p: &Json,
+    key: &str,
+    second: Option<&str>,
+    net: &mut Network<'_>,
+    tool: &str,
+) -> Result<(Places, Option<Places>), String> {
     let ds = input(inp, p, key)?;
     if ds.geometry_type != GeometryType::Point {
         return Err(format!("{tool} places points; '{}' holds no points", ds.name));
     }
-    let rows = point_rows(inp, p, key, ds);
+    let first = point_rows(inp, p, key, ds);
+    let other =
+        second.filter(|k| selection_of(inp, p, k) != selection_of(inp, p, key)).map(|k| point_rows(inp, p, k, ds)).filter(|r| *r != first);
+    let mut union;
+    let rows = if let Some(other) = &other {
+        crate::control::check()?;
+        union = first.clone();
+        union.extend_from_slice(other);
+        union.sort_unstable();
+        union.dedup();
+        crate::control::check()?;
+        &union
+    } else {
+        &first
+    };
     enum Got {
         Placed(u64, Placed),
         NoPoint,
@@ -152,7 +183,7 @@ fn place(inp: &dyn Inputs, p: &Json, key: &str, net: &mut Network<'_>, tool: &st
     let to = ds.lonlat_conversion()?;
     crate::control::begin(rows.len());
     let got = crate::parallel::try_map(
-        &rows,
+        rows,
         64,
         || (),
         |_, _, &r| {
@@ -171,12 +202,32 @@ fn place(inp: &dyn Inputs, p: &Json, key: &str, net: &mut Network<'_>, tool: &st
         },
     )?;
     let (mut placed, mut no_point, mut several, mut far) = (Vec::new(), 0usize, 0usize, 0usize);
-    for g in got {
+    let mut extra = other.as_ref().map(|_| Vec::new());
+    let mut far_first = false;
+    let mut far_second = false;
+    let mut pace = crate::control::Pace::default();
+    for (&row, g) in rows.iter().zip(got) {
+        if pace.stop(4096) {
+            return Err(crate::control::Cancelled.into());
+        }
+        let in_first = other.is_none() || first.binary_search(&row).is_ok();
+        let in_second = other.as_ref().is_some_and(|v| v.binary_search(&row).is_ok());
         match g {
-            Got::Placed(id, at) => placed.push((id, at)),
+            Got::Placed(id, at) => {
+                if in_first {
+                    placed.push((id, at));
+                }
+                if in_second && let Some(v) = &mut extra {
+                    v.push((id, at));
+                }
+            }
             Got::NoPoint => no_point += 1,
             Got::Several => several += 1,
-            Got::Far => far += 1,
+            Got::Far => {
+                far += 1;
+                far_first |= in_first;
+                far_second |= in_second;
+            }
         }
     }
     let name = &ds.name;
@@ -191,14 +242,23 @@ fn place(inp: &dyn Inputs, p: &Json, key: &str, net: &mut Network<'_>, tool: &st
         let snap = rustgis_geom::format_distance(snap_m);
         dropped(format!("{tool}: {far} feature(s) of '{name}' lie more than {snap} from '{}', and were left out", net.ds.name));
     }
-    if placed.is_empty() && key != "barriers" {
-        let mut why = format!("none of the {} feature(s) of '{name}' could be placed on '{}'", rows.len(), net.ds.name);
-        if far > 0 {
+    let missing = |count: usize, too_far: bool| {
+        let mut why = format!("none of the {count} feature(s) of '{name}' could be placed on '{}'", net.ds.name);
+        if too_far {
             why.push_str("; a larger Snap Distance may reach them");
         }
-        return Err(why);
+        why
+    };
+    if placed.is_empty() && key != "barriers" {
+        return Err(missing(first.len(), far_first));
     }
-    Ok(placed)
+    if second != Some("barriers")
+        && let (Some(rows), Some(v)) = (&other, &extra)
+        && v.is_empty()
+    {
+        return Err(missing(rows.len(), far_second));
+    }
+    Ok((placed, extra))
 }
 
 /// The service area's breaks, ascending, in the tool's units: numbers separated by commas or
@@ -284,7 +344,7 @@ pub(super) fn service_area(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Str
     let mut net = network(inp, p, TOOL)?;
     let breaks = breaks(p)?;
     let limits: Vec<f64> = breaks.iter().map(|b| b * net.unit_m).collect();
-    let facilities = place(inp, p, "facilities", &mut net, TOOL)?;
+    let (facilities, _) = place(inp, p, "facilities", None, &mut net, TOOL)?;
     let graph = &net.graph;
     let starts: Vec<Start> = facilities.iter().enumerate().flat_map(|(i, (_, at))| graph.starts(at, i)).collect();
     let mut search = Search::new(graph);
@@ -404,14 +464,8 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                 .ok_or("Destinations to Find must be a whole number, 1 or more")?,
         ),
     };
-    let origins = place(inp, p, "origins", &mut net, TOOL)?;
-    let other;
-    let destinations = if same_points(inp, p, "origins", "destinations")? {
-        &origins
-    } else {
-        other = place(inp, p, "destinations", &mut net, TOOL)?;
-        &other
-    };
+    let (origins, other) = place_roles(inp, p, "origins", "destinations", &mut net, TOOL)?;
+    let destinations = other.as_ref().unwrap_or(&origins);
     let per_origin = count.map_or(destinations.len(), |n| n.min(destinations.len()));
     let (graph, unit_m) = (&net.graph, net.unit_m);
     let limit = cutoff.map_or(f64::INFINITY, |c| c * unit_m);
@@ -765,6 +819,19 @@ mod tests {
     }
 
     #[test]
+    fn trace_network_accepts_decimal_limits_and_rejects_text_null() {
+        let inputs = map(vec![roads(), points("start", &[Some(c(0., 0.))])]);
+        let run = |limit: Json| crate::run("traceNetwork", &inputs, &json!({"network":"roads","starts":"start","limit":limit}));
+        for v in ["null", "NaN", "1e400", "-1", "0"] {
+            assert!(run(json!(v)).is_err(), "{v}");
+        }
+        assert!((length(&dataset(&run(json!("500.")).unwrap()).features[0]) - 500.).abs() < 0.001);
+        for v in [Json::Null, json!("  ")] {
+            assert!(length(&dataset(&run(v).unwrap()).features[0]) > 1000.);
+        }
+    }
+
+    #[test]
     fn trace_network_null_choices_keep_the_downstream_metre_defaults() {
         let inputs = map(vec![roads(), points("start", &[Some(c(0.005, 0.))])]);
         for key in ["direction", "units"] {
@@ -803,6 +870,54 @@ mod tests {
     }
 
     #[test]
+    fn trace_network_budgets_reprojected_parts_that_make_no_edges() {
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        lines.held_in = Crs::WebMercator;
+        lines.crs = Some(lines.held_in);
+        let mut parts = vec![vec![c(0., 0.), c(1., 0.)]];
+        parts.extend(vec![vec![c(2., 0.)]; 32]);
+        lines.push(Some(Geometry::Line(parts)), vec![]);
+        assert!(trace::check_size(&lines, &[], 1, 8).is_err());
+        assert!(trace::check_size(&lines, &[], 1, 66).is_err());
+        assert!(trace::check_size(&lines, &[], 1, 67).is_ok());
+    }
+
+    #[test]
+    fn trace_network_selects_geographic_spans_even_when_feature_output_would_be_clipped() {
+        for (a, b, limit, direction) in [
+            (20_040_000., 20_048_000., None, "downstream"),
+            (20_030_000., 20_048_000., None, "downstream"),
+            (0., 1000., Some(1e-11), "downstream"),
+            (1000., 0., Some(1e-11), "upstream"),
+        ] {
+            let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+            lines.push(Some(Geometry::Line(vec![vec![c(0., a), c(0., b)]])), vec![]);
+            let mut start = points("start", &[Some(c(0., if direction == "upstream" { b } else { a }))]);
+            for ds in [&mut lines, &mut start] {
+                ds.held_in = Crs::WebMercator;
+                ds.crs = Some(ds.held_in);
+            }
+            let inputs = map(vec![lines, start]);
+            let mut p = json!({"network":"lines","starts":"start","direction":direction,"limit":limit,"result":"selection"});
+            let Output::Selection { rows, .. } = crate::run("traceNetwork", &inputs, &p).unwrap().output else {
+                panic!("expected selection")
+            };
+            assert_eq!(rows, [0], "{a}");
+            p["result"] = json!("features");
+            if limit.is_none() {
+                let result = crate::run("traceNetwork", &inputs, &p).unwrap();
+                let Some(Geometry::Line(parts)) = &dataset(&result).features[0].geometry else { panic!("expected lines") };
+                assert_eq!(parts[0], [c(0., a), c(0., b)]);
+                let again = map(vec![dataset(&result).clone(), inputs.0["start"].clone()]);
+                let repeat = crate::run("traceNetwork", &again, &json!({"network":dataset(&result).name,"starts":"start"})).unwrap();
+                assert_eq!(dataset(&repeat).features[0].geometry, dataset(&result).features[0].geometry);
+                p["limit"] = json!(field(dataset(&result), &dataset(&result).features[0], "length") * 0.9);
+            }
+            assert!(crate::run("traceNetwork", &inputs, &p).unwrap_err().contains("selection"), "{a}");
+        }
+    }
+
+    #[test]
     fn trace_network_counts_only_representable_parts_at_a_limit() {
         let start = c(-74., 0.);
         let join = c(-73.99550842357941, 0.);
@@ -829,7 +944,19 @@ mod tests {
     }
 
     #[test]
-    fn trace_network_reuses_a_dateline_crossing_and_rejects_ambiguous_vertices() {
+    fn trace_network_refuses_a_world_spanning_display_but_can_select_the_crossing() {
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        lines.push(Some(Geometry::Line(vec![vec![c(179.9, 0.), c(-179.9, 0.)]])), vec![]);
+        let inputs = map(vec![lines, points("start", &[Some(c(179.9, 0.))])]);
+        let mut p = json!({"network":"lines","starts":"start"});
+        assert!(crate::run("traceNetwork", &inputs, &p).unwrap_err().contains("selection"));
+        p["result"] = json!("selection");
+        let Output::Selection { rows, .. } = crate::run("traceNetwork", &inputs, &p).unwrap().output else { panic!("expected selection") };
+        assert_eq!(rows, [0]);
+    }
+
+    #[test]
+    fn trace_network_rejects_dateline_jumps_and_ambiguous_vertices() {
         for middle in [vec![180.], vec![180., 180.], vec![180., -180.], vec![180., -180., 180., -180.]] {
             let ambiguous = middle.contains(&-180.);
             let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
@@ -862,18 +989,22 @@ mod tests {
                         assert!(result.unwrap_err().contains("different longitudes"));
                         continue;
                     }
+                    if (start == "a" && expected > 1) || (start == "b" && limit >= at) {
+                        assert!(result.unwrap_err().contains("selection"), "{direction} {barrier} {limit}");
+                        continue;
+                    }
                     let r = result.unwrap();
                     let ds = dataset(&r);
                     let Some(Geometry::Line(parts)) = &ds.features[0].geometry else { panic!("expected lines") };
                     assert_eq!(parts.len(), expected, "{direction} {barrier} {limit}");
                     assert!(parts.iter().all(|line| dist(line[0], line[1]) > 0.));
                     assert!(!r.messages.iter().any(|m| m.contains("cycle")));
-                    if expected == 3 && limit > 3. * unit {
+                    if barrier.is_empty() {
                         inputs.0.insert("again".into(), ds.clone());
                         let second = json!({"network":"again","starts":start,"direction":direction});
                         let again = crate::run("traceNetwork", &inputs, &second).unwrap();
                         for output in [ds, dataset(&again)] {
-                            assert!((length(&output.features[0]) - 3. * unit).abs() < 1e-5);
+                            assert!((length(&output.features[0]) - limit).abs() < 1e-5);
                         }
                     }
                 }
@@ -1150,7 +1281,7 @@ mod tests {
         impl Inputs for Layers {
             fn dataset(&self, name: &str) -> Option<&Dataset> {
                 self.0.dataset(match name {
-                    "all" | "far" => "shops",
+                    "all" | "far" | "left" | "right" => "shops",
                     _ => name,
                 })
             }
@@ -1158,6 +1289,8 @@ mod tests {
                 match name {
                     "all" => &[1, 0, 1, 99],
                     "far" => &[1],
+                    "left" => &[0, 1, 2],
+                    "right" => &[0, 1, 3],
                     _ => &[],
                 }
             }
@@ -1169,10 +1302,20 @@ mod tests {
         let p = json!({"network":"roads","starts":"shops","barriers":"far"});
         let unblocked = crate::run("traceNetwork", &inputs, &p).unwrap();
         assert_eq!(dataset(&unblocked).features.len(), 1);
-        assert_eq!(unblocked.losses.len(), 2, "one placement loss per distinct set of selected rows");
+        assert_eq!(unblocked.losses.len(), 1, "the distant row is shared by both selections");
         for loss in &unblocked.losses {
             assert_eq!(loss.code, rustgis_data::loss::LossCode::DroppedFeature);
             assert!(loss.text.contains("1 feature(s) of 'shops' lie more than"));
+        }
+        let omitted = Some(c(0.5, 0.5));
+        let overlap = Layers(map(vec![roads(), points("shops", &[Some(c(0.005, 0.)), omitted, omitted, omitted])]));
+        let od = od_cost_matrix(&overlap, &json!({"network":"roads","origins":"left","destinations":"right"})).unwrap();
+        let trace = crate::run("traceNetwork", &overlap, &json!({"network":"roads","starts":"left","barriers":"right"})).unwrap();
+        assert_eq!(field(dataset(&od), &dataset(&od).features[0], "cost"), 0.);
+        assert!(dataset(&trace).features.is_empty());
+        for r in [od, trace] {
+            assert_eq!(r.losses.len(), 1);
+            assert!(r.losses[0].text.contains("3 feature(s) of 'shops' lie more than"));
         }
         for (other, count) in [("second", 2), ("shops", 1), ("all", 1)] {
             let od = od_cost_matrix(&inputs, &json!({"network":"roads","origins":"shops","destinations":other})).unwrap();

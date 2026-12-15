@@ -1526,13 +1526,17 @@ snap to the nearest segment within `snapDistance` metres (default 1000). A barri
 at the point itself. Set `includeBarriers` to false to omit the line the barrier snapped to from
 the result. A barrier at a shared vertex stops all onward travel there.
 
-Lines may cross the antimeridian. If consecutive vertices describe the same place with different
+Use `"result":"selection"` for a reach that crosses the antimeridian. Trace Network refuses
+to draw a line that would span the map or to clip a reach to the edge of the network's
+coordinate system. Selection uses the geographic reach and keeps the original rows.
+If consecutive vertices describe the same place with different
 longitudes (180° and −180° on the same latitude, or two longitudes at a pole), Trace Network
 stops before producing a layer or changing the selection. Use one longitude for that vertex
 across the network and remove duplicate points. Repeated identical vertices are skipped with
 a geometry loss notice.
 
-Leave `limit` empty to trace without a limit. A positive distance clips reached segments, measured
+Leave `limit` empty to trace without a limit. Scripts can omit it or pass JSON null.
+The text `"null"` is invalid. A positive distance clips reached segments, measured
 on the WGS 84 ellipsoid in `units` (Meters by default, or Kilometers, Miles or Feet).
 
 
@@ -1547,7 +1551,8 @@ Alternatively, `"result":"selection"` selects whole reached features on the netw
 
 Trace Network, Service Area and OD Cost Matrix report `dropped.feature` for network features
 without a line and for point features left out because they have no usable point, contain
-several points or exceed the snap distance.
+several points or exceed the snap distance. A point omitted in two roles counts once
+for that layer and reason, even when the selections overlap only in part.
 The CLI stops after the command under `--strict` unless you allow that loss, for example with
 `--allow dropped.feature`.
 

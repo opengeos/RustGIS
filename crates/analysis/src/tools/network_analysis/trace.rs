@@ -5,16 +5,6 @@ use rustgis_geom::wgs84_distance_m as distance;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-// Text parameters also accept JSON objects from scripts.
-fn option(p: &Json, key: &str) -> Result<Json, String> {
-    match p.get(key) {
-        None | Some(Json::Null) => Ok(Json::Null),
-        Some(Json::String(t)) if t.trim().is_empty() => Ok(Json::Null),
-        Some(Json::String(t)) => serde_json::from_str(t).map_err(|e| format!("Trace Network: invalid {key}: {e}")),
-        Some(v) => Ok(v.clone()),
-    }
-}
-
 struct Edge {
     a: usize,
     b: usize,
@@ -47,6 +37,16 @@ struct Trace {
     edges: Vec<Edge>,
     starts: Vec<Origin>,
     blocked_rows: HashSet<usize>,
+}
+
+/// Reused across start groups. Only endpoints of fully reached edges participate.
+#[derive(Default)]
+struct CycleScratch {
+    full: Vec<bool>,
+    roots: Vec<usize>,
+    group: Vec<usize>,
+    arcs: Vec<Vec<usize>>,
+    state: Vec<u8>,
 }
 
 impl Trace {
@@ -148,6 +148,9 @@ impl Trace {
         self.edges.push(Edge { a, b, row, both: forward && reverse, length: distance(self.points[a], self.points[b]) });
     }
 
+    /// Checks Cancel during traversal and immediately before and after sorting the
+    /// spans. The sort and the subsequent interval merge each finish before the
+    /// next check, which for the merge is at the start of cycle counting.
     fn walk(&self, starts: &[Origin], limit: f64, direction: &str) -> Result<Vec<Span>, String> {
         check()?;
         let mut pace = Pace::default();
@@ -218,12 +221,15 @@ impl Trace {
         Ok(spans)
     }
 
-    // Contract the two-way portions before counting directed back edges. Otherwise
-    // visiting a two-way shortcut first can hide a return through a directed path.
-    fn cycles(&self, reach: &[Span]) -> Result<usize, String> {
+    /// Contract two-way portions before counting directed back edges. Visiting a
+    /// two-way shortcut first can otherwise hide a return through a directed path.
+    /// The initial buffer allocations and the sort of touched nodes each run to
+    /// completion between Cancel checks.
+    fn cycles(&self, reach: &[Span], scratch: &mut CycleScratch) -> Result<usize, String> {
         check()?;
         let mut pace = Pace::default();
-        let mut full = Vec::new();
+        let CycleScratch { full, roots, group, arcs, state } = scratch;
+        roots.clear();
         for span in reach {
             if pace.stop(4096) {
                 return Err(Cancelled.into());
@@ -231,21 +237,34 @@ impl Trace {
             if span.lo == 0. && span.hi == 1. {
                 if full.is_empty() {
                     full.resize(self.edges.len(), false);
+                    group.resize(self.nodes.len(), usize::MAX);
+                    arcs.resize_with(self.nodes.len(), Vec::new);
+                    state.resize(self.nodes.len(), 0);
                 }
                 full[span.edge] = true;
+                let e = &self.edges[span.edge];
+                for n in [e.a, e.b] {
+                    if state[n] == 0 {
+                        state[n] = 1;
+                        roots.push(n);
+                    }
+                }
             }
         }
-        if full.is_empty() {
+        if roots.is_empty() {
             return Ok(0);
         }
-        let mut group = vec![usize::MAX; self.nodes.len()];
-        let mut arcs = vec![Vec::new(); self.nodes.len()];
+        // Keep the original node order: the directed DFS back-edge count depends on it.
+        check()?;
+        roots.sort_unstable();
+        check()?;
         let mut count = 0;
         let mut pending = Vec::new();
-        for root in 0..self.nodes.len() {
+        for &root in roots.iter() {
             if pace.stop(4096) {
                 return Err(Cancelled.into());
             }
+            state[root] = 0;
             if group[root] != usize::MAX || self.nodes[root].stop {
                 continue;
             }
@@ -273,9 +292,8 @@ impl Trace {
                 }
             }
         }
-        let mut state = vec![0u8; self.nodes.len()];
         let mut stack = Vec::new();
-        for root in 0..arcs.len() {
+        for &root in roots.iter() {
             if pace.stop(4096) {
                 return Err(Cancelled.into());
             }
@@ -304,8 +322,50 @@ impl Trace {
                 }
             }
         }
+        for &n in roots.iter() {
+            if pace.stop(4096) {
+                return Err(Cancelled.into());
+            }
+            group[n] = usize::MAX;
+            arcs[n].clear();
+            state[n] = 0;
+        }
+        for span in reach {
+            if pace.stop(4096) {
+                return Err(Cancelled.into());
+            }
+            full[span.edge] = false;
+        }
         Ok(count)
     }
+}
+
+#[test]
+fn cycles_keep_node_order_and_clear_only_the_reached_subgraph_between_starts() {
+    let mut trace = Trace {
+        points: (0..1000).map(|i| Coord::new(i as f64 / 1000., 0.)).collect(),
+        nodes: (0..1000).map(|_| Node::default()).collect(),
+        edges: Vec::new(),
+        starts: Vec::new(),
+        blocked_rows: HashSet::new(),
+    };
+    // DFS from 0 finds one back edge. Starting at the first edge's source (1) finds two.
+    for (a, b) in [(1, 0), (0, 1), (0, 2), (2, 1)] {
+        trace.link(a, b, 0, "downstream");
+    }
+    trace.link(3, 4, 1, "connected");
+    let reach: Vec<_> = (0..5).map(|edge| Span { edge, lo: 0., hi: 1. }).collect();
+    let mut scratch = CycleScratch::default();
+    for _ in 0..2 {
+        assert_eq!(trace.cycles(&reach[..4], &mut scratch).unwrap(), 1);
+        assert_eq!(scratch.roots, [0, 1, 2]);
+        assert_eq!(trace.cycles(&reach[..1], &mut scratch).unwrap(), 0);
+        assert_eq!(scratch.roots, [0, 1]);
+        assert_eq!(trace.cycles(&reach[4..], &mut scratch).unwrap(), 0);
+        assert_eq!(scratch.roots, [3, 4]);
+    }
+    trace.nodes[1].stop = true;
+    assert_eq!(trace.cycles(&reach, &mut scratch).unwrap(), 0);
 }
 
 // Invert the geodesic length along the coordinate segment, including at the antimeridian.
@@ -326,17 +386,26 @@ fn cut_fraction(a: Coord, b: Coord, meters: f64) -> f64 {
 pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, budget: usize) -> Result<(), String> {
     let mut pace = Pace::default();
     let mut size = 0usize;
+    let projected = !ds.lonlat_conversion()?.is_identity();
     for row in selected_rows(sel, ds.features.len()) {
         if pace.stop(4096) {
             return Err(Cancelled.into());
         }
         let mut count = 0usize;
+        let mut scratch = 0usize;
         if let Some(Geometry::Line(parts)) = ds.features.geometry(row) {
             for part in parts {
                 if pace.stop(4096) {
                     return Err(Cancelled.into());
                 }
                 count = count.saturating_add(part.len().saturating_sub(1));
+                // Reprojection copies a row at a time, including parts with no edges.
+                if projected {
+                    scratch = scratch.saturating_add(1).saturating_add(part.len());
+                    if scratch > budget {
+                        return Err("Trace Network: too many parts or vertices to reproject. Split the line into smaller features".into());
+                    }
+                }
             }
         }
         size = size.saturating_add(count.max(1));
@@ -347,6 +416,8 @@ pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, budget: usi
     Ok(())
 }
 
+/// Checks Cancel between spans. Recording original coordinates for one projected
+/// row runs to completion before the next check.
 pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     const TOOL: &str = "Trace Network";
     check()?;
@@ -356,7 +427,6 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     if let Some(obj) = args.as_object_mut() {
         obj.remove("costField");
     }
-    let limit_arg = option(p, "limit")?;
     let no_barriers = p.get("barriers").is_none_or(|v| v.is_null() || v.as_str() == Some(""));
     // Snapping scans every segment per point, including points eventually rejected.
     let mut points = 0usize;
@@ -399,21 +469,16 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             text: format!("{TOOL}: {collapsed} collapsed segment(s) of '{}' were left out", ds.name),
         });
     }
-    let starts = place(inp, p, "starts", &mut net, TOOL)?;
-    let other;
-    let barriers: &[_] = if no_barriers {
-        &[]
-    } else if same_points(inp, p, "starts", "barriers")? {
-        &starts
+    let (starts, other) = if no_barriers {
+        place(inp, p, "starts", None, &mut net, TOOL)?
     } else {
-        other = place(inp, p, "barriers", &mut net, TOOL)?;
-        &other
+        place_roles(inp, p, "starts", "barriers", &mut net, TOOL)?
     };
-    let limit = if limit_arg.is_null() {
+    let barriers: &[_] = if no_barriers { &[] } else { other.as_ref().unwrap_or(&starts) };
+    let limit = if p.get("limit").is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())) {
         f64::INFINITY
     } else {
-        limit_arg
-            .as_f64()
+        num(p, "limit")
             .map(|v| v * net.unit_m)
             .filter(|v| v.is_finite() && *v > 0.)
             .ok_or("Trace Network: limit must be a positive distance")?
@@ -434,9 +499,11 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     );
     out.held_in = net.ds.coord_crs();
     out.crs = net.ds.crs;
-    let convert = Crs::LonLat.to(out.held_in)?;
-    let own =
-        |c| convert.point(c).filter(|c| c.is_finite()).ok_or("Trace Network: cannot represent the result in the network coordinate system");
+    let convert = Crs::LonLat.to(if selection { Crs::LonLat } else { out.held_in })?;
+    let mut held = rustgis_data::HeldPlaces::default();
+    let mut held_row = None;
+    const UNREPRESENTABLE: &str =
+        "Trace Network: cannot represent the reached line in the network coordinate system. Use selection instead";
     let include_barriers = p["includeBarriers"] != false;
     let mut selected = Vec::new();
     let mut total = 0usize;
@@ -452,13 +519,14 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
         return Err("Trace Network: too many visits. Combine starts or select fewer features".into());
     }
     let trace = Trace::build(&net.graph, &starts, barriers, p)?;
+    let mut scratch = CycleScratch::default();
     begin(groups.len());
     for (index, group) in groups.enumerate() {
         check()?;
         reached(index);
         let origins = if separate { &trace.starts[index..=index] } else { &trace.starts[..] };
         let reach = trace.walk(origins, limit, s(p, "direction"))?;
-        cycles += trace.cycles(&reach)?;
+        cycles += trace.cycles(&reach, &mut scratch)?;
         let mut rows = HashSet::new();
         let mut parts = Vec::new();
         let mut length = 0.;
@@ -478,13 +546,46 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             if crate::network::collapsed(from, to) {
                 continue;
             }
-            let part = if convert.is_identity() { [from, to] } else { [own(from)?, own(to)?] };
-            if part[0] == part[1] {
-                continue;
-            }
             rows.insert(edge.row);
             if selection {
                 continue;
+            }
+            if (from.x - to.x).abs() > 180. {
+                return Err("Trace Network: a reached line would cross the map at the antimeridian. Use selection instead".into());
+            }
+            let part = if convert.is_identity() {
+                [from, to]
+            } else {
+                // Spans are in segment order. Keep the original endpoints for just
+                // this row, including Web Mercator northings beyond the map edge.
+                if held_row != Some(edge.row) {
+                    held = rustgis_data::HeldPlaces::default();
+                    if let Some(line) = ds.features.geometry(edge.row) {
+                        out.hold_places(line, None, &mut held);
+                    }
+                    held_row = Some(edge.row);
+                }
+                let own = |c: Coord| {
+                    if let Some(at) = held.get(c) {
+                        return Ok(at);
+                    }
+                    if out.held_in == Crs::WebMercator && c.y.abs() > rustgis_geom::MAX_LAT {
+                        return Err(UNREPRESENTABLE);
+                    }
+                    convert.point(c).filter(|c| c.is_finite()).ok_or(UNREPRESENTABLE)
+                };
+                let part = [own(from)?, own(to)?];
+                // A cut can round to the projection of the original vertex, even
+                // when that projection differs slightly from the stored vertex.
+                if (held.get(from).is_none() && convert.point(to) == Some(part[0]))
+                    || (held.get(to).is_none() && convert.point(from) == Some(part[1]))
+                {
+                    return Err(UNREPRESENTABLE.into());
+                }
+                part
+            };
+            if part[0] == part[1] {
+                return Err(UNREPRESENTABLE.into());
             }
             total += 1;
             if total > max_parts {
