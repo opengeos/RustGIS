@@ -114,7 +114,7 @@ fn a_large_local_tiled_geotiff_draws_its_full_image_zoomed_in() {
     let notes = said(&s, mark);
     assert!(
         notes.iter().any(|n| n.starts_with("checks: read in place: the map draws its 1024 × 1024 pixels")
-            && n.contains("geoprocessing tools, Line Of Sight and the commands that make a raster read the file")
+            && n.contains("geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent) and the commands that make a raster read the file")
             && n.contains("the Profile pane")
             && n.contains("Polygons to Raster's template grid")
             && n.contains("read a 512 × 512 overview")),
@@ -1622,6 +1622,20 @@ fn lines_on_a_raster_from_0_to_360_read_the_file_away_from_its_own_edge() {
         assert_eq!(said.len(), if edge { 2 } else { 0 }, "{from}° to {to}°: {said:?}");
         assert!(said.iter().all(|n| n.contains("lies at or past the raster's edge")), "{said:?}");
     }
+    // Lines profiled together are read together: where the box of them all goes across the edge, as
+    // these lines' does though neither of them reaches it, the overview is read, and the notice says
+    // why.
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    for (from, to) in [(20.0, 30.0), (-100.0, -90.0)] {
+        let line = json!({"type": "LineString", "coordinates": [[from, 0.0], [to, 0.0]]});
+        s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line})).unwrap();
+    }
+    s.run("select.all", &json!({"layer": "Trails"})).unwrap();
+    let mark = s.notice_mark();
+    let out = s.run("profile.alongSelected", &json!({"layer": "globe", "lines": "Trails"})).unwrap();
+    assert_eq!(out.as_array().map(Vec::len), Some(2));
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.len() == 1 && said[0].contains("the part of its file holding them all would go across"), "{said:?}");
 }
 
 /// A profile and a line of sight past the 180° edge of a raster read in place that goes all the

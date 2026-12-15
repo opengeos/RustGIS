@@ -100,7 +100,7 @@ pub fn commands() -> Vec<C> {
             .raster("Viewshed", viewshed_work)
             .params(r#"{"layer": elevation raster name|id, "lon", "lat", "band"?: 1-based, "height"?: observer metres, 0 to 10,000 (default 1.7), "radius"?: metres (default: the whole raster), "heights"?: "nearest" (default) | "bilinear" (the ground along each ray), "name"?: output, "ran"?: (internal: a viewshed the app has worked out)}"#),
         C::new("analysis.lineOfSight", "Line Of Sight", "Analyze › Workflows", line_of_sight)
-            .read_ahead("Line Of Sight", false, |s, p, _| Ok(line_of_sight_ahead(s, p).into()))
+            .read_ahead("Line Of Sight", true, |s, p, _| Ok(line_of_sight_ahead(s, p).into()))
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .params(
@@ -311,16 +311,18 @@ pub(crate) struct Ground {
 
 /// The lines a command reads the ground along ([`ground_along`]): the longitude/latitude box of
 /// their points, and whether a leg of them has ends more than 180° apart, which
-/// [`rasterops::profile`] runs the short way round, across 180°, outside that box.
+/// [`rasterops::profile`] runs the short way round, across 180°, outside that box; and whether they
+/// are more than one, read together.
 #[derive(Clone, Copy)]
 pub(crate) struct Along {
     extent: Extent,
     round: bool,
+    several: bool,
 }
 
 impl Along {
     pub(crate) fn of(paths: &[&[Coord]]) -> Along {
-        let mut along = Along { extent: Extent::EMPTY, round: false };
+        let mut along = Along { extent: Extent::EMPTY, round: false, several: paths.len() > 1 };
         for path in paths {
             for c in *path {
                 along.extent.expand(*c);
@@ -407,7 +409,7 @@ pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, comman
     let full = held.overview;
     // The browser has no files to read by path.
     #[cfg(target_arch = "wasm32")]
-    let _ = (along.extent, along.round);
+    let _ = (along.extent, along.round, along.several);
     #[cfg(target_arch = "wasm32")]
     let why = "";
     // Why the raster the layer holds is read and not its file, when it has one.
@@ -437,7 +439,11 @@ pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, comman
             None => ", as the app's window doesn't wait for its file",
         }
     } else if input.file.is_some() && goes_round(input, along) {
-        ", as the line crosses 180° or lies at or past the raster's edge, where a part of its file stops"
+        if along.several {
+            ", as the lines are read together and the part of its file holding them all would go across 180° or the raster's edge, where it stops"
+        } else {
+            ", as the line crosses 180° or lies at or past the raster's edge, where a part of its file stops"
+        }
     } else {
         ""
     };

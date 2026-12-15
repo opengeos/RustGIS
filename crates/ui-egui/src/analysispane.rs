@@ -3285,11 +3285,21 @@ mod tests {
         landed(&mut app);
         assert_eq!(app.workflow.result.as_ref().map(|r| r["visible"].clone()), Some(json!(true)), "the older run's answer replaced it");
         // Landed with another section open: nothing of it is shown there.
-        run(&mut app, "analysis.lineOfSight", params);
+        run(&mut app, "analysis.lineOfSight", params.clone());
         app.workflow.section = "interpolate";
         landed(&mut app);
         assert!(app.workflow.result.is_none() && app.workflow.error.is_none());
         assert_eq!(app.session.map().layers.len(), 6, "every line was added");
+        // A read whose thread can't start isn't made on the frame instead: refused, to retry, from
+        // the pane and from the app's commands.
+        app.workflow.section = "lineOfSight";
+        app.reads.fail_spawn = true;
+        run(&mut app, "analysis.lineOfSight", params.clone());
+        let shown = app.workflow.error.clone().unwrap_or_default();
+        assert!(shown.contains("worker could not start") && app.workflow.result.is_none(), "{shown:?} {:?}", app.workflow.result);
+        let e = app.run("analysis.lineOfSight", params).unwrap_err();
+        assert!(e.contains("worker could not start"), "{e}");
+        assert_eq!(app.session.map().layers.len(), 6, "a refused run adds no line");
         assert!(app.session.notices.iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)), "{:?}", app.session.notices);
     }
 

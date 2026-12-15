@@ -34,7 +34,7 @@ pub struct Reads {
     /// set once it opens, as the start sets it, and dropped without a word if it doesn't.
     start_view: Vec<(String, Value)>,
     #[cfg(test)]
-    fail_spawn: bool,
+    pub(crate) fail_spawn: bool,
 }
 
 impl Reads {
