@@ -1734,16 +1734,11 @@ pub fn other_octets((a, b): (u64, u64), content_range: Option<&str>) -> Option<S
 
 /// Why a `206 Partial Content` for the file's last `n` octets isn't them (#4590): its
 /// `Content-Range` ends before the file does, holds more than `n`, is inverted, or holds fewer
-/// without starting at the file's first octet (a shorter answer is read as the whole file, see
-/// [`TAIL`]). Where it doesn't give the file's length (`/*`), it isn't known to end before it, nor
-/// fewer from the first octet to be the whole file: refused as a server without ranges, so a
-/// reader that can downloads the file whole ([`NO_RANGES`]). No header, or one that can't be
-/// read, says nothing against it.
+/// without starting at the file's first octet (a shorter answer is kept as the whole file, by
+/// `Remote::insert_tail`). Where it doesn't give the file's length (`/*`), it isn't known to end
+/// before it; no header, or one that can't be read, says nothing against it.
 pub fn other_tail(n: u64, content_range: Option<&str>) -> Option<String> {
     let (from, to, total) = content_range.and_then(content_range_span)?;
-    if from == 0 && total.is_none() && range_len(from, to).is_some_and(|len| len < n) {
-        return Some(NO_RANGES.to_string());
-    }
     let fits = range_len(from, to).is_some_and(|len| len == n || (from == 0 && len < n));
     let last = total.is_none_or(|total| to.checked_add(1) == Some(total));
     (!fits || !last).then(|| format!("the server answered octets {from}-{to}, not the last {n} asked for"))
@@ -1786,12 +1781,14 @@ pub fn longer_part(range: Option<(u64, u64)>, tail: Option<u64>) -> String {
 
 /// Why a `206 Partial Content` for a part asked for, whose body is `got` octets, is refused as cut
 /// short (#4590): its `Content-Range` names more. Fewer last bytes are read as a whole, shorter
-/// file. The whole file isn't judged by it: stored gzipped, it may decode to fewer octets than it
-/// takes. No header, or one that can't be read, says nothing against it.
-pub fn short_part(content_range: Option<&str>, got: u64) -> Option<String> {
+/// file. An answer naming the whole file is refused only where its `Content-Length` is known and
+/// less too: stored gzipped, it may decode to fewer octets than it takes. No header, or one that
+/// can't be read, says nothing against it.
+pub fn short_part(content_range: Option<&str>, content_length: Option<u64>, got: u64) -> Option<String> {
     let (from, to, total) = content_range.and_then(content_range_span)?;
     let whole = from == 0 && total.is_some_and(|total| to.checked_add(1) == Some(total));
-    (!whole && got < range_len(from, to)?).then(|| format!("the server answered {got} octets, not all of the {from}-{to} it says it did"))
+    let got = if whole { content_length?.max(got) } else { got };
+    (got < range_len(from, to)?).then(|| format!("the server answered {got} octets, not all of the {from}-{to} it says it did"))
 }
 
 /// Splits an address into the address to fetch and the byte range it asks for, if any.
@@ -4672,8 +4669,8 @@ mod native {
                 return Err(format!("larger than {max} bytes").into());
             }
             if partial
-                && part.is_some()
-                && let Some(why) = super::short_part(content_range.as_deref(), buf.len() as u64)
+                && (range.is_some() || tail.is_some())
+                && let Some(why) = super::short_part(content_range.as_deref(), total, buf.len() as u64)
             {
                 return Err(rustgis_data::diagnostics::message_with_address(url, &why).into());
             }
@@ -7512,8 +7509,7 @@ Connection: close
 
     /// The same for the last octets (#4590): a span that doesn't end at the file's, holds more
     /// than asked for, is inverted, or holds fewer without being the whole file is named; with the
-    /// file's length unknown, where the span ends isn't, and fewer octets aren't taken for the
-    /// whole file. Either part goes to its own check.
+    /// file's length unknown, where the span ends isn't. Either part goes to its own check.
     #[test]
     fn a_partial_answer_for_other_last_octets_is_named() {
         for (other, span) in [
@@ -7532,12 +7528,10 @@ Connection: close
             assert_eq!(super::other_tail(4, Some(other)), Some(said.clone()), "{other}");
             assert_eq!(super::other_part(None, Some(4), Some(other)), Some(said), "{other}");
         }
-        for same in ["bytes 6-9/10", "bytes 0-3/4", "bytes 0-2/3", "bytes 6-9/*", "bytes 0-3/*", "bytes */10", "items 0-3/10", ""] {
+        for same in ["bytes 6-9/10", "bytes 0-3/4", "bytes 0-2/3", "bytes 6-9/*", "bytes 0-1/*", "bytes */10", "items 0-3/10", ""] {
             assert_eq!(super::other_tail(4, Some(same)), None, "{same}");
         }
         assert_eq!(super::other_tail(4, None), None);
-        // Fewer from the first octet, not said to be the whole file: never taken for it.
-        assert_eq!(super::other_tail(4, Some("bytes 0-1/*")).as_deref(), Some(super::NO_RANGES));
         assert_eq!(super::other_part(Some((6, 9)), None, Some("bytes 6-9/10")), None);
         assert_eq!(super::other_part(None, None, Some("bytes 0-3/10")), None);
         assert_eq!(super::part_len(None, None, None, None), None);
@@ -7551,16 +7545,22 @@ Connection: close
             assert_eq!((len(Some("bytes 0-1/2"), Some(5)), len(None, Some(5))), (Some(4), Some(4)));
         }
         assert_eq!(super::part_len(Some((6, 9)), None, None, Some(2)), Some(4));
-        // What it holds against what it names, the whole file aside.
+        // What it holds against what it names; for the whole file, what it says it sends.
         let said = Some("the server answered 2 octets, not all of the 6-9 it says it did".to_string());
         for cut in ["bytes 6-9/10", "bytes 6-9/*"] {
-            assert_eq!(super::short_part(Some(cut), 2), said, "{cut}");
-            assert_eq!(super::short_part(Some(cut), 4), None, "{cut}");
+            assert_eq!(super::short_part(Some(cut), None, 2), said, "{cut}");
+            assert_eq!(super::short_part(Some(cut), None, 4), None, "{cut}");
         }
-        assert!(super::short_part(Some("bytes 0-3/10"), 2).is_some());
+        assert!(super::short_part(Some("bytes 0-3/10"), Some(4), 2).is_some());
         for header in [Some("bytes 0-3/4"), Some("bytes */10"), None] {
-            assert_eq!(super::short_part(header, 2), None, "{header:?}");
+            assert_eq!(super::short_part(header, None, 2), None, "{header:?}");
         }
+        // Gzipped: as it is stored (4 octets that decode to 2), or as it is sent (4 in 2).
+        assert_eq!(super::short_part(Some("bytes 0-3/4"), Some(4), 2), None);
+        assert_eq!(super::short_part(Some("bytes 0-3/4"), Some(2), 4), None);
+        assert!(
+            super::short_part(Some("bytes 0-3/4"), Some(2), 2).is_some_and(|why| why.contains("answered 2 octets, not all of the 0-3"))
+        );
     }
 
     /// On the desktop too, a 206 that stops before the range asked for while the file goes on is
@@ -7719,6 +7719,15 @@ Connection: close
                 assert_eq!(e, said, "{marked} {framing}");
                 assert_eq!(native::get(&agent, &url, &[]).unwrap(), b"6789", "{marked} {framing}");
             }
+        }
+        // The whole file, whose `Content-Length` says it is cut short.
+        for marked in [format!("{RANGE}0-9"), format!("{RANGE}0-99"), format!("{TAIL}30")] {
+            let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nConnection: close\r\n";
+            let base = serve(vec![format!("{head}Content-Length: 5\r\n\r\n01234"), format!("{head}Content-Length: 10\r\n\r\n0123456789")]);
+            let url = format!("{base}/f.bin{marked}");
+            let said = format!("{base}/f.bin: the server answered 5 octets, not all of the 0-9 it says it did");
+            assert_eq!(native::get(&agent, &url, &[]), Err(said), "{marked}");
+            assert_eq!(native::get(&agent, &url, &[]).unwrap(), b"0123456789", "{marked}");
         }
         // 200 "x" gzipped to 24 octets as they are sent, and a file stored as "ab" gzipped to 22.
         let sent: [u8; 24] = [31, 139, 8, 0, 0, 0, 0, 0, 2, 10, 171, 168, 24, 30, 0, 0, 166, 107, 203, 126, 200, 0, 0, 0];

@@ -946,9 +946,10 @@ async fn fetch_reached(
                 body::Error::Read(why) => why,
             })?;
             // Nor is one holding fewer octets than it names (#4590).
+            let sent = resp.headers().get("content-length").ok().flatten().and_then(|v| v.trim().parse().ok());
             if resp.status() == 206
                 && (range.is_some() || tail.is_some())
-                && let Some(why) = cache::short_part(content_range.as_deref(), bytes.len() as u64)
+                && let Some(why) = cache::short_part(content_range.as_deref(), sent, bytes.len() as u64)
             {
                 return Err(message_with_address(&url, &why));
             }
