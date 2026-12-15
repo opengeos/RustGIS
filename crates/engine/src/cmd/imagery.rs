@@ -3,10 +3,12 @@
 //! ortho and reality mapping workspaces (mosaics of georeferenced images, DSM meshes).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustgis_analysis::georef::{self, Gcp, Kind};
 use rustgis_analysis::rasterops::{self, NODATA};
 use rustgis_analysis::warp;
+use rustgis_data::loss::LossCode;
 use rustgis_data::raster::{self, ColorHint, Crs, GeoTransform, Raster};
 use rustgis_data::{FieldType, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
@@ -1530,9 +1532,11 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
     a.held().bands.get(band).ok_or("no such band")?;
     bfr.held().bands.get(band).ok_or_else(|| format!("{} has no band {}", bfr.held().name, band + 1))?;
     let out_name = name(p, format!("{}_change", a.held().name))?;
+    let (first, second) = (a.layer_name().to_string(), bfr.layer_name().to_string());
     Ok(Box::new(move || {
         let (a, bfr) = (a.read()?, bfr.read()?);
         let av = &a.bands.get(band).ok_or("no such band")?.data;
+        let same = rasterops::same_grid(&bfr, &a);
         let bv = rasterops::resample_to(&bfr, band, &a)?;
         // A cell either raster draws see-through has no colour to compare (#1810): the first's by
         // its alpha band, the second's by its alpha band resampled onto the first's grid as its
@@ -1543,31 +1547,77 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
             _ => None,
         };
         let b_opaque = raster::alpha_max(&bfr.data_type);
-        let hidden = |i: usize| {
-            a_hidden.as_ref().is_some_and(|h| h(i))
-                || b_alpha.as_ref().is_some_and(|al| al.get(i).is_none_or(|&v| raster::see_through(v, bfr.is_valid(v), b_opaque)))
-        };
-        let n = a.width as usize * a.height as usize;
+        let b_hidden =
+            |i: usize| b_alpha.as_ref().is_some_and(|al| al.get(i).is_none_or(|&v| raster::see_through(v, bfr.is_valid(v), b_opaque)));
+        // Cells of the first with a value that the result leaves empty, by why (#4580).
+        let (outside, zero, past) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let width = a.width as usize;
+        let n = width * a.height as usize;
         let out = rasterops::per_index(
             n,
-            a.width as usize,
+            width,
             1,
             || (),
             |_, i| {
                 let (Some(x), Some(y)) = (av.get(i).copied(), bv.get(i).copied()) else { return NODATA };
-                if !a.is_valid(x) || y == NODATA || hidden(i) {
+                if !a.is_valid(x) || a_hidden.as_ref().is_some_and(|h| h(i)) {
                     return NODATA;
                 }
+                if y == NODATA || b_hidden(i) {
+                    // On one grid every cell of the first is a cell of the second.
+                    let (col, row) = ((i % width) as i64, (i / width) as i64);
+                    if !same && rasterops::source_cell(&bfr, &a, col, row).is_none() {
+                        outside.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return NODATA;
+                }
+                let (x, y) = (f64::from(x), f64::from(y));
                 let v = match method.as_str() {
-                    "ratio" if x != 0.0 => y / x,
-                    "percent" if x != 0.0 => (y - x) / x * 100.0,
-                    "difference" => y - x,
-                    _ => f32::NAN,
+                    "ratio" | "percent" if x == 0.0 => {
+                        zero.fetch_add(1, Ordering::Relaxed);
+                        return NODATA;
+                    }
+                    "ratio" => y / x,
+                    "percent" => (y - x) / x * 100.0,
+                    _ => y - x,
                 };
-                if v.is_finite() { v } else { NODATA }
+                rasterops::stored_counting(v, &past)
             },
         )?;
-        super::workflows::made(rasterops::derive(&a, &out_name, vec![out])?, None)
+        let mut notes = Vec::new();
+        if !same {
+            let note = super::workflows::resampled_note(&second, &first, warp::Resampling::Nearest.id());
+            notes.push((LossCode::ApproximatedResampled, note));
+        }
+        let cells = |n: usize| if n == 1 { "1 cell".to_string() } else { format!("{n} cells") };
+        let (outside, zero) = (outside.into_inner(), zero.into_inner());
+        if outside > 0 {
+            notes.push((LossCode::DroppedOutsideInput, format!("{first}: {} outside {second} left without a value", cells(outside))));
+        }
+        // Both kinds of dropped values in one notice (one per kind).
+        let what = if method == "ratio" { "a ratio" } else { "a percent change" };
+        let dropped: Vec<String> = (zero > 0)
+            .then(|| format!("{} left without a value where {first} is 0, as {what} has no answer there", cells(zero)))
+            .into_iter()
+            .chain(rasterops::past_f32_note(past.into_inner()))
+            .collect();
+        if !dropped.is_empty() {
+            notes.push((LossCode::DroppedValue, format!("{first} {method} {second}: {}", dropped.join("; "))));
+        }
+        // A result with no cell is no use: say why instead of adding it.
+        if !rasterops::has_values(&out, width)? {
+            let why: Vec<&str> = notes.iter().map(|(_, note)| note.as_str()).collect();
+            let why = if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) };
+            return Err(format!("{first} {method} {second} leaves no cell with a value{why}"));
+        }
+        let then: Option<super::workflows::Then> = (!notes.is_empty()).then(|| {
+            Box::new(move |s: &mut Session, _: &mut Value| {
+                for (code, note) in notes {
+                    s.notify_loss(code, note.into());
+                }
+            }) as super::workflows::Then
+        });
+        super::workflows::made_then(rasterops::derive(&a, &out_name, vec![out])?, None, then)
     }))
 }
 
@@ -2781,13 +2831,61 @@ type PartWindow = (std::ops::Range<u32>, std::ops::Range<u32>, Option<Coord>);
 /// The part of a raster's ground under a longitude/latitude box ([`extent_window`]), as fractions
 /// of its width and height, a pixel of its file wider each way so a file read at a finer level
 /// than `r` still holds every pixel the box touches: the part a clip of it reads.
-fn extent_part(r: &Raster, e: &Extent) -> Option<rustgis_data::raster::Part> {
+pub(super) fn extent_part(r: &Raster, e: &Extent) -> Option<rustgis_data::raster::Part> {
     let px = edge_pixels(r, e)?;
     let (w, h) = (f64::from(r.width.max(1)), f64::from(r.height.max(1)));
     let (fw, fh) = r.overview.map_or((w, h), |(fw, fh)| (f64::from(fw.max(1)), f64::from(fh.max(1))));
     let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (y0, y1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
     rustgis_data::raster::Part::new(x0 / w - 1.0 / fw, y0 / h - 1.0 / fh, x1 / w + 1.0 / fw, y1 / h + 1.0 / fh)
+}
+
+/// [`extent_part`] for points read between cell centres (bilinear: a line's ground, #4597): wider
+/// each way by pixels of `r`, not of its file, two or a 64th of the part's longer side, so that a
+/// part read at `r`'s level or a finer one, at the next coarser one, or at any coarser one where it
+/// is still 64 cells long, holds both cells either side of every point under the box. The box is
+/// taken where `r` has it, whole turns round ([`turns_onto`]): `None` where no part of it has it all.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn extent_part_around(r: &Raster, e: &Extent) -> Option<rustgis_data::raster::Part> {
+    let turns = turns_onto(r, e)?;
+    let px = edge_pixels(r, e)?;
+    let (w, h) = (f64::from(r.width.max(1)), f64::from(r.height.max(1)));
+    let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let (y0, y1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+    let (x0, x1) = (x0 + turns, x1 + turns);
+    let pad = ((x1 - x0).max(y1 - y0) / 64.0).max(2.0);
+    rustgis_data::raster::Part::new((x0 - pad) / w, (y0 - pad) / h, (x1 + pad) / w, (y1 + pad) / h)
+}
+
+/// The whole turns of 360°, in columns of the geographic raster `r`, that bring the box `e` onto
+/// its own columns, as [`Raster::wrap_col`] brings a point: -100° to the 260° column of a grid from
+/// 0 to 360°. 0 for a box already there or nowhere on `r`, and in any other system. `None` where
+/// the raster held reads on round its columns and a part of its file can't: the box lies across
+/// the grid's own edge, on both its sides a turn round, or, on a grid spanning a whole turn, on it
+/// or less than half a cell of `r` from it, between its last column's centre and its first's
+/// ([`Raster::bilinear`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn turns_onto(r: &Raster, e: &Extent) -> Option<f64> {
+    if !r.transformer().is_geographic() {
+        return Some(0.0);
+    }
+    let Some(px) = edge_pixels(r, e) else { return Some(0.0) };
+    let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let (w, turn) = (f64::from(r.width), 360.0 / r.cell_size().0);
+    let round = r.full_turn_width().is_some();
+    let (first, last) = if round { (0.5, w - 0.5) } else { (0.0, w) };
+    let turns = [0.0, -turn, turn, -2.0 * turn, 2.0 * turn];
+    if let Some(t) = turns.iter().find(|t| x0 + **t >= first && x1 + **t <= last) {
+        return Some(*t);
+    }
+    // Partly off the grid: on one side of it the rest has no ground, held or read. On one going all
+    // the way round, a box on its very edge is on it too.
+    let mut on = turns.into_iter().filter(|t| if round { x0 + t <= w && x1 + t >= 0.0 } else { x0 + t < w && x1 + t > 0.0 });
+    match (on.next(), on.next()) {
+        (None, _) => Some(0.0),
+        (Some(t), None) if !round => Some(t),
+        _ => None,
+    }
 }
 
 /// Most inputs a mosaic takes.

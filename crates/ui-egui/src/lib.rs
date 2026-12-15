@@ -323,6 +323,9 @@ pub(crate) struct PickKept {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PickKept {
+    /// The pending state `ui` holds now. Only the desktop's picker (and the tests) snapshot it:
+    /// Android and iOS have no `rfd` picker, so there it would be dead code.
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
     pub(crate) fn of(ui: &UiState) -> Self {
         Self {
             open: ui.pending_open,
@@ -433,6 +436,10 @@ pub const MARKER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "svg"];
 /// (`purpose == "project"`).
 pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "geolibre", "json"];
 
+/// ArcGIS packages, which the desktop's Add Data and Open Project unpack and add the data of
+/// (#4159); the browser has no folder to unpack them to.
+pub const ESRI_PACKAGE_EXTS: [&str; 5] = ["ppkx", "mpkx", "lpkx", "mpk", "lpk"];
+
 /// Extensions Add Data offers on the desktop and in the async picker, in one place so the two
 /// dialogs can't differ.
 pub(crate) fn add_data_extensions() -> Vec<&'static str> {
@@ -453,7 +460,28 @@ pub(crate) fn add_data_extensions() -> Vec<&'static str> {
     if rustgis_engine::data::raster::PDF_PAGES {
         exts.extend(["pdf"]);
     }
+    // ArcGIS packages, unpacked and their data added (#4159).
+    #[cfg(not(target_arch = "wasm32"))]
+    exts.extend_from_slice(&ESRI_PACKAGE_EXTS);
     exts
+}
+
+/// What Open's file filter is called, in the interface's language.
+pub(crate) fn open_filter() -> String {
+    if cfg!(target_arch = "wasm32") {
+        tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)").to_string()
+    } else {
+        tl!("Projects, ArcGIS packages and JSON data (RustGIS, QGIS, ArcGIS, GeoLibre)").to_string()
+    }
+}
+
+/// Extensions Open offers: projects, and on the desktop ArcGIS packages, whose data is added as
+/// Add Data adds it (#4159).
+pub(crate) fn open_extensions() -> Vec<&'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return [PROJECT_EXTS, &ESRI_PACKAGE_EXTS[..]].concat();
+    #[cfg(target_arch = "wasm32")]
+    PROJECT_EXTS.to_vec()
 }
 
 /// Extensions offered by the GeoLibre project import, on the desktop (`ui.openItem`) and in the
@@ -1654,8 +1682,8 @@ pub struct UiState {
     pub sources: sourcespane::State,
     pub sources_saved: u64,
     pub connections_saved: u64,
-    /// The default raster style last kept in the preferences.
-    pub raster_defaults_saved: rustgis_engine::map::RasterDefaults,
+    /// The choice of a default raster style last kept in the preferences.
+    pub raster_defaults_saved: u64,
     /// The favourite arrangement last saved, to save it again only when it changes.
     pub layout_favourite_saved: Value,
     /// The arrangements saved by name last kept in the preferences, likewise.
@@ -2635,9 +2663,11 @@ impl RustGisApp {
         if let Some(d) = self.services.load_pref.as_ref().and_then(|load| load(RASTER_DEFAULTS_PREF))
             && let Ok(d) = serde_json::from_str::<rustgis_engine::map::RasterDefaults>(&d)
         {
-            self.session.raster_defaults = d.sanitized();
+            // Said when past its ranges, at each start: the preference is kept as it was saved (a
+            // newer version may take it) until a default is chosen.
+            rustgis_engine::cmd::raster::use_default_style(&mut self.session, d);
         }
-        self.ui.raster_defaults_saved = self.session.raster_defaults.clone();
+        self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
         // The arrangements saved by name, before the favourite, which may name one; those this
         // version can't use are said, and kept as they are with the preference. Text that isn't a
         // list of them is said and never saved over: arrangements saved then last the session.
@@ -3618,6 +3648,13 @@ impl RustGisApp {
 
     /// Opens the project at `path` (desktop, from the sync or async picker).
     fn open_project_by_path(&mut self, path: &str) -> Result<Value, String> {
+        // An ArcGIS package's data is added as Add Data adds it: asking which, read on a thread of
+        // its own (#4159).
+        #[cfg(not(target_arch = "wasm32"))]
+        if rustgis_engine::project::open_command(path) == "layer.addData" && layerchooser::is_package(path) {
+            self.ui.backstage = false;
+            return layerchooser::add_file(self, path);
+        }
         // A QGIS project opens as a new map of this one.
         let lower = path.to_ascii_lowercase();
         let cmd = if lower.ends_with(".qgs") || lower.ends_with(".qgz") {
@@ -4954,6 +4991,10 @@ impl RustGisApp {
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
             }
+            // A line of sight over a raster read in place reads its file along the line (#4597).
+            if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
+                return readjob::run(self, "analysis.lineOfSight", params);
+            }
             // Zooming to a layer read in place measures the features its definition query shows
             // (#4301): the database asked, on a thread of its own.
             if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
@@ -5003,9 +5044,8 @@ impl RustGisApp {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
             }
-            // Table exports and field packages can both read and write large inputs.
-            if matches!(id, "share.exportTable" | "offline.package") {
-                let command = if id == "offline.package" { "offline.package" } else { "share.exportTable" };
+            // Table exports, field packages and STAC downloads can all work on large inputs.
+            if let Some(command) = ["share.exportTable", "offline.package", "stac.download"].into_iter().find(|c| *c == id) {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
@@ -5719,12 +5759,13 @@ impl RustGisApp {
         self.save_pref(RELIEF_PRESETS_PREF, &text);
     }
 
-    /// Keeps the default raster style with the preferences when it changed.
+    /// Keeps the default raster style with the preferences when one was chosen, even the one in use:
+    /// the preference may hold another, past its ranges.
     fn save_raster_defaults(&mut self) {
-        if self.session.raster_defaults == self.ui.raster_defaults_saved {
+        if self.session.raster_defaults_chosen == self.ui.raster_defaults_saved {
             return;
         }
-        self.ui.raster_defaults_saved = self.session.raster_defaults.clone();
+        self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
         if let (Some(save), Ok(text)) = (&self.services.save_pref, serde_json::to_string(&self.session.raster_defaults)) {
             save(RASTER_DEFAULTS_PREF, &text);
         }
@@ -6661,7 +6702,7 @@ impl RustGisApp {
                     if !self.services.path_picker {
                         self.ui.backstage = false;
                     }
-                } else if let Some(path) = dialogs::pick_open(PROJECT_EXTS, tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")) {
+                } else if let Some(path) = dialogs::pick_open(&open_extensions(), &open_filter()) {
                     return self.open_project_by_path(&path);
                 }
             }
@@ -9052,6 +9093,10 @@ impl RustGisApp {
         annotation::sync(self);
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
+        // Folders left from unpacking an ArcGIS package that couldn't be removed, by a read or a
+        // picker's listing that was cancelled or failed: said here, as no command lands for them.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.say_packages_left_behind();
         // A field package opened by a way other than `run` (a script on the file bridge) has its
         // rows kept as one opened here does: the read takes them, so this starts it once.
         #[cfg(not(target_arch = "wasm32"))]

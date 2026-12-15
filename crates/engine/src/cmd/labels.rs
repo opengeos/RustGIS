@@ -19,6 +19,44 @@ pub(crate) fn number(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).filter(|x: &f64| x.is_finite())
 }
 
+/// A class's repel as `labels.placement` sets it (#4528): off, on as it was, or these settings
+/// over the ones it had.
+enum Repel {
+    Off,
+    On,
+    Set(serde_json::Map<String, Value>),
+}
+
+/// Reads `labels.placement`'s `repel`: true, false or null, or an object of settings.
+fn repel_setting(v: &Value) -> Result<Repel, String> {
+    match v {
+        Value::Null | Value::Bool(false) => Ok(Repel::Off),
+        Value::Bool(true) => Ok(Repel::On),
+        Value::Object(o) => Ok(Repel::Set(o.clone())),
+        _ => Err("repel must be true or false, or an object of its settings".into()),
+    }
+}
+
+impl Repel {
+    /// The class's repel after this: each key given checked and set over `was` (or the defaults),
+    /// a number given as text read as one, as this command's other numbers are.
+    fn applied(&self, was: Option<rustgis_map::LabelRepel>) -> Result<Option<rustgis_map::LabelRepel>, String> {
+        let o = match self {
+            Repel::Off => return Ok(None),
+            Repel::On => return Ok(Some(was.unwrap_or_default())),
+            Repel::Set(o) => o,
+        };
+        let mut r = was.unwrap_or_default();
+        for (key, v) in o {
+            match number(v).filter(|_| v.is_string()) {
+                Some(n) => r.set(key, &json!(n))?,
+                None => r.set(key, v)?,
+            }
+        }
+        Ok(Some(r))
+    }
+}
+
 /// A label offset given as `[right, down]` (points), each kept within the range a class keeps.
 fn label_offset(v: &Value) -> Option<[f32; 2]> {
     let range = rustgis_map::symbology::LABEL_OFFSET;
@@ -326,6 +364,10 @@ struct Built {
     flattened: usize,
     repeated: usize,
     not_placed: usize,
+    kept_callouts: usize,
+    lost_callouts: usize,
+    /// Lines to labels repel moved apart whose class has no callouts (#4528).
+    lost_repels: usize,
     astray: usize,
     unplaced: usize,
     unplaced_features: usize,
@@ -470,14 +512,14 @@ pub fn commands() -> Vec<C> {
                 // A position that isn't a placement name is refused, not dropped for the others (null:
                 // none, as for the other keys).
                 None if p.get("position").is_some_and(|v| !v.is_null()) => return Err("position must be a placement name".into()),
-                None if ["offset", "repeat", "lineOffset", "overrun", "otherPositions", "stack", "minSize", "showAll", "weight", "obstacleWeight", "clearance", "removeDuplicates", "callout", "to", "side", "fit", "abbreviations", "guide"]
+                None if ["offset", "repeat", "lineOffset", "overrun", "otherPositions", "stack", "minSize", "showAll", "weight", "obstacleWeight", "clearance", "removeDuplicates", "callout", "repel", "to", "side", "fit", "abbreviations", "guide"]
                     .iter()
                     .any(|k| p.get(k).is_some()) =>
                 {
                     None
                 }
                 None => {
-                    return Err("position is required (or an offset, a repeat, a lineOffset, an overrun, otherPositions, stack, minSize, showAll, a weight, an obstacleWeight, a clearance, removeDuplicates, a callout, to, side, fit, abbreviations or a guide)".into());
+                    return Err("position is required (or an offset, a repeat, a lineOffset, an overrun, otherPositions, stack, minSize, showAll, a weight, an obstacleWeight, a clearance, removeDuplicates, a callout, repel, to, side, fit, abbreviations or a guide)".into());
                 }
             };
             // Along a line placed curved, the label fitted to the room the line gives (#2265).
@@ -598,6 +640,9 @@ pub fn commands() -> Vec<C> {
                     _ => return Err("callout must be true or false, or its longest line in points".into()),
                 },
             };
+            // Crowded labels moved apart together (#4528): on (true: as set before, or the defaults),
+            // on with these settings over those, or off (false or null).
+            let repel = p.get("repel").map(repel_setting).transpose()?;
             // A length outside the range is brought within it, and says so.
             let callout_note = match (&callout, p.get("callout").and_then(number)) {
                 (Some(Callout::Reach(kept)), Some(asked)) if !rustgis_map::symbology::CALLOUT_REACH.contains(&asked) => {
@@ -661,7 +706,7 @@ pub fn commands() -> Vec<C> {
             let mut unused: Vec<&str> = Vec::new();
             // Stacking or a minimum size asked of a class that shows all its labels, each at its own
             // place and size (#3779, #3898).
-            let (mut shows_all, mut shows_all_least) = (false, false);
+            let (mut shows_all, mut shows_all_least, mut repels_none) = (false, false, false);
             let done = with_labels(s, p, |labels| {
                 // The layer's, whatever class is named.
                 if let Some(w) = obstacle {
@@ -737,6 +782,9 @@ pub fn commands() -> Vec<C> {
                     Some(Callout::Reach(r)) => c.callout = Some(r),
                     None => {}
                 }
+                if let Some(r) = &repel {
+                    c.repel = r.applied(c.repel)?;
+                }
                 // Asked of the class as this call leaves it, so a position or a repeat given with
                 // it counts. On where it would do nothing is refused; off is taken anywhere.
                 if others == Some(true) && !tries_other_places(held, c) {
@@ -748,6 +796,12 @@ pub fn commands() -> Vec<C> {
                 if min_size.flatten().is_some() && !(points || polygons) {
                     return Err("minSize is for points and polygons".into());
                 }
+                if repel.as_ref().is_some_and(|r| !matches!(r, Repel::Off)) && !(points || polygons) {
+                    return Err("repel is for points and polygons".into());
+                }
+                repels_none = c.repel.is_some()
+                    && (c.show_all || c.remove_duplicates.is_some())
+                    && (repel.is_some() || show_all == Some(true) || remove_duplicates.flatten().is_some());
                 shows_all = c.stack && c.show_all && (stack == Some(true) || show_all == Some(true));
                 shows_all_least = c.min_size.is_some() && c.show_all && (min_size.flatten().is_some() || show_all == Some(true));
                 if !(lines && c.placement.along_line()) {
@@ -778,6 +832,16 @@ pub fn commands() -> Vec<C> {
                 s.notify_text(
                     NoticeText::format(
                         "{name}: minSize kept, but it does nothing while the class shows all labels",
+                        [("name", name.into())],
+                    ),
+                    false,
+                );
+            }
+            if repels_none {
+                let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                s.notify_text(
+                    NoticeText::format(
+                        "{name}: repel kept, but it does nothing while the class shows all labels or removes duplicates",
                         [("name", name.into())],
                     ),
                     false,
@@ -879,7 +943,7 @@ pub fn commands() -> Vec<C> {
         .inputs(super::Inputs::single_layer)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?, "class"?: name (none: the Default class, by whatever name it has), "position"?: "auto"|"center"|"above"|"below"|"left"|"right"|"aboveRight"|"aboveLeft"|"belowRight"|"belowLeft"|"parallel" (along a line, straight)|"curved" (along a line, following its bends)|"perpendicular" (a point's, square to the nearest line of `to`, starting at the point; none that near: as auto) (required without offset, repeat, lineOffset, overrun, otherPositions, stack, minSize, showAll, weight, obstacleWeight, clearance, removeDuplicates, callout, to, side, fit, abbreviations or guide), "to"?: {"layer": a line or polygon layer's name, "within"?: points (1 to 500; 20)} | null, "side"?: "away" (the side of the line the point isn't on; the default)|"left"|"right" (as the line runs), "offset"?: [right, down] points (-200 to 200 each) the label moves from where its position puts it ([0, 0]: none; perpendicular: [out along the normal, down as the text reads]; a label along a line isn't moved), "repeat"?: points (10 to 10000) between a line's labels, spaced out from the one at its middle, at most 32 a line (0 or null: the one at its middle; parallel and curved only), "lineOffset"?: points (-200 to 200) between a line and its label's nearest edge, above the line as the text reads, negative below it (0 or null: on the line; parallel and curved only), "overrun"?: points (0 to 200) a label may run past each end of its line (null: about three quarters of its text size; parallel and curved only), "otherPositions"?: bool (a label whose place is taken tries others: a point's round the point, corners first; a line's along the line, nearest its middle first, placed parallel or curved without a repeat; a polygon's goes first where its shape fits best inside it, then where it goes without this; then, if its text fits the box of the polygon on the screen, up to 16 places further inside, a text box from the first and then two, corners first, where all of it is inside and in view, or else round that box, corners first; true is refused for any other line label, and on polygons for a curved label or one along a guide), "stack"?: bool (points and polygons: a label that fits nowhere on one line tries the same places with its text on two, broken at the space that leaves the longer line shortest in characters, its lines aligned by labels.style's lineAlign, further inside a polygon only where both lines are inside it; not text of one word or already on lines, a label moved by hand, square to a line or following a guide or curve, a polygon's turned by its angle expression, or with showAll; false or null: off), "minSize"?: 4 to 72, in points like labels.style's size, so it scales with the labels where a reference scale does (points and polygons: a label that fits nowhere at its size tries every place again, further inside a polygon too, at up to three smaller sizes, spread evenly down to this one, on one line and then, with stack, on two at each; a label already this small or smaller keeps its size; not a label moved by hand, square to a line or following a guide or curve, a polygon's turned by its angle expression, or with showAll; null: off), "fit"?: "auto"|"off" (curved along a line: "auto" abbreviates a name that can't follow the line, sets one longer than a third of it on its straightest stretch, and spreads one over labels.style's stretch of a line more than three times its length; "off" or null: as placed), "abbreviations"?: {word: abbreviation} (whole words a fitted label puts short, ignoring case, over the built-in English, Portuguese and Spanish list, as {"Creek": "Cr.", "Córrego": "Cór."}; null or {}: the built-in list alone), "showAll"?: bool (every label drawn, over the others where they crowd), "weight"?: 0 to 10 (where labels compete for a place, the heavier class's wins, whatever its layer's place; equal weights: the layer above, then the class listed first; a fraction rounded; null: 5), "obstacleWeight"?: 0 to 10 (the layer's, for layers with points, lines or polygons, whatever class is named: a label whose class's weight isn't above it isn't placed over one of the layer's points, lines or polygons, their outlines and the fill where it is drawn, holes aside (an extruded polygon's roof counts only while it isn't raised further than its edge reaches; on the globe polygons are flat), its own feature's aside; labels moved by hand go where they were put; a fraction rounded; 0 or null: no obstacle), "clearance"?: points (1/96 inch, a symbol's, not the text's; 0 to 100: the room the class's labels keep free of other labels, two labels keeping both their clearances apart; null: 2), "removeDuplicates"?: points (1/96 inch, a symbol's, not the text's; 1 to 2000: a label is left out within this distance of one placed before it for another feature of its layer and class with the same text; a label moved by hand always shows; false or null: off), "callout"?: true|false|points (1/96 inch, a symbol's, not the text's; 5 to 500: a label crowded off its spot moves to a free one nearby, a line drawn back to its feature at most this long; true keeps its length, or 40; false, 0 or null: none; not labels along a line or with an icon), "guide"?: {"layer": a line layer's name (as ridge or valley lines; not drawn by this), "field"?: a field both layers have} | null (points and polygons, not perpendicular ones: each label curved along its guide line, the one with the feature's value in field, else the longest in view under the label inside its polygon, or the nearest to its point within the text's width; a feature with none its text fits along is labelled as without a guide; null: none)}"#,
+            r#"{"layer"?, "class"?: name (none: the Default class, by whatever name it has), "position"?: "auto"|"center"|"above"|"below"|"left"|"right"|"aboveRight"|"aboveLeft"|"belowRight"|"belowLeft"|"parallel" (along a line, straight)|"curved" (along a line, following its bends)|"perpendicular" (a point's, square to the nearest line of `to`, starting at the point; none that near: as auto) (required without offset, repeat, lineOffset, overrun, otherPositions, stack, minSize, showAll, weight, obstacleWeight, clearance, removeDuplicates, callout, repel, to, side, fit, abbreviations or guide), "to"?: {"layer": a line or polygon layer's name, "within"?: points (1 to 500; 20)} | null, "side"?: "away" (the side of the line the point isn't on; the default)|"left"|"right" (as the line runs), "offset"?: [right, down] points (-200 to 200 each) the label moves from where its position puts it ([0, 0]: none; perpendicular: [out along the normal, down as the text reads]; a label along a line isn't moved), "repeat"?: points (10 to 10000) between a line's labels, spaced out from the one at its middle, at most 32 a line (0 or null: the one at its middle; parallel and curved only), "lineOffset"?: points (-200 to 200) between a line and its label's nearest edge, above the line as the text reads, negative below it (0 or null: on the line; parallel and curved only), "overrun"?: points (0 to 200) a label may run past each end of its line (null: about three quarters of its text size; parallel and curved only), "otherPositions"?: bool (a label whose place is taken tries others: a point's round the point, corners first; a line's along the line, nearest its middle first, placed parallel or curved without a repeat; a polygon's goes first where its shape fits best inside it, then where it goes without this; then, if its text fits the box of the polygon on the screen, up to 16 places further inside, a text box from the first and then two, corners first, where all of it is inside and in view, or else round that box, corners first; true is refused for any other line label, and on polygons for a curved label or one along a guide), "stack"?: bool (points and polygons: a label that fits nowhere on one line tries the same places with its text on two, broken at the space that leaves the longer line shortest in characters, its lines aligned by labels.style's lineAlign, further inside a polygon only where both lines are inside it; not text of one word or already on lines, a label moved by hand, square to a line or following a guide or curve, a polygon's turned by its angle expression, or with showAll; false or null: off), "minSize"?: 4 to 72, in points like labels.style's size, so it scales with the labels where a reference scale does (points and polygons: a label that fits nowhere at its size tries every place again, further inside a polygon too, at up to three smaller sizes, spread evenly down to this one, on one line and then, with stack, on two at each; a label already this small or smaller keeps its size; not a label moved by hand, square to a line or following a guide or curve, a polygon's turned by its angle expression, or with showAll; null: off), "fit"?: "auto"|"off" (curved along a line: "auto" abbreviates a name that can't follow the line, sets one longer than a third of it on its straightest stretch, and spreads one over labels.style's stretch of a line more than three times its length; "off" or null: as placed), "abbreviations"?: {word: abbreviation} (whole words a fitted label puts short, ignoring case, over the built-in English, Portuguese and Spanish list, as {"Creek": "Cr.", "Córrego": "Cór."}; null or {}: the built-in list alone), "showAll"?: bool (every label drawn, over the others where they crowd), "weight"?: 0 to 10 (where labels compete for a place, the heavier class's wins, whatever its layer's place; equal weights: the layer above, then the class listed first; a fraction rounded; null: 5), "obstacleWeight"?: 0 to 10 (the layer's, for layers with points, lines or polygons, whatever class is named: a label whose class's weight isn't above it isn't placed over one of the layer's points, lines or polygons, their outlines and the fill where it is drawn, holes aside (an extruded polygon's roof counts only while it isn't raised further than its edge reaches; on the globe polygons are flat), its own feature's aside; labels moved by hand go where they were put; a fraction rounded; 0 or null: no obstacle), "clearance"?: points (1/96 inch, a symbol's, not the text's; 0 to 100: the room the class's labels keep free of other labels, two labels keeping both their clearances apart; null: 2), "removeDuplicates"?: points (1/96 inch, a symbol's, not the text's; 1 to 2000: a label is left out within this distance of one placed before it for another feature of its layer and class with the same text; a label moved by hand always shows; false or null: off), "callout"?: true|false|points (1/96 inch, a symbol's, not the text's; 5 to 500: a label crowded off its spot moves to a free one nearby, a line drawn back to its feature at most this long; true keeps its length, or 40; false, 0 or null: none; not labels along a line or with an icon), "repel"?: true|false|{"boxPadding"?: 0 to 50 (2), "pointPadding"?: 0 to 50 (1), "direction"?: "both"|"x"|"y" (both), "maxOverlaps"?: 0 to 1000|null (10; null: no limit), "minSegment"?: 0 to 500 (4), "maxIterations"?: 1 to 10000 (2000)} (points and polygons, lengths in points of 1/96 inch, a symbol's, a value out of its range refused: after the other labels are placed, the labels of classes that repel left out or put at another of their positions, and those round them, are moved apart together from their own places, pushed off the labels, the points of other labelled features and the obstacles they overlap and pulled back, in counted steps, so the same view gives the same labels; kept only where that shows more of them; boxPadding: the room two of them keep between them, besides their clearances; pointPadding: more room off the other points; direction "x" or "y": moved along that axis only; a label crowded where it starts by more than maxOverlaps others (labels, points and parts of obstacles; a turned or curved label once for each piece met) is left out, unless it was placed without this; a line joins a label moved off its own place to its point (a polygon's label point) when it ends farther than minSegment from it, or from 1 point away where the class has callouts; an object sets its keys over the settings the class has, or over the defaults; true or {} turns it on with those; not a label turned, curved, moved by hand or made smaller or stacked to fit, or with showAll or removeDuplicates; false or null: off), "guide"?: {"layer": a line layer's name (as ridge or valley lines; not drawn by this), "field"?: a field both layers have} | null (points and polygons, not perpendicular ones: each label curved along its guide line, the one with the feature's value in field, else the longest in view under the label inside its polygon, or the nearest to its point within the text's width; a feature with none its text fits along is labelled as without a guide; null: none)}"#,
         ),
         // Labels moved by hand (the Move Label tool, as QGIS's): kept by their feature's id.
         C::new("labels.move", "Move Label", "Labeling › Label Placement", |s, p| {
@@ -1160,7 +1224,8 @@ fn labels_by(s: &mut Session, p: &Value) -> CmdResult {
             Some(_) => return Err(format!("{key} is an expression's text, or null for none")),
         };
         if let Some(t) = &text {
-            rustgis_data::query::parse(t, &l.dataset).map_err(|e| format!("{key}: {e}"))?;
+            rustgis_data::query::parse_with_diagnostics(t, &l.dataset)
+                .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, key))?;
         }
         changes.push((key, text));
     }
@@ -1280,11 +1345,15 @@ pub(crate) fn same_class_list(a: &Labeling, b: &Labeling) -> bool {
 }
 
 /// Whether a lock taken with the layer's labels still names those of `b`: the same classes, listed
-/// alike, putting their point labels in the same places, with unchanged overlap, callouts and moves.
+/// alike, putting their point labels in the same places, with unchanged overlap, callouts, repel
+/// and moves.
 pub(crate) fn lock_holds(l: &Layer, b: &Labeling) -> bool {
     same_class_list(&l.labels, b)
         && same_places(l, b)
-        && l.labels.in_order().zip(b.in_order()).all(|(x, y)| x.show_all == y.show_all && x.callout == y.callout && x.moved == y.moved)
+        && l.labels
+            .in_order()
+            .zip(b.in_order())
+            .all(|(x, y)| x.show_all == y.show_all && x.callout == y.callout && x.repel == y.repel && x.moved == y.moved)
 }
 
 /// Whether the layer's classes and those of `b` (listed alike) put their labels in the same places.
@@ -1377,7 +1446,8 @@ fn clause(p: &Value, ds: &Dataset) -> Result<Option<Option<String>>, String> {
         Some(Value::Null) => Ok(Some(None)),
         Some(Value::String(w)) if w.trim().is_empty() => Ok(Some(None)),
         Some(Value::String(w)) => {
-            rustgis_data::query::parse(w, ds).map_err(|e| format!("the class's clause doesn't read: {e}"))?;
+            rustgis_data::query::parse_with_diagnostics(w, ds)
+                .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, "the class's clause doesn't read"))?;
             Ok(Some(Some(w.trim().to_string())))
         }
         Some(_) => Err("where must be a SQL clause".into()),
@@ -1468,6 +1538,40 @@ pub(crate) fn has_label_text(l: &rustgis_map::Layer, scale: f64) -> bool {
     })
 }
 
+/// What a label the map draws a callout line from keeps of it: the point its line starts at, and
+/// whether the line is lost because that point couldn't be given in longitude and latitude, which
+/// is counted and said (#4558). A label with no line, or not placed, loses nothing.
+fn kept_line(drawn: Option<&Site>) -> (Option<Coord>, bool) {
+    let from = drawn.and_then(|site| site.from);
+    (from, drawn.is_some() && from.is_none())
+}
+
+/// The one notice for the lines annotation `name` left out, if any: `callouts` whose feature's point
+/// couldn't be given, and `repels` to labels moved apart (#4528) whose class has no callouts.
+fn lost_lines_note(name: &str, callouts: usize, repels: usize) -> Option<NoticeText> {
+    let text = match (callouts, repels) {
+        (0, 0) => return None,
+        (_, 0) => {
+            "{name}: {n} callout line(s) couldn't be kept (the feature's point couldn't be given in longitude and latitude), so those labels have no line"
+        }
+        (0, _) => {
+            "{name}: {n} line(s) to labels moved apart (repel) weren't kept, as their class has callouts off: those labels have no line"
+        }
+        _ => {
+            "{name}: {n} line(s) weren't kept, so those labels have no line: {callouts} of callouts (the feature's point couldn't be given in longitude and latitude) and {repels} to labels moved apart (repel), as their class has callouts off"
+        }
+    };
+    Some(NoticeText::format(
+        text,
+        [
+            ("name", name.to_string().into()),
+            ("n", (callouts + repels).to_string().into()),
+            ("callouts", callouts.to_string().into()),
+            ("repels", repels.to_string().into()),
+        ],
+    ))
+}
+
 /// A label as the map placed it: its middle in longitude/latitude, its angle in degrees
 /// clockwise when it was turned, and the form it took to fit (#3779, #3898).
 struct Site {
@@ -1478,6 +1582,11 @@ struct Site {
     text: Option<String>,
     /// Its size, before its layer's reference scale, when smaller than its own.
     size: Option<f32>,
+    /// A callout moved it: the map draws its line back to the feature (#4558).
+    callout: bool,
+    /// Where that line starts, in longitude/latitude: the feature's place as the map drew it (its
+    /// projected label point, not the one worked out here), kept so a line drawn again starts there.
+    from: Option<Coord>,
 }
 
 /// Where the map, as it stands and in a view the size of the command's, puts each of layer `l`'s
@@ -1565,7 +1674,32 @@ fn placed_sites(
                 (drawn < full - 0.01).then_some(drawn)
             });
             let text = label.text.contains('\n').then(|| label.text.clone());
-            Some(((k.1, k.2), Site { at, angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)), text, size }))
+            // A label along a line is laid out its own way and gets no line from a point: the rows
+            // below give it none, so it doesn't call for the line fields either.
+            let along_line = label.collide.callout.is_some()
+                && mine.is_some_and(|&(_, row)| {
+                    l.labels.in_order().nth(k.2).is_some_and(|c| c.placement.along_line())
+                        && matches!(l.dataset.features.row(row).and_then(|f| f.geometry()), Some(Geometry::Line(_)))
+                });
+            let from = label.collide.callout.and(label.collide.callout_anchor).and_then(|[ax, ay]| {
+                let (x, y) = (f64::from(label.x + ax), f64::from(label.y + ay));
+                match &globe {
+                    Some(globe) => globe.inverse(x, y),
+                    None => map.to_lonlat(camera.to_map(x, y, width, height)),
+                }
+                .filter(|c| c.is_finite())
+            });
+            Some((
+                (k.1, k.2),
+                Site {
+                    at,
+                    angle: angle.map(|a| (a.to_degrees() + turn).rem_euclid(360.0)),
+                    text,
+                    size,
+                    callout: label.collide.callout.is_some() && !along_line,
+                    from,
+                },
+            ))
         })
         .collect())
 }
@@ -1687,6 +1821,16 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         || sites.iter().any(|((_, i), site)| site.angle.is_some() && along_only.get(*i) == Some(&false));
     // A label drawn smaller to fit keeps that size in SIZE too.
     let size_field = by_size || sites.values().any(|site| site.size.is_some());
+    // A label the map draws a line from back to its feature (its class has callouts: one a callout
+    // moved, or one moved by hand) keeps that point in FROM_X and FROM_Y, for its line (#4558).
+    let class_list: Vec<&rustgis_map::LabelClass> = l.labels.in_order().collect();
+    let by_callout = |i: usize| class_list.get(i).is_some_and(|c| c.visible && c.callout.is_some());
+    let callout_fields = sites.iter().any(|((_, i), site)| site.callout && by_callout(*i));
+    // Labels a callout moved that keep their feature's point.
+    let (mut kept_callouts, mut lost_callouts) = (0usize, 0usize);
+    // Lines to labels repel moved apart (#4528) whose class has no callouts, so its annotation
+    // draws none.
+    let mut lost_repels = 0usize;
     // Texts cut to their most characters, said once.
     let mut cut = 0usize;
     // Labels along lines made upright points on them (not those moved by hand), and of them those
@@ -1698,6 +1842,11 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         if on {
             out_fields.push(Field::new(name, kind));
         }
+    }
+    // After SIZE, COLOR and ANGLE: Dataset::push is positional, in the order the values are attached.
+    if callout_fields {
+        out_fields.push(Field::new("FROM_X", FieldType::Double));
+        out_fields.push(Field::new("FROM_Y", FieldType::Double));
     }
     let mut ds = Dataset::new(g.name.clone().unwrap_or_else(|| format!("{} Annotation", l.name)), GeometryType::Point, out_fields);
     // Made in the labelled layer's own coordinates when it holds them in a projected system, as
@@ -1835,6 +1984,17 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
                 };
                 attrs.push(number(angle));
             }
+            lost_repels += usize::from(class.repel.is_some() && class.callout.is_none() && site.is_some_and(|site| site.callout));
+            if callout_fields {
+                // The feature's own point, in longitude and latitude, for a label the map draws a line from.
+                let moved_by_callout = by_callout(i) && !along_line;
+                let drawn = site.filter(|site| moved_by_callout && site.callout);
+                let (from, lost) = kept_line(drawn);
+                kept_callouts += usize::from(from.is_some());
+                lost_callouts += usize::from(lost);
+                let [x, y] = from.map_or([Attr::Null, Attr::Null], |c| [Attr::Float(c.x), Attr::Float(c.y)]);
+                attrs.extend([x, y]);
+            }
             ds.push(Some(Geometry::Point(at)), attrs);
             let flat = moved_to.is_none() && along_line;
             flattened += usize::from(flat);
@@ -1861,9 +2021,10 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         // On its point, never round it: an annotation stays where it is (#1011).
         c.placement = LabelPlacement::Center;
         c.other_positions = false;
-        // And on one line.
+        // And on one line, not moved again.
         c.stack = false;
         c.min_size = None;
+        c.repel = None;
         // The places read already include it. Paused, none were read, so it stays.
         if placing {
             c.offset = [0.0; 2];
@@ -1873,6 +2034,9 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         // Not along a line any more, so its distance from one goes too (#1187).
         c.line_offset = 0.0;
         c.overrun = None;
+        // The line of a label a callout moved starts at its feature's point (#4558).
+        // Only a class that draws lines: one with callouts off has none to start.
+        c.callout_from = (callout_fields && c.callout.is_some()).then(|| ["FROM_X".to_owned(), "FROM_Y".to_owned()]);
         // The annotations' ids aren't the features': each moved label is already at its place.
         c.moved.clear();
         // Each class picks the points it labelled, Default too once there are others (#732):
@@ -1914,6 +2078,9 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         flattened,
         repeated,
         not_placed,
+        kept_callouts,
+        lost_callouts,
+        lost_repels,
         astray: astray.get(),
         unplaced: unplaced.get(),
         unplaced_features,
@@ -1939,6 +2106,9 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         flattened,
         repeated,
         not_placed,
+        kept_callouts,
+        lost_callouts,
+        lost_repels,
         astray,
         unplaced,
         unplaced_features,
@@ -2011,6 +2181,13 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
             [("name", ds.name.clone().into()), ("n", not_placed.to_string().into())],
         )
     });
+    let callouts_kept_note = (kept_callouts > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) with a line to their feature keep their point for that line; a label whose text covers its point draws none",
+            [("name", ds.name.clone().into()), ("n", kept_callouts.to_string().into())],
+        )
+    });
+    let lines_lost_note = lost_lines_note(&ds.name, lost_callouts, lost_repels);
     if let Some(held) = held {
         s.notify(held, false);
     }
@@ -2048,6 +2225,12 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
     if let Some(note) = not_placed_note {
         s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
     }
+    if let Some(note) = lines_lost_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
+    }
+    if let Some(note) = callouts_kept_note {
+        s.notify_text(note, false);
+    }
     for note in [flattened_note, repeated_note].into_iter().flatten() {
         s.notify_text(note, false);
     }
@@ -2061,4 +2244,64 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         unread.say(s);
     }
     Ok(json!({"layer": new_id, "annotations": n}))
+}
+
+#[cfg(test)]
+mod callout_line_tests {
+    use super::*;
+
+    fn site(callout: bool, from: Option<Coord>) -> Site {
+        Site { at: None, angle: None, text: None, size: None, callout, from }
+    }
+
+    /// A line whose start the map couldn't give in longitude and latitude (the inverse projection
+    /// failed or wasn't finite) is lost and counted; one that has it is kept; a label with no line
+    /// or not placed loses nothing (#4558).
+    #[test]
+    fn a_line_without_a_start_is_lost_and_one_with_it_is_kept() {
+        let start = Coord::new(1.5, -2.5);
+        assert_eq!(kept_line(Some(&site(true, Some(start)))), (Some(start), false));
+        assert_eq!(kept_line(Some(&site(true, None))), (None, true));
+        assert_eq!(kept_line(None), (None, false), "not placed: no line either side");
+    }
+
+    #[test]
+    fn the_lost_line_notice_names_the_layer_and_the_count() {
+        let said = lost_lines_note("Cities", 3, 0).unwrap().english();
+        assert!(said.starts_with("Cities: 3 callout line(s) couldn't be kept"), "{said}");
+        assert!(lost_lines_note("Cities", 0, 0).is_none(), "nothing lost, nothing said");
+    }
+
+    /// Lines lost by a class with callouts and by one that repels without them (#4528) are said in
+    /// one notice, with the total and how many are each one's.
+    #[test]
+    fn lines_two_classes_lose_are_said_in_one_notice() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big", "where": "pop_max > 5000000"})).unwrap();
+        s.run("labels.placement", &json!({"layer": "Cities", "class": "Big", "callout": 60})).unwrap();
+        s.run("labels.placement", &json!({"layer": "Cities", "class": "Default", "repel": true})).unwrap();
+        let l = s.map().layer_by_name("Cities").unwrap().clone();
+        let matcher = LabelMatcher::new(&l.labels, &l.dataset, None);
+        // The labels of one class (by its place in the labeling order), as many as asked.
+        let of = |class: usize, n: usize| {
+            let ids = l.dataset.features.rows().enumerate();
+            let ids = ids.filter(|(row, _)| matcher.classes_of(&l.dataset, *row).any(|(i, _)| i == class)).map(|(_, f)| f.id());
+            ids.take(n).map(|id| (id, class)).collect::<Vec<_>>()
+        };
+        // One label a callout moved whose start couldn't be given, and two repel moved.
+        let (callout, repel) = (of(0, 1), of(1, 2));
+        assert_eq!((callout.len(), repel.len()), (1, 2));
+        let start = Some(Coord::new(1.5, -2.5));
+        let sites = callout.into_iter().map(|k| (k, site(true, None))).chain(repel.into_iter().map(|k| (k, site(true, start)))).collect();
+        let built = build(&l, &Given::of(&s, &json!({})), Placed { too_many: false, sites }, None).unwrap();
+        let mark = s.notice_mark();
+        land(&mut s, l.id, built).unwrap();
+        let said = s.notices_since(mark);
+        let lost: Vec<&str> =
+            said.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).map(|n| n.text.as_str()).collect();
+        assert!(
+            matches!(lost[..], [one] if one.starts_with("Cities Annotation: 3 line(s) weren't kept") && one.contains(": 1 of callouts") && one.contains("and 2 to labels moved apart")),
+            "{lost:?}"
+        );
+    }
 }

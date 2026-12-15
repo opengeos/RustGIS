@@ -212,6 +212,10 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.min_size.is_some()), "label-shrink"),
         // And overruns (#4442).
         (labels().any(|c| c.overrun.is_some()), "label-overrun"),
+        // And repel (#4528).
+        (labels().any(|c| c.repel.is_some()), "label-repel"),
+        // And a callout line starting at fields (#4558).
+        (labels().any(|c| c.callout_from.is_some()), "label-callout-from"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -553,6 +557,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-map-graticule", command_hides_graticule),
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
+    ("layout-frame-shape-buffer", command_buffers_frame_shapes),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
@@ -573,6 +578,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("label-overrun", command_overruns_labels),
+    ("label-repel", command_repels_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
@@ -972,6 +978,16 @@ fn command_stacks_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("stack").and_then(Value::as_bool) == Some(true),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_stacks_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that moves a class's crowded labels apart (#4528): an older reader
+/// runs it without the key, and places them one at a time.
+fn command_repels_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => params.get("repel").is_some_and(|r| r.is_object() || r.as_bool() == Some(true)),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_repels_labels)),
         _ => false,
     }
 }
@@ -1535,6 +1551,29 @@ fn command_shapes_frames_by_layer(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame shaped by a layer's polygons.
 fn frame_layer_shape_features(e: &rustgis_map::layout::Element) -> bool {
     matches!(e.kind, rustgis_map::layout::ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { .. }, .. })
+}
+
+/// A layout command that shapes a map frame by a layer's polygons with a buffer round them (#3457):
+/// a reader that takes the shape but not its `buffer` ignores it, in the command and in a frame
+/// saved with it, drawing the polygons' own outline. None, or one the command refuses, leaves
+/// nothing to ignore. A layout is read through for its shape's `"Layer"`, as a shape's values can be
+/// given in order, without the key `buffer`.
+fn command_buffers_frame_shapes(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" => crate::cmd::layout::frame_shape(params).is_ok_and(|shape| buffered_shape(&shape)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Layer\""], frame_shape_buffer_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_buffers_frame_shapes)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame shaped by a layer's polygons with a buffer round them.
+fn frame_shape_buffer_features(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { shape, .. } if buffered_shape(shape))
+}
+
+fn buffered_shape(shape: &rustgis_map::layout::FrameShape) -> bool {
+    matches!(shape, rustgis_map::layout::FrameShape::Layer { buffer, .. } if *buffer != 0.0)
 }
 
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
@@ -3020,9 +3059,21 @@ fn stacks_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.stack)
 }
 
+/// Whether a layer's label classes move their crowded labels apart (#4528): an older reader would
+/// drop the setting, and place them one at a time.
+fn repels_labels(layer: &Layer) -> bool {
+    layer.labels.in_order().any(|c| c.repel.is_some())
+}
+
 /// Whether a layer's label classes have an overrun (#4442).
 fn overruns_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.overrun.is_some())
+}
+
+/// Whether a layer's label classes start their callout lines at fields (#4558): an older reader would
+/// start them at the annotation's own point, and save the layer again without the setting.
+fn callouts_from_fields(layer: &Layer) -> bool {
+    layer.labels.in_order().any(|c| c.callout_from.is_some())
 }
 
 /// Whether a layer's label classes have a minimum size (#3898): an older reader would drop it, and
@@ -3187,6 +3238,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (stacks_labels(layer), "label-stack"),
         (shrinks_labels(layer), "label-shrink"),
         (overruns_labels(layer), "label-overrun"),
+        (repels_labels(layer), "label-repel"),
+        (callouts_from_fields(layer), "label-callout-from"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
@@ -3230,6 +3283,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut obstructing = false;
     let mut shrunk = false;
     let mut overrunning = false;
+    let mut repelling = false;
+    let mut callouts_from = false;
     let mut dbf_encoding = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
@@ -3264,6 +3319,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         stacked |= map.layers.iter().any(stacks_labels);
         shrunk |= map.layers.iter().any(shrinks_labels);
         overrunning |= map.layers.iter().any(overruns_labels);
+        repelling |= map.layers.iter().any(repels_labels);
+        callouts_from |= map.layers.iter().any(callouts_from_fields);
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
@@ -3382,6 +3439,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (stacked, "label-stack"),
         (shrunk, "label-shrink"),
         (overrunning, "label-overrun"),
+        (repelling, "label-repel"),
+        (callouts_from, "label-callout-from"),
         (crisp, "tile-resampling"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -3581,6 +3640,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(hide_graticule_features), "layout-map-graticule"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
+        (elements().any(frame_shape_buffer_features), "layout-frame-shape-buffer"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
@@ -5031,6 +5091,20 @@ mod tests {
             (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "where": "n = 1"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": "circle"})),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.addFrame",
+                json!({"shape": {"layer": "Area", "buffer": 2}}),
+            ),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.update",
+                json!({"element": 1, "shape": {"layer": "Area", "buffer": -0.5}}),
+            ),
+            // No buffer, or one the command refuses, gives an older reader nothing to drop.
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": 0}})),
+            (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "buffer": null}})),
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": "2"}})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
@@ -5069,6 +5143,9 @@ mod tests {
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
+            (&["label-repel"], "labels.placement", json!({"repel": true})),
+            (&["label-repel"], "labels.placement", json!({"repel": {"direction": "y"}})),
+            (&[], "labels.placement", json!({"repel": false})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["raster-scaled"], "map.setTiles", json!({"index": 0, "scaled": true})),
             (&["raster-scaled"], "layer.addUrl", json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})),
@@ -5586,6 +5663,40 @@ mod tests {
             assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
             let line = format!("project.openText {}", json!({"text": text}));
             assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
+    /// A saved step that opens a project or imports a layout from its text requires
+    /// `layout-frame-shape-buffer` when a frame's polygons are buffered there, header or not, in a
+    /// script too, its key spelled with escapes or left out (a shape's values in order are read as
+    /// well); and only `layout-frame-layer-shape` when they aren't.
+    #[test]
+    fn a_step_whose_text_buffers_a_frames_shape_requires_it() {
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/layout_frame_shape_buffer.rgis")).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let needs = |id: &str, params: Value| {
+            let found = model_capabilities(&[ModelStep { tool: id.into(), params }], None);
+            assert!(found.contains(&"layout-frame-layer-shape"), "{found:?}");
+            found.contains(&"layout-frame-shape-buffer")
+        };
+        for (shape, wanted) in [
+            (json!({"layer": "Massif", "buffer": 2.5}), true),
+            (json!({"layer": "Massif", "buffer": 0}), false),
+            (json!({"layer": "Massif"}), false),
+            (json!(["Massif", null, 2.5]), true),
+            (json!(["Massif", null, 0]), false),
+        ] {
+            project["layouts"][0]["elements"][0]["kind"]["MapFrame"]["shape"] = json!({"Layer": shape});
+            let (opened, layout) = (project.to_string(), project["layouts"][0].to_string());
+            for hide in [false, true] {
+                let spelled = |text: &str| if hide { text.replace("\"buffer\"", "\"b\\u0075ffer\"") } else { text.to_string() };
+                let (opened, layout) = (spelled(&opened), spelled(&layout));
+                assert_eq!(needs("project.openText", json!({"text": opened})), wanted, "{opened}");
+                assert_eq!(needs("layout.import", json!({"text": layout})), wanted, "{layout}");
+                assert_eq!(needs("report.existingTemplate", json!({"text": layout})), wanted, "{layout}");
+                let line = format!("project.openText {}", json!({"text": opened}));
+                assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {opened}");
+            }
         }
     }
 

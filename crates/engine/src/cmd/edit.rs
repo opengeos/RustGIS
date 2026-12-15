@@ -292,7 +292,11 @@ pub(crate) fn kept_field(ds: &Dataset, name: &str, what: &'static str) -> Result
 /// A table's rows change only while editing is on, as a layer's features do
 /// ([`super::design::apply`]); its fields, as a layer's, change either way.
 fn editing_on(s: &Session) -> Result<(), String> {
-    if s.map().editing.settings.enabled { Ok(()) } else { Err("editing is turned off (Edit › Edit)".into()) }
+    if s.map().editing.settings.enabled {
+        Ok(())
+    } else {
+        Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED))
+    }
 }
 
 /// `edit.addFeature`: a feature of the given geometry and attributes (else its template's
@@ -1039,7 +1043,7 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
     // reaches `delete` without them.
     let editing = s.map().editing.settings.enabled;
     if !editing && s.map().layers.iter().any(|l| !l.selection.is_empty() && !super::design::deletes_without_editing(l)) {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED));
     }
     let mut n = 0;
     let mut removed: Vec<(u32, Vec<super::design::Change>)> = Vec::new();
@@ -1736,6 +1740,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // it labels with Default's field instead. A class clause naming it no longer reads, and takes
     // no features, which go on to the next class: it is kept to edit, not dropped with its text
     // symbol; a class whose clause would read its twin was turned off above.
+    // A class whose callout lines start at the deleted field loses its line setting: it can't come
+    // back. Counted before Default starts again, which clears its own (added below).
+    let mut lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let mut restart_note = None;
     if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
@@ -1743,6 +1750,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             l.labels.default.field.clear();
         } else {
             let was_on = l.labels.enabled;
+            // Starting again clears Default's line setting with the rest of its symbol, though its
+            // fields may be there still, whether or not its callouts are on: it is saved data, said
+            // in the same notice as the classes whose line started at the field (#4558).
+            if l.labels.default.callout_from.is_some() {
+                lines_gone.push(l.labels.default.name.clone());
+            }
             l.labels.restart_default(&l.dataset);
             let d = &l.labels.default;
             let on = if d.field.is_empty() { "with no field and".to_string() } else { format!("on field {} with", d.field) };
@@ -1758,6 +1771,16 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Another class on the deleted field labels with Default's field instead, said (#1955). One
     // whose text is an expression shows the same text either way.
     let moved = l.labels.repoint_fields(&l.dataset, names_removed);
+    let lines_note = (!lines_gone.is_empty()).then(|| {
+        NoticeText::format(
+            "{layer}: deleting the field {field} removes the callout line setting of its label class(es) {classes}",
+            [
+                ("layer", l.name.clone().into()),
+                ("classes", super::items::class_names_said(&lines_gone).into()),
+                ("field", removed.clone().into()),
+            ],
+        )
+    });
     let moved_note = (!moved.is_empty()).then(|| {
         let on = match l.labels.classes.iter().find(|c| moved.contains(&c.name)).map(|c| c.field.as_str()) {
             Some(f) if !f.is_empty() => NoticeText::format("field {field}", [("field", f.to_string().into())]),
@@ -1934,6 +1957,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     .flatten()
     {
         s.notify_text(note, false);
+    }
+    if let Some(note) = lines_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = diagram_note {
         s.notify(note, false);
@@ -2652,7 +2678,7 @@ impl Calculation {
             }
             return Ok(Calculation::Calc(c));
         }
-        match rustgis_data::query::parse(expr, ds) {
+        match rustgis_data::query::parse_with_diagnostics(expr, ds) {
             Ok(e) => Ok(Calculation::Expr(e)),
             Err(err) => match Calc::parse(expr, ds) {
                 Ok(c) if date_field(&c).is_some() => Err(err),
