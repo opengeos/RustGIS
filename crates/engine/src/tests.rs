@@ -107,6 +107,7 @@ mod label_convert_callout;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
+mod label_repel;
 mod label_shrink;
 mod label_stack;
 mod line_arrows;
@@ -46226,6 +46227,42 @@ fn queued_database_reads_keep_their_own_passwords() {
     assert_eq!(given.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "first");
 }
 
+/// Database login failures retain their typed code through saved-connection Test and Browse.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_login_codes_reach_saved_connection_commands() {
+    if isolate_process_test("tests::database_login_codes_reach_saved_connection_commands") {
+        return;
+    }
+    use rustgis_data::{DataError, error::ErrorCode, source::postgis};
+    let server = HeldPostgres::starting(0, true);
+    let address = server.dsn();
+    // The mock's first connection drops without replying: transport isn't a login refusal.
+    let transport = postgis::connect(&address, false).err().unwrap();
+    assert_eq!(transport.code(), None);
+    let missing = postgis::connect(&address, false).err().unwrap();
+    assert!(missing.to_string().contains("password missing"), "{missing}");
+    assert_eq!(missing.code(), Some(ErrorCode::SourceAccessDenied));
+    assert!(!missing.to_string().starts_with("[error."));
+    let plain = DataError::Format("login refused: HTTP 403".into());
+    assert_eq!(plain.code(), None);
+    assert_eq!(ErrorCode::from_message(&plain.with_context("source")), None);
+
+    // Command paths use only the fixture credential, including Browse's fallback.
+    let rustgis_data::source::duckdb::Database::Postgres(key) = rustgis_data::source::duckdb::Database::parse(&address) else {
+        panic!("the fixture must name PostgreSQL");
+    };
+    rustgis_data::source::duckdb::remember_password(&key, "mock-password");
+    let mut session = Session::new(Project::default());
+    session.run("connection.new", &json!({"kind":"postgres", "name":"Access test", "address":address})).unwrap();
+    let error = session.run("connection.test", &json!({"id":"Access test", "password":"mock-password"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::SourceAccessDenied), "{error}");
+    assert!(error.contains("password authentication failed"), "{error}");
+    assert!(!error.contains("mock-password"), "{error}");
+    let browse = session.run("connection.browse", &json!({"id":"Access test"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&browse), Some(ErrorCode::SourceAccessDenied), "{browse}");
+}
+
 /// A window opens a project's database layers off the frame: the open returns with them waiting,
 /// a database that refuses the login is asked once for all its layers, and once they land they
 /// say what a project opened in place says.
@@ -47077,6 +47114,74 @@ fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
 }
 
 #[test]
+fn streamed_whole_reread_preserves_missing_file_code() {
+    use rustgis_data::error::ErrorCode;
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-reread-code-{}-{nanos}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("[error.permission-denied] waiting for the file's bytes-backing.geojson");
+    let points =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#;
+    for state in ["present", "missing", "changed"] {
+        std::fs::write(&path, points).unwrap();
+        let mut s = Session::new(Project::default());
+        let id =
+            s.run("layer.addData", &json!({"path": path, "stream": true, "name": "Parcels"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let layer = s.map().layer(id).unwrap();
+        assert!(layer.is_streamed());
+        assert!(layer.source.as_ref().unwrap().is_open());
+        assert_eq!(layer.load_all_reported().unwrap().0.features.len(), 1);
+        match state {
+            "missing" => std::fs::remove_file(&path).unwrap(),
+            "changed" => std::fs::write(&path, "{}").unwrap(),
+            _ => {}
+        }
+        let tool_params = json!({"tool": "buffer", "params": {"input": "Parcels", "distance": 1, "output": "Buffered"}});
+        if state == "present" {
+            s.run("gp.run", &tool_params).unwrap();
+            assert!(s.map().layer_by_name("Buffered").is_some());
+            assert_eq!(s.run("layer.loadAll", &json!({"layer": id})).unwrap()["features"], 1);
+            assert!(!s.map().layer(id).unwrap().is_streamed());
+            continue;
+        }
+        let expected = (state == "missing").then_some(ErrorCode::FileNotFound);
+        let layer = s.map().layer(id).unwrap();
+        let error = layer.load_all_reported().unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        if state == "changed" {
+            assert!(error.contains("changed on disk"), "{error}");
+        }
+        let tool_error = s.run("gp.run", &tool_params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&tool_error), expected, "{tool_error}");
+        assert!(tool_error.contains("Parcels"), "{tool_error}");
+        assert!(s.map().layer_by_name("Buffered").is_none());
+        // Whole-layer consumers add the layer name at this wrapper.
+        let error = match crate::cmd::whole::Whole::of(s.map().layer(id).unwrap()).read() {
+            Err(error) => error,
+            Ok(_) => panic!("the reread should fail"),
+        };
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("Parcels"), "{error}");
+        s.diagnostics.clear();
+        let error = s.run("layer.loadAll", &json!({"layer": id})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        assert!(s.map().layer(id).unwrap().is_streamed());
+        let records = s.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(record.severity, rustgis_data::diagnostics::Severity::Error);
+        assert_eq!(ErrorCode::from_message(&record.message), expected);
+    }
+}
+
+#[test]
 fn parameter_error_codes_reach_command_results() {
     use rustgis_data::error::ErrorCode::{self, InvalidParameter, MissingParameter};
     let mut session = Session::new(Project::default());
@@ -47219,40 +47324,4 @@ fn accepted_upload_names_and_contents_reach_the_reader() {
         assert_eq!(ErrorCode::from_message(&error), None, "{error}");
         assert!(!error.contains("is required"), "{error}");
     }
-}
-
-/// Database login failures retain their typed code through saved-connection Test and Browse.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn database_login_codes_reach_saved_connection_commands() {
-    if isolate_process_test("tests::database_login_codes_reach_saved_connection_commands") {
-        return;
-    }
-    use rustgis_data::{DataError, error::ErrorCode, source::postgis};
-    let server = HeldPostgres::starting(0, true);
-    let address = server.dsn();
-    // The mock's first connection drops without replying: transport isn't a login refusal.
-    let transport = postgis::connect(&address, false).err().unwrap();
-    assert_eq!(transport.code(), None);
-    let missing = postgis::connect(&address, false).err().unwrap();
-    assert!(missing.to_string().contains("password missing"), "{missing}");
-    assert_eq!(missing.code(), Some(ErrorCode::SourceAccessDenied));
-    assert!(!missing.to_string().starts_with("[error."));
-    let plain = DataError::Format("login refused: HTTP 403".into());
-    assert_eq!(plain.code(), None);
-    assert_eq!(ErrorCode::from_message(&plain.with_context("source")), None);
-
-    // Command paths use only the fixture credential, including Browse's fallback.
-    let rustgis_data::source::duckdb::Database::Postgres(key) = rustgis_data::source::duckdb::Database::parse(&address) else {
-        panic!("the fixture must name PostgreSQL");
-    };
-    rustgis_data::source::duckdb::remember_password(&key, "mock-password");
-    let mut session = Session::new(Project::default());
-    session.run("connection.new", &json!({"kind":"postgres", "name":"Access test", "address":address})).unwrap();
-    let error = session.run("connection.test", &json!({"id":"Access test", "password":"mock-password"})).unwrap_err();
-    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::SourceAccessDenied), "{error}");
-    assert!(error.contains("password authentication failed"), "{error}");
-    assert!(!error.contains("mock-password"), "{error}");
-    let browse = session.run("connection.browse", &json!({"id":"Access test"})).unwrap_err();
-    assert_eq!(ErrorCode::from_message(&browse), Some(ErrorCode::SourceAccessDenied), "{browse}");
 }

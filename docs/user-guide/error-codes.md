@@ -31,6 +31,12 @@ A requested file, folder or program could not be found.
 
 **What to do:** Check the path and whether the file was moved or removed. Restore it or choose an existing path.
 
+### `error.source-access-denied` { #error.source-access-denied }
+
+A database source requires a login or refused the supplied login.
+
+**What to do:** Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.
+
 ### `error.permission-denied` { #error.permission-denied }
 
 The operating system refused access to a file or folder.
@@ -85,8 +91,8 @@ The requested standalone table is not in the current project.
 
 **What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
 
-### `error.source-access-denied` { #error.source-access-denied }
+### `error.missing-program` { #error.missing-program }
 
-A database source requires a login or refused the supplied login.
+A required external program or its launch dependency could not be found when starting it.
 
-**What to do:** Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.
+**What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.
