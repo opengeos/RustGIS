@@ -34,8 +34,11 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
    when the chain is long. A tool with several outputs (`split`, one layer per split area) lists
    them all among the layers it added: pick the layer the next step needs, or run that step on
    each.
-3. **The selection:** tools process only the selected features when a layer has a selection. Clear it
-   with `select.clear` first unless the user meant the selection.
+3. **The selection:** clear a selection only if it limits the tool's input and the user wants the
+   whole layer. For layer `L`, use `select.rows` `{"layer": L, "rows": [], "mode": "subset"}`.
+   The default mode clears other layers' selections too. Leave the selection in place for
+   `calculateGeometry` and for the polygons in `countPoints`: both read the whole layer.
+   `selectByAttributes` and `selectByLocation` replace the input layer's selection themselves.
 4. **Units:** `buffer` distances take `units`. Check `describe_tool` for the default and say which
    you used.
 5. **Check:** read the output with `list_layers` (feature count) or `read_features` before going on,
