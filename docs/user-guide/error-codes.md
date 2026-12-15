@@ -7,6 +7,12 @@ Use `rustgis-cli explain CODE` for the same explanation offline.
 These are separate from [loss codes](loss-codes.md): they do not use `--allow` or turn into
 Python data-loss warnings. Not every ordinary error has a code yet.
 
+### `error.unsupported-document-version` { #error.unsupported-document-version }
+
+The saved document uses a format version this RustGIS cannot read.
+
+**What to do:** Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.
+
 ### `error.unknown-command` { #error.unknown-command }
 
 The command identifier is not registered in this RustGIS session.
@@ -18,6 +24,12 @@ The command identifier is not registered in this RustGIS session.
 The requested layer is not in the current map.
 
 **What to do:** Check the layer name or id in the current map. Reopen the source or select a layer that still exists.
+
+### `error.wrong-layer-type` { #error.wrong-layer-type }
+
+The target layer is not the feature or raster layer required by the command.
+
+**What to do:** Choose a layer of the type named in the message. If the command specifies a layer, change or remove that layer name or ID before trying again.
 
 ### `error.no-active-layer` { #error.no-active-layer }
 
@@ -31,11 +43,35 @@ A requested file, folder or program could not be found.
 
 **What to do:** Check the path and whether the file was moved or removed. Restore it or choose an existing path.
 
+### `error.source-access-denied` { #error.source-access-denied }
+
+A database source requires a login or refused the supplied login.
+
+**What to do:** Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.
+
 ### `error.permission-denied` { #error.permission-denied }
 
 The operating system refused access to a file or folder.
 
 **What to do:** Check the file and folder permissions, or choose a location you can read or write.
+
+### `error.project-path-required` { #error.project-path-required }
+
+Choose where to save this project.
+
+**What to do:** Use Save As and choose a file location. For a command, supply a save path.
+
+### `error.editing-disabled` { #error.editing-disabled }
+
+Editing is turned off for the current map.
+
+**What to do:** Turn on editing in the Edit tab, then try again.
+
+### `error.database-not-connected` { #error.database-not-connected }
+
+No database is connected for this operation.
+
+**What to do:** If you meant to disconnect, no further action is needed. To use PostGIS data, use the desktop app: open Home › Add Data › Database and choose Load for editing.
 
 ### `error.storage-full` { #error.storage-full }
 
@@ -57,9 +93,9 @@ A file exceeded the size the operating system or filesystem permits.
 
 ### `error.memory-budget-exceeded` { #error.memory-budget-exceeded }
 
-The operation was refused because its estimated memory exceeds its planned budget.
+This operation needs more memory than its safety limit allows.
 
-**What to do:** Filter or clip the input first, or work on the data in smaller pieces.
+**What to do:** Reduce the input or output size, or work on smaller areas. For a grid, try a larger cell size.
 
 ### `error.out-of-memory` { #error.out-of-memory }
 
@@ -67,11 +103,23 @@ The operating system reported that an allocation could not be satisfied.
 
 **What to do:** Close other programs or work on a smaller part of the data, for example by filtering or clipping first.
 
+### `error.invalid-expression` { #error.invalid-expression }
+
+An expression could not be read because its syntax is invalid.
+
+**What to do:** Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.
+
 ### `error.missing-parameter` { #error.missing-parameter }
 
 A required command parameter was not supplied.
 
 **What to do:** Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.
+
+### `error.invalid-crs` { #error.invalid-crs }
+
+The supplied coordinate system identifier is malformed or ambiguous.
+
+**What to do:** Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.
 
 ### `error.invalid-parameter` { #error.invalid-parameter }
 
@@ -84,6 +132,12 @@ A supplied command parameter has an unsupported type, value or size.
 The requested field is not in the resolved layer or standalone table.
 
 **What to do:** Check the field name in the target data. Choose an existing field or add it before retrying.
+
+### `error.unsupported-package` { #error.unsupported-package }
+
+RustGIS recognises this project, map or layer package but cannot read its package format.
+
+**What to do:** Unpack the archive with a compatible archive program, then add the data inside. See the diagnostic for the package type and suggested files.
 
 ### `error.table-not-found` { #error.table-not-found }
 

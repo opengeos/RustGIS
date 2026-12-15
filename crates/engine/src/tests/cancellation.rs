@@ -159,6 +159,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         }
     }
 
+    let stac = super::serve_stac_items(&["a", "b"]).0;
     let exports = [
         ("data.convert", json!({"layer": "Cities", "format": "geojson", "path": out("converted.geojson")})),
         ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.geojson")})),
@@ -178,6 +179,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
         ("source.publish", json!({"layer": "towns"})),
         ("offline.package", json!({"path": out("crew.rgisfield")})),
+        ("stac.download", json!({"items": [{"url": format!("{stac}/a.json")}, {"url": format!("{stac}/b.json")}], "folder": out("stac")})),
         ("project.save", json!({"path": out("saved.rgis")})),
         ("project.saveAs", json!({"path": out("saved-as.rgis")})),
     ];
@@ -316,6 +318,14 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             read(&s, "layer.addData", &json!({"path": path}));
             limit.set(before);
         });
+        // Line Of Sight reads the part of a file read in place under its line ahead (#4597).
+        let mut sight = Session::new(s.project.clone());
+        crate::cmd::raster::HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            sight.run("layer.addData", &json!({"path": path})).unwrap();
+            limit.set(before);
+        });
+        read(&sight, "analysis.lineOfSight", &json!({"layer": "tiled", "from": [10.1, 45.5], "to": [10.9, 45.5]}));
     }
     {
         use base64::Engine;
@@ -644,6 +654,21 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "map.reloadTiles", &json!({"index": 0}));
     read(&s, "map.repairTiles", &json!({"index": 0, "path": out("moved.pmtiles")}));
 
+    {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell, raster::Crs};
+        let mut session = world();
+        let mut points = Dataset::new(
+            "Cloud",
+            GeometryType::Point,
+            vec![Field::new("z", FieldType::Double), Field::new("classification", FieldType::Integer)],
+        );
+        points.held_in = Crs::Epsg(32618);
+        points.crs = Some(points.held_in);
+        points.push(Some(Geometry::Point(Coord::new(500000., 4500000.))), vec![Cell::Float(8.), Cell::Int(2)]);
+        session.map_mut().add_dataset(points);
+        run_case(&session, "lidarGrid", &json!({"input":"Cloud","cellSize":1,"radius":1}), Kind::Tool);
+    }
+
     // Reads made ahead that aren't run here, and why.
     let exempt = [(
         "layer.addDatabase",
@@ -786,7 +811,7 @@ fn session(fixture: &Session) -> Session {
     // restore recreates the same fixture bytes with new file identities between runs. Refresh
     // only at this fresh-session boundary, never before the immediate retry after Cancel.
     for layer in &mut s.map_mut().layers {
-        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place)
+        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place || r.tiled)
             && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
             && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
         {

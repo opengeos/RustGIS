@@ -1654,8 +1654,8 @@ pub struct UiState {
     pub sources: sourcespane::State,
     pub sources_saved: u64,
     pub connections_saved: u64,
-    /// The default raster style last kept in the preferences.
-    pub raster_defaults_saved: rustgis_engine::map::RasterDefaults,
+    /// The choice of a default raster style last kept in the preferences.
+    pub raster_defaults_saved: u64,
     /// The favourite arrangement last saved, to save it again only when it changes.
     pub layout_favourite_saved: Value,
     /// The arrangements saved by name last kept in the preferences, likewise.
@@ -2635,9 +2635,11 @@ impl RustGisApp {
         if let Some(d) = self.services.load_pref.as_ref().and_then(|load| load(RASTER_DEFAULTS_PREF))
             && let Ok(d) = serde_json::from_str::<rustgis_engine::map::RasterDefaults>(&d)
         {
-            self.session.raster_defaults = d.sanitized();
+            // Said when past its ranges, at each start: the preference is kept as it was saved (a
+            // newer version may take it) until a default is chosen.
+            rustgis_engine::cmd::raster::use_default_style(&mut self.session, d);
         }
-        self.ui.raster_defaults_saved = self.session.raster_defaults.clone();
+        self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
         // The arrangements saved by name, before the favourite, which may name one; those this
         // version can't use are said, and kept as they are with the preference. Text that isn't a
         // list of them is said and never saved over: arrangements saved then last the session.
@@ -4954,6 +4956,10 @@ impl RustGisApp {
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
             }
+            // A line of sight over a raster read in place reads its file along the line (#4597).
+            if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
+                return readjob::run(self, "analysis.lineOfSight", params);
+            }
             // Zooming to a layer read in place measures the features its definition query shows
             // (#4301): the database asked, on a thread of its own.
             if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
@@ -5003,9 +5009,8 @@ impl RustGisApp {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
             }
-            // Table exports and field packages can both read and write large inputs.
-            if matches!(id, "share.exportTable" | "offline.package") {
-                let command = if id == "offline.package" { "offline.package" } else { "share.exportTable" };
+            // Table exports, field packages and STAC downloads can all work on large inputs.
+            if let Some(command) = ["share.exportTable", "offline.package", "stac.download"].into_iter().find(|c| *c == id) {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
@@ -5719,12 +5724,13 @@ impl RustGisApp {
         self.save_pref(RELIEF_PRESETS_PREF, &text);
     }
 
-    /// Keeps the default raster style with the preferences when it changed.
+    /// Keeps the default raster style with the preferences when one was chosen, even the one in use:
+    /// the preference may hold another, past its ranges.
     fn save_raster_defaults(&mut self) {
-        if self.session.raster_defaults == self.ui.raster_defaults_saved {
+        if self.session.raster_defaults_chosen == self.ui.raster_defaults_saved {
             return;
         }
-        self.ui.raster_defaults_saved = self.session.raster_defaults.clone();
+        self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
         if let (Some(save), Ok(text)) = (&self.services.save_pref, serde_json::to_string(&self.session.raster_defaults)) {
             save(RASTER_DEFAULTS_PREF, &text);
         }

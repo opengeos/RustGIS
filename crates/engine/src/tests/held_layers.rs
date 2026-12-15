@@ -3036,6 +3036,9 @@ fn interpolation_memory_budget_codes_reach_session_diagnostics() {
         let records = s.diagnostics.records();
         let record = records.last().unwrap();
         assert_eq!(ErrorCode::from_message(&record.message), Some(ErrorCode::MemoryBudgetExceeded), "{tool}: {}", record.message);
+        assert!(record.message.contains("Requested grid: "), "{tool}: {}", record.message);
+        assert!(record.message.contains("\nAllowed cell count: "), "{tool}: {}", record.message);
+        assert!(record.message.contains("Use a larger cell size or a smaller extent."), "{tool}: {}", record.message);
         assert!(s.map().layer_by_name("TooBig").is_none());
     }
 }

@@ -1915,7 +1915,7 @@ click them on the map:
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
 | Suitability Modeler | Scores rasters 1–10 and adds them with weights |
 | Visibility Analysis | A viewshed from a point on an elevation raster, with the Earth's curvature and the refraction of visible light (1/7, as `gdal_viewshed`). The ground along each ray is the cell each point falls in by default; `heights: "bilinear"` (**Ground heights › Between cells (bilinear)** in the Workflows pane) reads it between the cells' centres instead. Both are estimates of the ground between cell centres; between cells is closer on ground that bulges (a hill seen from its top), where the nearest cell can hide cells just inside the horizon. With no radius, or one longer than the raster's diagonal, the viewshed covers the whole raster. The map's **Viewshed N km Here** reads the ground as the Workflows pane's **Ground heights** says. On a raster round the whole Earth the rays don't cross its east–west edge, which the analysis says when the radius reaches it and the way across is shorter: the ground just across the edge is left out, worked out the long way round where the radius reaches the far edge through the raster too (always with no radius), or partly both, near the observer's row and not farther from it. The observer's height must be from 0 to 10,000 m. Ground with no data hides nothing, and next to it bilinear heights take the nearest cell's height; the analysis says how many cells this touched, in a notice. The answer gives both counts (0 when there is nothing to say): `acrossNoData` counts the visible cells whose rays crossed ground with no data (a hidden cell stays hidden whatever that ground is, so it isn't counted, and 0 doesn't mean no ray crossed any); `readNearest` counts every cell, visible or hidden, whose ray took a nearest height next to no data in bilinear mode |
-| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing |
+| Exploratory 3D Analysis | A line of sight between two points, split into seen and hidden parts, with the same curvature and refraction. The ground is read between the cells' centres (bilinear) at 400 points along the line, or at one more point than the line is cells long when that is more (counted along its longer axis on the grid, as the viewshed's rays step), so that each cell along its longer axis is read, as a viewshed's ray reads it (a line clipping a cell's corner can still miss that cell). The points are spread evenly in longitude and latitude; on a projected grid, where that path can bend (a parallel near a pole is an arc on a polar grid), more are read until no two are more than a cell apart. That is at most 10,000 points: a line 10,000 cells long or more on the grid reads them farther apart than a cell, as does a shorter one on a grid whose scale changes a lot along it (Web Mercator toward a pole) where its cells are smallest, and a ridge between two of them can be missed, which a notice ([`approximated.sight-line`](loss-codes.md#approximated.sight-line)) says with the spacing. On a raster read in place from a file on this computer, the part of the file under the line is read, at full resolution when it fits what a run holds, in the app on a thread of its own before the line is drawn; read from a coarser level of the file, or from the overview the layer holds where the app couldn't read it first (a desktop script's line, the Assistant, or an agent attached to the app), a notice ([`approximated.overview`](loss-codes.md#approximated.overview)) says which level, its size and the raster's |
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |
@@ -1925,9 +1925,12 @@ click them on the map:
 | Embeddings | The features most like the selected one, by their numeric attributes |
 | Data Interop | KML, GPX, CSV with WKT, GeoJSON or CSV |
 
-Data Engineering and Exploratory Analysis use every resident row, independently of the
-layer's selection and map filters. Embeddings also compares and standardizes numeric values
-over every resident row; the selection supplies its reference when `row` is omitted or null.
+Data Engineering uses every resident row, independently of the layer's selection and map filters.
+Exploratory Analysis follows the layer's definition query (independently of selection), leaving
+out hidden rows with a notice and reporting `rows`, `definitionQuery` and `hiddenByQuery`; an
+unreadable definition query is ignored with a notice. Embeddings also compares and standardizes
+numeric values over every resident row; the selection supplies its reference when `row` is
+omitted or null.
 An explicit `row` must be a zero-based whole number in the layer. `count` must be a whole number
 from 1 to 1000; omitting it or passing null uses 10. Invalid values are refused without changing
 selection.
@@ -2892,6 +2895,35 @@ refuses more than 1,000 class columns or 10 million output values. On the deskto
 the background with progress and Cancel; independent zones use several threads within the
 mask memory budget. Each zone's mask is filled as one step before its cells are scanned, so
 Cancel can wait for that mask fill to finish.
+
+## LiDAR terrain and surface
+
+In **Analyze › Geoprocessing**, choose **LiDAR Terrain and Surface**. Use a complete
+point layer in a local projected coordinate system with numeric `z` and
+`classification` fields. A selection on a fully loaded layer limits the input.
+Clear selections on streamed layers first. Display samples cannot stand in for whole clouds.
+
+Choose a north-up reference raster in the same CRS or set a cell size in horizontal
+map units. With a cell size, the first centre is at the minimum x and maximum y of
+the input before filtering. With a reference, missing values in band 1 mask the
+outputs. Ground points outside the mask can still contribute within the search radius.
+If the reference opens at reduced resolution, load a smaller crop at full resolution
+so the output retains the original cell size.
+
+The surface (DSM) records the highest valid elevation in each cell, excluding
+noise classes 7 and 18. The tool reports how many points the DSM skipped,
+counting noise first, then points outside the grid and points on NoData.
+Missing or invalid elevations are reported separately. Terrain (DTM) uses
+class 2 points within the radius of each centre, weighted by inverse squared distance.
+Exact matches take precedence and ties are averaged. Both outputs preserve the
+source elevation units. Empty cells remain NoData in the respective model.
+
+For each ground point, the tool checks a rectangular search window clipped to
+the grid. If these windows total more than 400 million candidate cell-point
+pairs, reduce the search radius, choose a coarser grid or clip the input.
+
+For example, run `lidar.grid` with
+`{"input":"points","cellSize":1,"radius":1.5}`.
 
 ## Checking an elevation model
 

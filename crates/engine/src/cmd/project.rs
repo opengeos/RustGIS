@@ -890,7 +890,7 @@ impl OpenPlace {
     fn of(path: &std::path::Path) -> Result<Self, String> {
         // An Esri package isn't a project RustGIS opens: said by name, with how to get at its data (#4159).
         if let Some(refused) = rustgis_data::formats::package_refusal(path) {
-            return Err(format!("{}: {refused}", path.display()));
+            return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", path.display())));
         }
         // A field package opens as a package does, from where it is unpacked.
         let is_field = super::field::is_field_package(&path.to_string_lossy());
@@ -1276,7 +1276,7 @@ pub(crate) fn save_as_work(s: &Session, p: &Value) -> Result<super::exports::Wor
 
 /// `path` as the project file a save writes (`.rgis` added when it has no extension), refused
 /// when it names another kind of file.
-pub(crate) fn project_path(path: PathBuf) -> Result<PathBuf, String> {
+pub fn project_path(path: PathBuf) -> Result<PathBuf, String> {
     let path = if path.extension().is_none() { path.with_extension(crate::project::EXTENSION) } else { path };
     if !crate::project::is_project_file(&path.to_string_lossy()) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -1437,9 +1437,10 @@ const ADDS_DATA: &[&str] = &["map.import", "layer.paste", "offline.open"];
 /// `None`, and nothing is looked at. A tool's output isn't a layer added: a raster made from one
 /// whose system was assumed would name WGS 84 as if it had been given. Undo and Redo change
 /// nothing (they are views of history), and a project opened or started brings its own setting.
-/// A raster added with its pixels still to come (read in place, or from a server) says no system
-/// until they land: [`take_first_layer_system`] keeps it waiting, and any later step that changes
-/// the project, not only one adding data, looks at those waiting.
+/// A raster added with its pixels still to come (read in place, or from a server) gives none until
+/// they land, unless it is drawn meanwhile from a header that says its system (a large GeoTIFF
+/// file's): [`take_first_layer_system`] keeps it waiting, and any later step that changes the
+/// project, not only one adding data, looks at those waiting.
 ///
 /// [`Project::crs_from_first_layer`]: crate::project::Project::crs_from_first_layer
 pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Option<FirstLayerWatch> {
@@ -1480,7 +1481,8 @@ pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs>
 /// After a step: the project takes the coordinate system of the first layer it added that has
 /// one, in the maps' order, and says so ([`first_layer_watch`]). Each layer is looked at once, by
 /// the innermost step that added it, so a step around it (a script and its lines) doesn't take it
-/// again; rasters whose pixels are still to come wait. What was looked at is kept with the project
+/// again; a raster whose pixels are still to come waits for them, unless the header it is drawn
+/// from already says its system. What was looked at is kept with the project
 /// ([`crate::project::FirstLayerSeen`]), so Undo and a rolled-back command restore it.
 pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened, before, adds_data }: &FirstLayerWatch) {
     if s.opened != *opened || !s.project.crs_from_first_layer || s.project.coordinate_system.is_some() {
@@ -1494,13 +1496,14 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
         if !candidate || p.first_layer.considered.contains(&id) {
             continue;
         }
-        if l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
+        let system = layer_system(l);
+        if system.is_none() && l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
             waiting.push(id);
             continue;
         }
         p.first_layer.considered.insert(id);
         if found.is_none() {
-            found = layer_system(l).map(|crs| (crs, l.name.clone()));
+            found = system.map(|crs| (crs, l.name.clone()));
         }
     }
     // Waiting: those still to come, and only layers still in the project (Undo restores the list
@@ -1545,7 +1548,7 @@ fn set_tool(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     if matches!(t, Tool::EditVertices | Tool::CutPolygon | Tool::Reshape) && !s.map().editing.settings.enabled {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED));
     }
     if t == Tool::RotatedBox {
         crate::box_edit::check_tool(s, s.layer_id(&Value::Null)?)?;
@@ -1758,7 +1761,10 @@ fn save_path(input: &impl super::InputSource, p: &Value) -> Result<PathBuf, Stri
     let s = &context;
     match super::ps(p, "path") {
         Some(x) => Ok(PathBuf::from(x)),
-        None => s.path.clone().ok_or_else(|| "this project hasn't been saved yet; use Save As (project.saveAs with a path)".into()),
+        None => s.path.clone().ok_or_else(|| {
+            rustgis_data::error::ErrorCode::ProjectPathRequired
+                .message("this project hasn't been saved yet; use Save As (project.saveAs with a path)")
+        }),
     }
 }
 /// Binds the full exported project and the same implicit destination used by Save.

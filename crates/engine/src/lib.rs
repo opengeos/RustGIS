@@ -537,14 +537,14 @@ fn names_said(names: &[String]) -> String {
 
 /// What a raster layer read in place holds for its statistics and tools, when it holds an
 /// overview of the image the map draws. A file on this computer (`tools_read_file`) is read again
-/// by each geoprocessing tool and each command that makes a raster in the background, at the
-/// finest level it can hold ([`crate::cmd::gp`], [`crate::cmd::workflows::Input`]).
+/// by each geoprocessing tool, Line Of Sight and each command that makes a raster in the
+/// background, at the finest level it can hold ([`crate::cmd::gp`], [`crate::cmd::workflows::Input`]).
 pub(crate) fn in_place_overview(d: &rustgis_data::raster::Raster, tools_read_file: bool) -> Option<String> {
     let (fw, fh) = d.overview?;
     let (w, h) = (d.width, d.height);
     Some(if tools_read_file {
         format!(
-            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
+            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent) and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
         )
     } else {
         format!(
@@ -1007,6 +1007,9 @@ pub struct Session {
     /// How rasters added from now on are drawn (`raster.setDefaultStyle`; kept with the app's
     /// preferences, not the project).
     pub raster_defaults: rustgis_map::RasterDefaults,
+    /// Raised each time `raster.setDefaultStyle` chooses a default, the one in use included, so the
+    /// app keeps that choice over a preference that was brought into range as it was read (#4577).
+    pub raster_defaults_chosen: u64,
     /// The favourite arrangement of publication layouts (`layout.arrangement`, #1379): a name or a
     /// corner for each surround, kept with the app's preferences, not the project.
     pub layout_favourite: serde_json::Value,
@@ -1231,6 +1234,8 @@ pub struct Session {
     undo: Vec<Step>,
     redo: Vec<Step>,
     undo_memory: undo_memory::Budget,
+    /// Whole reads of layers read in place, kept for the tools that follow ([`cmd::kept_read`]).
+    pub(crate) kept_read: cmd::kept_read::KeptRead,
     /// History set aside for edits running in the background, and the project's state then
     /// ([`Session::remember_room`]).
     rooms: Vec<(undo_memory::AsideSlot, (u64, usize), usize, String)>,
@@ -1744,6 +1749,7 @@ impl Session {
             database_logins: connections::DatabaseLogins::default(),
             web_logins: service_logins::SessionLogins::new(),
             raster_defaults: rustgis_map::RasterDefaults::default(),
+            raster_defaults_chosen: 0,
             layout_favourite: serde_json::Value::String("classic".into()),
             layout_arrangements: serde_json::Map::new(),
             relief_presets: serde_json::Map::new(),
@@ -1834,6 +1840,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             undo_memory: undo_memory::Budget::default(),
+            kept_read: cmd::kept_read::KeptRead::default(),
             rooms: Vec::new(),
             merge: None,
             merged: None,
@@ -2448,8 +2455,12 @@ impl Session {
             if !history_deferred && (history_grew || (res.is_ok() && self.history_position() != history_before)) {
                 self.trim_undo_memory();
             }
+            // Reads kept of layers since removed, replaced or loaded go before what is held is counted.
+            self.kept_read.retain_layers(&self.project);
             // What the session holds now, for the limits that plan for what is left (#2431).
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
+            // Then the reads kept that would lower what the next job plans for, against what is held now.
+            self.kept_read.make_way(|_, _| false);
             // And the coordinate systems that needed a missing datum grid, after every command:
             // those said before again when its data went through them, not when it only drew.
             if self.converts_data(id) {
@@ -2634,14 +2645,14 @@ impl Session {
         self.conditions(&spec, params).0
     }
 
-    /// Preserve named-layer failures and classify known selection conditions only when their
-    /// resolved target is absent. In particular, the raster prompt also refuses vector layers.
+    /// Preserve named-layer failures before classifying source-owned condition refusals.
+    /// Selection prompts indicate absence only when their resolved target is absent.
     pub(crate) fn condition_error(&self, spec: &CommandSpec, params: &Value, why: &str) -> String {
         let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
         let table = cmd::table_given_as_layer(self, layer_params).is_some();
         let first;
         let layer_params = match layer_params.get("layer") {
-            Some(Value::Array(layers)) => {
+            Some(Value::Array(layers)) if !self.condition_uses_default(spec, layer_params) => {
                 first = serde_json::json!({"layer": layers.first()});
                 &first
             }
@@ -2656,13 +2667,13 @@ impl Session {
                 None => None,
             }
         };
-        // A command accepting a standalone table must report its failed lookup before the
-        // selection prompt that ran without that missing table as its condition target.
-        if why == cmd::NO_ACTIVE_LAYER
+        // Preserve an explicit standalone-table error before classifying a layer selection
+        // or type refusal that ran without that table as its condition target.
+        if matches!(why, cmd::NO_ACTIVE_LAYER | cmd::FEATURE_LAYER_REQUIRED)
             && params.get("layer").is_none_or(Value::is_null)
+            && params.get("table").is_some_and(|table| !table.is_null())
             && spec.param_keys().is_some_and(|keys| keys.contains(&"table"))
             && let Err(error) = self.table_index(params)
-            && rustgis_data::error::ErrorCode::from_message(&error) == Some(rustgis_data::error::ErrorCode::TableNotFound)
         {
             return error;
         }
@@ -2670,6 +2681,18 @@ impl Session {
         let detail = format!("{}: {why}", spec.label);
         if !table && target.is_none() && matches!(why, cmd::NO_ACTIVE_LAYER | cmd::NO_ACTIVE_RASTER | cmd::NO_ACTIVE_POLYGONS) {
             rustgis_data::error::ErrorCode::NoActiveLayer.message(detail)
+        } else if !table
+            && target.is_some_and(|layer| match why {
+                cmd::NO_ACTIVE_RASTER | cmd::RASTER_LAYER_REQUIRED => !layer.is_raster(),
+                cmd::FEATURE_LAYER_REQUIRED => layer.is_raster(),
+                _ => false,
+            })
+        {
+            rustgis_data::error::ErrorCode::WrongLayerType.message(detail)
+        } else if why == cmd::design::EDITING_DISABLED {
+            rustgis_data::error::ErrorCode::EditingDisabled.message(detail)
+        } else if why == cmd::pg::NOT_CONNECTED {
+            rustgis_data::error::ErrorCode::DatabaseNotConnected.message(detail)
         } else {
             detail
         }
@@ -2680,14 +2703,7 @@ impl Session {
     /// the active one; a command that takes a standalone table is checked against the one they
     /// name.
     fn conditions(&mut self, spec: &CommandSpec, params: &Value) -> (Option<&'static str>, Option<u32>, Option<u32>) {
-        // Apply carries its explicit target inside the preview, even when another layer is
-        // active. Conditions and the streamed-edit preflight must judge that same target.
-        let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
-        let named = match layer_params.get("layer") {
-            Some(serde_json::Value::Array(list)) => list.first().and_then(|v| self.layer_id(&serde_json::json!({"layer": v})).ok()),
-            Some(_) => self.layer_id(layer_params).ok(),
-            None => None,
-        };
+        let named = self.named_condition_layer(spec, params);
         let active = self.active_layer;
         if named.is_some() {
             self.active_layer = named;
@@ -2695,6 +2711,28 @@ impl Session {
         let (blocked, table) = self.check_conditions(spec, params);
         self.active_layer = active;
         (blocked.unwrap_or(Some("unavailable")), named, table)
+    }
+
+    /// The named target used by conditions, including list and preview parameters.
+    fn named_condition_layer(&self, spec: &CommandSpec, params: &Value) -> Option<u32> {
+        // Apply carries its explicit target inside the preview, even when another layer is
+        // active. Conditions and the streamed-edit preflight must judge that same target.
+        let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
+        match layer_params.get("layer") {
+            Some(serde_json::Value::Array(_)) if self.condition_uses_default(spec, layer_params) => None,
+            Some(serde_json::Value::Array(list)) => list.first().and_then(|v| self.layer_id(&serde_json::json!({"layer": v})).ok()),
+            Some(_) => self.layer_id(layer_params).ok(),
+            None => None,
+        }
+    }
+
+    /// A single-layer owner can treat a non-scalar selector as its active/default layer.
+    /// Native and admitted read conditions preserve that same reviewed target.
+    fn condition_uses_default(&self, spec: &CommandSpec, params: &Value) -> bool {
+        params.get("layer").is_some_and(Value::is_array)
+            && spec
+                .inputs
+                .is_some_and(|inputs| inputs(&cmd::InputSource::input_context(self), params).is_ok_and(|inputs| inputs.uses_default))
     }
 
     /// Command `spec`'s conditions, checked against the standalone table `params` name, if any
@@ -2812,6 +2850,12 @@ impl Session {
         let full_copy = edit_bytes.saturating_add(keys);
         let prepared_column_bytes = if keys > 0 && id == "edit.addField" { edit_bytes } else { 0 };
         drop(features);
+        // Reads kept for tools only save reading their files again: they go before any history,
+        // and before the edit is refused.
+        let kept = self.kept_read.bytes();
+        if kept > 0 && !self.undo_memory.fits_as_is(&self.project, &self.undo, &self.redo, full_copy, kept, self.state) {
+            self.kept_read.clear();
+        }
         match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, full_copy, calculation, self.state) {
             Ok((aside, copy)) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),

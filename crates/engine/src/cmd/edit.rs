@@ -292,7 +292,11 @@ pub(crate) fn kept_field(ds: &Dataset, name: &str, what: &'static str) -> Result
 /// A table's rows change only while editing is on, as a layer's features do
 /// ([`super::design::apply`]); its fields, as a layer's, change either way.
 fn editing_on(s: &Session) -> Result<(), String> {
-    if s.map().editing.settings.enabled { Ok(()) } else { Err("editing is turned off (Edit › Edit)".into()) }
+    if s.map().editing.settings.enabled {
+        Ok(())
+    } else {
+        Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED))
+    }
 }
 
 /// `edit.addFeature`: a feature of the given geometry and attributes (else its template's
@@ -1039,7 +1043,7 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
     // reaches `delete` without them.
     let editing = s.map().editing.settings.enabled;
     if !editing && s.map().layers.iter().any(|l| !l.selection.is_empty() && !super::design::deletes_without_editing(l)) {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED));
     }
     let mut n = 0;
     let mut removed: Vec<(u32, Vec<super::design::Change>)> = Vec::new();
@@ -2674,7 +2678,7 @@ impl Calculation {
             }
             return Ok(Calculation::Calc(c));
         }
-        match rustgis_data::query::parse(expr, ds) {
+        match rustgis_data::query::parse_with_diagnostics(expr, ds) {
             Ok(e) => Ok(Calculation::Expr(e)),
             Err(err) => match Calc::parse(expr, ds) {
                 Ok(c) if date_field(&c).is_some() => Err(err),

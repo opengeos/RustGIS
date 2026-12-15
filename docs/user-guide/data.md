@@ -1901,7 +1901,9 @@ immutable object address when the server cannot expose a validator.
 
 On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
 from the part in view while the overview loads in the background. Cancel in the status bar stops
-the overview read. The map can still draw source tiles within its cache budget.
+the overview read. The map can still draw source tiles within its cache budget. A raster turned
+meanwhile (`raster.rotation`) isn't drawn from its tiles on a flat map: the map leaves it out, says
+so, and draws it turned once the overview is ready (after Cancel, use **Reload Data**).
 
 In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
 `"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
@@ -1947,6 +1949,12 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+Percent Clip takes 0 to 49 % at each end, Standard Deviation 0.1 to 10, brightness and contrast
+−100 to 100, and gamma 0.1 to 10. A project, map, layer file or offline map holding one past its
+range, as one edited by hand can, opens with it at the nearest end of the range. A notice for each
+of these settings gives the layers, the value in the file and the one drawn (`changed.repaired`).
+Past five layers it names the first five and counts the rest.
 
 **Classify** draws one band in classes, worked out by the same methods as Graduated Colors, or
 typed by hand with **Manual** (`raster.symbology` with `"method": "manual", "breaks": [5, 10, 15]`):

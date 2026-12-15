@@ -2,6 +2,25 @@
 //! onto another grid, weighted overlay, viewsheds, lines of sight, profiles, IDW interpolation,
 //! k-means classification and change detection. Outputs are new pixel arrays on a raster's grid.
 
+/// Grid refusal shared by interpolation, density and rasterization; limits stay unchanged.
+pub(crate) fn grid_budget_error(width: usize, height: usize, allowed: usize) -> String {
+    fn grouped(value: usize) -> String {
+        let digits = value.to_string();
+        let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                text.push(',');
+            }
+            text.push(digit);
+        }
+        text
+    }
+    rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+        "The requested grid exceeds the memory budget.\nRequested grid: {} × {} cells\nAllowed cell count: {} cells\nUse a larger cell size or a smaller extent.",
+        grouped(width), grouped(height), grouped(allowed),
+    ))
+}
+
 use std::ops::Range;
 
 use rustgis_data::raster::{BandStats, ColorHint, Crs, GeoTransform, Raster, Transformer};
@@ -1428,8 +1447,7 @@ fn idw_on(
     }
     let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
     if w.saturating_mul(h) > max_pixels() / 4 {
-        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded
-            .message(format!("{w} × {h} cells is too many, more than this computer's {}; use a larger cell size", max_pixels() / 4)));
+        return Err(grid_budget_error(w, h, max_pixels() / 4));
     }
     if !(power.is_finite() && power >= 0.0) {
         return Err("the distance coefficient must be zero or more".into());

@@ -29,6 +29,11 @@ pub struct ErrorSpec {
 }
 
 error_codes! {
+    UnsupportedPackage => (
+        "error.unsupported-package",
+        "RustGIS recognises this project, map or layer package but cannot read its package format.",
+        "Unpack the archive with a compatible archive program, then add the data inside. See the diagnostic for the package type and suggested files.",
+    ),
     UnknownCommand => (
         "error.unknown-command",
         "The command identifier is not registered in this RustGIS session.",
@@ -39,10 +44,20 @@ error_codes! {
         "The requested layer is not in the current map.",
         "Check the layer name or id in the current map. Reopen the source or select a layer that still exists.",
     ),
+    WrongLayerType => (
+        "error.wrong-layer-type",
+        "The target layer is not the feature or raster layer required by the command.",
+        "Choose a layer of the type named in the message. If the command specifies a layer, change or remove that layer name or ID before trying again.",
+    ),
     NoActiveLayer => (
         "error.no-active-layer",
         "The command needs a layer, but no existing layer is selected.",
         "Select a layer in the Layers pane, or give the command a layer name or id.",
+    ),
+    InvalidExpression => (
+        "error.invalid-expression",
+        "An expression could not be read because its syntax is invalid.",
+        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
     ),
     FieldNotFound => (
         "error.field-not-found",
@@ -69,15 +84,40 @@ error_codes! {
         "The operating system refused access to a file or folder.",
         "Check the file and folder permissions, or choose a location you can read or write.",
     ),
+    ProjectPathRequired => (
+        "error.project-path-required",
+        "Choose where to save this project.",
+        "Use Save As and choose a file location. For a command, supply a save path.",
+    ),
+    EditingDisabled => (
+        "error.editing-disabled",
+        "Editing is turned off for the current map.",
+        "Turn on editing in the Edit tab, then try again.",
+    ),
+    DatabaseNotConnected => (
+        "error.database-not-connected",
+        "No database is connected for this operation.",
+        "If you meant to disconnect, no further action is needed. To use PostGIS data, use the desktop app: open Home › Add Data › Database and choose Load for editing.",
+    ),
     StorageFull => (
         "error.storage-full",
         "A write failed because the disk was full or its storage quota was used up.",
         "Free space or quota, or save to another disk. Check the result before relying on an incomplete output.",
     ),
+    UnsupportedDocumentVersion => (
+        "error.unsupported-document-version",
+        "The saved document uses a format version this RustGIS cannot read.",
+        "Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.",
+    ),
     ReadOnly => (
         "error.read-only",
         "A write targeted a read-only disk or folder.",
         "Choose a writable location, or make the intended disk or folder writable before retrying.",
+    ),
+    InvalidCrs => (
+        "error.invalid-crs",
+        "The supplied coordinate system identifier is malformed or ambiguous.",
+        "Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.",
     ),
     FileTooLarge => (
         "error.file-too-large",
@@ -86,13 +126,18 @@ error_codes! {
     ),
     MemoryBudgetExceeded => (
         "error.memory-budget-exceeded",
-        "The operation was refused because its estimated memory exceeds its planned budget.",
-        "Filter or clip the input first, or work on the data in smaller pieces.",
+        "This operation needs more memory than its safety limit allows.",
+        "Reduce the input or output size, or work on smaller areas. For a grid, try a larger cell size.",
     ),
     OutOfMemory => (
         "error.out-of-memory",
         "The operating system reported that an allocation could not be satisfied.",
         "Close other programs or work on a smaller part of the data, for example by filtering or clipping first.",
+    ),
+    SourceAccessDenied => (
+        "error.source-access-denied",
+        "A database source requires a login or refused the supplied login.",
+        "Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.",
     ),
     MissingParameter => (
         "error.missing-parameter",
@@ -151,9 +196,14 @@ impl ErrorCode {
     }
 
     /// Add caller context without burying an existing leading code inside the message.
+    /// When a producer separates its summary from details with a blank line, keep that summary
+    /// first and add the caller context to the details.
     pub fn with_context(message: &str, context: impl std::fmt::Display) -> String {
         match Self::split_message(message) {
-            Some((code, detail)) => code.message(format!("{context}: {detail}")),
+            Some((code, detail)) => match detail.split_once("\n\n") {
+                Some((summary, detail)) => code.message(format!("{summary}\n\n{context}: {detail}")),
+                None => code.message(format!("{context}: {detail}")),
+            },
             None => uncoded_with_context(message, context),
         }
     }
@@ -193,6 +243,14 @@ mod tests {
         assert_eq!(once, "[error.permission-denied] parcels.gpkg: system detail");
         assert_eq!(ErrorCode::with_context(&once, "Add Data"), "[error.permission-denied] Add Data: parcels.gpkg: system detail");
         assert_eq!(ErrorCode::with_context("plain diagnostic", "path"), "path: plain diagnostic");
+        let readable = ErrorCode::InvalidParameter.message("Cell size must be positive.\n\nOriginal input: -1");
+        let scripted = ErrorCode::with_context(&readable, "line 2: raster.resample");
+        let nested = ErrorCode::with_context(&scripted, "step 1 (Resample)");
+        assert_eq!(
+            nested,
+            "[error.invalid-parameter] Cell size must be positive.\n\nstep 1 (Resample): line 2: raster.resample: Original input: -1"
+        );
+        assert_eq!(ErrorCode::from_message(&nested), Some(ErrorCode::InvalidParameter));
         for code in ErrorCode::ALL {
             let context = code.message("parcels.geojson");
             let message = ErrorCode::with_context("plain diagnostic", &context);

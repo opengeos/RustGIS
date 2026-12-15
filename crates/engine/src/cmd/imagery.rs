@@ -2660,13 +2660,61 @@ type PartWindow = (std::ops::Range<u32>, std::ops::Range<u32>, Option<Coord>);
 /// The part of a raster's ground under a longitude/latitude box ([`extent_window`]), as fractions
 /// of its width and height, a pixel of its file wider each way so a file read at a finer level
 /// than `r` still holds every pixel the box touches: the part a clip of it reads.
-fn extent_part(r: &Raster, e: &Extent) -> Option<rustgis_data::raster::Part> {
+pub(super) fn extent_part(r: &Raster, e: &Extent) -> Option<rustgis_data::raster::Part> {
     let px = edge_pixels(r, e)?;
     let (w, h) = (f64::from(r.width.max(1)), f64::from(r.height.max(1)));
     let (fw, fh) = r.overview.map_or((w, h), |(fw, fh)| (f64::from(fw.max(1)), f64::from(fh.max(1))));
     let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (y0, y1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
     rustgis_data::raster::Part::new(x0 / w - 1.0 / fw, y0 / h - 1.0 / fh, x1 / w + 1.0 / fw, y1 / h + 1.0 / fh)
+}
+
+/// [`extent_part`] for points read between cell centres (bilinear: a line's ground, #4597): wider
+/// each way by pixels of `r`, not of its file, two or a 64th of the part's longer side, so that a
+/// part read at `r`'s level or a finer one, at the next coarser one, or at any coarser one where it
+/// is still 64 cells long, holds both cells either side of every point under the box. The box is
+/// taken where `r` has it, whole turns round ([`turns_onto`]): `None` where no part of it has it all.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn extent_part_around(r: &Raster, e: &Extent) -> Option<rustgis_data::raster::Part> {
+    let turns = turns_onto(r, e)?;
+    let px = edge_pixels(r, e)?;
+    let (w, h) = (f64::from(r.width.max(1)), f64::from(r.height.max(1)));
+    let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let (y0, y1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+    let (x0, x1) = (x0 + turns, x1 + turns);
+    let pad = ((x1 - x0).max(y1 - y0) / 64.0).max(2.0);
+    rustgis_data::raster::Part::new((x0 - pad) / w, (y0 - pad) / h, (x1 + pad) / w, (y1 + pad) / h)
+}
+
+/// The whole turns of 360°, in columns of the geographic raster `r`, that bring the box `e` onto
+/// its own columns, as [`Raster::wrap_col`] brings a point: -100° to the 260° column of a grid from
+/// 0 to 360°. 0 for a box already there or nowhere on `r`, and in any other system. `None` where
+/// the raster held reads on round its columns and a part of its file can't: the box lies across
+/// the grid's own edge, on both its sides a turn round, or, on a grid spanning a whole turn, on it
+/// or less than half a cell of `r` from it, between its last column's centre and its first's
+/// ([`Raster::bilinear`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn turns_onto(r: &Raster, e: &Extent) -> Option<f64> {
+    if !r.transformer().is_geographic() {
+        return Some(0.0);
+    }
+    let Some(px) = edge_pixels(r, e) else { return Some(0.0) };
+    let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let (w, turn) = (f64::from(r.width), 360.0 / r.cell_size().0);
+    let round = r.full_turn_width().is_some();
+    let (first, last) = if round { (0.5, w - 0.5) } else { (0.0, w) };
+    let turns = [0.0, -turn, turn, -2.0 * turn, 2.0 * turn];
+    if let Some(t) = turns.iter().find(|t| x0 + **t >= first && x1 + **t <= last) {
+        return Some(*t);
+    }
+    // Partly off the grid: on one side of it the rest has no ground, held or read. On one going all
+    // the way round, a box on its very edge is on it too.
+    let mut on = turns.into_iter().filter(|t| if round { x0 + t <= w && x1 + t >= 0.0 } else { x0 + t < w && x1 + t > 0.0 });
+    match (on.next(), on.next()) {
+        (None, _) => Some(0.0),
+        (Some(t), None) if !round => Some(t),
+        _ => None,
+    }
 }
 
 /// Most inputs a mosaic takes.
@@ -2769,10 +2817,17 @@ impl Tiles {
         let max = self.max;
         let samples = w.saturating_mul(h).saturating_mul(r.band_count().max(1) as i64);
         if samples > max || w > i64::from(u32::MAX) || h > i64::from(u32::MAX) {
-            return Err(format!(
+            let detail = format!(
                 "the mosaic would be {w} × {h} cells × {} bands, more than the {max} values that fit in memory: clip the tiles or mosaic fewer at a time",
                 r.band_count()
-            ));
+            );
+            return Err(if samples > max {
+                rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+                    "The mosaic exceeds this operation's memory limit. Clip the tiles or mosaic fewer at a time.\n\n{detail}"
+                ))
+            } else {
+                detail
+            });
         }
         self.places.push((pc, pr));
         self.rs.push(r);
@@ -4067,6 +4122,35 @@ fn pixel_window_tells_a_miss_from_a_place_it_cant_take() {
     let r = Raster::new("zone", 180, 180, vec![vec![1.0; 32_400]], transform, crs, None, ColorHint::Gray, "Float32").unwrap();
     let e = pixel_window(&r, &Extent::new(-170.0, -10.0, 10.0, 10.0)).unwrap_err();
     assert!(e.contains("coordinate system can't place the polygon's edge"), "{e}");
+}
+
+#[test]
+fn mosaic_sample_budget_is_coded_and_accepts_its_boundary() {
+    use rustgis_data::error::ErrorCode;
+    let image = Arc::new(
+        Raster::new(
+            "tile",
+            2,
+            1,
+            vec![vec![1.0, 2.0]],
+            GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap(),
+    );
+    for limit in [1, 2] {
+        let mut tiles = Tiles { max: limit, rs: Vec::new(), places: Vec::new(), from: (0, 0), to: (0, 0) };
+        let result = tiles.take(image.clone());
+        if limit == 1 {
+            assert_eq!(ErrorCode::from_message(&result.unwrap_err()), Some(ErrorCode::MemoryBudgetExceeded));
+        } else {
+            result.unwrap();
+            assert_eq!(tiles.rs.len(), 1);
+        }
+    }
 }
 
 /// A resample's blocks are whole multiples of its factor, and of the file's tiles where a common

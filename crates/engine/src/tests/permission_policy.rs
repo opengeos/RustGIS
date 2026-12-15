@@ -3026,6 +3026,11 @@ fn permission_policy_full_access_save_over_another_file_asks() {
     let unsaved = Call::command("project.save", json!({}));
     for scope in [&standalone, &standalone_ask] {
         let error = s.run_scoped(scope.clone(), &unsaved).unwrap_err();
+        assert_eq!(
+            rustgis_data::error::ErrorCode::from_message(&error),
+            Some(rustgis_data::error::ErrorCode::ProjectPathRequired),
+            "{error}"
+        );
         assert!(
             error.contains("was not run: this project hasn't been saved yet; use Save As (project.saveAs with a path).")
                 && !error.contains("already exists")
@@ -3665,4 +3670,22 @@ fn an_approved_element_name_is_bound_to_its_element() {
         assert!(s.run_permitted(scope, approved.allow(), &call).is_err(), "{command}");
         assert_eq!(serde_json::to_value(&s.project.layouts).unwrap(), before, "{command}");
     }
+}
+
+#[test]
+fn scoped_shape_preview_conditions_keep_the_owner_default_for_arrays() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = super::with_raster();
+    s.map_mut().editing.settings.enabled = true;
+    s.map_mut()
+        .add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("preview points", rustgis_data::GeometryType::Point, vec![])));
+    let params = json!({"layer": ["preview points"], "row": 0, "kind": "circle"});
+    let direct = s.run("edit.previewShapeConversion", &params).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&direct), Some(ErrorCode::WrongLayerType), "{direct}");
+    let full = Scope::agent(AgentAccess::Full, false, "preview-array-default", None, Arc::new(Live(AtomicBool::new(true))));
+    let error = s
+        .start_scoped_archive_read(full, &Call::command("edit.previewShapeConversion", params), None)
+        .err()
+        .expect("the owner-default raster must be refused before preparing the read");
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
 }

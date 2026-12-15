@@ -37,6 +37,7 @@ pub mod imagery;
 pub(crate) mod in_blocks;
 mod info_chart;
 pub mod items;
+pub(crate) mod kept_read;
 pub mod labels;
 pub mod layer;
 pub mod layer_copy;
@@ -70,6 +71,7 @@ pub mod sql;
 pub mod stac;
 pub mod stac_area;
 pub mod stac_bands;
+pub mod stac_download;
 pub mod surface;
 pub mod symbology_copy;
 pub mod table_stats;
@@ -149,6 +151,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(stac::commands());
     v.extend(stac_area::commands());
     v.extend(stac_bands::commands());
+    v.extend(stac_download::commands());
     v.extend(portals::commands());
     v.extend(catalogs::commands());
     v.extend(webdata::commands());
@@ -186,7 +189,7 @@ pub(crate) fn required_parameter(p: &Value, key: &str, detail: &str) -> String {
 /// Parse a user-supplied CRS and report an explicit WKT compatibility choice, or a shift its WKT
 /// gives that isn't applied.
 pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::raster::Crs, String> {
-    let crs = rustgis_data::raster::Crs::parse(text)?;
+    let crs = rustgis_data::raster::Crs::parse_coded(text)?;
     if let Some(note) = rustgis_data::raster::wkt::typed_crs_note(text, crs) {
         s.say_warning(note.prefixed("crs"));
     }
@@ -552,6 +555,8 @@ pub(crate) fn take_unread_bools() -> Option<String> {
 /// Shared absence reported by layer conditions before command execution.
 pub(crate) const NO_ACTIVE_LAYER: &str = "select a layer in the Layers pane first";
 pub(crate) const NO_ACTIVE_RASTER: &str = "select a raster layer in the Layers pane first";
+pub(crate) const FEATURE_LAYER_REQUIRED: &str = "this works on feature layers, not rasters";
+pub(crate) const RASTER_LAYER_REQUIRED: &str = "this works on raster layers";
 pub(crate) const NO_ACTIVE_POLYGONS: &str = "select a layer containing polygons in the Layers pane first";
 
 pub(crate) fn need_layer(s: &Session) -> Option<&'static str> {
@@ -571,7 +576,7 @@ pub(crate) fn need_layer_or_table(s: &Session) -> Option<&'static str> {
 pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if !l.is_raster() => None,
-        Some(_) => Some("this works on feature layers, not rasters"),
+        Some(_) => Some(FEATURE_LAYER_REQUIRED),
         None => Some(NO_ACTIVE_LAYER),
     }
 }

@@ -354,8 +354,7 @@ fn kriging_on(
     }
     let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
     if w.saturating_mul(h) > max_pixels() / 4 {
-        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded
-            .message(format!("{w} × {h} cells is too many, more than this computer's {}; use a larger cell size", max_pixels() / 4)));
+        return Err(crate::rasterops::grid_budget_error(w, h, max_pixels() / 4));
     }
     let geographic = crs.is_geographic();
     let k = if neighbours == 0 { 12.min(points.len()) } else { neighbours.clamp(2, points.len().min(32)) };

@@ -7,6 +7,7 @@ mod contour;
 mod dissolve_lines;
 mod flowpath;
 mod geometry;
+mod lidar;
 mod network_analysis;
 mod repair_geometry;
 mod tabulate_area;
@@ -954,6 +955,47 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: export_features,
+    },
+    ToolSpec {
+        id: "lidarGrid",
+        name: "LiDAR Terrain and Surface",
+        toolbox: "Analysis › LiDAR",
+        summary: "Builds aligned terrain and surface rasters from classified points in a projected coordinate system.",
+        params: &[
+            P {
+                name: "input",
+                label: "Classified Points",
+                kind: K::PointLayer,
+                required: true,
+                default: "",
+                help: "Complete point layer with numeric z and classification fields. Class 2 is ground. The surface excludes noise classes 7 and 18.",
+            },
+            P {
+                name: "grid",
+                label: "Reference Raster",
+                kind: K::RasterLayer,
+                required: false,
+                default: "",
+                help: "Match a full-resolution north-up grid and mask cells missing in band 1. Leave empty to use Cell Size.",
+            },
+            P {
+                name: "cellSize",
+                label: "Cell Size",
+                kind: K::Number,
+                required: false,
+                default: "",
+                help: "Positive spacing in projected units when there is no reference raster.",
+            },
+            P {
+                name: "radius",
+                label: "Ground Search Radius",
+                kind: K::Number,
+                required: true,
+                default: "",
+                help: "Maximum distance from a cell centre in projected units for inverse distance weighting.",
+            },
+        ],
+        run: lidar::grid,
     },
     ToolSpec {
         id: "idwInterpolation",
@@ -7270,6 +7312,9 @@ pub fn in_its_units(p: &Json, crs: Crs, note: Option<Note>, extent: &Extent, pts
 /// `e` with `note` after it, when there is one: what was left out can be why a run failed.
 fn with_note(e: String, note: Option<&str>) -> String {
     match note {
+        Some(n) if rustgis_data::error::ErrorCode::from_message(&e) == Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded) => {
+            format!("{e}\n\n{n}")
+        }
         Some(n) => format!("{e} ({n})"),
         None => e,
     }
@@ -11815,6 +11860,22 @@ fn feature_envelope_to_polygon(inp: &dyn Inputs, p: &Json) -> Result<ToolResult,
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_budget_notes_keep_paragraph_context() {
+        let error = crate::rasterops::grid_budget_error(1_000_000, 1_000_000, 83_886_080);
+        assert_eq!(
+            error,
+            "[error.memory-budget-exceeded] The requested grid exceeds the memory budget.\nRequested grid: 1,000,000 × 1,000,000 cells\nAllowed cell count: 83,886,080 cells\nUse a larger cell size or a smaller extent."
+        );
+        let error = super::with_note(error, Some("CRS note (in its units)"));
+        let error = super::with_note(error, Some("points left out"));
+        assert!(error.ends_with("\n\nCRS note (in its units)\n\npoints left out"));
+        assert_eq!(super::with_note("other failure".into(), Some("note")), "other failure (note)");
+        assert_eq!(
+            crate::rasterops::grid_budget_error(0, 12, 999).split_once("Requested grid: ").map(|(_, s)| s),
+            Some("0 × 12 cells\nAllowed cell count: 999 cells\nUse a larger cell size or a smaller extent.")
+        );
+    }
 
     #[test]
     fn incremental_extent_index_yields_and_matches_complete_and_linear_queries() {
