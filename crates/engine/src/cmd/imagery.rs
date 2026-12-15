@@ -60,7 +60,7 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": polygon layer name|id (its selected or all features; a later one over an earlier), "field"?: numeric field (its values) or text field (codes 1 to n in sorted order of its values, listed in a table named after the result with classes), "value"?: number every polygon gives when there is no field (default 1), "nodata"?: number of the cells under no polygon (default 0), "crs"?: EPSG code or "EPSG:n" of the output (default the projected system the layer holds its coordinates in, else the one it was read in; degrees for a layer in degrees with neither), "cellSize"?: number or [x, y] in the output's units (required without grid), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view"; default the polygons' bounds, "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "name"?: new layer (default "<layer> raster"), "path"?: GeoTIFF to write it to, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         // A fit is a measurement of the points, not a project change: no undo step.
-        C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+        C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into)).params(
             r#"{"points": [[column, row, x, y, on?], …] (on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit every transform and recommend one; transform and leaveOneOut are then ignored), "leaveOneOut"?: bool (default true)}"#,
         ),
         C::new("raster.change", "Change Detection", "Imagery › Image Analysis", change).inputs(change_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -1370,7 +1370,11 @@ fn gcps(p: &Value) -> Result<Vec<Gcp>, String> {
             let on = match e.get(4) {
                 None => true,
                 Some(Value::Bool(b)) => *b,
-                Some(v) => v.as_f64().ok_or(SHAPE)? != 0.0,
+                // A switch is true/false or 1/0: another number isn't read as "on".
+                Some(v) => match v.as_f64() {
+                    Some(x) if x == 0.0 || x == 1.0 => x == 1.0,
+                    _ => return Err(SHAPE.into()),
+                },
             };
             Ok(Gcp { col: num(0)?, row: num(1)?, x: num(2)?, y: num(3)?, on })
         })
@@ -1396,31 +1400,81 @@ fn errors(r: &georef::Report) -> Value {
 
 /// Fits a transform to control points and reports how well it holds: each point's residual in
 /// pixels and map units, the RMSE and QGIS's mean error, and each point's error when left out.
-/// A view that stays where it is asked: its work is bounded by the 1000 points a fit takes (the
-/// spline's leave-one-out only up to 250), under a second in a debug build.
-fn gcp_fit(_: &mut Session, p: &Value) -> CmdResult {
+/// The work grows with the points (a spline fit is cubic, Compare All makes seven fits), so the
+/// desktop app makes it ahead on a thread with Cancel ([`gcp_fit_ahead`]) and what is done here is
+/// taking its answer; where nothing was made ahead (the browser, a script) it is made here, bounded
+/// by the 1000 points a fit takes (the spline's leave-one-out only up to 250).
+fn gcp_fit(s: &mut Session, p: &Value) -> CmdResult {
+    let (pts, kind) = fit_request(p)?;
+    match super::reads::take::<CmdResult>(s, &fit_key(p)) {
+        Some(done) => done,
+        None => fit_answer(&pts, kind, p),
+    }
+}
+
+/// The key a fit made ahead is kept under, for the command to take it as it lands.
+fn fit_key(p: &Value) -> String {
+    format!("raster.gcpFit {p}")
+}
+
+/// The points and the transform `p` asks for (none to compare them all), checked: a request that is
+/// wrong is refused here, as it starts and as the command runs.
+fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Option<Kind>), String> {
     let pts = gcps(p)?;
     if b(p, "compare").unwrap_or(false) {
-        let (reports, best) = georef::compare(&pts);
-        if reports.iter().all(|(_, r)| r.is_err()) {
-            return Err("the points can't fix any transform: give at least two, not on top of each other".into());
-        }
-        let transforms: Vec<Value> = reports
-            .iter()
-            .map(|(k, r)| match r {
-                Ok(r) => errors(r),
-                Err(e) => json!({"transform": k.id(), "error": e}),
-            })
-            .collect();
-        return Ok(json!({"recommended": best.map(Kind::id), "transforms": transforms}));
+        return Ok((pts, None));
     }
     let kind = match ps(p, "transform") {
         Some(t) => Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))?,
         None if pts.iter().filter(|g| g.on).count() < 3 => Kind::Similarity,
         None => Kind::Affine,
     };
-    let r = georef::assess(kind, &pts, b(p, "leaveOneOut").unwrap_or(true))?;
-    let mut out = errors(&r);
+    Ok((pts, Some(kind)))
+}
+
+/// `raster.gcpFit` made ahead on a thread of its own, with Cancel, for the command to take as it
+/// lands. A request whose parameters are wrong is refused as it starts; a fit that fails is the
+/// command's error, as it lands. Not in the browser, which has no thread.
+pub(super) fn gcp_fit_ahead(_: &mut Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (pts, kind) = fit_request(p)?;
+        let asked = p.clone();
+        Ok(Some(super::reads::ahead("Control Point Fit", fit_key(p), move || fit_answer(&pts, kind, &asked))))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = p;
+        Ok(None)
+    }
+}
+
+/// The fit of `pts` under `kind`, or of every transform when `kind` is none.
+fn fit_answer(pts: &[Gcp], kind: Option<Kind>, p: &Value) -> CmdResult {
+    let Some(kind) = kind else {
+        return compare_answer(pts);
+    };
+    let r = georef::assess(kind, pts, b(p, "leaveOneOut").unwrap_or(true))?;
+    fit_report(&r)
+}
+
+fn compare_answer(pts: &[Gcp]) -> CmdResult {
+    let (reports, best) = georef::compare(pts);
+    if reports.iter().all(|(_, r)| r.is_err()) {
+        return Err("the points can't fix any transform: give at least two, not on top of each other".into());
+    }
+    let transforms: Vec<Value> = reports
+        .iter()
+        .map(|(k, r)| match r {
+            Ok(r) => errors(r),
+            Err(e) => json!({"transform": k.id(), "error": e}),
+        })
+        .collect();
+    Ok(json!({"recommended": best.map(Kind::id), "transforms": transforms}))
+}
+
+fn fit_report(r: &georef::Report) -> CmdResult {
+    let mut out = errors(r);
     out["residuals"] = r
         .residuals
         .iter()

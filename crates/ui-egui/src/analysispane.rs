@@ -508,6 +508,21 @@ fn model_ran(app: &mut RustGisApp, landed: crate::Landed) {
     ran_in(app, "models", landed);
 }
 
+/// Check Fit and Compare All: the fit grows with the points, so on the desktop it is made on a thread of
+/// its own, with Cancel, and shown as it lands ([`georeference_ran`]); the browser makes it here.
+fn fit_points(app: &mut RustGisApp, p: Value) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        (app.workflow.result, app.workflow.error) = (None, None);
+        // A request refused before it starts never lands: its error is shown here.
+        if let Err(e) = crate::readjob::run_then(app, "raster.gcpFit", p, Some(georeference_ran)) {
+            app.workflow.error = Some(e);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    run(app, "raster.gcpFit", p);
+}
+
 /// A warp from the Georeference pane landed, or never ran ([`readjob::run_then`]): shown in its
 /// section while that is open.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1480,10 +1495,13 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     Ok(pts) => {
                         // Automatic picks by the points in use, as `raster.gcpFit` does.
                         let transform = georef_transform(choice, app.workflow.georef.iter().filter(|r| r.0).count());
-                        if compare {
-                            run(app, "raster.gcpFit", json!({"points": pts, "compare": true}));
-                        } else if check {
-                            run(app, "raster.gcpFit", json!({"points": pts, "transform": transform}));
+                        if compare || check {
+                            let p = if compare {
+                                json!({"points": pts, "compare": true})
+                            } else {
+                                json!({"points": pts, "transform": transform})
+                            };
+                            fit_points(app, p);
                         } else if let Some(t) = transform {
                             // A new layer, the source kept: the points are in the source's pixels, so each
                             // Apply must start from it, not from an earlier warp.
