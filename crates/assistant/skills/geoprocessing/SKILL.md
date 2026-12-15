@@ -40,6 +40,9 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
    `selectByAttributes` and the default `new` mode of `selectByLocation` replace the input layer's
    selection and clear selections on other layers. For `selectByLocation` with `add`, `remove` or
    `subset`, keep the input selection so the tool can combine it with the matches.
+   If the `select` layer has a selection, `selectByLocation` matches against only those features.
+   When `select` and `input` refer to different layers and the user wants all selecting features,
+   clear only the `select` layer's selection with `select.rows` as above.
 4. **Units:** `buffer` distances take `units`. Check `describe_tool` for the default and say which
    you used.
 5. **Check:** read the output with `list_layers` (feature count) or `read_features` before going on,
