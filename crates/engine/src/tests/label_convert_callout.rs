@@ -113,6 +113,25 @@ fn the_lines_of_labels_moved_apart_are_said_to_be_dropped() {
     assert!(said.len() == 1 && said[0].text.starts_with(&expected), "{expected}: {:?}", said.iter().map(|n| &n.text).collect::<Vec<_>>());
 }
 
+/// The same class with callouts on keeps its lines, so nothing is said to be dropped.
+#[test]
+fn a_class_that_repels_with_callouts_on_converts_without_a_dropped_line() {
+    let mut s = crowded();
+    s.run("labels.placement", &json!({"layer": "Cities", "repel": {"maxOverlaps": null}})).unwrap();
+    let before = lines(&s, "Cities");
+    assert!(!before.is_empty(), "the map draws lines for some city labels");
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let ds = &s.map().layer_by_name("Cities Annotation").unwrap().dataset;
+    let from = ds.field_index("FROM_X").unwrap();
+    let held = (0..ds.features.len()).filter(|row| !ds.value(*row, from).is_null()).count();
+    assert_eq!(held, before.len(), "a point is kept for each line the map draws");
+    let said = s.notices_since(mark);
+    let lost: Vec<_> =
+        said.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).map(|n| &n.text).collect();
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
 #[test]
 fn a_label_moved_by_hand_keeps_its_line_too() {
     let mut s = crowded();

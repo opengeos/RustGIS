@@ -460,7 +460,7 @@ the fields do.
 
 **What to do:** Convert the layer again in a coordinate system that can give longitude and
 latitude, or draw the line yourself; for a saved setting, convert the layer's labels again; for
-labels moved apart (repel), undo, turn the class's callouts on and convert again.
+labels moved apart (repel), undo the conversion, turn the class's callouts on and convert again.
 
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
