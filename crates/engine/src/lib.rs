@@ -2638,8 +2638,8 @@ impl Session {
         self.conditions(&spec, params).0
     }
 
-    /// Preserve named-layer failures and classify known selection conditions only when their
-    /// resolved target is absent. In particular, the raster prompt also refuses vector layers.
+    /// Preserve named-layer failures before classifying source-owned condition refusals.
+    /// Selection prompts indicate absence only when their resolved target is absent.
     pub(crate) fn condition_error(&self, spec: &CommandSpec, params: &Value, why: &str) -> String {
         let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
         let table = cmd::table_given_as_layer(self, layer_params).is_some();
@@ -2674,6 +2674,10 @@ impl Session {
         let detail = format!("{}: {why}", spec.label);
         if !table && target.is_none() && matches!(why, cmd::NO_ACTIVE_LAYER | cmd::NO_ACTIVE_RASTER | cmd::NO_ACTIVE_POLYGONS) {
             rustgis_data::error::ErrorCode::NoActiveLayer.message(detail)
+        } else if why == cmd::design::EDITING_DISABLED {
+            rustgis_data::error::ErrorCode::EditingDisabled.message(detail)
+        } else if why == cmd::pg::NOT_CONNECTED {
+            rustgis_data::error::ErrorCode::DatabaseNotConnected.message(detail)
         } else {
             detail
         }
