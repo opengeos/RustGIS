@@ -926,6 +926,15 @@ pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, Strin
 /// The most label classes [`label_field_notice`] names.
 const CLASSES_SAID: usize = 4;
 
+/// Class names for a notice's argument: the first few, each clipped, and how many more.
+pub(crate) fn class_names_said(names: &[String]) -> String {
+    let mut said: Vec<String> = names.iter().take(CLASSES_SAID).map(|n| crate::clip(n, 100)).collect();
+    if names.len() > CLASSES_SAID {
+        said.push(format!("and {} more", names.len() - CLASSES_SAID));
+    }
+    said.join(", ")
+}
+
 impl LabelsPut {
     /// Put back on the layer they were copied from: the moves left out name its own features,
     /// which keep theirs, so there is nothing to say of them.

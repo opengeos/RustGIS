@@ -1762,7 +1762,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let lines_note = (!lines_gone.is_empty()).then(|| {
         NoticeText::format(
             "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",
-            [("layer", l.name.clone().into()), ("classes", lines_gone.join(", ").into()), ("field", removed.clone().into())],
+            [("layer", l.name.clone().into()), ("classes", super::items::class_names_said(&lines_gone).into()), ("field", removed.clone().into())],
         )
     });
     let moved_note = (!moved.is_empty()).then(|| {

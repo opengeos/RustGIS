@@ -421,3 +421,25 @@ fn a_class_with_callouts_off_gets_no_line_setting_in_the_annotation() {
         ann.classes.iter().map(|c| (&c.name, c.callout, &c.callout_from)).collect::<Vec<_>>()
     );
 }
+
+/// Deleting a line field says the classes it hurt in a bounded list, however many there are and
+/// however long their names (#4558).
+#[test]
+fn deleting_a_line_field_names_a_bounded_list_of_classes() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    let default = s.map().layer_by_name("Cities Annotation").unwrap().labels.default.clone();
+    for i in 0..30 {
+        let mut c = default.clone();
+        c.name = format!("{i:02}{}", "x".repeat(300));
+        s.map_mut().layer_mut(id).unwrap().labels.classes.push(c);
+    }
+    let mark = s.notice_mark();
+    s.run("edit.deleteField", &json!({"layer": "Cities Annotation", "field": "FROM_X"})).unwrap();
+    let said: Vec<_> =
+        s.notices_since(mark).into_iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).collect();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].text.contains("and ") && said[0].text.contains(" more"), "{}", said[0].text);
+    assert!(said[0].text.chars().count() < 700, "{}", said[0].text.chars().count());
+}
