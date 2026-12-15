@@ -4406,9 +4406,10 @@ fn finish_tool_run(
     spec: &'static rustgis_engine::analysis::ToolSpec,
     ctx: egui::Context,
     opened: u64,
+    owner: crate::dialogs::MapOwner,
 ) -> Result<Value, String> {
     let generation = app.gp.generation;
-    if app.session.opened != opened || app.gp.tool != Some(spec.id) {
+    if app.session.opened != opened || app.gp.tool != Some(spec.id) || !owner.holds(&app.session) {
         if app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
             app.gp.picking_save = None;
         }
@@ -4434,12 +4435,12 @@ fn finish_tool_run(
                     app.gp.picking_save = None;
                 }
                 let Some(path) = picked else { return Ok(Value::Null) };
-                if app.session.opened != opened || app.gp.tool != Some(spec.id) {
-                    crate::stale_pick(app, crate::tl!("the tool or project"));
+                if app.session.opened != opened || app.gp.tool != Some(spec.id) || !owner.holds(&app.session) {
+                    crate::stale_pick(app, crate::tl!("the project, map or tool"));
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);
-                finish_tool_run(app, spec, next, opened)
+                finish_tool_run(app, spec, next, opened, owner)
             });
             if result.is_err() && app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
                 app.gp.picking_save = None;
@@ -4898,10 +4899,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
                 let tool = spec.id;
                 let generation = app.gp.generation;
+                let owner = crate::dialogs::MapOwner::of(&app.session);
                 let _ = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
                     if let Some(path) = picked {
-                        if app.gp.tool != Some(tool) || app.gp.generation != generation {
-                            crate::stale_pick(app, crate::tl!("the tool form"));
+                        if app.gp.tool != Some(tool) || app.gp.generation != generation || !owner.holds(&app.session) {
+                            crate::stale_pick(app, crate::tl!("the project, map or tool form"));
                             return Ok(Value::Null);
                         }
                         app.gp.values.insert(param, path);
@@ -4924,7 +4926,10 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = finish_tool_run(app, spec, ui.ctx().clone(), app.session.opened);
+            {
+                let owner = crate::dialogs::MapOwner::of(&app.session);
+                let _ = finish_tool_run(app, spec, ui.ctx().clone(), app.session.opened, owner);
+            }
             #[cfg(target_arch = "wasm32")]
             launch_tool_form(app, spec, ui.ctx());
         }
@@ -5038,11 +5043,12 @@ fn pick_tool_folder_or_save(
     label: &str,
 ) {
     let generation = app.gp.generation;
+    let owner = crate::dialogs::MapOwner::of(&app.session);
     if d.kind == "folder" {
         let _ = app.ask_folder(None, move |app, picked| {
             if let Some(path) = picked {
-                if app.gp.tool != Some(tool) || app.gp.generation != generation {
-                    crate::stale_pick(app, crate::tl!("the tool form"));
+                if app.gp.tool != Some(tool) || app.gp.generation != generation || !owner.holds(&app.session) {
+                    crate::stale_pick(app, crate::tl!("the project, map or tool form"));
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);
@@ -5054,8 +5060,8 @@ fn pick_tool_folder_or_save(
         let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
         let _ = app.ask_save(&name, &exts, label, move |app, picked| {
             if let Some(path) = picked {
-                if app.gp.tool != Some(tool) || app.gp.generation != generation {
-                    crate::stale_pick(app, crate::tl!("the tool form"));
+                if app.gp.tool != Some(tool) || app.gp.generation != generation || !owner.holds(&app.session) {
+                    crate::stale_pick(app, crate::tl!("the project, map or tool form"));
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);

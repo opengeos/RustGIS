@@ -6893,6 +6893,14 @@ impl RustGisApp {
                 let name = format!("{}.rgis", self.session.project.name);
                 let opened = self.session.opened;
                 let owns_after_save = std::mem::take(&mut self.save_prompt.save_as_for_prompt);
+                if self.save_prompt.save_as_picker {
+                    if owns_after_save {
+                        self.save_prompt.after_save = None;
+                        self.save_prompt.after_save_picker = false;
+                        self.save_prompt.save_as_for_prompt = false;
+                    }
+                    return Err(tl!("A Save As picker is already open.").to_string());
+                }
                 self.save_prompt.save_as_picker = true;
                 let result = self.ask_save(&name, &["rgis"], tl!("RustGIS project"), move |app, picked| {
                     app.save_prompt.save_as_picker = false;

@@ -310,7 +310,9 @@ pub(crate) fn save_as_ended(app: &mut RustGisApp) {
         return;
     }
     app.save_prompt.close_after_save_as = false;
-    if app.session.dirty() {
+    if saving(app) {
+        app.save_prompt.after_save = Some(Discard::Quit);
+    } else if app.session.dirty() {
         ask(app, Discard::Quit);
     } else {
         proceed(app, Discard::Quit);

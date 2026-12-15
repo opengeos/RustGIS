@@ -1278,7 +1278,9 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
         ui.label(egui::RichText::new(tl!("Pick the GeoPackage next. Its other tables are kept.")).small().weak());
     }
     let mut started = false;
+    let mut submitted = false;
     let clicked = buttons_enabled(app, ui, if web { "Download" } else { "Export…" }, !app.dialogs.export_picking, |app| {
+        submitted = true;
         app.dialogs.error = None;
         let mut p = json!({"format": app.dialogs.mode});
         let (command, key, target) = if table {
@@ -1298,7 +1300,7 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
         started = web || !result.is_null();
         Ok(())
     });
-    clicked && started
+    clicked && (started || !submitted)
 }
 
 /// Add Delimited Text's separators: (code, name).

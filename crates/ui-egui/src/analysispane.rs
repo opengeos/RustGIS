@@ -352,22 +352,32 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
         let layer_target = app.session.map().layer_by_name(&layer).map(|l| (l.id, l.instance_id()));
         let layer = app.workflow.layer.clone();
         let format = app.workflow.format.clone();
+        let section = app.workflow.section;
         app.ask_save(&name, &[ext.as_str()], tl!("Converted data"), move |app, picked| {
             let Some(path) = picked else { return Ok(Value::Null) };
-            let layer_alive = layer_target.is_some_and(|(id, instance)| {
-                owner.holds(&app.session) && app.session.map().layer(id).is_some_and(|l| l.instance_id() == instance)
+            let alive = layer_target.filter(|(id, instance)| {
+                owner.holds(&app.session) && app.session.map().layer(*id).is_some_and(|l| l.instance_id() == *instance)
             });
-            if !layer_alive || app.workflow.layer != layer || app.workflow.format != format {
+            let Some((layer_id, _)) = alive else {
+                crate::stale_pick(app, crate::tl!("the project, map, layer or format"));
+                return Ok(Value::Null);
+            };
+            if app.workflow.layer != layer || app.workflow.format != format {
                 crate::stale_pick(app, crate::tl!("the project, map, layer or format"));
                 return Ok(Value::Null);
             }
+            params["layer"] = json!(layer_id);
             params["path"] = json!(path);
             #[cfg(not(target_arch = "wasm32"))]
             let result = crate::exportjob::start(app, "data.convert", params).map(|_| ());
             #[cfg(target_arch = "wasm32")]
             let result = app.session.run("data.convert", &params).map(|_| ());
             if let Err(e) = result {
-                app.workflow.error = Some(e);
+                if app.workflow.section == section {
+                    app.workflow.error = Some(e);
+                } else {
+                    app.session.notify(e, true);
+                }
             }
             Ok(Value::Null)
         })
@@ -1676,11 +1686,17 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         match app.session.run("imagery.mesh", &params) {
                             Ok(v) => {
                                 let bytes = v["text"].as_str().unwrap_or("").as_bytes().to_vec();
+                                let section = app.workflow.section;
                                 let _ = app.ask_save(&name, &["obj"], tl!("3D mesh"), move |app, picked| {
                                     let Some(path) = picked else { return Ok(Value::Null) };
-                                    app.workflow.error = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes)
+                                    let error = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes)
                                         .err()
                                         .map(|e| e.to_string());
+                                    if app.workflow.section == section {
+                                        app.workflow.error = error;
+                                    } else if let Some(error) = error {
+                                        app.session.notify(error, true);
+                                    }
                                     Ok(Value::Null)
                                 });
                             }

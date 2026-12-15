@@ -11,7 +11,7 @@
 pub use desktop::FileDialog;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use desktop::open_async;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub(crate) use desktop::{Prompt, folder_purpose, open_file_purpose, purpose_id, save_purpose};
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -83,6 +83,7 @@ mod desktop {
         pub(crate) label: Option<String>,
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn encode_prompt(prompt: &Prompt) -> String {
         let bytes = serde_json::to_vec(prompt).unwrap_or_default();
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -95,24 +96,29 @@ mod desktop {
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn purpose(prefix: &str, id: u64, prompt: &Prompt) -> String {
         format!("{prefix}:{id}:{}", encode_prompt(prompt))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_purpose(id: u64, prompt: &Prompt) -> String {
         purpose("save", id, prompt)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn folder_purpose(id: u64, prompt: &Prompt) -> String {
         purpose("folder", id, prompt)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_file_purpose(id: u64, prompt: &Prompt) -> String {
         purpose("openfile", id, prompt)
     }
 
     /// The continuation id of a save, folder or plain-open purpose; `None` for the open pickers
     /// that route by purpose name.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn purpose_id(purpose: &str) -> Option<u64> {
         let (word, rest) = purpose.split_once(':')?;
         if !matches!(word, "save" | "folder" | "openfile") {
