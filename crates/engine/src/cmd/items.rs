@@ -1348,9 +1348,7 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
             ))
         })?;
         // As when run directly, a step naming a layer is checked against that layer.
-        if st.params.get("layer").is_some()
-            && let Ok(id) = s.layer_id(&st.params)
-        {
+        if let Some(id) = s.named_condition_layer(&spec, &st.params) {
             s.active_layer = Some(id);
         }
         // And a step naming a standalone table, against that table.

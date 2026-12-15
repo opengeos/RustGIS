@@ -46964,6 +46964,43 @@ fn ordinary_error_codes_reach_command_results() {
 }
 
 #[test]
+fn task_and_script_conditions_use_the_first_named_layer() {
+    use rustgis_data::error::ErrorCode;
+    for scripted in [false, true] {
+        let mut session = with_raster();
+        let raster = session.active_layer.unwrap();
+        let points = session
+            .map_mut()
+            .add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("points", rustgis_data::GeometryType::Point, vec![])));
+        let mut attempt = 0;
+        let mut run = |session: &mut Session, layer: Value| {
+            let params = json!({"layer": layer, "on": false});
+            if scripted {
+                session.run("script.run", &json!({"script": format!("layer.selectable {params}")}))
+            } else {
+                attempt += 1;
+                let name = format!("Target {attempt}");
+                session
+                    .run(
+                        "task.new",
+                        &json!({"name": name, "steps": [{"title": "Select", "command": "layer.selectable", "params": params}]}),
+                    )
+                    .unwrap();
+                session.run("task.run", &json!({"task": name}))
+            }
+        };
+        session.active_layer = Some(raster);
+        run(&mut session, json!(["points"])).unwrap();
+        assert!(!session.map().layer(points).unwrap().selectable);
+        session.active_layer = Some(points);
+        let error = run(&mut session, json!([raster])).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
+        let error = run(&mut session, json!(["missing"])).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::LayerNotFound), "{error}");
+    }
+}
+
+#[test]
 fn named_table_failures_precede_wrong_layer_type() {
     use rustgis_data::error::ErrorCode;
     let mut session = with_raster();

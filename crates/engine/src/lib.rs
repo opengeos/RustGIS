@@ -2688,14 +2688,7 @@ impl Session {
     /// the active one; a command that takes a standalone table is checked against the one they
     /// name.
     fn conditions(&mut self, spec: &CommandSpec, params: &Value) -> (Option<&'static str>, Option<u32>, Option<u32>) {
-        // Apply carries its explicit target inside the preview, even when another layer is
-        // active. Conditions and the streamed-edit preflight must judge that same target.
-        let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
-        let named = match layer_params.get("layer") {
-            Some(serde_json::Value::Array(list)) => list.first().and_then(|v| self.layer_id(&serde_json::json!({"layer": v})).ok()),
-            Some(_) => self.layer_id(layer_params).ok(),
-            None => None,
-        };
+        let named = self.named_condition_layer(spec, params);
         let active = self.active_layer;
         if named.is_some() {
             self.active_layer = named;
@@ -2703,6 +2696,18 @@ impl Session {
         let (blocked, table) = self.check_conditions(spec, params);
         self.active_layer = active;
         (blocked.unwrap_or(Some("unavailable")), named, table)
+    }
+
+    /// The named target used by conditions, including list and preview parameters.
+    fn named_condition_layer(&self, spec: &CommandSpec, params: &Value) -> Option<u32> {
+        // Apply carries its explicit target inside the preview, even when another layer is
+        // active. Conditions and the streamed-edit preflight must judge that same target.
+        let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
+        match layer_params.get("layer") {
+            Some(serde_json::Value::Array(list)) => list.first().and_then(|v| self.layer_id(&serde_json::json!({"layer": v})).ok()),
+            Some(_) => self.layer_id(layer_params).ok(),
+            None => None,
+        }
     }
 
     /// Command `spec`'s conditions, checked against the standalone table `params` name, if any

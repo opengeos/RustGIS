@@ -1804,9 +1804,7 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
             return Err(super::gp::NOT_AHEAD.into());
         }
         // As when typed directly, a line naming a layer is checked against that layer.
-        if params.get("layer").is_some()
-            && let Ok(lid) = s.layer_id(&params)
-        {
+        if let Some(lid) = s.named_condition_layer(&spec, &params) {
             s.active_layer = Some(lid);
         }
         // And a line naming a standalone table, against that table.
