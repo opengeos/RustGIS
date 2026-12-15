@@ -2640,8 +2640,8 @@ pub(super) fn extent_part_around(r: &Raster, e: &Extent) -> Option<rustgis_data:
 /// its own columns, as [`Raster::wrap_col`] brings a point: -100° to the 260° column of a grid from
 /// 0 to 360°. 0 for a box already there or nowhere on `r`, and in any other system. `None` where
 /// the raster held reads on round its columns and a part of its file can't: the box lies across
-/// the grid's own edge, on both its sides a turn round, or, on a grid spanning a whole turn, less
-/// than half a cell of `r` from it, between its last column's centre and its first's
+/// the grid's own edge, on both its sides a turn round, or, on a grid spanning a whole turn, on it
+/// or less than half a cell of `r` from it, between its last column's centre and its first's
 /// ([`Raster::bilinear`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn turns_onto(r: &Raster, e: &Extent) -> Option<f64> {
@@ -2657,8 +2657,9 @@ pub(super) fn turns_onto(r: &Raster, e: &Extent) -> Option<f64> {
     if let Some(t) = turns.iter().find(|t| x0 + **t >= first && x1 + **t <= last) {
         return Some(*t);
     }
-    // Partly off the grid: on one side of it the rest has no ground, held or read.
-    let mut on = turns.into_iter().filter(|t| x0 + t < w && x1 + t > 0.0);
+    // Partly off the grid: on one side of it the rest has no ground, held or read. On one going all
+    // the way round, a box on its very edge is on it too.
+    let mut on = turns.into_iter().filter(|t| if round { x0 + t <= w && x1 + t >= 0.0 } else { x0 + t < w && x1 + t > 0.0 });
     match (on.next(), on.next()) {
         (None, _) => Some(0.0),
         (Some(t), None) if !round => Some(t),

@@ -1664,9 +1664,9 @@ fn lines_round_past_a_whole_turns_edge_read_the_layers_raster() {
     let said = overview(&s, mark);
     assert_eq!(said.len(), 4, "{said:?}");
     assert!(said.iter().all(|n| n.contains("crosses 180° or lies at or past the raster's edge")), "{said:?}");
-    // Inside the raster, but less than half a cell from its edge: the ground there lies between the
-    // last column's centre and the first's (1), which the raster held reads, not the last column's.
-    for (lon, seam) in [(179.99, true), (-179.99, true), (178.0, false), (-178.0, false)] {
+    // On the raster's edge, or inside it less than half a cell from it: the ground there lies between
+    // the last column's centre and the first's (1), which the raster held reads, not the last column's.
+    for (lon, seam) in [(180.0, true), (-180.0, true), (179.99, true), (-179.99, true), (178.0, false), (-178.0, false)] {
         let mark = s.notice_mark();
         let p = s.run("profile.create", &json!({"layer": "globe", "points": [[lon, 0.0], [lon, 5.0]], "samples": 5})).unwrap();
         let z = p["samples"][0]["elevation"].as_f64().unwrap();
