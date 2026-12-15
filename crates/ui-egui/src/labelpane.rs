@@ -1149,9 +1149,8 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .max_decimals(1)
                         .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("The room this class's labels keep free of other labels."));
-            let r = Unit::SymbolPt.hint(r);
+                .labelled_by(input_label.id);
+            let r = Unit::SymbolPt.hint_with(r, tl!("The room this class's labels keep free of other labels."));
             if drag.settled(ui, &r, &mut v) && label_clearance(v) != c.it.clearance {
                 run(app, "labels.placement", c.params(json!({"clearance": label_clearance(v)})));
             }
@@ -1184,9 +1183,9 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                             .prefix(format!("{} ", tl!("within")))
                             .suffix(Unit::SymbolPt.suffix()),
                     )
-                    .labelled_by(input_label.id)
-                    .on_hover_text(tl!("How close two labels of one text may be before the one placed later is left out."));
-                let r = Unit::SymbolPt.hint(r);
+                    .labelled_by(input_label.id);
+                let r =
+                    Unit::SymbolPt.hint_with(r, tl!("How close two labels of one text may be before the one placed later is left out."));
                 // An edit that ends in the frame the box changes yields to the box (#2847).
                 if drag.settled(ui, &r, &mut v) && !toggled && label_duplicates(v) != within {
                     run(app, "labels.placement", c.params(json!({"removeDuplicates": label_duplicates(v)})));
@@ -1219,9 +1218,8 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                         .prefix(format!("{} ", tl!("at most")))
                         .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("The longest a callout's line may be."));
-            let r = Unit::SymbolPt.hint(r);
+                .labelled_by(input_label.id);
+            let r = Unit::SymbolPt.hint_with(r, tl!("The longest a callout's line may be."));
             crate::ribbon::live_drag(
                 app,
                 ui,

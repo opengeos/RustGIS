@@ -31,9 +31,31 @@ impl Unit {
         if self == Unit::SymbolPt { r.on_hover_text(tl!("Points of 1/96 inch, 3/4 of a text point")) } else { r }
     }
 
+    /// `r` with its own hover, `tip`, and after it on a line of its own what a symbol point is, as
+    /// one text. egui shows every hover added, but gives a screen reader only the first as the
+    /// control's description, so the two given apart would leave one unheard.
+    pub(crate) fn hint_with(self, r: Response, tip: &str) -> Response {
+        if self != Unit::SymbolPt {
+            return r.on_hover_text(tip);
+        }
+        let mut text = tip.to_owned();
+        text.push('\n');
+        text.push_str(tl!("Points of 1/96 inch, 3/4 of a text point"));
+        r.on_hover_text(text)
+    }
+
     /// Adds `drag` with this unit after its number.
     pub(crate) fn add(self, ui: &mut Ui, drag: DragValue<'_>) -> Response {
         self.hint(ui.add(drag.suffix(self.suffix())))
+    }
+
+    /// [`Self::add`], with the control's own hover, `tip`, when it has one ([`Self::hint_with`]).
+    pub(crate) fn add_with(self, ui: &mut Ui, drag: DragValue<'_>, tip: Option<&str>) -> Response {
+        let r = ui.add(drag.suffix(self.suffix()));
+        match tip {
+            Some(tip) => self.hint_with(r, tip),
+            None => self.hint(r),
+        }
     }
 }
 

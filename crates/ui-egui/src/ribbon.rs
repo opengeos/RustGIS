@@ -5312,9 +5312,8 @@ fn cluster_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, c: &rustgis_engi
                         .speed(shown * 0.02)
                         .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!(tip));
-            let resp = Unit::SymbolPt.hint(resp);
+                .labelled_by(input_label.id);
+            let resp = Unit::SymbolPt.hint_with(resp, tl!(tip));
             if drag.settled(ui, &resp, &mut v) && v != shown {
                 set(app, json!({key: v}));
             }
@@ -5381,9 +5380,8 @@ fn displacement_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, d: &rustgis
                         .max_decimals(2)
                         .suffix(Unit::SymbolPt.suffix()),
                 )
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!(tip));
-            let resp = Unit::SymbolPt.hint(resp);
+                .labelled_by(input_label.id);
+            let resp = Unit::SymbolPt.hint_with(resp, tl!(tip));
             if drag.settled(ui, &resp, &mut v) && v != shown {
                 set(app, json!({key: v}));
             }

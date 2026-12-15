@@ -250,12 +250,9 @@ pub(super) fn outline_rows(
         let input_label = ui.label(tl!("Line width"));
         let mut w = line.width;
         let drag = Dragged::lend(ui, line.drag, &mut w);
-        let mut r = Unit::SymbolPt
-            .add(ui, egui::DragValue::new(&mut w).update_while_editing(false).range(line.range).speed(0.05).max_decimals(2))
+        let r = Unit::SymbolPt
+            .add_with(ui, egui::DragValue::new(&mut w).update_while_editing(false).range(line.range).speed(0.05).max_decimals(2), hint)
             .labelled_by(input_label.id);
-        if let Some(hint) = hint {
-            r = r.on_hover_text(hint);
-        }
         if drag.settled(ui, &r, &mut w) && (w - line.width).abs() > 1e-6 {
             update(app, json!({line.key: {"width": w}}));
         }
@@ -680,12 +677,9 @@ pub(super) fn points_row(
     let input_label = ui.label(label);
     let mut pt = current;
     let drag = Dragged::lend(ui, key, &mut pt);
-    let mut r = unit
-        .add(ui, egui::DragValue::new(&mut pt).update_while_editing(false).range(range).speed(0.1).max_decimals(1))
+    let r = unit
+        .add_with(ui, egui::DragValue::new(&mut pt).update_while_editing(false).range(range).speed(0.1).max_decimals(1), hover)
         .labelled_by(input_label.id);
-    if let Some(hover) = hover {
-        r = r.on_hover_text(hover);
-    }
     let settled = drag.settled(ui, &r, &mut pt) && (pt - current).abs() > 1e-6;
     ui.end_row();
     settled.then_some(pt)

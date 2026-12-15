@@ -7071,11 +7071,9 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
             .range(0.0..=MAX_ARROW_SIZE)
             .speed(0.05)
             .suffix(Unit::SymbolPt.suffix());
-        let resp = ui
-            .add_enabled(used, drag)
-            .on_hover_text(tip)
+        let resp = Unit::SymbolPt
+            .hint_with(ui.add_enabled(used, drag), tip)
             .on_disabled_hover_text(tl!("Not used with heads at both ends: the body is its end width throughout"));
-        let resp = Unit::SymbolPt.hint(resp);
         // A key's step lands past the range (100.05 at the top), which the command refuses.
         let x = if x.is_nan() { v } else { x.clamp(0.0, MAX_ARROW_SIZE) };
         if crate::widgets::changed(&resp) && x != v {
@@ -7459,8 +7457,9 @@ fn marker_rows(
             .range(-MAX_STROKE_OFFSET..=MAX_STROKE_OFFSET)
             .speed(0.05)
             .suffix(Unit::SymbolPt.suffix());
-        let resp = ui.add(drag).on_hover_text(tl!("Shifts the mark right of the point (left when negative)")).labelled_by(input_label.id);
-        let resp = Unit::SymbolPt.hint(resp);
+        let resp = Unit::SymbolPt
+            .hint_with(ui.add(drag), tl!("Shifts the mark right of the point (left when negative)"))
+            .labelled_by(input_label.id);
         if crate::widgets::changed(&resp) {
             crate::widgets::one_step_per_press(app, &resp);
             set(app, with(LineMarkers { offset_along: along, ..m }));
@@ -7491,8 +7490,8 @@ fn marker_rows(
                 .range(MIN_MARKER_INTERVAL..=MAX_MARKER_INTERVAL)
                 .speed(0.2)
                 .suffix(Unit::SymbolPt.suffix());
-            let resp = ui.add(drag).on_hover_text(tl!("The distance between two marks along the line")).labelled_by(input_label.id);
-            let resp = Unit::SymbolPt.hint(resp);
+            let resp =
+                Unit::SymbolPt.hint_with(ui.add(drag), tl!("The distance between two marks along the line")).labelled_by(input_label.id);
             if crate::widgets::changed(&resp) {
                 crate::widgets::one_step_per_press(app, &resp);
                 set(app, with(LineMarkers { interval, ..m }));
@@ -8363,10 +8362,12 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 ui.label(tl!("Width"));
                 ui.horizontal(|ui| {
                     let mut ww = w;
-                    let drag =
-                        egui::DragValue::new(&mut ww).update_while_editing(false).range(0.0..=MAX_STROKE_WIDTH).speed(0.05).suffix(Unit::SymbolPt.suffix());
-                    let resp = ui.add_enabled(st.width.is_some(), drag).on_hover_text(tl!("Width"));
-                    let resp = Unit::SymbolPt.hint(resp);
+                    let drag = egui::DragValue::new(&mut ww)
+                        .update_while_editing(false)
+                        .range(0.0..=MAX_STROKE_WIDTH)
+                        .speed(0.05)
+                        .suffix(Unit::SymbolPt.suffix());
+                    let resp = Unit::SymbolPt.hint_with(ui.add_enabled(st.width.is_some(), drag), tl!("Width"));
                     if crate::widgets::changed(&resp) {
                         crate::widgets::one_step_per_press(app, &resp);
                         set(app, LineStroke { width: Some(ww), ..st });
@@ -8389,8 +8390,7 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 } else {
                     tl!("Shifts the stroke sideways: positive to the right of the line's direction, negative to the left")
                 };
-                let resp = ui.add(drag).on_hover_text(tip);
-                let resp = Unit::SymbolPt.hint(resp);
+                let resp = Unit::SymbolPt.hint_with(ui.add(drag), tip);
                 if crate::widgets::changed(&resp) {
                     crate::widgets::one_step_per_press(app, &resp);
                     set(app, LineStroke { offset: off, ..st });
