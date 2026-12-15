@@ -215,6 +215,12 @@ pub(crate) fn read_within(path: &Path, asset: Option<&str>, budget: usize) -> Re
     join(&name, path, reads, left)
 }
 
+/// How many cells of `cell` cover `extent`. A millionth of a cell over a whole number is the
+/// arithmetic's, not a cell: -125 + 3 × 0.01, less -125, over 0.01 is 3.0000000000001137.
+fn cells(extent: f64, cell: f64) -> f64 {
+    (extent / cell - 1e-6).ceil()
+}
+
 /// The tiles read, laid on one grid: the coarsest cell size any was read at, from the top-left
 /// corner of the tiles' union; the first tile with a value in a cell gives it.
 fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Result<Raster> {
@@ -233,7 +239,7 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
         edges = (edges.0.min(g.origin_x), edges.1.max(x1), edges.2.max(g.origin_y), edges.3.min(y1));
     }
     let (x0, x1, y0, y1) = edges;
-    let (w, h) = (((x1 - x0) / cw).ceil(), ((y0 - y1) / ch).ceil());
+    let (w, h) = (cells(x1 - x0, cw), cells(y0 - y1, ch));
     let limit = super::max_samples() as f64;
     if !(w >= 1.0 && h >= 1.0 && w <= f64::from(u32::MAX) && h <= f64::from(u32::MAX) && w * h * bands as f64 <= limit) {
         return Err(bad(name, format!("the tiles span {w} × {h} cells of {cw}, more than fit in memory: list fewer tiles")));
@@ -286,6 +292,31 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
     }
     raster.white_is_zero = first.white_is_zero;
     raster.source = Some(path.display().to_string());
+    // What reading each tile found is true of the whole: said once, with the tiles it is true of.
+    raster.crs_assumed = reads.iter().any(|r| r.raster.crs_assumed);
+    raster.crs_given = reads.iter().any(|r| r.raster.crs_given);
+    raster.keep_rounded_marks(reads.iter().map(|r| &r.raster));
+    let mut credits: Vec<&str> = Vec::new();
+    let mut said: Vec<(crate::loss::Note, Vec<&str>)> = Vec::new();
+    for r in &reads {
+        if let Some(c) = r.raster.copyright.as_deref().filter(|c| !credits.contains(c)) {
+            credits.push(c);
+        }
+        for note in r.raster.lost.clone().into_vec() {
+            match said.iter_mut().find(|(n, _)| n.text == note.text && n.loss == note.loss) {
+                Some((_, names)) => names.push(&r.name),
+                None => said.push((note, vec![&r.name])),
+            }
+        }
+    }
+    raster.copyright = (!credits.is_empty()).then(|| credits.join("; "));
+    for (note, names) in said {
+        let mut who = names.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
+        if names.len() > NAMED {
+            who.push_str(&format!(" and {} more", names.len() - NAMED));
+        }
+        raster.lost.push(note.prefixed(&who));
+    }
     // Coarser than the tiles' own cells: an overview of the whole at their detail, which the notice
     // an added layer gets says.
     let native = |r: &TileRead, g: &GeoTransform| {
@@ -296,7 +327,7 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
     };
     let (nw, nh) = reads.iter().zip(&grids).map(|(r, g)| native(r, g)).fold((f64::MAX, f64::MAX), |(w, h), (a, b)| (w.min(a), h.min(b)));
     if cw > nw * 1.0001 || ch > nh * 1.0001 {
-        let size = |extent: f64, cell: f64| (extent / cell).ceil().min(f64::from(u32::MAX)) as u32;
+        let size = |extent: f64, cell: f64| cells(extent, cell).min(f64::from(u32::MAX)) as u32;
         raster.overview = Some((size(x1 - x0, nw), size(y0 - y1, nh)));
     }
     if !left.is_empty() {
@@ -460,6 +491,47 @@ mod tests {
             let why = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap_err().to_string();
             assert!(why.contains(what), "{what}: {why}");
         }
+    }
+
+    #[test]
+    fn a_span_that_divides_a_hair_over_gets_no_extra_cells() {
+        let dir = Dir::new("hair");
+        // -125 + 3 × 0.01, less -125, over 0.01 is 3.0000000000001137.
+        let gt = GeoTransform { origin_x: -125.0, origin_y: 40.0, pixel_width: 0.01, pixel_height: -0.01 };
+        let r = Raster::new("a", 3, 3, vec![vec![1.0; 9]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        std::fs::write(dir.0.join("tiles").join("a.tif"), geotiff::write(&r, 0).unwrap()).unwrap();
+        let r = read(&dir.list(&[("a", data("tiles/a.tif"))]), None).unwrap();
+        assert_eq!((r.width, r.height, r.overview), (3, 3, None));
+    }
+
+    #[test]
+    fn what_reading_the_tiles_said_is_said_of_the_mosaic() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+        let dir = Dir::new("tile-notes");
+        // Georeferenced in degrees with no coordinate system: each is read as assumed WGS 84.
+        for (name, x) in [("a.tif", 7.0f64), ("b.tif", 9.0)] {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            let mut img = enc.new_image::<colortype::Gray8>(2, 2).unwrap();
+            img.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0, 1.0, 0.0][..]).unwrap();
+            img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, x, 47.0, 0.0][..]).unwrap();
+            img.write_data(&[1u8, 2, 3, 4]).unwrap();
+            std::fs::write(dir.0.join("tiles").join(name), out.into_inner()).unwrap();
+        }
+        let r = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap();
+        let said: Vec<_> = r.lost.iter().filter(|n| n.loss == Some(LossCode::AssumedCrs)).collect();
+        assert!(r.crs_assumed && said.len() == 1 && said[0].text.starts_with("a, b: "), "{:?}", r.lost);
+        // A credit the tiles carry is kept, once.
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut t = Raster::new("c", 4, 4, vec![vec![1.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        t.copyright = Some("(c) Survey".into());
+        for name in ["a.tif", "b.tif"] {
+            std::fs::write(dir.0.join("tiles").join(name), geotiff::write(&t, 0).unwrap()).unwrap();
+        }
+        let r = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap();
+        assert_eq!(r.copyright.as_deref(), Some("(c) Survey"));
+        assert!(!r.crs_assumed && r.lost.iter().next().is_none(), "clean tiles: {:?}", r.lost);
     }
 
     #[test]
