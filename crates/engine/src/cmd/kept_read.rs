@@ -4,12 +4,17 @@
 //! tool read it again: five tools on a large layer read it five times. [`KeptRead`] keeps those
 //! reads while they fit, so the tools that follow take the same rows without reading the file.
 //!
-//! What is kept is a read of the file as it is: it goes when its layer is removed, replaced or
-//! reloaded, when the file or one of its companions (a Shapefile's `.dbf`, a GeoPackage's
-//! write-ahead log) changes size or time, and when the saved fields, or the filters that decide
-//! whether a text field is read as dates, change what a read names. Only files on this computer
-//! and files kept in the project are kept: a database or a file by its web address can change
-//! without telling.
+//! What is kept is a read of the file as it is. It goes after the command that removes, replaces
+//! or reloads its layer. It isn't taken once the file or one of its companions (a Shapefile's
+//! `.dbf`, a GeoPackage's write-ahead log) changes size or time, or once the saved fields, or the
+//! filters that decide whether a text field is read as dates, change what a read names: the next
+//! read of its layer replaces it, and until then it is held like any other, and gives way to
+//! memory as they do. Only files on this computer and files kept in the project are kept: a
+//! database or a file by its web address can change without telling.
+//!
+//! A model or script run ahead on a copy of the session shares the session's reads. Each one drops
+//! after its commands the reads of layers it doesn't have, so a read of a layer only the copy has
+//! (one the model added) may go before the copy's next tool, which then reads it again.
 //!
 //! Memory: reads are kept only while they leave the share of memory a job plans for
 //! ([`rustgis_data::memory::share`]) as it would be without them, so a read or a tool that fitted
@@ -366,10 +371,9 @@ mod tests {
     /// result and notices as the first; a change to the file, and removing the layer, end that.
     #[test]
     fn tools_that_follow_read_a_layer_once() {
-        // Nothing is kept where the memory isn't known (the browser, a fuzzing build).
-        if rustgis_data::memory::physical().is_none() {
-            return;
-        }
+        // Where the memory isn't known (the browser, a fuzzing build) nothing is kept: each tool
+        // reads the file.
+        let known = rustgis_data::memory::physical().is_some();
         let dir = std::env::temp_dir().join(format!("rustgis-kept-read-{}-{}", std::process::id(), crate::project_log::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pts.gpkg");
@@ -393,6 +397,14 @@ mod tests {
 
         let first = buffer(&mut s, "b1");
         assert_eq!(reads(), 1);
+        if !known {
+            assert_eq!(s.kept_read.bytes(), 0);
+            assert_eq!(buffer(&mut s, "b2"), first);
+            assert_eq!(reads(), 2, "nothing kept where the memory isn't known");
+            drop(s);
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
         assert!(s.kept_read.bytes() > 0);
         let second = buffer(&mut s, "b2");
         assert_eq!(reads(), 1, "the second tool takes the kept read");
