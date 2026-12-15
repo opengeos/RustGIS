@@ -974,7 +974,7 @@ impl LabelsPut {
         }
         if self.callout_lines > 0 {
             let text = crate::notice_text::NoticeText::format(
-                "{n} label class(es) in {what} had callout lines that start at fields the layer doesn't give as numbers, so they are dropped",
+                "{n} label class(es) in {what} had callout line settings that start at fields the layer doesn't give as numbers, so they are dropped",
                 [("n", self.callout_lines.to_string().into()), ("what", turned_brackets(&crate::clip(what, 100)).into())],
             );
             s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
