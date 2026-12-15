@@ -1996,12 +1996,20 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             }
         }
     }
-    if from_sde
-        && let Some(path) = crate::dialogs::pick_open(&["sde"], tl!("ArcGIS Pro connection file"))
-        && let Err(e) = fill_from_sde(app, &path)
-    {
-        app.dialogs.info = None;
-        app.dialogs.error = Some(e);
+    if from_sde {
+        let open = app.dialogs.open;
+        let opened = app.dialogs.opened;
+        let _ = app.ask_open_file(None, &["sde"], Some(tl!("ArcGIS Pro connection file")), move |app, picked| {
+            if app.dialogs.open == open
+                && app.dialogs.opened == opened
+                && let Some(path) = picked
+                && let Err(e) = fill_from_sde(app, &path)
+            {
+                app.dialogs.info = None;
+                app.dialogs.error = Some(e);
+            }
+            Ok(Value::Null)
+        });
     }
     if logout && let Some(id) = app.ui.connection.id.clone() {
         match app.run("connection.logout", json!({"id":id})) {

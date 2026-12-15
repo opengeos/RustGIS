@@ -156,6 +156,9 @@ pub struct State {
     pub buffer: String,
     /// The shape being drawn on the map (`point`, `line`, `polygon` or `rectangle`).
     pub drawing: Option<&'static str>,
+    /// Bumped when the area is cleared or the dialog is set up again: a late file picker answer
+    /// for the old area is dropped.
+    area_epoch: u64,
     /// The features being read and merged on a thread of their own (a file's, or the selection's
     /// copy), by what they come from; Cancel drops the answer.
     loading: Option<(String, Slot<Result<Loaded, String>>)>,
@@ -258,6 +261,7 @@ impl Default for State {
             parts: Vec::new(),
             buffer: String::new(),
             drawing: None,
+            area_epoch: 0,
             loading: None,
             preparing: None,
             max_cloud: "20".into(),
@@ -865,7 +869,8 @@ pub fn open_preset(app: &mut RustGisApp, preset: Option<Preset>, p: &serde_json:
     {
         // A fresh dialog, keeping the last footprints (removed when the next ones come).
         let footprints = app.ui.stac.footprints.take();
-        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), ..State::default() };
+        let area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
+        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, ..State::default() };
         let st = &mut app.ui.stac;
         match preset {
             Preset::Planet | Preset::Portolan | Preset::Vantor => {
@@ -1813,6 +1818,7 @@ fn clear_area(app: &mut RustGisApp) {
     app.ui.stac.parts.clear();
     app.ui.stac.loading = None;
     app.ui.stac.preparing = None;
+    app.ui.stac.area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
 }
 
 /// Adds a part, within [`MAX_PARTS`] (said when it is full).
@@ -1852,10 +1858,17 @@ fn rectangle([w, s, e, n]: [f64; 4]) -> Geometry {
 /// A file of features, read and merged on a thread of their own.
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_file(app: &mut RustGisApp) {
-    let Some(path) = crate::filedialog::FileDialog::new().pick_file() else { return };
-    let path = path.display().to_string();
-    let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-    start_loading(app, name, move || rustgis_engine::cmd::stac_area::load_file(&path));
+    let opened = app.session.opened;
+    let epoch = app.ui.stac.area_epoch;
+    let _ = app.ask_open_file(None, &[], None, move |app, picked| {
+        let Some(path) = picked else { return Ok(serde_json::Value::Null) };
+        if app.session.opened != opened || app.ui.stac.area_epoch != epoch {
+            return Ok(serde_json::Value::Null);
+        }
+        let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        start_loading(app, name, move || rustgis_engine::cmd::stac_area::load_file(&path));
+        Ok(serde_json::Value::Null)
+    });
 }
 
 /// Runs `job` on a thread of its own and takes its answer in [`poll_loading`]; in the browser, which
@@ -2523,10 +2536,20 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         go =
             ui.add_enabled(count > 0, egui::Button::new(label)).on_hover_text(tl!("Save each selected item's asset to a folder")).clicked();
     });
-    if go && let Some(folder) = crate::dialogs::pick_folder() {
-        let st = &app.ui.stac;
-        let params = download_params(&st.items, &st.chosen, &st.ticked, &folder);
-        app.ui.stac.error = app.run("stac.download", params).err();
+    if go {
+        let items = app.ui.stac.items.clone();
+        let chosen = app.ui.stac.chosen.clone();
+        let ticked = app.ui.stac.ticked.clone();
+        let opened = app.session.opened;
+        let _ = app.ask_folder(None, move |app, picked| {
+            let Some(folder) = picked else { return Ok(serde_json::Value::Null) };
+            if app.session.opened != opened {
+                return Ok(serde_json::Value::Null);
+            }
+            let params = download_params(&items, &chosen, &ticked, &folder);
+            app.ui.stac.error = app.run("stac.download", params).err();
+            Ok(serde_json::Value::Null)
+        });
     }
 }
 

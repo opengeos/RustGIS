@@ -3350,6 +3350,8 @@ pub struct GpForm {
     /// A built-in tool running on a thread of its own, likewise (the browser runs them at once).
     #[cfg(not(target_arch = "wasm32"))]
     pub tool_run: Option<ToolJob>,
+    /// The tool whose Run is waiting at a blank output's Save As picker.
+    pub picking_save: Option<&'static str>,
     /// Files picked in the browser for file parameters, which have no paths there: (name,
     /// contents), sent with the run while the parameter still shows that name.
     pub files: HashMap<&'static str, (String, Vec<u8>)>,
@@ -3825,6 +3827,22 @@ fn geolibre_install_progress(ui: &mut Ui, install: &std::sync::Mutex<Install>) {
 }
 
 /// Where to get the GeoLibre tools when the runner isn't installed (desktop and CLI builds only).
+/// Sets the GeoLibre runner chosen in Locate and remembers it.
+#[cfg(not(target_arch = "wasm32"))]
+fn geolibre_located(app: &mut RustGisApp, picked: Option<String>) -> Result<Value, String> {
+    let Some(path) = picked else { return Ok(Value::Null) };
+    match app.run("gp.setGeolibre", json!({"path": path})) {
+        Ok(_) => {
+            if let Some(save) = &app.services.save_pref {
+                save("geolibre_runner", &path);
+            }
+            app.gp.install_error = None;
+        }
+        Err(e) => app.gp.install_error = Some(Session::redacted(&e).as_str().to_string()),
+    }
+    Ok(Value::Null)
+}
+
 fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Read directly, not through Session::run: a command each frame would bump the session's
     // revision and make the views redraw. The status itself is cached in the runner module.
@@ -3890,20 +3908,8 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             );
                         }
                         #[cfg(not(target_arch = "wasm32"))]
-                        if ui.small_button(tl!("Locate…")).clicked()
-                            && let Some(path) =
-                                crate::filedialog::FileDialog::new().set_title(tl!("Locate the GeoLibre runner")).pick_file()
-                        {
-                            let path = path.display().to_string();
-                            match app.run("gp.setGeolibre", json!({"path": path})) {
-                                Ok(_) => {
-                                    if let Some(save) = &app.services.save_pref {
-                                        save("geolibre_runner", &path);
-                                    }
-                                    app.gp.install_error = None;
-                                }
-                                Err(e) => app.gp.install_error = Some(Session::redacted(&e).as_str().to_string()),
-                            }
+                        if ui.small_button(tl!("Locate…")).clicked() {
+                            let _ = app.ask_open_file(Some(tl!("Locate the GeoLibre runner")), &[], None, geolibre_located);
                         }
                     });
                 }
@@ -4306,6 +4312,134 @@ fn tool_matches(q: &str, tool: &rustgis_engine::analysis::ToolSpec) -> bool {
         })
 }
 
+/// Whether parameter `name` applies to the options picked in the tool form.
+fn param_applies(app: &RustGisApp, spec: &rustgis_engine::analysis::ToolSpec, name: &str) -> bool {
+    let value = |n: &str| {
+        let text = app.gp.values.get(n).cloned().unwrap_or_default();
+        if spec.params.iter().any(|p| p.name == n && crate::fieldlists::input(p.kind).is_some()) {
+            let value = crate::fieldlists::form_value(&text);
+            value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())
+        } else {
+            text
+        }
+    };
+    rustgis_engine::analysis::param_applies(spec.id, name, &value)
+}
+
+/// Builds the form's parameters and starts the tool run.
+fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
+    let mut params = serde_json::Map::new();
+    // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
+    // every parameter, so it gets only those it declares.
+    let builtin = rustgis_engine::analysis::external_source(spec).is_none();
+    let plugin = spec.id.starts_with(rustgis_engine::plugins::PREFIX);
+    for p in spec.params.iter().filter(|p| param_applies(app, spec, p.name)) {
+        if let Some(v) = app.gp.values.get(p.name).filter(|v| !v.trim().is_empty()) {
+            let val = match (p.kind, app.gp.tables.get(p.name)) {
+                // A table goes by its id: a number, which no name is taken for. Its name
+                // goes beside it (`input_name`) for whoever reads the run afterwards; the
+                // tools read only the parameters they know.
+                (ParamKind::Layer, Some(id)) => {
+                    let note = format!("{}_name", p.name);
+                    if !plugin && !spec.params.iter().any(|q| q.name == note) {
+                        params.insert(note, json!(v));
+                    }
+                    if builtin { json!(id) } else { json!(id.to_string()) }
+                }
+                (ParamKind::Number, _) => v.trim().parse::<f64>().map(|n| json!(n)).unwrap_or(json!(v)),
+                // A file picked in the browser goes with its contents.
+                (ParamKind::Path, _) if app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
+                    use base64::Engine;
+                    let bytes = app.gp.files.get(p.name).map(|(_, b)| b.as_slice()).unwrap_or_default();
+                    json!({"name": v, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
+                }
+                (ParamKind::Fields { .. } | ParamKind::FieldStatistics { .. }, _) => crate::fieldlists::form_value(v),
+                (ParamKind::Bool, _) => json!(v == "true"),
+                _ => json!(v),
+            };
+            params.insert(p.name.to_string(), val);
+        }
+    }
+    let params = Value::Object(params);
+    if rustgis_engine::cmd::gp::is_geolibre_tool(spec) && app.services.geolibre_run.is_some() {
+        // The browser's runner is asynchronous: start it, and `poll_geolibre` finishes.
+        match rustgis_engine::cmd::gp::external_start(&mut app.session, spec.id, &params) {
+            Ok(run) => {
+                let (id, slot) = (run.id, crate::Slot::default());
+                if let Some(start) = &app.services.geolibre_run {
+                    start(run, slot.clone());
+                }
+                app.gp.web_run = Some((id, spec.id, slot));
+                app.gp.last = None;
+            }
+            Err(e) => app.gp.last = Some((false, vec![e])),
+        }
+    } else if plugin && !cfg!(target_arch = "wasm32") {
+        // On a thread of its own: a plugin tool may run for minutes.
+        #[cfg(not(target_arch = "wasm32"))]
+        start_plugin_run(app, spec.id, &params, ctx);
+    } else if !cfg!(target_arch = "wasm32") {
+        // A built-in tool too, with its progress and Cancel; the browser has no threads.
+        #[cfg(not(target_arch = "wasm32"))]
+        start_tool_run(app, spec.id, &params, ctx);
+    } else {
+        let r = app.run("gp.run", json!({"tool": spec.id, "params": params}));
+        app.gp.last = Some(match r {
+            Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
+            Err(e) => (false, vec![e]),
+        });
+        app.map.invalidate();
+    }
+}
+
+/// Fills a blank Save File output through Save As, one after another, then starts the tool run.
+/// Cancelling leaves the tool unrun.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_tool_run(
+    app: &mut RustGisApp,
+    spec: &'static rustgis_engine::analysis::ToolSpec,
+    ctx: egui::Context,
+    opened: u64,
+) -> Result<Value, String> {
+    if app.session.opened != opened || app.gp.tool != Some(spec.id) {
+        if app.gp.picking_save == Some(spec.id) {
+            app.gp.picking_save = None;
+        }
+        return Ok(Value::Null);
+    }
+    for p in spec.params {
+        if let ParamKind::SaveFile { ext } = p.kind
+            && app.gp.values.get(p.name).is_none_or(|v| v.trim().is_empty())
+        {
+            let input = output_layer(spec).and_then(|p| app.gp.values.get(p.name)).cloned().unwrap_or_else(|| "output".to_string());
+            let name = format!("{input}.{ext}");
+            let param = p.name;
+            let next = ctx.clone();
+            app.gp.picking_save = Some(spec.id);
+            let result = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
+                if app.gp.picking_save == Some(spec.id) {
+                    app.gp.picking_save = None;
+                }
+                let Some(path) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened || app.gp.tool != Some(spec.id) {
+                    return Ok(Value::Null);
+                }
+                app.gp.values.insert(param, path);
+                finish_tool_run(app, spec, next, opened)
+            });
+            if result.is_err() && app.gp.picking_save == Some(spec.id) {
+                app.gp.picking_save = None;
+            }
+            return result;
+        }
+    }
+    app.gp.picking_save = None;
+    launch_tool_form(app, spec, &ctx);
+    Ok(Value::Null)
+}
+
 fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let Some(spec) = app.gp.tool.and_then(rustgis_engine::analysis::tool) else {
         // Tool finder, under the tool running, if one is.
@@ -4520,20 +4654,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let mut browse_for = None;
     // A parameter that doesn't apply to the options picked (Spatial Join's search distance with
     // Intersects) is hidden, and left out of the run.
-    let applies = |app: &RustGisApp, name: &str| {
-        let value = |n: &str| {
-            let text = app.gp.values.get(n).cloned().unwrap_or_default();
-            if spec.params.iter().any(|p| p.name == n && crate::fieldlists::input(p.kind).is_some()) {
-                let value = crate::fieldlists::form_value(&text);
-                value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string())
-            } else {
-                text
-            }
-        };
-        rustgis_engine::analysis::param_applies(spec.id, name, &value)
-    };
     for p in spec.params {
-        if !applies(app, p.name) {
+        if !param_applies(app, spec, p.name) {
             continue;
         }
         let label = ui.label(egui::RichText::new(format!("{}{}", tl!(p.label), if p.required { " *" } else { "" })).size(12.0));
@@ -4762,9 +4884,15 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let name = app.gp.values.get(param).filter(|v| !v.trim().is_empty()).cloned().unwrap_or_else(|| {
                     format!("{}.{}", named_after.and_then(|n| app.gp.values.get(n)).map(String::as_str).unwrap_or("output"), ext)
                 });
-                if let Some(path) = crate::dialogs::pick_save(&name, &[ext], tl!(p.label)) {
-                    app.gp.values.insert(param, path);
-                }
+                let tool = spec.id;
+                let _ = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
+                    if let Some(path) = picked
+                        && app.gp.tool == Some(tool)
+                    {
+                        app.gp.values.insert(param, path);
+                    }
+                    Ok(Value::Null)
+                });
             }
             #[cfg(target_arch = "wasm32")]
             let _ = ext;
@@ -4777,81 +4905,13 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // One browser run at a time, and one background run.
         let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let idle = idle && app.gp.tool_run.is_none() && !waits_for_geolibre_install(app, spec);
+        let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
-            for p in spec.params {
-                if let ParamKind::SaveFile { ext } = p.kind
-                    && app.gp.values.get(p.name).is_none_or(|v| v.trim().is_empty())
-                {
-                    let input = named_after.and_then(|n| app.gp.values.get(n)).map(String::as_str).unwrap_or("output");
-                    let Some(path) = crate::dialogs::pick_save(&format!("{input}.{ext}"), &[ext], tl!(p.label)) else { return };
-                    app.gp.values.insert(p.name, path);
-                }
-            }
-            let mut params = serde_json::Map::new();
-            // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
-            // every parameter, so it gets only those it declares.
-            let builtin = rustgis_engine::analysis::external_source(spec).is_none();
-            let plugin = spec.id.starts_with(rustgis_engine::plugins::PREFIX);
-            for p in spec.params.iter().filter(|p| applies(app, p.name)) {
-                if let Some(v) = app.gp.values.get(p.name).filter(|v| !v.trim().is_empty()) {
-                    let val = match (p.kind, app.gp.tables.get(p.name)) {
-                        // A table goes by its id: a number, which no name is taken for. Its name
-                        // goes beside it (`input_name`) for whoever reads the run afterwards; the
-                        // tools read only the parameters they know.
-                        (ParamKind::Layer, Some(id)) => {
-                            let note = format!("{}_name", p.name);
-                            if !plugin && !spec.params.iter().any(|q| q.name == note) {
-                                params.insert(note, json!(v));
-                            }
-                            if builtin { json!(id) } else { json!(id.to_string()) }
-                        }
-                        (ParamKind::Number, _) => v.trim().parse::<f64>().map(|n| json!(n)).unwrap_or(json!(v)),
-                        // A file picked in the browser goes with its contents.
-                        (ParamKind::Path, _) if app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
-                            use base64::Engine;
-                            let bytes = app.gp.files.get(p.name).map(|(_, b)| b.as_slice()).unwrap_or_default();
-                            json!({"name": v, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
-                        }
-                        (ParamKind::Fields { .. } | ParamKind::FieldStatistics { .. }, _) => crate::fieldlists::form_value(v),
-                        (ParamKind::Bool, _) => json!(v == "true"),
-                        _ => json!(v),
-                    };
-                    params.insert(p.name.to_string(), val);
-                }
-            }
-            let params = Value::Object(params);
-            if rustgis_engine::cmd::gp::is_geolibre_tool(spec) && app.services.geolibre_run.is_some() {
-                // The browser's runner is asynchronous: start it, and `poll_geolibre` finishes.
-                match rustgis_engine::cmd::gp::external_start(&mut app.session, spec.id, &params) {
-                    Ok(run) => {
-                        let (id, slot) = (run.id, crate::Slot::default());
-                        if let Some(start) = &app.services.geolibre_run {
-                            start(run, slot.clone());
-                        }
-                        app.gp.web_run = Some((id, spec.id, slot));
-                        app.gp.last = None;
-                    }
-                    Err(e) => app.gp.last = Some((false, vec![e])),
-                }
-            } else if plugin && !cfg!(target_arch = "wasm32") {
-                // On a thread of its own: a plugin tool may run for minutes.
-                #[cfg(not(target_arch = "wasm32"))]
-                start_plugin_run(app, spec.id, &params, ui.ctx());
-            } else if !cfg!(target_arch = "wasm32") {
-                // A built-in tool too, with its progress and Cancel; the browser has no threads.
-                #[cfg(not(target_arch = "wasm32"))]
-                start_tool_run(app, spec.id, &params, ui.ctx());
-            } else {
-                let r = app.run("gp.run", json!({"tool": spec.id, "params": params}));
-                app.gp.last = Some(match r {
-                    Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
-                    Err(e) => (false, vec![e]),
-                });
-                app.map.invalidate();
-            }
+            let _ = finish_tool_run(app, spec, ui.ctx().clone(), app.session.opened);
+            #[cfg(target_arch = "wasm32")]
+            launch_tool_form(app, spec, ui.ctx());
         }
     });
     run_status(app, ui, t);
@@ -4953,6 +5013,38 @@ fn save_as_starts_with_a_file_name() {
     assert_eq!(save_name(None, None, &[]), "output");
 }
 
+/// Opens the folder or Save As picker for a plugin tool's folder or file-to-write parameter.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_tool_folder_or_save(
+    app: &mut RustGisApp,
+    tool: &'static str,
+    d: &rustgis_engine::plugins::ParamDecl,
+    param: &'static str,
+    label: &str,
+) {
+    if d.kind == "folder" {
+        let _ = app.ask_folder(None, move |app, picked| {
+            if let Some(path) = picked
+                && app.gp.tool == Some(tool)
+            {
+                app.gp.values.insert(param, path);
+            }
+            Ok(Value::Null)
+        });
+    } else {
+        let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
+        let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
+        let _ = app.ask_save(&name, &exts, label, move |app, picked| {
+            if let Some(path) = picked
+                && app.gp.tool == Some(tool)
+            {
+                app.gp.values.insert(param, path);
+            }
+            Ok(Value::Null)
+        });
+    }
+}
+
 /// Picks what a tool's path parameter names: its path on the desktop, and in the browser, which
 /// has no paths, the file itself (it arrives in [`received_file`]). A plugin's folder or file to
 /// write opens the folder or Save As picker; only process plugins have those, so desktop only.
@@ -4960,16 +5052,7 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
     let decl = rustgis_engine::plugins::tools::path_param(tool, param);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(d) = decl.as_ref().filter(|d| d.kind == "folder" || d.mode == rustgis_engine::plugins::manifest::FileMode::Save) {
-        let picked = if d.kind == "folder" {
-            crate::dialogs::pick_folder()
-        } else {
-            let exts: Vec<&str> = d.extensions.iter().map(String::as_str).collect();
-            let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
-            crate::dialogs::pick_save(&name, &exts, label)
-        };
-        if let Some(path) = picked {
-            app.gp.values.insert(param, path);
-        }
+        pick_tool_folder_or_save(app, tool, d, param, label);
         return;
     }
     #[cfg(target_arch = "wasm32")]
@@ -8625,6 +8708,28 @@ fn history_menu(app: &mut RustGisApp, ui: &mut Ui, i: usize, h: &rustgis_engine:
     }
 }
 
+/// Writes the history script to the path picked, and says it opens the saved project.
+#[cfg(not(target_arch = "wasm32"))]
+fn history_script_saved(app: &mut RustGisApp, picked: Option<String>, bytes: Vec<u8>) -> Result<Value, String> {
+    let Some(path) = picked else { return Ok(Value::Null) };
+    if let Err(e) = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
+        app.session.notify(e.to_string(), true);
+        return Ok(Value::Null);
+    }
+    app.session.notify(crate::i18n::fmt("Saved {path}", &[("path", &path)]), false);
+    // The script opens the project's saved file, which lacks what changed since.
+    if app.session.dirty() || app.session.path.is_none() {
+        app.session.notify(tl!("Save the project too: the script opens its saved file, without changes made since."), false);
+    }
+    Ok(Value::Null)
+}
+
+/// Asks where to save the history script on the desktop.
+#[cfg(not(target_arch = "wasm32"))]
+fn ask_history_script_path(app: &mut RustGisApp, name: &str, bytes: Vec<u8>) -> Result<Value, String> {
+    app.ask_save(name, &["py"], tl!("Python script"), move |app, picked| history_script_saved(app, picked, bytes))
+}
+
 /// Saves the history as a Python script (#539): downloaded in the browser, else where the user
 /// picks.
 fn save_history_script(app: &mut RustGisApp) {
@@ -8634,18 +8739,15 @@ fn save_history_script(app: &mut RustGisApp) {
             let bytes = v["text"].as_str().unwrap_or("").as_bytes().to_vec();
             if app.services.download.is_some() {
                 app.download_bytes(&name, bytes);
-            } else if let Some(path) = crate::dialogs::pick_save(&name, &["py"], tl!("Python script")) {
-                match rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
-                    Ok(()) => app.session.notify(crate::i18n::fmt("Saved {path}", &[("path", &path)]), false),
-                    Err(e) => return app.session.notify(e.to_string(), true),
+                // The script opens the project's saved file, which lacks what changed since.
+                if app.session.dirty() || app.session.path.is_none() {
+                    app.session.notify(tl!("Save the project too: the script opens its saved file, without changes made since."), false);
                 }
             } else {
-                // Cancelled: nothing was saved.
-                return;
-            }
-            // The script opens the project's saved file, which lacks what changed since.
-            if app.session.dirty() || app.session.path.is_none() {
-                app.session.notify(tl!("Save the project too: the script opens its saved file, without changes made since."), false);
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = ask_history_script_path(app, &name, bytes);
+                #[cfg(target_arch = "wasm32")]
+                let _ = (name, bytes);
             }
         }
         Err(e) => app.session.notify(e, true),

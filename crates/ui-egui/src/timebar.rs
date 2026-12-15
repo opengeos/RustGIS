@@ -117,10 +117,10 @@ pub fn export(app: &mut RustGisApp) -> Result<Value, String> {
         return Err("exporting time animations needs the desktop app".into());
     }
     let name = crate::i18n::fmt("{map} time.gif", &[("map", &app.session.map().name)]);
-    match crate::dialogs::pick_save(&name, &["gif"], tl!("Animated GIF")) {
+    app.ask_save(&name, &["gif"], tl!("Animated GIF"), move |app, picked| match picked {
         Some(path) => app.run("time.export", json!({"path": path})),
         None => Ok(Value::Null),
-    }
+    })
 }
 
 /// Steps while playing.

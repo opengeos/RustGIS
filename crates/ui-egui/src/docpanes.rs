@@ -555,6 +555,22 @@ fn decode_png(png: &[u8], max_side: u32) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
+/// Picks a folder to add as a data store.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_data_store(app: &mut RustGisApp, picked: Option<String>) -> Result<Value, String> {
+    let Some(dir) = picked else { return Ok(Value::Null) };
+    let _ = run(app, "share.dataStore", json!({"path": dir}));
+    Ok(Value::Null)
+}
+
+/// Picks a file to upload to a data store.
+#[cfg(not(target_arch = "wasm32"))]
+fn upload_share_file(app: &mut RustGisApp, picked: Option<String>) -> Result<Value, String> {
+    let Some(f) = picked else { return Ok(Value::Null) };
+    let _ = run(app, "share.upload", json!({"path": f}));
+    Ok(Value::Null)
+}
+
 /// Shared items (Publish › Share As › Jobs) with their Manage tools, and the data stores.
 pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui, t);
@@ -604,16 +620,11 @@ pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
-        if ui.button(tl!("Add Data Store…")).clicked()
-            && let Some(dir) = crate::filedialog::FileDialog::new().pick_folder()
-        {
-            run(app, "share.dataStore", json!({"path": dir.display().to_string()}));
+        if ui.button(tl!("Add Data Store…")).clicked() {
+            let _ = app.ask_folder(None, add_data_store);
         }
-        if !stores.is_empty()
-            && ui.button(tl!("Upload File…")).clicked()
-            && let Some(f) = crate::filedialog::FileDialog::new().pick_file()
-        {
-            run(app, "share.upload", json!({"path": f.display().to_string()}));
+        if !stores.is_empty() && ui.button(tl!("Upload File…")).clicked() {
+            let _ = app.ask_open_file(None, &[], None, upload_share_file);
         }
     });
 }
