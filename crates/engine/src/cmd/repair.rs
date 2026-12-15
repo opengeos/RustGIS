@@ -511,7 +511,8 @@ fn compatible(
         required.extend(d.categories.iter().map(|c| c.field.as_str()));
     }
     required.extend(l.labels.in_order().filter(|c| c.by.text.is_none()).map(|c| c.field.as_str()));
-    // The fields a callout's line starts at (#4558).
+    // The fields a callout's line starts at (#4558). Like the label text field above, whatever the
+    // labels' state: turned on later they would draw without their lines, and nothing would say so.
     required.extend(l.labels.in_order().filter(|c| c.callout.is_some()).flat_map(|c| c.callout_from.iter().flatten().map(String::as_str)));
     required.extend(l.time.as_ref().map(|t| t.field.as_str()));
     let candidate = Dataset::new("", geometry, fields.to_vec());
