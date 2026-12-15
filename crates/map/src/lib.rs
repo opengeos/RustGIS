@@ -791,7 +791,10 @@ impl Layer {
                 source.saw_read_notes(&[removed.into()]);
             }
             // The saved lines' fields may be among those gone (#4558).
-            if let Some(note) = self.labels.callout_lines_note(&self.dataset) {
+            // (Labels that are off draw nothing, so there is no line to lose.)
+            if self.labels.enabled
+                && let Some(note) = self.labels.callout_lines_note(&self.dataset)
+            {
                 source.saw_read_notes(&[note]);
             }
         }
@@ -5599,6 +5602,7 @@ mod tests {
         class.name = "Subset".into();
         layer.labels.classes.push(class);
         layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+        layer.labels.enabled = true;
         let previous = layer.replacement_revision();
         layer.refresh_replaced_source().unwrap();
         assert!(layer.labels.default.callout_from.is_some(), "kept: the columns may come back");
@@ -5611,6 +5615,12 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("1 saved column") && n.contains("'gone'")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("callout lines that start at fields the layer doesn't give")), "{notes:?}");
         assert_eq!(notes.iter().filter(|n| n.contains("2 saved label move(s) reset")).count(), 1);
+        // With the labels off there is no line to lose, so nothing is said of it.
+        layer.labels.enabled = false;
+        layer.refresh_replaced_source().unwrap();
+        let notes = layer.source.as_mut().unwrap().take_read_notes();
+        assert!(notes.iter().all(|n| !n.contains("callout lines")), "{notes:?}");
+        layer.labels.enabled = true;
         layer.sync_source(&view, true);
         assert_eq!(layer.dataset.features.len(), 1);
         layer.labels.default.moved.push(moved);
