@@ -36,9 +36,10 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
    each.
 3. **The selection:** clear a selection only if it limits the tool's input and the user wants the
    whole layer. For layer `L`, use `select.rows` `{"layer": L, "rows": [], "mode": "subset"}`.
-   The default mode clears other layers' selections too. Leave the selection in place for
-   `calculateGeometry` and for the polygons in `countPoints`: both read the whole layer.
-   `selectByAttributes` and `selectByLocation` replace the input layer's selection themselves.
+   The default mode clears other layers' selections too.
+   `selectByAttributes` and the default `new` mode of `selectByLocation` replace the input layer's
+   selection and clear selections on other layers. For `selectByLocation` with `add`, `remove` or
+   `subset`, keep the input selection so the tool can combine it with the matches.
 4. **Units:** `buffer` distances take `units`. Check `describe_tool` for the default and say which
    you used.
 5. **Check:** read the output with `list_layers` (feature count) or `read_features` before going on,
