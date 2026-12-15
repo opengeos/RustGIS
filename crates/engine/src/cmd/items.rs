@@ -1349,18 +1349,24 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
         })?;
         // As when run directly, a step naming a layer is checked against that layer.
         let active_before_conditions = s.active_layer;
-        if let Some(id) = s.named_condition_layer(&spec, &st.params) {
-            s.active_layer = Some(id);
-        }
+        let condition_target = s.named_condition_layer(&spec, &st.params).or(active_before_conditions);
+        s.active_layer = condition_target;
         // And a step naming a standalone table, against that table.
-        let blocked = s.check_conditions(&spec, &st.params).0;
-        // An array's condition target must not replace the handler's execution default.
-        if st.params.get("layer").is_some_and(serde_json::Value::is_array) {
-            s.active_layer = active_before_conditions;
+        let (blocked, table) = s.check_conditions(&spec, &st.params);
+        s.active_layer = active_before_conditions;
+        // Only a top-level scalar selector activates a layer for execution; a condition
+        // target in a list or preview must not replace the handler's default.
+        if matches!(st.params.get("layer"), Some(serde_json::Value::String(_) | serde_json::Value::Number(_))) {
+            s.active_layer = condition_target;
         }
         let blocked = blocked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if let Some(why) = blocked {
             return Err(ErrorCode::with_context(&s.condition_error(&spec, &st.params, why), format!("step {} ({})", i + 1, st.title)));
+        }
+        // Array selectors retain the handler's active default; a preview keeps its own target.
+        let edit_target = if st.params.get("layer").is_some_and(serde_json::Value::is_array) { s.active_layer } else { condition_target };
+        if let Some(e) = s.streamed_edit(&st.command, spec.mutates, spec.label, if table.is_some() { None } else { edit_target }) {
+            return Err(ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.title)));
         }
         // A step that panics fails the task instead of the app (the whole task is one undo step).
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -1805,14 +1805,15 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
         }
         // As when typed directly, a line naming a layer is checked against that layer.
         let active_before_conditions = s.active_layer;
-        if let Some(lid) = s.named_condition_layer(&spec, &params) {
-            s.active_layer = Some(lid);
-        }
+        let condition_target = s.named_condition_layer(&spec, &params).or(active_before_conditions);
+        s.active_layer = condition_target;
         // And a line naming a standalone table, against that table.
         let (blocked, table) = s.check_conditions(&spec, &params);
-        // An array's condition target must not replace the handler's execution default.
-        if params.get("layer").is_some_and(serde_json::Value::is_array) {
-            s.active_layer = active_before_conditions;
+        s.active_layer = active_before_conditions;
+        // Only a top-level scalar selector activates a layer for execution; a condition
+        // target in a list or preview must not replace the handler's default.
+        if matches!(params.get("layer"), Some(serde_json::Value::String(_) | serde_json::Value::Number(_))) {
+            s.active_layer = condition_target;
         }
         if let Some(why) = blocked.unwrap_or_else(|panic| std::panic::resume_unwind(panic)) {
             return Err(ErrorCode::with_context(
@@ -1820,9 +1821,9 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
                 format!("line {n}: {}", crate::project_log::log_identifier(&id)),
             ));
         }
-        // As Session::run does: an edit to a layer read in place would be lost at its next read
-        // (an edit of a table edits no layer).
-        if let Some(e) = s.streamed_edit(&id, mutates, label, if table.is_some() { None } else { s.active_layer }) {
+        // Array selectors retain the handler's active default; a preview keeps its own target.
+        let edit_target = if params.get("layer").is_some_and(serde_json::Value::is_array) { s.active_layer } else { condition_target };
+        if let Some(e) = s.streamed_edit(&id, mutates, label, if table.is_some() { None } else { edit_target }) {
             return Err(ErrorCode::with_context(&e, format!("line {n}")));
         }
         let op = s

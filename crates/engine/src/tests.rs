@@ -47207,3 +47207,53 @@ fn parameter_error_codes_reach_command_results() {
     assert!(session.run("map.move", &json!({"name": map_name, "to": "0"})).is_ok());
     assert!(session.run("map.basemap", &json!({"name": "none", "color": null})).is_ok());
 }
+
+#[test]
+fn tasks_refuse_streamed_edit_before_load_all() {
+    let path = grid_fgb("task-streamed-refusal", 2);
+    let mut s = with_streamed(&path);
+    s.run("task.new", &json!({"name": "Edit then reload", "steps": [
+        {"title": "Edit", "command": "edit.addFeature", "params": {"layer": "Streamed", "geometry": {"type": "Point", "coordinates": [1, 2]}}},
+        {"title": "Reload", "command": "layer.loadAll", "params": {"layer": "Streamed"}}
+    ]})).unwrap();
+    let result = s.run("task.run", &json!({"task": "Edit then reload"}));
+    let _ = std::fs::remove_file(path);
+    let error = result.unwrap_err();
+    assert!(error.contains("step 1 (Edit)") && error.contains("read in place"), "{error}");
+    assert!(s.map().layer_by_name("Streamed").unwrap().is_streamed());
+}
+
+#[test]
+fn composite_array_edits_keep_active_guard_target() {
+    let path = grid_fgb("composite-array-edit", 2);
+    for scripted in [false, true] {
+        for active_stream in [false, true] {
+            let mut s = with_streamed(&path);
+            let resident = s.map().layer_by_name("Cities").unwrap().id;
+            let stream = s.map().layer_by_name("Streamed").unwrap().id;
+            s.active_layer = Some(if active_stream { stream } else { resident });
+            let params = json!({"layer": [if active_stream { "Cities" } else { "Streamed" }],
+                "field": "guard_x", "create": true, "property": "x", "unit": "deg", "scope": "all"});
+            let result = if scripted {
+                s.run("script.run", &json!({"script": format!("edit.calculateGeometry {params}")}))
+            } else {
+                s.run(
+                    "task.new",
+                    &json!({"name": "Calculate", "steps": [
+                        {"title": "Calculate", "command": "edit.calculateGeometry", "params": params}
+                    ]}),
+                )
+                .unwrap();
+                s.run("task.run", &json!({"task": "Calculate"}))
+            };
+            if active_stream {
+                assert!(result.unwrap_err().contains("read in place"));
+            } else {
+                result.unwrap();
+                assert!(s.map().layer(resident).unwrap().dataset.fields.iter().any(|f| f.name == "guard_x"));
+            }
+            assert!(!s.map().layer(stream).unwrap().dataset.fields.iter().any(|f| f.name == "guard_x"));
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
