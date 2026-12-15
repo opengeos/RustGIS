@@ -366,6 +366,8 @@ struct Built {
     not_placed: usize,
     kept_callouts: usize,
     lost_callouts: usize,
+    /// Lines to labels repel moved apart whose class has no callouts (#4528).
+    lost_repels: usize,
     astray: usize,
     unplaced: usize,
     unplaced_features: usize,
@@ -1806,6 +1808,9 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
     let callout_fields = sites.iter().any(|((_, i), site)| site.callout && by_callout(*i));
     // Labels a callout moved that keep their feature's point.
     let (mut kept_callouts, mut lost_callouts) = (0usize, 0usize);
+    // Lines to labels repel moved apart (#4528) whose class has no callouts, so its annotation
+    // draws none.
+    let mut lost_repels = 0usize;
     // Texts cut to their most characters, said once.
     let mut cut = 0usize;
     // Labels along lines made upright points on them (not those moved by hand), and of them those
@@ -1959,6 +1964,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
                 };
                 attrs.push(number(angle));
             }
+            lost_repels += usize::from(class.repel.is_some() && class.callout.is_none() && site.is_some_and(|site| site.callout));
             if callout_fields {
                 // The feature's own point, in longitude and latitude, for a label the map draws a line from.
                 let moved_by_callout = by_callout(i) && !along_line;
@@ -2054,6 +2060,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         not_placed,
         kept_callouts,
         lost_callouts,
+        lost_repels,
         astray: astray.get(),
         unplaced: unplaced.get(),
         unplaced_features,
@@ -2081,6 +2088,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         not_placed,
         kept_callouts,
         lost_callouts,
+        lost_repels,
         astray,
         unplaced,
         unplaced_features,
@@ -2160,6 +2168,12 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         )
     });
     let callouts_lost_note = (lost_callouts > 0).then(|| lost_lines_note(&ds.name, lost_callouts));
+    let repels_lost_note = (lost_repels > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} line(s) to labels moved apart (repel) weren't kept, as their class has callouts off: those labels have no line",
+            [("name", ds.name.clone().into()), ("n", lost_repels.to_string().into())],
+        )
+    });
     if let Some(held) = held {
         s.notify(held, false);
     }
@@ -2197,7 +2211,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
     if let Some(note) = not_placed_note {
         s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
     }
-    if let Some(note) = callouts_lost_note {
+    for note in [callouts_lost_note, repels_lost_note].into_iter().flatten() {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = callouts_kept_note {

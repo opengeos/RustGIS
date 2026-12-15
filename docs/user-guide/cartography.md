@@ -1183,7 +1183,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   its text end follows the text, and turning **Callouts** off on the annotation hides the lines. The
   conversion says how many labels keep their feature's place, and how many lines it couldn't keep
   (a point with no longitude and latitude). A project with these lines requires the `label-callout-from`
-  capability: an older version refuses it instead of drawing the annotation without them.
+  capability: an older version refuses it instead of drawing the annotation without them. The lines
+  of labels moved apart by Repel are kept only where the class has callouts on; the conversion says
+  how many it left out.
 - **Label classes** label different features differently, such as large cities in larger text.
   Each class has a SQL clause choosing its features, and its own field, text symbol, placement
   and visibility range. Each class labels every feature its clause matches, the **Default**

@@ -95,6 +95,24 @@ fn without_callouts_the_annotation_has_no_line_fields() {
     assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("callout")));
 }
 
+/// A class that repels (#4528) without callouts draws lines the annotation has no setting to draw:
+/// they are dropped, and said.
+#[test]
+fn the_lines_of_labels_moved_apart_are_said_to_be_dropped() {
+    let mut s = world();
+    let repel = json!({"layer": "Cities", "repel": {"maxOverlaps": null}, "clearance": 10, "otherPositions": false});
+    s.run("labels.placement", &repel).unwrap();
+    let before = lines(&s, "Cities");
+    assert!(!before.is_empty(), "the sample view leaves some city labels moved apart, with a line");
+    let mark = s.notice_mark();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    assert!(lines(&s, "Cities Annotation").is_empty(), "the annotation draws none");
+    let said: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).cloned().collect();
+    let expected = format!("Cities Annotation: {} line(s) to labels moved apart (repel) weren't kept", before.len());
+    assert!(said.len() == 1 && said[0].text.starts_with(&expected), "{expected}: {:?}", said.iter().map(|n| &n.text).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_label_moved_by_hand_keeps_its_line_too() {
     let mut s = crowded();
