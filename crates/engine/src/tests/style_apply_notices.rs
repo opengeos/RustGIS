@@ -158,6 +158,7 @@ fn a_service_refresh_keeps_callout_lines_whose_fields_the_service_dropped_and_sa
     }
     s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = line(["dropped_x", "dropped_y"]);
     s.map_mut().layer_mut(id).unwrap().labels.enabled = true;
+    s.map_mut().layer_mut(id).unwrap().labels.default.callout = Some(60.0);
     let mark = s.notice_mark();
     s.run("service.refresh", &json!({"layer": id})).unwrap();
     let notes = coded(&s, mark, LossCode::DroppedCalloutLine);

@@ -3714,7 +3714,8 @@ impl LabelClass {
     /// Whether this class has a callout line setting `ds` can't give: a field it starts at is
     /// missing or isn't numeric. The map then draws its labels without a line, from their own point.
     pub fn callout_line_unread(&self, ds: &Dataset) -> bool {
-        self.callout_from.as_ref().is_some_and(|f| !callout_fields_read(ds, f))
+        // With callouts off the class draws no line, so its line fields are not needed.
+        self.callout.is_some() && self.callout_from.as_ref().is_some_and(|f| !callout_fields_read(ds, f))
     }
 
     /// Where feature `id`'s label was moved to by hand, if it was.
@@ -4679,13 +4680,16 @@ impl Labeling {
         })
     }
 
-    /// Takes the callout line setting off every class `unread` says of, returning their names.
+    /// Takes the callout line setting off every class `unread` says of, returning the names of those
+    /// that drew lines (a class with callouts off draws none, so it loses nothing to say).
     pub fn drop_callout_lines(&mut self, unread: impl Fn(&[String; 2]) -> bool) -> Vec<String> {
         let mut dropped = Vec::new();
         for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
             if c.callout_from.as_ref().is_some_and(&unread) {
                 c.callout_from = None;
-                dropped.push(c.name.clone());
+                if c.callout.is_some() {
+                    dropped.push(c.name.clone());
+                }
             }
         }
         dropped

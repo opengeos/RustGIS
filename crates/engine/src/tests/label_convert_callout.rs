@@ -201,6 +201,7 @@ fn a_saved_line_setting_the_layer_cannot_read_is_kept_and_said_on_opening() {
         let mut v = clean.clone();
         v["maps"][0]["layers"][0]["labels"]["callout_from"] = setting;
         v["maps"][0]["layers"][0]["labels"]["enabled"] = json!(labels_on);
+        v["maps"][0]["layers"][0]["labels"]["callout"] = json!(60.0);
         let s = Session::new(Project::from_json(&v.to_string()).unwrap());
         let kept = s.map().layers[0].labels.default.callout_from.is_some();
         let notes: Vec<String> = s
@@ -348,6 +349,7 @@ fn a_layer_file_with_an_unread_line_setting_says_so_once_and_a_later_one_does_no
     let mut layer = s.map().layers[0].clone();
     layer.labels.enabled = true;
     layer.labels.default.callout_from = Some(["no_x".into(), "no_y".into()]);
+    layer.labels.default.callout = Some(60.0);
     let mark = s.notice_mark();
     s.run("layer.addLayerFile", &json!({"text": serde_json::to_string(&layer).unwrap()})).unwrap();
     assert_eq!(coded(&s, mark), 1, "said as it is added");
@@ -355,4 +357,22 @@ fn a_layer_file_with_an_unread_line_setting_says_so_once_and_a_later_one_does_no
     let mark = s.notice_mark();
     s.run("layer.addLayerFile", &json!({"text": serde_json::to_string(&layer).unwrap()})).unwrap();
     assert_eq!(coded(&s, mark), 0, "a later, clean one says nothing about the first");
+}
+
+/// A class with callouts off draws no line, so its line fields are no reason to refuse a paste or
+/// to say lines are lost (#4558).
+#[test]
+fn a_class_with_callouts_off_needs_no_line_fields() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
+    let from = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    s.map_mut().layer_mut(from).unwrap().labels.default.callout = None;
+    s.run("layer.copySymbology", &json!({"layer": "Cities Annotation"})).unwrap();
+    let mark = s.notice_mark();
+    let pasted = s.run("layer.pasteSymbology", &json!({"layer": "Countries Annotation"}));
+    assert!(pasted.is_ok(), "{pasted:?}");
+    assert!(!dropped_line_notice(&s, mark), "no line was drawn, so none is lost");
+    let target = s.map().layer_by_name("Countries Annotation").unwrap();
+    assert!(!target.labels.default.callout_line_unread(&target.dataset));
 }

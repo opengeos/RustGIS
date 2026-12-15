@@ -127,7 +127,10 @@ fn named_fields(l: &Layer, label_expressions: &[String]) -> Vec<(String, FieldTy
                 names.push(&c.field);
             }
             names.extend(c.guide.iter().filter_map(|g| g.field.as_deref()));
-            names.extend(c.callout_from.iter().flatten().map(String::as_str));
+            // (With callouts off a class draws no line, so it needs no line fields.)
+            if c.callout.is_some() {
+                names.extend(c.callout_from.iter().flatten().map(String::as_str));
+            }
         }
     }
     let mut fields: Vec<(String, FieldType)> = Vec::new();

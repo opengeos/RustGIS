@@ -5603,6 +5603,7 @@ mod tests {
         layer.labels.classes.push(class);
         layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
         layer.labels.enabled = true;
+        layer.labels.default.callout = Some(60.0);
         let previous = layer.replacement_revision();
         layer.refresh_replaced_source().unwrap();
         assert!(layer.labels.default.callout_from.is_some(), "kept: the columns may come back");
