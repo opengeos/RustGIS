@@ -477,7 +477,10 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
             // Kept, as the expressions above are: a field may come back, and with it the lines.
             let name = crate::clip(&layer.name, 60);
-            line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
+            // (Labels that are off draw nothing, so there is no line to lose.)
+            if layer.labels.enabled {
+                line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
+            }
             if !moved_classes.is_empty() {
                 // Named with its layer, for one notice for the refresh.
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));

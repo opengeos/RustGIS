@@ -157,6 +157,7 @@ fn a_service_refresh_keeps_callout_lines_whose_fields_the_service_dropped_and_sa
         assert!(coded(&s, mark, LossCode::DroppedCalloutLine).is_empty(), "{:?}", said(&s, mark));
     }
     s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = line(["dropped_x", "dropped_y"]);
+    s.map_mut().layer_mut(id).unwrap().labels.enabled = true;
     let mark = s.notice_mark();
     s.run("service.refresh", &json!({"layer": id})).unwrap();
     let notes = coded(&s, mark, LossCode::DroppedCalloutLine);
@@ -164,6 +165,11 @@ fn a_service_refresh_keeps_callout_lines_whose_fields_the_service_dropped_and_sa
     assert!(notes[0].starts_with("1 label class(es) in the refreshed service layers"), "{notes:?}");
     assert!(notes[0].contains("drawn without a line until the fields return"), "{notes:?}");
     assert!(s.map().layer(id).unwrap().labels.default.callout_from.is_some(), "kept: the fields may come back");
+    // Labels that are off draw nothing, so no line is lost and nothing is said.
+    s.map_mut().layer_mut(id).unwrap().labels.enabled = false;
+    let mark = s.notice_mark();
+    s.run("service.refresh", &json!({"layer": id})).unwrap();
+    assert!(coded(&s, mark, LossCode::DroppedCalloutLine).is_empty(), "{:?}", said(&s, mark));
 }
 
 /// Many classes on missing fields, with long names, are said in a notice of bounded size that the
