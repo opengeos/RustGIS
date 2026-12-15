@@ -1361,7 +1361,7 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
     a.held().bands.get(band).ok_or("no such band")?;
     bfr.held().bands.get(band).ok_or_else(|| format!("{} has no band {}", bfr.held().name, band + 1))?;
     let out_name = name(p, format!("{}_change", a.held().name))?;
-    let (before, after) = (a.layer_name().to_string(), bfr.layer_name().to_string());
+    let (first, second) = (a.layer_name().to_string(), bfr.layer_name().to_string());
     Ok(Box::new(move || {
         let (a, bfr) = (a.read()?, bfr.read()?);
         let av = &a.bands.get(band).ok_or("no such band")?.data;
@@ -1415,29 +1415,29 @@ pub(crate) fn change_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         )?;
         let mut notes = Vec::new();
         if !same {
-            let note = super::workflows::resampled_note(&after, &before, warp::Resampling::Nearest.id());
+            let note = super::workflows::resampled_note(&second, &first, warp::Resampling::Nearest.id());
             notes.push((LossCode::ApproximatedResampled, note));
         }
         let cells = |n: usize| if n == 1 { "1 cell".to_string() } else { format!("{n} cells") };
         let (outside, zero) = (outside.into_inner(), zero.into_inner());
         if outside > 0 {
-            notes.push((LossCode::DroppedOutsideInput, format!("{before}: {} outside {after} left without a value", cells(outside))));
+            notes.push((LossCode::DroppedOutsideInput, format!("{first}: {} outside {second} left without a value", cells(outside))));
         }
         // Both kinds of dropped values in one notice (one per kind).
         let what = if method == "ratio" { "a ratio" } else { "a percent change" };
         let dropped: Vec<String> = (zero > 0)
-            .then(|| format!("{} left without a value where {before} is 0, as {what} has no answer there", cells(zero)))
+            .then(|| format!("{} left without a value where {first} is 0, as {what} has no answer there", cells(zero)))
             .into_iter()
             .chain(rasterops::past_f32_note(past.into_inner()))
             .collect();
         if !dropped.is_empty() {
-            notes.push((LossCode::DroppedValue, format!("{before} {method} {after}: {}", dropped.join("; "))));
+            notes.push((LossCode::DroppedValue, format!("{first} {method} {second}: {}", dropped.join("; "))));
         }
         // A result with no cell is no use: say why instead of adding it.
         if !rasterops::has_values(&out, width)? {
             let why: Vec<&str> = notes.iter().map(|(_, note)| note.as_str()).collect();
             let why = if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) };
-            return Err(format!("{before} {method} {after} leaves no cell with a value{why}"));
+            return Err(format!("{first} {method} {second} leaves no cell with a value{why}"));
         }
         let then: Option<super::workflows::Then> = (!notes.is_empty()).then(|| {
             Box::new(move |s: &mut Session, _: &mut Value| {
