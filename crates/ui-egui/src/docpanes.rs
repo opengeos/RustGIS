@@ -555,22 +555,6 @@ fn decode_png(png: &[u8], max_side: u32) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
-/// Picks a folder to add as a data store.
-#[cfg(not(target_arch = "wasm32"))]
-fn add_data_store(app: &mut RustGisApp, picked: Option<String>) -> Result<Value, String> {
-    let Some(dir) = picked else { return Ok(Value::Null) };
-    let _ = run(app, "share.dataStore", json!({"path": dir}));
-    Ok(Value::Null)
-}
-
-/// Picks a file to upload to a data store.
-#[cfg(not(target_arch = "wasm32"))]
-fn upload_share_file(app: &mut RustGisApp, picked: Option<String>) -> Result<Value, String> {
-    let Some(f) = picked else { return Ok(Value::Null) };
-    let _ = run(app, "share.upload", json!({"path": f}));
-    Ok(Value::Null)
-}
-
 /// Shared items (Publish › Share As › Jobs) with their Manage tools, and the data stores.
 pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui, t);
@@ -621,10 +605,36 @@ pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
         if ui.button(tl!("Add Data Store…")).clicked() {
-            let _ = app.ask_folder(None, add_data_store);
+            let opened = app.session.opened;
+            let _ = app.ask_folder(None, move |app, picked| {
+                let Some(dir) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened {
+                    crate::stale_pick(app, "the project");
+                    return Ok(Value::Null);
+                }
+                let _ = run(app, "share.dataStore", json!({"path": dir}));
+                Ok(Value::Null)
+            });
         }
         if !stores.is_empty() && ui.button(tl!("Upload File…")).clicked() {
-            let _ = app.ask_open_file(None, &[], None, upload_share_file);
+            let opened = app.session.opened;
+            let store = app.session.project.data_stores.first().map(|d| (d.name.clone(), d.path.clone()));
+            let _ = app.ask_open_file(None, &[], None, move |app, picked| {
+                let Some(f) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened {
+                    crate::stale_pick(app, "the project");
+                    return Ok(Value::Null);
+                }
+                let Some((name, path)) = store else { return Ok(Value::Null) };
+                let same =
+                    app.session.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(&name)).is_some_and(|d| d.path == path);
+                if !same {
+                    crate::stale_pick(app, "the data store");
+                    return Ok(Value::Null);
+                }
+                let _ = run(app, "share.upload", json!({"path": f, "store": name}));
+                Ok(Value::Null)
+            });
         }
     });
 }

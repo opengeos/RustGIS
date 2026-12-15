@@ -147,18 +147,19 @@ fn gone(app: &RustGisApp, f: &Form) -> bool {
 
 /// Sets the chosen replacement on the repair form, or keeps it for the frame's local form while
 /// the dialog is drawn (a synchronous test picker answers while the form is taken out). A stale
-/// answer for a closed or replaced form is dropped.
+/// answer for a closed or replaced form is dropped with a notice.
 #[cfg(not(target_arch = "wasm32"))]
 fn repair_path_picked(
     app: &mut RustGisApp,
     picked: Option<String>,
     slot: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    opened: u64,
     owner: &crate::dialogs::MapOwner,
     target: Target,
     saved: &str,
 ) -> Result<serde_json::Value, String> {
     let Some(path) = picked else { return Ok(serde_json::Value::Null) };
-    let open = app.dialogs.open == Some("repairSource");
+    let open = app.dialogs.open == Some("repairSource") && app.dialogs.opened == opened;
     let matched =
         app.dialogs.repair.as_ref().is_some_and(|form| open && form.owner == *owner && form.target == target && form.saved == saved);
     if matched {
@@ -181,6 +182,7 @@ fn choose_repair_path(
     app: &mut RustGisApp,
     folder: bool,
     slot: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    opened: u64,
     owner: &crate::dialogs::MapOwner,
     target: Target,
     saved: &str,
@@ -188,12 +190,14 @@ fn choose_repair_path(
     let slot = slot.clone();
     let owner = owner.clone();
     let saved = saved.to_string();
-    let then = move |app: &mut RustGisApp, picked: Option<String>| repair_path_picked(app, picked, &slot, &owner, target, &saved);
+    let then = move |app: &mut RustGisApp, picked: Option<String>| repair_path_picked(app, picked, &slot, opened, &owner, target, &saved);
     let _ = if folder { app.ask_folder(None, then) } else { app.ask_open_file(None, &[], Some(tl!("Data")), then) };
 }
 
 /// Shows the captured source and runs the appropriate undoable repair command.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let opened = app.dialogs.opened;
     let Some(f) = app.dialogs.repair.take() else {
         app.dialogs.open = None;
         return;
@@ -247,10 +251,10 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 let saved = f.saved.clone();
                 ui.horizontal(|ui| {
                     if ui.button(tl!("Choose File…")).clicked() {
-                        choose_repair_path(app, false, &picked, &owner, target, &saved);
+                        choose_repair_path(app, false, &picked, opened, &owner, target, &saved);
                     }
                     if ui.button(tl!("Choose Folder…")).clicked() {
-                        choose_repair_path(app, true, &picked, &owner, target, &saved);
+                        choose_repair_path(app, true, &picked, opened, &owner, target, &saved);
                     }
                 });
                 if let Some(path) = picked.borrow_mut().take() {

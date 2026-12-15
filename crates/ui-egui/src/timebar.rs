@@ -117,9 +117,14 @@ pub fn export(app: &mut RustGisApp) -> Result<Value, String> {
         return Err("exporting time animations needs the desktop app".into());
     }
     let name = crate::i18n::fmt("{map} time.gif", &[("map", &app.session.map().name)]);
-    app.ask_save(&name, &["gif"], tl!("Animated GIF"), move |app, picked| match picked {
-        Some(path) => app.run("time.export", json!({"path": path})),
-        None => Ok(Value::Null),
+    let owner = crate::dialogs::MapOwner::of(&app.session);
+    app.ask_save(&name, &["gif"], tl!("Animated GIF"), move |app, picked| {
+        let Some(path) = picked else { return Ok(Value::Null) };
+        if !owner.holds(&app.session) {
+            crate::stale_pick(app, "the project or map");
+            return Ok(Value::Null);
+        }
+        app.run("time.export", json!({"path": path}))
     })
 }
 

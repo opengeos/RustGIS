@@ -112,6 +112,10 @@ pub struct Dialogs {
     /// The request id owning `orbit_picking`, so a stale answer cannot clear a newer picker.
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the browser has no system file picker"))]
     pub(crate) orbit_request: Option<u64>,
+    /// Export Features' or Export Table's file picker is open: the button waits for it.
+    pub export_picking: bool,
+    /// The request id owning `export_picking`, so a stale answer cannot clear a newer picker.
+    pub(crate) export_request: Option<u64>,
     /// The layer Export Features was opened on (its id and instance), exported whatever is
     /// selected while the dialog stays open.
     pub export_layer: Option<(u32, u64)>,
@@ -171,6 +175,13 @@ pub enum DxfSource {
 }
 
 impl Dialogs {
+    /// Replaces the whole dialog state with `next`, advancing the opening generation from this
+    /// one so a picker answering for the old dialog cannot match the replacement.
+    pub(crate) fn replace_with(&mut self, mut next: Self) {
+        next.opened = self.opened.wrapping_add(1);
+        *self = next;
+    }
+
     /// Opens Add Field, Calculate Field or Export Table (`which`) on standalone table `id`.
     pub fn open_on_table(&mut self, which: &str, s: &Session, id: u32) -> Result<(), String> {
         // The name kept is a `&'static str`, as `open` keeps it.
@@ -1266,7 +1277,9 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
     if into_existing {
         ui.label(egui::RichText::new(tl!("Pick the GeoPackage next. Its other tables are kept.")).small().weak());
     }
-    buttons(app, ui, if web { "Download" } else { "Export…" }, |app| {
+    let mut started = false;
+    let clicked = buttons_enabled(app, ui, if web { "Download" } else { "Export…" }, !app.dialogs.export_picking, |app| {
+        app.dialogs.error = None;
         let mut p = json!({"format": app.dialogs.mode});
         let (command, key, target) = if table {
             ("ui.exportTable", "table", app.dialogs.export_table)
@@ -1281,8 +1294,11 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
             p["mode"] = json!(app.dialogs.gpkg_mode);
             p["tableName"] = json!(app.dialogs.text);
         }
-        app.run(command, p).map(|_| ())
-    })
+        let result = app.run(command, p)?;
+        started = web || !result.is_null();
+        Ok(())
+    });
+    clicked && started
 }
 
 /// Add Delimited Text's separators: (code, name).

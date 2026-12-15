@@ -1858,16 +1858,32 @@ fn rectangle([w, s, e, n]: [f64; 4]) -> Geometry {
 /// A file of features, read and merged on a thread of their own.
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_file(app: &mut RustGisApp) {
+    if app.ui.stac.loading.is_some() {
+        app.ui.stac.error = Some(tl!("The search area is still loading: clear or cancel it first").to_string());
+        return;
+    }
     let opened = app.session.opened;
     let epoch = app.ui.stac.area_epoch;
+    let slot: Slot<Result<Loaded, String>> = Slot::default();
+    app.ui.stac.loading = Some((tl!("the chosen file").to_string(), slot.clone()));
+    let reserved = slot;
     let _ = app.ask_open_file(None, &[], None, move |app, picked| {
-        let Some(path) = picked else { return Ok(serde_json::Value::Null) };
-        if app.session.opened != opened || app.ui.stac.area_epoch != epoch {
+        let still_ours = app.ui.stac.loading.as_ref().is_some_and(|(_, s)| std::sync::Arc::ptr_eq(s, &reserved));
+        let Some(path) = picked else {
+            if still_ours {
+                app.ui.stac.loading = None;
+            }
+            return Ok(serde_json::Value::Null);
+        };
+        if app.session.opened != opened || app.ui.stac.area_epoch != epoch || !still_ours {
+            if still_ours {
+                app.ui.stac.loading = None;
+            }
             crate::stale_pick(app, "the project or search area");
             return Ok(serde_json::Value::Null);
         }
         let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-        start_loading(app, name, move || rustgis_engine::cmd::stac_area::load_file(&path));
+        start_loading_into(app, name, reserved, move || rustgis_engine::cmd::stac_area::load_file(&path));
         Ok(serde_json::Value::Null)
     });
 }
@@ -1879,7 +1895,16 @@ fn start_loading(app: &mut RustGisApp, what: String, job: impl FnOnce() -> Resul
         land(app, job());
         return;
     }
-    let slot: Slot<Result<Loaded, String>> = Slot::default();
+    start_loading_into(app, what, Slot::default(), job);
+}
+
+/// Starts `job` into a reserved result slot, keeping it as the area's one load.
+fn start_loading_into(
+    app: &mut RustGisApp,
+    what: String,
+    slot: Slot<Result<Loaded, String>>,
+    job: impl FnOnce() -> Result<Loaded, String> + Send + 'static,
+) {
     let out = slot.clone();
     let spawned = std::thread::Builder::new().name("stac-area".into()).spawn(move || {
         let answer = job();
@@ -1887,7 +1912,12 @@ fn start_loading(app: &mut RustGisApp, what: String, job: impl FnOnce() -> Resul
     });
     match spawned {
         Ok(_) => app.ui.stac.loading = Some((what, slot)),
-        Err(e) => app.ui.stac.error = Some(i18n::fmt("Couldn't start reading: {e}", &[("e", &e.to_string())])),
+        Err(e) => {
+            if app.ui.stac.loading.as_ref().is_some_and(|(_, s)| std::sync::Arc::ptr_eq(s, &slot)) {
+                app.ui.stac.loading = None;
+            }
+            app.ui.stac.error = Some(i18n::fmt("Couldn't start reading: {e}", &[("e", &e.to_string())]));
+        }
     }
 }
 

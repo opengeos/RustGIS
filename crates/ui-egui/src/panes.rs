@@ -3352,6 +3352,8 @@ pub struct GpForm {
     pub tool_run: Option<ToolJob>,
     /// The tool whose Run is waiting at a blank output's Save As picker.
     pub picking_save: Option<&'static str>,
+    /// Counts tool form openings so a picker answering for an earlier form is discarded.
+    pub generation: u64,
     /// Files picked in the browser for file parameters, which have no paths there: (name,
     /// contents), sent with the run while the parameter still shows that name.
     pub files: HashMap<&'static str, (String, Vec<u8>)>,
@@ -3668,6 +3670,8 @@ impl GpForm {
     /// or a mask would (#1517). A built-in tool's is filled as before; the form shows Generate
     /// Tessellation's, the only one, when its options ask for it (`applies`).
     pub fn open(&mut self, tool: Option<&'static str>, s: &Session) {
+        self.generation = self.generation.wrapping_add(1);
+        self.picking_save = None;
         self.tool = tool;
         self.values.clear();
         self.tables.clear();
@@ -4403,8 +4407,9 @@ fn finish_tool_run(
     ctx: egui::Context,
     opened: u64,
 ) -> Result<Value, String> {
+    let generation = app.gp.generation;
     if app.session.opened != opened || app.gp.tool != Some(spec.id) {
-        if app.gp.picking_save == Some(spec.id) {
+        if app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
             app.gp.picking_save = None;
         }
         return Ok(Value::Null);
@@ -4419,6 +4424,12 @@ fn finish_tool_run(
             let next = ctx.clone();
             app.gp.picking_save = Some(spec.id);
             let result = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
+                if app.gp.generation != generation {
+                    if picked.is_some() {
+                        crate::stale_pick(app, "the tool form");
+                    }
+                    return Ok(Value::Null);
+                }
                 if app.gp.picking_save == Some(spec.id) {
                     app.gp.picking_save = None;
                 }
@@ -4430,7 +4441,7 @@ fn finish_tool_run(
                 app.gp.values.insert(param, path);
                 finish_tool_run(app, spec, next, opened)
             });
-            if result.is_err() && app.gp.picking_save == Some(spec.id) {
+            if result.is_err() && app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
                 app.gp.picking_save = None;
             }
             return result;
@@ -4886,10 +4897,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     format!("{}.{}", named_after.and_then(|n| app.gp.values.get(n)).map(String::as_str).unwrap_or("output"), ext)
                 });
                 let tool = spec.id;
+                let generation = app.gp.generation;
                 let _ = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
                     if let Some(path) = picked {
-                        if app.gp.tool != Some(tool) {
-                            crate::stale_pick(app, "the tool");
+                        if app.gp.tool != Some(tool) || app.gp.generation != generation {
+                            crate::stale_pick(app, "the tool form");
                             return Ok(Value::Null);
                         }
                         app.gp.values.insert(param, path);
@@ -5025,11 +5037,12 @@ fn pick_tool_folder_or_save(
     param: &'static str,
     label: &str,
 ) {
+    let generation = app.gp.generation;
     if d.kind == "folder" {
         let _ = app.ask_folder(None, move |app, picked| {
             if let Some(path) = picked {
-                if app.gp.tool != Some(tool) {
-                    crate::stale_pick(app, "the tool");
+                if app.gp.tool != Some(tool) || app.gp.generation != generation {
+                    crate::stale_pick(app, "the tool form");
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);
@@ -5041,8 +5054,8 @@ fn pick_tool_folder_or_save(
         let name = save_name(app.gp.values.get(param), d.default.as_ref().and_then(Value::as_str), &exts);
         let _ = app.ask_save(&name, &exts, label, move |app, picked| {
             if let Some(path) = picked {
-                if app.gp.tool != Some(tool) {
-                    crate::stale_pick(app, "the tool");
+                if app.gp.tool != Some(tool) || app.gp.generation != generation {
+                    crate::stale_pick(app, "the tool form");
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);

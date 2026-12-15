@@ -328,7 +328,7 @@ pub fn open_new(app: &mut RustGisApp, kind: &str) -> Result<(), String> {
         app,
         State { kind: kind.into(), credentials: if kind == "s3" { "keys".into() } else { String::new() }, ..Default::default() },
     );
-    app.dialogs = crate::dialogs::Dialogs { open: Some("newConnection"), ..Default::default() };
+    app.dialogs.replace_with(crate::dialogs::Dialogs { open: Some("newConnection"), ..Default::default() });
     Ok(())
 }
 
@@ -352,7 +352,7 @@ pub fn open_edit(app: &mut RustGisApp, id: &str) -> Result<(), String> {
             ..Default::default()
         },
     );
-    app.dialogs = crate::dialogs::Dialogs { open: Some("editConnection"), ..Default::default() };
+    app.dialogs.replace_with(crate::dialogs::Dialogs { open: Some("editConnection"), ..Default::default() });
     Ok(())
 }
 
@@ -1141,7 +1141,7 @@ pub(crate) fn choose(app: &mut RustGisApp, request: LoginRequest) {
         return;
     }
     replace_form(app, State { request: Some(request), ..Default::default() });
-    app.dialogs = crate::dialogs::Dialogs { open: Some("chooseConnection"), ..Default::default() };
+    app.dialogs.replace_with(crate::dialogs::Dialogs { open: Some("chooseConnection"), ..Default::default() });
 }
 
 pub(crate) fn chooser(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
@@ -1232,7 +1232,7 @@ fn poll_requests(app: &mut RustGisApp) {
         }
         if request.kind == WEB && request.reason == LoginReason::Connection {
             replace_form(app, State { request: Some(request), ..Default::default() });
-            app.dialogs = crate::dialogs::Dialogs { open: Some("chooseConnection"), ..Default::default() };
+            app.dialogs.replace_with(crate::dialogs::Dialogs { open: Some("chooseConnection"), ..Default::default() });
             break;
         }
         let list = candidates(app, &request);
@@ -2224,7 +2224,7 @@ pub fn open_chooser(app: &mut RustGisApp) -> Result<(), String> {
     ch.picked.clear();
     ch.error = None;
     ch.auto = false;
-    app.dialogs = crate::dialogs::Dialogs { open: Some("s3Connections"), ..Default::default() };
+    app.dialogs.replace_with(crate::dialogs::Dialogs { open: Some("s3Connections"), ..Default::default() });
     Ok(())
 }
 

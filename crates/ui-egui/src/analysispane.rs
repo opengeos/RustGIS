@@ -348,13 +348,17 @@ fn convert_layer(app: &mut RustGisApp) -> Result<(), String> {
         app.run_offering("data.convert", &name, params, None)?;
         Ok(())
     } else {
-        let opened = app.session.opened;
+        let owner = crate::dialogs::MapOwner::of(&app.session);
+        let layer_target = app.session.map().layer_by_name(&layer).map(|l| (l.id, l.instance_id()));
         let layer = app.workflow.layer.clone();
         let format = app.workflow.format.clone();
         app.ask_save(&name, &[ext.as_str()], tl!("Converted data"), move |app, picked| {
             let Some(path) = picked else { return Ok(Value::Null) };
-            if app.session.opened != opened || app.workflow.layer != layer || app.workflow.format != format {
-                crate::stale_pick(app, "the project, layer or format");
+            let layer_alive = layer_target.is_some_and(|(id, instance)| {
+                owner.holds(&app.session) && app.session.map().layer(id).is_some_and(|l| l.instance_id() == instance)
+            });
+            if !layer_alive || app.workflow.layer != layer || app.workflow.format != format {
+                crate::stale_pick(app, "the project, map, layer or format");
                 return Ok(Value::Null);
             }
             params["path"] = json!(path);
