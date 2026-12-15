@@ -17,6 +17,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-cancel-{boundaries}-{shard}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
     std::fs::create_dir_all(&dir.0).unwrap();
+    // Where ArcGIS packages unpack, beside `dir` rather than in it (see `exercise`).
+    let packages = Dir(dir.0.with_file_name(format!("rustgis-cancel-packages-{boundaries}-{shard}-{}", std::process::id())));
     let out = |f: &str| dir.0.join(f).display().to_string();
     // Every shard must reach `run_case` in the exact same order so `idx % shards` partitions the
     // cases cleanly without overlap or gaps; shard-gated special blocks must never call `run_case`
@@ -323,6 +325,14 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             read(&s, "layer.addData", &json!({"path": path}));
             limit.set(before);
         });
+        // Line Of Sight reads the part of a file read in place under its line ahead (#4597).
+        let mut sight = Session::new(s.project.clone());
+        crate::cmd::raster::HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            sight.run("layer.addData", &json!({"path": path})).unwrap();
+            limit.set(before);
+        });
+        read(&sight, "analysis.lineOfSight", &json!({"layer": "tiled", "from": [10.1, 45.5], "to": [10.9, 45.5]}));
     }
     {
         use base64::Engine;
@@ -345,6 +355,22 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         .collect();
     std::fs::write(out("many.geojson"), json!({"type": "FeatureCollection", "features": many}).to_string()).unwrap();
     read(&s, "layer.addData", &json!({"path": out("many.geojson"), "stream": true}));
+    // An ArcGIS package (#4159): unpacked, and its datasets read, on the same read.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+        let pkinfo = "<pkinfo><name>Towns</name><version>3.1</version><type>Layer Package</type></pkinfo>";
+        let towns = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[10,45]}}]}"#;
+        for (name, text) in [("esriinfo/item.pkinfo", pkinfo), ("p30/towns.geojson", towns)] {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(text.as_bytes().to_vec()))).unwrap();
+        }
+        std::fs::write(out("Towns.lpkx"), w.finish().unwrap().into_inner()).unwrap();
+        s.set_packages_folder(Some(packages.0.clone()));
+        read(&s, "layer.addData", &json!({"path": out("Towns.lpkx")}));
+        s.set_packages_folder(None);
+    }
     // A QGIS style beside a file is read after it on the same read, its checks part of the read's
     // (#882 piece 15): a Cancel at any of them lands neither the layer nor its style.
     s.run("share.exportLayer", &json!({"layer": "Cities", "path": out("styled.geojson")})).unwrap();
@@ -808,7 +834,7 @@ fn session(fixture: &Session) -> Session {
     // restore recreates the same fixture bytes with new file identities between runs. Refresh
     // only at this fresh-session boundary, never before the immediate retry after Cancel.
     for layer in &mut s.map_mut().layers {
-        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place)
+        if let Some(raster) = layer.raster.as_mut().filter(|r| r.in_place || r.tiled)
             && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
             && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
         {
@@ -816,6 +842,7 @@ fn session(fixture: &Session) -> Session {
         }
     }
     s.active_layout = fixture.active_layout;
+    s.set_packages_folder(fixture.packages_folder.clone());
     s.active_layer = fixture.active_layer;
     for name in ["Cities before", "Cities", "Cities redo"] {
         let id = s.map().layers.iter().find(|l| l.name.starts_with("Cities")).unwrap().id;
@@ -902,10 +929,23 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
             let _ = std::fs::remove_dir_all(root);
         }
     };
+    // An ArcGIS package unpacks to its own folder, outside `dir`, emptied before each run so that
+    // each unpacks it again: a Cancel may land after the unpack, which leaves a finished folder to
+    // reuse (by design), but never a hidden one half written.
+    let packages = fixture.packages_folder.clone().filter(|_| p["path"].as_str().is_some_and(crate::cmd::packages::is_package));
+    let fresh_packages = || {
+        if let Some(root) = &packages {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    };
     let files = || {
         let mut found = files(dir);
         if let Some(root) = bases.as_ref().filter(|r| r.exists()) {
             found.extend(files(root).into_iter().map(|(path, bytes)| (std::path::Path::new("field bases").join(path), bytes)));
+        }
+        if let Some(root) = packages.as_ref().filter(|r| r.exists()) {
+            let stages = files(root).into_iter().filter(|(path, _)| path.to_string_lossy().contains(".unpacking-"));
+            found.extend(stages.map(|(path, bytes)| (std::path::Path::new("packages").join(path), bytes)));
         }
         if command == "source.publish"
             && let Some(lock) = found.remove(std::path::Path::new(".towns.shp.rustgis-lock"))
@@ -917,6 +957,7 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
         found
     };
     fresh_bases();
+    fresh_packages();
     let before_files = files();
     let mut normal = session(fixture);
     let expected = if boundaries {
@@ -929,6 +970,7 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
         let result = (contents(&normal.project), comparable(files()));
         restore(dir, &before_files);
         fresh_bases();
+        fresh_packages();
         Some(result)
     } else {
         None
@@ -1005,6 +1047,7 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
         assert!(contents(&s.project) == completed, "{what}: redo didn't restore completion");
         restore(dir, &before_files);
         fresh_bases();
+        fresh_packages();
         if !control.is_cancelled() {
             return;
         }
