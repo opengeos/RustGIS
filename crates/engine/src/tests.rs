@@ -46985,3 +46985,16 @@ fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
     assert!(directory.contains("not a regular file"), "{directory}");
     assert_eq!(ErrorCode::from_message(&directory), None);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn missing_shapefile_with_crs_override_retains_io_code() {
+    use rustgis_data::error::ErrorCode;
+    let path = temp_path(&format!("rustgis-crs-override-{}-missing.shp", std::process::id()));
+    assert!(!std::path::Path::new(&path).exists());
+    let mut session = Session::new(Project::default());
+    let error = session.run("layer.addData", &json!({"path": path, "stream": false, "crs": "EPSG:4326"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{error}");
+    assert!(error.contains(&path), "{error}");
+    assert!(session.map().layers.is_empty());
+}
