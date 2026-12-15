@@ -16306,6 +16306,34 @@ fn view_of(s: &mut Session, e: rustgis_geom::Extent) -> crate::render::View {
     crate::render::View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false }
 }
 
+/// Selecting by rectangle, polygon or radius on a layer read in place searches only the part read
+/// for the view, and says so (#4630), as Select By Attributes does (#4498).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn selecting_an_area_on_a_streamed_layer_says_how_much_it_searched() {
+    let path = grid_fgb("byarea", 50);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    s.run("layer.update", &json!({"layer": layer, "selectable": true})).ok();
+    let around = json!([[-60, -50], [60, -50], [60, 50], [-60, 50]]);
+    let areas = [
+        ("select.byRect", json!({"minLon": -179.0, "minLat": -80.0, "maxLon": 179.0, "maxLat": 80.0})),
+        ("select.byPolygon", json!({"points": around})),
+        ("select.byRadius", json!({"lon": 0.0, "lat": 0.0, "radius": 1_000_000.0})),
+    ];
+    let mut said = Vec::new();
+    for (command, params) in &areas {
+        let mark = s.notice_mark();
+        s.run(command, params).unwrap();
+        said.push((*command, s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>()));
+    }
+    let _ = std::fs::remove_file(path);
+    for (command, notices) in said {
+        assert!(notices.iter().any(|m| m.contains("byarea") && m.contains("were searched")), "{command}: {notices:?}");
+    }
+}
+
 /// Select By Attributes on a layer read in place tried the clause on the part read for the view
 /// only, and says so, instead of "0 features selected" alone (#4498).
 #[cfg(not(target_arch = "wasm32"))]

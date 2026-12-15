@@ -550,6 +550,35 @@ pub(crate) fn warn_bounded(s: &mut Session, bounded: &[(String, usize)]) {
 }
 
 /// The hit count describes the query, regardless of whether its rows are added or removed.
+/// What an area selection (rectangle, polygon or radius) searched of each layer read in place it
+/// could select from (#4630): only the features read for the view, so a few or none selected could
+/// mean the rest weren't looked at. Said per layer, with the way to search them all, as Select By
+/// Attributes says it (#4498); a layer read whole, or fully, says nothing.
+fn say_streamed_searched(s: &mut Session) {
+    let scale = s.scale();
+    let partly: Vec<(String, u64, Option<u64>)> = s
+        .map()
+        .layers
+        .iter()
+        .filter(|l| l.visible && l.selectable && l.is_streamed() && l.in_scale_range(scale))
+        .map(|l| (l.name.clone(), l.dataset.features.len() as u64, l.feature_count()))
+        .filter(|(_, read, total)| total.is_none_or(|t| t > *read))
+        .collect();
+    for (layer, read, total) in partly {
+        let text = match total {
+            Some(total) => NoticeText::format(
+                "{layer}: only the {read} of its {total} features read for the view were searched: Load All Features (layer.loadAll) to search them all",
+                [("layer", layer.into()), ("read", read.to_string().into()), ("total", total.to_string().into())],
+            ),
+            None => NoticeText::format(
+                "{layer}: {read} features read for the view were searched; its total isn't known, so there may be more: Load All Features (layer.loadAll) to search them all",
+                [("layer", layer.into()), ("read", read.to_string().into())],
+            ),
+        };
+        s.notify_text(text, false);
+    }
+}
+
 fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResult {
     if m == Mode::New {
         s.map_mut().clear_selection();
@@ -559,6 +588,7 @@ fn apply_hits(s: &mut Session, hits: Vec<(u32, Vec<usize>)>, m: Mode) -> CmdResu
         total += rows.len();
         set(s, id, rows, if m == Mode::New { Mode::Add } else { m });
     }
+    say_streamed_searched(s);
     Ok(json!({"selected": total}))
 }
 
