@@ -125,7 +125,35 @@ network that has no address of its own can't be ticked.
 The files are saved, not added to the map: add them with **Add Data**.
 
 From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
-them, or `{"url": …}`), an optional `asset` key and a `folder`.
+them, or `{"url": …}`), an optional `asset` key and a `folder`. Add `"list": "mosaic.json"` and it
+also saves a STAC ItemCollection beside the files, one item for each file it saved, which the next
+section reads. A file of that name that isn't a list is never replaced.
+
+### Adding downloaded tiles as one mosaic
+
+In the STAC Search pane, **Download as mosaic** next to **Download selected** does the same
+download, saves a `mosaic.json` list in the folder and, when the files have landed, adds them to
+the map as one raster layer named `mosaic`. A download that fails or is cancelled adds nothing.
+
+`stac.addMosaic` (Command Search: **Add Raster Mosaic**) adds the GeoTIFF tiles of a STAC
+ItemCollection, such as the list above, as **one raster layer**. The list is small and the tiles
+aren't copied: the layer is made from each tile's own file, at the detail one screen of the whole
+needs, and the first tile listed wins where two overlap.
+
+```
+rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"tiles","list":"mosaic.json"}' --cmd 'stac.addMosaic={"path":"tiles/mosaic.json"}'
+```
+
+- The tiles must be files on this computer, in one coordinate system, with the same bands; each
+  item gives its `data` asset or else its first GeoTIFF, or the asset named by `asset`. A tile that
+  can't be read, or an item with no usable file, is named in a notice and the rest are shown.
+- When the tiles hold more cells than a screen needs, the layer is an **overview**: a notice says
+  its size and the full size, and zooming in doesn't read the tiles again at full detail.
+  Statistics and tools see the overview.
+- A saved project keeps the list's path and reads the tiles again when it is opened, so the list and
+  the tiles have to stay where they are.
+- It runs off the window, with progress by tile and Cancel. It isn't in the web app, which can't
+  read files on this computer. Undo removes the layer.
 
 ### Searching by shape
 

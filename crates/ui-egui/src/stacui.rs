@@ -198,6 +198,9 @@ pub struct State {
     pub chosen: Vec<String>,
     /// The items ticked for download, by collection and id: only those in the list count.
     pub ticked: std::collections::BTreeSet<(String, String)>,
+    /// The download under way was started by Download as mosaic: once it lands, the mosaic is added from
+    /// the list it saved ([`crate::exportjob::land`]).
+    pub mosaic_after: bool,
     /// The item whose properties are shown.
     pub details: Option<usize>,
     /// The JSON view of the item whose details are open: its own document, read or read from.
@@ -280,6 +283,7 @@ impl Default for State {
             sort_is_default: false,
             chosen: Vec::new(),
             ticked: Default::default(),
+            mosaic_after: false,
             details: None,
             json: None,
             counted: false,
@@ -2511,7 +2515,7 @@ fn downloadable(item: &Item) -> bool {
 fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let st = &mut app.ui.stac;
     let count = st.items.iter().filter(|i| downloadable(i) && st.ticked.contains(&(i.collection.clone(), i.id.clone()))).count();
-    let mut go = false;
+    let (mut go, mut as_mosaic) = (false, false);
     ui.horizontal_wrapped(|ui| {
         if ui.button(tl!("Select all")).clicked() {
             st.ticked = st.items.iter().filter(|i| downloadable(i)).map(|i| (i.collection.clone(), i.id.clone())).collect();
@@ -2522,11 +2526,26 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let label = i18n::fmt("Download selected ({n})…", &[("n", &count.to_string())]);
         go =
             ui.add_enabled(count > 0, egui::Button::new(label)).on_hover_text(tl!("Save each selected item's asset to a folder")).clicked();
+        let label = i18n::fmt("Download as mosaic ({n})…", &[("n", &count.to_string())]);
+        as_mosaic = ui
+            .add_enabled(count > 0, egui::Button::new(label))
+            .on_hover_text(tl!(
+                "Save the files with a mosaic.json list, then add their GeoTIFF tiles to the map as one raster layer, read at the detail a screen needs"
+            ))
+            .clicked();
     });
-    if go && let Some(folder) = crate::dialogs::pick_folder() {
+    if (go || as_mosaic)
+        && let Some(folder) = crate::dialogs::pick_folder()
+    {
         let st = &app.ui.stac;
-        let params = download_params(&st.items, &st.chosen, &st.ticked, &folder);
-        app.ui.stac.error = app.run("stac.download", params).err();
+        let params = download_params(&st.items, &st.chosen, &st.ticked, &folder, as_mosaic);
+        match app.run("stac.download", params) {
+            Ok(_) => {
+                app.ui.stac.error = None;
+                app.ui.stac.mosaic_after = as_mosaic;
+            }
+            Err(e) => app.ui.stac.error = Some(e),
+        }
     }
 }
 
@@ -2539,6 +2558,7 @@ fn download_params(
     chosen: &[String],
     ticked: &std::collections::BTreeSet<(String, String)>,
     folder: &str,
+    mosaic: bool,
 ) -> serde_json::Value {
     let items: Vec<_> = items
         .iter()
@@ -2555,8 +2575,16 @@ fn download_params(
             given
         })
         .collect();
-    json!({"items": items, "folder": folder})
+    let mut params = json!({"items": items, "folder": folder});
+    if mosaic {
+        params["list"] = json!(MOSAIC_LIST);
+    }
+    params
 }
+
+/// The list a download saves for the mosaic it is asked to add, beside its files.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MOSAIC_LIST: &str = "mosaic.json";
 
 /// The band combinations an item's files can make, as (id, name): only those whose three bands it
 /// has ([`stac::bands::offered`]), given the item's bands ([`stac::bands::bands`]).
@@ -3094,8 +3122,11 @@ mod tests {
         unticked.id = "not this one".into();
         let ticked = [&public, &local].iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
         let chosen = ["visual".to_string(), String::new(), "data".to_string()];
-        let p = download_params(&[public.clone(), local, unticked], &chosen, &ticked, "tiles");
+        let all = [public.clone(), local, unticked];
+        let p = download_params(&all, &chosen, &ticked, "tiles", false);
         assert_eq!(p["folder"], "tiles");
+        assert!(p.get("list").is_none(), "no list unless a mosaic is asked for: {p}");
+        assert_eq!(download_params(&all, &chosen, &ticked, "tiles", true)["list"], MOSAIC_LIST);
         let items = p["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{p}");
         assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
@@ -3119,6 +3150,73 @@ mod tests {
         let params = serde_json::json!({"items": [{"url": "http://127.0.0.1:9/item.json"}], "folder": folder});
         let started = app.run("stac.download", params).unwrap();
         assert!(started["started"].is_string() && app.export_job.is_some(), "{started}");
+    }
+
+    /// Download selected with the mosaic box ticked saves a list with the files and, once they have
+    /// landed, adds them as one layer, each step off the window (#4543).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_download_asked_for_a_mosaic_adds_it_once_the_files_have_landed() {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        use std::io::{Read, Write};
+        // Two 4 × 4 tiles side by side, and an item for each, served from this computer.
+        let mut files = Vec::new();
+        for (id, x, value) in [("a", 0.0, 1.0f32), ("b", 4.0, 2.0)] {
+            let gt = GeoTransform { origin_x: x, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let tile = Raster::new(id, 4, 4, vec![vec![value; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+            files.push((format!("/{id}.tif"), geotiff::write(&tile, 0).unwrap()));
+            let item = serde_json::json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff; application=geotiff", "roles": ["data"]}}});
+            files.push((format!("/{id}.json"), item.to_string().into_bytes()));
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::Builder::new()
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let mut buf = [0u8; 4096];
+                    let read = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..read]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    match files.iter().find(|(p, _)| *p == path) {
+                        Some((_, body)) => {
+                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = s.write_all(body);
+                        }
+                        None => {
+                            let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        let folder = std::env::temp_dir().join(format!("rustgis-ui-stac-mosaic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let items: Vec<_> = ["a", "b"].iter().map(|id| serde_json::json!({"url": format!("{base}/{id}.json")})).collect();
+        let params = serde_json::json!({"items": items, "folder": folder, "list": MOSAIC_LIST});
+        app.run("stac.download", params).unwrap();
+        app.ui.stac.mosaic_after = true;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::exportjob::land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the download never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the download worker publishes completion to the frame's polled slot
+        }
+        // The files and the list are there, and the mosaic is started as a step of its own.
+        assert!(folder.join(MOSAIC_LIST).is_file() && !app.ui.stac.mosaic_after && app.ui.stac.error.is_none(), "{:?}", app.ui.stac.error);
+        assert!(app.workflow.job.is_some(), "the mosaic runs off the window");
+        while crate::analysispane::land_job(&mut app) {
+            assert!(std::time::Instant::now() < end, "the mosaic never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the raster worker publishes completion to the frame's polled slot
+        }
+        let layer = app.session.map().layer_by_name("mosaic").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone());
+        let _ = std::fs::remove_dir_all(&folder);
+        let layer =
+            layer.unwrap_or_else(|| panic!("no mosaic layer: {:?}", app.session.notices.iter().map(|n| &n.text).collect::<Vec<_>>()));
+        assert_eq!((layer.width, layer.height), (8, 4));
     }
 
     #[test]
