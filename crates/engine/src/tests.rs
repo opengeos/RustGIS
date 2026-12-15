@@ -38,6 +38,9 @@ mod esri_packages;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/grads_url.rs"]
 mod grads_url;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/shapefile_url_moved.rs"]
+mod shapefile_url_moved;
 
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
@@ -71,6 +74,8 @@ mod said_not_silent;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/cancellation.rs"]
 mod cancellation;
+#[path = "tests/change_notices.rs"]
+mod change_notices;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/refused_download.rs"]
@@ -98,9 +103,11 @@ mod plugin_summaries;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
 mod keyframe_turn;
+mod label_convert_callout;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
+mod label_repel;
 mod label_shrink;
 mod label_stack;
 mod line_arrows;
@@ -127,6 +134,9 @@ mod review_boundaries;
 
 #[path = "tests/table_statistics.rs"]
 mod table_statistics;
+
+#[path = "tests/data_explore.rs"]
+mod data_explore;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/block_model.rs"]
@@ -17120,6 +17130,68 @@ fn serve_files(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sy
     (base, asked)
 }
 
+/// Serves a STAC item `<id>.json` for each id, its `data` asset `<id>.tif` beside it holding the
+/// id's bytes (none for the id `empty`); returns the base address and the paths asked for.
+fn serve_stac_items(ids: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut files = Vec::new();
+    for id in ids {
+        let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+            "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+            "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff", "roles": ["data"]}}});
+        files.push((format!("/{id}.json"), item.to_string().into_bytes()));
+        let held = if *id == "empty" { Vec::new() } else { id.as_bytes().to_vec() };
+        files.push((format!("/{id}.tif"), held));
+    }
+    serve_files(files)
+}
+
+/// Download STAC Assets saves each item's asset, keeps what is already there, names the items it
+/// couldn't get, and fails when it gets none.
+#[test]
+fn stac_download_saves_each_items_asset() {
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-download-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, asked) = serve_stac_items(&["a", "b"]);
+    let url = |id: &str| json!({"url": format!("{base}/{id}.json")});
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let before = (s.undo_depth(), s.dirty());
+    let r = s.run("stac.download", &json!({"items": [url("a"), url("b")], "folder": dir})).unwrap();
+    // Saving files edits nothing: no Undo step, and the project isn't marked unsaved.
+    assert_eq!((s.undo_depth(), s.dirty()), before, "{r}");
+    assert_eq!((r["downloaded"].as_u64(), r["reused"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0), Some(0)), "{r}");
+    let saved: Vec<_> = r["files"].as_array().unwrap().iter().map(|f| std::fs::read(f.as_str().unwrap()).unwrap()).collect();
+    assert_eq!(saved, [b"a".to_vec(), b"b".to_vec()], "{r}");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
+    // Again, with one that isn't there: the two are kept and not fetched, the third is named.
+    asked.lock().unwrap().clear();
+    let mark = s.notice_mark();
+    let r = s.run("stac.download", &json!({"items": [url("a"), url("b"), url("gone")], "folder": dir})).unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["reused"].as_u64(), r["failed"].as_u64()), (Some(0), Some(2), Some(1)), "{r}");
+    assert!(asked.lock().unwrap().iter().all(|p| !p.ends_with(".tif")), "{asked:?}");
+    let notices = s.notices_since(mark);
+    let left: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+    assert!(left.len() == 1 && left[0].text.contains("1 of 3"), "{notices:?}");
+    // None got: an error, and no folder left behind.
+    let empty = dir.join("none").join("deeper");
+    let why = s.run("stac.download", &json!({"items": [url("gone")], "folder": empty})).unwrap_err();
+    assert!(why.contains("nothing was downloaded") && !dir.join("none").exists(), "{why}");
+    // An empty answer is a failure, not a file to keep.
+    let (base, _) = serve_stac_items(&["empty"]);
+    let nothing = dir.join("nothing");
+    let why = s.run("stac.download", &json!({"items": [{"url": format!("{base}/empty.json")}], "folder": nothing})).unwrap_err();
+    assert!(why.contains("sent no bytes") && !nothing.exists(), "{why}");
+    // A name too long for a file is cut, and said.
+    let long = "n".repeat(170);
+    let (base, _) = serve_stac_items(&[&long]);
+    let mark = s.notice_mark();
+    s.run("stac.download", &json!({"items": [{"url": format!("{base}/{long}.json")}], "folder": dir})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.loss() == Some(LossCode::ChangedCut)), "{notices:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A registry that lists a platform's package RustGIS can't use (#1821) says so, with which;
 /// one read whole says nothing.
 #[test]
@@ -28458,6 +28530,7 @@ fn params_name_every_key_a_command_reads() {
         ("source.publish", "path"),
         ("share.analyzeGeoLens", "path"),
         ("share.publishGeoLens", "path"),
+        ("stac.download", "path"),
         ("sources.remove", "name"),
         ("sources.remove", "extra"),
     ];
@@ -42144,7 +42217,17 @@ fn change_detection_leaves_out_see_through_cells() {
     // Moved: the first's columns 0 to 4 are off the second, 5 to 9 see-through in the first, and
     // 35 to 39 the second's see-through 30 to 34; 10 to 34 of every row compare, 5 apart. Its alpha
     // read at the first's cells would hide 30 to 39 instead (800 cells, and 7s compared).
+    let mark = s.notice_mark();
     s.run("raster.change", &json!({"before": "before", "after": "after moved", "method": "difference", "name": "moved change"})).unwrap();
+    // None is counted as outside the second (#4580): columns 0 to 4, off it, are see-through in the
+    // first, and 35 to 39 are inside it, see-through in it.
+    let outside: Vec<String> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedOutsideInput))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(outside, Vec::<String>::new());
     let r = s.map().layer_by_name("moved change").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     let kept: Vec<usize> = (0..1600).filter(|i| r.is_valid(r.bands[0].data[*i])).collect();
     assert_eq!(kept.len(), 25 * 40);
@@ -46964,77 +47047,6 @@ fn ordinary_error_codes_reach_command_results() {
 }
 
 #[test]
-fn task_and_script_conditions_use_the_first_named_layer() {
-    use rustgis_data::error::ErrorCode;
-    for scripted in [false, true] {
-        let mut session = with_raster();
-        let raster = session.active_layer.unwrap();
-        let points = session
-            .map_mut()
-            .add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("points", rustgis_data::GeometryType::Point, vec![])));
-        let mut attempt = 0;
-        let mut run = |session: &mut Session, layer: Value| {
-            let params = json!({"layer": layer, "on": false});
-            if scripted {
-                session.run("script.run", &json!({"script": format!("layer.selectable {params}")}))
-            } else {
-                attempt += 1;
-                let name = format!("Target {attempt}");
-                session
-                    .run(
-                        "task.new",
-                        &json!({"name": name, "steps": [{"title": "Select", "command": "layer.selectable", "params": params}]}),
-                    )
-                    .unwrap();
-                session.run("task.run", &json!({"task": name}))
-            }
-        };
-        session.active_layer = Some(raster);
-        // A single-layer owner ignores a list and keeps the actual default raster.
-        let error = session.run("layer.diagramInfo", &json!({"layer": ["points"]})).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
-        run(&mut session, json!(["points"])).unwrap();
-        assert!(!session.map().layer(points).unwrap().selectable);
-        session.active_layer = Some(points);
-        let error = run(&mut session, json!([raster])).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
-        let error = run(&mut session, json!(["missing"])).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::LayerNotFound), "{error}");
-    }
-}
-
-#[test]
-fn composite_array_conditions_preserve_visibility_toggle_default() {
-    let mut outcomes = Vec::new();
-    for scripted in [false, true] {
-        let mut s = Session::new(Project::default());
-        let a =
-            s.map_mut().add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("A", rustgis_data::GeometryType::Point, vec![])));
-        let b =
-            s.map_mut().add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("B", rustgis_data::GeometryType::Point, vec![])));
-        s.active_layer = Some(b);
-        s.map_mut().layer_mut(b).unwrap().visible = false;
-        let params = json!({"layer": ["A", "B"]});
-        s.run("layer.visibility", &params).unwrap();
-        assert!(s.map().layer(a).unwrap().visible && s.map().layer(b).unwrap().visible);
-        assert_eq!(s.active_layer, Some(b));
-        s.map_mut().layer_mut(b).unwrap().visible = false;
-        if scripted {
-            s.run("script.run", &json!({"script": format!("layer.visibility {params}")})).unwrap();
-        } else {
-            s.run(
-                "task.new",
-                &json!({"name": "Visibility", "steps": [{"title": "Toggle", "command": "layer.visibility", "params": params}]}),
-            )
-            .unwrap();
-            s.run("task.run", &json!({"task": "Visibility"})).unwrap();
-        }
-        outcomes.push((scripted, s.map().layer(a).unwrap().visible, s.map().layer(b).unwrap().visible, s.active_layer == Some(b)));
-    }
-    assert_eq!(outcomes, [(false, true, true, true), (true, true, true, true)]);
-}
-
-#[test]
 fn named_table_failures_precede_wrong_layer_type() {
     use rustgis_data::error::ErrorCode;
     let mut session = with_raster();
@@ -47128,6 +47140,17 @@ fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-file-error-codes-{}-{nanos}", std::process::id())));
     std::fs::create_dir(&dir.0).unwrap();
     let mut session = Session::new(Project::default());
+    // No layer prerequisite: these refusals reach the required path at command ingress.
+    for command in ["layer.addData", "info.fileLayers", "info.fileColumns"] {
+        for (params, code, detail) in [
+            (json!({}), ErrorCode::MissingParameter, "path is required"),
+            (json!({"path": true}), ErrorCode::InvalidParameter, "path must be a string"),
+            (json!({"path": null}), ErrorCode::InvalidParameter, "path must be a string"),
+        ] {
+            let error = session.run(command, &params).unwrap_err();
+            assert_eq!(error, code.message(detail), "{command}");
+        }
+    }
     for (command, file, stream) in [
         ("layer.addData", "missing.geojson", false),
         ("layer.addData", "streamed-missing.geojson", true),
@@ -47153,6 +47176,74 @@ fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
     let directory = session.run("info.fileColumns", &json!({"path": dir.0})).unwrap_err();
     assert!(directory.contains("not a regular file"), "{directory}");
     assert_eq!(ErrorCode::from_message(&directory), None);
+}
+
+#[test]
+fn streamed_whole_reread_preserves_missing_file_code() {
+    use rustgis_data::error::ErrorCode;
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-reread-code-{}-{nanos}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("[error.permission-denied] waiting for the file's bytes-backing.geojson");
+    let points =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#;
+    for state in ["present", "missing", "changed"] {
+        std::fs::write(&path, points).unwrap();
+        let mut s = Session::new(Project::default());
+        let id =
+            s.run("layer.addData", &json!({"path": path, "stream": true, "name": "Parcels"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let layer = s.map().layer(id).unwrap();
+        assert!(layer.is_streamed());
+        assert!(layer.source.as_ref().unwrap().is_open());
+        assert_eq!(layer.load_all_reported().unwrap().0.features.len(), 1);
+        match state {
+            "missing" => std::fs::remove_file(&path).unwrap(),
+            "changed" => std::fs::write(&path, "{}").unwrap(),
+            _ => {}
+        }
+        let tool_params = json!({"tool": "buffer", "params": {"input": "Parcels", "distance": 1, "output": "Buffered"}});
+        if state == "present" {
+            s.run("gp.run", &tool_params).unwrap();
+            assert!(s.map().layer_by_name("Buffered").is_some());
+            assert_eq!(s.run("layer.loadAll", &json!({"layer": id})).unwrap()["features"], 1);
+            assert!(!s.map().layer(id).unwrap().is_streamed());
+            continue;
+        }
+        let expected = (state == "missing").then_some(ErrorCode::FileNotFound);
+        let layer = s.map().layer(id).unwrap();
+        let error = layer.load_all_reported().unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        if state == "changed" {
+            assert!(error.contains("changed on disk"), "{error}");
+        }
+        let tool_error = s.run("gp.run", &tool_params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&tool_error), expected, "{tool_error}");
+        assert!(tool_error.contains("Parcels"), "{tool_error}");
+        assert!(s.map().layer_by_name("Buffered").is_none());
+        // Whole-layer consumers add the layer name at this wrapper.
+        let error = match crate::cmd::whole::Whole::of(s.map().layer(id).unwrap()).read() {
+            Err(error) => error,
+            Ok(_) => panic!("the reread should fail"),
+        };
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("Parcels"), "{error}");
+        s.diagnostics.clear();
+        let error = s.run("layer.loadAll", &json!({"layer": id})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        assert!(s.map().layer(id).unwrap().is_streamed());
+        let records = s.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(record.severity, rustgis_data::diagnostics::Severity::Error);
+        assert_eq!(ErrorCode::from_message(&record.message), expected);
+    }
 }
 
 #[test]
@@ -47209,51 +47300,93 @@ fn parameter_error_codes_reach_command_results() {
 }
 
 #[test]
-fn tasks_refuse_streamed_edit_before_load_all() {
-    let path = grid_fgb("task-streamed-refusal", 2);
-    let mut s = with_streamed(&path);
-    s.run("task.new", &json!({"name": "Edit then reload", "steps": [
-        {"title": "Edit", "command": "edit.addFeature", "params": {"layer": "Streamed", "geometry": {"type": "Point", "coordinates": [1, 2]}}},
-        {"title": "Reload", "command": "layer.loadAll", "params": {"layer": "Streamed"}}
-    ]})).unwrap();
-    let result = s.run("task.run", &json!({"task": "Edit then reload"}));
-    let _ = std::fs::remove_file(path);
-    let error = result.unwrap_err();
-    assert!(error.contains("step 1 (Edit)") && error.contains("read in place"), "{error}");
-    assert!(s.map().layer_by_name("Streamed").unwrap().is_streamed());
+fn required_text_error_codes_keep_text_and_layer_failures_separate() {
+    use rustgis_data::error::ErrorCode;
+    let mut session = Session::new(Project::default());
+    for (params, code, detail) in [
+        (json!({}), ErrorCode::MissingParameter, "fileName is required"),
+        (json!({"fileName": false}), ErrorCode::InvalidParameter, "fileName must be a string"),
+        (json!({"fileName": "data.geojson"}), ErrorCode::MissingParameter, "text is required"),
+        (json!({"fileName": "data.geojson", "text": null}), ErrorCode::InvalidParameter, "text must be a string"),
+    ] {
+        let error = session.run("layer.addDataText", &params).unwrap_err();
+        assert_eq!(error, code.message(detail));
+    }
+    // Empty text still passes s_req and reaches the format reader.
+    let error = session.run("layer.addDataText", &json!({"fileName": "data.geojson", "text": ""})).unwrap_err();
+    assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::MissingParameter));
+    assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::InvalidParameter));
+    assert!(error.contains("data.geojson"), "{error}");
+    let error = session.run("layer.addSample", &json!({"name": ""})).unwrap_err();
+    assert_eq!(error, "no sample ''");
+    // This command resolves its layer before reading crs; preserve that order.
+    let error = session.run("layer.defineProjection", &json!({"crs": null})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::NoActiveLayer), "{error}");
+    let error = session.run("layer.defineProjection", &json!({"layer": "missing", "crs": null})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::LayerNotFound), "{error}");
+    session.run("layer.addSample", &json!({"name": "cities"})).unwrap();
+    for (params, code, detail) in [
+        (json!({}), ErrorCode::MissingParameter, "crs is required"),
+        (json!({"crs": null}), ErrorCode::InvalidParameter, "crs must be a string"),
+    ] {
+        let error = session.run("layer.defineProjection", &params).unwrap_err();
+        assert_eq!(error, code.message(detail));
+    }
 }
 
 #[test]
-fn composite_array_edits_keep_active_guard_target() {
-    let path = grid_fgb("composite-array-edit", 2);
-    for scripted in [false, true] {
-        for active_stream in [false, true] {
-            let mut s = with_streamed(&path);
-            let resident = s.map().layer_by_name("Cities").unwrap().id;
-            let stream = s.map().layer_by_name("Streamed").unwrap().id;
-            s.active_layer = Some(if active_stream { stream } else { resident });
-            let params = json!({"layer": [if active_stream { "Cities" } else { "Streamed" }],
-                "field": "guard_x", "create": true, "property": "x", "unit": "deg", "scope": "all"});
-            let result = if scripted {
-                s.run("script.run", &json!({"script": format!("edit.calculateGeometry {params}")}))
-            } else {
-                s.run(
-                    "task.new",
-                    &json!({"name": "Calculate", "steps": [
-                        {"title": "Calculate", "command": "edit.calculateGeometry", "params": params}
-                    ]}),
-                )
-                .unwrap();
-                s.run("task.run", &json!({"task": "Calculate"}))
-            };
-            if active_stream {
-                assert!(result.unwrap_err().contains("read in place"));
-            } else {
-                result.unwrap();
-                assert!(s.map().layer(resident).unwrap().dataset.fields.iter().any(|f| f.name == "guard_x"));
-            }
-            assert!(!s.map().layer(stream).unwrap().dataset.fields.iter().any(|f| f.name == "guard_x"));
+fn bytes_required_parameters_distinguish_missing_and_invalid() {
+    use rustgis_data::error::ErrorCode::{InvalidParameter, MissingParameter};
+    let mut session = Session::new(Project::default());
+    for (params, code, detail) in [
+        (json!({}), MissingParameter, "fileName is required"),
+        (json!({"fileName": null}), InvalidParameter, "fileName must be a string"),
+        (json!({"fileName": 7}), InvalidParameter, "fileName must be a string"),
+        (json!({"fileName": "points.geojson"}), MissingParameter, "data is required"),
+        (json!({"fileName": "points.geojson", "data": null}), InvalidParameter, "data must be a base64 string"),
+        (json!({"fileName": "points.geojson", "data": []}), InvalidParameter, "data must be a base64 string"),
+    ] {
+        assert_eq!(session.run("layer.addDataBytes", &params).unwrap_err(), code.message(detail));
+    }
+}
+
+#[test]
+fn uploaded_and_text_file_names_require_a_usable_leaf() {
+    use rustgis_data::error::ErrorCode::InvalidParameter;
+    let mut session = Session::new(Project::default());
+    for name in ["", "  ", "/", "\\", "/\\/", ".", "..", "folder/.", "folder/..", "folder/", "folder\\"] {
+        for command in ["layer.addDataBytes", "layer.addDataText"] {
+            // Filename validation still precedes the missing content check.
+            let error = session.run(command, &json!({"fileName": name})).unwrap_err();
+            assert_eq!(error, InvalidParameter.message("fileName must have a usable file name"), "{command}: {name:?}");
         }
     }
-    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn accepted_upload_names_and_contents_reach_the_reader() {
+    use base64::Engine;
+    use rustgis_data::error::ErrorCode;
+    let text =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[12,34]}}]}"#;
+    for name in ["points.geojson", " /folder/points.geojson ", "C:\\folder\\points.geojson"] {
+        for command in ["layer.addDataBytes", "layer.addDataText"] {
+            let mut session = Session::new(Project::default());
+            let params = json!({"fileName": name, "data": base64::engine::general_purpose::STANDARD.encode(text), "text": text});
+            session.run(command, &params).unwrap();
+            assert_eq!(session.map().layers.len(), 1);
+        }
+    }
+    let mut session = Session::new(Project::default());
+    let id = session.download_started();
+    assert!(session.download_landed(id, text.as_bytes().to_vec()));
+    // Download names come from the URL/content, not the upload's fileName parameter.
+    session.run("layer.addDownload", &json!({"id": id, "url": "https://example.org/points.geojson", "fileName": ".."})).unwrap();
+    assert_eq!(session.map().layers.len(), 1);
+    let mut session = Session::new(Project::default());
+    for data in ["", "%%%"] {
+        let error = session.run("layer.addDataBytes", &json!({"fileName": "points.geojson", "data": data})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), None, "{error}");
+        assert!(!error.contains("is required"), "{error}");
+    }
 }

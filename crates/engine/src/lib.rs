@@ -2712,7 +2712,7 @@ impl Session {
     }
 
     /// A single-layer owner can treat a non-scalar selector as its active/default layer.
-    /// Conditions and composite dispatch must preserve that same reviewed target.
+    /// Native and admitted read conditions preserve that same reviewed target.
     fn condition_uses_default(&self, spec: &CommandSpec, params: &Value) -> bool {
         params.get("layer").is_some_and(Value::is_array)
             && spec

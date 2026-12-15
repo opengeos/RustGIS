@@ -302,7 +302,7 @@ pub(super) fn off_dem(extent: Option<[f64; 4]>, dem: Option<&(String, Option<[f6
         (None, None) => Some(format!("no box fits inside '{n}'s extent on the map: give the block an extent [xmin, ymin, xmax, ymax]")),
         (_, Some(e)) => {
             let d = (*footprint)?;
-            (e[2] <= d[0] || e[0] >= d[2] || e[3] <= d[1] || e[1] >= d[3]).then(|| {
+            rustgis_render::terrain::box_off_footprint(e, d).then(|| {
                 format!(
                     "the block's box doesn't overlap '{n}', whose footprint spans [{:.0}, {:.0}, {:.0}, {:.0}] in Web Mercator metres",
                     d[0], d[1], d[2], d[3]
@@ -1276,7 +1276,7 @@ pub(crate) fn save_as_work(s: &Session, p: &Value) -> Result<super::exports::Wor
 
 /// `path` as the project file a save writes (`.rgis` added when it has no extension), refused
 /// when it names another kind of file.
-pub(crate) fn project_path(path: PathBuf) -> Result<PathBuf, String> {
+pub fn project_path(path: PathBuf) -> Result<PathBuf, String> {
     let path = if path.extension().is_none() { path.with_extension(crate::project::EXTENSION) } else { path };
     if !crate::project::is_project_file(&path.to_string_lossy()) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();

@@ -19,17 +19,17 @@ The requested layer is not in the current map.
 
 **What to do:** Check the layer name or id in the current map. Reopen the source or select a layer that still exists.
 
-### `error.no-active-layer` { #error.no-active-layer }
-
-The command needs a layer, but no existing layer is selected.
-
-**What to do:** Select a layer in the Layers pane, or give the command a layer name or id.
-
 ### `error.wrong-layer-type` { #error.wrong-layer-type }
 
 The target layer is not the feature or raster layer required by the command.
 
 **What to do:** Choose the layer type named in the diagnostic, then retry the command.
+
+### `error.no-active-layer` { #error.no-active-layer }
+
+The command needs a layer, but no existing layer is selected.
+
+**What to do:** Select a layer in the Layers pane, or give the command a layer name or id.
 
 ### `error.file-not-found` { #error.file-not-found }
 
@@ -90,3 +90,9 @@ The requested field is not in the resolved layer or standalone table.
 The requested standalone table is not in the current project.
 
 **What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
+
+### `error.missing-program` { #error.missing-program }
+
+A required external program or its launch dependency could not be found when starting it.
+
+**What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.
