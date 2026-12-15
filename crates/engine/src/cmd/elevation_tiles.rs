@@ -147,7 +147,7 @@ mod desktop {
 
     /// The box, source, zoom and output grid the parameters give, or why they can't.
     fn plan(s: &Session, p: &Value) -> Result<Plan, String> {
-        if !(p.is_object() || p.is_null()) {
+        if !p.is_object() {
             return Err("the parameters are an object, such as {\"bbox\": [west, south, east, north]}".into());
         }
         let mut asked = p.clone();
