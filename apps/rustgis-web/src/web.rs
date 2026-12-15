@@ -945,6 +945,13 @@ async fn fetch_reached(
                 }
                 body::Error::Read(why) => why,
             })?;
+            // Nor is one holding fewer octets than it names (#4590).
+            if resp.status() == 206
+                && (range.is_some() || tail.is_some())
+                && let Some(why) = cache::short_part(content_range.as_deref(), bytes.len() as u64)
+            {
+                return Err(message_with_address(&url, &why));
+            }
             let validators = cache::Validators::from_headers(
                 resp.headers().get("etag").ok().flatten().as_deref(),
                 resp.headers().get("last-modified").ok().flatten().as_deref(),

@@ -1770,6 +1770,16 @@ pub fn longer_part(range: Option<(u64, u64)>, tail: Option<u64>) -> String {
     format!("the server answered more octets than the {asked} asked for")
 }
 
+/// Why a `206 Partial Content` for a part asked for, whose body is `got` octets, is refused as cut
+/// short (#4590): its `Content-Range` names more. Fewer last bytes are read as a whole, shorter
+/// file. The whole file isn't judged by it: stored gzipped, it may decode to fewer octets than it
+/// takes. No header, or one that can't be read, says nothing against it.
+pub fn short_part(content_range: Option<&str>, got: u64) -> Option<String> {
+    let (from, to, total) = content_range.and_then(content_range_span)?;
+    let whole = from == 0 && total.is_some_and(|total| to.checked_add(1) == Some(total));
+    (!whole && got < range_len(from, to)?).then(|| format!("the server answered {got} octets, not all of the {from}-{to} it says it did"))
+}
+
 /// Splits an address into the address to fetch and the byte range it asks for, if any.
 pub fn split_range(url: &str) -> (&str, Option<(u64, u64)>) {
     match url.rsplit_once(RANGE) {
@@ -4602,8 +4612,8 @@ mod native {
             // as them. An answer may end sooner (the file's end), never start elsewhere or run past
             // the range; the last bytes may be fewer only when they are the whole file.
             let partial = resp.status().as_u16() == 206;
-            let content_range = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
-            if let Some(why) = super::other_part(range, tail, content_range).filter(|_| partial) {
+            let content_range = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).map(str::to_string);
+            if let Some(why) = super::other_part(range, tail, content_range.as_deref()).filter(|_| partial) {
                 return Err(rustgis_data::diagnostics::message_with_address(url, &why).into());
             }
             let mut buf = Vec::new();
@@ -4646,6 +4656,12 @@ mod native {
             }
             if buf.len() > max {
                 return Err(format!("larger than {max} bytes").into());
+            }
+            if partial
+                && part.is_some()
+                && let Some(why) = super::short_part(content_range.as_deref(), buf.len() as u64)
+            {
+                return Err(rustgis_data::diagnostics::message_with_address(url, &why).into());
             }
             if let Some((a, b)) = range.filter(|_| whole) {
                 let len = super::range_len(a, b).ok_or("byte range is inverted or its length overflows")?;
@@ -7509,6 +7525,16 @@ Connection: close
         assert_eq!(super::other_part(None, None, Some("bytes 0-3/10")), None);
         assert_eq!(super::part_len(Some((6, 9)), None), Some(4));
         assert_eq!((super::part_len(None, Some(7)), super::part_len(None, None)), (Some(7), None));
+        // What it holds against what it names, the whole file aside.
+        let said = Some("the server answered 2 octets, not all of the 6-9 it says it did".to_string());
+        for cut in ["bytes 6-9/10", "bytes 6-9/*"] {
+            assert_eq!(super::short_part(Some(cut), 2), said, "{cut}");
+            assert_eq!(super::short_part(Some(cut), 4), None, "{cut}");
+        }
+        assert!(super::short_part(Some("bytes 0-3/10"), 2).is_some());
+        for header in [Some("bytes 0-3/4"), Some("bytes */10"), None] {
+            assert_eq!(super::short_part(header, 2), None, "{header:?}");
+        }
     }
 
     /// On the desktop too, a 206 that stops before the range asked for while the file goes on is
@@ -7625,6 +7651,54 @@ Connection: close
         let e = native::get(&agent, &format!("{DOWNLOAD}http://{addr}/a.tif{RANGE}0-65535"), &[]).unwrap_err();
         assert!(e.ends_with("the server answered more octets than the 0-65535 asked for"), "{e}");
         server.join().unwrap();
+    }
+
+    /// A 206 holding fewer octets than its `Content-Range` names is refused, however its body ends,
+    /// unless it names the whole file (#4590): the last bytes cut short were read as a whole,
+    /// shorter file. All the octets named are read, gzipped on their way too, as is a whole file
+    /// gzipped to more than it holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_partial_answer_shorter_than_it_says_is_refused() {
+        let _turn = turn();
+        let agent = native::agent();
+        for marked in [format!("{TAIL}4"), format!("{RANGE}6-9"), format!("{RANGE}6-12")] {
+            for (framing, cut, all) in [
+                ("length", "Content-Length: 2\r\n\r\n67", "Content-Length: 4\r\n\r\n6789"),
+                (
+                    "chunked",
+                    "Transfer-Encoding: chunked\r\n\r\n2\r\n67\r\n0\r\n\r\n",
+                    "Transfer-Encoding: chunked\r\n\r\n4\r\n6789\r\n0\r\n\r\n",
+                ),
+                ("close", "\r\n67", "\r\n6789"),
+            ] {
+                let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-9/10\r\nConnection: close\r\n";
+                let base = serve(vec![format!("{head}{cut}"), format!("{head}{all}")]);
+                let url = format!("{base}/f.bin{marked}");
+                let e = native::get(&agent, &url, &[]).unwrap_err();
+                let said = format!("{base}/f.bin: the server answered 2 octets, not all of the 6-9 it says it did");
+                assert_eq!(e, said, "{marked} {framing}");
+                assert_eq!(native::get(&agent, &url, &[]).unwrap(), b"6789", "{marked} {framing}");
+            }
+        }
+        // 200 "x" gzipped to 24 octets as they are sent, and a file stored as "ab" gzipped to 22.
+        let sent: [u8; 24] = [31, 139, 8, 0, 0, 0, 0, 0, 2, 10, 171, 168, 24, 30, 0, 0, 166, 107, 203, 126, 200, 0, 0, 0];
+        let stored: [u8; 22] = [31, 139, 8, 0, 0, 0, 0, 0, 2, 10, 75, 76, 2, 0, 109, 72, 131, 158, 2, 0, 0, 0];
+        for (gzip, range, part, read) in
+            [(&sent[..], "0-199/900", format!("{RANGE}0-199"), "x".repeat(200)), (&stored[..], "0-21/22", format!("{TAIL}30"), "ab".into())]
+        {
+            let mut response = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes {range}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gzip.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(gzip);
+            assert_eq!(
+                native::get(&agent, &format!("{}/f.bin{part}", serve_bytes(vec![response])), &[]).unwrap(),
+                read.as_bytes(),
+                "{range}"
+            );
+        }
     }
 
     /// A range from the start answered whole (200) is read one byte past the range, no further
