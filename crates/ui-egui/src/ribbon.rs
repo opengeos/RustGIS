@@ -2148,15 +2148,30 @@ fn terrain_menu(ui: &mut Ui, app: &mut RustGisApp) {
         {
             run(app, json!({"block": {"extent": null}}));
         }
+        // Over a DEM the engine refuses a box off its footprint and puts the terrain back.
+        let footprint = match &t.source {
+            rustgis_engine::map::view::TerrainSource::Layer(n) => app
+                .session
+                .map()
+                .layer_by_name(n)
+                .and_then(|l| l.raster.as_ref())
+                .and_then(|r| r.data.as_ref())
+                .and_then(|r| rustgis_engine::render::terrain::raster_footprint(r)),
+            _ => None,
+        };
         let view = view_box(app);
+        let off_dem = view.zip(footprint).is_some_and(|(v, f)| rustgis_engine::render::terrain::box_off_footprint(v, f));
+        let view = view.filter(|_| !off_dem);
         let here = egui::RadioButton::new(b.extent.is_some(), tl!("Current map view"));
-        if ui
-            .add_enabled(view.is_some() && !polygons, here)
-            .on_disabled_hover_text(crate::i18n::fmt(
+        let why = if off_dem {
+            tl!("The map view doesn't overlap the DEM").to_string()
+        } else {
+            crate::i18n::fmt(
                 "Needs a Web Mercator map and a view of at least {side} m inside the world; not for a block cut to polygons",
                 &[("side", &rustgis_engine::map::view::BLOCK_MIN_SIDE.to_string())],
-            ))
-            .clicked()
+            )
+        };
+        if ui.add_enabled(view.is_some() && !polygons, here).on_disabled_hover_text(why).clicked()
             && let Some(e) = view
         {
             run(app, json!({"block": {"extent": e}}));
@@ -7210,6 +7225,35 @@ mod tests {
         let t = h.state().session.map().view.terrain.clone().unwrap();
         let [x0, _, x1, _] = t.block.expect("a block, with no refusal").extent.unwrap();
         assert_eq!((x0, x1), (-world, world));
+    }
+
+    /// Over a DEM, "Current map view" is offered only where the view overlaps the DEM's footprint: the
+    /// engine refuses a box off it and puts the terrain back (#4636).
+    #[test]
+    fn the_terrain_menu_offers_the_view_only_where_it_overlaps_the_dem() {
+        use egui_kittest::kittest::NodeT;
+        let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+        let mut enabled = Vec::new();
+        for over_the_dem in [true, false] {
+            let mut app = RustGisApp::with_sample();
+            app.session.view_size = (800.0, 600.0);
+            app.session.run("layer.addDataBytes", &json!({"fileName": "grid.asc", "data": grid})).unwrap();
+            let dem = app.session.map().layers.iter().find(|l| l.raster.is_some()).map(|l| l.name.clone()).unwrap();
+            app.run("map.terrain", json!({"layer": dem, "block": true})).unwrap();
+            let raster = app.session.map().layer_by_name(&dem).and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).unwrap();
+            let [x0, y0, x1, y1] = rustgis_engine::render::terrain::raster_footprint(&raster).expect("a footprint");
+            let at = if over_the_dem {
+                rustgis_engine::geom::Coord::new((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+            } else {
+                rustgis_engine::geom::Coord::new(x1 + 5.0e6, y1 + 5.0e6)
+            };
+            app.session.map_mut().camera = rustgis_engine::map::Camera::new(at, 1000.0);
+            let mut h = tab_harness(app, view_tab);
+            h.get_by_label("Terrain options").click();
+            h.run();
+            enabled.push(!h.get_by_label("Current map view").accesskit_node().is_disabled());
+        }
+        assert_eq!(enabled, [true, false]);
     }
 
     /// View › Display › Graticule: the button shows or hides it, its menu picks the type (and shows
