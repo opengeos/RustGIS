@@ -302,8 +302,14 @@ loss_codes! {
     DroppedStyleEffect => (
         "dropped.style-effect",
         Dropped,
-        "Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).",
+        "Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', arrow lines', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).",
         "To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.",
+    ),
+    DroppedArrowLine => (
+        "dropped.arrow-line",
+        Dropped,
+        "Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined colours and outline widths of an arrow's fill symbol.",
+        "Set the arrow's colours and outline width in the source style without data-defined overrides and give it a fill symbol, or set the layer's arrow in RustGIS (its Symbology).",
     ),
     DroppedPresetSetting => (
         "dropped.preset-setting",
@@ -502,6 +508,12 @@ loss_codes! {
         Approximated,
         "Draw effects of an imported style were drawn otherwise than QGIS draws them: a symbol layer's shadow or glow under the whole layer, different ones in a layer's symbols as the first, one drawn over its symbols under them, one drawn without its symbols (no Source effect) with them, a ramp-coloured glow in its first colour, a blending mode other than normal (a shadow's default multiply too) as RustGIS blends, an offset, spread, blur or opacity past what RustGIS draws at its nearest, one in map units at a fixed scale or in a unit RustGIS doesn't know as millimetres, or a setting that doesn't read at QGIS's default.",
         "Check the layer's Shadow and Glow in RustGIS (its Effects) and adjust them where the drawing matters.",
+    ),
+    ApproximatedArrowLine => (
+        "approximated.arrow-line",
+        Approximated,
+        "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour, and an arrow line in a line pattern fill as a plain line as wide as its body, without heads or outline.",
+        "Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.",
     ),
     ApproximatedResolution => (
         "approximated.resolution",

@@ -421,7 +421,9 @@ Each layer keeps its look:
   middle), turned with the line, their markers' offsets and angles kept; arrow lines as strokes
   drawing an [arrow](cartography.md#symbology) of their widths, heads, half, curve and placement,
   filled in their fill symbol's colour and outlined in its outline's (a fill of a pattern or of
-  several layers in its one colour, a hairline outline 1 point wide, noted); font markers as
+  several layers in its one colour, a hairline outline 1 point wide, noted with the loss codes
+  [`approximated.arrow-line`](loss-codes.md#approximated.arrow-line) and
+  [`dropped.arrow-line`](loss-codes.md#dropped.arrow-line)); font markers as
   characters of their font, on points and along lines; raster image and SVG markers as
   [image markers](cartography.md#symbology) of their PNG, JPEG or SVG (embedded in the file, or a
   file of their own, relative to the project's folder or, in a style, to the style's; an SVG in its

@@ -2040,6 +2040,8 @@ fn arrow_lines_carry_over_as_arrows() {
     assert_eq!((a.head_length, a.end_width), (crate::symbology::MAX_ARROW_SIZE, 0.0));
     assert!(said(&report, NoteKind::Approximated, "hairline outlines of arrow lines"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "arrow line widths and heads outside 0 to 100 points"), "{:?}", report.notes);
+    // Each with its loss code, so `--strict`, Python and MCP see it.
+    assert!(report.notes.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)), "{:?}", report.notes);
     // A negative length alone is said too, as is one too large to turn into points.
     let odd = r#"<Option name="arrow_width" value="-1"/><Option name="head_length" value="1e308"/><Option name="head_type" value="7"/>"#;
     let (strokes, report) = read(&arrow_qml("1", odd, &arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid")));
@@ -2065,11 +2067,12 @@ fn arrow_lines_carry_over_as_arrows() {
         "{:?}",
         report.notes
     );
-    // So is one too large for a float either way, one not a number, a simple line's in the fill
+    // So is one too large for a float either way, one not a number (`NaN`, `abc`), a simple line's in the fill
     // symbol, or a transparent layer's below a shown hairline (which stays a hairline).
     let infinite = arrow_fill("1", "255,0,0,255", "0,0,255,255", "1e400", "solid");
     let below = arrow_fill("1", "255,0,0,255", "0,0,255,255", "-1e400", "solid");
     let nan = arrow_fill("1", "255,0,0,255", "0,0,255,255", "NaN", "solid");
+    let text = arrow_fill("1", "255,0,0,255", "0,0,255,255", "abc", "solid");
     let line = arrow_fill("1", "255,0,0,255", "0,0,255,255", "0.3", "solid").replace(
         "<layer class=\"SimpleFill\"",
         "<layer class=\"SimpleLine\" enabled=\"1\"><Option type=\"Map\"><Option name=\"line_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
@@ -2078,7 +2081,7 @@ fn arrow_lines_carry_over_as_arrows() {
         "<layer class=\"SimpleFill\"",
         "<layer class=\"SimpleFill\" enabled=\"1\"><Option type=\"Map\"><Option name=\"outline_color\" value=\"0,0,0,0\"/><Option name=\"outline_width\" value=\"1e308\"/></Option></layer><layer class=\"SimpleFill\"",
     );
-    for fill in [&infinite, &below, &nan, &line, &hidden] {
+    for fill in [&infinite, &below, &nan, &text, &line, &hidden] {
         let (strokes, report) = read(&arrow_qml("1", "", fill));
         assert!(strokes[0].width.is_some_and(|w| w < 1.2), "{strokes:?}");
         assert!(said(&report, NoteKind::Approximated, "outline widths too large or not a number"), "{:?}", report.notes);
@@ -2152,6 +2155,14 @@ fn arrow_lines_carry_over_as_arrows() {
     assert!(near(width, 2.0 * mm), "{width}");
     assert!(said(&report, NoteKind::Approximated, "arrow lines in line pattern fills"), "{:?}", report.notes);
     assert!(said(&report, NoteKind::Approximated, "without heads or outline"), "{:?}", report.notes);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("without heads") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
+        "{:?}",
+        report.notes
+    );
     // A body wider than a hatch goes: the widest hatch, as the note says.
     let wide = fill.replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="25"/>"#);
     let fills = read_style(&wide, "Areas", &mut Report::default()).unwrap().fill_layers.unwrap_or_default();
@@ -2169,6 +2180,7 @@ fn arrow_lines_carry_over_as_arrows() {
     let (strokes, report) = read(&arrow_qml("1", "", ""));
     assert!(strokes.is_empty(), "{strokes:?}");
     assert!(said(&report, NoteKind::Skipped, "arrow lines without their fill symbol"), "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)), "{:?}", report.notes);
 }
 
 #[test]
