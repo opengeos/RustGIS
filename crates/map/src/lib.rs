@@ -509,11 +509,11 @@ fn next_layer_instance() -> u64 {
 }
 
 impl Layer {
-    /// Whether the fields it will read haven't come yet: a streamed, linked or raster layer holds
-    /// none until its source gives them. A layer with no fields and none coming (one with only
-    /// geometry) has what it will ever have.
+    /// Whether the fields it will read haven't come yet: a streamed or raster layer holds none
+    /// until its reader gives them. A layer with no fields and no reader (one with only geometry,
+    /// whatever file it was recorded as coming from) has what it will ever have.
     pub fn fields_come_later(&self) -> bool {
-        self.dataset.fields.is_empty() && (self.source.is_some() || self.raster.is_some() || self.dataset.source.is_some())
+        self.dataset.fields.is_empty() && (self.source.is_some() || self.raster.is_some())
     }
 
     /// Clears transient read repairs after their retained layer has reported them.
@@ -1030,13 +1030,20 @@ impl Layer {
             match self.fields_from_source(&info.fields, info.format) {
                 Ok(fields) => {
                     let note = self.added_source_fields_note(&fields);
+                    let had_none = self.dataset.fields.is_empty();
                     self.dataset.fields = fields;
+                    // A layer that had no fields takes them now, so a line setting they can't give
+                    // is said here, once (#4558); with saved fields a mismatch is refused above.
+                    let line_note = if had_none && self.labels.enabled { self.labels.callout_lines_note(&self.dataset) } else { None };
                     if let Some(source) = &mut self.source {
                         if source.schema_refused {
                             source.clear_error();
                             source.reread();
                         }
                         if let Some(note) = note {
+                            source.saw_read_notes(&[note]);
+                        }
+                        if let Some(note) = line_note {
                             source.saw_read_notes(&[note]);
                         }
                     }
@@ -5479,6 +5486,52 @@ mod tests {
         let groups = drawn_groups(l, &rows, &camera, 1e5, None, Some(&flat), Near::Rect(e));
         assert_eq!(groups.moved, vec![0, 1, 2, 3]);
         assert_eq!(groups.displaced.iter().map(|(row, ..)| *row).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    /// A streamed layer with no saved fields takes them from its reader on the first sync, and a
+    /// line setting they can't give is said then, once (#4558). Only a layer with a reader has
+    /// fields still to come.
+    #[test]
+    fn a_streamed_layer_taking_its_fields_says_a_line_setting_they_cannot_give() {
+        let path = std::env::temp_dir().join(format!("rustgis-late-fields-{}.shp", std::process::id()));
+        assert!(!path.exists());
+        let seed = linked_schema_layer(&["rank"], &["rank"]).load_all().unwrap();
+        rustgis_data::io::write_path(&seed, &path).unwrap();
+        let view = Extent::new(-180.0, -80.0, 180.0, 80.0);
+        let streamed = |labels_on: bool| {
+            let handle = rustgis_data::source::open_path(&path, None).unwrap();
+            let source = source::SourceLayer::from_path(path.to_str().unwrap(), None, handle);
+            let mut layer = Layer::new_streamed(1, source);
+            // As a saved layer without its fields (a project written by hand) opens.
+            layer.dataset.fields.clear();
+            layer.labels.enabled = labels_on;
+            layer.labels.default.callout = Some(60.0);
+            layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+            layer
+        };
+        let mut layer = streamed(true);
+        assert!(layer.fields_come_later(), "no fields yet, and a reader to give them");
+        layer.sync_source(&view, true);
+        assert!(!layer.fields_come_later());
+        let notes = layer.source.as_mut().unwrap().take_read_notes();
+        assert_eq!(
+            notes.iter().filter(|n| n.contains("callout lines that start at fields the layer doesn't give")).count(),
+            1,
+            "{notes:?}"
+        );
+        assert!(layer.labels.default.callout_from.is_some(), "kept: the fields may come back");
+        // Said once: a later sync, with the fields already here, says nothing more.
+        layer.sync_source(&view, true);
+        assert!(layer.source.as_mut().unwrap().take_read_notes().iter().all(|n| !n.contains("callout lines")));
+        // Labels that are off draw nothing, so nothing is said.
+        let mut quiet = streamed(false);
+        quiet.sync_source(&view, true);
+        assert!(quiet.source.as_mut().unwrap().take_read_notes().iter().all(|n| !n.contains("callout lines")));
+        // A layer with only geometry, even one recorded as coming from a file, has no reader.
+        let mut resident = Layer::new(1, rustgis_data::Dataset::new("g", rustgis_data::GeometryType::Point, vec![]));
+        resident.dataset.source = Some("recorded.geojson".into());
+        assert!(!resident.fields_come_later());
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// An actual in-memory file reader with a saved schema that differs from its fresh header.

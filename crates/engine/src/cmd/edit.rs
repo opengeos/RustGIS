@@ -1739,12 +1739,16 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // back. Counted before Default starts again, which clears its own.
     let lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let mut restart_note = None;
+    let mut restart_line = false;
     if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
         if by_text {
             l.labels.default.field.clear();
         } else {
             let was_on = l.labels.enabled;
+            // Starting again clears Default's line setting with the rest of its symbol, though its
+            // fields may be there still: said apart from the count above (#4558).
+            restart_line = l.labels.default.callout.is_some() && l.labels.default.callout_from.is_some();
             l.labels.restart_default(&l.dataset);
             let d = &l.labels.default;
             let on = if d.field.is_empty() { "with no field and".to_string() } else { format!("on field {} with", d.field) };
@@ -1764,6 +1768,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         NoticeText::format(
             "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",
             [("layer", l.name.clone().into()), ("classes", super::items::class_names_said(&lines_gone).into()), ("field", removed.clone().into())],
+        )
+    });
+    let restart_line_note = restart_line.then(|| {
+        NoticeText::format(
+            "{layer}: its label class Default starts again after the deleted field {field}, so its callout line setting is removed",
+            [("layer", l.name.clone().into()), ("field", removed.clone().into())],
         )
     });
     let moved_note = (!moved.is_empty()).then(|| {
@@ -1944,6 +1954,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         s.notify_text(note, false);
     }
     if let Some(note) = lines_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
+    }
+    if let Some(note) = restart_line_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = diagram_note {
