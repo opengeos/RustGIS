@@ -98,6 +98,7 @@ mod plugindialog;
 mod pluginpanel;
 mod pluginstart;
 mod pluginsui;
+mod points;
 mod pointscaleui;
 mod popupmedia;
 mod portalsui;
@@ -7279,6 +7280,7 @@ impl RustGisApp {
                     return Err("add at least two keyframes".into());
                 }
                 self.ws.playing = if self.ws.playing.is_some() { None } else { Some((0.0, 0)) };
+                self.ws.play_held = mapview::PlayHeld::now(&self.session);
             }
             "ui.exportAnimation" => {
                 if self.services.download.is_some() {
