@@ -592,7 +592,14 @@ impl GpkgSource {
         // The list and its growth stay within a quarter of the budget. Candidate ids are
         // bounded even when rounded index envelopes give more hits than the shapes do.
         let key_limit = super::MAX_LIMIT.min(budget / (4 * size_of::<i64>()));
-        let mut pick = |sql: &str, args: &[f64]| -> Result<()> {
+        // Rows without a location aren't in the index: past the cap they are what fills it, so the
+        // refusal says so instead of asking for a smaller area, which wouldn't help.
+        let unlocated_too_many = |limit: usize| {
+            DataError::Format(format!(
+                "GeoPackage: the area's features and the rows without a location, which Clip keeps whatever its area, reach the {limit} feature read limit; filter the layer first"
+            ))
+        };
+        let mut pick = |sql: &str, args: &[f64], unlocated: bool| -> Result<()> {
             let mut st = conn.prepare(sql).map_err(sql_error)?;
             let mut rows = st.query(params_from_iter(args)).map_err(sql_error)?;
             while let Some(row) = rows.next().map_err(sql_error)? {
@@ -600,7 +607,11 @@ impl GpkgSource {
                     progress::check()?;
                 }
                 if picked.len() == key_limit {
-                    return Err(if key_limit < super::MAX_LIMIT { area_too_large() } else { too_many(super::MAX_LIMIT) });
+                    return Err(match (unlocated, key_limit < super::MAX_LIMIT) {
+                        (true, _) => unlocated_too_many(key_limit),
+                        (false, true) => area_too_large(),
+                        (false, false) => too_many(super::MAX_LIMIT),
+                    });
                 }
                 if picked.len() == picked.capacity() {
                     let next = picked.capacity().saturating_mul(2).max(CHUNK).min(key_limit);
@@ -613,8 +624,8 @@ impl GpkgSource {
         let args = [e.min_x, e.max_x, e.min_y, e.max_y];
         let hits = format!("SELECT id FROM {rt} WHERE {RTREE_OVERLAPS}");
         match self.row_order {
-            RowOrder::Key => pick(&hits, &args)?,
-            _ => pick(&format!("SELECT t.{by} FROM ({hits}) AS hits CROSS JOIN {table} AS t ON t.{pk} = hits.id"), &args)?,
+            RowOrder::Key => pick(&hits, &args, false)?,
+            _ => pick(&format!("SELECT t.{by} FROM ({hits}) AS hits CROSS JOIN {table} AS t ON t.{pk} = hits.id"), &args, false)?,
         }
 
         // A maintained R-tree has one key per indexed feature and leaves NULL and empty
@@ -636,7 +647,11 @@ impl GpkgSource {
         let dense = first.zip(last).is_some_and(|(first, last)| i128::from(last) - i128::from(first) + 1 == i128::from(indexed));
         if !dense && indexed != count(&table)? {
             // Only ids come through this scan, even in a table with large geometries.
-            pick(&format!("SELECT t.{by} FROM {table} AS t WHERE NOT EXISTS (SELECT 1 FROM {keys} AS k WHERE k.rowid = t.{pk})"), &[])?;
+            pick(
+                &format!("SELECT t.{by} FROM {table} AS t WHERE NOT EXISTS (SELECT 1 FROM {keys} AS k WHERE k.rowid = t.{pk})"),
+                &[],
+                true,
+            )?;
         }
         progress::check()?;
         picked.sort_unstable();
