@@ -7578,7 +7578,7 @@ Connection: close
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_partial_answer_longer_than_asked_is_refused() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let _turn = turn();
         let agent = native::agent();
         let answer = |range: &str, body: &str| {
@@ -7610,26 +7610,21 @@ Connection: close
         assert_eq!(native::get(&agent, &format!("{base}/f.bin{RANGE}0-199"), &[]).unwrap(), [b'x'; 200]);
         let e = native::get(&agent, &format!("{base}/f.bin{RANGE}0-99"), &[]).unwrap_err();
         assert_eq!(e, format!("{base}/f.bin: the server answered more octets than the 0-99 asked for"));
-        // An endless answer stops one byte past the octets asked for.
-        const BODY: usize = 64 << 20;
+        // An answer said to be far longer is refused once one byte past the octets asked for is in:
+        // the server sends no more than that, and waits for the connection to close.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
-            let _ = write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: {BODY}\r\nConnection: close\r\n\r\n");
-            let chunk = [0u8; 64 << 10];
-            let mut sent = 0;
-            while sent < BODY && stream.write_all(&chunk).is_ok() {
-                sent += chunk.len();
-            }
-            sent
+            let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 64 << 20);
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&[0u8; 65537]).unwrap();
+            let _ = stream.read(&mut [0u8; 1]);
         });
         let e = native::get(&agent, &format!("{DOWNLOAD}http://{addr}/a.tif{RANGE}0-65535"), &[]).unwrap_err();
         assert!(e.ends_with("the server answered more octets than the 0-65535 asked for"), "{e}");
-        // What the socket buffers hold, at most: far less than the body the server offered.
-        let sent = server.join().unwrap();
-        assert!(sent < BODY / 4, "{sent} of {BODY} bytes sent");
+        server.join().unwrap();
     }
 
     /// A range from the start answered whole (200) is read one byte past the range, no further
