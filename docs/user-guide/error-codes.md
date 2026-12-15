@@ -61,6 +61,12 @@ The operating system reported that an allocation could not be satisfied.
 
 **What to do:** Close other programs or work on a smaller part of the data, for example by filtering or clipping first.
 
+### `error.invalid-expression` { #error.invalid-expression }
+
+An expression could not be read because its syntax is invalid.
+
+**What to do:** Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.
+
 ### `error.missing-parameter` { #error.missing-parameter }
 
 A required command parameter was not supplied.
@@ -85,8 +91,8 @@ The requested standalone table is not in the current project.
 
 **What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
 
-### `error.invalid-expression` { #error.invalid-expression }
+### `error.missing-program` { #error.missing-program }
 
-An expression could not be read because its syntax is invalid.
+A required external program or its launch dependency could not be found when starting it.
 
-**What to do:** Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.
+**What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.

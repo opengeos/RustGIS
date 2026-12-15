@@ -2449,6 +2449,51 @@ fn qgis_style_import_reads_its_files_ahead() {
 }
 
 #[test]
+fn expression_syntax_codes_reach_command_results() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = Session::new(sample::world_project());
+    s.map_mut().editing.settings.enabled = true;
+    for expression in ["'unfinished", "!name", "@", "`", ""] {
+        let plain = rustgis_data::query::parse(expression, &s.map().layer_by_name("Cities").unwrap().dataset).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&plain), None, "unadopted parser API stays plain: {plain}");
+        let error = s.run("select.byAttributes", &json!({"layer": "Cities", "where": expression})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::InvalidExpression), "{expression}: {error}");
+    }
+    for command in ["select.byAttributes", "layer.definitionQuery", "edit.calculateField"] {
+        let params = json!({"layer": "Cities", "field": "name", "where": "'unfinished", "expression": "'unfinished"});
+        let error = s.run(command, &params).unwrap_err();
+        assert_eq!(error, ErrorCode::InvalidExpression.message("unterminated quote"), "{command}");
+        // Target resolution precedes expression parsing.
+        let mut missing = params.clone();
+        missing["layer"] = json!("absent expression target");
+        let error = s.run(command, &missing).unwrap_err();
+        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::InvalidExpression), "{command}: {error}");
+        assert!(error.contains("absent expression target"), "{error}");
+    }
+    for (command, params, context) in [
+        ("layer.symbolBy", json!({"layer": "Cities", "size": "'unfinished"}), "size"),
+        ("labels.by", json!({"layer": "Cities", "text": "'unfinished"}), "text"),
+        ("labels.class.update", json!({"layer": "Cities", "where": "'unfinished"}), "the class's clause doesn't read"),
+    ] {
+        let error = s.run(command, &params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::InvalidExpression), "{command}: {error}");
+        assert!(error.contains(context), "{error}");
+    }
+    assert!(s.run("select.byAttributes", &json!({"layer": "Cities", "where": "name = 'Paris'"})).is_ok());
+    assert!(s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "name = 'Paris'"})).is_ok());
+    for params in [json!({"layer": "Cities"}), json!({"layer": "Cities", "where": 7})] {
+        let error = s.run("select.byAttributes", &params).unwrap_err();
+        assert_eq!(error, "where is required");
+        assert_eq!(ErrorCode::from_message(&error), None);
+    }
+    s.run("edit.calculateField", &json!({"layer": "Cities", "field": "name", "expression": "'kept'"})).unwrap();
+    // The lexer length bound remains a separate refusal, even with invalid syntax.
+    let error =
+        s.run("select.byAttributes", &json!({"layer": "Cities", "where": "'".repeat(rustgis_data::query::MAX_LEN + 1)})).unwrap_err();
+    assert_eq!(error, "the expression is too long");
+}
+
+#[test]
 fn labels_are_set_by_expressions() {
     let mut s = world();
     let r = s
@@ -47078,6 +47123,74 @@ fn missing_file_error_codes_reach_file_commands_and_their_diagnostic_records() {
 }
 
 #[test]
+fn streamed_whole_reread_preserves_missing_file_code() {
+    use rustgis_data::error::ErrorCode;
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-reread-code-{}-{nanos}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("[error.permission-denied] waiting for the file's bytes-backing.geojson");
+    let points =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#;
+    for state in ["present", "missing", "changed"] {
+        std::fs::write(&path, points).unwrap();
+        let mut s = Session::new(Project::default());
+        let id =
+            s.run("layer.addData", &json!({"path": path, "stream": true, "name": "Parcels"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let layer = s.map().layer(id).unwrap();
+        assert!(layer.is_streamed());
+        assert!(layer.source.as_ref().unwrap().is_open());
+        assert_eq!(layer.load_all_reported().unwrap().0.features.len(), 1);
+        match state {
+            "missing" => std::fs::remove_file(&path).unwrap(),
+            "changed" => std::fs::write(&path, "{}").unwrap(),
+            _ => {}
+        }
+        let tool_params = json!({"tool": "buffer", "params": {"input": "Parcels", "distance": 1, "output": "Buffered"}});
+        if state == "present" {
+            s.run("gp.run", &tool_params).unwrap();
+            assert!(s.map().layer_by_name("Buffered").is_some());
+            assert_eq!(s.run("layer.loadAll", &json!({"layer": id})).unwrap()["features"], 1);
+            assert!(!s.map().layer(id).unwrap().is_streamed());
+            continue;
+        }
+        let expected = (state == "missing").then_some(ErrorCode::FileNotFound);
+        let layer = s.map().layer(id).unwrap();
+        let error = layer.load_all_reported().unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        if state == "changed" {
+            assert!(error.contains("changed on disk"), "{error}");
+        }
+        let tool_error = s.run("gp.run", &tool_params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&tool_error), expected, "{tool_error}");
+        assert!(tool_error.contains("Parcels"), "{tool_error}");
+        assert!(s.map().layer_by_name("Buffered").is_none());
+        // Whole-layer consumers add the layer name at this wrapper.
+        let error = match crate::cmd::whole::Whole::of(s.map().layer(id).unwrap()).read() {
+            Err(error) => error,
+            Ok(_) => panic!("the reread should fail"),
+        };
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("Parcels"), "{error}");
+        s.diagnostics.clear();
+        let error = s.run("layer.loadAll", &json!({"layer": id})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), expected, "{error}");
+        assert!(error.contains("backing"), "{error}");
+        assert!(s.map().layer(id).unwrap().is_streamed());
+        let records = s.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(record.severity, rustgis_data::diagnostics::Severity::Error);
+        assert_eq!(ErrorCode::from_message(&record.message), expected);
+    }
+}
+
+#[test]
 fn parameter_error_codes_reach_command_results() {
     use rustgis_data::error::ErrorCode::{self, InvalidParameter, MissingParameter};
     let mut session = Session::new(Project::default());
@@ -47220,49 +47333,4 @@ fn accepted_upload_names_and_contents_reach_the_reader() {
         assert_eq!(ErrorCode::from_message(&error), None, "{error}");
         assert!(!error.contains("is required"), "{error}");
     }
-}
-
-#[test]
-fn expression_syntax_codes_reach_command_results() {
-    use rustgis_data::error::ErrorCode;
-    let mut s = Session::new(sample::world_project());
-    s.map_mut().editing.settings.enabled = true;
-    for expression in ["'unfinished", "!name", "@", "`", ""] {
-        let plain = rustgis_data::query::parse(expression, &s.map().layer_by_name("Cities").unwrap().dataset).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&plain), None, "unadopted parser API stays plain: {plain}");
-        let error = s.run("select.byAttributes", &json!({"layer": "Cities", "where": expression})).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::InvalidExpression), "{expression}: {error}");
-    }
-    for command in ["select.byAttributes", "layer.definitionQuery", "edit.calculateField"] {
-        let params = json!({"layer": "Cities", "field": "name", "where": "'unfinished", "expression": "'unfinished"});
-        let error = s.run(command, &params).unwrap_err();
-        assert_eq!(error, ErrorCode::InvalidExpression.message("unterminated quote"), "{command}");
-        // Target resolution precedes expression parsing.
-        let mut missing = params.clone();
-        missing["layer"] = json!("absent expression target");
-        let error = s.run(command, &missing).unwrap_err();
-        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::InvalidExpression), "{command}: {error}");
-        assert!(error.contains("absent expression target"), "{error}");
-    }
-    for (command, params, context) in [
-        ("layer.symbolBy", json!({"layer": "Cities", "size": "'unfinished"}), "size"),
-        ("labels.by", json!({"layer": "Cities", "text": "'unfinished"}), "text"),
-        ("labels.class.update", json!({"layer": "Cities", "where": "'unfinished"}), "the class's clause doesn't read"),
-    ] {
-        let error = s.run(command, &params).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::InvalidExpression), "{command}: {error}");
-        assert!(error.contains(context), "{error}");
-    }
-    assert!(s.run("select.byAttributes", &json!({"layer": "Cities", "where": "name = 'Paris'"})).is_ok());
-    assert!(s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "name = 'Paris'"})).is_ok());
-    for params in [json!({"layer": "Cities"}), json!({"layer": "Cities", "where": 7})] {
-        let error = s.run("select.byAttributes", &params).unwrap_err();
-        assert_eq!(error, "where is required");
-        assert_eq!(ErrorCode::from_message(&error), None);
-    }
-    s.run("edit.calculateField", &json!({"layer": "Cities", "field": "name", "expression": "'kept'"})).unwrap();
-    // The lexer length bound remains a separate refusal, even with invalid syntax.
-    let error =
-        s.run("select.byAttributes", &json!({"layer": "Cities", "where": "'".repeat(rustgis_data::query::MAX_LEN + 1)})).unwrap_err();
-    assert_eq!(error, "the expression is too long");
 }

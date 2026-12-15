@@ -44,6 +44,11 @@ error_codes! {
         "The command needs a layer, but no existing layer is selected.",
         "Select a layer in the Layers pane, or give the command a layer name or id.",
     ),
+    InvalidExpression => (
+        "error.invalid-expression",
+        "An expression could not be read because its syntax is invalid.",
+        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
+    ),
     FieldNotFound => (
         "error.field-not-found",
         "The requested field is not in the resolved layer or standalone table.",
@@ -53,6 +58,11 @@ error_codes! {
         "error.table-not-found",
         "The requested standalone table is not in the current project.",
         "Check the table name or id in the current project. Reopen the source or choose an existing table.",
+    ),
+    MissingProgram => (
+        "error.missing-program",
+        "A required external program or its launch dependency could not be found when starting it.",
+        "Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.",
     ),
     FileNotFound => (
         "error.file-not-found",
@@ -89,11 +99,6 @@ error_codes! {
         "A required command parameter was not supplied.",
         "Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.",
     ),
-    InvalidExpression => (
-        "error.invalid-expression",
-        "An expression could not be read because its syntax is invalid.",
-        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
-    ),
     InvalidParameter => (
         "error.invalid-parameter",
         "A supplied command parameter has an unsupported type, value or size.",
@@ -107,6 +112,11 @@ pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Displa
     if context.starts_with('[') { format!("\"{context}\": {message}") } else { format!("{context}: {message}") }
 }
 
+/// Marks only a failed program launch, keeping the operating system's diagnostic intact.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct MissingProgram(#[source] pub(crate) std::io::Error);
+
 impl ErrorCode {
     /// A typed terminal I/O failure; guard refusals and carried cancellation retain their own
     /// meaning instead of becoming generic filesystem errors.
@@ -118,6 +128,9 @@ impl ErrorCode {
                 .is_some_and(|error| matches!(error, crate::DataError::Cancelled))
         {
             return None;
+        }
+        if error.get_ref().is_some_and(|inner| inner.is::<MissingProgram>()) {
+            return Some(Self::MissingProgram);
         }
         Self::from_io_kind(error.kind())
     }
