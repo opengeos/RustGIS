@@ -1258,6 +1258,9 @@ their own. A feature with no polygon (in a polygon layer) or no line (in a line 
 geometry, an empty shape, a non-finite coordinate, or another geometry type — is left out, with its
 values, and the tool says how many; if none remains, it is an error.
 
+Dissolve keeps the grouping field's name. Choose a field other than `count`, or `length_km` on
+lines, ignoring ASCII case, so each output column has a distinct name.
+
 For line layers, Dissolve also:
 
 - **Counts repeated segments once:** exact copies, reversed copies, and collinear partial overlaps
@@ -1859,9 +1862,10 @@ list syntax, and check the tool's own help for what a weight field left blank me
 - **Assign Projection Vector** is refused on a map layer: the layer reaches it in the working
   system above, not in its own coordinates, so it would label the wrong numbers and move the
   layer. Use [Define Projection](data-formats.md#define-projection) (`layer.defineProjection`),
-  which keeps the layer's own numbers and gives them the system. A file named by its path is
-  passed as it is, and runs as before. **Assign Projection Raster** runs as usual: a raster is
-  passed in its own system.
+  which keeps the layer's own numbers and gives them the system. A raster layer given to it is
+  refused as the wrong kind of input, naming Assign Projection Raster (Define Projection takes
+  feature layers only). A file named by its path is passed as it is, and runs as before.
+  **Assign Projection Raster** runs as usual: a raster is passed in its own system.
 - Tools that take several layers (a composite's bands, a mosaic's tiles) list them in order:
   **Add** picks a layer, and ▲ ▼ change its place (the order of the bands, for a composite). From
   the command line, name them separated by `;`: `"inputs":"red;green;blue"`. In the desktop app
@@ -1921,9 +1925,12 @@ click them on the map:
 | Embeddings | The features most like the selected one, by their numeric attributes |
 | Data Interop | KML, GPX, CSV with WKT, GeoJSON or CSV |
 
-Data Engineering and Exploratory Analysis use every resident row, independently of the
-layer's selection and map filters. Embeddings also compares and standardizes numeric values
-over every resident row; the selection supplies its reference when `row` is omitted or null.
+Data Engineering uses every resident row, independently of the layer's selection and map filters.
+Exploratory Analysis follows the layer's definition query (independently of selection), leaving
+out hidden rows with a notice and reporting `rows`, `definitionQuery` and `hiddenByQuery`; an
+unreadable definition query is ignored with a notice. Embeddings also compares and standardizes
+numeric values over every resident row; the selection supplies its reference when `row` is
+omitted or null.
 An explicit `row` must be a zero-based whole number in the layer. `count` must be a whole number
 from 1 to 1000; omitting it or passing null uses 10. Invalid values are refused without changing
 selection.
@@ -2504,7 +2511,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   1992) reads near infrared and red as **reflectance from 0 to 1**, so apply the scale and offset
   first (`stac.addIndex` does); a cell where red is 1 or above, or where near infrared plus red
   is -0.5, has no value. Each of these says how
-  many cells it left without a value.
+  many cells it left without a value. Change Detection also says a second raster on another grid
+  resampled onto the first's (nearest), counts the cells where `ratio` or `percent` has no answer
+  (the first is 0) and the cells of the first outside the second, and is refused when it would
+  leave no cell with a value.
 - **Mosaic Rasters** (`raster.mosaic`) merges tiles of one grid, such as the 1 km tiles of a state
   elevation model, into one raster in their own coordinate system and cell size, optionally
   written to a GeoTIFF: `{"inputs": ["dgm_1.tif", "dgm_2.tif", …], "path": "dem.tif"}`. Inputs

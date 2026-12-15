@@ -3596,6 +3596,17 @@ pub struct LabelClass {
     /// none keeps every label in its spot. Labels along lines aren't moved.
     #[serde(default, deserialize_with = "de_callout", skip_serializing_if = "Option::is_none")]
     pub callout: Option<f32>,
+    /// Repel (#4528): after the others are placed, a point's or a polygon's labels that crowd
+    /// are moved apart together, as R's ggrepel does, a line drawn back to each that ends up
+    /// away from its feature; none places them one at a time as before.
+    #[serde(default, deserialize_with = "de_repel", skip_serializing_if = "Option::is_none")]
+    pub repel: Option<LabelRepel>,
+    /// Where a callout's line starts, per feature (#4558): the fields holding its longitude and
+    /// latitude (WGS 84, as a moved label's place is kept), as a converted annotation keeps its
+    /// feature's place (the label itself is on the annotation's point). A feature with either
+    /// empty starts it at its own point.
+    #[serde(default, deserialize_with = "de_callout_from", skip_serializing_if = "Option::is_none")]
+    pub callout_from: Option<[String; 2]>,
     /// The line layer a point's label is turned square to when placed
     /// [`Perpendicular`](LabelPlacement::Perpendicular) (#2263); none labels it as `Auto`.
     #[serde(default, deserialize_with = "de_square_to", skip_serializing_if = "Option::is_none")]
@@ -3705,6 +3716,13 @@ fn de_moved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MovedLabel>, D
 }
 
 impl LabelClass {
+    /// Whether this class has a callout line setting `ds` can't give: a field it starts at is
+    /// missing or isn't numeric. The map then draws its labels without a line, from their own point.
+    pub fn callout_line_unread(&self, ds: &Dataset) -> bool {
+        // With callouts off the class draws no line, so its line fields are not needed.
+        self.callout.is_some() && self.callout_from.as_ref().is_some_and(|f| !callout_fields_read(ds, f))
+    }
+
     /// Where feature `id`'s label was moved to by hand, if it was.
     pub fn moved_to(&self, id: u64) -> Option<[f64; 2]> {
         self.moved.binary_search_by_key(&id, |m| m.id).ok().and_then(|i| self.moved.get(i)).map(|m| m.at)
@@ -3737,6 +3755,119 @@ impl LabelClass {
     }
 }
 
+/// How a class's crowded labels are moved apart ([`LabelClass::repel`], #4528): the room they
+/// keep, which way they move, which are left out and when a line joins one to its feature. Every
+/// length in points. Read from a project file as [`LabelRepel::read`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelRepel {
+    /// The room (within [`REPEL_PADDING`]) two labels moved apart keep between them, past their
+    /// clearances; half of it off labels placed the usual way, obstacles and points.
+    pub box_padding: f32,
+    /// The room (within [`REPEL_PADDING`]) a label keeps off the other points, besides the half of
+    /// its box padding.
+    pub point_padding: f32,
+    /// Which way the labels move: both ways, or across or up and down only.
+    pub direction: RepelDirection,
+    /// A label crowded by more than this many others where it starts is left out, its point still
+    /// keeping the others off (within [`REPEL_OVERLAPS`]); none keeps every one.
+    pub max_overlaps: Option<u32>,
+    /// A line joins a label moved off its own place to its feature when it ends farther than this
+    /// from it (within [`REPEL_SEGMENT`]); however near, where its class has callouts, as theirs
+    /// do.
+    pub min_segment: f32,
+    /// How many steps the labels are moved in at most (within [`REPEL_ITERATIONS`]): counted, not
+    /// timed, so the same map and view give the same labels on every redraw. Fewer are taken once
+    /// the labels stop overlapping or stop getting any less crowded, or once the steps have looked
+    /// at a fixed number of pairs of boxes (labels piled on one spot): the labels then still
+    /// overlapping are left out, those the usual placement showed shown where it put them.
+    pub max_iterations: u32,
+}
+
+impl Default for LabelRepel {
+    fn default() -> Self {
+        LabelRepel {
+            box_padding: 2.0,
+            point_padding: 1.0,
+            direction: RepelDirection::Both,
+            max_overlaps: Some(10),
+            min_segment: 4.0,
+            max_iterations: 2000,
+        }
+    }
+}
+
+impl LabelRepel {
+    /// Sets the setting named `key` (as a project file names it) to `v`: a length or a count within
+    /// its range (a count whole), a direction, or null for no most overlaps. A value out of its
+    /// range or of the wrong kind, or a key that isn't a setting, leaves the settings as they were
+    /// and gives the error to say.
+    pub fn set(&mut self, key: &str, v: &serde_json::Value) -> Result<(), String> {
+        let number = |range: &std::ops::RangeInclusive<f64>, whole: bool| {
+            v.as_f64().filter(|n| range.contains(n) && (!whole || n.fract() == 0.0)).ok_or_else(|| {
+                let what = if whole { "a whole number" } else { "a number" };
+                format!("repel {key} must be {what} from {} to {}", range.start(), range.end())
+            })
+        };
+        match key {
+            "boxPadding" => self.box_padding = number(&REPEL_PADDING, false)? as f32,
+            "pointPadding" => self.point_padding = number(&REPEL_PADDING, false)? as f32,
+            "direction" => {
+                self.direction = serde_json::from_value(v.clone()).map_err(|_| "repel direction must be \"both\", \"x\" or \"y\"")?;
+            }
+            "maxOverlaps" => self.max_overlaps = if v.is_null() { None } else { Some(number(&REPEL_OVERLAPS, true)? as u32) },
+            "minSegment" => self.min_segment = number(&REPEL_SEGMENT, false)? as f32,
+            "maxIterations" => self.max_iterations = number(&REPEL_ITERATIONS, true)? as u32,
+            _ => {
+                return Err(format!(
+                    "repel has no {key:?}: it takes boxPadding, pointPadding, direction, maxOverlaps, minSegment and maxIterations"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings a project file gives: each that [`LabelRepel::set`] takes set over the
+    /// defaults, and how many it didn't (those left at their defaults, or not settings).
+    pub fn read(settings: &serde_json::Map<String, serde_json::Value>) -> (LabelRepel, usize) {
+        let mut r = LabelRepel::default();
+        let unread = settings.iter().filter(|(key, v)| r.set(key, v).is_err()).count();
+        (r, unread)
+    }
+}
+
+impl<'de> Deserialize<'de> for LabelRepel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(LabelRepel::read(&serde_json::Map::deserialize(d)?).0)
+    }
+}
+
+/// Which way repelled labels move ([`LabelRepel::direction`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepelDirection {
+    #[default]
+    Both,
+    /// Across only, for a row of names.
+    X,
+    /// Up and down only, for a column of names along a coast or a road.
+    Y,
+}
+
+/// The room repelled labels keep, between them and off points (points).
+pub const REPEL_PADDING: std::ops::RangeInclusive<f64> = 0.0..=50.0;
+/// How many others may crowd a repelled label where it starts.
+pub const REPEL_OVERLAPS: std::ops::RangeInclusive<f64> = 0.0..=1000.0;
+/// How far a repelled label ends from its feature before a line joins them (points).
+pub const REPEL_SEGMENT: std::ops::RangeInclusive<f64> = 0.0..=500.0;
+/// How many steps repelled labels are moved in at most.
+pub const REPEL_ITERATIONS: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+
+/// A project file's repel: settings ([`LabelRepel::read`]); anything else repels nothing.
+fn de_repel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LabelRepel>, D::Error> {
+    lenient::<D, LabelRepel>(d)
+}
+
 /// How long a callout's line may be (points): from about a letter to a few centimetres of paper.
 pub const CALLOUT_REACH: std::ops::RangeInclusive<f64> = 5.0..=500.0;
 /// A callout's longest line when none is given (points).
@@ -3745,6 +3876,12 @@ pub const DEFAULT_CALLOUT: f32 = 40.0;
 /// A callout's longest line as a class keeps it, within [`CALLOUT_REACH`]; none for no number.
 pub fn callout_reach(v: f64) -> Option<f32> {
     v.is_finite().then(|| v.clamp(*CALLOUT_REACH.start(), *CALLOUT_REACH.end()) as f32)
+}
+
+/// Reads two field names; anything else, or a blank name, is none.
+fn de_callout_from<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[String; 2]>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<[String; 2]>(v).ok().filter(|f| f.iter().all(|n| !n.trim().is_empty())))
 }
 
 /// Reads positive finite lengths within the supported range; damaged and disabled values stay off.
@@ -4483,6 +4620,8 @@ impl LabelClass {
             clearance: DEFAULT_LABEL_CLEARANCE,
             remove_duplicates: None,
             callout: None,
+            repel: None,
+            callout_from: None,
             square_to: None,
             guide: None,
             fit: LabelFit::Off,
@@ -4640,10 +4779,48 @@ impl Labeling {
         moved
     }
 
+    /// The classes whose callout line setting can't be read on `ds` (see
+    /// [`LabelClass::callout_line_unread`]), by name. Every route that changes a layer's fields or
+    /// brings labels from elsewhere asks this one place (#4558), then drops the setting
+    /// ([`Labeling::drop_callout_lines`]) where it can't come back or keeps it and says so where it can.
+    pub fn callout_lines_unread(&self, ds: &Dataset) -> Vec<String> {
+        self.in_order().filter(|c| c.callout_line_unread(ds)).map(|c| c.name.clone()).collect()
+    }
+
+    /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a
+    /// line until the fields return; none when every setting reads.
+    pub fn callout_lines_note(&self, ds: &Dataset) -> Option<rustgis_data::loss::Note> {
+        let n = self.callout_lines_unread(ds).len();
+        (n > 0).then(|| {
+            rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedCalloutLine,
+                format!("{n} label class(es) have callout lines that start at fields the layer doesn't give now, so their labels are drawn without a line until the fields return"),
+            )
+        })
+    }
+
+    /// Takes the callout line setting off every class `unread` says of, returning their names: it is
+    /// saved data, so each one is said, whether or not the class draws lines at the moment.
+    pub fn drop_callout_lines(&mut self, unread: impl Fn(&[String; 2]) -> bool) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
+            if c.callout_from.as_ref().is_some_and(&unread) {
+                c.callout_from = None;
+                dropped.push(c.name.clone());
+            }
+        }
+        dropped
+    }
+
     /// Off, on the first text field that looks like a name, with only its Default class.
     pub fn default_for(ds: &Dataset) -> Labeling {
         Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new(), obstacle_weight: 0 }
     }
+}
+
+/// Whether both of a callout line's fields are numeric fields of `ds`.
+pub fn callout_fields_read(ds: &Dataset, fields: &[String; 2]) -> bool {
+    fields.iter().all(|name| ds.field_index(name).and_then(|i| ds.fields.get(i)).is_some_and(|f| f.ty.is_numeric()))
 }
 
 /// Whether `c`'s text is an expression that reads on `ds`, so its field doesn't give its text.

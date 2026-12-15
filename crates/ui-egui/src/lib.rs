@@ -98,6 +98,7 @@ mod plugindialog;
 mod pluginpanel;
 mod pluginstart;
 mod pluginsui;
+mod points;
 mod pointscaleui;
 mod popupmedia;
 mod portalsui;
@@ -5034,9 +5035,8 @@ impl RustGisApp {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
             }
-            // Table exports and field packages can both read and write large inputs.
-            if matches!(id, "share.exportTable" | "offline.package") {
-                let command = if id == "offline.package" { "offline.package" } else { "share.exportTable" };
+            // Table exports, field packages and STAC downloads can all work on large inputs.
+            if let Some(command) = ["share.exportTable", "offline.package", "stac.download"].into_iter().find(|c| *c == id) {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
@@ -6492,8 +6492,10 @@ impl RustGisApp {
             // `ui.stac.usgsLidar`); `{"search": true}` finds items at once.
             "ui.stac" => stacui::open_preset(self, None, p)?,
             other if other.starts_with("ui.stac.") => {
-                let preset =
-                    other.strip_prefix("ui.stac.").and_then(stacui::Preset::from_id).ok_or_else(|| format!("unknown command '{other}'"))?;
+                let preset = other
+                    .strip_prefix("ui.stac.")
+                    .and_then(stacui::Preset::from_id)
+                    .ok_or_else(|| rustgis_engine::data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{other}'")))?;
                 stacui::open_preset(self, Some(preset), p)?;
             }
             // Search Open Data: the dialog, then (with a query) the search, off the frame.
@@ -7280,7 +7282,7 @@ impl RustGisApp {
                 } else if self.session.registry.get(&id).is_some() || id.starts_with("ui.") {
                     self.ui.quick_access.push(id);
                 } else {
-                    return Err(format!("unknown command '{id}'"));
+                    return Err(rustgis_engine::data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{id}'")));
                 }
                 if let Some(save) = &self.services.save_pref {
                     save("quick_access", &self.ui.quick_access.join(","));
@@ -7684,7 +7686,7 @@ impl RustGisApp {
             "ui.quit" => self.quit_requested = true,
             // Buttons that act through their own click handler (menus, layout inserts).
             "ui.menu" => {}
-            other => return Err(format!("unknown command '{other}'")),
+            other => return Err(rustgis_engine::data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{other}'"))),
         }
         Ok(Value::Null)
     }

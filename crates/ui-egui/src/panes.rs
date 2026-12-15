@@ -1,6 +1,7 @@
 //! Docked panes: Layers and Browser on the left; Geoprocessing, Symbology, History and the rest
 //! on the right.
 
+use crate::points::Unit;
 use std::collections::HashMap;
 
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -5594,7 +5595,7 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
         let mut changed = false;
         match d.size {
             DiagramSize::Fixed(mut s) => {
-                if held_drag(ui, ui.make_persistent_id(("diagram-size", key)), &mut s, 1.0..=200.0, " pt", None) {
+                if held_drag(ui, ui.make_persistent_id(("diagram-size", key)), &mut s, 1.0..=200.0, Unit::SymbolPt, None) {
                     d.size = DiagramSize::Fixed(s);
                     changed = true;
                 }
@@ -5602,8 +5603,8 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
             DiagramSize::Scaled { ref mut min_size, ref mut max_size, .. } => {
                 // Each bound stops at the other, so the pair never crosses (the command refuses that).
                 let (from, to) = (*min_size, *max_size);
-                let lo = held_drag(ui, ui.make_persistent_id(("diagram-size-min", key)), min_size, 1.0..=to, " pt", None);
-                let hi = held_drag(ui, ui.make_persistent_id(("diagram-size-max", key)), max_size, from..=200.0, " pt", None);
+                let lo = held_drag(ui, ui.make_persistent_id(("diagram-size-min", key)), min_size, 1.0..=to, Unit::SymbolPt, None);
+                let hi = held_drag(ui, ui.make_persistent_id(("diagram-size-max", key)), max_size, from..=200.0, Unit::SymbolPt, None);
                 changed = lo || hi;
             }
         }
@@ -5617,7 +5618,14 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
         ui.horizontal(|ui| {
             let mut a = d.start_angle;
             let input_label = ui.label(tl!("Start angle"));
-            if held_drag(ui, ui.make_persistent_id(("diagram-start-angle", key)), &mut a, 0.0..=360.0, "°", Some(input_label.id)) {
+            if held_drag(
+                ui,
+                ui.make_persistent_id(("diagram-start-angle", key)),
+                &mut a,
+                0.0..=360.0,
+                Unit::Other("°"),
+                Some(input_label.id),
+            ) {
                 d.start_angle = a;
                 apply(app, &d, d.categories.iter().map(|c| json!({"field": c.field, "color": c.colour.hex()})).collect());
             }
@@ -5670,7 +5678,7 @@ fn diagram_section(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, numeric: &[Stri
             crate::widgets::one_step_per_press(app, &resp);
         }
         let mut w = d.stroke_width;
-        if held_drag(ui, ui.make_persistent_id(("diagram-outline-width", key)), &mut w, 0.0..=8.0, " pt", None) {
+        if held_drag(ui, ui.make_persistent_id(("diagram-outline-width", key)), &mut w, 0.0..=8.0, Unit::SymbolPt, None) {
             d.stroke_width = w;
             changed = true;
         }
@@ -5691,11 +5699,11 @@ fn diagram_colour(ui: &mut Ui, old: rustgis_engine::map::Rgba) -> (egui::Respons
 /// A number dragged or typed in the Diagram section. It is held in the UI's memory while the drag
 /// goes on, and `true` once the drag stops or the field is left, when the number is applied: so a
 /// drag is one undo step, as [`manual_breaks`] holds its bounds. `v` shows the held number.
-fn held_drag(ui: &mut Ui, id: egui::Id, v: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str, label: Option<egui::Id>) -> bool {
+fn held_drag(ui: &mut Ui, id: egui::Id, v: &mut f32, range: std::ops::RangeInclusive<f32>, unit: Unit, label: Option<egui::Id>) -> bool {
     if let Some(held) = ui.data(|d| d.get_temp::<f32>(id)) {
         *v = held;
     }
-    let mut r = ui.add(egui::DragValue::new(v).range(range).suffix(suffix));
+    let mut r = unit.add(ui, egui::DragValue::new(v).range(range));
     if let Some(label) = label {
         r = r.labelled_by(label);
     }
@@ -6904,8 +6912,9 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
             let input_label = ui.label(tl!(if g == GeometryType::Polyline { "Line width" } else { "Outline width" }));
             let mut w = s.stroke_width;
             let resp = ui
-                .add(egui::DragValue::new(&mut w).update_while_editing(false).range(0.0..=12.0).speed(0.05).suffix(" pt"))
+                .add(egui::DragValue::new(&mut w).update_while_editing(false).range(0.0..=12.0).speed(0.05).suffix(Unit::SymbolPt.suffix()))
                 .labelled_by(input_label.id);
+            let resp = Unit::SymbolPt.hint(resp);
             if crate::widgets::changed(&resp) {
                 crate::widgets::one_step_per_press(app, &resp);
                 let _ = app.run("layer.outline", json!({"width": w}));
@@ -6921,9 +6930,10 @@ fn symbol_editor(app: &mut RustGisApp, ui: &mut Ui, s: Symbol, hidden: Option<u8
                             // The range `layer.marker` takes (#4207).
                             .range(rustgis_engine::map::symbology::MIN_MARKER_SIZE..=rustgis_engine::map::symbology::MAX_MARKER_SIZE)
                             .speed(0.1)
-                            .suffix(" pt"),
+                            .suffix(Unit::SymbolPt.suffix()),
                     )
                     .labelled_by(input_label.id);
+                let resp = Unit::SymbolPt.hint(resp);
                 // egui adds an arrow key's step after it clamps to the range: kept in it here, so
                 // a step past an end sends the end, not a size the command sets back with a notice.
                 let sz = sz.clamp(rustgis_engine::map::symbology::MIN_MARKER_SIZE, rustgis_engine::map::symbology::MAX_MARKER_SIZE);
@@ -7072,10 +7082,13 @@ fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: Li
         let mut shown = a;
         let v = *field(&mut shown);
         let mut x = v;
-        let drag = egui::DragValue::new(&mut x).update_while_editing(false).range(0.0..=MAX_ARROW_SIZE).speed(0.05).suffix(" pt");
-        let resp = ui
-            .add_enabled(used, drag)
-            .on_hover_text(tip)
+        let drag = egui::DragValue::new(&mut x)
+            .update_while_editing(false)
+            .range(0.0..=MAX_ARROW_SIZE)
+            .speed(0.05)
+            .suffix(Unit::SymbolPt.suffix());
+        let resp = Unit::SymbolPt
+            .hint_with(ui.add_enabled(used, drag), tip)
             .on_disabled_hover_text(tl!("Not used with heads at both ends: the body is its end width throughout"));
         // A key's step lands past the range (100.05 at the top), which the command refuses.
         let x = if x.is_nan() { v } else { x.clamp(0.0, MAX_ARROW_SIZE) };
@@ -7437,8 +7450,15 @@ fn marker_rows(
     let input_label = ui.label(if m.mark == LineMark::Hash { tl!("Length") } else { tl!("Size") });
     let mut size = m.size;
     let resp = ui
-        .add(egui::DragValue::new(&mut size).update_while_editing(false).range(0.0..=MAX_LINE_MARKER_SIZE).speed(0.1).suffix(" pt"))
+        .add(
+            egui::DragValue::new(&mut size)
+                .update_while_editing(false)
+                .range(0.0..=MAX_LINE_MARKER_SIZE)
+                .speed(0.1)
+                .suffix(Unit::SymbolPt.suffix()),
+        )
         .labelled_by(input_label.id);
+    let resp = Unit::SymbolPt.hint(resp);
     if crate::widgets::changed(&resp) {
         crate::widgets::one_step_per_press(app, &resp);
         set(app, with(LineMarkers { size, ..m }));
@@ -7452,8 +7472,10 @@ fn marker_rows(
             .update_while_editing(false)
             .range(-MAX_STROKE_OFFSET..=MAX_STROKE_OFFSET)
             .speed(0.05)
-            .suffix(" pt");
-        let resp = ui.add(drag).on_hover_text(tl!("Shifts the mark right of the point (left when negative)")).labelled_by(input_label.id);
+            .suffix(Unit::SymbolPt.suffix());
+        let resp = Unit::SymbolPt
+            .hint_with(ui.add(drag), tl!("Shifts the mark right of the point (left when negative)"))
+            .labelled_by(input_label.id);
         if crate::widgets::changed(&resp) {
             crate::widgets::one_step_per_press(app, &resp);
             set(app, with(LineMarkers { offset_along: along, ..m }));
@@ -7483,8 +7505,9 @@ fn marker_rows(
                 .update_while_editing(false)
                 .range(MIN_MARKER_INTERVAL..=MAX_MARKER_INTERVAL)
                 .speed(0.2)
-                .suffix(" pt");
-            let resp = ui.add(drag).on_hover_text(tl!("The distance between two marks along the line")).labelled_by(input_label.id);
+                .suffix(Unit::SymbolPt.suffix());
+            let resp =
+                Unit::SymbolPt.hint_with(ui.add(drag), tl!("The distance between two marks along the line")).labelled_by(input_label.id);
             if crate::widgets::changed(&resp) {
                 crate::widgets::one_step_per_press(app, &resp);
                 set(app, with(LineMarkers { interval, ..m }));
@@ -7826,16 +7849,18 @@ fn proportional_size_rows(app: &mut RustGisApp, ui: &mut Ui, id: u32, values: [f
         let most = rustgis_engine::map::symbol_by::MAX_SIZE;
         let input_label = ui.label(tl!("Sizes"));
         let resp = ui.add(pt_size(&mut small, most)).labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, small < large, json!({"minSize": small}));
         ui.label(tl!("to"));
         let resp = ui.add(pt_size(&mut large, most)).labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, small < large, json!({"maxSize": large}));
     });
 }
 
 /// A marker size in points, from 0 to `most`.
 fn pt_size(v: &mut f32, most: f32) -> egui::DragValue<'_> {
-    egui::DragValue::new(v).update_while_editing(false).range(0.0..=most).speed(0.5).suffix(" pt")
+    egui::DragValue::new(v).update_while_editing(false).range(0.0..=most).speed(0.5).suffix(Unit::SymbolPt.suffix())
 }
 
 /// The field a classified point layer's markers are sized by (`layer.sizeBy`), beside its classes'
@@ -7926,9 +7951,10 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                     .update_while_editing(false)
                     .range(0.0..=most)
                     .speed(if lines { 0.1 } else { 1.0 })
-                    .suffix(" pt"),
+                    .suffix(Unit::SymbolPt.suffix()),
             )
             .labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, json!({"minSize": by.min_size}));
         ui.label(tl!("to"));
         let resp = ui
@@ -7937,9 +7963,10 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                     .update_while_editing(false)
                     .range(0.0..=most)
                     .speed(if lines { 0.1 } else { 1.0 })
-                    .suffix(" pt"),
+                    .suffix(Unit::SymbolPt.suffix()),
             )
             .labelled_by(input_label.id);
+        let resp = Unit::SymbolPt.hint(resp);
         set(app, &resp, json!({"maxSize": by.max_size}));
     });
     ui.horizontal(|ui| {
@@ -8351,9 +8378,12 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 ui.label(tl!("Width"));
                 ui.horizontal(|ui| {
                     let mut ww = w;
-                    let drag =
-                        egui::DragValue::new(&mut ww).update_while_editing(false).range(0.0..=MAX_STROKE_WIDTH).speed(0.05).suffix(" pt");
-                    let resp = ui.add_enabled(st.width.is_some(), drag).on_hover_text(tl!("Width"));
+                    let drag = egui::DragValue::new(&mut ww)
+                        .update_while_editing(false)
+                        .range(0.0..=MAX_STROKE_WIDTH)
+                        .speed(0.05)
+                        .suffix(Unit::SymbolPt.suffix());
+                    let resp = Unit::SymbolPt.hint_with(ui.add_enabled(st.width.is_some(), drag), tl!("Width"));
                     if crate::widgets::changed(&resp) {
                         crate::widgets::one_step_per_press(app, &resp);
                         set(app, LineStroke { width: Some(ww), ..st });
@@ -8370,13 +8400,13 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     .update_while_editing(false)
                     .range(-MAX_STROKE_OFFSET..=MAX_STROKE_OFFSET)
                     .speed(0.05)
-                    .suffix(" pt");
+                    .suffix(Unit::SymbolPt.suffix());
                 let tip = if points {
                     tl!("Shifts the mark below the point (above when negative)")
                 } else {
                     tl!("Shifts the stroke sideways: positive to the right of the line's direction, negative to the left")
                 };
-                let resp = ui.add(drag).on_hover_text(tip);
+                let resp = Unit::SymbolPt.hint_with(ui.add(drag), tip);
                 if crate::widgets::changed(&resp) {
                     crate::widgets::one_step_per_press(app, &resp);
                     set(app, LineStroke { offset: off, ..st });
@@ -9024,7 +9054,8 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             }
         }
         RasterRenderer::Classify { band, method, ramp, breaks, classes, .. } => {
-            let k = if *classes > 0 { *classes } else { breaks.len() };
+            // Older projects kept only the breaks. With none, use one class as a mask change does.
+            let k = if *classes > 0 { *classes } else { breaks.len().max(1) };
             let (m, r) = (*method, ramp.name().to_string());
             let manual = m == ClassMethod::Manual;
             // Manual bounds go to another band without the one that closed them at this band's
@@ -9072,7 +9103,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 ui.horizontal(|ui| {
                     let input_label = ui.label(tl!("Classes"));
                     let mut kk = k;
-                    let resp = ui.add(egui::DragValue::new(&mut kk).update_while_editing(false).range(1..=32)).labelled_by(input_label.id);
+                    // Keep an oversized saved count in range even on focus loss. The command checks edits.
+                    let count = egui::DragValue::new(&mut kk).update_while_editing(false).range(1..=32.max(k));
+                    let resp = ui.add(count).labelled_by(input_label.id);
                     if crate::widgets::changed(&resp) {
                         crate::widgets::one_step_per_press(app, &resp);
                         let _ =
@@ -13679,13 +13712,7 @@ pub(crate) mod tests {
         assert_eq!(drag(true), Some(vec![[0, 0], [255, 200]]), "the command's points survive the release");
     }
 
-    /// A raster Classify's bounds typed by hand (#4074) are edited in its style pane as Graduated
-    /// Colors' are: each bound has its field, Split the widest class adds one, and Manual is among
-    /// the methods, keeping the breaks of the method before it. Another band takes the bounds over.
-    #[test]
-    fn the_classify_pane_edits_manual_breaks() {
-        use egui::accesskit::Role;
-        use egui_kittest::kittest::Queryable;
+    fn classify_pane(edit: impl FnOnce(&mut RustGisApp, u32)) -> (egui_kittest::Harness<'static, RustGisApp>, u32) {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let mut app = RustGisApp::with_sample();
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
@@ -13693,7 +13720,7 @@ pub(crate) mod tests {
         let r = Raster::new("pm25", 2, 2, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
         let id = app.session.map_mut().add_raster("pm25", rustgis_engine::map::RasterLayer::from_path(r, "pm25.tif"));
         app.session.active_layer = Some(id);
-        app.run("raster.symbology", json!({"layer": id, "type": "classify", "breaks": [5]})).unwrap();
+        edit(&mut app, id);
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 900.0)).build_ui_state(
             move |ui, app: &mut RustGisApp| {
@@ -13708,6 +13735,79 @@ pub(crate) mod tests {
             app,
         );
         h.run_steps(3);
+        (h, id)
+    }
+
+    #[test]
+    fn the_classify_pane_does_not_trim_an_oversized_count_on_open() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let (mut h, id) = classify_pane(|app, id| {
+            app.run("raster.symbology", json!({"layer": id, "type": "classify", "method": "equalInterval"})).unwrap();
+            let rl = app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            let RasterRenderer::Classify { classes, .. } = &mut rl.style.renderer else { panic!("expected Classify") };
+            *classes = 40;
+        });
+        let check = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let rl = h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap();
+            assert!(matches!(rl.style.renderer, RasterRenderer::Classify { classes: 40, band: 0, .. }));
+        };
+        check(&h);
+        // Focusing the count and leaving it untouched must not apply a new class count either.
+        h.get_by_role_and_label(Role::SpinButton, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("Primary symbology").click();
+        h.run_steps(3);
+        check(&h);
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Band").click();
+        h.run_steps(3);
+        h.get_by_label("Band 2").click();
+        h.run_steps(3);
+        check(&h);
+        let [notice] = h.state().session.notices_since(mark) else { panic!("expected one class count error") };
+        assert!(notice.error);
+        assert_eq!(notice.text, "classes 40: Classify takes a whole number of classes from 1 to 32");
+    }
+
+    #[test]
+    fn the_classify_pane_changes_band_and_method_with_no_saved_count_or_breaks() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for (control, choice, band, method) in
+            [("Band", "Band 2", 1, ClassMethod::EqualInterval), ("Method", "Quantile", 0, ClassMethod::Quantile)]
+        {
+            let (mut h, id) = classify_pane(|app, id| {
+                app.run("raster.symbology", json!({"layer": id, "type": "classify", "method": "equalInterval"})).unwrap();
+                let rl = app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+                let RasterRenderer::Classify { classes, breaks, .. } = &mut rl.style.renderer else { panic!("expected Classify") };
+                *classes = 0;
+                breaks.clear();
+            });
+            let renderer = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+                h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap().style.renderer.clone()
+            };
+            // Just showing the pane must not reclassify the raster.
+            assert!(matches!(renderer(&h), RasterRenderer::Classify { classes: 0, breaks, .. } if breaks.is_empty()));
+            h.get_by_role_and_label(Role::ComboBox, control).click();
+            h.run_steps(3);
+            h.get_by_label(choice).click();
+            h.run_steps(3);
+            let RasterRenderer::Classify { band: got, method: how, classes, .. } = renderer(&h) else { panic!("expected Classify") };
+            assert_eq!((got, how, classes), (band, method, 1), "{control}");
+        }
+    }
+
+    /// A raster Classify's bounds typed by hand (#4074) are edited in its style pane as Graduated
+    /// Colors' are: each bound has its field, Split the widest class adds one, and Manual is among
+    /// the methods, keeping the breaks of the method before it. Another band takes the bounds over.
+    #[test]
+    fn the_classify_pane_edits_manual_breaks() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let (mut h, id) = classify_pane(|app, id| {
+            app.run("raster.symbology", json!({"layer": id, "type": "classify", "breaks": [5]})).unwrap();
+        });
         let classes = |h: &egui_kittest::Harness<'_, RustGisApp>| match h.state().session.map().layer(id).and_then(|l| l.raster.as_ref()) {
             Some(rl) => match &rl.style.renderer {
                 RasterRenderer::Classify { method, breaks, .. } => (*method, breaks.clone()),
