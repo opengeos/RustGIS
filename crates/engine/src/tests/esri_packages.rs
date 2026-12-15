@@ -223,6 +223,28 @@ fn a_package_s_read_is_made_ahead_and_lands_in_the_command() {
 }
 
 #[test]
+fn a_style_beside_a_package_is_read_on_the_read_s_thread() {
+    let dir = dir("package-style-ahead");
+    let path = dir.0.join("Chile.ppkx");
+    std::fs::write(&path, chile()).unwrap();
+    let style = dir.0.join("Chile.qml");
+    let p = json!({"path": path.display().to_string()});
+    for (given, opacity) in [(true, 0.4), (false, 1.0)] {
+        std::fs::write(&style, r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
+        let mut s = session(&dir);
+        let mut p = p.clone();
+        p["qgisStyle"] = json!(given);
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        let read = ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        // Gone before the read lands: the command has only what the read's thread read.
+        std::fs::remove_file(&style).unwrap();
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        let drawn: Vec<f32> = s.map().layers.iter().map(|l| l.opacity() as f32).collect();
+        assert_eq!(drawn, [opacity as f32; 5], "qgisStyle {given}");
+    }
+}
+
+#[test]
 fn what_isn_t_a_package_or_a_project_says_so() {
     let dir = dir("package-bad");
     let mut s = session(&dir);
@@ -337,6 +359,51 @@ fn a_text_file_in_a_package_is_counted_and_added_by_itself() {
     // Not a path out of the folder.
     let out = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "../Stations.lpkx"})).unwrap_err();
     assert!(out.contains("no layer '../Stations.lpkx' in the package"), "{out}");
+}
+
+/// Makes `link` a link to the folder `to`: a junction on Windows, which needs no privilege.
+fn link_folder(to: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+    #[cfg(windows)]
+    {
+        // `mklink` takes a forward slash for the start of an option.
+        let native = |p: &std::path::Path| p.components().collect::<std::path::PathBuf>();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(native(link)).arg(native(to)).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[test]
+fn a_file_named_by_itself_is_not_read_through_a_link_out_of_the_package() {
+    let dir = dir("package-link");
+    let path = dir.0.join("Stations.lpkx");
+    let table = "id,name,x,y\n1,A,10,20\n2,B,11,21\n";
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", &PKINFO.replace("Project Package", "Layer Package")),
+            ("p30/sub/stations.txt", table),
+            ("p30/towns.geojson", &point("A", 1.0, 2.0)),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    // The unpacked folder is the user's, and reused: a link put in it since leads out of it.
+    let outside = dir.0.join("outside/deep");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(dir.0.join("outside/secret.txt"), table).unwrap();
+    std::fs::write(outside.join("secret.txt"), table).unwrap();
+    link_folder(&dir.0.join("outside"), &dir.0.join("Packages/Stations/p30/alias"));
+    for through in ["p30/alias/secret.txt", "p30/alias/deep/secret.txt"] {
+        let error = s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": through})).unwrap_err();
+        assert!(error.contains(&format!("no layer '{through}' in the package")), "{error}");
+    }
+    assert!(s.map().layers.is_empty(), "{:?}", names(&s));
+    // A file in a folder of the package's own is still added.
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "p30/sub/stations.txt"})).unwrap();
+    assert_eq!(s.map().layers.len(), 1, "{:?}", names(&s));
 }
 
 #[test]

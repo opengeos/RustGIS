@@ -1043,3 +1043,23 @@ fn what_only_an_older_version_holds_is_counted_by_kind_and_a_copy_once() {
     let links = usize::from(cfg!(unix));
     assert_eq!(found.left_out, [(LeftOut::Outside, 1), (LeftOut::Unrecognised, 1 + links), (LeftOut::Text, 2)]);
 }
+
+#[test]
+fn an_older_version_s_file_is_judged_among_all_its_folder_holds() {
+    // Each file only p20 holds belongs to one p30 has a copy of: a Shapefile's table, a GeoJSON's
+    // metadata. Neither is a dataset, nor a file no reader opens.
+    let dir =
+        folder_of(&["p30/roads.shp", "p30/towns.geojson", "p20/roads.shp", "p20/roads.dbf", "p20/towns.geojson", "p20/towns.geojson.xml"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/roads.shp"), PathBuf::from("p30/towns.geojson")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+
+    // A picture only p20 holds is a dataset by the world file beside it there, though p30 has a
+    // copy of that world file.
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson", "p20/scan.png"]);
+    for version in ["p20", "p30"] {
+        fs::write(dir.path().join(version).join("scan.pgw"), "1\n0\n0\n-1\n0\n0\n").unwrap();
+    }
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1)]);
+}

@@ -1281,7 +1281,7 @@ pub fn contents(folder: &Path) -> Result<Contents> {
         }
         // Datasets beside the folders, at the package's top, are counted too.
         let mut outside = Vec::new();
-        walk_files(folder, Path::new(""), &top, &mut outside, &mut left)?;
+        walk_files(folder, Path::new(""), &top, &|_| false, &mut outside, &mut left)?;
         if !outside.is_empty() {
             *left.entry(LeftOut::Outside).or_default() += outside.len();
         }
@@ -1309,7 +1309,7 @@ pub fn contents(folder: &Path) -> Result<Contents> {
             walk(folder, top, 0, &mut found.items, &mut left)?;
         }
         // Files at the top too.
-        walk_files(folder, Path::new(""), &top, &mut found.items, &mut left)?;
+        walk_files(folder, Path::new(""), &top, &|_| false, &mut found.items, &mut left)?;
     }
     found.items.sort();
     found.items.dedup();
@@ -1374,7 +1374,7 @@ fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, le
         return Ok(());
     }
     let entries = listing(&root.join(relative), left)?;
-    walk_files(root, relative, &entries, items, left)?;
+    walk_files(root, relative, &entries, &|_| false, items, left)?;
     // A hidden folder isn't looked through; one holding something is counted.
     let hidden = entries.iter().filter(|(name, kind)| *kind == Kind::Folder && name.starts_with('.'));
     let held = hidden.filter(|(name, _)| holds_any(&root.join(relative).join(name))).count();
@@ -1413,15 +1413,11 @@ fn walk_older(
     let relative = older.join(inside);
     let twin = |name: &str| fs::symlink_metadata(root.join(newest).join(inside).join(name)).is_ok();
     let entries: Vec<(String, Kind)> = listing(&root.join(&relative), left)?;
-    // Files and links the newest doesn't hold, and geodatabases (a dataset each) it doesn't.
-    let own: Vec<(String, Kind)> = entries
-        .iter()
-        .filter(|(name, kind)| (*kind != Kind::Folder || is_geodatabase_name(Path::new(name))) && !twin(name))
-        .cloned()
-        .collect();
-    let (geodatabases, files): (Vec<_>, Vec<_>) = own.into_iter().partition(|(_, kind)| *kind == Kind::Folder);
-    items.extend(geodatabases.iter().map(|(name, _)| relative.join(name)));
-    walk_files(root, &relative, &files, items, left)?;
+    // Geodatabases (a dataset each) the newest doesn't hold, then files and links it doesn't: these
+    // judged among all the older folder holds, as a file's companions may have a twin.
+    let geodatabases = entries.iter().filter(|(name, kind)| *kind == Kind::Folder && is_geodatabase_name(Path::new(name)) && !twin(name));
+    items.extend(geodatabases.map(|(name, _)| relative.join(name)));
+    walk_files(root, &relative, &entries, &twin, items, left)?;
     // A hidden folder isn't looked through; one holding something the newest doesn't is counted.
     let hidden = entries.iter().filter(|(name, kind)| *kind == Kind::Folder && name.starts_with('.') && !twin(name));
     let held = hidden.filter(|(name, _)| holds_any(&root.join(&relative).join(name))).count();
@@ -1440,14 +1436,25 @@ fn walk_older(
     Ok(())
 }
 
-/// The datasets among the files (not folders) of `entries`, those of `relative` inside `root`.
-fn walk_files(root: &Path, relative: &Path, entries: &[(String, Kind)], items: &mut Vec<PathBuf>, left: &mut Counts) -> Result<()> {
+/// The datasets among the files (not folders) of `entries`, those of `relative` inside `root`. One
+/// that `passed` names isn't looked at itself, but is still a companion of the others.
+fn walk_files(
+    root: &Path,
+    relative: &Path,
+    entries: &[(String, Kind)],
+    passed: &dyn Fn(&str) -> bool,
+    items: &mut Vec<PathBuf>,
+    left: &mut Counts,
+) -> Result<()> {
     let path = root.join(relative);
     // Every name there, links among them, for a file's companions (a world file, a `.shp`).
     let beside: HashSet<String> = entries.iter().map(|(name, _)| name.to_lowercase()).collect();
     // Hidden files, RustGIS's own marker among them, aren't the package's data.
     for (file, kind) in entries.iter() {
         crate::progress::check()?;
+        if passed(file) {
+            continue;
+        }
         // A hidden file isn't the package's data: one that would be a dataset is counted (not
         // RustGIS's own marker); other hidden files (`.DS_Store`) are passed over.
         if file.starts_with('.') {

@@ -2947,12 +2947,12 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Add Data's read before it runs: a package's unpack and its datasets' reads
-/// ([`super::packages::ahead`]), or the file's own read ([`add_data_ahead`]) with the QGIS style
-/// beside it ([`with_style_beside_ahead`]).
+/// ([`super::packages::ahead`]), or the file's own read ([`add_data_ahead`]), each with the QGIS
+/// style beside the file ([`with_style_beside_ahead`]).
 fn add_data_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if ps(p, "path").is_some_and(super::packages::is_package) {
-        return Ok(super::packages::ahead(s, p, !s.in_place_wait).into());
+        return Ok(with_style_beside_ahead(p, super::packages::ahead(s, p, !s.in_place_wait)).into());
     }
     Ok(with_style_beside_ahead(p, add_data_ahead(p, !s.in_place_wait)).into())
 }

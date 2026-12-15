@@ -107,8 +107,9 @@ fn listing_params(dataset: &Path, p: &Value) -> Value {
 
 /// A file inside the folder `unpacked` named by `want` (a path inside the package, `/` between its
 /// parts), when it is one: a file the package holds that isn't added with the rest (a text file,
-/// data outside the folders looked through), added by itself. Not a link, a hidden file, or a path
-/// out of the folder.
+/// data outside the folders looked through), added by itself. Not a link, nor a file reached
+/// through one (a symbolic link or a Windows junction at any part of `want`, which may lead out of
+/// the folder), a hidden file, or a path out of the folder.
 fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
     let parts: Vec<&str> = want.split('/').collect();
     let plain = parts.iter().all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':']));
@@ -116,8 +117,16 @@ fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
         return None;
     }
     let relative: PathBuf = parts.iter().collect();
-    let full = unpacked.join(&relative);
-    std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()).then_some(relative)
+    // Each part as it is, not what a link there leads to: folders, then the file.
+    let (_, folders) = parts.split_last()?;
+    let mut at = unpacked.to_path_buf();
+    for folder in folders {
+        at.push(folder);
+        if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+    }
+    std::fs::symlink_metadata(unpacked.join(&relative)).is_ok_and(|m| m.is_file()).then_some(relative)
 }
 
 /// Unpacks the package at `path` into `packages` and picks what `p` asks for: the dataset or layer
@@ -382,7 +391,11 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     }
     if added.is_empty() {
         let (item, e) = failed.into_iter().next().unwrap_or_default();
-        return Err(if item.is_empty() { format!("{shown}: nothing was added") } else { format!("{shown}: {item}: {e}") });
+        return Err(if item.is_empty() {
+            format!("{shown}: nothing was added")
+        } else {
+            rustgis_data::error::ErrorCode::with_context(&e, format!("{shown}: {item}"))
+        });
     }
     // Said once a session for each package, however many of its layers are added; a failed add
     // withdraws what it said, so it is said by one that succeeds.
