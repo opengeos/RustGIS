@@ -1191,12 +1191,12 @@ fn viewshed_on(
 /// northing or latitude of its top edge, and what it leaves out. The rows are rounded up to whole
 /// cells. In degrees, a row whose centre would lie past a pole is left out, and the note says
 /// where the grid stops instead (#4592): rounding up reached past the south pole, and a raster
-/// named as the extent can reach half its cell past the north one. A cell too large for any row
-/// to be centred within the poles is refused.
-pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> Result<(usize, usize, f64, Option<String>), String> {
+/// named as the extent can reach half its cell past the north one. Under a cell so large that no
+/// row would be centred within the poles, one row is, on the pole: it covers the extent.
+pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> (usize, usize, f64, Option<String>) {
     let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
     if !crs.is_geographic() {
-        return Ok((w, h, extent.max_y, None));
+        return (w, h, extent.max_y, None);
     }
     // The rows at the top centred past the north pole, and the end of those centred within the
     // south one. A row centred on a pole is kept: a global grid registered on its cells' centres
@@ -1208,11 +1208,7 @@ pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> Result<(usize, 
     // after a saturating cast would overflow; the grid's size is then refused by its callers.
     let end = if last < 0.0 { 0 } else { (last + 1.0).min(h as f64) as usize };
     if end <= skip {
-        return Err(format!(
-            "a cell of {cell}° leaves no row centred within the poles over latitudes {} to {}; use a smaller cell size",
-            latitude(extent.min_y),
-            latitude(extent.max_y)
-        ));
+        return (w, 1, extent.max_y.clamp(cell / 2.0 - 90.0, cell / 2.0 + 90.0), None);
     }
     let top = extent.max_y - skip as f64 * cell;
     let bottom = top - (end - skip) as f64 * cell;
@@ -1227,7 +1223,7 @@ pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> Result<(usize, 
     }
     let note = (!cut.is_empty())
         .then(|| format!("the grid {}, as a further row of {cell}° cells would be centred past the pole", cut.join(" and ")));
-    Ok((w, end - skip, top, note))
+    (w, end - skip, top, note)
 }
 
 /// A latitude as a notice gives it: degrees north or south, to a millionth.
@@ -1463,7 +1459,7 @@ fn idw_on(
     if extent.is_empty() {
         return Err("the area to interpolate over is empty".into());
     }
-    let (w, h, top, pole_note) = grid_over(extent, cell, crs)?;
+    let (w, h, top, pole_note) = grid_over(extent, cell, crs);
     if w.saturating_mul(h) > max_pixels() / 4 {
         return Err(format!("{w} × {h} cells is too many, more than this computer's {}; use a larger cell size", max_pixels() / 4));
     }
@@ -3977,38 +3973,38 @@ mod tests {
     /// A grid in degrees leaves out a row centred past a pole and says where it starts or stops
     /// instead (#4592): at the top, a box reaching half a degree past the north pole; at the bottom,
     /// rows rounded up past the south one. A projected grid and one that fits are as they were, and
-    /// a cell too large for any row to be centred within the poles is refused.
+    /// a cell too large for any row to be centred within the poles gives one row centred on the pole.
     #[test]
     fn a_grid_in_degrees_leaves_out_rows_centred_past_a_pole() {
-        let (w, h, top, note) = grid_over(&Extent::new(0.0, -10.0, 10.0, 90.5), 0.25, Crs::LonLat).unwrap();
+        let (w, h, top, note) = grid_over(&Extent::new(0.0, -10.0, 10.0, 90.5), 0.25, Crs::LonLat);
         assert_eq!((w, h, top), (40, 400, 90.0));
         assert_eq!(
             note.as_deref(),
             Some("the grid starts at 90°N, below the extent's 90.5°N, as a further row of 0.25° cells would be centred past the pole")
         );
-        let (_, h, top, note) = grid_over(&Extent::new(-180.0, -90.0, 180.0, 90.0), 25.0, Crs::LonLat).unwrap();
+        let (_, h, top, note) = grid_over(&Extent::new(-180.0, -90.0, 180.0, 90.0), 25.0, Crs::LonLat);
         assert_eq!((h, top), (7, 90.0));
         assert!(note.is_some_and(|n| n.starts_with("the grid stops at 85°S, short of the extent's 90°S")));
-        assert_eq!(grid_over(&Extent::new(-180.0, -80.0, 180.0, 80.0), 10.0, Crs::LonLat).unwrap(), (36, 16, 80.0, None));
-        assert_eq!(grid_over(&Extent::new(0.0, -1e7, 1e6, 1e7), 3e6, Crs::WebMercator).unwrap(), (1, 7, 1e7, None));
+        assert_eq!(grid_over(&Extent::new(-180.0, -80.0, 180.0, 80.0), 10.0, Crs::LonLat), (36, 16, 80.0, None));
+        assert_eq!(grid_over(&Extent::new(0.0, -1e7, 1e6, 1e7), 3e6, Crs::WebMercator), (1, 7, 1e7, None));
         // A global grid of 0.05° or 0.9° cells registered on their centres, named as the extent,
         // reaches half a cell past each pole: its rows centred on the poles are kept.
         for cell in [0.05, 0.9] {
             let e = Extent::new(-180.0 - cell / 2.0, -90.0 - cell / 2.0, 180.0 + cell / 2.0, 90.0 + cell / 2.0);
-            let (_, h, top, note) = grid_over(&e, cell, Crs::LonLat).unwrap();
+            let (_, h, top, note) = grid_over(&e, cell, Crs::LonLat);
             assert_eq!((h, top, note), ((180.0 / cell).round() as usize + 1, e.max_y, None), "{cell}");
         }
         // A cell so small that the rows to the south pole are past what `usize` holds: clamped, not
         // an overflow, and the grid is the extent's own (its size is refused by the callers). On a
         // 32-bit target that is already a cell of 1e-8°, over a grid of only 10 × 11.
-        let (_, h, _, note) = grid_over(&Extent::new(0.0, 45.0, 1e-7, 45.000_000_1), 1e-8, Crs::LonLat).unwrap();
+        let (_, h, _, note) = grid_over(&Extent::new(0.0, 45.0, 1e-7, 45.000_000_1), 1e-8, Crs::LonLat);
         assert!((10..=11).contains(&h) && note.is_none(), "{h} {note:?}");
-        let (w, h, _, note) = grid_over(&Extent::new(0.0, 0.0, 1.0, 1.0), 1e-300, Crs::LonLat).unwrap();
+        let (w, h, _, note) = grid_over(&Extent::new(0.0, 0.0, 1.0, 1.0), 1e-300, Crs::LonLat);
         assert_eq!((w, h, note), (usize::MAX, usize::MAX, None));
-        // Points near the south pole under a cell larger than they span: laid from the top, the
-        // one row would be centred past the pole.
-        let e = grid_over(&Extent::new(0.0, -90.0, 10.0, -89.9), 1.0, Crs::LonLat).unwrap_err();
-        assert!(e.starts_with("a cell of 1° leaves no row centred within the poles"), "{e}");
+        // An extent by a pole under a cell larger than it is high, whose one row would be centred
+        // past the pole: it is centred on it, and nothing of the extent is left out.
+        assert_eq!(grid_over(&Extent::new(0.0, -90.0, 10.0, -89.9), 1.0, Crs::LonLat), (10, 1, -89.5, None));
+        assert_eq!(grid_over(&Extent::new(0.0, 89.9, 10.0, 90.6), 1.0, Crs::LonLat), (10, 1, 90.5, None));
     }
 
     /// [`band_math_guarded`] on `threads` threads (none: as many as pay off).

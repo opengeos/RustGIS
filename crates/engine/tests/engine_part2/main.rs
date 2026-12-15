@@ -10816,6 +10816,19 @@ fn the_wizards_surface_stays_within_the_poles_and_says_where_it_is_cut() {
     assert!(cut[0].0.starts_with("merc_gw: the environment's extent reaches 20°S to 89°N"), "{cut:?}");
     // A loss, with its code, so --strict sees it.
     assert_eq!(cut[0].1, Some(rustgis_data::loss::LossCode::DroppedCells));
+
+    // An extent wholly past the limit is refused, and the error still says what was left out of
+    // the points, as any other surface that can't be made.
+    let mut gaps = Dataset::new("gaps", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+    for (x, y, v) in [(-20.0, 80.0, 1.0), (20.0, 84.0, 2.0), (10.0, 82.0, 4.0)] {
+        gaps.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Float(v)]);
+    }
+    gaps.push(None, vec![V::Float(5.0)]);
+    rustgis_engine::cmd::layer::add_dataset(&mut s, gaps);
+    s.run("gp.env", &json!({"extent": [-10.0, 86.0, 10.0, 89.0]})).unwrap();
+    let e = s.run("analysis.interpolate", &json!({"layer": "gaps", "field": "v", "crs": "EPSG:3857", "cellSize": 50000})).unwrap_err();
+    assert!(e.starts_with("the environment's extent reaches 86°N to 89°N, wholly past Web Mercator's limit"), "{e}");
+    assert!(e.ends_with("(1 features with no geometry or no usable point left out)"), "{e}");
 }
 
 /// `share.exportMap` to a `.tif` writes the view placed on the ground (#1561): in the map's

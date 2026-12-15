@@ -7146,12 +7146,12 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Ext
     };
     // Its latitudes, to say when Web Mercator cuts the box at its limit. Only a grid in Web
     // Mercator cuts, and a box held in the grid's system is taken as it is, not cut. In another
-    // system they are its box's, followed into longitude/latitude; a box that can't be is
-    // refused, as one that can't be placed is.
+    // system, one in grads included, they are its box's, followed into longitude/latitude; a box
+    // that can't be is refused, as one that can't be placed is.
     if held == crs || crs != Crs::WebMercator {
         return Ok(Some((e, None)));
     }
-    let (south, north) = if held.is_geographic() {
+    let (south, north) = if held == Crs::LonLat {
         (own.min_y, own.max_y)
     } else {
         let b = crate::warp::bounds_from([own.min_x, own.min_y, own.max_x, own.max_y], held, Crs::LonLat).map_err(placed)?;
@@ -7166,7 +7166,10 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Ext
 /// wholly past the limit is refused: nothing of it is left to make a grid over.
 pub fn mercator_cut(what: &str, south: f64, north: f64, crs: Crs) -> Result<Option<String>, String> {
     let lim = rustgis_geom::MAX_LAT;
-    if crs != Crs::WebMercator || (south >= -lim && north <= lim) {
+    // The limit written to a millionth of a degree (85.051129) is a hair past it: nothing of note
+    // is cut, and the latitudes asked for and covered would read the same.
+    const HAIR: f64 = 1e-6;
+    if crs != Crs::WebMercator || (south >= -lim - HAIR && north <= lim + HAIR) {
         return Ok(None);
     }
     let lat = crate::rasterops::latitude;
@@ -15970,6 +15973,7 @@ mod tests {
         area.crs = Some(Crs::LonLat);
         let datasets = HashMap::from([
             ("pole".to_string(), points("pole", &[(0.0, 90.0, 1.0), (1.0, 90.0, 2.0)])),
+            ("south".to_string(), points("south", &[(0.0, -90.0, 1.0), (90.0, -90.0, 2.0)])),
             ("pts".to_string(), points("pts", &[(-60.0, -10.0, 1.0), (-50.0, 0.0, 2.0), (-40.0, 10.0, 3.0), (-55.0, 5.0, 4.0)])),
             ("area89".to_string(), area),
             ("band86".to_string(), band),
@@ -15995,6 +15999,11 @@ mod tests {
             let (g, _, _) = run(&m, tool, &p);
             let (top, _) = centres(&g);
             assert!(top <= 90.0, "{tool}: the first row's centre is at {top}");
+            // At the south pole, far apart: the automatic cell is larger than the points' box is
+            // high, and the one row is centred on the pole, not refused over a cell not asked for.
+            let (g, _, cut) = run(&m, tool, &serde_json::json!({"input": "south", "field": "v", "crs": "EPSG:4326"}));
+            let (top, bottom) = centres(&g);
+            assert!((top + 90.0).abs() < 1e-9 && top == bottom && cut.is_empty(), "{tool}: {top}..{bottom} {cut:?}");
             // 2: the whole world in 25° cells: 7 rows, not 8 with the last centred at 97.5° S.
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-90,180,90", "pixelSize": 25, "crs": "EPSG:4326"});
             let (g, _, cut) = run(&m, tool, &p);
@@ -16058,6 +16067,74 @@ mod tests {
         let (g, _, cut) = run(&with_tall, "idwInterpolation", &p);
         assert!(cut.is_empty(), "{cut:?}");
         assert!((g.transform.origin_y - 21e6).abs() < 1.0, "the grid starts at {}", g.transform.origin_y);
+    }
+
+    /// #4592: a layer or raster held in a geographic system in grads (NTF (Paris) as GDAL writes
+    /// its WKT, 100 to a right angle), named as the extent of a grid in Web Mercator, meets that
+    /// system's limit by its latitudes in degrees. 86 to 89 grads are 77.4° N to 80.1° N, which it
+    /// holds: no cut is said, and the box isn't refused. One in degrees on another datum is still
+    /// cut, and one ending at the limit, or at its value to a millionth of a degree, is not.
+    #[test]
+    fn an_extent_in_grads_meets_web_mercators_limit_in_degrees() {
+        let ntf = rustgis_data::raster::wkt::crs_from_wkt(
+            r#"GEOGCS["NTF (Paris)",DATUM["Nouvelle_Triangulation_Francaise_Paris",SPHEROID["Clarke 1880 (IGN)",6378249.2,293.466021293627]],PRIMEM["Paris",2.33722917],UNIT["grad",0.0157079632679489]]"#,
+        )
+        .unwrap();
+        let boxed = |name: &str, south: f64, north: f64, crs: Crs| {
+            let ring = [(0.0, south), (1.0, south), (1.0, north), (0.0, north), (0.0, south)];
+            let mut d = Dataset::new(name, GeometryType::Polygon, vec![]);
+            d.hold_in(crs).unwrap();
+            d.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| Coord::new(*x, *y)).collect()]])), vec![]);
+            d.crs = Some(crs);
+            (name.to_string(), d)
+        };
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for (x, y, v) in [(2.0, 78.0, 1.0), (3.0, 79.0, 2.0), (2.5, 80.0, 3.0)] {
+            pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float(v)]);
+        }
+        pts.crs = Some(Crs::LonLat);
+        let lim = rustgis_geom::MAX_LAT;
+        let datasets = HashMap::from([
+            ("pts".to_string(), pts),
+            boxed("past", 86.0, 89.0, ntf),
+            boxed("across", 80.0, 89.0, ntf),
+            boxed("nad83", 80.0, 89.0, Crs::Epsg(4269)),
+            boxed("at_limit", -lim, 10.1, Crs::Epsg(4269)),
+            boxed("rounded", -85.051_129, 85.051_129, Crs::LonLat),
+        ]);
+        let gt = rustgis_data::raster::GeoTransform { origin_x: 0.0, origin_y: 89.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let gray = rustgis_data::raster::ColorHint::Gray;
+        let held = rustgis_data::raster::Raster::new("held", 2, 6, vec![vec![1.0; 12]], gt, ntf, None, gray, "Float32").unwrap();
+        let m = RasterMap { datasets, rasters: HashMap::from([("held".to_string(), &held)]) };
+        // The grid's top, in degrees, and the texts of its losses of cells (`dropped.cells`).
+        let run = |tool: &str, extent: &str| {
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": extent, "pixelSize": 200000, "crs": "EPSG:3857"});
+            let r = crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{extent}: {e}"));
+            let cut: Vec<String> =
+                r.losses.iter().filter(|l| l.code == rustgis_data::loss::LossCode::DroppedCells).map(|l| l.text.clone()).collect();
+            let Output::Layers(out) = r.output else { panic!("{extent}: expected layers") };
+            let Some(OutputLayer::Raster { file_name, bytes, .. }) = out.first() else { panic!("{extent}: expected a raster") };
+            let g = rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{extent}: {e}"));
+            (rustgis_geom::merc_to_lonlat(Coord::new(0.0, g.transform.origin_y)).y, cut)
+        };
+        for tool in ["idwInterpolation", "kriging"] {
+            for extent in ["past", "across", "held"] {
+                let (top, cut) = run(tool, extent);
+                assert!((top - 80.1).abs() < 0.01, "{tool} {extent}: the grid starts at {top}");
+                assert!(cut.is_empty(), "{tool} {extent}: {cut:?}");
+            }
+            assert_eq!(
+                run(tool, "nad83").1,
+                [
+                    "the extent of 'nad83' reaches 80°N to 89°N, and Web Mercator stops at 85.05° north and south: the grid covers 80°N to 85.051129°N"
+                ],
+                "{tool}"
+            );
+            for extent in ["at_limit", "rounded"] {
+                let (_, cut) = run(tool, extent);
+                assert!(cut.is_empty(), "{tool} {extent}: {cut:?}");
+            }
+        }
     }
 
     /// The pass over the points looks at Cancel every 4,096 of them (#4136): cancelled at the

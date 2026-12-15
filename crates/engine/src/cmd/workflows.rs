@@ -2939,8 +2939,11 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         // The environment's extent cut at Web Mercator's limit is said with the surface's own
         // notes, such as rows left out past a pole, as it is added (#4592); one wholly past it is
         // refused before the surface is made.
-        let cut =
-            env_extent.map(|e| rustgis_analysis::mercator_cut("the environment's extent", e.min_y, e.max_y, crs)).transpose()?.flatten();
+        let cut = env_extent
+            .map(|e| rustgis_analysis::mercator_cut("the environment's extent", e.min_y, e.max_y, crs))
+            .transpose()
+            .map_err(left_out)?
+            .flatten();
         let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
         r.lost.extend(cut.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
         let m = made(r, None)?;

@@ -352,7 +352,7 @@ fn kriging_on(
     if extent.is_empty() {
         return Err("the area to interpolate over is empty".into());
     }
-    let (w, h, top, pole_note) = crate::rasterops::grid_over(extent, cell, crs)?;
+    let (w, h, top, pole_note) = crate::rasterops::grid_over(extent, cell, crs);
     if w.saturating_mul(h) > max_pixels() / 4 {
         return Err(format!("{w} × {h} cells is too many, more than this computer's {}; use a larger cell size", max_pixels() / 4));
     }
