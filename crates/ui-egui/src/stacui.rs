@@ -2577,7 +2577,7 @@ fn download_params(
         .collect();
     let mut params = json!({"items": items, "folder": folder});
     if mosaic {
-        params["list"] = json!(MOSAIC_LIST);
+        params["list"] = json!(free_list_name(std::path::Path::new(folder)));
     }
     params
 }
@@ -2585,6 +2585,16 @@ fn download_params(
 /// The list a download saves for the mosaic it is asked to add, beside its files.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MOSAIC_LIST: &str = "mosaic.json";
+
+/// The first of `mosaic.json`, `mosaic-2.json`, … that nothing in `folder` has: a saved project
+/// reads its mosaic's list again when it opens, so a later download must not replace it.
+#[cfg(not(target_arch = "wasm32"))]
+fn free_list_name(folder: &std::path::Path) -> String {
+    std::iter::once(MOSAIC_LIST.to_string())
+        .chain((2..10_000).map(|n| format!("mosaic-{n}.json")))
+        .find(|name| folder.join(name).symlink_metadata().is_err())
+        .unwrap_or_else(|| MOSAIC_LIST.to_string())
+}
 
 /// The band combinations an item's files can make, as (id, name): only those whose three bands it
 /// has ([`stac::bands::offered`]), given the item's bands ([`stac::bands::bands`]).
@@ -3136,6 +3146,21 @@ mod tests {
         nameless.origin_reach = Reach::Local;
         nameless.url = None;
         assert!(!downloadable(&nameless) && downloadable(&public));
+    }
+
+    #[test]
+    fn a_second_mosaic_in_a_folder_gets_a_list_of_its_own() {
+        let folder = std::env::temp_dir().join(format!("rustgis-stac-free-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let none = std::collections::BTreeSet::new();
+        let list = || download_params(&[], &[], &none, folder.to_str().unwrap(), true)["list"].clone();
+        assert_eq!(list(), "mosaic.json");
+        std::fs::write(folder.join("mosaic.json"), "the first").unwrap();
+        assert_eq!(list(), "mosaic-2.json");
+        std::fs::write(folder.join("mosaic-2.json"), "the second").unwrap();
+        assert_eq!(list(), "mosaic-3.json");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The button and Command Search run the download through the app: on a thread, with progress

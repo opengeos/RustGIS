@@ -17318,12 +17318,13 @@ fn stac_download_writes_a_list_of_what_it_saved() {
     }
     // Something else of that name is never replaced, and the run leaves its own files out.
     std::fs::write(dir.join("notes.json"), r#"{"remember": "the milk"}"#).unwrap();
-    let (base, _) = serve_stac_items(&["c"]);
+    let (base, asked) = serve_stac_items(&["c"]);
     let why = run(&mut s, &[json!({"url": format!("{base}/c.json")})], "notes.json").unwrap_err();
+    assert!(asked.lock().unwrap().is_empty(), "refused before anything is fetched: {asked:?}");
     assert!(why.contains("isn't a list") && std::fs::read_to_string(dir.join("notes.json")).unwrap().contains("milk"), "{why}");
     assert!(
         std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).all(|f| !f.file_name().to_string_lossy().starts_with("c_")),
-        "a failed list takes its files away"
+        "a refused list leaves no files"
     );
     // A user's own vector file of that name is a FeatureCollection too, but its features carry no assets.
     let own = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":null,"properties":{"name":"mine"}}]}"#;

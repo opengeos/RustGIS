@@ -105,6 +105,10 @@ mod desktop {
     fn download(items: &[Value], asset: Option<&str>, folder: &Path, anonymous: bool, list: Option<&str>) -> Result<Wrote, String> {
         rustgis_data::progress::begin(items.len());
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        // Before anything is fetched: a name that will be refused costs no download.
+        if let Some(name) = list {
+            replaces_a_list(&folder.join(name))?;
+        }
         let mut made = Made::default();
         made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -260,6 +264,22 @@ mod desktop {
             && v.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().all(|i| i.get("assets").is_some_and(Value::is_object)))
     }
 
+    /// Whether a list saved at `path` replaces an earlier one, refusing anything else already there.
+    fn replaces_a_list(path: &Path) -> Result<bool, String> {
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                let earlier = (m.len() <= 64 << 20).then(|| std::fs::read(path).ok()).flatten();
+                let ours = earlier.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| is_a_list(&v));
+                if !ours {
+                    return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
+                }
+                Ok(true)
+            }
+            Ok(_) => Err(format!("{} already exists and isn't a file: give list another name", path.display())),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Saves the list of `entries` as `name` in `folder`, and says whether it replaced one. A file of that
     /// name that is not a list (a STAC item, a notes file) is never replaced, nor is one named as a tile.
     fn write_list(folder: &Path, name: &str, files: &[String], entries: Vec<Value>) -> Result<(String, bool), String> {
@@ -267,18 +287,8 @@ mod desktop {
         if files.iter().any(|f| Path::new(f).file_name().is_some_and(|n| n == name)) {
             return Err(format!("{name} is the name of a downloaded file: give list another name"));
         }
-        let replaced = match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() => {
-                let earlier = (m.len() <= 64 << 20).then(|| std::fs::read(&path).ok()).flatten();
-                let ours = earlier.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| is_a_list(&v));
-                if !ours {
-                    return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
-                }
-                true
-            }
-            Ok(_) => return Err(format!("{} already exists and isn't a file: give list another name", path.display())),
-            Err(_) => false,
-        };
+        // Looked at again: the folder may have changed while the files were fetched.
+        let replaced = replaces_a_list(&path)?;
         let text = serde_json::to_vec_pretty(&json!({"type": "FeatureCollection", "features": entries})).map_err(|e| e.to_string())?;
         rustgis_data::io::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok((path.display().to_string(), replaced))

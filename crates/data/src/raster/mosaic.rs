@@ -130,7 +130,8 @@ struct TileRead {
 
 /// Reads the tiles a list names as one raster, `asset` being the key of the asset taken from each
 /// item (else its first GeoTIFF). A tile that can't be read is said and left out; tiles in
-/// different coordinate systems or with different band counts are refused.
+/// different coordinate systems, or whose bands, colours, no-data values or cell types differ, are
+/// refused: the whole has one of each.
 pub(crate) fn read(path: &Path, asset: Option<&str>) -> Result<Raster> {
     read_within(path, asset, TARGET_SAMPLES.min(super::max_samples()))
 }
@@ -192,6 +193,23 @@ pub(crate) fn read_within(path: &Path, asset: Option<&str>, budget: usize) -> Re
                     r.raster.band_count()
                 ),
             ));
+        }
+        // The first tile's colour is taken for the whole: an alpha band or a colour table in one
+        // tile would be read into another's data.
+        let differs = |what: &str| bad(&name, format!("{} and {} have different {what}: list tiles that agree", first.name, r.name));
+        if r.raster.color != first.raster.color {
+            return Err(differs("band colours (transparency or a colour table)"));
+        }
+        // Gaps are found by the first tile's no-data value: under another's, its values would read as gaps.
+        let same = match (r.raster.nodata, first.raster.nodata) {
+            (Some(a), Some(b)) => a == b || (a.is_nan() && b.is_nan()),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            return Err(differs("no-data values"));
+        }
+        if r.raster.data_type != first.raster.data_type {
+            return Err(differs("cell types"));
         }
     }
     join(&name, path, reads, left)
@@ -321,6 +339,13 @@ mod tests {
             std::fs::write(self.0.join("tiles").join(name), geotiff::write(&r, 0).unwrap()).unwrap();
         }
 
+        /// A 4 × 4 tile of `bands` bands, with the colour, no-data value and cell type given.
+        fn tile_as(&self, name: &str, bands: usize, color: ColorHint, nodata: Option<f64>, kind: &str) {
+            let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let r = Raster::new(name, 4, 4, vec![vec![1.0; 16]; bands], gt, Crs::LonLat, nodata, color, kind).unwrap();
+            std::fs::write(self.0.join("tiles").join(name), geotiff::write(&r, 0).unwrap()).unwrap();
+        }
+
         fn list(&self, items: &[(&str, Value)]) -> PathBuf {
             let features: Vec<_> = items.iter().map(|(id, assets)| json!({"type": "Feature", "id": id, "assets": assets})).collect();
             let path = self.0.join("area.json");
@@ -415,6 +440,26 @@ mod tests {
         dir.tile("b.tif", (500000.0, 4.0), 4, 2.0, Crs::WebMercator);
         let why = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap_err().to_string();
         assert!(why.contains("different coordinate systems") && why.contains('a') && why.contains('b'), "{why}");
+    }
+
+    #[test]
+    fn tiles_whose_colours_no_data_or_cell_types_differ_are_refused() {
+        let dir = Dir::new("differ");
+        let rgba = ColorHint::Rgb { alpha: true };
+        let rgb = ColorHint::Rgb { alpha: false };
+        let gray = ColorHint::Gray;
+        let cases = [
+            ((4, rgba, None, "UInt8"), (4, rgb, None, "UInt8"), "band colours"),
+            ((1, gray.clone(), Some(0.0), "Float32"), (1, gray.clone(), None, "Float32"), "no-data values"),
+            ((1, gray.clone(), Some(0.0), "Float32"), (1, gray.clone(), Some(-9999.0), "Float32"), "no-data values"),
+            ((1, gray.clone(), None, "UInt8"), (1, gray, None, "UInt16"), "cell types"),
+        ];
+        for (a, b, what) in cases {
+            dir.tile_as("a.tif", a.0, a.1, a.2, a.3);
+            dir.tile_as("b.tif", b.0, b.1, b.2, b.3);
+            let why = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap_err().to_string();
+            assert!(why.contains(what), "{what}: {why}");
+        }
     }
 
     #[test]

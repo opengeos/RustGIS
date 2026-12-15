@@ -132,8 +132,9 @@ section reads. A file of that name that isn't a list is never replaced.
 ### Adding downloaded tiles as one mosaic
 
 In the STAC Search pane, **Download as mosaic** next to **Download selected** does the same
-download, saves a `mosaic.json` list in the folder and, when the files have landed, adds them to
-the map as one raster layer named `mosaic`. A download that fails or is cancelled adds nothing.
+download, saves a `mosaic.json` list in the folder (`mosaic-2.json` and so on if that name is
+taken, so an earlier mosaic keeps its list) and, when the files have landed, adds them to the map as
+one raster layer named after the list. A download that fails or is cancelled adds nothing.
 
 `stac.addMosaic` (Command Search: **Add Raster Mosaic**) adds the GeoTIFF tiles of a STAC
 ItemCollection, such as the list above, as **one raster layer**. The list is small and the tiles
@@ -144,7 +145,8 @@ needs, and the first tile listed wins where two overlap.
 rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"tiles","list":"mosaic.json"}' --cmd 'stac.addMosaic={"path":"tiles/mosaic.json"}'
 ```
 
-- The tiles must be files on this computer, in one coordinate system, with the same bands; each
+- The tiles must be files on this computer, in one coordinate system, with the same bands,
+  colours, no-data value and cell type; each
   item gives its `data` asset or else its first GeoTIFF, or the asset named by `asset`. A tile that
   can't be read, or an item with no usable file, is named in a notice and the rest are shown.
 - When the tiles hold more cells than a screen needs, the layer is an **overview**: a notice says
