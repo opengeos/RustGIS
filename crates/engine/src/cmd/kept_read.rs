@@ -22,7 +22,9 @@
 //! before each tool), and an edit that needs their memory drops them all
 //! (`Session::room_for_edit`). A read kept holds what the read held: on a parcel layer of 448k
 //! rows and 121 fields, about 460 MiB. They aren't part of what the session says it holds, which
-//! counts what it can't give back. Where the memory isn't known (the browser) nothing is kept.
+//! counts what it can't give back, so what running jobs have reserved is taken off the free memory
+//! instead. Where the memory or the free memory isn't known (the browser, a container, a set
+//! figure) nothing is kept, as the limits other jobs plan with wouldn't see the reads.
 //!
 //! Off Unix a file is told changed by its size and time alone, so a rewrite to the same size within
 //! the file system's time step (2 s on FAT) isn't seen.
@@ -83,6 +85,8 @@ struct Key {
 struct Stamp {
     name: std::ffi::OsString,
     len: u64,
+    // `std::time` only compares the file system's own times here: never built in the browser,
+    // where `std::fs` fails before any `Stamp` is made.
     modified: Option<std::time::SystemTime>,
     /// Device, inode and status change time (seconds, nanoseconds), on Unix.
     file: Option<(u64, u64, i64, i64)>,
@@ -175,13 +179,15 @@ fn stamps(path: &std::path::Path) -> Option<Vec<Stamp>> {
 /// used first) to drop, by place in ascending order: the least recently used not spared, one at a
 /// time, while what is still kept lowers the share of memory a job plans for
 /// ([`rustgis_data::memory::share`]) on a computer with `memory` bytes, `free` free (with all of
-/// them held) and `held` held by the session (without them).
-fn dropped(memory: Option<u64>, free: Option<u64>, held: u64, kept: &[(u64, bool)]) -> Vec<usize> {
+/// them held), `held` held by the session (without them) and `reserved` reserved by running jobs.
+fn dropped(memory: Option<u64>, free: Option<u64>, held: u64, reserved: u64, kept: &[(u64, bool)]) -> Vec<usize> {
     let total: u64 = kept.iter().map(|(bytes, _)| bytes).sum();
     // The share with only `kept_bytes` of them kept: those count as held, and the rest as free.
     let share_with = |kept_bytes: u64| {
         let freed = total.saturating_sub(kept_bytes);
-        rustgis_data::memory::share(memory, held.saturating_add(kept_bytes), free.map(|f| f.saturating_add(freed)))
+        // Reserved after what is freed, so a reservation past what is free now still counts.
+        let free = free.map(|f| f.saturating_add(freed).saturating_sub(reserved));
+        rustgis_data::memory::share(memory, held.saturating_add(kept_bytes), free)
     };
     let full = share_with(0);
     let mut left = total;
@@ -285,10 +291,11 @@ impl KeptRead {
         // Asks the system: not under the lock.
         let (memory, free, held) = (rustgis_data::memory::physical(), rustgis_data::memory::available(), rustgis_data::memory::held());
         // Output jobs running now have reserved isn't free yet, whatever the system says.
-        let free = free.map(|free| free.saturating_sub(rustgis_data::memory::reserved()));
+        let reserved = rustgis_data::memory::reserved();
         let mut kept = self.lock();
-        // Where the memory isn't known, nothing says what keeping costs: nothing is kept.
-        if memory.is_none() {
+        // Where the memory or the free memory isn't known, the limits other jobs plan with can't
+        // see what keeping costs: nothing is kept.
+        if memory.is_none() || free.is_none() {
             let gone = std::mem::take(&mut *kept);
             drop(kept);
             drop(gone);
@@ -297,7 +304,7 @@ impl KeptRead {
         let sizes: Vec<(u64, bool)> = kept.iter().map(|k| (k.bytes, keeps(k.key.id, k.key.instance))).collect();
         let mut gone = Vec::new();
         // From the last, so each place still names the read it did.
-        for at in dropped(memory, free, held, &sizes).into_iter().rev() {
+        for at in dropped(memory, free, held, reserved, &sizes).into_iter().rev() {
             if at < kept.len() {
                 gone.push(kept.remove(at));
             }
@@ -325,7 +332,9 @@ impl KeptRead {
 
     /// Drops every read kept.
     pub(crate) fn clear(&self) {
-        drop(std::mem::take(&mut *self.lock()));
+        // Freed once the lock is let go.
+        let gone = std::mem::take(&mut *self.lock());
+        drop(gone);
     }
 }
 
@@ -350,14 +359,20 @@ mod tests {
     fn reads_are_kept_while_a_jobs_share_stays_whole() {
         const GIB: u64 = 1 << 30;
         // 16 GiB, 1 GiB held, 12 GiB free: a 2.5 GiB read leaves the quarter (4 GiB) whole.
-        assert!(super::dropped(Some(16 * GIB), Some(12 * GIB), GIB, &[(5 * GIB / 2, false)]).is_empty());
+        assert!(super::dropped(Some(16 * GIB), Some(12 * GIB), GIB, 0, &[(5 * GIB / 2, false)]).is_empty());
         // 4 GiB: 1.5 GiB kept leaves 0.5 GiB of the 3 GiB RustGIS plans to use, under the 1 GiB quarter.
-        assert_eq!(super::dropped(Some(4 * GIB), Some(2 * GIB), GIB, &[(3 * GIB / 2, false)]), [0]);
+        assert_eq!(super::dropped(Some(4 * GIB), Some(2 * GIB), GIB, 0, &[(3 * GIB / 2, false)]), [0]);
         // 8 GiB, 2 GiB held: three 1 GiB reads lower the 2 GiB quarter, two don't. The least recently
         // used goes, and no more.
-        assert_eq!(super::dropped(Some(8 * GIB), Some(5 * GIB), 2 * GIB, &[(GIB, false), (GIB, true), (GIB, false)]), [0]);
+        assert_eq!(super::dropped(Some(8 * GIB), Some(5 * GIB), 2 * GIB, 0, &[(GIB, false), (GIB, true), (GIB, false)]), [0]);
         // A read the job spares stays, though it lowers the share: the next not spared goes instead.
-        assert_eq!(super::dropped(Some(8 * GIB), Some(5 * GIB), 2 * GIB, &[(GIB, true), (GIB, false), (GIB, false)]), [1]);
+        assert_eq!(super::dropped(Some(8 * GIB), Some(5 * GIB), 2 * GIB, 0, &[(GIB, true), (GIB, false), (GIB, false)]), [1]);
+        // Reserved past what is free: the reservation still counts once a read is freed, so both go.
+        const MIB: u64 = 1 << 20;
+        assert_eq!(
+            super::dropped(Some(4096 * MIB), Some(128 * MIB), 1280 * MIB, 1280 * MIB, &[(1280 * MIB, false), (256 * MIB, false)]),
+            [0, 1]
+        );
     }
 
     /// A file's stamp covers its companions: a write-ahead log, not SQLite's shared-memory index
@@ -381,9 +396,9 @@ mod tests {
     /// result and notices as the first; a change to the file, and removing the layer, end that.
     #[test]
     fn tools_that_follow_read_a_layer_once() {
-        // Where the memory isn't known (the browser, a fuzzing build) nothing is kept: each tool
+        // Where the memory or the free memory isn't known (the browser, a container) nothing is kept: each tool
         // reads the file.
-        let known = rustgis_data::memory::physical().is_some();
+        let known = rustgis_data::memory::physical().is_some() && rustgis_data::memory::available().is_some();
         let dir = std::env::temp_dir().join(format!("rustgis-kept-read-{}-{}", std::process::id(), crate::project_log::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("pts.gpkg");

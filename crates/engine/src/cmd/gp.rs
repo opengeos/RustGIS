@@ -2397,10 +2397,15 @@ fn streamed_inputs(
             (reads_full_source(input, spec) && input.definition_query.is_none() && input.id != mask.id).then_some((input, mask))
         })
         .flatten();
-    // Reads kept of layers this run doesn't read give way when they would lower what it plans for.
+    // Reads kept of layers this run doesn't read whole give way when they would lower what it plans
+    // for: a layer read for its fields alone doesn't take its kept read.
     if let Some(kept) = kept {
-        let named: Vec<(u32, u64)> =
-            layer_names(spec, params).into_iter().filter_map(|n| map.layer_by_name(n)).map(|l| (l.id, l.instance_id())).collect();
+        let named: Vec<(u32, u64)> = layer_names(spec, params)
+            .into_iter()
+            .filter_map(|n| map.layer_by_name(n))
+            .filter(|l| fields_alone(l, spec, params, has_environment_extent).is_none())
+            .map(|l| (l.id, l.instance_id()))
+            .collect();
         kept.make_way(|id, instance| named.contains(&(id, instance)));
     }
     let whole = |l: &rustgis_map::Layer| {
