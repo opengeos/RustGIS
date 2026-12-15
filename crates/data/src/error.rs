@@ -89,6 +89,11 @@ error_codes! {
         "A required command parameter was not supplied.",
         "Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.",
     ),
+    InvalidCrs => (
+        "error.invalid-crs",
+        "The supplied coordinate system identifier is malformed or ambiguous.",
+        "Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.",
+    ),
     InvalidParameter => (
         "error.invalid-parameter",
         "A supplied command parameter has an unsupported type, value or size.",

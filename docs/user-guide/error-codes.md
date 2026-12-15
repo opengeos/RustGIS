@@ -84,3 +84,9 @@ The requested field is not in the resolved layer or standalone table.
 The requested standalone table is not in the current project.
 
 **What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
+
+### `error.invalid-crs` { #error.invalid-crs }
+
+The supplied coordinate system identifier is malformed or ambiguous.
+
+**What to do:** Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.
