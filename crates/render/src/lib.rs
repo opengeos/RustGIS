@@ -20,8 +20,10 @@ mod glyphs;
 pub mod gpu_scene;
 mod gradient_fill;
 mod guide_labels;
+mod held_selection;
 mod label_places;
 pub mod layout;
+mod line_arrows;
 mod line_labels;
 mod line_markers;
 pub mod logo;
@@ -37,6 +39,7 @@ mod point_marks;
 pub mod post;
 mod raster;
 pub mod raster_export;
+mod repel;
 pub mod report;
 mod shadow;
 mod single_image;
@@ -1414,9 +1417,11 @@ impl Ctx<'_> {
         for part in parts {
             self.ring_path_at(&mut pb, part, false, &mut starts);
         }
-        let Some(path) = pb.finish() else { return };
+        // A line with no path in the clip box still draws its arrows and marks, which may reach
+        // into it (a curved arrow bulges past its line).
+        let path = pb.finish();
         // Drawn again over the line as selected: marks it leaves out were counted with the line.
-        self.stacked_path(pm, &path, s, strokes, &starts, parts, pass);
+        self.stacked_path(pm, path.as_ref(), s, strokes, &starts, parts, pass);
     }
 
     /// A stroke's dash pattern in pixels for `path`, or `None` to draw it solid: a pattern under a
@@ -1443,7 +1448,7 @@ impl Ctx<'_> {
     fn stacked_path(
         &self,
         pm: &mut Canvas,
-        path: &tiny_skia::Path,
+        path: Option<&tiny_skia::Path>,
         s: &Symbol,
         strokes: &[LineStroke],
         starts: &DashStarts,
@@ -1460,11 +1465,29 @@ impl Ctx<'_> {
         let mut capped = false;
         for st in strokes {
             let (c, w) = st.resolve(s);
+            // An arrow, then markers (a file may give a stroke both), instead of a line.
+            let w0 = if w.is_nan() { 0.0 } else { w };
+            if let Some(a) = st.arrow.as_ref().filter(|a| line_arrows::shows(a, c, w0)) {
+                // An arrow per part draws none along a part that ends where it starts
+                // ([`line_arrows`]): left out before the part is cut (at a globe's horizon, at
+                // places the map can't show), which would leave it open.
+                let closed = |p: &Vec<Coord>| p.len() > 1 && p.first() == p.last();
+                if !a.per_segment && parts.iter().any(closed) {
+                    let open = self.marker_runs(parts.iter().filter(|p| !closed(p)));
+                    capped |= line_arrows::draw(pm, &open, a, c, w0, st.offset, self.ppp);
+                } else {
+                    let runs = runs.get_or_insert_with(|| self.marker_runs(parts));
+                    capped |= line_arrows::draw(pm, runs, a, c, w0, st.offset, self.ppp);
+                }
+            }
             if let Some(m) = &st.markers {
                 let runs = runs.get_or_insert_with(|| self.marker_runs(parts));
                 capped |= line_markers::draw(pm, runs, m, c, if w.is_nan() { 0.0 } else { w }, st.offset, self.ppp, pass);
+            }
+            if st.arrow.is_some() || st.markers.is_some() {
                 continue;
             }
+            let Some(path) = path else { continue };
             if w.is_nan() || w <= 0.0 || c.a() == 0 {
                 continue;
             }
@@ -1512,7 +1535,7 @@ impl Ctx<'_> {
     /// can't show a point, as the line is drawn.
     /// The runs of every part are built whole, with no Cancel check, however many vertices they
     /// have.
-    fn marker_runs(&self, parts: &[Vec<Coord>]) -> Vec<line_markers::Run> {
+    fn marker_runs<'p>(&self, parts: impl IntoIterator<Item = &'p Vec<Coord>>) -> Vec<line_markers::Run> {
         let ppp = self.view.pixels_per_point;
         let mut runs = Vec::new();
         if let Some(g) = &self.globe {
@@ -1803,27 +1826,41 @@ impl Ctx<'_> {
         match g {
             Geometry::Line(parts) if !strokes.is_empty() => {
                 // A halo around each stroke that shows, under them all.
+                // Whether a stroke's line or marks, and its arrow, show: each is haloed only where it
+                // shows, so a hidden one isn't drawn in the selection colour.
+                let marks_show = |st: &LineStroke| {
+                    let (c, w) = st.resolve(s);
+                    // A hollow marker shows by its outline alone.
+                    let outlined = w > 0.0
+                        && st
+                            .markers
+                            .is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash) && m.outline.is_some_and(|o| o.a() > 0));
+                    // An image shows whatever its colour.
+                    let image = st.markers.is_some_and(|m| line_markers::drawn_picture(&m).is_some());
+                    let shown = w > 0.0 || st.markers.is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash));
+                    image || (shown && (c.a() > 0 || outlined))
+                };
+                // An arrow shows by its fill or its outline.
+                let arrow_shows = |st: &LineStroke| st.arrow.is_some_and(|a| line_arrows::shows(&a, st.resolve(s).0, st.resolve(s).1));
                 let halo: Vec<LineStroke> = strokes
                     .iter()
-                    .filter(|st| {
-                        let (c, w) = st.resolve(s);
-                        // A hollow marker shows by its outline alone.
-                        let outlined = w > 0.0
-                            && st
+                    .filter(
+                        |st| if st.arrow.is_some() { arrow_shows(st) || (st.markers.is_some() && marks_show(st)) } else { marks_show(st) },
+                    )
+                    .map(|st| {
+                        let hollow = (st.markers.is_some() || st.arrow.is_some()) && st.resolve(s).0.a() == 0;
+                        LineStroke {
+                            // A hollow marker's or arrow's halo is its outline alone, so it stays hollow.
+                            color: Some(if hollow { Rgba::new(0, 0, 0, 0) } else { SELECTION }),
+                            width: Some(st.resolve(s).1.max(0.0) + 3.0),
+                            // A marker's or an arrow's halo is its outline; one that doesn't show has none.
+                            markers: st
                                 .markers
-                                .is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash) && m.outline.is_some_and(|o| o.a() > 0));
-                        // An image shows whatever its colour.
-                        let image = st.markers.is_some_and(|m| line_markers::drawn_picture(&m).is_some());
-                        let shown = w > 0.0 || st.markers.is_some_and(|m| !matches!(m.mark, rustgis_map::LineMark::Hash));
-                        image || (shown && (c.a() > 0 || outlined))
-                    })
-                    .map(|st| LineStroke {
-                        // A hollow marker's halo is its outline alone, so it stays hollow.
-                        color: Some(if st.markers.is_some() && st.resolve(s).0.a() == 0 { Rgba::new(0, 0, 0, 0) } else { SELECTION }),
-                        width: Some(st.resolve(s).1.max(0.0) + 3.0),
-                        // A marker's halo is its outline.
-                        markers: st.markers.map(|m| rustgis_map::LineMarkers { outline: Some(SELECTION), ..m }),
-                        ..*st
+                                .filter(|_| marks_show(st))
+                                .map(|m| rustgis_map::LineMarkers { outline: Some(SELECTION), ..m }),
+                            arrow: st.arrow.filter(|_| arrow_shows(st)).map(|a| rustgis_map::LineArrow { outline: Some(SELECTION), ..a }),
+                            ..*st
+                        }
                     })
                     .collect();
                 self.stacked_line(pm, parts, s, &halo, line_markers::Pass::Halo);
@@ -2909,6 +2946,8 @@ fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
     expressions.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
     for class in layer.labels.in_order().filter(|_| layer.labels.enabled) {
         names.extend([Some(class.field.as_str()), class.guide.as_ref().and_then(|guide| guide.field.as_deref())]);
+        // The fields a callout's line starts at (#4558).
+        names.extend(class.callout_from.iter().flatten().map(|name| Some(name.as_str())));
         expressions.extend([
             class.where_.as_deref(),
             class.by.text.as_deref(),
@@ -2988,12 +3027,12 @@ fn covers_most(b: &Extent, layer: &Extent) -> bool {
 /// misses the frame's cull extent, so that it can read only the features near the view (#1065).
 /// The draw loop draws a polygon, a line without stacked strokes, and a point without marks or an
 /// image only when its box meets the cull extent (`marked_in`). Labels, diagrams, aggregation
-/// bins, extrusions, graphics, a shore band and a selection's outline, as wide as the layer's
-/// lines, reach in from beyond the view, so a layer with any of them reads every feature. The
-/// layer's geometry type stands for each feature's: the sources drawn this way
+/// bins, extrusions, graphics, a shore band and a selection drawn with the chunks (one not
+/// `apart`, [`selection_apart`]) reach in from beyond the view, so a layer with any of them reads
+/// every feature. The layer's geometry type stands for each feature's: the sources drawn this way
 /// ([`FeatureSource::streams_chunks`](rustgis_data::source::FeatureSource::streams_chunks),
 /// Shapefiles) hold one kind of shape.
-fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: bool) -> bool {
+fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: bool, apart: bool) -> bool {
     // (A layer with only an obstacle weight reads its view alone: its plain markers, the ones this
     // reads by, count as obstacles where the drawing's cull has their point.)
     let plain = !(labels_drawn && layer.labels.enabled)
@@ -3002,7 +3041,7 @@ fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: boo
         && layer.extrusion.is_none()
         && layer.diagram.is_none()
         && !layer.graphics
-        && layer.selection.is_empty()
+        && (layer.selection.is_empty() || apart)
         && !numbers_rows(layer);
     plain
         && match layer.geometry_type() {
@@ -3011,6 +3050,18 @@ fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: boo
             GeometryType::Point => !layer.has_strokes() && !layer.has_picture_markers() && layer.symbol_by.is_empty(),
             GeometryType::None => false,
         }
+}
+
+/// Whether a streamed layer's selection is drawn as a pass of its own over the layer, from the rows
+/// the layer holds ([`held_selection`]), so that the layer reads and draws as it would with nothing
+/// selected: a sample of a crowded view, only the features near the view and only the fields its
+/// drawing reads. Not where its chunks decide how a selected feature shows: points grouped into
+/// clusters or displaced show their selection there, a text graphic's frame is drawn with its
+/// label rather than as a highlight, and an expression reading `@row_number` numbers a chunk's
+/// rows as the source does, not as the rows held. Those read and draw every feature while
+/// something is selected, highlighted as each chunk draws it.
+fn selection_apart(layer: &rustgis_map::Layer) -> bool {
+    layer.clusters().is_none() && layer.displacement().is_none() && !layer.graphics && !numbers_rows(layer)
 }
 
 /// Whether an expression the layer is drawn by may read `@row_number`, a row's place among the
@@ -3064,6 +3115,9 @@ struct Candidate {
     /// Its feature is a point: it goes over an obstacle where that point is, whichever layer
     /// holds it (#3526: an annotation on its source's point).
     marks_point: bool,
+    /// Its class moves its crowded labels apart together (#4528): a point's or a polygon's label
+    /// set by its feature, upright, on its own place.
+    repel: Option<rustgis_map::LabelRepel>,
 }
 
 impl Candidate {
@@ -3297,6 +3351,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             row: usize::MAX,
             remove_duplicates: None,
             marks_point: false,
+            repel: None,
         }
     }
 }
@@ -6865,6 +6920,16 @@ fn render_frame_attempt(
         }
         let source = layer.source.as_ref().and_then(|s| s.chunk_source());
         let complete_source = source.is_some();
+        // Whether its selection is drawn as a pass of its own ([`selection_apart`]): not once its
+        // file has changed since it was opened, when the rows it holds may be of another version
+        // than the frame reads, so that each chunk highlights what it draws, as it reads it. Nor in
+        // a layer drawn wholly transparent, whose chunks count the marks its selected lines leave
+        // out, the highlight drawing those lines alone.
+        let apart = complete_source
+            && opacity > 0.0
+            && !layer.selection.is_empty()
+            && selection_apart(layer)
+            && source.as_ref().is_some_and(|s| s.same_as_opened().is_ok_and(|same| same));
         // A complete chunk traversal can draw even if the window refused row numbering.
         // A window-only export must report that refusal.
         if full_res_rasters
@@ -6898,7 +6963,7 @@ fn render_frame_attempt(
             let view_only = globe.is_none()
                 && !gpu
                 && matches!(labels_to, Labels::Own | Labels::Turned(_))
-                && draws_in_view_only(layer, !display.paused, shore.is_some());
+                && draws_in_view_only(layer, !display.paused, shore.is_some(), apart);
             // On a map drawn in the file's own system.
             let own_map = globe.is_none()
                 && crs != rustgis_data::raster::Crs::LonLat
@@ -6959,7 +7024,7 @@ fn render_frame_attempt(
             let sampling = !full_res_rasters
                 && !record
                 && matches!(labels_to, Labels::Own)
-                && layer.selection.is_empty()
+                && (layer.selection.is_empty() || apart)
                 && layer.definition_query.is_none()
                 && layer.display_filters.is_empty()
                 && layer.time.is_none()
@@ -7111,9 +7176,12 @@ fn render_frame_attempt(
         // Or its points displaced around their groups' middles.
         let mut displaced = effects::DisplacedGroups::default();
         let mut cluster_base: Option<Rgba> = None;
-        // Only selected geometry is retained; paint directly after the whole layer to avoid
-        // a second full-size canvas and transparent-intermediate rounding differences.
-        let selected_order: std::collections::HashMap<u64, usize> = if complete_source {
+        // A streamed layer's selected features, by id, for its chunks to draw where its selection
+        // isn't a pass of its own ([`selection_apart`]). Highlights are painted directly after the
+        // whole layer, which avoids a second full-size canvas and transparent-intermediate
+        // rounding differences: from the rows the layer holds ([`held_selection`]), or from those
+        // its chunks kept.
+        let selected_order: std::collections::HashMap<u64, usize> = if complete_source && !apart {
             layer.selection.iter().enumerate().filter_map(|(rank, row)| layer.dataset.features.row(*row).map(|f| (f.id(), rank))).collect()
         } else {
             Default::default()
@@ -7192,6 +7260,9 @@ fn render_frame_attempt(
         // The features of the layer, over all its batches, drawn a feature at a time past what
         // memory lets wait for their levels: said with their count once the layer is drawn.
         let levels_past = std::cell::Cell::new(0usize);
+        // Its labels of a class that repels placed one at a time, over all its batches (#4528):
+        // said with their count once the layer is drawn.
+        let not_repelled = std::cell::Cell::new(0usize);
         let mut draw_chunk = |layer: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
             // A stopped frame draws no more of a layer or a streamed chunk (see `cancel`).
             if cancel::requested() {
@@ -7648,8 +7719,11 @@ fn render_frame_attempt(
                                     }
                                 }
                             };
-                            // In the layer's pixels (`ctx` is scaled by its size factor).
-                            let r = f64::from(reach * ctx.ppp) * map_per_px;
+                            // In the layer's pixels (`ctx` is scaled by its size factor); a curved
+                            // arrow bulging past the line's box.
+                            let bulge =
+                                if matches!(g, Geometry::Line(_)) && line_arrows::bulges(strokes) { line_arrows::bulge(&e) } else { 0.0 };
+                            let r = f64::from(reach * ctx.ppp) * map_per_px + bulge;
                             Extent::new(e.min_x - r, e.min_y - r, e.max_x + r, e.max_y + r).intersects(&ctx.cull)
                         };
                         if rows.get(row) != Some(&true) || !(visible(&e) || marked_in()) {
@@ -7969,8 +8043,10 @@ fn render_frame_attempt(
                 }
             }
             // An upright marker shows its own selection; non-point features in a mixed Point layer
-            // still show their ground selection highlight.
-            for row in selection.iter() {
+            // still show their ground selection highlight. A streamed layer's chunks leave theirs
+            // to its own pass, after the layer, where it is one ([`selection_apart`]): their
+            // selection is empty then, which this says outright.
+            for row in selection.iter().filter(|_| !apart) {
                 if let Some(Some(g)) = geoms.get(*row)
                     && rows.get(*row) == Some(&true)
                 {
@@ -8150,7 +8226,11 @@ fn render_frame_attempt(
                             (Geometry::Polygon(_), None) => {
                                 (&[][..], outline_obstacle_lane(&sym, ctx.wireframe, ctx.ppp), inside_shows(&sym, fills, ctx.wireframe))
                             }
-                            _ => (strokes, line_obstacle_lanes(&sym, strokes, ctx.ppp), false),
+                            _ => {
+                                // Every part closed: an arrow per part draws none ([`line_arrows`]).
+                                let closed = matches!(shape, Geometry::Line(parts) if parts.iter().all(|p| p.first() == p.last()));
+                                (strokes, line_obstacle_lanes(&sym, strokes, ctx.ppp, closed), false)
+                            }
                         };
                         if !painted && lanes.is_empty() && !strokes.iter().any(|s| mark_obstacle_reach(&sym, s).is_some()) {
                             continue;
@@ -8160,7 +8240,9 @@ fn render_frame_attempt(
                         let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
                         let stacked = if strokes.is_empty() { 0.0 } else { line_markers::reach(strokes, sym.stroke_width) };
                         let grown = f64::from(stacked * ctx.ppp) * map_per_px;
+                        let bulges = line_arrows::bulges(strokes);
                         let culled = |e: &Extent| {
+                            let grown = grown + if bulges { line_arrows::bulge(e) } else { 0.0 };
                             !Extent::new(e.min_x - grown, e.min_y - grown, e.max_x + grown, e.max_y + grown).intersects(drawn_cull)
                         };
                         if globe.is_none() && extents.get(row).is_some_and(culled) {
@@ -8391,6 +8473,22 @@ fn render_frame_attempt(
             // expressions are compiled once for the drawing.
             let label_exprs: Vec<Option<rustgis_map::label_by::LabelExprs>> = if labels.enabled && !display.paused {
                 labels.in_order().map(|c| rustgis_map::label_by::LabelExprs::with_env(&c.by, ds_ptr, chunk_label_env.clone())).collect()
+            } else {
+                Vec::new()
+            };
+            // Each class's two fields a callout's line starts at (#4558), looked up once.
+            let label_from: Vec<Option<[usize; 2]>> = if labels.enabled && !display.paused {
+                let field = |name: &String| ds_ptr.field_index(name);
+                // Only two numeric fields: the notices say a line is drawn only for those.
+                labels
+                    .in_order()
+                    .map(|c| {
+                        c.callout_from
+                            .as_ref()
+                            .filter(|f| rustgis_map::symbology::callout_fields_read(ds_ptr, f))
+                            .and_then(|[x, y]| Some([field(x)?, field(y)?]))
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -8634,6 +8732,19 @@ fn render_frame_attempt(
                         // Its feature's place, for a callout's line back to it: off the screen too
                         // when the label was moved into view.
                         let mut anchor = point.or_else(|| moved.and_then(|_| ctx.screen(c)));
+                        // A converted annotation keeps its feature's place in two fields (in longitude
+                        // and latitude, as a moved label's place is): the line starts there (#4558).
+                        let from = label_from.get(ci).copied().flatten().filter(|_| class.callout.is_some()).and_then(|[fx, fy]| {
+                            let at = |i: usize| ds_ptr.value(row, i).as_f64();
+                            let c = Coord::new(at(fx)?, at(fy)?);
+                            // (A NaN or infinite value is no place; the flat branch checks it below.)
+                            if !(c.x.is_finite() && c.y.is_finite()) {
+                                return None;
+                            }
+                            let c = if globe.is_some() { Some(c) } else { flat.forward_checked(c) }?;
+                            ctx.screen(c)
+                        });
+                        anchor = from.or(anchor);
                         // (Along a line, the label is put on its stretch in view below.)
                         let (x, y) = point.unwrap_or_default();
                         let Some(fi) = label_fields.get(ci).copied().flatten() else { continue };
@@ -8717,6 +8828,13 @@ fn render_frame_attempt(
                             && (is_point || matches!(g, Geometry::Polygon(_)))
                             && moved.is_none()
                             && !class.show_all;
+                        // Its crowded labels moved apart together (#4528), as they stack and shrink.
+                        let repels = class.repel.filter(|_| {
+                            (is_point || matches!(g, Geometry::Polygon(_)))
+                                && moved.is_none()
+                                && !class.show_all
+                                && class.remove_duplicates.is_none()
+                        });
                         // The forms a polygon's lock numbers count by, however it is placed now.
                         let numbered = Forms::new(may_stack, csize, class.min_size.filter(|_| may_shrink));
                         // Where it goes, each with its repeat's index: by its feature (0), or along
@@ -9153,6 +9271,7 @@ fn render_frame_attempt(
                             // isn't in view.
                             if let Some((fx, fy)) = first
                                 && !own_seen
+                                && from.is_none()
                             {
                                 anchor = Some((f64::from(fx), f64::from(fy)));
                             }
@@ -9425,6 +9544,9 @@ fn render_frame_attempt(
                             };
                             // (The text copied for each repeat but the last, which takes it.)
                             let text = if n == last { std::mem::take(&mut text) } else { text.clone() };
+                            // Repelled where it is set by its feature, upright and straight.
+                            let repel = repels.filter(|_| glyphs.is_empty() && curves.is_none() && angle.is_none() && anchor.is_some());
+                            not_repelled.set(not_repelled.get() + usize::from(class.repel.is_some() && repel.is_none()));
                             label_candidates.push(Candidate {
                                 label: PlacedLabel {
                                     text,
@@ -9458,6 +9580,7 @@ fn render_frame_attempt(
                                         },
                                         callout_anchor: anchor.map(|(ax, ay)| [ax as f32 - lx, ay as f32 - ly]),
                                         callout_offset: lock.as_ref().and_then(|k| k.get(&key)).and_then(|won| won.callout),
+                                        callout_kept: from.is_some(),
                                         pinned: moved.is_some(),
                                         source: fid.map(|id| (lid, id, ci as u32)),
                                         ..Default::default()
@@ -9483,6 +9606,7 @@ fn render_frame_attempt(
                                 row,
                                 remove_duplicates: class.remove_duplicates,
                                 marks_point: is_point,
+                                repel,
                             });
                             // A layer held in memory gives its candidates up as they are
                             // gathered, not after the last, when nothing keeps them for a later frame.
@@ -9775,6 +9899,9 @@ fn render_frame_attempt(
             }
             return None;
         }
+        if not_repelled.get() > 0 {
+            note_not_repelled(&layer.name, not_repelled.get());
+        }
         if levels_past.get() > 0 {
             approximations::levels_past_memory(&layer.name, levels_past.get());
             // Nor kept so: a frame drawn from it wouldn't say it (as #4079).
@@ -9852,6 +9979,22 @@ fn render_frame_attempt(
                     composite(&mut pm, target.pixmap());
                 }
             }
+        }
+        if apart && !cancel::requested() {
+            let frame = held_selection::Frame {
+                flat: &flat,
+                key: &key,
+                globe: globe.is_some(),
+                scale,
+                env,
+                style_env: style_env.clone(),
+                clip,
+                upright: upright.contains(&layer.id),
+            };
+            held_selection::draw(layer, &frame, |g, symbol, strokes, turn| {
+                ctx.highlight(&mut pm, g, symbol, strokes, turn);
+                cpu_dirty = true;
+            });
         }
         highlights.sort_by_key(|(rank, ..)| *rank);
         for (_, geometry, symbol, strokes, turn) in highlights {
@@ -11498,6 +11641,9 @@ fn place_labels_with_previews(
 ) -> Placement {
     let mut cands: Vec<Candidate> = cands.into_iter().map(Into::into).collect();
     cands.sort_by(placed_first);
+    // Repel (#4528): where the labels of classes that move theirs apart start, and every point
+    // they keep off. A lock replays its labels where they were.
+    let mut repelled = if locked { Repelled::default() } else { Repelled::of(&cands) };
     let mut grid = LabelGrid::new(w, h);
     // A lock replays its labels over whatever is under them.
     let obstacles = Obstacles::new(if locked { Vec::new() } else { obstacles }, w, h);
@@ -11510,11 +11656,11 @@ fn place_labels_with_previews(
     let outside = |b: &[f32; 4]| b[2] < 0.0 || b[3] < 0.0 || b[0] > w || b[1] > h;
     let (mut searches, mut spots) = (MAX_CALLOUT_SEARCHES, MAX_CALLOUT_SPOTS);
     // Same work bound as 20,000 heads with eight positions, shared across all bands.
-    let mut layouts_left: usize = 20_000 * 8;
+    let mut layouts_left: usize = MOST_HEADS * 8;
     let mut placed_groups = std::collections::HashSet::new();
     let mut placed_texts = PlacedTexts::default();
     let mut unplaced = Vec::new();
-    for mut head in cands.into_iter().take(20_000) {
+    for mut head in cands.into_iter().take(MOST_HEADS) {
         let fallbacks = head.line.as_mut().map(|line| std::mem::take(&mut line.fallbacks)).unwrap_or_default();
         // Siblings are contiguous: hold just one temporary preview until the group finishes.
         let mut pending = None;
@@ -11531,6 +11677,7 @@ fn place_labels_with_previews(
             line,
             remove_duplicates,
             marks_point,
+            repel,
             ..
         } in std::iter::once(head).chain(fallbacks)
         {
@@ -11668,10 +11815,11 @@ fn place_labels_with_previews(
                     .is_some_and(|within| placed_texts.near(key, as_built(&reshaped, l), [l.center_x(), l.y], within))
             };
             if let (true, Some([dx, dy])) = (locked && !collide.pinned, collide.callout_offset) {
-                // Locked after a callout moved it: there again, with its line.
+                // Locked after a callout or a repel moved it: there again, with its line.
                 moved_by = Some([dx, dy]);
-                if let Some(f) = feature.filter(|_| collide.callout_reach > 0.0)
-                    && let Some(line) = callout_line(&text_edges(&l), f)
+                if let Some(f) = feature.filter(|_| collide.callout_reach > 0.0 || repel.is_some())
+                    && let Some(line) =
+                        callout_line(&text_edges(&l), f).filter(|&line| repel.is_none_or(|r| repel_leads(line, r, collide.callout_reach)))
                 {
                     l.collide.callout = Some(relative(&l, line));
                 }
@@ -11711,6 +11859,14 @@ fn place_labels_with_previews(
                     l.collide.callout = Some(relative(&l, line));
                 }
             }
+            // Its feature's place kept with it and no callout moved it: its line from there.
+            if collide.callout_kept
+                && l.collide.callout.is_none()
+                && let Some(f) = feature.filter(|_| collide.callout_reach > 0.0)
+                && let Some(line) = callout_line(&text_edges(&l), f)
+            {
+                l.collide.callout = Some(relative(&l, line));
+            }
             // Checked where it ends up, after a callout moved it: a duplicate takes no room and isn't
             // shown as unplaced, even when it was also short of room, as being a duplicate comes first.
             if duplicate(&l) {
@@ -11721,6 +11877,9 @@ fn place_labels_with_previews(
                 continue;
             }
             if !show_text && !show_icon {
+                if repel.is_some() {
+                    repelled.crowded.insert(key);
+                }
                 if show_unplaced && has_text && unplaced.len() < 2000 && pending.is_none() {
                     pending = Some((key, grouped, PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l }));
                 }
@@ -11752,6 +11911,11 @@ fn place_labels_with_previews(
             if let Some(f) = feature {
                 l.collide.callout_anchor = Some([f[0] - l.x, f[1] - l.y]);
             }
+            if repel.is_some() {
+                // (Taken elsewhere than its own place: as crowded as left out; in another form,
+                // smaller or on two lines, kept there.)
+                repelled.placed.insert(key, RepelPlaced { at: out.labels.len(), own: i == 0, reshaped: i >= count });
+            }
             out.labels.push(l);
             out.keys.push((key, rustgis_map::LockedPlace { place: u8::try_from(i).unwrap_or(u8::MAX), callout: moved_by }));
         }
@@ -11760,10 +11924,332 @@ fn place_labels_with_previews(
         {
             unplaced.push(preview);
             out.unplaced_layers.push(key.0);
+            repelled.unplaced.push(key);
         }
     }
     out.unplaced = unplaced;
+    repelled.apply(&mut out, &obstacles, w, h, show_unplaced);
     out
+}
+
+/// Says that `count` of `layer`'s labels whose class repels were placed one at a time (#4528):
+/// repel moves upright, straight labels set by a point or a polygon, not labels along a line,
+/// turned, curved, moved by hand, all shown or whose duplicates are removed.
+fn note_not_repelled(layer: &str, count: usize) {
+    approximations::note_loss(
+        format!("repel_one_at_a_time:{layer}"),
+        rustgis_data::loss::LossCode::ApproximatedLabelRepel,
+        format!(
+            "{layer}: {count} label(s) along a line, turned, curved, moved by hand, all shown or whose duplicates are removed were placed one at a time, not moved apart"
+        ),
+    );
+}
+
+/// Whether a line from a repelled label's feature to its text's nearest edge is drawn: farther
+/// than its class's least, or however short where its class has callouts, whose lines are.
+fn repel_leads(line: [f32; 4], repel: rustgis_map::LabelRepel, callout_reach: f32) -> bool {
+    callout_reach > 0.0 || (line[2] - line[0]).hypot(line[3] - line[1]) > repel.min_segment
+}
+
+/// Most labels moved apart together in one placement (#4528): the crowded ones and those round
+/// them, first placed first; the rest stay where the placement put them.
+const MAX_REPELLED: usize = 300;
+
+/// The most labels a placement reads, in the order it places them.
+const MOST_HEADS: usize = 20_000;
+
+/// The farthest a point's own label sets off it that counts as how far its marker reaches (points).
+const MOST_POINT_REACH: f32 = 12.0;
+
+/// A label of a class that moves its crowded labels apart (#4528), where it starts: at its own
+/// place, as built.
+struct RepelStart {
+    label: PlacedLabel,
+    key: rustgis_map::LabelKey,
+    weight: u8,
+    repel: rustgis_map::LabelRepel,
+    feature: [f32; 2],
+    /// Whether its feature is a point a marker is drawn at, which it doesn't keep off.
+    marks_point: bool,
+    /// Its text's box there, as it collides.
+    text: [f32; 4],
+    /// Its own point's box (none for a polygon's label).
+    own: Option<[f32; 4]>,
+    /// Where its own place is on the map, for a lock to find it again: a polygon's pole, searched
+    /// in the view (none where its place is the feature's own point).
+    anchor: Option<Coord>,
+}
+
+/// Where a label of a class that repels was placed the usual way (#4528).
+struct RepelPlaced {
+    /// Its place in the placement's labels.
+    at: usize,
+    /// At its own place.
+    own: bool,
+    /// In another form than its first: smaller, or on two lines.
+    reshaped: bool,
+}
+
+/// The labels a placement moves apart after the others (#4528), and what happened to each the
+/// usual way.
+#[derive(Default)]
+struct Repelled {
+    starts: Vec<RepelStart>,
+    /// Every point's feature with a label, and how far its marker reaches: for a repelled one, as
+    /// far as its own place sets its text off it (within [`MOST_POINT_REACH`]); 0 for another.
+    points: Vec<([f32; 2], f32)>,
+    /// Those placed, by key.
+    placed: std::collections::HashMap<rustgis_map::LabelKey, RepelPlaced>,
+    /// Those left out for want of room.
+    crowded: std::collections::HashSet<rustgis_map::LabelKey>,
+    /// Those of a class that repels whose feature is out of sight (in a tilted view), which the
+    /// pass can't move: it has no point to start from.
+    unstarted: std::collections::HashSet<rustgis_map::LabelKey>,
+    /// Those whose preview View Unplaced shows, in the order of the placement's.
+    unplaced: Vec<rustgis_map::LabelKey>,
+}
+
+impl Repelled {
+    fn of(cands: &[Candidate]) -> Repelled {
+        let mut out = Repelled::default();
+        if !cands.iter().any(|c| c.repel.is_some()) {
+            return out;
+        }
+        // (As many as the placement reads.)
+        for c in cands.iter().take(MOST_HEADS) {
+            let l = &c.label;
+            let Some(feature) = l.collide.callout_anchor.map(|[ax, ay]| [l.x + ax, l.y + ay]).filter(|f| f.iter().all(|v| v.is_finite()))
+            else {
+                if c.repel.is_some() {
+                    out.unstarted.insert(c.key);
+                }
+                continue;
+            };
+            if !(c.marks_point || c.repel.is_some()) {
+                continue;
+            }
+            let Some(repel) = c.repel else {
+                // Another class's point: kept off from its centre (its text isn't measured).
+                out.points.push((feature, 0.0));
+                continue;
+            };
+            // A place on the map a lock can't find it at again is one the placement never takes.
+            if c.line.as_ref().is_some_and(|line| line.anchors.first().is_some_and(Option::is_none)) {
+                continue;
+            }
+            let Some(text) = boxes_extent(&label_boxes(l).0) else { continue };
+            // Its own place's text doesn't reach its point: its marker is there, a square as far
+            // across or up and down as the text is (at a corner, no farther than the corner).
+            let to = [feature[0].clamp(text[0], text[2]), feature[1].clamp(text[1], text[3])];
+            let r = (to[0] - feature[0]).abs().max((to[1] - feature[1]).abs()).clamp(0.0, MOST_POINT_REACH);
+            // (None where its own place's text covers its point already, as a label set on it.)
+            let own = (c.marks_point && r > 0.0).then_some([feature[0] - r, feature[1] - r, feature[0] + r, feature[1] + r]);
+            if c.marks_point {
+                out.points.push((feature, r));
+            }
+            out.starts.push(RepelStart {
+                label: l.clone(),
+                key: c.key,
+                weight: c.weight,
+                repel,
+                feature,
+                marks_point: c.marks_point,
+                text,
+                own,
+                anchor: c.line.as_ref().and_then(|line| line.anchors.first()).copied().flatten(),
+            });
+        }
+        out
+    }
+
+    /// Moves apart the labels left out or taken off their own place and those round them, when
+    /// that shows more of them than the placement did: their places in `out` then, with a line
+    /// back to the feature of each that ends away from it, and the rest shown as unplaced.
+    fn apply(self, out: &mut Placement, obstacles: &Obstacles, w: f32, h: f32, show_unplaced: bool) {
+        // Crowded ones the pass can't move are left out as one at a time leaves them: counted
+        // (but one a tilted view's other band placed).
+        let unmoved = self.crowded.intersection(&self.unstarted).filter(|k| !self.placed.contains_key(k)).count();
+        if unmoved > 0 {
+            approximations::note_loss(
+                "repel_unstarted".into(),
+                rustgis_data::loss::LossCode::ApproximatedLabelRepel,
+                format!("{unmoved} crowded label(s) whose feature is out of sight were placed one at a time"),
+            );
+        }
+        let crowded = |s: &RepelStart| self.crowded.contains(&s.key) || self.placed.get(&s.key).is_some_and(|p| !p.own && !p.reshaped);
+        let round = |s: &RepelStart| repel::grown(&s.text, 2.0 * (s.text[3] - s.text[1]));
+        // Round a crowded one: within twice their heights of it, placed where they are.
+        let mut near = LabelGrid::new(w, h);
+        for s in self.starts.iter().filter(|s| crowded(s)).take(MAX_REPELLED) {
+            near.insert(round(s));
+        }
+        if near.boxes.is_empty() {
+            return;
+        }
+        let takes_part = |s: &RepelStart| crowded(s) || (self.placed.get(&s.key).is_some_and(|p| !p.reshaped) && near.hits(&round(s)));
+        let mut part: Vec<&RepelStart> = self.starts.iter().filter(|s| takes_part(s)).collect();
+        let past = part.get(MAX_REPELLED..).unwrap_or_default().iter().filter(|s| crowded(s)).count();
+        part.truncate(MAX_REPELLED);
+        if past > 0 {
+            approximations::note_loss(
+                "repel_capped".into(),
+                rustgis_data::loss::LossCode::ApproximatedLabelRepel,
+                format!("{past} crowded label(s) past the {MAX_REPELLED} moved apart together were placed one at a time"),
+            );
+        }
+        let movers: Vec<repel::Mover> =
+            part.iter().map(|s| repel::Mover { text: s.text, weight: s.weight, own: s.own, repel: s.repel }).collect();
+        // What they keep off: the labels placed but theirs, as they collide, the obstacles and the
+        // other points.
+        let moving: std::collections::HashSet<usize> = part.iter().filter_map(|s| self.placed.get(&s.key).map(|p| p.at)).collect();
+        let mut labels = LabelGrid::new(w, h);
+        for l in out.labels.iter().enumerate().filter_map(|(i, l)| (!moving.contains(&i)).then_some(l)) {
+            let (text, icon) = label_boxes(l);
+            if !l.text.is_empty() && !l.collide.text_ignore_placement {
+                text.iter().for_each(|b| labels.insert(*b));
+            }
+            if !l.collide.icon_ignore_placement {
+                icon.iter().for_each(|b| labels.insert(*b));
+            }
+        }
+        let mut points = LabelGrid::new(w, h);
+        for &([x, y], r) in &self.points {
+            points.insert([x - r, y - r, x + r, y + r]);
+        }
+        // (Room to gather each look's boxes in, kept from one look to the next.)
+        let found = std::cell::RefCell::new(Vec::new());
+        // (Each look stops once past `most` of the grids' entries, and says how many it went
+        // through, for the steps' bound on their work.)
+        let fixed = |i: usize, b: &[f32; 4], pad: f32, most: u64, hits: &mut Vec<[f32; 4]>| {
+            let Some(s) = part.get(i) else { return 0 };
+            let found = &mut *found.borrow_mut();
+            let mut looked = labels.each_hit(b, found, most, |_, o| hits.push(*o));
+            if looked > most {
+                return looked;
+            }
+            let owner = (s.key.0, s.key.1);
+            looked += obstacles.each_hit(b, s.weight, owner, s.marks_point.then_some(s.feature), found, most - looked, |o| hits.push(o));
+            if looked > most {
+                return looked;
+            }
+            // A point's box grown by the room kept off it, its own aside.
+            looked
+                + points.each_hit(&repel::grown(b, pad), found, most - looked, |_, o| {
+                    let centre = [(o[0] + o[2]) / 2.0, (o[1] + o[3]) / 2.0];
+                    if !s.marks_point || (centre[0] - s.feature[0]).hypot(centre[1] - s.feature[1]) >= SAME_PLACE {
+                        hits.push(repel::grown(o, pad));
+                    }
+                })
+        };
+        let (mut moved, ended) = repel::repel(&movers, &fixed, w, h);
+        // None the placement showed is left out: one the steps leave out goes back where it was
+        // placed (its text there, or its icon alone where only that was shown), and one moved
+        // onto a label put back goes back too, or is left out. (Those put back never meet: the
+        // placement kept them apart.)
+        let home: Vec<Option<[f32; 4]>> = part
+            .iter()
+            .map(|s| {
+                let (text, icon) = label_boxes(out.labels.get(self.placed.get(&s.key)?.at)?);
+                boxes_extent(&text).or_else(|| boxes_extent(&icon))
+            })
+            .collect();
+        let mut back = vec![false; part.len()];
+        loop {
+            let mut changed = false;
+            for (k, by) in moved.iter().enumerate() {
+                if by.is_none() && home.get(k).is_some_and(Option::is_some) && !back[k] {
+                    back[k] = true;
+                    changed = true;
+                }
+            }
+            for (k, by) in moved.iter_mut().enumerate() {
+                let Some(b) = by.filter(|_| !back[k]).zip(part.get(k)).map(|(by, s)| repel::moved(&s.text, by)) else { continue };
+                let covers = |h: &[f32; 4]| b[0] < h[2] && h[0] < b[2] && b[1] < h[3] && h[1] < b[3];
+                if back.iter().zip(&home).any(|(&back, h)| back && h.as_ref().is_some_and(covers)) {
+                    *by = None;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Kept only when it shows more of them than the placement did.
+        let before = part.iter().filter(|s| self.placed.contains_key(&s.key)).count();
+        let shown = moved.iter().zip(&back).filter(|(by, back)| by.is_some() || **back).count();
+        // A pass cut short by its bound on work says how many crowded labels it didn't move apart,
+        // those left out where they started for their `max_overlaps` aside: all the others where
+        // its result isn't kept. (A frame asked to stop says nothing: it is drawn again.)
+        if let repel::Ended::Bound(cut) = &ended {
+            let kept = shown > before;
+            let left = part.iter().zip(&moved).zip(cut).filter(|((s, by), cut)| **cut && crowded(s) && !(kept && by.is_some())).count();
+            if left > 0 {
+                approximations::note_loss(
+                    "repel_bounded".into(),
+                    rustgis_data::loss::LossCode::ApproximatedLabelRepel,
+                    format!(
+                        "{left} crowded label(s) were placed one at a time, as moving them apart took more work than one drawing allows"
+                    ),
+                );
+            }
+        }
+        if shown <= before {
+            return;
+        }
+        // Their places taken the usual way given up (but for those put back): placed, or shown as
+        // unplaced.
+        let leaving: std::collections::HashSet<usize> =
+            part.iter().zip(&back).filter(|(_, back)| !**back).filter_map(|(s, _)| self.placed.get(&s.key).map(|p| p.at)).collect();
+        let fixed_labels = out.labels.len().saturating_sub(out.keys.len());
+        let mut at = 0;
+        out.labels.retain(|_| {
+            at += 1;
+            !leaving.contains(&(at - 1))
+        });
+        let mut at = fixed_labels;
+        out.keys.retain(|_| {
+            at += 1;
+            !leaving.contains(&(at - 1))
+        });
+        // (A lock finds a label moved apart from its own place's.)
+        let moving_keys: std::collections::HashSet<_> = part.iter().zip(&back).filter(|(_, back)| !**back).map(|(s, _)| s.key).collect();
+        out.line_anchors.retain(|(key, _)| !moving_keys.contains(key));
+        let parted: std::collections::HashSet<_> = part.iter().map(|s| s.key).collect();
+        let shown: Vec<bool> = self.unplaced.iter().map(|k| !parted.contains(k)).collect();
+        let mut keep = shown.iter();
+        out.unplaced.retain(|_| keep.next().copied().unwrap_or(true));
+        let mut keep = shown.iter();
+        out.unplaced_layers.retain(|_| keep.next().copied().unwrap_or(true));
+        for ((s, by), back) in part.iter().zip(moved).zip(back) {
+            if back {
+                continue;
+            }
+            let mut l = s.label.clone();
+            l.collide.callout = None;
+            let Some([dx, dy]) = by else {
+                if show_unplaced && !l.text.is_empty() && out.unplaced.len() < 2000 {
+                    out.unplaced.push(PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l });
+                    out.unplaced_layers.push(s.key.0);
+                }
+                continue;
+            };
+            l.x += dx;
+            l.y += dy;
+            // A line only for one moved off its own place, as a lock draws it again.
+            let callout = (dx != 0.0 || dy != 0.0).then_some([dx, dy]);
+            if let Some(line) = callout_line(&text_edges(&l), s.feature)
+                .filter(|&line| callout.is_some() && repel_leads(line, s.repel, s.label.collide.callout_reach))
+            {
+                l.collide.callout = Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
+            }
+            l.collide.callout_anchor = Some([s.feature[0] - l.x, s.feature[1] - l.y]);
+            if let Some(anchor) = s.anchor {
+                out.line_anchors.push((s.key, anchor));
+            }
+            out.labels.push(l);
+            out.keys.push((s.key, rustgis_map::LockedPlace { place: 0, callout }));
+        }
+    }
 }
 
 /// The labels placed so far of classes that remove duplicates (#2847): by text, then layer, class
@@ -11936,6 +12422,42 @@ impl LabelGrid {
         self.hits_where(b, |_| true)
     }
 
+    /// Each box placed that a box overlaps, once, by its place in the order they came; `found`
+    /// is room to gather them in, kept by the caller from one call to the next. Says how many
+    /// entries of the cells it went through, and stops at the first cell that takes it past
+    /// `most` (then saying more than `most` and telling none).
+    fn each_hit(&self, b: &[f32; 4], found: &mut Vec<u32>, most: u64, mut f: impl FnMut(usize, &[f32; 4])) -> u64 {
+        if self.boxes.is_empty() {
+            return 0;
+        }
+        let Some((xs, ys)) = self.span(b) else { return 0 };
+        found.clear();
+        for y in ys {
+            for x in xs.clone() {
+                if let Some(c) = self.cells.get(y * self.cols + x) {
+                    found.extend(c.iter().copied());
+                    if found.len() as u64 > most {
+                        return found.len() as u64;
+                    }
+                }
+            }
+        }
+        let looked = found.len() as u64;
+        found.sort_unstable();
+        found.dedup();
+        for &i in found.iter() {
+            if let Some(o) = self.boxes.get(i as usize)
+                && b[0] < o[2]
+                && o[0] < b[2]
+                && b[1] < o[3]
+                && o[1] < b[3]
+            {
+                f(i as usize, o);
+            }
+        }
+        looked
+    }
+
     /// Whether a box overlaps one placed that `counts`, by its place in the order they came.
     fn hits_where(&self, b: &[f32; 4], counts: impl Fn(usize) -> bool) -> bool {
         let Some((xs, ys)) = self.span(b) else { return true };
@@ -12079,8 +12601,10 @@ pub const MIN_STROKE_PX: f32 = 0.5;
 /// to the right of its direction) and how far it reaches from there, half its width. Strokes of
 /// one shift are one, the widest; marks are gathered where each is drawn
 /// ([`mark_obstacle_reach`]). Empty where nothing solid shows (a clear colour). Like a marker's, a
-/// reach counts as no more than [`MAX_OBSTACLE_REACH`].
-fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) -> Vec<(f32, f32)> {
+/// reach counts as no more than [`MAX_OBSTACLE_REACH`]. `closed`: every part of the line ends
+/// where it starts, so an arrow per part draws none and is none; one with parts of both kinds
+/// counts it along all of them.
+fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32, closed: bool) -> Vec<(f32, f32)> {
     // (A stroke is drawn at least half a pixel wide, as `Ctx::line` has it.)
     let half = |w: f32| w.max(MIN_STROKE_PX / px_per_point) / 2.0;
     let usable = |(offset, reach): (f32, f32)| (offset.is_finite() && reach.is_finite() && reach > 0.0).then_some((offset, reach));
@@ -12088,13 +12612,26 @@ fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
         return (sym.stroke.a() > 0).then(|| (0.0, half(sym.stroke_width))).and_then(usable).into_iter().collect();
     }
     let mut lanes: Vec<(f32, f32)> = Vec::new();
-    for s in strokes.iter().filter(|s| s.markers.is_none()) {
+    for s in strokes {
         // As `stacked_path` has it: none of no width or a clear colour.
         let (color, width) = s.resolve(sym);
-        if color.a() == 0 || width.is_nan() || width <= 0.0 {
-            continue;
-        }
-        let Some((offset, reach)) = usable((s.offset, half(width))) else { continue };
+        let lane = match &s.arrow {
+            // An arrow along its line, as wide as its widest (its outline half the stroke past
+            // it): a curved one or one straight across a part's bends strays from the line, so
+            // this is where it mostly lies.
+            Some(a) => {
+                let width = if width.is_nan() { 0.0 } else { width.max(0.0) };
+                if !crate::line_arrows::shows(a, color, width) || (closed && !a.per_segment) {
+                    continue;
+                }
+                let outline = if a.outline.is_some_and(|o| o.a() > 0) { width / 2.0 } else { 0.0 };
+                (s.offset, a.head_thickness.max(a.start_width / 2.0).max(a.end_width / 2.0) + outline)
+            }
+            // Marks are gathered where each is drawn.
+            None if s.markers.is_some() || color.a() == 0 || width.is_nan() || width <= 0.0 => continue,
+            None => (s.offset, half(width)),
+        };
+        let Some((offset, reach)) = usable(lane) else { continue };
         match lanes.iter_mut().find(|(o, _)| *o == offset) {
             Some((_, r)) => *r = r.max(reach),
             None => lanes.push((offset, reach)),
@@ -12469,6 +13006,30 @@ impl Obstacles {
     #[cfg(test)]
     fn references(&self) -> usize {
         self.grid.as_ref().map_or(0, |g| g.cells.iter().map(Vec::len).sum())
+    }
+
+    /// The box of each point in `b` a label of `weight` of the feature `owner` keeps off, as
+    /// [`Obstacles::hits`] tells them (`found`, `most` and what it says as
+    /// [`LabelGrid::each_hit`] has them).
+    #[expect(clippy::too_many_arguments, reason = "the label it is for, besides the box, the room to gather in and the bound on the look")]
+    fn each_hit(
+        &self,
+        b: &[f32; 4],
+        weight: u8,
+        owner: (u32, u64),
+        marked: Option<[f32; 2]>,
+        found: &mut Vec<u32>,
+        most: u64,
+        mut f: impl FnMut([f32; 4]),
+    ) -> u64 {
+        let Some(grid) = self.grid.as_ref().filter(|_| weight <= self.heaviest) else { return 0 };
+        grid.each_hit(b, found, most, |i, o| {
+            if self.who.get(i).is_some_and(|&(who, w, [x, y])| {
+                w >= weight && who != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= SAME_PLACE)
+            }) {
+                f(*o);
+            }
+        })
     }
 
     /// Whether a label of `weight` of the feature `owner`, marking the point at `marked` if its
@@ -13897,6 +14458,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            repel: None,
         };
         let at = |p: &Placement| p.labels.iter().map(|l| (l.text.clone(), l.x, l.y)).collect::<Vec<_>>();
         // None: left out, as before.
@@ -13947,6 +14509,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            repel: None,
             alternatives: vec![other.clone()],
         };
         let blocker = label("Blocker", 100.0, None, 0.0);
@@ -13993,6 +14556,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            repel: None,
             alternatives: vec![alternative.clone()],
         };
         let projected = tilt_candidate(c, &|x, y| (y > 50.0).then_some((2.0 * x + 10.0, 2.0 * y))).unwrap();
@@ -14026,6 +14590,7 @@ mod tests {
             row: 0,
             remove_duplicates: None,
             marks_point: false,
+            repel: None,
         };
         let c = tilt_candidate(offer((10.0, 50.0), vec![(10.0, 60.0), (10.0, 150.0), (20.0, 160.0)]), &at).unwrap();
         assert_eq!((c.label.x, c.label.y), (1010.0, 150.0));
@@ -14088,6 +14653,7 @@ mod tests {
                         row: usize::MAX,
                         remove_duplicates: None,
                         marks_point: false,
+                        repel: None,
                     }
                 })
                 .collect()
@@ -14928,6 +15494,373 @@ mod tests {
         let (a, b) = (apart(&free), apart(&panned));
         assert!((a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5, "{a:?} {b:?}");
         assert_eq!(panned.iter().filter_map(|l| l.collide.callout).next(), Some(line));
+    }
+
+    /// The fourteen towns of #4528, a crowded cluster of long names, at 11 points with a halo in a
+    /// 640 × 440 view; their class repels with `repel`.
+    fn crowded_towns(repel: Option<rustgis_map::LabelRepel>) -> (Map, View) {
+        const TOWNS: [(&str, f64, f64); 14] = [
+            ("Santa Maria de Itabira", -43.16428613394705, -19.688045522783902),
+            ("São Gonçalo do Rio Abaixo", -43.02273682479288, -19.706869985980045),
+            ("Conceição do Mato Dentro", -43.147647618081315, -19.682523034230023),
+            ("Rio Piracicaba", -43.244601896843534, -19.69761827219164),
+            ("Nova Era", -43.11103518393496, -19.64140462549601),
+            ("Bom Jesus do Amparo", -43.27176296313123, -19.739319747475097),
+            ("Santa Bárbara", -43.27279883875244, -19.638071093126566),
+            ("Barão de Cocais", -43.09196845523763, -19.791623932726033),
+            ("São Domingos do Prata", -43.005341973760366, -19.607048443774886),
+            ("Passabém", -43.10382323993984, -19.676887459084288),
+            ("Itabira", -43.25275177145795, -19.796999852610078),
+            ("Ferros", -43.141485620148856, -19.78808977896623),
+            ("João Monlevade", -43.24293752116062, -19.75161139726696),
+            ("Alvinópolis", -43.29097522323256, -19.707213107755344),
+        ];
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("cidades", GeometryType::Point, vec![Field::new("nome", FieldType::Text)]);
+        for (name, x, y) in TOWNS {
+            d.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Text(name.into())]);
+        }
+        let id = m.add_dataset(d);
+        let l = m.layer_mut(id).unwrap();
+        l.labels.enabled = true;
+        let c = &mut l.labels.default;
+        (c.field, c.size, c.halo, c.repel) = ("nome".into(), 11.0, true, repel);
+        // The extent [-43.36, -19.84, -42.94, -19.56] fitted to the view.
+        let camera = Camera { center: lonlat_to_merc(Coord::new(-43.15, -19.70)), res: 75.3, bearing: 0.0, pitch: 0.0 };
+        (m, View { width: 640.0, height: 440.0, pixels_per_point: 1.0, camera, sky: false })
+    }
+
+    /// Repel (#4528): the fourteen towns, five of them left out one at a time, all shown once their
+    /// labels move apart together; no text over another or over a town's point, a line back to
+    /// each that ends away from its town, and the same places every time.
+    #[test]
+    fn repel_shows_every_crowded_town() {
+        let (mut m, view) = crowded_towns(None);
+        let usual = render(&mut m, &view).unwrap().labels.len();
+        assert!(usual < 14, "one at a time, some are left out: {usual}");
+        let repel = rustgis_map::LabelRepel::default();
+        let (mut m, view) = crowded_towns(Some(repel));
+        let labels = render(&mut m, &view).unwrap().labels;
+        let names: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(labels.len(), 14, "{names:?}");
+        let boxes: Vec<[f32; 4]> = labels.iter().map(|l| label_extent(l).unwrap()).collect();
+        let meet = |a: &[f32; 4], b: &[f32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        for (i, a) in boxes.iter().enumerate() {
+            for (j, b) in boxes.iter().enumerate().skip(i + 1) {
+                assert!(!meet(a, b), "{} over {}", names[i], names[j]);
+            }
+        }
+        let points: Vec<[f32; 2]> = m.layers[0]
+            .dataset
+            .features
+            .iter()
+            .filter_map(|f| match &f.geometry {
+                Some(Geometry::Point(p)) => {
+                    let (x, y) = view.to_screen(m.to_map(*p).unwrap());
+                    Some([x as f32, y as f32])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(points.len(), 14);
+        for [x, y] in &points {
+            for (b, name) in boxes.iter().zip(&names) {
+                assert!(!meet(&[x - 0.5, y - 0.5, x + 0.5, y + 0.5], b), "{name} covers the point at ({x}, {y})");
+            }
+        }
+        for l in &labels {
+            let [ax, ay] = l.collide.callout_anchor.expect("its feature");
+            let feature = [l.x + ax, l.y + ay];
+            let far = callout_line(&text_edges(l), feature).is_some_and(|line| repel_leads(line, repel, 0.0));
+            assert_eq!(l.collide.callout.is_some(), far, "{}: a line where it ends away from its town", l.text);
+        }
+        assert!(labels.iter().any(|l| l.collide.callout.is_some()), "some moved away, with their lines");
+        let again = render(&mut m, &view).unwrap().labels;
+        let places =
+            |l: &[PlacedLabel]| l.iter().map(|l| (l.text.clone(), l.x.to_bits(), l.y.to_bits(), l.collide.callout)).collect::<Vec<_>>();
+        assert_eq!(places(&labels), places(&again), "the same every time");
+    }
+
+    /// Repel keeps every label the placement showed and shows more of the rest, each it still
+    /// leaves out with its preview when unplaced labels are shown (#4528).
+    #[test]
+    fn repel_keeps_what_the_placement_showed() {
+        let crowd = |repel: bool| {
+            (0..60u64).map(move |i| {
+                let mut l = label("Crowded Town", 30.0 + (i % 20) as f32 * 40.0, None, 0.0);
+                l.y += (i / 20) as f32 * 40.0;
+                l.collide.callout_anchor = Some([0.0, 30.0]);
+                let repel = repel.then(rustgis_map::LabelRepel::default);
+                Candidate { repel, marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+            })
+        };
+        let usual = place_labels_with_previews(crowd(false), Vec::new(), Vec::new(), 1200.0, 900.0, false, true);
+        let moved = place_labels_with_previews(crowd(true), Vec::new(), Vec::new(), 1200.0, 900.0, false, true);
+        assert!(moved.labels.len() > usual.labels.len(), "{} then {}", usual.labels.len(), moved.labels.len());
+        let keys = |p: &Placement| p.keys.iter().map(|(k, _)| *k).collect::<std::collections::HashSet<_>>();
+        assert!(keys(&usual).is_subset(&keys(&moved)), "none the placement showed is left out");
+        for p in [&usual, &moved] {
+            assert_eq!(p.labels.len() + p.unplaced.len(), 60, "each shown or previewed");
+            assert_eq!(p.unplaced.len(), p.unplaced_layers.len());
+        }
+    }
+
+    /// A label set off its point at a corner (above and to the right, say) doesn't start on its
+    /// own marker: the marker reaches no farther across or up and down than the text's corner.
+    #[test]
+    fn repel_doesnt_start_a_corner_label_on_its_own_marker() {
+        let mut l = label("Corner", 100.0, None, 0.0);
+        let text = boxes_extent(&label_boxes(&l).0).unwrap();
+        // Its point 5 points left of and below its text's bottom-left corner.
+        l.collide.callout_anchor = Some([text[0] - 5.0 - l.x, text[3] + 5.0 - l.y]);
+        let c = Candidate { repel: Some(rustgis_map::LabelRepel::default()), marks_point: true, ..(l, 0.0, (1, 1, 0, 0)).into() };
+        let r = Repelled::of(&[c]);
+        let s = r.starts.first().expect("a label that repels");
+        let own = s.own.expect("its marker");
+        assert!(own[2] <= s.text[0] && own[1] >= s.text[3], "{own:?} off {:?}", s.text);
+    }
+
+    /// A crowded label whose feature is out of sight (a tilted view's), which the pass can't move,
+    /// is counted as placed one at a time (#4528); one whose feature is in sight is moved and says
+    /// nothing.
+    #[test]
+    fn repel_counts_crowded_labels_it_cant_start() {
+        let said = |in_sight: bool| {
+            let cands = (0..2u64).map(|i| {
+                let mut l = label("Crowded", 100.0, None, 0.0);
+                l.collide.callout_anchor = (i == 0 || in_sight).then_some([0.0, 30.0]);
+                Candidate { repel: Some(rustgis_map::LabelRepel::default()), marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+            });
+            let _ = approximations::take();
+            place_labels_with_previews(cands, Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+            approximations::take().into_iter().filter(|n| n.contains("whose feature is out of sight")).collect::<Vec<_>>()
+        };
+        let notes = said(false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].text, "1 crowded label(s) whose feature is out of sight were placed one at a time");
+        assert_eq!(notes[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel));
+        assert!(said(true).is_empty());
+    }
+
+    /// A look at the grid stops at the first cell that takes it past its bound, saying so and
+    /// telling none; within it, it says how many entries it went through.
+    #[test]
+    fn a_grid_look_stops_past_its_bound() {
+        let mut grid = LabelGrid::new(400.0, 300.0);
+        for _ in 0..5 {
+            grid.insert([10.0, 10.0, 20.0, 20.0]);
+        }
+        let (mut found, mut told) = (Vec::new(), 0);
+        assert!(grid.each_hit(&[12.0, 12.0, 14.0, 14.0], &mut found, 1, |_, _| told += 1) > 1);
+        assert_eq!(told, 0);
+        assert_eq!(grid.each_hit(&[12.0, 12.0, 14.0, 14.0], &mut found, 100, |_, _| told += 1), 5);
+        assert_eq!(told, 5);
+    }
+
+    /// A label the placement showed by its icon alone, its text crowded out, stays when the steps
+    /// leave it out (it was dropped: no text box to go back to), and a label moved apart keeps
+    /// its own place on the map for a lock (a polygon's pole), where it had none saved.
+    #[test]
+    fn repel_keeps_an_icon_shown_alone_and_saves_where_moved_labels_start() {
+        let cand = |text: &str, y: f32, i: u64, repel: rustgis_map::LabelRepel| {
+            let mut l = label(text, 165.0, None, 0.0);
+            l.y = y;
+            l.collide.callout_anchor = Some([0.0, 30.0]);
+            let line = Some(LinePlaces { anchors: vec![Some(Coord::new(i as f64, 0.0))], ..Default::default() });
+            Candidate { repel: Some(repel), marks_point: true, line, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+        };
+        // Its text on a label placed before, which it can't be moved off (crowded by one where it
+        // starts), its icon clear of it; four piled above, three left out one at a time, at least
+        // two more shown moved apart (so the pass is taken without the icon too).
+        let stuck = rustgis_map::LabelRepel { max_overlaps: Some(0), ..Default::default() };
+        let mut iconed = cand("Iconed", 130.0, 0, stuck);
+        iconed.label.icon = Some(icon_at(150.0, 165.0, 8.0, 8.0, None));
+        iconed.label.collide.text_optional = true;
+        let mut wall = label("Iconed", 165.0, None, 0.0);
+        wall.y = 130.0;
+        let pile = rustgis_map::LabelRepel::default();
+        let piled = |i| cand("Piled", 100.0, i, pile);
+        let cands = [iconed, piled(1), piled(2), piled(3), piled(4)];
+        let p = place_labels_with_previews(cands, vec![wall], Vec::new(), 400.0, 300.0, false, false);
+        let shown: Vec<u64> = p.keys.iter().map(|(k, _)| k.1).collect();
+        assert!(shown.contains(&0), "the icon shown alone stays: {shown:?}");
+        let iconed = p.labels.iter().find(|l| l.icon.is_some()).expect("the icon");
+        assert!(iconed.text.is_empty(), "by its icon alone");
+        assert!(p.keys.iter().filter(|(k, _)| k.1 > 0).count() >= 3, "the pile moved apart: {shown:?}");
+        for (key, place) in &p.keys {
+            let anchor = p.line_anchors.iter().rev().find(|(k, _)| k == key).map(|(_, a)| *a);
+            assert_eq!(anchor, Some(Coord::new(key.1 as f64, 0.0)), "{key:?} at {place:?}");
+        }
+    }
+
+    /// A label set on its own point (its text over it) isn't pushed off that point when it moves
+    /// with a crowd: it keeps clear of other points only (#4528).
+    #[test]
+    fn repel_leaves_a_label_set_on_its_point_there() {
+        let cand = |text: &str, x: f32, y: f32, anchor: [f32; 2], i: u64, repel: bool| {
+            let mut l = label(text, x, None, 0.0);
+            l.y = y;
+            l.collide.callout_anchor = Some(anchor);
+            let repel = repel.then(rustgis_map::LabelRepel::default);
+            Candidate { repel, marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+        };
+        // On its point, first placed; two more piled just beside it, one left out one at a time.
+        let cands = |repel| {
+            [
+                cand("Centred", 100.0, 100.0, [15.0, 4.0], 0, repel),
+                cand("Piled", 165.0, 100.0, [0.0, 30.0], 1, repel),
+                cand("Piled", 165.0, 100.0, [0.0, 30.0], 2, repel),
+            ]
+        };
+        let usual = place_labels_with_previews(cands(false), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+        assert_eq!(usual.labels.len(), 2, "one of the pile left out");
+        let moved = place_labels_with_previews(cands(true), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+        assert_eq!(moved.labels.len(), 3);
+        let centred = moved.labels.iter().find(|l| l.text == "Centred").unwrap();
+        assert_eq!((centred.x, centred.y), (100.0, 100.0), "not pushed off its point");
+    }
+
+    /// A label the placement made smaller or put on two lines to fit stays as it was placed: repel
+    /// moves the others (#4528).
+    #[test]
+    fn repel_keeps_labels_reshaped_to_fit() {
+        let place = |repel| {
+            let (mut m, view) = crowded_towns(repel);
+            let c = &mut m.layers[0].labels.default;
+            (c.min_size, c.stack) = (Some(7.0), true);
+            render(&mut m, &view).unwrap().labels.into_iter().map(|l| (l.text, l.size, l.x, l.y)).collect::<Vec<_>>()
+        };
+        let usual = place(None);
+        let moved = place(Some(rustgis_map::LabelRepel::default()));
+        let reshaped: Vec<_> = usual.iter().filter(|l| l.1 < 11.0 || l.0.contains('\n')).collect();
+        assert!(!reshaped.is_empty(), "some made smaller or stacked: {usual:?}");
+        for l in reshaped {
+            assert!(moved.contains(l), "{l:?} kept: {moved:?}");
+        }
+    }
+
+    /// Past the most labels moved together, the rest are placed one at a time, and a notice says
+    /// how many (#4528); a crowd within the most says nothing.
+    #[test]
+    fn repel_says_how_many_crowded_labels_it_left_alone() {
+        let crowd = |n: u64| {
+            (0..n).map(|i| {
+                let mut l = label("Crowded", 100.0, None, 0.0);
+                l.collide.callout_anchor = Some([0.0, 30.0]);
+                Candidate { repel: Some(rustgis_map::LabelRepel::default()), marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+            })
+        };
+        let _ = approximations::take();
+        place_labels_with_previews(crowd(MAX_REPELLED as u64 + 20), Vec::new(), Vec::new(), 400.0, 200.0, false, false);
+        let said = approximations::take();
+        let code = Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel);
+        assert!(said.iter().any(|n| n.contains("20 crowded label(s) past the 300 moved apart together") && n.loss == code), "{said:?}");
+        place_labels_with_previews(crowd(40), Vec::new(), Vec::new(), 400.0, 200.0, false, false);
+        let said = approximations::take();
+        assert!(!said.iter().any(|n| n.contains("crowded label(s)")), "{said:?}");
+    }
+
+    /// A pile that spends the pass's bound on work says how many crowded labels it didn't move
+    /// apart (#4528); a small crowd, moved apart within it, says nothing.
+    #[test]
+    fn repel_says_when_its_work_runs_out() {
+        let repel = rustgis_map::LabelRepel { max_overlaps: None, max_iterations: 10_000, ..rustgis_map::LabelRepel::default() };
+        let pile = |n: u64| {
+            (0..n).map(move |i| {
+                let mut l = label("Piled", 100.0, None, 0.0);
+                l.collide.callout_anchor = Some([0.0, 30.0]);
+                Candidate { repel: Some(repel), marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+            })
+        };
+        let bounded = |n: u64| {
+            let _ = approximations::take();
+            place_labels_with_previews(pile(n), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+            approximations::take().into_iter().filter(|n| n.contains("took more work than one drawing allows")).collect::<Vec<_>>()
+        };
+        let said = bounded(120);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel));
+        let left: usize = said[0].text.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        assert!((1..=120).contains(&left), "{}", said[0].text);
+        assert!(bounded(3).is_empty());
+    }
+
+    /// A lock keeps repelled labels where the pass put them, their lines too, and replays them
+    /// without moving them again (#4528).
+    #[test]
+    fn a_lock_keeps_repelled_labels() {
+        let (mut m, view) = crowded_towns(Some(rustgis_map::LabelRepel::default()));
+        let sorted = |mut l: Vec<PlacedLabel>| {
+            l.sort_by(|a, b| a.text.cmp(&b.text));
+            l.into_iter().map(|l| (l.text, l.x, l.y, l.collide.callout)).collect::<Vec<_>>()
+        };
+        let free = sorted(render(&mut m, &view).unwrap().labels);
+        m.label_display.locked = true;
+        for _ in 0..2 {
+            let locked = sorted(render(&mut m, &view).unwrap().labels);
+            assert_eq!(locked.len(), free.len());
+            for (a, b) in free.iter().zip(&locked) {
+                assert!((a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01, "{}: ({}, {}) to ({}, {})", a.0, a.1, a.2, b.1, b.2);
+                assert_eq!(a.3.is_some(), b.3.is_some(), "{}: its line kept", a.0);
+            }
+        }
+    }
+
+    /// Repel takes part only where labels crowd (#4528): a class whose labels all fit where they
+    /// are places them as before.
+    #[test]
+    fn repel_leaves_labels_that_fit_alone() {
+        let place = |repel| {
+            let mut m = Map::new("Map");
+            let mut d = Dataset::new("pts", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+            for (x, name) in [(0.0, "First"), (0.05, "Second")] {
+                d.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![Value::Text(name.into())]);
+            }
+            let id = m.add_dataset(d);
+            let l = m.layer_mut(id).unwrap();
+            l.labels.enabled = true;
+            l.labels.default.repel = repel;
+            let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 50.0, bearing: 0.0, pitch: 0.0 };
+            let view = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+            render(&mut m, &view).unwrap().labels.into_iter().map(|l| (l.x, l.y, l.collide.callout)).collect::<Vec<_>>()
+        };
+        assert_eq!(place(Some(rustgis_map::LabelRepel::default())), place(None));
+    }
+
+    /// A class that repels says how many of its labels are placed one at a time: two lines'
+    /// labels (#4528); straight point labels say nothing.
+    #[test]
+    fn repel_says_which_labels_it_doesnt_move() {
+        let said = |line: bool| {
+            let mut m = Map::new("Map");
+            let kind = if line { GeometryType::Polyline } else { GeometryType::Point };
+            let mut d = Dataset::new("Roads", kind, vec![Field::new("name", FieldType::Text)]);
+            let shape = if line {
+                Geometry::Line(vec![vec![Coord::new(-1.0, 0.0), Coord::new(1.0, 0.0)]])
+            } else {
+                Geometry::Point(Coord::new(0.0, 0.0))
+            };
+            d.push(Some(shape.clone()), vec![Value::Text("Main".into())]);
+            d.push(Some(shape), vec![Value::Text("High".into())]);
+            let id = m.add_dataset(d);
+            let l = m.layer_mut(id).unwrap();
+            l.labels.enabled = true;
+            l.labels.default.repel = Some(rustgis_map::LabelRepel::default());
+            let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 500.0, bearing: 0.0, pitch: 0.0 };
+            let view = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+            let _ = approximations::take();
+            render(&mut m, &view).unwrap();
+            let said: Vec<_> = approximations::take().into_iter().filter(|n| n.contains("one at a time")).collect();
+            assert!(said.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel)), "{said:?}");
+            said.into_iter().map(|n| n.text).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            said(true),
+            [
+                "Roads: 2 label(s) along a line, turned, curved, moved by hand, all shown or whose duplicates are removed were placed one at a time, not moved apart"
+            ]
+        );
+        assert_eq!(said(false), Vec::<String>::new());
     }
 
     /// On a turned or tilted map a callout's line starts at its feature there too, not where the
@@ -21797,7 +22730,9 @@ mod tests {
             };
             let s = Symbol::default_for(GeometryType::Polyline, 0);
             let mut drawn = Pixmap::new(100, 20).unwrap();
-            crate::canvas::with_canvas(&mut drawn, |c| ctx.stacked_path(c, &cut, &s, &[stroke], &starts, &[], line_markers::Pass::Ink));
+            crate::canvas::with_canvas(&mut drawn, |c| {
+                ctx.stacked_path(c, Some(&cut), &s, &[stroke], &starts, &[], line_markers::Pass::Ink)
+            });
             let mut whole = Pixmap::new(100, 20).unwrap();
             let mut pb = PathBuilder::new();
             let (x0, y) = view.to_screen(line[0]);

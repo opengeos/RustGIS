@@ -61,6 +61,42 @@ fn a_strict_run_stops_at_a_loss_it_does_not_allow() {
 }
 
 #[test]
+fn strict_reports_network_features_left_out() {
+    let add = |name: &str, kind: &str, coordinates: serde_json::Value| {
+        let features = coordinates
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|xy| serde_json::json!({"type":"Feature","properties":{},"geometry":{"type":kind,"coordinates":xy}}))
+            .collect::<Vec<_>>();
+        let data = serde_json::json!({"type":"FeatureCollection","features":features});
+        format!("layer.addDataText={}", serde_json::json!({"fileName":format!("{name}.geojson"),"text":data.to_string()}))
+    };
+    let roads = add("roads", "LineString", serde_json::json!([[[0, 0], [0.01, 0]]]));
+    let shops = add("shops", "Point", serde_json::json!([[0, 0], [1, 1]]));
+    let ends = add("ends", "Point", serde_json::json!([[0, 0], [0.01, 0]]));
+    for cmd in [
+        r#"gp.run={"tool":"serviceArea","params":{"network":"roads","facilities":"shops","breaks":"1"}}"#,
+        r#"gp.run={"tool":"odCostMatrix","params":{"network":"roads","origins":"shops","destinations":"ends"}}"#,
+        r#"gp.run={"tool":"odCostMatrix","params":{"network":"roads","origins":"shops","destinations":"shops"}}"#,
+        r#"gp.run={"tool":"traceNetwork","params":{"network":"roads","starts":"shops","barriers":"shops"}}"#,
+        r#"gp.run={"tool":"traceNetwork","params":{"network":"roads","starts":"ends","perStart":true}}"#,
+    ] {
+        let mut args = vec!["--cmd", &roads, "--cmd", &shops, "--cmd", &ends, "--cmd", cmd];
+        let normal = cli(&args);
+        assert!(normal.status.success(), "{cmd}: {}", String::from_utf8_lossy(&normal.stderr));
+        args.push("--strict");
+        let out = cli(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{cmd}: {err}");
+        assert!(err.contains("stopped after gp.run") && err.contains("dropped.feature (1 notice)"), "{err}");
+        args.extend(["--allow", "dropped.feature"]);
+        let allowed = cli(&args);
+        assert!(allowed.status.success(), "{cmd}: {}", String::from_utf8_lossy(&allowed.stderr));
+    }
+}
+
+#[test]
 fn a_strict_run_stops_at_a_command_that_loses_data() {
     let out = cli(&[
         "--strict",
@@ -130,12 +166,20 @@ fn explain_says_what_a_code_means_and_what_to_do_offline() {
     assert!(text.contains("More: https://rustgis.app/user-guide/loss-codes/#dropped.ring"), "{text}");
     // Every code, one line each, starting with the code.
     let all = String::from_utf8_lossy(&explain(&[]).stdout).into_owned();
-    for code in ["dropped.legend", "changed.rounded", "assumed.encoding"] {
+    for code in
+        ["dropped.legend", "changed.rounded", "assumed.encoding", "error.unknown-command", "error.layer-not-found", "error.no-active-layer"]
+    {
         assert!(all.lines().any(|line| line.starts_with(code)), "{all}");
     }
+    let out = explain(&["error.layer-not-found"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.starts_with("error.layer-not-found: error\n\nThe requested layer is not in the current map."), "{text}");
+    assert!(text.contains("What to do: Check the layer name or id in the current map."), "{text}");
+    assert!(text.contains("More: https://rustgis.app/user-guide/error-codes/#error.layer-not-found"), "{text}");
     let unknown = explain(&["dropped.everything"]);
     assert!(!unknown.status.success());
-    assert!(String::from_utf8_lossy(&unknown.stderr).contains("not a loss code"));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("not an error or loss code"));
 }
 
 /// Previously plain notices must now stop a strict run and accept only their matching allowance.

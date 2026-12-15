@@ -501,9 +501,26 @@ impl Dash {
 /// each clamped to 0 to [`MAX_DASH_STEP`] (one too large for a number, infinite, the longest);
 /// one left without length is `None`, solid (a project file is hostile input).
 pub(crate) fn de_dash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Dash>, D::Error> {
-    let Some(v) = Option::<Vec<f32>>::deserialize(d)? else { return Ok(None) };
-    let steps: Vec<f32> = v.iter().take(MAX_DASH_STEPS).map(|x| if x.is_nan() { 0.0 } else { x.clamp(0.0, MAX_DASH_STEP) }).collect();
-    Ok(Dash::new(&steps))
+    Ok(repaired_dash(Option::<Vec<f32>>::deserialize(d)?).0)
+}
+
+/// The shared dash repair and whether the saved pattern changed, including one made solid.
+fn repaired_dash(raw: Option<Vec<f32>>) -> (Option<Dash>, bool) {
+    let Some(raw) = raw else { return (None, false) };
+    let steps: Vec<f32> = raw.iter().take(MAX_DASH_STEPS).map(|x| if x.is_nan() { 0.0 } else { x.clamp(0.0, MAX_DASH_STEP) }).collect();
+    let dash = Dash::new(&steps);
+    let changed = dash.as_ref().is_none_or(|dash| dash.steps() != raw.as_slice());
+    (dash, changed)
+}
+
+/// A stroke's dash uses the same repair as layout dashes, but retains its own loss count.
+/// The containing stroke reader discards this count if the whole stroke is dropped.
+pub(crate) fn de_stroke_dash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Dash>, D::Error> {
+    let (dash, changed) = repaired_dash(Option::<Vec<f32>>::deserialize(d)?);
+    let mut repairs = STROKE_REPAIRS.get();
+    repairs.adjusted = repairs.adjusted.saturating_add(usize::from(changed));
+    STROKE_REPAIRS.set(repairs);
+    Ok(dash)
 }
 
 impl From<Dash> for Vec<f32> {
@@ -538,13 +555,19 @@ pub struct LineStroke {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<u8>,
     /// Dashed: the pattern along the line, in points; `None` is a solid line.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_dash")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_stroke_dash")]
     pub dash: Option<Dash>,
     /// Markers or hash marks along the line instead of the stroke: in the stroke's colour, the
     /// width their outline's (a hash mark's line's), shifted sideways by its offset. Cap, join
     /// and dash don't apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markers: Option<LineMarkers>,
+    /// An arrow along the line instead of the stroke, as QGIS's arrow line draws it: filled in the
+    /// stroke's colour, outlined as wide as the stroke, shifted sideways by its offset. Cap, join
+    /// and dash don't apply. With markers too, both are drawn, the arrow under them; on a point
+    /// layer, which draws marks only, it is kept but not drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow: Option<LineArrow>,
 }
 
 /// Whether a stack of fills (a polygon's) or strokes (a line's or a point's) hides the colors a
@@ -582,6 +605,7 @@ impl Default for LineStroke {
             level: None,
             dash: None,
             markers: None,
+            arrow: None,
         }
     }
 }
@@ -803,6 +827,163 @@ impl LineMarkers {
     }
 }
 
+/// The widest an arrow is, the longest and thickest its head, in points.
+pub const MAX_ARROW_SIZE: f32 = 100.0;
+
+/// Which ends of an arrow have a head. Written to a project as its code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowHeads {
+    /// At the line's end, where it points (QGIS's single head).
+    #[default]
+    End,
+    /// At its start (QGIS's reversed head).
+    Start,
+    /// At both ends.
+    Both,
+}
+
+impl ArrowHeads {
+    pub const ALL: [ArrowHeads; 3] = [ArrowHeads::End, ArrowHeads::Start, ArrowHeads::Both];
+    pub fn code(self) -> &'static str {
+        match self {
+            ArrowHeads::End => "end",
+            ArrowHeads::Start => "start",
+            ArrowHeads::Both => "both",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrowHeads::End => "At the end",
+            ArrowHeads::Start => "At the start",
+            ArrowHeads::Both => "At both ends",
+        }
+    }
+    pub fn from_code(s: &str) -> Option<ArrowHeads> {
+        ArrowHeads::ALL.into_iter().find(|h| h.code().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// How much of an arrow is drawn: all of it, or only the half left or right of the line's
+/// direction (the order of its vertices). Written to a project as its code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowHalf {
+    #[default]
+    Whole,
+    Left,
+    Right,
+}
+
+impl ArrowHalf {
+    pub const ALL: [ArrowHalf; 3] = [ArrowHalf::Whole, ArrowHalf::Left, ArrowHalf::Right];
+    pub fn code(self) -> &'static str {
+        match self {
+            ArrowHalf::Whole => "whole",
+            ArrowHalf::Left => "left",
+            ArrowHalf::Right => "right",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrowHalf::Whole => "Whole",
+            ArrowHalf::Left => "Left half",
+            ArrowHalf::Right => "Right half",
+        }
+    }
+    pub fn from_code(s: &str) -> Option<ArrowHalf> {
+        ArrowHalf::ALL.into_iter().find(|h| h.code().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// An arrow drawn along a line (a [`LineStroke::arrow`]), as QGIS's arrow line draws it: a filled
+/// shape from a part's start to its end, or one per segment, its body narrowing or widening from
+/// `start_width` to `end_width` and its head(s) `head_length` long and reaching `head_thickness`
+/// from the line on each side. Lengths are in points.
+///
+/// Straight, an arrow runs straight from its first vertex to its last (between them, the line's
+/// shape is not followed); one per segment follows the line. Curved, it runs along the circle
+/// through its first, middle and last vertices; one per segment, along the circle through each
+/// two segments in turn (a last segment left alone is straight). Where the line is shorter than
+/// its heads, the arrow is lengthened round its middle to hold them, as QGIS does.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineArrow {
+    /// The body's width at the arrow's tail.
+    #[serde(default = "LineArrow::default_width", deserialize_with = "de_arrow_size")]
+    pub start_width: f32,
+    /// The body's width where it meets the head.
+    #[serde(default = "LineArrow::default_width", deserialize_with = "de_arrow_size")]
+    pub end_width: f32,
+    #[serde(default = "LineArrow::default_head", deserialize_with = "de_arrow_size")]
+    pub head_length: f32,
+    /// How far a head reaches from the line, on each side.
+    #[serde(default = "LineArrow::default_head", deserialize_with = "de_arrow_size")]
+    pub head_thickness: f32,
+    #[serde(default)]
+    pub heads: ArrowHeads,
+    #[serde(default)]
+    pub half: ArrowHalf,
+    /// Bent along a circle through the line's vertices, not straight.
+    #[serde(default = "LineArrow::yes")]
+    pub curved: bool,
+    /// One arrow per segment (curved, per two segments), not one per part of the line.
+    #[serde(default = "LineArrow::yes")]
+    pub per_segment: bool,
+    /// The outline's colour; `None` draws none. Its width is the stroke's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Rgba>,
+}
+
+impl Default for LineArrow {
+    /// QGIS's new arrow line, in points: 1 mm wide with a 1.5 mm head, curved, one per segment.
+    fn default() -> Self {
+        LineArrow {
+            start_width: Self::default_width(),
+            end_width: Self::default_width(),
+            head_length: Self::default_head(),
+            head_thickness: Self::default_head(),
+            heads: ArrowHeads::End,
+            half: ArrowHalf::Whole,
+            curved: true,
+            per_segment: true,
+            outline: None,
+        }
+    }
+}
+
+impl LineArrow {
+    // Points are 1/96 inch, as everywhere in a symbol.
+    fn default_width() -> f32 {
+        96.0 / 25.4
+    }
+
+    fn default_head() -> f32 {
+        1.5 * 96.0 / 25.4
+    }
+
+    fn yes() -> bool {
+        true
+    }
+}
+
+/// One of an arrow's lengths read from a file: 0 to [`MAX_ARROW_SIZE`] points, as
+/// `layer.lineStrokes` takes it, kept as it is. Any other refuses the file, so a size isn't
+/// changed unsaid and the stroke editor can send back every arrow it was given.
+fn de_arrow_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = f64::deserialize(d)?;
+    if (0.0..=f64::from(MAX_ARROW_SIZE)).contains(&v) {
+        Ok(v as f32)
+    } else {
+        Err(serde::de::Error::custom(format!("an arrow's widths and head are lengths in points from 0 to {MAX_ARROW_SIZE}, not {v}")))
+    }
+}
+
+/// Whether any of `strokes` draws an arrow ([`LineStroke::arrow`]).
+pub fn strokes_have_arrows(strokes: &[LineStroke]) -> bool {
+    strokes.iter().any(|s| s.arrow.is_some())
+}
+
 impl LineStroke {
     /// The level it draws at as the `i`th stroke of its stack (see [`LineStroke::level`]).
     pub fn level_at(&self, i: usize) -> u8 {
@@ -824,28 +1005,136 @@ impl LineStroke {
     }
 }
 
-/// Reads a layer's strokes as the command would leave them: at most [`MAX_STROKES`], each
-/// [`LineStroke::clamped`]. A project file is hostile input, and every stroke is drawn per
-/// feature per frame.
-pub fn de_strokes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<LineStroke>, D::Error> {
-    let mut v: Vec<LineStroke> = Vec::deserialize(d)?;
-    v.truncate(MAX_STROKES);
-    Ok(v.into_iter().map(LineStroke::clamped).collect())
+/// Counts stroke settings repaired and strokes dropped while reading hostile saved settings.
+/// Runtime metadata only: the style's saved representation is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrokeRepairs {
+    pub dropped: usize,
+    pub adjusted: usize,
 }
 
-/// Reads a renderer's per-class strokes as [`de_strokes`] reads a layer's: each class's at most
-/// [`MAX_STROKES`], each [`LineStroke::clamped`]. A class left with none is dropped.
+impl StrokeRepairs {
+    fn add(&mut self, other: Self) {
+        self.dropped = self.dropped.saturating_add(other.dropped);
+        self.adjusted = self.adjusted.saturating_add(other.adjusted);
+    }
+}
+
+thread_local! {
+    static STROKE_REPAIRS: std::cell::Cell<StrokeRepairs> = const { std::cell::Cell::new(StrokeRepairs { dropped: 0, adjusted: 0 }) };
+}
+
+/// Counts one reader's repairs separately, restoring its caller's counter even on failure.
+pub fn counted_stroke_repairs<T>(read: impl FnOnce() -> T) -> (T, StrokeRepairs) {
+    struct Restore(StrokeRepairs);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STROKE_REPAIRS.set(self.0);
+        }
+    }
+    let restore = Restore(STROKE_REPAIRS.take());
+    let out = read();
+    let repairs = STROKE_REPAIRS.get();
+    drop(restore);
+    (out, repairs)
+}
+
+/// A renderer's repairs also counted for its containing layer.
+pub(crate) fn counted_stroke_repairs_within<T>(read: impl FnOnce() -> T) -> (T, StrokeRepairs) {
+    let (out, repairs) = counted_stroke_repairs(read);
+    let mut all = STROKE_REPAIRS.get();
+    all.add(repairs);
+    STROKE_REPAIRS.set(all);
+    (out, repairs)
+}
+
+impl LineStroke {
+    /// The safe stroke and the count of lossy numeric repairs. Finite angles wrap to an
+    /// equivalent turn, so only a non-finite angle counts as repaired.
+    pub fn clamped_counted(self) -> (Self, usize) {
+        let kept = self.clamped();
+        let mut n = usize::from(self.width != kept.width) + usize::from(self.offset != kept.offset);
+        if let (Some(a), Some(b)) = (self.markers, kept.markers) {
+            n += usize::from(a.size != b.size)
+                + usize::from(a.interval != b.interval)
+                + usize::from(a.offset_along != b.offset_along)
+                + usize::from(a.average_angle != b.average_angle)
+                + usize::from(!a.angle.is_finite());
+        }
+        (kept, n)
+    }
+}
+
+struct ReadStroke(LineStroke, StrokeRepairs);
+
+impl<'de> Deserialize<'de> for ReadStroke {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (stroke, repairs) = counted_stroke_repairs(|| LineStroke::deserialize(d));
+        Ok(Self(stroke?, repairs))
+    }
+}
+
+/// Reads a stack in pieces: retain at most MAX_STROKES and count repairs only in those kept.
+/// Cancel is checked between strokes; one stroke's JSON is parsed before the next check.
+fn read_strokes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<LineStroke>, D::Error> {
+    struct Strokes;
+    impl<'de> serde::de::Visitor<'de> for Strokes {
+        type Value = Vec<LineStroke>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of line strokes")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            rustgis_data::progress::check().map_err(<A::Error as serde::de::Error>::custom)?;
+            let mut kept = Vec::new();
+            let mut repairs = StrokeRepairs::default();
+            while let Some(ReadStroke(stroke, mut own)) = seq.next_element()? {
+                rustgis_data::progress::check().map_err(<A::Error as serde::de::Error>::custom)?;
+                if kept.len() == MAX_STROKES {
+                    repairs.dropped = repairs.dropped.saturating_add(1);
+                    continue;
+                }
+                let (stroke, changed) = stroke.clamped_counted();
+                own.adjusted = own.adjusted.saturating_add(changed);
+                repairs.add(own);
+                kept.push(stroke);
+            }
+            let mut all = STROKE_REPAIRS.get();
+            all.add(repairs);
+            STROKE_REPAIRS.set(all);
+            Ok(kept)
+        }
+    }
+    d.deserialize_seq(Strokes)
+}
+
+/// Reads a layer's strokes as the command would leave them, retaining bounded repair counts.
+pub fn de_strokes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<LineStroke>, D::Error> {
+    read_strokes(d)
+}
+
+struct ReadStack(Vec<LineStroke>, StrokeRepairs);
+
+impl<'de> Deserialize<'de> for ReadStack {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (strokes, repairs) = counted_stroke_repairs(|| read_strokes(d));
+        Ok(Self(strokes?, repairs))
+    }
+}
+
+/// Each class's retained stack and repairs; a duplicate class keeps only its last stack's count.
 pub fn de_class_strokes<'de, D, K>(d: D) -> Result<BTreeMap<K, Vec<LineStroke>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     K: Deserialize<'de> + Ord,
 {
-    let m: BTreeMap<K, Vec<LineStroke>> = BTreeMap::deserialize(d)?;
+    let m: BTreeMap<K, ReadStack> = BTreeMap::deserialize(d)?;
     Ok(m.into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, mut v)| {
-            v.truncate(MAX_STROKES);
-            (k, v.into_iter().map(LineStroke::clamped).collect())
+        .filter(|(_, stack)| !stack.0.is_empty())
+        .map(|(key, ReadStack(strokes, repairs))| {
+            let mut all = STROKE_REPAIRS.get();
+            all.add(repairs);
+            STROKE_REPAIRS.set(all);
+            (key, strokes)
         })
         .collect())
 }
@@ -1046,6 +1335,18 @@ pub struct LegendEntry {
 }
 
 impl LegendEntry {
+    /// Whether `other` is this row, whatever it counts: the same label, symbol, stacked strokes
+    /// and fills, and the same kind of row (the fallback, a size), as [`merge_alike`] tells rows
+    /// apart.
+    pub fn same_row(&self, other: &LegendEntry) -> bool {
+        self.label == other.label
+            && self.symbol == other.symbol
+            && self.strokes == other.strokes
+            && self.fills == other.fills
+            && self.fallback == other.fallback
+            && self.sized == other.sized
+    }
+
     /// A class's row, with the stacked strokes and fills it has of its own, if any.
     fn class(label: String, symbol: Symbol, strokes: Option<&Vec<LineStroke>>, fills: Option<&Vec<FillLayer>>) -> Self {
         LegendEntry {
@@ -2023,12 +2324,19 @@ impl Renderer {
     /// Whether Unique Values' fallback draws something on `ds`; false for the other renderers.
     /// One that draws nothing has nothing to stand for in a legend: its own symbol as
     /// `Symbol::draws` has it (as a web style does), else its stacked strokes (on lines and
-    /// points) or stacked fills (on areas); a point of size 0 draws none of them.
+    /// points, a line's arrows too) or stacked fills (on areas); a point of size 0 draws none of
+    /// them.
     fn fallback_draws(&self, ds: &Dataset) -> bool {
         let Renderer::Unique { other, other_strokes, other_fills, .. } = self else { return false };
         let polygon = ds.geometry_type == GeometryType::Polygon;
+        let lines = ds.geometry_type == GeometryType::Polyline;
         let strokes = !polygon
-            && other_strokes.iter().any(|s| s.color.unwrap_or(other.stroke).a() > 0 && s.width.unwrap_or(other.stroke_width) > 0.0);
+            && other_strokes.iter().any(|s| {
+                let (c, w) = (s.color.unwrap_or(other.stroke), s.width.unwrap_or(other.stroke_width));
+                // An arrow (drawn on lines) shows by its fill, of no width too, or its outline.
+                let arrow = lines && s.arrow.is_some_and(|a| c.a() > 0 || a.outline.is_some_and(|o| o.a() > 0 && w > 0.0));
+                arrow || (c.a() > 0 && w > 0.0)
+            });
         let fills = polygon && other_fills.iter().any(|f| f.draws(other.fill));
         let sized = ds.geometry_type != GeometryType::Point || other.size > 0.0;
         other.draws(ds.geometry_type) || (sized && (strokes || fills))
@@ -2763,6 +3071,15 @@ impl Renderer {
         }
     }
 
+    /// Whether any class's own stacked strokes are ones `f` holds true for.
+    pub fn any_class_strokes(&self, f: impl Fn(&[LineStroke]) -> bool) -> bool {
+        match self {
+            Renderer::Single(_) | Renderer::Proportional { .. } => false,
+            Renderer::Unique { class_strokes, other_strokes, .. } => class_strokes.values().chain([other_strokes]).any(|s| f(s)),
+            Renderer::Graduated { class_strokes, .. } => class_strokes.values().any(|s| f(s)),
+        }
+    }
+
     /// Whether any symbol is a character of a font ([`Marker::Char`]) or an image
     /// ([`Marker::Picture`]): markers the GPU has no template for.
     pub fn has_char_or_picture_markers(&self) -> bool {
@@ -3279,6 +3596,17 @@ pub struct LabelClass {
     /// none keeps every label in its spot. Labels along lines aren't moved.
     #[serde(default, deserialize_with = "de_callout", skip_serializing_if = "Option::is_none")]
     pub callout: Option<f32>,
+    /// Repel (#4528): after the others are placed, a point's or a polygon's labels that crowd
+    /// are moved apart together, as R's ggrepel does, a line drawn back to each that ends up
+    /// away from its feature; none places them one at a time as before.
+    #[serde(default, deserialize_with = "de_repel", skip_serializing_if = "Option::is_none")]
+    pub repel: Option<LabelRepel>,
+    /// Where a callout's line starts, per feature (#4558): the fields holding its longitude and
+    /// latitude (WGS 84, as a moved label's place is kept), as a converted annotation keeps its
+    /// feature's place (the label itself is on the annotation's point). A feature with either
+    /// empty starts it at its own point.
+    #[serde(default, deserialize_with = "de_callout_from", skip_serializing_if = "Option::is_none")]
+    pub callout_from: Option<[String; 2]>,
     /// The line layer a point's label is turned square to when placed
     /// [`Perpendicular`](LabelPlacement::Perpendicular) (#2263); none labels it as `Auto`.
     #[serde(default, deserialize_with = "de_square_to", skip_serializing_if = "Option::is_none")]
@@ -3388,6 +3716,13 @@ fn de_moved<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MovedLabel>, D
 }
 
 impl LabelClass {
+    /// Whether this class has a callout line setting `ds` can't give: a field it starts at is
+    /// missing or isn't numeric. The map then draws its labels without a line, from their own point.
+    pub fn callout_line_unread(&self, ds: &Dataset) -> bool {
+        // With callouts off the class draws no line, so its line fields are not needed.
+        self.callout.is_some() && self.callout_from.as_ref().is_some_and(|f| !callout_fields_read(ds, f))
+    }
+
     /// Where feature `id`'s label was moved to by hand, if it was.
     pub fn moved_to(&self, id: u64) -> Option<[f64; 2]> {
         self.moved.binary_search_by_key(&id, |m| m.id).ok().and_then(|i| self.moved.get(i)).map(|m| m.at)
@@ -3420,6 +3755,119 @@ impl LabelClass {
     }
 }
 
+/// How a class's crowded labels are moved apart ([`LabelClass::repel`], #4528): the room they
+/// keep, which way they move, which are left out and when a line joins one to its feature. Every
+/// length in points. Read from a project file as [`LabelRepel::read`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelRepel {
+    /// The room (within [`REPEL_PADDING`]) two labels moved apart keep between them, past their
+    /// clearances; half of it off labels placed the usual way, obstacles and points.
+    pub box_padding: f32,
+    /// The room (within [`REPEL_PADDING`]) a label keeps off the other points, besides the half of
+    /// its box padding.
+    pub point_padding: f32,
+    /// Which way the labels move: both ways, or across or up and down only.
+    pub direction: RepelDirection,
+    /// A label crowded by more than this many others where it starts is left out, its point still
+    /// keeping the others off (within [`REPEL_OVERLAPS`]); none keeps every one.
+    pub max_overlaps: Option<u32>,
+    /// A line joins a label moved off its own place to its feature when it ends farther than this
+    /// from it (within [`REPEL_SEGMENT`]); however near, where its class has callouts, as theirs
+    /// do.
+    pub min_segment: f32,
+    /// How many steps the labels are moved in at most (within [`REPEL_ITERATIONS`]): counted, not
+    /// timed, so the same map and view give the same labels on every redraw. Fewer are taken once
+    /// the labels stop overlapping or stop getting any less crowded, or once the steps have looked
+    /// at a fixed number of pairs of boxes (labels piled on one spot): the labels then still
+    /// overlapping are left out, those the usual placement showed shown where it put them.
+    pub max_iterations: u32,
+}
+
+impl Default for LabelRepel {
+    fn default() -> Self {
+        LabelRepel {
+            box_padding: 2.0,
+            point_padding: 1.0,
+            direction: RepelDirection::Both,
+            max_overlaps: Some(10),
+            min_segment: 4.0,
+            max_iterations: 2000,
+        }
+    }
+}
+
+impl LabelRepel {
+    /// Sets the setting named `key` (as a project file names it) to `v`: a length or a count within
+    /// its range (a count whole), a direction, or null for no most overlaps. A value out of its
+    /// range or of the wrong kind, or a key that isn't a setting, leaves the settings as they were
+    /// and gives the error to say.
+    pub fn set(&mut self, key: &str, v: &serde_json::Value) -> Result<(), String> {
+        let number = |range: &std::ops::RangeInclusive<f64>, whole: bool| {
+            v.as_f64().filter(|n| range.contains(n) && (!whole || n.fract() == 0.0)).ok_or_else(|| {
+                let what = if whole { "a whole number" } else { "a number" };
+                format!("repel {key} must be {what} from {} to {}", range.start(), range.end())
+            })
+        };
+        match key {
+            "boxPadding" => self.box_padding = number(&REPEL_PADDING, false)? as f32,
+            "pointPadding" => self.point_padding = number(&REPEL_PADDING, false)? as f32,
+            "direction" => {
+                self.direction = serde_json::from_value(v.clone()).map_err(|_| "repel direction must be \"both\", \"x\" or \"y\"")?;
+            }
+            "maxOverlaps" => self.max_overlaps = if v.is_null() { None } else { Some(number(&REPEL_OVERLAPS, true)? as u32) },
+            "minSegment" => self.min_segment = number(&REPEL_SEGMENT, false)? as f32,
+            "maxIterations" => self.max_iterations = number(&REPEL_ITERATIONS, true)? as u32,
+            _ => {
+                return Err(format!(
+                    "repel has no {key:?}: it takes boxPadding, pointPadding, direction, maxOverlaps, minSegment and maxIterations"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings a project file gives: each that [`LabelRepel::set`] takes set over the
+    /// defaults, and how many it didn't (those left at their defaults, or not settings).
+    pub fn read(settings: &serde_json::Map<String, serde_json::Value>) -> (LabelRepel, usize) {
+        let mut r = LabelRepel::default();
+        let unread = settings.iter().filter(|(key, v)| r.set(key, v).is_err()).count();
+        (r, unread)
+    }
+}
+
+impl<'de> Deserialize<'de> for LabelRepel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(LabelRepel::read(&serde_json::Map::deserialize(d)?).0)
+    }
+}
+
+/// Which way repelled labels move ([`LabelRepel::direction`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepelDirection {
+    #[default]
+    Both,
+    /// Across only, for a row of names.
+    X,
+    /// Up and down only, for a column of names along a coast or a road.
+    Y,
+}
+
+/// The room repelled labels keep, between them and off points (points).
+pub const REPEL_PADDING: std::ops::RangeInclusive<f64> = 0.0..=50.0;
+/// How many others may crowd a repelled label where it starts.
+pub const REPEL_OVERLAPS: std::ops::RangeInclusive<f64> = 0.0..=1000.0;
+/// How far a repelled label ends from its feature before a line joins them (points).
+pub const REPEL_SEGMENT: std::ops::RangeInclusive<f64> = 0.0..=500.0;
+/// How many steps repelled labels are moved in at most.
+pub const REPEL_ITERATIONS: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+
+/// A project file's repel: settings ([`LabelRepel::read`]); anything else repels nothing.
+fn de_repel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LabelRepel>, D::Error> {
+    lenient::<D, LabelRepel>(d)
+}
+
 /// How long a callout's line may be (points): from about a letter to a few centimetres of paper.
 pub const CALLOUT_REACH: std::ops::RangeInclusive<f64> = 5.0..=500.0;
 /// A callout's longest line when none is given (points).
@@ -3428,6 +3876,12 @@ pub const DEFAULT_CALLOUT: f32 = 40.0;
 /// A callout's longest line as a class keeps it, within [`CALLOUT_REACH`]; none for no number.
 pub fn callout_reach(v: f64) -> Option<f32> {
     v.is_finite().then(|| v.clamp(*CALLOUT_REACH.start(), *CALLOUT_REACH.end()) as f32)
+}
+
+/// Reads two field names; anything else, or a blank name, is none.
+fn de_callout_from<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[String; 2]>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<[String; 2]>(v).ok().filter(|f| f.iter().all(|n| !n.trim().is_empty())))
 }
 
 /// Reads positive finite lengths within the supported range; damaged and disabled values stay off.
@@ -4166,6 +4620,8 @@ impl LabelClass {
             clearance: DEFAULT_LABEL_CLEARANCE,
             remove_duplicates: None,
             callout: None,
+            repel: None,
+            callout_from: None,
             square_to: None,
             guide: None,
             fit: LabelFit::Off,
@@ -4323,10 +4779,48 @@ impl Labeling {
         moved
     }
 
+    /// The classes whose callout line setting can't be read on `ds` (see
+    /// [`LabelClass::callout_line_unread`]), by name. Every route that changes a layer's fields or
+    /// brings labels from elsewhere asks this one place (#4558), then drops the setting
+    /// ([`Labeling::drop_callout_lines`]) where it can't come back or keeps it and says so where it can.
+    pub fn callout_lines_unread(&self, ds: &Dataset) -> Vec<String> {
+        self.in_order().filter(|c| c.callout_line_unread(ds)).map(|c| c.name.clone()).collect()
+    }
+
+    /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a
+    /// line until the fields return; none when every setting reads.
+    pub fn callout_lines_note(&self, ds: &Dataset) -> Option<rustgis_data::loss::Note> {
+        let n = self.callout_lines_unread(ds).len();
+        (n > 0).then(|| {
+            rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedCalloutLine,
+                format!("{n} label class(es) have callout lines that start at fields the layer doesn't give now, so their labels are drawn without a line until the fields return"),
+            )
+        })
+    }
+
+    /// Takes the callout line setting off every class `unread` says of, returning their names: it is
+    /// saved data, so each one is said, whether or not the class draws lines at the moment.
+    pub fn drop_callout_lines(&mut self, unread: impl Fn(&[String; 2]) -> bool) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
+            if c.callout_from.as_ref().is_some_and(&unread) {
+                c.callout_from = None;
+                dropped.push(c.name.clone());
+            }
+        }
+        dropped
+    }
+
     /// Off, on the first text field that looks like a name, with only its Default class.
     pub fn default_for(ds: &Dataset) -> Labeling {
         Labeling { enabled: false, default: LabelClass::default_for(ds), classes: Vec::new(), obstacle_weight: 0 }
     }
+}
+
+/// Whether both of a callout line's fields are numeric fields of `ds`.
+pub fn callout_fields_read(ds: &Dataset, fields: &[String; 2]) -> bool {
+    fields.iter().all(|name| ds.field_index(name).and_then(|i| ds.fields.get(i)).is_some_and(|f| f.ty.is_numeric()))
 }
 
 /// Whether `c`'s text is an expression that reads on `ds`, so its field doesn't give its text.
@@ -5168,6 +5662,30 @@ mod tests {
         assert!(!with_other(&r, dot).legend_for(&points, &[]).is_empty(), "a sized point shows");
         dot.size = 0.0;
         assert!(with_other(&r, dot).legend_for(&points, &[]).is_empty());
+        // An arrow of no width on a line shows by its fill, with its own symbol clear.
+        let arrow: LineStroke = serde_json::from_value(serde_json::json!({"color": [51, 102, 153, 255], "width": 0, "arrow": {}})).unwrap();
+        let arrowed = match with_other(&r, other) {
+            Renderer::Unique { field, classes, other, ramp, class_labels, other_label, class_strokes, class_fills, expression, .. } => {
+                Renderer::Unique {
+                    field,
+                    classes,
+                    other,
+                    ramp,
+                    class_labels,
+                    other_label,
+                    class_strokes,
+                    other_strokes: vec![arrow],
+                    class_fills,
+                    other_fills: Vec::new(),
+                    expression,
+                    keep_order: false,
+                    off: Default::default(),
+                    other_off: false,
+                }
+            }
+            r => r,
+        };
+        assert!(!arrowed.legend_for(&lines, &[]).is_empty(), "an arrow's fill shows");
         // The full legend (the symbology editor's list) keeps it.
         assert_eq!(r.legend().len(), 2);
     }

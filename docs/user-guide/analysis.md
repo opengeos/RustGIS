@@ -1259,6 +1259,9 @@ their own. A feature with no polygon (in a polygon layer) or no line (in a line 
 geometry, an empty shape, a non-finite coordinate, or another geometry type — is left out, with its
 values, and the tool says how many; if none remains, it is an error.
 
+Dissolve keeps the grouping field's name. Choose a field other than `count`, or `length_km` on
+lines, ignoring ASCII case, so each output column has a distinct name.
+
 For line layers, Dissolve also:
 
 - **Counts repeated segments once:** exact copies, reversed copies, and collinear partial overlaps
@@ -1329,9 +1332,11 @@ saying so); for point input, `weighted: false` is ignored with a notice. A polyg
 only the selected records or summary features when there is a selection, taken in record order for
 `FIRST`, `LAST` and `CONCATENATE`. A summary field can't share a name, in any case, with another
 output field: Dissolve's dissolve field, `count`, `length_km` (on lines), a field of Summarize
-Within's polygons (or its count and area/length fields), or another summary field. In the Tools
-pane, use **Add statistic** as in Summary Statistics. Without `statistics`, neither tool adds
-summary fields.
+Within's polygons (or its count and area/length fields), or another summary field. Summarize
+Within's own count and area/length fields (`point_count`, `line_count`, `polygon_count`,
+`length_<unit>`, `area_<unit>`) get a `_2`, `_3`, … suffix when `polygons` already has a field of
+that name, keeping the existing field and noting the rename in the result. In the Tools pane, use
+**Add statistic** as in Summary Statistics. Without `statistics`, neither tool adds summary fields.
 
 **Pivot Table** (`pivotTable`) turns the values of one field into fields of their own. It makes a
 standalone table with a row for each combination of values of the row `fields` (one field, or
@@ -1521,15 +1526,30 @@ snap to the nearest segment within `snapDistance` metres (default 1000). A barri
 at the point itself. Set `includeBarriers` to false to omit the line the barrier snapped to from
 the result. A barrier at a shared vertex stops all onward travel there.
 
+Lines may cross the antimeridian. If consecutive vertices describe the same place with different
+longitudes (180° and −180° on the same latitude, or two longitudes at a pole), Trace Network
+stops before producing a layer or changing the selection. Use one longitude for that vertex
+across the network and remove duplicate points. Repeated identical vertices are skipped with
+a geometry loss notice.
+
 Leave `limit` empty to trace without a limit. A positive distance clips reached segments, measured
 on the WGS 84 ellipsoid in `units` (Meters by default, or Kilometers, Miles or Feet).
 
 
-The default `features` result combines the reached pieces in a multipart line without counting
-shared segments twice. It records `start_fid` (empty for several starts), `length` in the chosen
+The default `features` result combines the reached pieces in a multipart line. Each start has its
+own distance limit. Overlapping intervals count once and gaps stay open. The result records
+`start_fid` (empty for several starts), `length` in the chosen
 units and `line_count` for distinct input features. Set `perStart` to true to separate the traces.
-Empty traces are counted and omitted. A cycle notice counts back edges in the reached graph.
+An empty trace produces no feature. With `perStart`, one `dropped.feature` notice gives the
+start layer, the number omitted and up to four feature IDs. A cycle notice counts back edges
+in the reached graph.
 Alternatively, `"result":"selection"` selects whole reached features on the network layer.
+
+Trace Network, Service Area and OD Cost Matrix report `dropped.feature` for network features
+without a line and for point features left out because they have no usable point, contain
+several points or exceed the snap distance.
+The CLI stops after the command under `--strict` unless you allow that loss, for example with
+`--allow dropped.feature`.
 
 
 **Service Area** (`serviceArea`) and **OD Cost Matrix** (`odCostMatrix`) search a line layer as a
@@ -1855,18 +1875,24 @@ For plural field parameters, each choice appends a name, separated by a comma (o
 text already uses that separator). Follow the parameter's help if its runner needs different
 list syntax, and check the tool's own help for what a weight field left blank means.
 
-- Raster inputs are passed as their own files; vector layers (or their selection) are written
-  in the first raster input's coordinate system, or, with no raster input, the UTM zone around
-  the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
-  With no raster input, the run's messages name that system. A tool that measures on the plane
+- Raster inputs are passed as their own files; vector layers (or their selection) are written in
+  the first raster input's coordinate system, or, with no raster input, the UTM zone around the
+  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. With
+  no raster input, the run's messages name that system. A tool that measures on the plane
   measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
   of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and
-  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths gain more than 0.5%,
-  the message also says how far, and by how much at most. To measure such data, make a layer of
-  the part within a few degrees of one zone with **Make Layer From Selected Features**
-  (`select.layerFromSelection`) and run the tool on it, since a selection alone is staged in its
-  whole layer's zone; or measure lengths and areas on the ellipsoid with **Calculate Geometry**
-  (`edit.calculateGeometry`).
+  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths would gain more than
+  0.5% (about 6° from the meridian at the equator, 6.4° at 22°), a run of any GeoLibre tool other
+  than **Reproject Vector**, which converts rather than measures, is refused, saying how far they
+  reach and by how much. RustGIS can't tell which tools measure, so tools that don't are refused
+  too. The zone is chosen around whole layers, but how far they reach is measured over what is
+  staged, so a selection near the zone's meridian runs. To run the tool on such data, make a
+  layer of the part in one zone with **Make Layer From Selected Features**
+  (`select.layerFromSelection`) and run it on that, one zone at a time (a selection alone is
+  staged in its whole layer's zone). Or, on the desktop or command line, export the layers in one
+  projected system that suits the whole area, such as an equal-area one for areas
+  (`share.exportLayer` with a `crs`), and run the tool on the exported files by their paths: a
+  file named by its path is passed as it is, in its own system.
 - The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
   **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
   code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
@@ -1877,9 +1903,10 @@ list syntax, and check the tool's own help for what a weight field left blank me
 - **Assign Projection Vector** is refused on a map layer: the layer reaches it in the working
   system above, not in its own coordinates, so it would label the wrong numbers and move the
   layer. Use [Define Projection](data-formats.md#define-projection) (`layer.defineProjection`),
-  which keeps the layer's own numbers and gives them the system. A file named by its path is
-  passed as it is, and runs as before. **Assign Projection Raster** runs as usual: a raster is
-  passed in its own system.
+  which keeps the layer's own numbers and gives them the system. A raster layer given to it is
+  refused as the wrong kind of input, naming Assign Projection Raster (Define Projection takes
+  feature layers only). A file named by its path is passed as it is, and runs as before.
+  **Assign Projection Raster** runs as usual: a raster is passed in its own system.
 - Tools that take several layers (a composite's bands, a mosaic's tiles) list them in order:
   **Add** picks a layer, and ▲ ▼ change its place (the order of the bands, for a composite). From
   the command line, name them separated by `;`: `"inputs":"red;green;blue"`. In the desktop app
@@ -1939,9 +1966,12 @@ click them on the map:
 | Embeddings | The features most like the selected one, by their numeric attributes |
 | Data Interop | KML, GPX, CSV with WKT, GeoJSON or CSV |
 
-Data Engineering and Exploratory Analysis use every resident row, independently of the
-layer's selection and map filters. Embeddings also compares and standardizes numeric values
-over every resident row; the selection supplies its reference when `row` is omitted or null.
+Data Engineering uses every resident row, independently of the layer's selection and map filters.
+Exploratory Analysis follows the layer's definition query (independently of selection), leaving
+out hidden rows with a notice and reporting `rows`, `definitionQuery` and `hiddenByQuery`; an
+unreadable definition query is ignored with a notice. Embeddings also compares and standardizes
+numeric values over every resident row; the selection supplies its reference when `row` is
+omitted or null.
 An explicit `row` must be a zero-based whole number in the layer. `count` must be a whole number
 from 1 to 1000; omitting it or passing null uses 10. Invalid values are refused without changing
 selection.
@@ -2522,7 +2552,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   1992) reads near infrared and red as **reflectance from 0 to 1**, so apply the scale and offset
   first (`stac.addIndex` does); a cell where red is 1 or above, or where near infrared plus red
   is -0.5, has no value. Each of these says how
-  many cells it left without a value.
+  many cells it left without a value. Change Detection also says a second raster on another grid
+  resampled onto the first's (nearest), counts the cells where `ratio` or `percent` has no answer
+  (the first is 0) and the cells of the first outside the second, and is refused when it would
+  leave no cell with a value.
 - **Mosaic Rasters** (`raster.mosaic`) merges tiles of one grid, such as the 1 km tiles of a state
   elevation model, into one raster in their own coordinate system and cell size, optionally
   written to a GeoTIFF: `{"inputs": ["dgm_1.tif", "dgm_2.tif", …], "path": "dem.tif"}`. Inputs
@@ -2654,7 +2687,7 @@ and a **Mann–Kendall** test of whether the trend is significant.
   - a raster of several bands, a date each, as Earth Engine and openEO export, dated by the bands'
     names (the descriptions GDAL writes in the file, or in an `.aux.xml` next to it: `NDVI
     2024-06-01`) or `dates`: `{"layer": "ndvi_2015_2024", "dates": ["2015", "2016", …]}`;
-  - a STAC collection's band (desktop), read in place from its cloud-optimised GeoTIFFs over an
+  - a STAC collection's band, read in place from its cloud-optimised GeoTIFFs over an
     area, as Add as Time Series finds them (see [Web data](web-data.md)): `{"url":
     "https://data.inpe.br/bdc/stac/v1", "collection": "mod13q1-6.1", "asset": "NDVI", "bbox": [-46,
     -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`. Each date's files (a grid tile each,
@@ -2670,9 +2703,10 @@ and a **Mann–Kendall** test of whether the trend is significant.
     (`raster:bands` `nodata`). Where two tiles' files overlap on a date (items without a tile
     name are told apart by footprint), a cell is the mean of their values, while the data cube on
     the map shows one of them. This source is given as parameters (a script, the assistant, the
-    command line); `cube.trend` waits for the search and the reads with no Cancel, the app with
-    it, as for a Zarr store's address, so keep the area and period small there, or run a large
-    one from the command line (see **Long runs** below).
+    command line); on the desktop, `cube.trend` waits for the search and the reads with no Cancel,
+    the app with it, as for a Zarr store's address, so keep the area and period small there, or
+    run a large one from the command line (see **Long runs** below). The web app reads it too
+    (see **In the web app** below).
   - an entry of the catalog of data cubes (see [Web data](web-data.md)), by its id: `{"cube":
     "bdc-mod13q1-ndvi", "bbox": [-46, -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`
     fills in the collection's API, band, cell size and cloud cap, or a Zarr entry's store and
@@ -2708,7 +2742,21 @@ and a **Mann–Kendall** test of whether the trend is significant.
   16-day composites (645 × 984 cells × 576 dates) is six pieces. Its area is up to 25 million
   cells. The seasonal test compares only pairs within a season, so its time limit counts those.
   It runs in the background with progress and Cancel.
-- **Long runs:** in the app, a trend run from the Script pane or the assistant waits with no
+- **In the web app:** a STAC collection's trend or summary (`cube.trend`, `cube.reduce`) runs in
+  the browser too, from Trend Analysis, Command Search, a script or the assistant. The call
+  answers `{"pending": true, "summary": n}` at once, the dates are read one after another while
+  the status bar shows the progress and Cancel, and the layers are added once read, as one step of
+  Undo (a script's later lines run before they are added; a failure or a Cancel is said). They are
+  added to the map they were asked for on: with another map shown when they land, nothing is
+  added and that is said, and so is a caller (the assistant, a plugin) stopped since. Items
+  whose files are reached through signed addresses (the Planetary Computer's) are refused, as on
+  the desktop. A public bucket's region isn't probed there: an `s3://` file is read at the region
+  its address names, else at AWS's global endpoint, and a bucket that endpoint doesn't reach
+  (Digital Earth Africa's) fails when its file is read, naming it. The browser's limits apply (16
+  million values a piece, 50 million pairs of dates for a trend), the summaries waiting to be
+  added hold at most 512 MB together, and the files' servers have to allow the browser's requests
+  (CORS). A layer, a raster's bands or a Zarr variable is worked out in the call, as before.
+- **Long runs:** in the desktop app, a trend run from the Script pane or the assistant waits with no
   Cancel, so it takes a tenth of the panes' limit on pairs compared (2 billion), as Python does.
   `rustgis-cli run`, where nothing but a shell waits on it, takes the panes' limit (20 billion):
   Piauí's 576 composites at about 1 km with the seasonal test (about 4.4 billion pairs)
@@ -2814,7 +2862,8 @@ and firstDate is the data cube summary's only.
   **modeCount**, **variety**, **changes**, **longestRunLength** and **frequency** give 0 where a cell
   never had a value, and **mode** and **longestRun** give none.
 - **Size:** the slices are folded into running totals as they are read, so a long period takes no
-  more memory than a short one; a STAC collection's area is read in pieces, as for a trend. The
+  more memory than a short one; a STAC collection's area is read in pieces, as for a trend (the
+  web app reads it as it reads a trend's: see **In the web app** under Trend analysis). The
   outputs hold up to 32 million values (cells times groups; 8 million in the web app). A summary by
   month keeps every month's totals while it reads, up to five times the outputs' memory for
   **std** (three for mean, min, max, sum and countAbove), so a large area by month may need a
@@ -2887,6 +2936,35 @@ refuses more than 1,000 class columns or 10 million output values. On the deskto
 the background with progress and Cancel; independent zones use several threads within the
 mask memory budget. Each zone's mask is filled as one step before its cells are scanned, so
 Cancel can wait for that mask fill to finish.
+
+## LiDAR terrain and surface
+
+In **Analyze › Geoprocessing**, choose **LiDAR Terrain and Surface**. Use a complete
+point layer in a local projected coordinate system with numeric `z` and
+`classification` fields. A selection on a fully loaded layer limits the input.
+Clear selections on streamed layers first. Display samples cannot stand in for whole clouds.
+
+Choose a north-up reference raster in the same CRS or set a cell size in horizontal
+map units. With a cell size, the first centre is at the minimum x and maximum y of
+the input before filtering. With a reference, missing values in band 1 mask the
+outputs. Ground points outside the mask can still contribute within the search radius.
+If the reference opens at reduced resolution, load a smaller crop at full resolution
+so the output retains the original cell size.
+
+The surface (DSM) records the highest valid elevation in each cell, excluding
+noise classes 7 and 18. The tool reports how many points the DSM skipped,
+counting noise first, then points outside the grid and points on NoData.
+Missing or invalid elevations are reported separately. Terrain (DTM) uses
+class 2 points within the radius of each centre, weighted by inverse squared distance.
+Exact matches take precedence and ties are averaged. Both outputs preserve the
+source elevation units. Empty cells remain NoData in the respective model.
+
+For each ground point, the tool checks a rectangular search window clipped to
+the grid. If these windows total more than 400 million candidate cell-point
+pairs, reduce the search radius, choose a coarser grid or clip the input.
+
+For example, run `lidar.grid` with
+`{"input":"points","cellSize":1,"radius":1.5}`.
 
 ## Checking an elevation model
 

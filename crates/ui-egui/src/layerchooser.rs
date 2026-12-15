@@ -24,9 +24,20 @@ pub struct Chooser {
     /// The project it was opened for (`Session::opened`): another project opened since drops it,
     /// so its layers never go to the wrong project.
     opened: u64,
+    /// Asked for while a project was being read to open: it is for that project once it opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    follows_open: bool,
     /// Set when it is dropped (answered, cancelled, closed, or its project replaced): the listing
     /// still on its way stops between a GeoPackage's tables.
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl Chooser {
+    /// The file it asks about.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
 }
 
 impl Drop for Chooser {
@@ -117,6 +128,8 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let slot = list_in_background(path, stop.clone(), |slot, work| crate::work_off_frame("rustgis-list-layers", slot, work));
     let opened = app.session.opened;
+    #[cfg(not(target_arch = "wasm32"))]
+    let follows_open = crate::reading_a_project(app);
     app.ui.choosing.push(Chooser {
         path: path.to_string(),
         listing: Some(slot),
@@ -126,6 +139,8 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
         pick,
         link: None,
         opened,
+        #[cfg(not(target_arch = "wasm32"))]
+        follows_open,
         stop,
     });
     Ok(json!({"choosing": path}))
@@ -155,11 +170,19 @@ fn list_in_background(
 
 /// What [`list_in_background`] runs on its thread: `info.fileLayers` with Add Data's question,
 /// which a `stop` already set (or set while it runs) leaves unmade. The listing itself still runs to
-/// the end.
+/// the end. What it said of the datasets it left out (a File Geodatabase's past its 512th) is kept
+/// in `"leftOutSaid"`, for the app to say when it offers the rest ([`show`]).
 fn list_layers(path: &str, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Value, String> {
     let _stop = rustgis_engine::data::progress::also_stop_when(stop);
     let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
-    session.run("info.fileLayers", &json!({"path": path, "link": true}))
+    let mark = session.notice_mark();
+    let mut listing = session.run("info.fileLayers", &json!({"path": path, "link": true}))?;
+    let over = Some(rustgis_engine::data::loss::LossCode::DroppedOverLimit);
+    let said: Vec<&str> = session.notices_since(mark).iter().filter(|n| n.loss() == over).map(|n| n.text.as_str()).collect();
+    if !said.is_empty() {
+        listing["leftOutSaid"] = json!(said);
+    }
+    Ok(listing)
 }
 
 /// Adds a file, read on a thread of its own when the desktop app reads it so ([`crate::readjob`]).
@@ -197,21 +220,63 @@ fn several(listing: &Value) -> bool {
     listing["count"].as_u64().is_some_and(|n| n > 1)
 }
 
+/// The files asked for while a project was read to open, for the project it replaced (`was`): they
+/// are for the project it opened.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn follow_open(app: &mut RustGisApp, was: u64) {
+    let opened = app.session.opened;
+    for c in app.ui.choosing.iter_mut().filter(|c| c.follows_open && c.opened == was) {
+        c.opened = opened;
+        c.follows_open = false;
+    }
+}
+
+/// The files asked for while a project was read to open that didn't open: dropped (their listings
+/// stopped), as they were for it, not the project still open. How many, for the notice.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_not_landed(app: &mut RustGisApp) -> usize {
+    let before = app.ui.choosing.len();
+    app.ui.choosing.retain(|c| !c.follows_open);
+    before - app.ui.choosing.len()
+}
+
 /// Shows the first file waiting to be chosen from; one that turns out to hold a single layer (or
 /// can't be listed) is added as it would have been.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
-    // Files chosen from for a project since replaced (new, open, sample) are dropped.
+    // Files chosen from for a project since replaced (new, open, sample) are dropped, and said.
     let opened = app.session.opened;
+    let before = app.ui.choosing.len();
     app.ui.choosing.retain(|c| c.opened == opened);
+    let dropped = before - app.ui.choosing.len();
+    if dropped == 1 {
+        app.session.notify(tl!("A file chosen from for a project that was replaced wasn't added: add it again.").to_string(), false);
+    } else if dropped > 1 {
+        let text = crate::i18n::fmt(
+            "{n} files chosen from for a project that was replaced weren't added: add them again.",
+            &[("n", &dropped.to_string())],
+        );
+        app.session.notify(text, false);
+    }
+    // One asked for the project open before another started opening waits for the open to end: a
+    // file with one layer would be added to the project that replaces it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let waits = app.ui.choosing.first().is_some_and(|c| !c.follows_open) && crate::reading_a_project(app);
+    #[cfg(target_arch = "wasm32")]
+    let waits = false;
     let Some(c) = app.ui.choosing.first_mut() else { return };
     if let Some(slot) = &c.listing {
-        let landed = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let landed = if waits { None } else { slot.lock().unwrap_or_else(|e| e.into_inner()).take() };
         match landed {
             None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
             Some(Ok(v)) if (c.pick && several(&v)) || v["link"].is_object() => {
                 if c.pick && several(&v) {
                     c.layers =
                         v["layers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|l| (l.to_string(), true)).collect();
+                    // Those the listing left out aren't offered: said, as the listing said them.
+                    for text in v["leftOutSaid"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        let over = rustgis_engine::data::loss::LossCode::DroppedOverLimit;
+                        app.session.say(rustgis_engine::data::loss::Note::loss(over, text));
+                    }
                 }
                 // One that can't be read whole can only be linked.
                 c.link = v["link"]["copy"].as_bool().map(|copy| {
@@ -336,6 +401,16 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         let geojson = path.trim().to_ascii_lowercase().ends_with(".geojson");
         let linked = c.link.as_ref().filter(|l| geojson || l.answered || l.linked != l.rule).map(|l| l.linked);
         let encoding = c.encoding.trim().to_owned();
+        // Asked for the project open before another started opening: not added to that one. It
+        // stays, to answer once the open ends.
+        #[cfg(not(target_arch = "wasm32"))]
+        let for_the_open = c.follows_open || !crate::reading_a_project(app);
+        #[cfg(target_arch = "wasm32")]
+        let for_the_open = true;
+        if !for_the_open {
+            app.session.notify(tl!("A project is opening: wait for it, or cancel it, then try again.").to_string(), false);
+            return;
+        }
         app.ui.choosing.remove(0);
         add_chosen(app, &path, &layers, linked, &encoding);
     } else if cancel || !open {
@@ -424,6 +499,8 @@ mod tests {
             pick: true,
             link: None,
             opened,
+            #[cfg(not(target_arch = "wasm32"))]
+            follows_open: false,
             stop: Default::default(),
         }
     }
@@ -512,9 +589,24 @@ mod tests {
         h.run_steps(2);
         assert!(h.state().ui.choosing.is_empty());
         assert_eq!(h.state().session.notices_since(mark).len(), 1, "a failure is told once");
+        // A listing that left datasets out (a File Geodatabase past its 512th) offers the rest and
+        // says those left out once, as a loss; a listing that left none out says nothing (#4585).
+        let said = "many: 8 datasets past the first 512 aren't listed: t512, t513, t514, t515, t516 and 3 more";
+        let mark = h.state().session.notice_mark();
+        let many = json!({"count": 2, "layers": ["t000", "t001"], "leftOut": 8, "leftOutSaid": [said]});
+        h.state_mut().ui.choosing.push(listed(opened, "/data/many.gdb", Ok(many)));
+        h.run_steps(2);
+        assert_eq!(h.state().ui.choosing.first().map(|c| c.layers.len()), Some(2));
+        let notices: Vec<_> = h.state().session.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+        assert_eq!(notices, [(said.to_string(), Some(rustgis_engine::data::loss::LossCode::DroppedOverLimit))]);
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(h.state().ui.choosing.is_empty());
         // Cancel adds nothing.
+        let mark = h.state().session.notice_mark();
         h.state_mut().ui.choosing.push(listed(opened, &kml, Ok(json!({"count": 2, "layers": names.clone()}))));
         h.run_steps(2);
+        assert!(h.state().session.notices_since(mark).is_empty());
         h.get_by_label("Cancel").click();
         h.run_steps(2);
         assert!(h.state().ui.choosing.is_empty());

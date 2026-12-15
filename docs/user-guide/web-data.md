@@ -112,6 +112,21 @@ and `stac.addAsset` with an item returned by `stac.search` (`"item"`) or an item
 rustgis-cli run --cmd 'stac.search={"collections":"sentinel-2-c1-l2a","bbox":[7.4,46.9,7.5,47],"datetime":"2024-07-01/2024-07-31","maxCloud":20}' --cmd 'stac.addAsset={"url":"https://earth-search.aws.element84.com/v1/collections/sentinel-2-c1-l2a/items/S2B_T32TLS_20240727T103439_L2A","asset":"scl"}'
 ```
 
+### Downloading several items
+
+On the desktop, tick the box beside each result you want (**Select all** ticks them all), then
+choose **Download selected** and a folder. Each ticked item saves the asset chosen on its card,
+with progress by file and Cancel. Cancelling removes what that run had saved. Each file's name ends
+in a short code made from its address, so files from different places don't overwrite each other;
+a file already downloaded from the same address is kept and not fetched again, and a notice says
+how many. A very long name is cut short, and a notice says so. Items that fail are named in
+a notice and the others are saved. A file over 512 MB is not downloaded. An item on a private
+network that has no address of its own can't be ticked.
+The files are saved, not added to the map: add them with **Add Data**.
+
+From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns
+them, or `{"url": …}`), an optional `asset` key and a `folder`.
+
 ### Searching by shape
 
 A bounding box isn't always the area you mean. In STAC Search (desktop) build a **Search area**
@@ -232,7 +247,11 @@ and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentin
   layers can draw in the web app when their servers allow browser requests (CORS).
 - **Its trend:** the same search, given to Trend Analysis (`cube.trend` with `collection`,
   `asset`, `bbox`, `start` and `end`), reads the values over the area and works out each cell's
-  trend: see [Trend analysis](analysis.md#trend-analysis).
+  trend: see [Trend analysis](analysis.md#trend-analysis). A summary over time (`cube.reduce`)
+  takes it too. Both run in the web app: the dates are read in the browser, with progress and
+  Cancel in the status bar, and the layers are added once read. There, items whose files need
+  signed addresses are refused, as on the desktop, and a public bucket's region isn't probed (an
+  `s3://` file is read at the region its address names, else at AWS's global endpoint).
 
 ```sh
 rustgis-cli run --cmd 'stac.addCube={"url":"https://data.inpe.br/bdc/stac/v1","collection":"S2-16D-2","asset":"NDVI","bbox":[-55.9,-12.6,-55.5,-12.35],"start":"2024-08-01","end":"2025-06-30","range":[0,0.9]}' --cmd 'time.export={"path":"ndvi.gif"}'
@@ -251,9 +270,9 @@ resolution, source and licence, with a link to the provider's page, and two butt
 - **Add to Time Slider** (desktop) adds it as `cube.open` does (below): a STAC cube where the map
   is, a Zarr cube whole. It is added over the period typed in **From** and **To**, or its last
   full calendar year when both are empty.
-- **Trend Analysis…** (desktop) opens Trend Analysis on it, with the period typed: a STAC cube is
-  read where the map is, a Zarr cube whole, and **Use layers instead** goes back to the map's
-  layers. A trend over a cube needs its period.
+- **Trend Analysis…** opens Trend Analysis on it, with the period typed: a STAC cube is read where
+  the map is, a Zarr cube whole (on the desktop; the web app works out a STAC cube's), and **Use
+  layers instead** goes back to the map's layers. A trend over a cube needs its period.
 
 The list is kept up to date between releases with the app's other assets, so a cube can be added,
 or an address fixed, without a new version: the app reads it the first time the pane opens, and
