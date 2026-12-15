@@ -2619,6 +2619,20 @@ pub(super) fn extent_part(r: &Raster, e: &Extent) -> Option<rustgis_data::raster
     rustgis_data::raster::Part::new(x0 / w - 1.0 / fw, y0 / h - 1.0 / fh, x1 / w + 1.0 / fw, y1 / h + 1.0 / fh)
 }
 
+/// [`extent_part`] for points read between cell centres (bilinear: a line's ground, #4597): wider
+/// each way by pixels of `r`, not of its file, two or a 64th of the part's longer side, so that a
+/// part read at `r`'s level or a finer one, at the next coarser one, or at any coarser one where it
+/// is still 64 cells long, holds both cells either side of every point under the box.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn extent_part_around(r: &Raster, e: &Extent) -> Option<rustgis_data::raster::Part> {
+    let px = edge_pixels(r, e)?;
+    let (w, h) = (f64::from(r.width.max(1)), f64::from(r.height.max(1)));
+    let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let (y0, y1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+    let pad = ((x1 - x0).max(y1 - y0) / 64.0).max(2.0);
+    rustgis_data::raster::Part::new((x0 - pad) / w, (y0 - pad) / h, (x1 + pad) / w, (y1 + pad) / h)
+}
+
 /// Most inputs a mosaic takes.
 const MAX_MOSAIC_INPUTS: usize = 10_000;
 

@@ -1537,7 +1537,7 @@ fn line_of_sight_and_profiles_read_the_file_along_their_line() {
     assert!(p["max"].as_f64().unwrap() > 140.0, "the profile tops the wall: {}", p["max"]);
     assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
     // A part past what the run holds is read from a level of the file that holds it, and said.
-    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(Some(1000)));
+    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(Some(3000)));
     let mark = s.notice_mark();
     s.run("analysis.lineOfSight", &sight).unwrap();
     crate::cmd::gp::PART_SAMPLES.with(|c| c.set(None));
@@ -1587,17 +1587,70 @@ fn lines_round_past_a_whole_turns_edge_read_the_layers_raster() {
     s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
     assert!(raster(&s, "globe").tiled);
     assert!(raster(&s, "globe").data.as_ref().unwrap().overview.is_some(), "the layer holds an overview");
+    let overview = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect()
+    };
     let mark = s.notice_mark();
-    let p = s.run("profile.create", &json!({"layer": "globe", "points": [[179.0, 0.0], [181.0, 0.0]], "samples": 50})).unwrap();
-    let samples = p["samples"].as_array().unwrap();
-    assert!(samples.iter().all(|x| x["elevation"].is_number()), "ground past 180°: {samples:?}");
+    // Past 180°, and across it the short way from 179.5° to -179.5°, whose box (-179.5° to 179.5°)
+    // would leave out the very columns the line reads.
+    for points in [json!([[179.0, 0.0], [181.0, 0.0]]), json!([[179.5, 0.0], [-179.5, 0.0]])] {
+        let p = s.run("profile.create", &json!({"layer": "globe", "points": points, "samples": 50})).unwrap();
+        let samples = p["samples"].as_array().unwrap();
+        assert!(samples.iter().all(|x| x["elevation"].is_number()), "{points}: ground at 180°: {samples:?}");
+    }
+    let los = s.run("analysis.lineOfSight", &json!({"layer": "globe", "from": [179.5, 0.0], "to": [-179.5, 0.0]})).unwrap();
+    assert!(los["profile"].as_array().unwrap().iter().all(|r| r["elevation"].is_number()), "{los}");
     s.run("analysis.lineOfSight", &json!({"layer": "globe", "from": [179.0, 0.0], "to": [181.0, 0.0]})).unwrap();
-    let said: Vec<String> = s
-        .notices_since(mark)
-        .iter()
-        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
-        .map(|n| n.text.clone())
-        .collect();
-    assert_eq!(said.len(), 2, "{said:?}");
-    assert!(said.iter().all(|n| n.contains("goes round past the raster's edge")), "{said:?}");
+    let said = overview(&s, mark);
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(said.iter().all(|n| n.contains("crosses 180° or goes round past the raster's edge")), "{said:?}");
+    // A file that isn't there now: the raster the layer holds, as before its file was read, said.
+    std::fs::remove_file(&path).unwrap();
+    let mark = s.notice_mark();
+    let p = s.run("profile.create", &json!({"layer": "globe", "points": [[10.0, 0.0], [20.0, 0.0]], "samples": 50})).unwrap();
+    assert!(p["samples"].as_array().unwrap().iter().all(|x| x["elevation"].is_number()));
+    let said = overview(&s, mark);
+    assert!(said.len() == 1 && said[0].contains("as its file isn't there now"), "{said:?}");
+}
+
+/// A part of a file read at a coarser level than the file's still holds both cells either side of
+/// every point a line reads between cell centres (#4597): on a ramp whose height is its column, a
+/// profile read from the 257 level of a 1025 file, coarser than the 513 overview the layer holds,
+/// reads a ramp wherever its line starts, not its first point as the nearest cell.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_line_read_from_a_coarser_level_reads_between_cells_at_its_parts_edge() {
+    let d = dir("4597-halo");
+    const N: u32 = 1025;
+    let z = (0..N * N).map(|i| (i % N) as f32).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("ramp", N, N, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let at = |col: f64| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(500_000.0 + 10.0 * col, 5_444_875.0)).unwrap();
+        json!([c.x, c.y])
+    };
+    let path = d.join("ramp.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(raster(&s, "ramp").data.as_ref().map(|h| (h.width, h.overview)), Some((513, Some((N, N)))));
+    // A part too large for the run at the file's level or the 513 one: read from the 257 one.
+    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(Some(180)));
+    for start in [300.5, 301.5, 302.5, 303.5, 304.5] {
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "ramp", "points": [at(start), at(500.5)], "samples": 20})).unwrap();
+        let level = said(&s, mark);
+        assert!(level.iter().any(|n| n.contains("at its 257 × 257 overview")), "{level:?}");
+        // A ramp read between cells, at any level, is a ramp: evenly spaced points read heights
+        // evenly apart. A point read as its nearest cell is up to half a cell of that level off.
+        let z: Vec<f64> = p["samples"].as_array().unwrap().iter().map(|x| x["elevation"].as_f64().unwrap()).collect();
+        let bent: Vec<(usize, f64)> = z.windows(3).map(|w| w[0] - 2.0 * w[1] + w[2]).enumerate().filter(|(_, d)| d.abs() > 0.05).collect();
+        assert!(bent.is_empty(), "from column {start}: (point, bend) {bent:?} in {z:?}");
+    }
+    crate::cmd::gp::PART_SAMPLES.with(|c| c.set(None));
 }

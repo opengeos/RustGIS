@@ -600,8 +600,7 @@ fn ground(s: &mut Session, p: &Value, paths: &[&[Coord]], command: &str) -> Resu
     // By its own name, refused when an earlier layer has the same one (#3509), as Line Of Sight's.
     let name = super::given_layer_name(s.map(), p, "layer")?.ok_or("layer (an elevation raster) is required")?.to_string();
     let input = super::workflows::Input::of(s, &name)?;
-    let all: Vec<Coord> = paths.iter().flat_map(|path| path.iter().copied()).collect();
-    super::workflows::ground_along(s, &input, &super::workflows::extent_of(&all), command)
+    super::workflows::ground_along(s, &input, &super::workflows::Along::of(paths), command)
 }
 
 /// An elevation profile along `path`, read for `command` ([`ground`]).
