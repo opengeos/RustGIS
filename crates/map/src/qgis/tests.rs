@@ -1708,7 +1708,8 @@ fn an_annotations_arrow_line_is_drawn_as_its_body() {
     let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
     assert!(crate::graphics::cut(&line.graphic), "{line:?}");
     assert!(report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("line larger")), "{:?}", report.notes);
-    // An arrow with an offset, which the graphic's line hasn't, is said by the same one note.
+    // An arrow with an offset, which the graphic's line hasn't, is said by the same one note (the
+    // plain note stays the fixture's one other symbol's: the arrow isn't counted in it).
     let offset = text
         .replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="2"/><Option name="offset" value="1"/>"#);
     let mut report = Report::default();
@@ -3252,16 +3253,35 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     // Beside another stroke too: the colour may be the arrow's.
     let beside = arrow.replace(
         r#"<layer class="ArrowLine" enabled="1">"#,
-        r#"<layer class="SimpleLine" enabled="1"><Option type="Map"/></layer><layer class="ArrowLine" enabled="1">"#,
+        r#"<layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_color" value="0,0,255,255"/></Option></layer><layer class="ArrowLine" enabled="1">"#,
     );
     let mut two = Report::default();
-    read_style(&beside, "roads", &mut two).unwrap();
+    let mixed = read_style(&beside, "roads", &mut two).unwrap();
+    assert!(mixed.line_strokes.is_some_and(|l| l.len() == 2 && l[1].arrow.is_some()));
     assert!(
         two.notes.iter().any(|n| n.text == "data-defined colours and widths of lines with arrow lines"
             && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
         "{:?}",
         two.notes
     );
+    // QGIS 2's `dd_properties`, on an arrow line or on its fill symbol's layer: coded as an arrow's.
+    let legacy = r#"<dd_properties><Option type="Map"><Option name="active" value="true"/></Option></dd_properties>"#;
+    for qml in [
+        arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid"))
+            .replace("</Option><symbol", &format!("</Option>{legacy}<symbol")),
+        arrow_qml("1", "", &arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid"))
+            .replace("</Option></layer></symbol>", &format!("</Option>{legacy}</layer></symbol>")),
+    ] {
+        let mut old = Report::default();
+        read_style(&qml, "roads", &mut old).unwrap();
+        assert!(
+            old.notes.iter().any(|n| n.text.starts_with("data-defined settings of arrow lines")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+            "{qml}: {:?}",
+            old.notes
+        );
+        assert!(!old.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", old.notes);
+    }
     // (And its own settings by expression, such as its width: left out, coded as an arrow's.)
     let widths = arrow.replace("outlineWidth", "arrowWidth");
     let mut wide = Report::default();

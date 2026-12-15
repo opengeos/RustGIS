@@ -109,6 +109,14 @@ pub(super) fn left_out<'a>(
     effects
 }
 
+/// The note of an arrow line's data-defined settings, or of its fill symbol's, RustGIS doesn't take.
+const ARROW_SETTINGS: &str = "data-defined settings of arrow lines (colours, widths, heads, offsets, kinds)";
+
+/// Whether `node` is an arrow line or inside one (its fill symbol and that symbol's layers).
+fn in_arrow(node: Node) -> bool {
+    node.ancestors().any(|a| a.has_tag_name("layer") && a.attribute("class") == Some("ArrowLine"))
+}
+
 /// A file's value as a note quotes it: its first 16 characters, so a long one neither fills the
 /// note nor keeps a note of its own for each.
 fn echoed(value: &str) -> String {
@@ -210,7 +218,11 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
         let active = active_properties(node);
         // A layout `active_properties` doesn't read (QGIS 2's `dd_properties`) is still noted.
         if active.is_empty() && data_defined_on(node) {
-            report.skipped(layer, "data-defined symbol settings (from fields or expressions)");
+            if in_arrow(node) {
+                report.lost(layer, NoteKind::Skipped, LossCode::DroppedArrowLine, ARROW_SETTINGS);
+            } else {
+                report.skipped(layer, "data-defined symbol settings (from fields or expressions)");
+            }
         }
         for (name, property) in active {
             match field_angle(property).filter(|_| is_marker && name == "angle") {
@@ -228,13 +240,9 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
                         report.approximated(layer, "data-defined settings of one symbol layer, applied to the whole symbol");
                     }
                 }
-                // An arrow line's own (its widths, heads, offset, kinds): with the arrow's code.
-                None if node.attribute("class") == Some("ArrowLine") => report.lost(
-                    layer,
-                    NoteKind::Skipped,
-                    LossCode::DroppedArrowLine,
-                    "data-defined settings of arrow lines (colours, widths, heads, offsets, kinds)",
-                ),
+                // An arrow line's own (its widths, heads, offset, kinds) or its fill symbol's: with
+                // the arrow's code.
+                None if in_arrow(node) => report.lost(layer, NoteKind::Skipped, LossCode::DroppedArrowLine, ARROW_SETTINGS),
                 None => report.skipped(layer, "data-defined symbol settings (from fields or expressions)"),
             }
         }
