@@ -647,8 +647,10 @@ fn pick_path_field(
     f: &ParamDecl,
     typed: &str,
     slot: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    sync: &std::rc::Rc<std::cell::Cell<bool>>,
 ) {
     let slot = slot.clone();
+    let sync = sync.clone();
     let dialog = form.dialog;
     let field_name = f.name.clone();
     let then = move |app: &mut RustGisApp, picked: Option<String>| -> Result<Value, String> {
@@ -658,11 +660,11 @@ fn pick_path_field(
                 if let Some(d) = app.ui.plugin_dialog.open.as_mut() {
                     d.values.insert(field_name, json!(path));
                 }
-            } else if open.is_none() {
+            } else if open.is_none() && sync.get() {
                 // No open dialog while this frame draws it (sync test picker).
                 *slot.borrow_mut() = Some(path);
             } else {
-                crate::stale_pick(app, "the plugin dialog");
+                crate::stale_pick(app, crate::tl!("the plugin dialog"));
             }
         }
         Ok(Value::Null)
@@ -696,8 +698,13 @@ fn path_field(app: &mut RustGisApp, ui: &mut Ui, form: &FieldForm<'_>, f: &Param
         .inner;
     let picked = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
     #[cfg(not(target_arch = "wasm32"))]
-    if browse {
-        pick_path_field(app, form, f, &path, &picked);
+    {
+        let sync = std::rc::Rc::new(std::cell::Cell::new(false));
+        if browse {
+            sync.set(true);
+            pick_path_field(app, form, f, &path, &picked, &sync);
+            sync.set(false);
+        }
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (app, form, browse);

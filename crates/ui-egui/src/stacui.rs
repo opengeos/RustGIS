@@ -1879,7 +1879,7 @@ fn pick_file(app: &mut RustGisApp) {
             if still_ours {
                 app.ui.stac.loading = None;
             }
-            crate::stale_pick(app, "the project or search area");
+            crate::stale_pick(app, crate::tl!("the project or search area"));
             return Ok(serde_json::Value::Null);
         }
         let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
@@ -2575,7 +2575,7 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let _ = app.ask_folder(None, move |app, picked| {
             let Some(folder) = picked else { return Ok(serde_json::Value::Null) };
             if app.session.opened != opened {
-                crate::stale_pick(app, "the project");
+                crate::stale_pick(app, crate::tl!("the project"));
                 return Ok(serde_json::Value::Null);
             }
             let params = download_params(&items, &chosen, &ticked, &folder);

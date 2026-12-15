@@ -121,7 +121,7 @@ pub fn export(app: &mut RustGisApp) -> Result<Value, String> {
     app.ask_save(&name, &["gif"], tl!("Animated GIF"), move |app, picked| {
         let Some(path) = picked else { return Ok(Value::Null) };
         if !owner.holds(&app.session) {
-            crate::stale_pick(app, "the project or map");
+            crate::stale_pick(app, crate::tl!("the project or map"));
             return Ok(Value::Null);
         }
         app.run("time.export", json!({"path": path}))

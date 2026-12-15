@@ -4426,7 +4426,7 @@ fn finish_tool_run(
             let result = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
                 if app.gp.generation != generation {
                     if picked.is_some() {
-                        crate::stale_pick(app, "the tool form");
+                        crate::stale_pick(app, crate::tl!("the tool form"));
                     }
                     return Ok(Value::Null);
                 }
@@ -4435,7 +4435,7 @@ fn finish_tool_run(
                 }
                 let Some(path) = picked else { return Ok(Value::Null) };
                 if app.session.opened != opened || app.gp.tool != Some(spec.id) {
-                    crate::stale_pick(app, "the tool or project");
+                    crate::stale_pick(app, crate::tl!("the tool or project"));
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);
@@ -4901,7 +4901,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let _ = app.ask_save(&name, &[ext], tl!(p.label), move |app, picked| {
                     if let Some(path) = picked {
                         if app.gp.tool != Some(tool) || app.gp.generation != generation {
-                            crate::stale_pick(app, "the tool form");
+                            crate::stale_pick(app, crate::tl!("the tool form"));
                             return Ok(Value::Null);
                         }
                         app.gp.values.insert(param, path);
@@ -5042,7 +5042,7 @@ fn pick_tool_folder_or_save(
         let _ = app.ask_folder(None, move |app, picked| {
             if let Some(path) = picked {
                 if app.gp.tool != Some(tool) || app.gp.generation != generation {
-                    crate::stale_pick(app, "the tool form");
+                    crate::stale_pick(app, crate::tl!("the tool form"));
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);
@@ -5055,7 +5055,7 @@ fn pick_tool_folder_or_save(
         let _ = app.ask_save(&name, &exts, label, move |app, picked| {
             if let Some(path) = picked {
                 if app.gp.tool != Some(tool) || app.gp.generation != generation {
-                    crate::stale_pick(app, "the tool form");
+                    crate::stale_pick(app, crate::tl!("the tool form"));
                     return Ok(Value::Null);
                 }
                 app.gp.values.insert(param, path);

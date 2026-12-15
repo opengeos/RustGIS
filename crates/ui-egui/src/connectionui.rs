@@ -2002,7 +2002,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         let _ = app.ask_open_file(None, &["sde"], Some(tl!("ArcGIS Pro connection file")), move |app, picked| {
             if let Some(path) = picked {
                 if app.dialogs.open != open || app.dialogs.opened != opened {
-                    crate::stale_pick(app, "the connection dialog");
+                    crate::stale_pick(app, crate::tl!("the connection dialog"));
                     return Ok(Value::Null);
                 }
                 if let Err(e) = fill_from_sde(app, &path) {

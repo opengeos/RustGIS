@@ -609,7 +609,7 @@ pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let _ = app.ask_folder(None, move |app, picked| {
                 let Some(dir) = picked else { return Ok(Value::Null) };
                 if app.session.opened != opened {
-                    crate::stale_pick(app, "the project");
+                    crate::stale_pick(app, crate::tl!("the project"));
                     return Ok(Value::Null);
                 }
                 let _ = run(app, "share.dataStore", json!({"path": dir}));
@@ -622,14 +622,14 @@ pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let _ = app.ask_open_file(None, &[], None, move |app, picked| {
                 let Some(f) = picked else { return Ok(Value::Null) };
                 if app.session.opened != opened {
-                    crate::stale_pick(app, "the project");
+                    crate::stale_pick(app, crate::tl!("the project"));
                     return Ok(Value::Null);
                 }
                 let Some((name, path)) = store else { return Ok(Value::Null) };
                 let same =
                     app.session.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(&name)).is_some_and(|d| d.path == path);
                 if !same {
-                    crate::stale_pick(app, "the data store");
+                    crate::stale_pick(app, crate::tl!("the data store"));
                     return Ok(Value::Null);
                 }
                 let _ = run(app, "share.upload", json!({"path": f, "store": name}));

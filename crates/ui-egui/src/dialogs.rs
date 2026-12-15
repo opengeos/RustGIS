@@ -2721,7 +2721,7 @@ fn pick_gpkg_file(app: &mut RustGisApp) {
     let _ = app.ask_open_file(None, &["gpkg"], Some(tl!("GeoPackage")), move |app, picked| {
         if let Some(path) = picked {
             if app.dialogs.open != Some("gpkgAddLayer") || app.dialogs.opened != opened {
-                crate::stale_pick(app, "the dialog");
+                crate::stale_pick(app, crate::tl!("the dialog"));
                 return Ok(Value::Null);
             }
             app.dialogs.a = path;
@@ -2974,7 +2974,7 @@ fn pick_tile_archive(app: &mut RustGisApp) {
     let _ = app.ask_open_file(None, &["pmtiles", "mbtiles"], Some(tl!("Tile archive")), move |app, picked| {
         if let Some(path) = picked {
             if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
-                crate::stale_pick(app, "the dialog");
+                crate::stale_pick(app, crate::tl!("the dialog"));
                 return Ok(Value::Null);
             }
             app.dialogs.mode = if path.to_ascii_lowercase().ends_with(".mbtiles") { "mbtiles" } else { "pmtiles" };
@@ -2991,7 +2991,7 @@ fn pick_style_file(app: &mut RustGisApp) {
     let _ = app.ask_open_file(None, &["json"], Some(tl!("MapLibre style")), move |app, picked| {
         if let Some(path) = picked {
             if app.dialogs.open != Some("addTiles") || app.dialogs.opened != opened {
-                crate::stale_pick(app, "the dialog");
+                crate::stale_pick(app, crate::tl!("the dialog"));
                 return Ok(Value::Null);
             }
             app.dialogs.mode = "style";

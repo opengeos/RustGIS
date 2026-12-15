@@ -6911,7 +6911,7 @@ impl RustGisApp {
                         return Ok(Value::Null);
                     };
                     if app.session.opened != opened {
-                        stale_pick(app, "the project");
+                        stale_pick(app, tl!("the project"));
                         if owns_after_save {
                             clear(app);
                         } else {
@@ -6990,7 +6990,7 @@ impl RustGisApp {
                                 .then(|| app.session.project.layouts.iter().position(|l| Some(l.instance_id()) == layout_instance))
                                 .flatten();
                             let Some(current) = current else {
-                                stale_pick(app, "the project or layout");
+                                stale_pick(app, tl!("the project or layout"));
                                 return Ok(Value::Null);
                             };
                             // Drawn on a thread of its own, with progress and Cancel in the status bar.
@@ -7038,7 +7038,7 @@ impl RustGisApp {
                                 .then(|| app.session.project.reports.iter().position(|r| Some(r.instance_id()) == report_instance))
                                 .flatten();
                             let Some(current) = current else {
-                                stale_pick(app, "the project or report");
+                                stale_pick(app, tl!("the project or report"));
                                 return Ok(Value::Null);
                             };
                             // Drawn on a thread of its own, with progress and Cancel in the status bar: a
@@ -7068,7 +7068,7 @@ impl RustGisApp {
                                 .then(|| app.session.project.layouts.iter().position(|l| l.instance_id() == layout_instance))
                                 .flatten();
                             let Some(current) = current else {
-                                stale_pick(app, "the project or layout");
+                                stale_pick(app, tl!("the project or layout"));
                                 return Ok(Value::Null);
                             };
                             return app.run("layout.save", json!({"layout": current, "path": path}));
@@ -7135,7 +7135,7 @@ impl RustGisApp {
                     return self.ask_save(&name, &["rgisfield"], tl!("RustGIS field package"), move |app, picked| {
                         let Some(path) = picked else { return Ok(Value::Null) };
                         if !owner.holds(&app.session) {
-                            stale_pick(app, "the project or map");
+                            stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
                         let mut params = p;
@@ -7170,7 +7170,7 @@ impl RustGisApp {
                     }
                     // An offline area made for the package is a change to the project, to be saved:
                     // Bring Back needs it. (Saving here runs no command, so nothing else marks it.)
-                    if !made_areas.is_empty() {
+                    if made_areas.iter().any(|name| self.session.project.offline_areas.iter().any(|a| a.name == *name)) {
                         self.session.mark_unsaved();
                     }
                 } else {
@@ -7185,7 +7185,7 @@ impl RustGisApp {
                             return Ok(Value::Null);
                         };
                         if app.session.opened != opened {
-                            stale_pick(app, "the project");
+                            stale_pick(app, tl!("the project"));
                             return Ok(Value::Null);
                         }
                         if let Err(e) = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
@@ -7229,7 +7229,7 @@ impl RustGisApp {
                     return self.ask_folder(None, move |app, picked| {
                         if let Some(dir) = picked {
                             if app.session.opened != opened {
-                                stale_pick(app, "the project");
+                                stale_pick(app, tl!("the project"));
                                 return Ok(Value::Null);
                             }
                             return app.run("project.addFolder", json!({"path": dir}));
@@ -7437,20 +7437,20 @@ impl RustGisApp {
                 return self.ask_save(&suggested, &[ext], tl!(label), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
-                            stale_pick(app, "the project or map");
+                            stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
                         let mut params = json!({"path": path});
                         if let Some((id, instance, _)) = &layer {
                             if !app.session.map().layer(*id).is_some_and(|l| l.instance_id() == *instance) {
-                                stale_pick(app, "the layer");
+                                stale_pick(app, tl!("the layer"));
                                 return Ok(Value::Null);
                             }
                             if layer_kind {
                                 params["layer"] = json!(id);
                             }
                         } else if layer_kind {
-                            stale_pick(app, "the layer");
+                            stale_pick(app, tl!("the layer"));
                             return Ok(Value::Null);
                         }
                         return app.run(cmd, params);
@@ -7515,7 +7515,7 @@ impl RustGisApp {
                                 })
                                 .flatten();
                             let Some(current) = current else {
-                                stale_pick(app, "the project or presentation");
+                                stale_pick(app, tl!("the project or presentation"));
                                 return Ok(Value::Null);
                             };
                             return app.run("presentation.export", json!({"presentation": current, "path": path}));
@@ -7651,7 +7651,7 @@ impl RustGisApp {
                 return self.ask_save(&name, &["zip"], tl!("PNG frames (zip)"), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
-                            stale_pick(app, "the project or map");
+                            stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
                         return app.run("animation.export", json!({"path": path}));
@@ -7694,7 +7694,7 @@ impl RustGisApp {
                     if !dialog {
                         let Some(path) = picked else { return Ok(Value::Null) };
                         if !owner.holds(&app.session) {
-                            stale_pick(app, "the project or map");
+                            stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
                         args["path"] = json!(path);
@@ -7706,7 +7706,7 @@ impl RustGisApp {
                     }
                     let Some(path) = picked else { return Ok(Value::Null) };
                     if app.dialogs.opened != opened || app.dialogs.open != Some("exportOrbit") || !owner.holds(&app.session) {
-                        stale_pick(app, "the project, map or Export Orbit dialog");
+                        stale_pick(app, tl!("the project, map or Export Orbit dialog"));
                         return Ok(Value::Null);
                     }
                     args["path"] = json!(path);
@@ -7820,7 +7820,7 @@ impl RustGisApp {
                 return self.ask_save(&name, &["tif", "tiff"], tl!("GeoTIFF"), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
-                            stale_pick(app, "the project or map");
+                            stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
                         let alive = if let Some((i, id, kind)) = &tile_target {
@@ -7831,7 +7831,7 @@ impl RustGisApp {
                             false
                         };
                         if !alive {
-                            stale_pick(app, "the layer or tile layer");
+                            stale_pick(app, tl!("the layer or tile layer"));
                             return Ok(Value::Null);
                         }
                         let params = match tile {
@@ -7857,7 +7857,7 @@ impl RustGisApp {
                 return self.ask_save(&name, &["png", "tif", "tiff"], tl!("PNG image or GeoTIFF"), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
-                            stale_pick(app, "the project or map");
+                            stale_pick(app, tl!("the project or map"));
                             return Ok(Value::Null);
                         }
                         // 192 DPI, or the most a view too large for it holds (the export says so).
@@ -7922,11 +7922,11 @@ impl RustGisApp {
                         let dialog_ok = export_dialog_answered(app, dialog);
                         let Some(path) = picked else { return Ok(Value::Null) };
                         if !dialog_ok {
-                            stale_pick(app, "the export dialog");
+                            stale_pick(app, tl!("the export dialog"));
                             return Ok(Value::Null);
                         }
                         if !export_target_alive(app, table, id, target_instance, opened, &owner) {
-                            stale_pick(app, if table { "the project or table" } else { "the project, map or layer" });
+                            stale_pick(app, if table { tl!("the project or table") } else { tl!("the project, map or layer") });
                             return Ok(Value::Null);
                         }
                         let mut args = json!({"path": path});
@@ -7944,11 +7944,11 @@ impl RustGisApp {
                     let dialog_ok = export_dialog_answered(app, dialog);
                     let Some(path) = picked else { return Ok(Value::Null) };
                     if !dialog_ok {
-                        stale_pick(app, "the export dialog");
+                        stale_pick(app, tl!("the export dialog"));
                         return Ok(Value::Null);
                     }
                     if !export_target_alive(app, table, id, target_instance, opened, &owner) {
-                        stale_pick(app, if table { "the project or table" } else { "the project, map or layer" });
+                        stale_pick(app, if table { tl!("the project or table") } else { tl!("the project, map or layer") });
                         return Ok(Value::Null);
                     }
                     // The format chosen decides: its extension is added unless it was typed (a dot

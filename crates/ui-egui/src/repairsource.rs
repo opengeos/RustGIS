@@ -171,7 +171,7 @@ fn repair_path_picked(
         // The form is taken out of the app while this frame draws it (sync test picker).
         *slot.borrow_mut() = Some(path);
     } else {
-        crate::stale_pick(app, "the repair dialog");
+        crate::stale_pick(app, crate::tl!("the repair dialog"));
     }
     Ok(serde_json::Value::Null)
 }

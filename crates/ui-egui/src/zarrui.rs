@@ -283,7 +283,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             let _ = app.ask_folder(None, move |app, picked| {
                 if let Some(d) = picked {
                     if app.dialogs.open != Some("zarr") || app.dialogs.opened != opened {
-                        crate::stale_pick(app, "the Zarr dialog");
+                        crate::stale_pick(app, crate::tl!("the Zarr dialog"));
                         return Ok(Value::Null);
                     }
                     app.ui.zarr.address = d;
