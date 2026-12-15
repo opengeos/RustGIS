@@ -142,6 +142,143 @@ fn a_frame_shaped_by_a_layer_is_grown_or_shrunk_by_its_buffer() {
     assert!(bluish((26.0, 50.0)) && !bluish((30.0, 50.0)));
 }
 
+/// `n` × `n` squares that don't touch, over the 80 mm frame.
+fn tiles(n: usize) -> Map {
+    let step = 4.0 / n as f64;
+    let at = |i: usize| (i as f64 + 0.5) * step - 2.0;
+    area_map((0..n * n).map(|i| vec![square((at(i % n), at(i / n)), step / 3.0)]).collect())
+}
+
+/// Two neighbours whose shared border is finer than the outline's spacing, so each keeps other
+/// corners of it once thinned, are shrunk as one: no strip of page opens along the border. A hole
+/// a millimetre across stays one.
+#[test]
+fn an_inward_buffer_opens_no_strip_between_neighbours() {
+    // From 1° south to 1° north in 6,000 steps, a jagged line near the middle of the frame.
+    let border: Vec<Coord> =
+        (0..=6000u32).map(|i| Coord::new(f64::from(i * 7919 % 101) / 101.0 * 0.002, f64::from(i) / 3000.0 - 1.0)).collect();
+    let mut west = vec![Coord::new(-1.5, -1.0)];
+    west.extend(&border);
+    west.extend([Coord::new(-1.5, 1.0), Coord::new(-1.5, -1.0)]);
+    let mut east = vec![Coord::new(1.5, -1.0), Coord::new(1.5, 1.0)];
+    east.extend(border.iter().rev());
+    east.push(Coord::new(1.5, -1.0));
+    let map = area_map(vec![vec![west, square((-0.75, 0.0), 0.025)], vec![east]]);
+    let pm = page(map, Coord::new(0.0, 0.0), buffered(-2.0), NO_BORDER);
+    let strip: Vec<u32> = (33..=67).filter(|&y| (-2..=2).any(|x| red_at(&pm, (50.0 + f64::from(x) * 0.5, f64::from(y))))).collect();
+    assert!(strip.is_empty(), "the page shows along the border at {strip:?} mm down");
+    assert!(red_at(&pm, (35.0, 50.0)) && red_at(&pm, (33.0, 50.0)), "the hole, 2 mm wider all round");
+    assert!(red_at(&pm, (50.0, 31.0)) && red_at(&pm, (21.0, 50.0)), "and the outside is 2 mm in");
+}
+
+/// Rectangles in a 100 × 100 mm frame's unit square, each from its left, top, right and bottom in mm.
+fn boxes(boxes: &[(f64, f64, f64, f64)]) -> Vec<Vec<(f64, f64)>> {
+    boxes.iter().map(|&(l, t, r, b)| [(l, t), (r, t), (r, b), (l, b)].map(|(x, y)| (x / 100.0, y / 100.0)).to_vec()).collect()
+}
+
+/// The area of `rings` on that frame, in mm².
+fn on_page(rings: &[Vec<(f64, f64)>]) -> f64 {
+    super::super::frame::in_box(rings).1.abs() / 2.0 * 10_000.0
+}
+
+const HUNDRED: (f64, f64) = (100.0, 100.0);
+
+/// With a buffer a gap of 0.25 mm is closed, and one of 0.4 mm isn't; an outward buffer narrower
+/// than what closes gaps grows the polygons by no more than itself; and a polygon smaller than the
+/// detail kept is still grown to a circle.
+#[test]
+fn a_buffer_closes_hairline_gaps_and_keeps_wider_ones_and_specks() {
+    use super::super::frame::buffered;
+    let pair = |gap: f64| boxes(&[(20.0, 20.0, 40.0, 40.0), (40.0 + gap, 20.0, 60.0 + gap, 40.0)]);
+    assert_eq!(buffered(&pair(0.25), -2.0, HUNDRED).unwrap().len(), 1, "a hairline gap is closed");
+    let apart = buffered(&pair(0.4), -2.0, HUNDRED).unwrap();
+    assert_eq!(apart.len(), 2, "a wider one stays");
+    // Two squares of 16 mm, 128 mm round, within 0.05 mm all along.
+    assert!((on_page(&apart) - 2.0 * 16.0 * 16.0).abs() < 128.0 * 0.05, "each 2 mm in: {}", on_page(&apart));
+    let one = boxes(&[(20.0, 20.0, 40.0, 40.0)]);
+    let slightly = on_page(&buffered(&one, 0.1, HUNDRED).unwrap());
+    assert!((slightly - (400.0 + 80.0 * 0.1 + std::f64::consts::PI * 0.01)).abs() < 0.02, "grown by 0.1 mm: {slightly}");
+    let speck = on_page(&buffered(&boxes(&[(50.0, 50.0, 50.05, 50.05)]), 3.0, HUNDRED).unwrap());
+    assert!((speck - std::f64::consts::PI * 9.0).abs() < 2.0, "a circle 3 mm round: {speck}");
+}
+
+/// Detail too fine to see on the page goes only with a buffer: without one, the frame keeps every
+/// corner of its polygons.
+#[test]
+fn detail_is_thinned_only_with_a_buffer() {
+    let coast: Vec<Coord> = (0..=2000u32)
+        .map(|i| {
+            let (turn, r) = (f64::from(i % 2000) / 2000.0 * std::f64::consts::TAU, 1.0 + f64::from(i % 2) * 0.002);
+            Coord::new(r * turn.cos(), r * turn.sin())
+        })
+        .collect();
+    let map = area_map(vec![vec![coast]]);
+    let view = View {
+        width: 80.0,
+        height: 80.0,
+        pixels_per_point: 1.0,
+        camera: rustgis_map::Camera::new(Coord::new(0.0, 0.0), 111_319.49 / 20.0),
+        sky: false,
+    };
+    let corners = |buffer: f64| {
+        let rings = super::super::frame::layer_rings(&map, &view, &buffered(buffer), (80.0, 80.0)).unwrap().unwrap();
+        rings.iter().map(Vec::len).sum::<usize>()
+    };
+    assert_eq!(corners(0.0), 2000);
+    assert!(corners(2.0) < 300, "{}", corners(2.0));
+}
+
+/// A buffer is worked out up to a set amount of corners × millimetres, so that many polygons and
+/// a wide buffer are refused rather than end the program for want of memory.
+#[test]
+fn a_buffer_too_much_to_work_out_is_refused() {
+    use super::super::frame::{BUFFER_JOINS_MM, BUFFER_MOST, buffered};
+    let many: Vec<_> = (0..1600u32)
+        .map(|i| (f64::from(i % 40) * 2.5, f64::from(i / 40) * 2.5))
+        .map(|(x, y)| (x + 0.5, y + 0.5, x + 2.0, y + 2.0))
+        .collect();
+    let many = boxes(&many);
+    let corners = buffered(&many, -100.0, HUNDRED).expect_err("too much");
+    // An inward buffer counts twice: just under the most it is worked out, and leaves nothing.
+    let at = BUFFER_MOST / (2 * corners) as f64;
+    assert_eq!(buffered(&many, -at * 0.999, HUNDRED), Ok(Vec::new()));
+    assert_eq!(buffered(&many, -at * 1.001, HUNDRED), Err(corners));
+    // An outward one counts up to where the polygons have met, however wide it is.
+    let met = (BUFFER_MOST / BUFFER_JOINS_MM) as usize;
+    assert!(corners > met && buffered(&many, 100.0, HUNDRED) == Err(corners));
+    let few = &many[..225];
+    assert!(on_page(&buffered(few, 100.0, HUNDRED).unwrap()) > 9_990.0, "a few hundred polygons take the widest");
+}
+
+/// On a map zoomed far out, ten thousand polygons within half a millimetre of the page are taken as
+/// the few squares they cover, so growing them doesn't cross each with every other; a larger polygon
+/// beside them stays as it is.
+#[test]
+fn polygons_too_small_to_see_are_grown_as_one() {
+    use super::super::frame::{buffered, no_specks};
+    let crowd: Vec<_> = (0..10_000u32)
+        .map(|i| (50.0 + f64::from(i % 100) * 0.005, 50.0 + f64::from(i / 100) * 0.005))
+        .map(|(x, y)| (x, y, x + 0.004, y + 0.004))
+        .collect();
+    let crowd = boxes(&crowd);
+    let mut rings: Vec<Vec<_>> = crowd.iter().map(|r| r.iter().map(|&(x, y)| (x * 100.0, y * 100.0)).collect()).collect();
+    let large = vec![(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)];
+    rings.push(large.clone());
+    let few = no_specks(rings);
+    assert!(few.contains(&large) && (20..=40).contains(&few.len()), "{}", few.len());
+    // Half a millimetre across, grown by 3 mm: a circle some 6.5 mm wide.
+    let grown = buffered(&crowd, 3.0, HUNDRED).unwrap();
+    assert!(grown.len() == 1 && (on_page(&grown) - 34.5).abs() < 3.0, "{}", on_page(&grown));
+}
+
+/// A drawing no longer wanted gives the polygons back as they were, without the second pass.
+#[test]
+fn a_buffer_stops_when_its_drawing_does() {
+    let one = boxes(&[(20.0, 20.0, 40.0, 40.0)]);
+    let _stop = crate::cancel::install(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    assert_eq!(super::super::frame::buffered(&one, 5.0, HUNDRED), Ok(one));
+}
+
 /// On a frame wider than it is high, the buffer is as wide across as down.
 #[test]
 fn a_buffer_is_as_wide_across_a_frame_as_down_it() {
@@ -239,7 +376,15 @@ fn a_frame_its_polygons_cant_shape_is_drawn_as_its_rectangle_and_says_why() {
         (bent(), centre, named("Area", None), "the polygons of 'Area' it takes lie wholly outside the frame"),
         (holed(), centre, named("Area", None), "the polygons of 'Area' it takes lie wholly outside the frame"),
         (globe, centre, named("Area", None), "a frame on a globe isn't shaped by polygons yet"),
-        (one(), centre, buffered(-25.0), "an inward buffer of 25 mm leaves nothing of the polygons of 'Area'"),
+        (one(), centre, buffered(-25.0), "an inward buffer of 25 mm leaves nothing of the polygons of 'Area' in the frame"),
+        // 1.5 mm of a square on the frame, all of it taken off by the buffer, though not all the square.
+        (one(), Coord::new(2.902, 0.0), buffered(-2.0), "an inward buffer of 2 mm leaves nothing of the polygons of 'Area' in the frame"),
+        (
+            tiles(40),
+            centre,
+            buffered(100.0),
+            "corners of the polygons of 'Area' is too much to work out: use a smaller buffer, or a filter that takes fewer polygons",
+        ),
         // Off the frame, or round it with the frame in a hole, with a buffer either way, they lie
         // outside it.
         (one(), Coord::new(60.0, 0.0), buffered(4.0), "the polygons of 'Area' it takes lie wholly outside the frame"),

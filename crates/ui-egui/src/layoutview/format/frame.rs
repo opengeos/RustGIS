@@ -478,10 +478,10 @@ pub(super) fn frame_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Eleme
 }
 
 /// A map frame's shape (#3457): a rectangle, circle or ellipse, or the polygons of one of its map's
-/// layers, those a filter picks when one is typed, grown or shrunk by a buffer. A polygon or lasso is drawn with the layout's
-/// tools, so it is shown here but not offered. The layers offered are those a frame can take its
-/// shape from, as a block diagram takes polygons (`walls_layer`): polygons, held whole, and the only
-/// layer of their name.
+/// layers, those a filter picks when one is typed, grown or shrunk by a buffer. A polygon or lasso
+/// is drawn with the layout's tools, so it is shown here but not offered. The layers offered are
+/// those a frame can take its shape from, as a block diagram takes polygons (`walls_layer`):
+/// polygons, held whole, and the only layer of their name.
 fn frame_shape_rows(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -557,7 +557,12 @@ fn frame_shape_rows(
             .labelled_by(input_label.id)
             .on_hover_text(tl!("Widens the outline by this much on the page, or narrows it when negative."));
         if drag.settled(ui, &r, &mut b) && (b - buffer).abs() > 1e-6 {
-            update(app, json!({"shape": {"layer": layer, "where": filter, "buffer": b}}));
+            // With the shape as it is now: a filter sent above in this same frame is kept.
+            let now = app.session.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
+            if let Some(ElementKind::MapFrame { shape: FrameShape::Layer { layer, filter, .. }, .. }) = now {
+                let p = json!({"shape": {"layer": layer, "where": filter, "buffer": b}});
+                update(app, p);
+            }
         }
         ui.end_row();
     }

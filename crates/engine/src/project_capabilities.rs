@@ -557,6 +557,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-map-graticule", command_hides_graticule),
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
+    ("layout-frame-shape-buffer", command_buffers_frame_shapes),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
@@ -1539,6 +1540,28 @@ fn command_shapes_frames_by_layer(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame shaped by a layer's polygons.
 fn frame_layer_shape_features(e: &rustgis_map::layout::Element) -> bool {
     matches!(e.kind, rustgis_map::layout::ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { .. }, .. })
+}
+
+/// A layout command that shapes a map frame by a layer's polygons with a buffer round them (#3457):
+/// a reader that takes the shape but not its `buffer` ignores it, in the command and in a frame
+/// saved with it, drawing the polygons' own outline. None, or one the command refuses, leaves
+/// nothing to ignore.
+fn command_buffers_frame_shapes(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" => crate::cmd::layout::frame_shape(params).is_ok_and(|shape| buffered_shape(&shape)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"buffer\""], frame_shape_buffer_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_buffers_frame_shapes)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame shaped by a layer's polygons with a buffer round them.
+fn frame_shape_buffer_features(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::MapFrame { shape, .. } if buffered_shape(shape))
+}
+
+fn buffered_shape(shape: &rustgis_map::layout::FrameShape) -> bool {
+    matches!(shape, rustgis_map::layout::FrameShape::Layer { buffer, .. } if *buffer != 0.0)
 }
 
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
@@ -3605,6 +3628,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(hide_graticule_features), "layout-map-graticule"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
+        (elements().any(frame_shape_buffer_features), "layout-frame-shape-buffer"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
@@ -5055,6 +5079,20 @@ mod tests {
             (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "where": "n = 1"}})),
             (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": "circle"})),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.addFrame",
+                json!({"shape": {"layer": "Area", "buffer": 2}}),
+            ),
+            (
+                &["layout-frame-layer-shape", "layout-frame-shape-buffer"],
+                "layout.update",
+                json!({"element": 1, "shape": {"layer": "Area", "buffer": -0.5}}),
+            ),
+            // No buffer, or one the command refuses, gives an older reader nothing to drop.
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": 0}})),
+            (&["layout-frame-layer-shape"], "layout.update", json!({"element": 1, "shape": {"layer": "Area", "buffer": null}})),
+            (&["layout-frame-layer-shape"], "layout.addFrame", json!({"shape": {"layer": "Area", "buffer": "2"}})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
@@ -5607,6 +5645,29 @@ mod tests {
         let needs =
             |id: &str, params: Value| model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&"layout-extent-fill");
         for (text, wanted) in [(&on, true), (&off, false)] {
+            assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
+            let line = format!("project.openText {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
+    /// A saved step that opens a project from its text requires `layout-frame-shape-buffer` when
+    /// that project has a frame's polygons buffered, header or not, in a script too; and only
+    /// `layout-frame-layer-shape` when they aren't.
+    #[test]
+    fn an_opened_project_that_buffers_a_frames_shape_requires_it() {
+        let text = include_str!("../../../schema/fixtures/layout_frame_shape_buffer.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let on = project.to_string();
+        let off = on.replace("\"buffer\":2.5", "\"buffer\":0");
+        assert_ne!(on, off);
+        let needs = |id: &str, params: Value| {
+            let found = model_capabilities(&[ModelStep { tool: id.into(), params }], None);
+            assert!(found.contains(&"layout-frame-layer-shape"), "{found:?}");
+            found.contains(&"layout-frame-shape-buffer")
+        };
+        for (text, wanted) in [(&on, true), (&off, false), (&on.replace("\"buffer\"", "\"b\\u0075ffer\""), true)] {
             assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
             let line = format!("project.openText {}", json!({"text": text}));
             assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");

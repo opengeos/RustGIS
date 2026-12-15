@@ -81,7 +81,7 @@ impl Drawn<'_> {
 /// frame is drawn as its rectangle instead.
 // shortcut: the outline is thinned as a block's (corners closer than 1/2000 of its longer side
 // left out), not at the frame's scale, and in Web Mercator, so it stops at 85.05° north and
-// south; a globe's frame isn't shaped yet.
+// south; a globe's frame isn't shaped yet. A buffer is worked out again at each draw.
 pub(super) fn layer_rings(map: &Map, view: &View, shape: &FrameShape, size: (f64, f64)) -> Option<Result<Vec<Vec<(f64, f64)>>, String>> {
     let FrameShape::Layer { layer, filter, buffer } = shape else { return None };
     Some(placed_rings(map, view, (layer, filter.as_deref()), *buffer, size))
@@ -123,24 +123,23 @@ fn placed_rings(
             .ok_or_else(|| format!("the frame's map can't place all of '{layer}''s polygons"))?;
         placed.push(ring);
     }
-    // Wholly outside the frame, or round it with the frame in a hole, they would leave it blank.
-    let outside = || format!("the polygons of '{layer}' it takes lie wholly outside the frame");
+    // Only an inward buffer takes off the frame polygons that were on it.
+    let shrunk_off = buffer < 0.0 && in_box(&placed).1.abs() > 1e-9;
     if buffer != 0.0 {
-        let grown = buffered(&placed, buffer, size);
-        if grown.is_empty() {
-            // Only polygons on the frame are shrunk to nothing; polygons off it lie outside it.
-            let shrunk = buffer < 0.0 && in_box(&placed).1.abs() > 1e-9;
-            return Err(if shrunk {
-                format!("an inward buffer of {} mm leaves nothing of the polygons of '{layer}'", -buffer)
-            } else {
-                outside()
-            });
-        }
-        placed = grown;
+        placed = buffered(&placed, buffer, size).map_err(|corners| {
+            format!(
+                "a buffer of {buffer} mm round the {corners} corners of the polygons of '{layer}' is too much to work out: use a smaller buffer, or a filter that takes fewer polygons"
+            )
+        })?;
     }
     let (rings, held) = in_box(&placed);
     if held.abs() <= 1e-9 {
-        return Err(outside());
+        // Wholly outside the frame, or round it with the frame in a hole, they would leave it blank.
+        return Err(if shrunk_off {
+            format!("an inward buffer of {} mm leaves nothing of the polygons of '{layer}' in the frame", -buffer)
+        } else {
+            format!("the polygons of '{layer}' it takes lie wholly outside the frame")
+        });
     }
     // What thinning the polygons left out of the shape, said at each draw and export.
     if let Some(lost) = outline.simplified(layer, "map frame") {
@@ -152,7 +151,7 @@ fn placed_rings(
 /// `rings` in a frame's unit square cut to its box, so neither its border nor a recorded map
 /// reaches past it: what is left keeps its way round, and a ring wholly outside the box is dropped.
 /// With twice the area they hold of the box, outer rings one way round and holes the other.
-fn in_box(rings: &[Vec<(f64, f64)>]) -> (Vec<Vec<(f64, f64)>>, f64) {
+pub(super) fn in_box(rings: &[Vec<(f64, f64)>]) -> (Vec<Vec<(f64, f64)>>, f64) {
     let mut held = 0.0;
     let mut cut_rings = Vec::new();
     for ring in rings {
@@ -165,14 +164,40 @@ fn in_box(rings: &[Vec<(f64, f64)>]) -> (Vec<Vec<(f64, f64)>>, f64) {
     (cut_rings, held)
 }
 
-/// The longest side of a buffer's round corners, in millimetres on the page.
-const BUFFER_ARC_MM: f64 = 0.05;
+/// How far the sides of a buffer's round corners stray from the arc, in millimetres on the page.
+const BUFFER_ARC_MM: f64 = 0.02;
+
+/// With a buffer, gaps between polygons, and holes, up to twice this wide (mm on the page) are
+/// closed: neighbours' shared border, thinned from each side on its own, leaves hairline gaps that
+/// an inward buffer would open into a strip of page. Wider gaps, left where the outline's spacing is
+/// more than this on the page (polygons reaching far past the frame), still open.
+const BUFFER_CLOSES_MM: f64 = 0.15;
+
+/// With a buffer, corners that stray less than this (mm on the page) from the line the others draw
+/// are left out, and polygons smaller than this are taken as one square this wide for each place
+/// they lie: they don't show past the buffer, and cost most of its work.
+const BUFFER_DETAIL_MM: f64 = 0.1;
+
+/// The most corners × millimetres a buffer is worked out for. At this much, measured with i_overlay
+/// 9.2.1 on a desktop, one took a second or two and under 200 MB; a hundred times more passed 3 GB,
+/// and running out of memory ends the program. An inward buffer, which folds the outline over
+/// itself, counts twice; an outward one past [`BUFFER_JOINS_MM`] costs no more, as the polygons have
+/// met.
+pub(super) const BUFFER_MOST: f64 = 100_000.0;
+pub(super) const BUFFER_JOINS_MM: f64 = 30.0;
 
 /// The `rings` of a frame `size` millimetres wide and high, in its unit square, grown by `buffer`
 /// millimetres on the page, or shrunk when it is negative (#3457). They are offset on the page, as
 /// the box needn't be square, and cut first to the box with room past the buffer, so the work stays
 /// near the frame and the cut's own sides stay outside the box whichever way they move.
-fn buffered(rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64)) -> Vec<Vec<(f64, f64)>> {
+///
+/// Grown first by [`BUFFER_CLOSES_MM`], which joins neighbours, and thinned as one; the rest of the
+/// buffer follows. An error is how many corners are left when that is too much work
+/// ([`BUFFER_MOST`]). The first pass is kept small by [`no_specks`] and a light thinning. Runs with
+/// the page's draw: off the interface's thread on the desktop and mobile where it has one of its
+/// own, on it in the browser and to print. A draw no longer wanted is looked for between the two
+/// passes, not inside one, and gives `rings` back as they are.
+pub(super) fn buffered(rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64)) -> Result<Vec<Vec<(f64, f64)>>, usize> {
     let (w, h) = (w.max(1e-9), h.max(1e-9));
     let room = buffer.abs() + 1.0;
     let around = rustgis_geom::Extent::new(-room, -room, w + room, h + room);
@@ -181,8 +206,52 @@ fn buffered(rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64)) -> Vec<V
         .map(|r| crate::clip_ring(&r.iter().map(|&(x, y)| (x * w, y * h)).collect::<Vec<_>>(), &around))
         .filter(|r| !r.is_empty())
         .collect();
-    let grown = rustgis_data::overlay::offset_rings(&on_page, buffer, BUFFER_ARC_MM);
-    grown.into_iter().map(|r| r.into_iter().map(|(x, y)| (x / w, y / h)).collect()).collect()
+    // Far less than the first pass closes, so it opens no gap between neighbours.
+    let light = rustgis_data::overlay::thinned_rings(no_specks(on_page), BUFFER_ARC_MM);
+    let first = if buffer > 0.0 { buffer.min(BUFFER_CLOSES_MM) } else { BUFFER_CLOSES_MM };
+    let mut grown = rustgis_data::overlay::offset_rings(&light, first, BUFFER_ARC_MM);
+    let rest = buffer - first;
+    if rest != 0.0 {
+        grown = rustgis_data::overlay::thinned_rings(grown, BUFFER_DETAIL_MM);
+        let corners = grown.iter().map(Vec::len).sum::<usize>();
+        let reach = if buffer < 0.0 { -2.0 * buffer } else { buffer.min(BUFFER_JOINS_MM) };
+        if corners as f64 * reach > BUFFER_MOST {
+            return Err(corners);
+        }
+        if crate::cancel::requested() {
+            return Ok(rings.to_vec());
+        }
+        grown = rustgis_data::overlay::offset_rings(&grown, rest, BUFFER_ARC_MM);
+    }
+    Ok(grown.into_iter().map(|r| r.into_iter().map(|(x, y)| (x / w, y / h)).collect()).collect())
+}
+
+/// `rings` (mm on the page) with those smaller than [`BUFFER_DETAIL_MM`] each way as squares of a
+/// grid that wide, one for all that lie in it the same way round. On a map zoomed far out, thousands
+/// of polygons can lie within a buffer of one another, and each pair of them costs memory.
+pub(super) fn no_specks(rings: Vec<Vec<(f64, f64)>>) -> Vec<Vec<(f64, f64)>> {
+    const D: f64 = BUFFER_DETAIL_MM;
+    let mut specks = std::collections::BTreeSet::new();
+    let mut kept: Vec<Vec<(f64, f64)>> = Vec::new();
+    for ring in rings {
+        let far = f64::INFINITY;
+        let (x0, y0, x1, y1) = ring.iter().fold((far, far, -far, -far), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)));
+        if x1 - x0 < D && y1 - y0 < D {
+            let turn: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+            specks.insert((((x0 + x1) / 2.0 / D).floor() as i64, ((y0 + y1) / 2.0 / D).floor() as i64, turn < 0.0));
+        } else {
+            kept.push(ring);
+        }
+    }
+    kept.extend(specks.into_iter().map(|(i, j, back)| {
+        let (x, y) = (i as f64 * D, j as f64 * D);
+        let mut square = vec![(x, y), (x + D, y), (x + D, y + D), (x, y + D)];
+        if back {
+            square.reverse();
+        }
+        square
+    }));
+    kept
 }
 
 /// Whether the closed ring `lonlat` crosses the `edge` where a world projection's map is cut, each

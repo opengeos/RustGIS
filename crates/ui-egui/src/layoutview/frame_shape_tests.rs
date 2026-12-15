@@ -176,3 +176,30 @@ fn a_frames_buffer_is_set_from_its_format_pane_and_kept() {
     set_buffer(&mut h, 500.0);
     assert_eq!(shape(&h, li, id), shaped("Lakes", None, 100.0));
 }
+
+/// A screen reader can focus Buffer and set it in one frame, while a filter is typed but not sent:
+/// the filter is sent as its box loses the focus, and the buffer is set with it.
+#[test]
+fn a_buffer_set_as_the_filter_loses_the_focus_keeps_the_filter_typed() {
+    let (mut h, li, id) = pane();
+    pick(&mut h, "Polygons of Countries");
+    type_filter(&mut h, "NAME = 'Brazil'");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    type_filter(&mut h, "x");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.get_by_label("Filter").type_text("NAME = 'Chile'");
+    h.run_steps(2);
+    let brazil = FrameShape::Layer { layer: "Countries".into(), filter: Some("NAME = 'Brazil'".into()), buffer: 0.0 };
+    assert_eq!(shape(&h, li, id), brazil, "the typed filter isn't sent yet");
+    // Put in one frame's input: the harness gives each event it queues a frame of its own.
+    let (target_node, target_tree) = h.get_by_role_and_label(Role::SpinButton, "Buffer").accesskit_node().locate();
+    for (action, data) in [(Action::Focus, None), (Action::SetValue, Some(ActionData::NumericValue(3.0)))] {
+        let request = ActionRequest { action, target_tree, target_node, data };
+        h.input_mut().events.push(egui::Event::AccessKitActionRequest(request));
+    }
+    h.run_steps(3);
+    let chile = FrameShape::Layer { layer: "Countries".into(), filter: Some("NAME = 'Chile'".into()), buffer: 3.0 };
+    assert_eq!(shape(&h, li, id), chile);
+}

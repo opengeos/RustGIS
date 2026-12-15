@@ -397,14 +397,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   page (`"buffer": 2` in the shape, from -100 to 100) widens the outline by that much all round,
   with round corners, or narrows it when it is negative, so the margin is the same at any scale;
   where the frame's box cuts the polygons, the cut stays at the box. With a buffer, polygons that
-  overlap are joined first, so the border runs round them as one. Outside it
+  overlap are joined first, so the border runs round them as one; detail finer than 0.1 mm on the
+  page is left out, and gaps and holes up to 0.3 mm wide are closed, so the hairline gaps thinning
+  leaves between neighbours don't open when they are narrowed (wider ones, which polygons reaching
+  far past the frame can leave, do). Outside it
   the page and the elements under the frame show through, and the frame's border runs along it.
   The outline is thinned as a block diagram's cut is: rings narrower than its spacing are left
   out, which is said when the shape is set, and it stops at 85.05° north and south. The frame's box
   stays a rectangle for moving and aligning. A frame whose map has no polygon layer of that name
   (or more than one), whose layer is read in place, whose filter doesn't read or picks no
   polygon, whose polygons lie wholly outside it or can't all be placed, whose inward buffer leaves
-  nothing of them, or that is on a globe, is
+  nothing of them in the frame, whose buffer is too much to work out (a wide one round
+  thousands of corners, of many separate polygons or a detailed outline: use a smaller buffer or a
+  filter), or that is on a globe, is
   drawn as its rectangle, and that is said
   ([`changed.frame-shape`](loss-codes.md#changed.frame-shape)). Removing the layer says which
   layout elements named it, as it does for tables and charts, and renaming it renames it in the

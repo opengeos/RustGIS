@@ -147,6 +147,11 @@ fn a_frame_shaped_by_a_layer_is_required_by_the_project() {
     let id = s.run("layout.addFrame", &json!({"shape": {"layer": "Countries"}})).unwrap()["element"].clone();
     let r = requires(&mut s);
     assert!(r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-layer-shape"))), "{r}");
+    assert!(!r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-shape-buffer"))), "{r}");
+    // A reader that knows the shape but not its buffer would drop the buffer and save without it.
+    s.run("layout.update", &json!({"element": id, "shape": {"layer": "Countries", "buffer": -2}})).unwrap();
+    let r = requires(&mut s);
+    assert!(r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-shape-buffer"))), "{r}");
     s.run("layout.update", &json!({"element": id, "shape": "circle"})).unwrap();
     let r = requires(&mut s);
     assert!(!r.as_array().is_some_and(|r| r.contains(&json!("layout-frame-layer-shape"))), "{r}");

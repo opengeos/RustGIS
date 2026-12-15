@@ -6,7 +6,7 @@ use super::*;
 /// lasso of `points` in the frame's unit square, or the polygons of a layer of the frame's map
 /// that a `where` picks (#3457), grown by a `buffer` of millimetres on the page (shrunk when it is
 /// negative), an object `{"layer", "where"?, "buffer"?}`.
-pub(in crate::cmd::layout) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
+pub(crate) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
     if let Some(o) = p.get("shape").and_then(Value::as_object) {
         let layer = o.get("layer").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
         let layer = layer
