@@ -46990,6 +46990,9 @@ fn task_and_script_conditions_use_the_first_named_layer() {
             }
         };
         session.active_layer = Some(raster);
+        // A single-layer owner ignores a list and keeps the actual default raster.
+        let error = session.run("layer.diagramInfo", &json!({"layer": ["points"]})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
         run(&mut session, json!(["points"])).unwrap();
         assert!(!session.map().layer(points).unwrap().selectable);
         session.active_layer = Some(points);

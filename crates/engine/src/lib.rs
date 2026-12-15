@@ -2641,7 +2641,7 @@ impl Session {
         let table = cmd::table_given_as_layer(self, layer_params).is_some();
         let first;
         let layer_params = match layer_params.get("layer") {
-            Some(Value::Array(layers)) => {
+            Some(Value::Array(layers)) if !self.condition_uses_default(spec, layer_params) => {
                 first = serde_json::json!({"layer": layers.first()});
                 &first
             }
@@ -2704,10 +2704,20 @@ impl Session {
         // active. Conditions and the streamed-edit preflight must judge that same target.
         let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
         match layer_params.get("layer") {
+            Some(serde_json::Value::Array(_)) if self.condition_uses_default(spec, layer_params) => None,
             Some(serde_json::Value::Array(list)) => list.first().and_then(|v| self.layer_id(&serde_json::json!({"layer": v})).ok()),
             Some(_) => self.layer_id(layer_params).ok(),
             None => None,
         }
+    }
+
+    /// A single-layer owner can treat a non-scalar selector as its active/default layer.
+    /// Conditions and composite dispatch must preserve that same reviewed target.
+    fn condition_uses_default(&self, spec: &CommandSpec, params: &Value) -> bool {
+        params.get("layer").is_some_and(Value::is_array)
+            && spec
+                .inputs
+                .is_some_and(|inputs| inputs(&cmd::InputSource::input_context(self), params).is_ok_and(|inputs| inputs.uses_default))
     }
 
     /// Command `spec`'s conditions, checked against the standalone table `params` name, if any
