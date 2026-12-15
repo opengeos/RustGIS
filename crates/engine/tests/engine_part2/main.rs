@@ -10810,9 +10810,12 @@ fn the_wizards_surface_stays_within_the_poles_and_says_where_it_is_cut() {
     let mark = s.notice_mark();
     s.run("analysis.interpolate", &json!({"layer": "arctic", "field": "v", "crs": "EPSG:3857", "cellSize": 50000, "name": "merc_gw"}))
         .unwrap();
-    let cut: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("Web Mercator stops")).map(|n| n.text.clone()).collect();
+    let cut: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.text.contains("Web Mercator stops")).map(|n| (n.text.clone(), n.loss())).collect();
     assert_eq!(cut.len(), 1, "{:?}", s.notices_since(mark));
-    assert!(cut[0].starts_with("merc_gw: the environment's extent reaches 20°S to 89°N"), "{cut:?}");
+    assert!(cut[0].0.starts_with("merc_gw: the environment's extent reaches 20°S to 89°N"), "{cut:?}");
+    // A loss, with its code, so --strict sees it.
+    assert_eq!(cut[0].1, Some(rustgis_data::loss::LossCode::DroppedCells));
 }
 
 /// `share.exportMap` to a `.tif` writes the view placed on the ground (#1561): in the map's

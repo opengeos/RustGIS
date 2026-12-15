@@ -6484,7 +6484,6 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         .map_err(|e| with_note(with_note(e, beyond_note.as_deref()), crs_note.as_ref().map(Note::as_str)))?;
     let bytes = rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| e.to_string())?;
     let msg = format!("IDW Interpolation: {} × {} cells from {} points", r.width, r.height, pts.len());
-    let said = said_of("IDW Interpolation", extent_note, &r);
     Ok(ToolResult {
         losses: left_out
             .losses("IDW Interpolation", total, field, "a coordinate is not a finite number")
@@ -6492,9 +6491,10 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             .chain(beyond_note.map(projection_point_loss))
             .chain(note_loss(&crs_note))
             .chain(raster_losses(&r))
+            .chain(cut_loss(extent_note))
             .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(said).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
     })
 }
 
@@ -6503,15 +6503,11 @@ fn raster_losses(r: &rustgis_data::raster::Raster) -> Vec<rustgis_data::loss::Lo
     r.lost.iter().filter_map(|n| n.loss.map(|code| rustgis_data::loss::LossMessage { code, text: n.text.clone() })).collect()
 }
 
-/// What an interpolation says of a grid that covers less than its extent (#4592), each named by
-/// `tool`: the extent's own note, such as a layer cut at Web Mercator's limit, and the raster's
-/// notes that report no loss, such as rows left out past a pole.
-fn said_of(tool: &str, extent_note: Option<String>, r: &rustgis_data::raster::Raster) -> Vec<String> {
-    extent_note
-        .into_iter()
-        .chain(r.lost.iter().filter(|n| n.loss.is_none()).map(|n| n.text.clone()))
-        .map(|t| format!("{tool}: {t}"))
-        .collect()
+/// The loss of an interpolation whose extent was cut, at Web Mercator's limit (#4592): cells of
+/// the area asked for that the grid can't hold. Rows left out past a pole come with the raster's
+/// own notes ([`raster_losses`]).
+fn cut_loss(extent_note: Option<String>) -> Option<rustgis_data::loss::LossMessage> {
+    extent_note.map(|text| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedCells, text })
 }
 
 /// `e`, the box around an interpolation's points, padded by 5 %, at least [`min_pad`], to give
@@ -6727,7 +6723,6 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     let var_bytes = rustgis_data::raster::geotiff::write(&r, 1).map_err(|e| e.to_string())?;
     let var_name = format!("{name}_variance");
     let msg = format!("Ordinary Kriging ({}): {} × {} cells from {} points", model.as_str(), r.width, r.height, pts.len());
-    let said = said_of("Ordinary Kriging", extent_note, &r);
     Ok(ToolResult {
         losses: left_out
             .losses("Ordinary Kriging", total, field, "a coordinate (or, for a line or polygon, its centre) is not a finite number")
@@ -6735,12 +6730,13 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             .chain(beyond_note.map(projection_point_loss))
             .chain(note_loss(&crs_note))
             .chain(raster_losses(&r))
+            .chain(cut_loss(extent_note))
             .collect(),
         output: Output::Layers(vec![
             OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes: pred_bytes },
             OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
         ]),
-        messages: std::iter::once(msg).chain(note_message(crs_note)).chain(said).collect(),
+        messages: std::iter::once(msg).chain(note_message(crs_note)).collect(),
     })
 }
 
@@ -7148,32 +7144,47 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Ext
     } else {
         return Ok(None);
     };
-    // Its latitudes, to say when Web Mercator cuts the box at its limit; in another system they
-    // are its box's, followed into longitude/latitude, and none when they can't be.
+    // Its latitudes, to say when Web Mercator cuts the box at its limit. Only a grid in Web
+    // Mercator cuts, and a box held in the grid's system is taken as it is, not cut. In another
+    // system they are its box's, followed into longitude/latitude; a box that can't be is
+    // refused, as one that can't be placed is.
+    if held == crs || crs != Crs::WebMercator {
+        return Ok(Some((e, None)));
+    }
     let (south, north) = if held.is_geographic() {
         (own.min_y, own.max_y)
     } else {
-        crate::warp::bounds_from([own.min_x, own.min_y, own.max_x, own.max_y], held, Crs::LonLat).map_or((0.0, 0.0), |b| (b[1], b[3]))
+        let b = crate::warp::bounds_from([own.min_x, own.min_y, own.max_x, own.max_y], held, Crs::LonLat).map_err(placed)?;
+        (b[1], b[3])
     };
-    Ok(Some((e, mercator_cut(&format!("the extent of '{name}'"), south, north, crs))))
+    Ok(Some((e, mercator_cut(&format!("the extent of '{name}'"), south, north, crs)?)))
 }
 
 /// The note for a box reaching latitudes `south` to `north`, named by `what`, when the grid made
 /// over it is in Web Mercator (`crs`), which stops at [`rustgis_geom::MAX_LAT`] north and south: the
-/// box taken into it is cut there, and the grid covers less than was asked for (#4592).
-pub fn mercator_cut(what: &str, south: f64, north: f64, crs: Crs) -> Option<String> {
+/// box taken into it is cut there, and the grid covers less than was asked for (#4592). A box
+/// wholly past the limit is refused: nothing of it is left to make a grid over.
+pub fn mercator_cut(what: &str, south: f64, north: f64, crs: Crs) -> Result<Option<String>, String> {
     let lim = rustgis_geom::MAX_LAT;
     if crs != Crs::WebMercator || (south >= -lim && north <= lim) {
-        return None;
+        return Ok(None);
     }
     let lat = crate::rasterops::latitude;
-    Some(format!(
+    // A box from the limit on, or wholly past it, has no height left in the system.
+    if south >= lim || north <= -lim {
+        return Err(format!(
+            "{what} reaches {} to {}, wholly past Web Mercator's limit of {lim:.2}° north and south, so no grid can be made over it in that system; give crs a system that holds those latitudes, such as a polar stereographic one (EPSG:3413 in the north, EPSG:3031 in the south)",
+            lat(south),
+            lat(north)
+        ));
+    }
+    Ok(Some(format!(
         "{what} reaches {} to {}, and Web Mercator stops at {lim:.2}° north and south: the grid covers {} to {}",
         lat(south),
         lat(north),
         lat(south.max(-lim)),
         lat(north.min(lim))
-    ))
+    )))
 }
 
 /// `c` (longitude/latitude) in the projected `crs` through its transformer `to`, or `None` where
@@ -15924,7 +15935,9 @@ mod tests {
     /// covers less than the extent asked for says so (#4592): points in a row at the pole are padded
     /// only up to it; when a cell size doesn't divide the latitudes, a last row centred past the pole
     /// is left out, with a notice; the grid made that way is taken as an extent again; a named layer
-    /// reaching past Web Mercator's limit says the grid stops there.
+    /// reaching past Web Mercator's limit says the grid stops there. Each notice is a loss,
+    /// `dropped.cells`. A layer wholly past the limit is refused; a raster held in Web Mercator is
+    /// taken as it is, with nothing said; a cell too small to count is refused, not a panic.
     #[test]
     fn interpolated_cells_stay_within_the_poles_and_a_cut_grid_says_so() {
         let points = |name: &str, pts: &[(f64, f64, f64)]| {
@@ -15935,6 +15948,16 @@ mod tests {
             d.crs = Some(Crs::LonLat);
             d
         };
+        let mut band = Dataset::new("band86", GeometryType::Polygon, vec![]);
+        let ring = vec![
+            Coord::new(-70.0, 86.0),
+            Coord::new(-30.0, 86.0),
+            Coord::new(-30.0, 89.0),
+            Coord::new(-70.0, 89.0),
+            Coord::new(-70.0, 86.0),
+        ];
+        band.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        band.crs = Some(Crs::LonLat);
         let mut area = Dataset::new("area89", GeometryType::Polygon, vec![]);
         let ring = vec![
             Coord::new(-70.0, -20.0),
@@ -15949,12 +15972,16 @@ mod tests {
             ("pole".to_string(), points("pole", &[(0.0, 90.0, 1.0), (1.0, 90.0, 2.0)])),
             ("pts".to_string(), points("pts", &[(-60.0, -10.0, 1.0), (-50.0, 0.0, 2.0), (-40.0, 10.0, 3.0), (-55.0, 5.0, 4.0)])),
             ("area89".to_string(), area),
+            ("band86".to_string(), band),
         ]);
+        // The raster made, the run's messages, and the texts of its losses of cells (`dropped.cells`).
         let run = |m: &dyn Inputs, tool: &str, p: &serde_json::Value| {
             let r = crate::run(tool, m, p).unwrap_or_else(|e| panic!("{tool} {p}: {e}"));
+            let cut: Vec<String> =
+                r.losses.iter().filter(|l| l.code == rustgis_data::loss::LossCode::DroppedCells).map(|l| l.text.clone()).collect();
             let Output::Layers(out) = r.output else { panic!("{tool}: expected layers") };
             let Some(OutputLayer::Raster { file_name, bytes, .. }) = out.first() else { panic!("{tool}: expected a raster") };
-            (rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{tool}: {e}")), r.messages)
+            (rustgis_data::raster::read_bytes(file_name, bytes).unwrap_or_else(|e| panic!("{tool}: {e}")), r.messages, cut)
         };
         // The latitudes of the first and last rows' centres.
         let centres = |g: &rustgis_data::raster::Raster| {
@@ -15965,22 +15992,21 @@ mod tests {
         for tool in ["idwInterpolation", "kriging"] {
             // 1: points in a row at 90° N, padded only up to the pole.
             let p = serde_json::json!({"input": "pole", "field": "v", "pixelSize": 0.001, "crs": "EPSG:4326"});
-            let (g, _) = run(&m, tool, &p);
+            let (g, _, _) = run(&m, tool, &p);
             let (top, _) = centres(&g);
             assert!(top <= 90.0, "{tool}: the first row's centre is at {top}");
             // 2: the whole world in 25° cells: 7 rows, not 8 with the last centred at 97.5° S.
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-90,180,90", "pixelSize": 25, "crs": "EPSG:4326"});
-            let (g, said) = run(&m, tool, &p);
+            let (g, _, cut) = run(&m, tool, &p);
             let (top, bottom) = centres(&g);
             assert!(top <= 90.0 && bottom >= -90.0, "{tool}: rows centred {top}..{bottom}");
             assert_eq!((g.width, g.height), (15, 7), "{tool}");
-            let notices: Vec<&String> = said.iter().filter(|m| m.contains("pole")).collect();
-            assert_eq!(notices.len(), 1, "{tool}: {said:?}");
-            let named = if tool == "kriging" { "Ordinary Kriging" } else { "IDW Interpolation" };
-            let want = format!(
-                "{named}: the grid stops at 85°S, short of the extent's 90°S, as a further row of 25° cells would be centred past the pole"
+            // A loss: said with its code, so --strict sees it.
+            assert_eq!(
+                cut,
+                ["the grid stops at 85°S, short of the extent's 90°S, as a further row of 25° cells would be centred past the pole"],
+                "{tool}"
             );
-            assert_eq!(notices[0], &want, "{tool}");
             // 2b: that grid is taken as an extent again.
             let world = g;
             let with_world = RasterMap { datasets: datasets.clone(), rasters: HashMap::from([("world".to_string(), &world)]) };
@@ -15988,20 +16014,50 @@ mod tests {
             run(&with_world, tool, &p);
             // A cell size that divides the latitudes asked for says nothing.
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-80,180,80", "pixelSize": 10, "crs": "EPSG:4326"});
-            let (g, said) = run(&m, tool, &p);
+            let (g, said, cut) = run(&m, tool, &p);
             assert_eq!((g.width, g.height), (36, 16), "{tool}");
-            assert_eq!(said.len(), 1, "{tool}: {said:?}");
+            assert_eq!((said.len(), cut.len()), (1, 0), "{tool}: {said:?} {cut:?}");
+            // A cell far too small for its count to fit is refused, not a panic (the row count
+            // overflowed past what `usize` holds).
+            let p = serde_json::json!({"input": "pts", "field": "v", "extent": "0,0,1,1", "pixelSize": 1e-300, "crs": "EPSG:4326"});
+            let e = crate::run(tool, &m, &p).err().unwrap_or_default();
+            assert!(e.contains("too many"), "{tool}: {e}");
         }
         // 3: a layer reaching 89° N, named as the extent of a grid in Web Mercator, which stops at
         // 85.05° N: one notice says so.
         let p = serde_json::json!({"input": "pts", "field": "v", "extent": "area89", "pixelSize": 50000, "crs": "EPSG:3857"});
-        let (_, said) = run(&m, "idwInterpolation", &p);
-        let notices: Vec<&String> = said.iter().filter(|m| m.contains("85.05")).collect();
-        assert_eq!(notices.len(), 1, "{said:?}");
+        let (_, _, cut) = run(&m, "idwInterpolation", &p);
         assert_eq!(
-            notices[0],
-            "IDW Interpolation: the extent of 'area89' reaches 20°S to 89°N, and Web Mercator stops at 85.05° north and south: the grid covers 20°S to 85.051129°N"
+            cut,
+            [
+                "the extent of 'area89' reaches 20°S to 89°N, and Web Mercator stops at 85.05° north and south: the grid covers 20°S to 85.051129°N"
+            ]
         );
+        // A layer wholly past the limit leaves nothing to make a grid over: refused, naming a
+        // system that holds it.
+        let p = serde_json::json!({"input": "pts", "field": "v", "extent": "band86", "pixelSize": 50000, "crs": "EPSG:3857"});
+        let e = crate::run("idwInterpolation", &m, &p).err().unwrap_or_default();
+        assert!(e.starts_with("the extent of 'band86' reaches 86°N to 89°N, wholly past Web Mercator's limit"), "{e}");
+        assert!(e.contains("EPSG:3413"), "{e}");
+        // A raster held in Web Mercator past its limit is taken as it is, not cut: nothing is said.
+        let gt = rustgis_data::raster::GeoTransform { origin_x: -7e6, origin_y: 21e6, pixel_width: 1e6, pixel_height: -1e6 };
+        let tall = rustgis_data::raster::Raster::new(
+            "tall",
+            3,
+            23,
+            vec![vec![1.0; 69]],
+            gt,
+            Crs::WebMercator,
+            None,
+            rustgis_data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let with_tall = RasterMap { datasets: datasets.clone(), rasters: HashMap::from([("tall".to_string(), &tall)]) };
+        let p = serde_json::json!({"input": "pts", "field": "v", "extent": "tall", "pixelSize": 1e6, "crs": "EPSG:3857"});
+        let (g, _, cut) = run(&with_tall, "idwInterpolation", &p);
+        assert!(cut.is_empty(), "{cut:?}");
+        assert!((g.transform.origin_y - 21e6).abs() < 1.0, "the grid starts at {}", g.transform.origin_y);
     }
 
     /// The pass over the points looks at Cancel every 4,096 of them (#4136): cancelled at the

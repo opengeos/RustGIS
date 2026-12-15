@@ -447,7 +447,7 @@ fn kriging_on(
     let mut r = Raster::new(name, w as u32, h as u32, vec![pred_data, var_data], gt, crs, Some(NODATA as f64), ColorHint::Gray, "Float32")
         .map_err(|e| e.to_string())?;
     finite.push_losses(&mut r);
-    r.lost.extend(pole_note.map(rustgis_data::loss::Note::plain));
+    r.lost.extend(pole_note.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
     // Named as the tool names its two outputs: the prediction, and `{name}_variance`.
     for (band, past) in [(name.to_string(), past_pred), (format!("{name}_variance"), past_var)] {
         if let Some(note) = crate::rasterops::past_f32_note(past.into_inner()) {

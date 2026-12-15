@@ -1204,7 +1204,9 @@ pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> Result<(usize, 
     const ON_THE_POLE: f64 = 1e-9;
     let skip = ((extent.max_y - 90.0) / cell - 0.5 - ON_THE_POLE).ceil().max(0.0) as usize;
     let last = ((extent.max_y + 90.0) / cell - 0.5 + ON_THE_POLE).floor();
-    let end = if last < 0.0 { 0 } else { h.min(last as usize + 1) };
+    // Clamped before the cast: a tiny cell puts `last` past what `usize` holds, and adding one
+    // after a saturating cast would overflow; the grid's size is then refused by its callers.
+    let end = if last < 0.0 { 0 } else { (last + 1.0).min(h as f64) as usize };
     if end <= skip {
         return Err(format!(
             "a cell of {cell}° leaves no row centred within the poles over latitudes {} to {}; use a smaller cell size",
@@ -1607,7 +1609,7 @@ fn idw_on(
     let mut r = Raster::new(name, w as u32, h as u32, vec![data], gt, crs, Some(NODATA as f64), ColorHint::Gray, "Float32")
         .map_err(|e| e.to_string())?;
     finite.push_losses(&mut r);
-    r.lost.extend(pole_note.map(rustgis_data::loss::Note::plain));
+    r.lost.extend(pole_note.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
     if let Some(note) = past_f32_note(past.into_inner()) {
         r.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, note));
     }
@@ -3996,6 +3998,13 @@ mod tests {
             let (_, h, top, note) = grid_over(&e, cell, Crs::LonLat).unwrap();
             assert_eq!((h, top, note), ((180.0 / cell).round() as usize + 1, e.max_y, None), "{cell}");
         }
+        // A cell so small that the rows to the south pole are past what `usize` holds: clamped, not
+        // an overflow, and the grid is the extent's own (its size is refused by the callers). On a
+        // 32-bit target that is already a cell of 1e-8°, over a grid of only 10 × 11.
+        let (_, h, _, note) = grid_over(&Extent::new(0.0, 45.0, 1e-7, 45.000_000_1), 1e-8, Crs::LonLat).unwrap();
+        assert!((10..=11).contains(&h) && note.is_none(), "{h} {note:?}");
+        let (w, h, _, note) = grid_over(&Extent::new(0.0, 0.0, 1.0, 1.0), 1e-300, Crs::LonLat).unwrap();
+        assert_eq!((w, h, note), (usize::MAX, usize::MAX, None));
         // Points near the south pole under a cell larger than they span: laid from the top, the
         // one row would be centred past the pole.
         let e = grid_over(&Extent::new(0.0, -90.0, 10.0, -89.9), 1.0, Crs::LonLat).unwrap_err();
