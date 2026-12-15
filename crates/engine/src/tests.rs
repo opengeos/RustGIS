@@ -46953,7 +46953,7 @@ fn ordinary_error_codes_reach_command_results() {
 fn selection_condition_codes_distinguish_absence_from_wrong_type() {
     use rustgis_data::error::ErrorCode;
     let mut s = Session::new(Project::default());
-    for command in ["raster.info", "layer.noFill", "layer.restoreFill"] {
+    for command in ["raster.info", "layer.noFill", "layer.restoreFill", "layer.defineProjection"] {
         for active in [None, Some(u32::MAX)] {
             s.active_layer = active;
             let error = s.run(command, &json!({})).unwrap_err();
@@ -46967,13 +46967,18 @@ fn selection_condition_codes_distinguish_absence_from_wrong_type() {
     for command in ["raster.info", "layer.noFill"] {
         s.active_layer = Some(points);
         let active_error = s.run(command, &json!({})).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&active_error), None, "{active_error}");
+        assert_eq!(
+            ErrorCode::from_message(&active_error),
+            if command == "raster.info" { Some(ErrorCode::WrongLayerType) } else { None },
+            "{active_error}"
+        );
         s.active_layer = None;
         for layer in [json!("points"), json!(["points"])] {
             let error = s.run(command, &json!({"layer": layer})).unwrap_err();
             assert_eq!(error, active_error);
         }
     }
+    s.run("layer.defineProjection", &json!({"layer": points, "crs": "EPSG:4326"})).unwrap();
     // A refused shape conversion resolves the target inside its preview before reporting
     // the editing condition. The preview uses its actual numeric layer-id representation.
     s.map_mut().editing.settings.enabled = false;
@@ -46989,6 +46994,13 @@ fn selection_condition_codes_distinguish_absence_from_wrong_type() {
     let raster = s.active_layer.unwrap();
     s.active_layer = None;
     s.run("raster.info", &json!({"layer": raster})).unwrap();
+    for layer in [json!(raster), json!([raster])] {
+        let error = s.run("layer.defineProjection", &json!({"layer": layer, "crs": "EPSG:4326"})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
+    }
+    s.active_layer = Some(raster);
+    let error = s.run("layer.defineProjection", &json!({"crs": "EPSG:4326"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
     s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().data = None;
     let error = s.run("raster.info", &json!({"layer": raster})).unwrap_err();
     assert_eq!(ErrorCode::from_message(&error), None, "{error}");

@@ -2634,8 +2634,8 @@ impl Session {
         self.conditions(&spec, params).0
     }
 
-    /// Preserve named-layer failures and classify known selection conditions only when their
-    /// resolved target is absent. In particular, the raster prompt also refuses vector layers.
+    /// Preserve named-layer failures and classify shared selection conditions against their
+    /// resolved target. Raster loading and geometry prerequisites remain separate causes.
     pub(crate) fn condition_error(&self, spec: &CommandSpec, params: &Value, why: &str) -> String {
         let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
         let table = cmd::table_given_as_layer(self, layer_params).is_some();
@@ -2660,6 +2660,14 @@ impl Session {
         let detail = format!("{}: {why}", spec.label);
         if !table && target.is_none() && matches!(why, cmd::NO_ACTIVE_LAYER | cmd::NO_ACTIVE_RASTER | cmd::NO_ACTIVE_POLYGONS) {
             rustgis_data::error::ErrorCode::NoActiveLayer.message(detail)
+        } else if !table
+            && target.is_some_and(|layer| match why {
+                cmd::NO_ACTIVE_RASTER => !layer.is_raster(),
+                cmd::FEATURE_LAYER_REQUIRED => layer.is_raster(),
+                _ => false,
+            })
+        {
+            rustgis_data::error::ErrorCode::WrongLayerType.message(detail)
         } else {
             detail
         }

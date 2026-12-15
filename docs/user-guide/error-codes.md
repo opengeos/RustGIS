@@ -25,6 +25,12 @@ The command needs a layer, but no existing layer is selected.
 
 **What to do:** Select a layer in the Layers pane, or give the command a layer name or id.
 
+### `error.wrong-layer-type` { #error.wrong-layer-type }
+
+The target layer is not the feature or raster layer required by the command.
+
+**What to do:** Choose a layer of the type required by the command: a feature layer or a raster layer.
+
 ### `error.file-not-found` { #error.file-not-found }
 
 A requested file, folder or program could not be found.
