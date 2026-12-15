@@ -23,7 +23,7 @@ The requested layer is not in the current map.
 
 The target layer is not the feature or raster layer required by the command.
 
-**What to do:** Choose the layer type named in the diagnostic, then retry the command.
+**What to do:** Choose a layer of the type named in the message. If the command specifies a layer, change or remove that layer name or ID before trying again.
 
 ### `error.no-active-layer` { #error.no-active-layer }
 

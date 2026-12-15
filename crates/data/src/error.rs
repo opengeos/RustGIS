@@ -42,7 +42,7 @@ error_codes! {
     WrongLayerType => (
         "error.wrong-layer-type",
         "The target layer is not the feature or raster layer required by the command.",
-        "Choose the layer type named in the diagnostic, then retry the command.",
+        "Choose a layer of the type named in the message. If the command specifies a layer, change or remove that layer name or ID before trying again.",
     ),
     NoActiveLayer => (
         "error.no-active-layer",
