@@ -253,6 +253,13 @@ mod desktop {
         entry
     }
 
+    /// Whether `v` is a list of this kind: a FeatureCollection whose every feature carries `assets`, as each
+    /// entry written here does. A user's own vector file of that name has features without them.
+    fn is_a_list(v: &Value) -> bool {
+        v.get("type").and_then(Value::as_str) == Some("FeatureCollection")
+            && v.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().all(|i| i.get("assets").is_some_and(Value::is_object)))
+    }
+
     /// Saves the list of `entries` as `name` in `folder`, and says whether it replaced one. A file of that
     /// name that is not a list (a STAC item, a notes file) is never replaced, nor is one named as a tile.
     fn write_list(folder: &Path, name: &str, files: &[String], entries: Vec<Value>) -> Result<(String, bool), String> {
@@ -263,9 +270,7 @@ mod desktop {
         let replaced = match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => {
                 let earlier = (m.len() <= 64 << 20).then(|| std::fs::read(&path).ok()).flatten();
-                let ours = earlier
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some_and(|v| v.get("type").and_then(Value::as_str) == Some("FeatureCollection"));
+                let ours = earlier.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| is_a_list(&v));
                 if !ours {
                     return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
                 }

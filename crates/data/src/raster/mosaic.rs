@@ -19,13 +19,15 @@ use crate::{DataError, Result};
 
 /// The most bytes a list may take, and the most tiles it may name.
 const MAX_LIST_BYTES: u64 = 64 << 20;
-const MAX_TILES: usize = 10_000;
 /// Tiles named in the notice of those left out; the rest are counted.
 const NAMED: usize = 3;
 /// Values (cells times bands) the whole is held at, at most: what a screen shows of it.
 const TARGET_SAMPLES: usize = 16 << 20;
 /// The least values a tile is read at, so a mosaic of very many tiles still shows each.
 const TILE_FLOOR: usize = 1 << 12;
+/// The most tiles a list may name: as many as the floor lets the whole budget hold, so the tiles
+/// read together never take more than `TARGET_SAMPLES` values.
+const MAX_TILES: usize = TARGET_SAMPLES / TILE_FLOOR;
 /// About how many cells are placed between two looks at Cancel.
 const PIECE: usize = 1 << 20;
 
@@ -198,7 +200,9 @@ pub(crate) fn read_within(path: &Path, asset: Option<&str>, budget: usize) -> Re
 /// The tiles read, laid on one grid: the coarsest cell size any was read at, from the top-left
 /// corner of the tiles' union; the first tile with a value in a cell gives it.
 fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Result<Raster> {
-    let first = &reads[0].raster;
+    let Some(first) = reads.first().map(|r| &r.raster) else {
+        return Err(bad(name, "none of its tiles can be read"));
+    };
     let bands = first.band_count();
     let grids: Vec<GeoTransform> = reads.iter().map(|r| r.raster.transform).collect();
     if grids.iter().any(|g| !g.is_valid() || g.pixel_width < 0.0 || g.pixel_height > 0.0) {

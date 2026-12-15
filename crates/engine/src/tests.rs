@@ -17320,6 +17320,11 @@ fn stac_download_writes_a_list_of_what_it_saved() {
         std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).all(|f| !f.file_name().to_string_lossy().starts_with("c_")),
         "a failed list takes its files away"
     );
+    // A user's own vector file of that name is a FeatureCollection too, but its features carry no assets.
+    let own = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":null,"properties":{"name":"mine"}}]}"#;
+    std::fs::write(dir.join("mine.json"), own).unwrap();
+    let why = run(&mut s, &[json!({"url": format!("{base}/c.json")})], "mine.json").unwrap_err();
+    assert!(why.contains("isn't a list") && std::fs::read_to_string(dir.join("mine.json")).unwrap() == own, "{why}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
