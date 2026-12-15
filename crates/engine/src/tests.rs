@@ -12402,9 +12402,6 @@ fn a_warp_made_ahead_says_a_typed_systems_note_once() {
     assert_eq!(said(&s, mark), here);
 }
 
-/// #4714: a warp made ahead on a thread (the desktop app, with Cancel) lands the layer the command
-/// makes here, bit for bit and with what it says besides; a Cancel stops it before a layer is added;
-/// a request that writes a file is made where the command runs.
 /// #4714: Check Fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
 /// lands is what the command answers here, a Cancel stops it, and a wrong request is refused as it starts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -12435,6 +12432,9 @@ fn a_fit_made_ahead_lands_what_the_command_answers_here() {
     assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap_err(), here);
 }
 
+/// #4714: a warp made ahead on a thread (the desktop app, with Cancel) lands the layer the command
+/// makes here, bit for bit and with what it says besides; a Cancel stops it before a layer is added;
+/// a request that writes a file is made where the command runs.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_warp_made_ahead_lands_what_the_command_makes_here() {

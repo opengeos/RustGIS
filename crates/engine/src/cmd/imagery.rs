@@ -536,7 +536,8 @@ fn warp_plan(
 
 /// The warp of a `raster.georeference` that asks for one and writes no file, made ahead on a thread
 /// of its own (the desktop app, with Cancel) for the command to take: `None` for the rest, which
-/// the command does where it runs (a file is written there; the browser has no thread). A request
+/// the command does where it runs: the browser has no thread, and a request with `path` writes its
+/// file through `write_and_report`, which isn't ready to run off the window (#4735). A request
 /// whose parameters are wrong is refused as it starts, as the command would refuse it; a fit that
 /// fails is the warp's error, as it lands.
 pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
