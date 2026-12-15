@@ -1,7 +1,7 @@
-//! What exporting frames does with the frames it draws (#4600): a width, height or fps outside its
-//! range is refused, every export that fits the view into frames too
-//! small for the map's farthest zoom says it shows only the middle of the view, and an animation
-//! frame whose centre the projection can't place is refused.
+//! What exporting frames does with the frames it draws (#4600): a width, height, fps or speed
+//! outside its range is refused, every export that fits the view into frames too small for the
+//! map's farthest zoom says it shows only the middle of the view, once its file is written, and an
+//! animation frame whose centre the projection can't place is refused.
 
 use super::*;
 use crate::map::view::Keyframe;
@@ -73,10 +73,111 @@ fn an_animation_refuses_a_size_or_fps_outside_its_range() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Export Map (a PNG or a GeoTIFF), Export Orbit and the time animation, like the animation, fit the view into a
-/// frame by zooming out; past the map's farthest zoom the frame holds only the middle of the
-/// view, and each says so under `dropped.view-extent`, with how much of the view it holds. A
-/// frame the view's own size says nothing.
+/// The time animation refuses a width, height or speed outside its range as the animation does,
+/// before anything is drawn; values inside the ranges, the ends included, are drawn at that size.
+#[test]
+fn a_time_animation_refuses_a_size_or_speed_outside_its_range() {
+    let mut s = world();
+    s.view_size = (1200.0, 720.0);
+    s.run("time.set", &json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+    let dir = folder("time-range");
+    let zip = dir.join("t.zip");
+    for (mut p, refused) in [
+        (json!({"width": 2048}), "width 2048: Export Time Animation takes 64 to 1920 pixels"),
+        (json!({"width": 640, "height": 10}), "height 10: Export Time Animation takes 64 to 1080 pixels"),
+        (json!({"height": "tall"}), "height \"tall\": Export Time Animation takes 64 to 1080 pixels"),
+        (json!({"speed": 5}), "speed 5: Export Time Animation takes 16 to 60000 milliseconds a frame"),
+        (json!({"speed": false}), "speed false: Export Time Animation takes 16 to 60000 milliseconds a frame"),
+    ] {
+        p["path"] = json!(zip);
+        assert_eq!(s.run("time.export", &p).unwrap_err(), refused, "{p}");
+        assert!(!zip.exists(), "{p}: nothing is written");
+    }
+    for (mut p, size) in [
+        (json!({"width": 1920, "height": 64, "speed": 16}), (1920, 64)),
+        (json!({"width": "64", "height": 1080, "speed": 60_000}), (64, 1080)),
+        (json!({"width": null, "speed": null}), (640, 400)),
+    ] {
+        p["path"] = json!(zip);
+        s.run("time.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(first_frame(&zip).0, size, "{p}");
+        std::fs::remove_file(&zip).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A turned view's GeoTIFF is drawn north up over the box around its frame, so what it leaves out
+/// is measured on that box: nothing when the box holds the whole view though the turned frame
+/// would not, and else the share of the box around the view. The PNG, drawn turned, is the frame.
+#[test]
+fn a_turned_views_geotiff_says_what_its_north_up_box_leaves_out() {
+    let mut s = world();
+    s.view_size = (720.0, 360.0);
+    s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 100_000_000})).unwrap();
+    s.map_mut().camera.res = 96_000.0;
+    let dir = folder("turned");
+    let mut run = |bearing: f64, file: &str, (width, height): (u32, u32)| {
+        s.map_mut().camera.set_bearing(bearing);
+        let path = dir.join(file);
+        let mark = s.notice_mark();
+        s.run("share.exportMap", &json!({"path": path, "width": width, "height": height})).unwrap();
+        let said = said(&s, mark, LossCode::DroppedViewExtent);
+        said.into_iter().map(|t| t.replace(&path.display().to_string(), file)).collect::<Vec<_>>()
+    };
+    // 720 × 180 at the farthest zoom holds 83% of the view's height, but at 45° the box around it
+    // holds the box around the view.
+    assert!(run(45.0, "map.tif", (720, 180)).is_empty());
+    let cut =
+        "map can't zoom out far enough to fit the view into 720 × 180 points, so it shows only the middle of the view, 83% of its height";
+    assert_eq!(run(45.0, "map.png", (720, 180)), [format!("map.png: the {cut}")]);
+    assert_eq!(run(0.0, "map.tif", (720, 180)), [format!("map.tif: the {cut}")]);
+    // A frame too small even so: the box around 360 × 180 is half the size of the one around the
+    // view, at 160,000 for 96,000 map units a point.
+    assert_eq!(
+        run(45.0, "map.tif", (360, 180)),
+        [
+            "map.tif: the map can't zoom out far enough to fit the view into 360 × 180 points, so its north-up picture shows only the middle of the view, 83% of its width and 83% of its height"
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What the frames leave out of the view is said of a file written: an export whose file can't be
+/// written says only that.
+#[test]
+fn a_frame_export_that_cant_write_its_file_doesnt_say_what_it_left_out() {
+    let mut s = world();
+    s.view_size = (1200.0, 720.0);
+    s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 500_000_000})).unwrap();
+    s.run("time.set", &json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("animation.add", &json!({"seconds": 0.2})).unwrap();
+    let dir = folder("unwritten");
+    for (command, file) in [
+        ("time.export", "a.zip"),
+        ("animation.export", "a.zip"),
+        ("map.exportOrbit", "a.zip"),
+        ("share.exportMap", "a.png"),
+        ("share.exportMap", "a.tif"),
+    ] {
+        let mut p = json!({"path": dir.join("missing").join(file), "width": 640, "height": 400});
+        if command == "map.exportOrbit" {
+            p["frames"] = json!(2);
+        }
+        let mark = s.notice_mark();
+        s.run(command, &p).unwrap_err();
+        assert_eq!(said(&s, mark, LossCode::DroppedViewExtent), [""; 0], "{command} {file}");
+        p["path"] = json!(dir.join(file));
+        s.run(command, &p).unwrap();
+        assert_eq!(said(&s, mark, LossCode::DroppedViewExtent).len(), 1, "{command} {file}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Export Map (a PNG or a GeoTIFF), Export Orbit and the time animation, like the animation, fit
+/// the view into a frame by zooming out; past the map's farthest zoom the frame holds only the
+/// middle of the view, and each says so under `dropped.view-extent`, with how much of the view it
+/// holds. A frame the view's own size says nothing.
 #[test]
 fn every_frame_export_says_when_it_shows_only_the_middle_of_the_view() {
     let mut s = world();
@@ -141,6 +242,11 @@ fn an_animation_frame_the_projection_cant_place_is_refused() {
     let e = s.run("animation.export", &json!({"path": zip, "fps": 4, "width": 160, "height": 100})).unwrap_err();
     assert!(e.contains("between keyframes 2 and 3 of 3 (animation.remove's indexes 1 and 2)"), "{e}");
     assert!(!zip.exists(), "nothing is written");
+    // One set where the projection can't place it is named itself.
+    s.map_mut().animation.rotate_right(1);
+    let e = s.run("animation.export", &json!({"path": zip, "fps": 4, "width": 160, "height": 100})).unwrap_err();
+    assert!(e.contains("at keyframe 1 of 3 (animation.remove's index 0)"), "{e}");
+    s.map_mut().animation.rotate_left(1);
     // Keyframes it places throughout are drawn as before.
     s.map_mut().animation.truncate(2);
     s.run("animation.export", &json!({"path": zip, "fps": 4, "width": 160, "height": 100})).unwrap();

@@ -489,6 +489,20 @@ pub(super) fn view_held(camera: rustgis_map::camera::Camera, (vw, vh): (f64, f64
     (held(w, vw), held(h, vh))
 }
 
+/// [`view_held`] for a GeoTIFF of a turned view, drawn north up over the box around its frame
+/// ([`geotiff_work`]): how much of the box around the view that box holds. It holds the whole view
+/// where it holds its box, which a turned frame cut on one side may (#4600).
+fn box_held(camera: rustgis_map::camera::Camera, view_size: (f64, f64), width: Option<f64>, height: Option<f64>) -> (f64, f64) {
+    if view_held(camera, view_size, width, height) == (1.0, 1.0) {
+        return (1.0, 1.0);
+    }
+    let frame = export_view(camera, view_size, width, height, None);
+    let (fw, fh) = camera.rotated_size(frame.width, frame.height);
+    let (vw, vh) = camera.rotated_size(view_size.0, view_size.1);
+    let held = |frame_side: f64, view_side: f64| (frame_side * frame.camera.res / (view_side * camera.res)).min(1.0);
+    (held(fw, vw), held(fh, vh))
+}
+
 /// The `dropped.view-extent` loss of a frame export that holds only `held` of the view
 /// ([`view_held`]), `None` when it holds all of it: `what` names the export, `into` its frames
 /// ("640 × 400 frames"), `shows` how they show the view ("it shows"), and `least` says the share is
@@ -606,7 +620,12 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         let (vw, vh) = s.view_size;
         let fin = |v: Option<f64>, or: f64| v.filter(|v| v.is_finite()).unwrap_or(or).clamp(LEAST_POINTS, MOST_POINTS);
         let into = format!("{:.0} × {:.0} points", fin(width, vw), fin(height, vh));
-        middle_only(&path, &into, "it shows", view_held(s.map().camera, s.view_size, width, height), false)
+        let camera = s.map().camera;
+        if tif && is_turned(camera.bearing) {
+            middle_only(&path, &into, "its north-up picture shows", box_held(camera, s.view_size, width, height), false)
+        } else {
+            middle_only(&path, &into, "it shows", view_held(camera, s.view_size, width, height), false)
+        }
     };
     if tif {
         return geotiff_work(s, path, export_view(s.map().camera, s.view_size, width, height, dpi), cog, (sized, middle));
@@ -645,9 +664,9 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
 /// scale bar and credits, which sit on the screen), RGB (a drawn view is opaque), placed on the
 /// ground in the map's projection, the credits in its Copyright tag. What may have left gaps in
 /// it (tiles still on their way, tile layers that failed) is said: on the ground a gap looks like
-/// data; so is a size that holds only the middle of the view (`middle`, #4600). A turned view is drawn north up over the box around it, and says so; a tilted view, the
-/// globe and a map of another body are refused, as no grid of square pixels in one coordinate
-/// system holds them.
+/// data; so is a size that holds only the middle of the view (`middle`, #4600). A turned view is
+/// drawn north up over the box around it, and says so; a tilted view, the globe and a map of
+/// another body are refused, as no grid of square pixels in one coordinate system holds them.
 fn geotiff_work(
     s: &Session,
     path: String,

@@ -184,8 +184,12 @@ pub fn commands() -> Vec<C> {
             if !path.to_ascii_lowercase().ends_with(".zip") {
                 return Err("path must end in .zip (PNG frames); video and GIF aren't written by animation.export".into());
             }
-            let bytes = animation_zip(s, p)?;
+            let (bytes, middle) = animation_zip(s, p)?;
             rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+            // Said of a file written.
+            if let Some(note) = middle {
+                s.say(note);
+            }
             s.retain_written_notices(written);
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }).inputs(map_render_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -656,30 +660,15 @@ fn selected_lines(s: &Session, p: &Value, all: bool) -> Result<(Vec<Vec<Coord>>,
 }
 
 /// Every keyframe-to-keyframe move rendered as PNG frames in a zip.
-fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
+fn animation_zip(s: &mut Session, p: &Value) -> Result<(Vec<u8>, Option<rustgis_data::loss::Note>), String> {
     let keys = s.map().animation.clone();
     if keys.len() < 2 {
         return Err("add at least two keyframes".into());
     }
-    // A value outside its range, or one that isn't a number, is refused, naming the range, as the
-    // raster style commands refuse theirs (#4284): set to the nearer end, the frames would not be
-    // what was asked for (#4600).
-    let in_range = |key: &str, default: f64, (least, most): (f64, f64), unit: &str| -> Result<f64, String> {
-        let given = match p.get(key) {
-            None | Some(Value::Null) => return Ok(default),
-            Some(v) => v,
-        };
-        match f(p, key) {
-            Some(v) if (least..=most).contains(&v) => Ok(v),
-            v => Err(format!(
-                "{key} {}: Export Animation takes {least} to {most} {unit}",
-                v.map_or_else(|| given.to_string(), |v| v.to_string())
-            )),
-        }
-    };
-    let fps = in_range("fps", 10.0, (1.0, 30.0), "frames a second")?;
-    let w = in_range("width", 640.0, (64.0, 1920.0), "pixels")?;
-    let h = in_range("height", 400.0, (64.0, 1080.0), "pixels")?;
+    let number = |key, default, range, unit| super::time::in_range(p, "Export Animation", key, default, range, unit);
+    let fps = number("fps", 10.0, (1.0, 30.0), "frames a second")?;
+    let w = number("width", 640.0, (64.0, 1920.0), "pixels")?;
+    let h = number("height", 400.0, (64.0, 1080.0), "pixels")?;
     // The frames as they will be made (each move rounded, plus the last), within a count and a
     // pixel budget (every PNG is held until the zip is written).
     let count: usize = keys.windows(2).map(|w| w.get(1).map_or(1, |k| (k.seconds * fps).round().max(1.0) as usize)).sum::<usize>() + 1;
@@ -771,10 +760,8 @@ fn animation_zip(s: &mut Session, p: &Value) -> Result<Vec<u8>, String> {
     s.map_mut().camera = saved;
     result?;
     let into = format!("{w:.0} × {h:.0} frames at every keyframe");
-    if let Some(note) = super::share::middle_only("The animation", &into, "some frames show", (least_wide, least_high), true) {
-        s.say(note);
-    }
-    rustgis_data::zip::write(&frames)
+    let middle = super::share::middle_only("The animation", &into, "some frames show", (least_wide, least_high), true);
+    Ok((rustgis_data::zip::write(&frames)?, middle))
 }
 
 /// The project's size and the session's state (Diagnostic Monitor). Read-only, so the monitor can

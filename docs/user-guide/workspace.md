@@ -930,8 +930,10 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
       back), `time.fields` (a layer's date fields) and `time.unbind`:
       `rustgis-cli run --cmd 'layer.addData={"path":"quakes.csv"}' --cmd 'time.bind={"layer":"quakes","unit":"year","show":"cumulative"}' --cmd 'time.goTo={"date":"2018"}'`.
     - **Export** on desktop writes the steps as an animated GIF (`time.export` also writes a zip of PNG
-      frames). The slider, its window and the bindings are saved with the project; the off button
-      turns it off and every feature shows again.
+      frames). Its `width` (64 to 1920, 640 by default), `height` (64 to 1080, 400 by default) and
+      `speed` (16 to 60000 milliseconds a frame, the slider's by default) are refused outside their
+      ranges, or when they aren't numbers. The slider, its window and the bindings are saved with
+      the project; the off button turns it off and every feature shows again.
 - **Time Series**: a Zarr variable's values through time at points clicked on the map, as lines on
   one chart; see [Zarr stores](data.md#zarr-stores).
 - **Profile**: elevation profiles along clicked points or selected lines, auto-completed to the
