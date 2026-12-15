@@ -1984,32 +1984,13 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
         let spec = *s.registry.get(&id).ok_or_else(|| {
             ErrorCode::UnknownCommand.message(format!("line {n}: unknown command '{}'", crate::project_log::log_identifier(&id)))
         })?;
-        let (mutates, label) = (spec.mutates, spec.label);
         // On a copy of the session ([`ahead_on_copy`]): from a line that may reach outside it,
         // the run here runs the rest.
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) && !runs_on_a_copy(s, &id, &params) {
             return Err(super::gp::NOT_AHEAD.into());
         }
-        // As when typed directly, a line naming a layer is checked against that layer.
-        if params.get("layer").is_some()
-            && let Ok(lid) = s.layer_id(&params)
-        {
-            s.active_layer = Some(lid);
-        }
-        // And a line naming a standalone table, against that table.
-        let (blocked, table) = s.check_conditions(&spec, &params);
-        if let Some(why) = blocked.unwrap_or_else(|panic| std::panic::resume_unwind(panic)) {
-            return Err(ErrorCode::with_context(
-                &s.condition_error(&spec, &params, why),
-                format!("line {n}: {}", crate::project_log::log_identifier(&id)),
-            ));
-        }
-        // As Session::run does: an edit to a layer read in place would be lost at its next read
-        // (an edit of a table edits no layer).
-        if let Some(e) = s.streamed_edit(&id, mutates, label, if table.is_some() { None } else { s.active_layer }) {
-            return Err(ErrorCode::with_context(&e, format!("line {n}")));
-        }
+        s.composite_conditions(&spec, &params).map_err(|error| ErrorCode::with_context(&error, format!("line {n}")))?;
         let op = s
             .authorize(&id, &params)
             .map_err(|e| ErrorCode::with_context(&e, format!("line {n} ({})", crate::project_log::log_identifier(&id))))?;
