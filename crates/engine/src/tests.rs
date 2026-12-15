@@ -47160,9 +47160,9 @@ fn database_login_codes_reach_saved_connection_commands() {
     let server = HeldPostgres::starting(0, true);
     let address = server.dsn();
     // The mock's first connection drops without replying: transport isn't a login refusal.
-    let transport = postgis::connect(&address, true).err().unwrap();
+    let transport = postgis::connect(&address, false).err().unwrap();
     assert_eq!(transport.code(), None);
-    let missing = postgis::connect(&address, true).err().unwrap();
+    let missing = postgis::connect(&address, false).err().unwrap();
     assert!(missing.to_string().contains("password missing"), "{missing}");
     assert_eq!(missing.code(), Some(ErrorCode::SourceAccessDenied));
     assert!(!missing.to_string().starts_with("[error."));
@@ -47170,6 +47170,11 @@ fn database_login_codes_reach_saved_connection_commands() {
     assert_eq!(plain.code(), None);
     assert_eq!(ErrorCode::from_message(&plain.with_context("source")), None);
 
+    // Command paths use only the fixture credential, including Browse's fallback.
+    let rustgis_data::source::duckdb::Database::Postgres(key) = rustgis_data::source::duckdb::Database::parse(&address) else {
+        panic!("the fixture must name PostgreSQL");
+    };
+    rustgis_data::source::duckdb::remember_password(&key, "mock-password");
     let mut session = Session::new(Project::default());
     session.run("connection.new", &json!({"kind":"postgres", "name":"Access test", "address":address})).unwrap();
     let error = session.run("connection.test", &json!({"id":"Access test", "password":"mock-password"})).unwrap_err();
