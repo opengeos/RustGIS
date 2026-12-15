@@ -1543,7 +1543,8 @@ fn a_scripts_error_says_where_it_stopped() {
     use crate::cmd::workflows::script_error_at;
     let stop = |s: &mut Session, script: &str, starts: &str| {
         let e = s.run("script.run", &json!({"script": script})).unwrap_err();
-        assert!(e.starts_with(starts), "{e}");
+        let detail = if rustgis_data::error::ErrorCode::from_message(&e).is_some() { e.split_once("] ").unwrap().1 } else { &e };
+        assert!(detail.starts_with(starts), "{e}");
         script_error_at(script, &e)
     };
     let mut s = numbered_points(&[1]);
@@ -46926,6 +46927,19 @@ fn band_math_functions_conditions_and_other_rasters() {
             .unwrap_err()
             .contains("2 arguments")
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn missing_shapefile_with_crs_override_retains_io_code() {
+    use rustgis_data::error::ErrorCode;
+    let path = temp_path(&format!("rustgis-crs-override-{}-missing.shp", std::process::id()));
+    assert!(!std::path::Path::new(&path).exists());
+    let mut session = Session::new(Project::default());
+    let error = session.run("layer.addData", &json!({"path": path, "stream": false, "crs": "EPSG:4326"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{error}");
+    assert!(error.contains(&path), "{error}");
+    assert!(session.map().layers.is_empty());
 }
 
 #[test]

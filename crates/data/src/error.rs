@@ -49,6 +49,16 @@ error_codes! {
         "The target layer is not the feature or raster layer required by the command.",
         "Choose a layer of the type required by the command: a feature layer or a raster layer.",
     ),
+    FieldNotFound => (
+        "error.field-not-found",
+        "The requested field is not in the resolved layer or standalone table.",
+        "Check the field name in the target data. Choose an existing field or add it before retrying.",
+    ),
+    TableNotFound => (
+        "error.table-not-found",
+        "The requested standalone table is not in the current project.",
+        "Check the table name or id in the current project. Reopen the source or choose an existing table.",
+    ),
     FileNotFound => (
         "error.file-not-found",
         "A requested file, folder or program could not be found.",
@@ -91,6 +101,12 @@ error_codes! {
     ),
 }
 
+// Typed errors without a classified cause can contain arbitrary file or layer names.
+pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Display) -> String {
+    let context = context.to_string();
+    if context.starts_with('[') { format!("\"{context}\": {message}") } else { format!("{context}: {message}") }
+}
+
 impl ErrorCode {
     /// A typed terminal I/O failure; guard refusals and carried cancellation retain their own
     /// meaning instead of becoming generic filesystem errors.
@@ -125,10 +141,7 @@ impl ErrorCode {
     pub fn with_context(message: &str, context: impl std::fmt::Display) -> String {
         match Self::split_message(message) {
             Some((code, detail)) => code.message(format!("{context}: {detail}")),
-            None => {
-                let context = context.to_string();
-                if context.starts_with('[') { format!("\"{context}\": {message}") } else { format!("{context}: {message}") }
-            }
+            None => uncoded_with_context(message, context),
         }
     }
 
