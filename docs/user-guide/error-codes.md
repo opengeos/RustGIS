@@ -67,6 +67,12 @@ A required command parameter was not supplied.
 
 **What to do:** Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.
 
+### `error.invalid-crs` { #error.invalid-crs }
+
+The supplied coordinate system identifier is malformed or ambiguous.
+
+**What to do:** Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.
+
 ### `error.invalid-parameter` { #error.invalid-parameter }
 
 A supplied command parameter has an unsupported type, value or size.
@@ -85,8 +91,8 @@ The requested standalone table is not in the current project.
 
 **What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
 
-### `error.invalid-crs` { #error.invalid-crs }
+### `error.missing-program` { #error.missing-program }
 
-The supplied coordinate system identifier is malformed or ambiguous.
+A required external program or its launch dependency could not be found when starting it.
 
-**What to do:** Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.
+**What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.
