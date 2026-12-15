@@ -307,12 +307,21 @@ fn a_speck_with_a_hole_is_grown_as_one() {
     assert!(red_at(&pm, (54.0, 50.0)) && red_at(&pm, (15.0, 15.0)), "and the rest the page");
 }
 
-/// A drawing no longer wanted gives the polygons back as they were, without the second pass.
+/// A drawing no longer wanted, or an export cancelled, gives the polygons back as they were, without
+/// the second pass.
 #[test]
 fn a_buffer_stops_when_its_drawing_does() {
+    use std::sync::{Arc, atomic::AtomicBool};
     let one = boxes(&[(20.0, 20.0, 40.0, 40.0)]);
-    let _stop = crate::cancel::install(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
-    assert_eq!(super::super::frame::buffered(&one, 5.0, HUNDRED), Ok(one));
+    let unchanged = || super::super::frame::buffered(&one, 5.0, HUNDRED).as_ref() == Ok(&one);
+    assert!(!unchanged(), "a drawing still wanted grows it");
+    let asked = || Arc::new(AtomicBool::new(true));
+    {
+        let _stop = crate::cancel::install(asked());
+        assert!(unchanged(), "a drawing no longer wanted");
+    }
+    let _cancel = rustgis_data::progress::also_stop_when(asked());
+    assert!(unchanged(), "an export cancelled");
 }
 
 /// On a frame wider than it is high, the buffer is as wide across as down.

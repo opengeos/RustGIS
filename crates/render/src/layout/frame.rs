@@ -202,8 +202,9 @@ const BUFFER_MEETING: usize = 40_000_000;
 /// pass, kept small by [`no_specks`] and a light thinning, by how many of their sides are near one
 /// another ([`BUFFER_MEETING`]); for the second, by the corners left ([`BUFFER_MOST`]). Runs with
 /// the page's draw: off the interface's thread on the desktop and mobile where it has one of its
-/// own, on it in the browser and to print. A draw no longer wanted is looked for between the two
-/// passes, not inside one, and gives `rings` back as they are.
+/// own, on it in the browser and to print. A draw no longer wanted, or an export cancelled, is
+/// looked for between the two passes, not inside one, and gives `rings` back as they are: the first
+/// is thrown away, and the second refuses its page.
 pub(super) fn buffered(rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64)) -> Result<Vec<Vec<(f64, f64)>>, usize> {
     let (w, h) = (w.max(1e-9), h.max(1e-9));
     let room = buffer.abs() + 1.0;
@@ -228,7 +229,7 @@ pub(super) fn buffered(rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64
         if corners as f64 * reach > BUFFER_MOST {
             return Err(corners);
         }
-        if crate::cancel::requested() {
+        if crate::cancel::requested() || rustgis_data::progress::check().is_err() {
             return Ok(rings.to_vec());
         }
         grown = rustgis_data::overlay::offset_rings(&grown, rest, BUFFER_ARC_MM);
