@@ -7430,6 +7430,9 @@ impl RustGisApp {
                 let layer_kind = matches!(kind, "webLayer" | "webStyle" | "locator");
                 let layer =
                     self.session.active_layer.and_then(|id| self.session.map().layer(id)).map(|l| (l.id, l.instance_id(), l.name.clone()));
+                if layer_kind && layer.is_none() {
+                    return Err(tl!("select a layer in the Layers pane first").to_string());
+                }
                 let name = if layer_kind { layer.as_ref().map(|(_, _, name)| name.clone()) } else { Some(self.session.map().name.clone()) }
                     .unwrap_or_else(|| "shared".into());
                 let suggested = format!("{name}.{ext}");
@@ -7441,17 +7444,16 @@ impl RustGisApp {
                             return Ok(Value::Null);
                         }
                         let mut params = json!({"path": path});
-                        if let Some((id, instance, _)) = &layer {
-                            if !app.session.map().layer(*id).is_some_and(|l| l.instance_id() == *instance) {
+                        // Only a layer's kinds depend on the active layer; a map-level share doesn't.
+                        if layer_kind {
+                            let alive = layer
+                                .as_ref()
+                                .filter(|(id, instance, _)| app.session.map().layer(*id).is_some_and(|l| l.instance_id() == *instance));
+                            let Some((id, _, _)) = alive else {
                                 stale_pick(app, tl!("the layer"));
                                 return Ok(Value::Null);
-                            }
-                            if layer_kind {
-                                params["layer"] = json!(id);
-                            }
-                        } else if layer_kind {
-                            stale_pick(app, tl!("the layer"));
-                            return Ok(Value::Null);
+                            };
+                            params["layer"] = json!(id);
                         }
                         return app.run(cmd, params);
                     }
