@@ -1692,8 +1692,11 @@ fn an_annotations_arrow_line_is_drawn_as_its_body() {
     assert!(report.notes.iter().any(|n| n.text.starts_with("an annotation's symbol of dashes, offsets, patterns")), "{:?}", report.notes);
     // Said as an arrow alone (not also as a plain symbol): its heads left out, with its code.
     assert!(
-        report.notes.iter().any(|n| n.text.contains("arrow line, drawn as a line as wide as its body")
-            && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("symbol with an arrow line, drawn as one plain line in its top layer's colour and width")
+                && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)),
         "{:?}",
         report.notes
     );
@@ -1705,12 +1708,17 @@ fn an_annotations_arrow_line_is_drawn_as_its_body() {
     let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
     assert!(crate::graphics::cut(&line.graphic), "{line:?}");
     assert!(report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("line larger")), "{:?}", report.notes);
-    // An arrow with an offset, which the graphic's line hasn't, is said as a plain symbol too.
+    // An arrow with an offset, which the graphic's line hasn't, is said by the same one note.
     let offset = text
         .replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="2"/><Option name="offset" value="1"/>"#);
     let mut report = Report::default();
     read_project(&offset, "/p/qgs", &mut report).unwrap();
-    assert!(report.notes.iter().any(|n| n.text.starts_with("2 annotations' symbols of dashes, offsets")), "{:?}", report.notes);
+    assert!(report.notes.iter().any(|n| n.text.starts_with("an annotation's symbol of dashes, offsets")), "{:?}", report.notes);
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("without heads, outline, offset, dashes, markers or the layers under it")),
+        "{:?}",
+        report.notes
+    );
 }
 
 /// A point text without an alignment (a file from before QGIS wrote one) is left aligned, as
@@ -3230,6 +3238,20 @@ fn data_defined_symbol_settings_carry_over_as_expressions() {
     let s = read_style(&doubled, "roads", &mut report).unwrap();
     assert!(s.symbol_by.is_none_or(|b| b.stroke.is_none() && b.stroke_width.is_none()));
     assert!(report.notes.iter().any(|n| n.text.contains("line of several strokes")), "{:?}", report.notes);
+    // So is a lone arrow line's (its colour and outline are its fill symbol's), with its own code.
+    let arrow = line.replace(r#"<layer class="SimpleLine" enabled="1">"#, r#"<layer class="ArrowLine" enabled="1">"#).replace(
+        "</layer>\n        </symbol>",
+        &format!("{}</layer>\n        </symbol>", arrow_fill("1", "255,0,0,255", "0,0,0,255", "0.3", "solid")),
+    );
+    let mut report = Report::default();
+    let s = read_style(&arrow, "roads", &mut report).unwrap();
+    assert!(s.line_strokes.is_some_and(|l| l.len() == 1 && l[0].arrow.is_some()));
+    assert!(
+        report.notes.iter().any(|n| n.text == "data-defined colours and widths of arrow lines"
+            && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)),
+        "{:?}",
+        report.notes
+    );
     // Classes: one sized by expression, one not; left out (applied to every feature, they would
     // change the other's), said. A see-through symbol's expression colour is drawn opaque, said.
     let marker = |name: &str, props: &str| {

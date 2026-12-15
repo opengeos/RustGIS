@@ -112,7 +112,7 @@ struct Reading {
     plain_symbols: usize,
     /// Markers of other shapes than a circle.
     round_markers: usize,
-    /// Arrow lines, drawn as lines as wide as their bodies.
+    /// Symbols with an arrow line, drawn as their top layers' lines.
     arrows: usize,
     /// Text settings RustGIS's text graphics have no place for, by name.
     unread_text: Vec<&'static str>,
@@ -129,8 +129,8 @@ impl Reading {
                 LossCode::ApproximatedArrowLine,
                 n(
                     self.arrows,
-                    "an annotation's arrow line, drawn as a line as wide as its body, without heads or outline",
-                    "annotations' arrow lines, drawn as lines as wide as their bodies, without heads or outline",
+                    "an annotation's symbol with an arrow line, drawn as one plain line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, dashes, markers or the layers under it",
+                    "annotations' symbols with an arrow line, drawn as one plain line in their top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, dashes, markers or the layers under it",
                 ),
             );
         }
@@ -338,11 +338,10 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
             let mut g = Graphic::new(shape, geometry);
             if let Some(c) = symbol_of(want, report) {
                 let s = c.symbol;
-                // (A lone arrow line is said as an arrow, below; one with an offset, which the
-                // graphic's line hasn't, or among other layers, as both.)
-                let arrow = matches!(c.strokes.as_slice(), [s] if s.arrow.is_some() && s.offset == 0.0);
-                read.plain_symbols += usize::from((c.stacked() && !arrow) || c.fills.len() > 1);
-                read.arrows += usize::from(c.strokes.iter().any(|s| s.arrow.is_some()));
+                // A symbol with an arrow line is said once, as one (its note covers the rest).
+                let arrow = c.strokes.iter().any(|s| s.arrow.is_some());
+                read.plain_symbols += usize::from(!arrow && (c.stacked() || c.fills.len() > 1));
+                read.arrows += usize::from(arrow);
                 read.round_markers += usize::from(kind == "marker" && s.marker != crate::Marker::Circle);
                 match kind {
                     "linestring" => {

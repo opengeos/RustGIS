@@ -293,7 +293,12 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
     }
     // A line of stacked strokes draws each with its own colour and width.
     if sym.attribute("type") == Some("line") && out.stacked() && (by.stroke.is_some() || by.stroke_width.is_some()) {
-        report.skipped(layer, "data-defined colours and widths of a line of several strokes");
+        // (A lone arrow is stacked too: its own colour and outline are its fill symbol's.)
+        if matches!(out.strokes.as_slice(), [s] if s.arrow.is_some()) {
+            report.lost(layer, NoteKind::Skipped, LossCode::DroppedArrowLine, "data-defined colours and widths of arrow lines");
+        } else {
+            report.skipped(layer, "data-defined colours and widths of a line of several strokes");
+        }
         (by.stroke, by.stroke_width) = (None, None);
     }
     // Marks scale with the symbol's size, its largest layer's: the expression, taken from one

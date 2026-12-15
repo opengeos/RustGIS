@@ -308,7 +308,7 @@ loss_codes! {
     DroppedArrowLine => (
         "dropped.arrow-line",
         Dropped,
-        "Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol or under the top layer of a print layout's line (which draws only that), and the data-defined colours and outline widths of an arrow's fill symbol.",
+        "Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined colours and widths of an arrow line or of its fill symbol.",
         "Set the arrow's colours and outline width in the source style without data-defined overrides and give it a fill symbol, or set the layer's arrow in RustGIS (its Symbology).",
     ),
     DroppedPresetSetting => (
@@ -512,7 +512,7 @@ loss_codes! {
     ApproximatedArrowLine => (
         "approximated.arrow-line",
         Approximated,
-        "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour with one outline, and an arrow line in a line pattern fill, an annotation or a print layout's line as a plain line as wide as its body, without heads or outline.",
+        "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour with one outline, an arrow line in a line pattern fill as a plain line as wide as its body, without heads or outline, and an annotation's or a print layout line's symbol with an arrow line as one line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, markers or the layers under it, and in an annotation without dashes either.",
         "Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.",
     ),
     ApproximatedResolution => (

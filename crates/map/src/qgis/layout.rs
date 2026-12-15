@@ -147,10 +147,8 @@ pub(super) struct Tally {
     oversized: usize,
     polygon_fills: usize,
     joined_lines: usize,
-    /// Lines drawn with an arrow line on top, drawn as their bodies.
+    /// Lines with an arrow line, drawn as their symbol's top layer.
     arrow_lines: usize,
-    /// Lines with an arrow line under their top layer, which only that is drawn of.
-    arrows_under: usize,
     unplaced: usize,
     over: usize,
     pixels: usize,
@@ -1391,11 +1389,10 @@ fn line_item(
         match item.children().find(|c| c.has_tag_name("symbol")) {
             Some(s) => {
                 let c = symbol::read_alone(s, "", &mut tally.notes);
-                let dash = c.strokes.first().and_then(|st| st.dash);
-                // (A line is drawn as its symbol's top layer: an arrow under it isn't drawn.)
-                let top = c.strokes.last().is_some_and(|st| st.arrow.is_some());
-                tally.arrow_lines += usize::from(top);
-                tally.arrows_under += usize::from(c.strokes.iter().rev().skip(1).any(|st| st.arrow.is_some()));
+                // The top layer's, as its colour and width are.
+                let dash = c.strokes.last().and_then(|st| st.dash);
+                // (A line is drawn as its symbol's top layer, an arrow as its body: said once.)
+                tally.arrow_lines += usize::from(c.strokes.iter().any(|st| st.arrow.is_some()));
                 (fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
             }
             None => (fade(Rgba::rgb(0, 0, 0)), 0.3 * crate::layout::PT_PER_MM, None),
@@ -1593,17 +1590,9 @@ impl Tally {
                 NoteKind::Approximated,
                 LossCode::ApproximatedArrowLine,
                 format!(
-                    "its print layouts' arrow lines, drawn as lines as wide as their bodies, without heads or outline ({})",
+                    "its print layouts' lines with an arrow line, drawn as one line in their top layer's colour, width and dashes (an arrow as wide as its body), without heads, outline, offset, markers or the layers under it ({})",
                     self.arrow_lines
                 ),
-            );
-        }
-        if self.arrows_under > 0 {
-            report.lost(
-                "",
-                NoteKind::Skipped,
-                LossCode::DroppedArrowLine,
-                format!("its print layouts' arrow lines under a line's top layer, left out ({})", self.arrows_under),
             );
         }
         for (n, what) in skipped {
