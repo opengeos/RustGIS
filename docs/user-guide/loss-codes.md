@@ -217,6 +217,9 @@ RustGIS included only part of the data because it is past a size limit.
 
 **Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries.
 
+Opening a project or importing a map, layer, group or style also reports line strokes past the
+16 held in each stack, including class-specific stacks.
+
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
 ### `dropped.glyph` { #dropped.glyph }
@@ -475,6 +478,17 @@ is a saved layout that holds one: a file written by another version, or edited b
 
 **What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.
 
+### `dropped.element` { #dropped.element }
+
+An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.
+
+**Where you see it:** opening a GPX file whose waypoints, routes, tracks or their points carry
+elements other than the name, elevation, time, description, comment, symbol, type and number
+RustGIS reads, such as a fitness device's heart rate and cadence in `extensions`, or route points
+with details of their own (a route is read as a line, without its points' names or times).
+
+**What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -495,7 +509,8 @@ its boxes no room. A box too small for its text isn't a loss: the key under the 
 A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.
 
 **Where you see it:** opening a project or importing a layout file whose elements, page, grid
-labels or map frames needed a repair.
+labels or map frames needed a repair; setting line strokes, or reading saved line strokes
+whose widths, offsets, dash patterns or marker settings needed to be brought into range.
 
 **What to do:** Check what the notice names, and correct it in the file or set it again.
 
@@ -745,11 +760,19 @@ A terrain result measured a Mercator elevation model's cells as they are stored,
 
 **What to do:** Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it.
 
+### `approximated.resampled` { #approximated.resampled }
+
+A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.
+
+**Where you see it:** Band Math (`raster.function` with `"function": "bandMath"`) when an expression quotes another raster layer (`'cover'`, `'cover'.b2`) whose grid or coordinate system differs from the primary `layer`. One notice names each resampled layer, the primary raster and the resampling method used (`nearest` by default for integer rasters, `bilinear` otherwise, or the explicit `resampling` parameter). Layers already on the same grid get no notice.
+
+**What to do:** Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled.
+
 ### `approximated.staging-scale` { #approximated.staging-scale }
 
 A GeoLibre tool's vector layers were staged in one UTM zone though they reach far from its central meridian, so a tool that measures on the plane measures lengths and areas too large there.
 
-**Where you see it:** a run of a [GeoLibre tool](analysis.md#geolibre-tools) with vector layers from the map and no raster input, whose data reach far enough from the zone's meridian that lengths there come out more than 0.5% too large (about 6° from it at the equator, farther at higher latitudes). The notice names the zone, how far the data reach, and by how much at most lengths and areas come out too large. RustGIS can't tell which tools measure, so every such run says it.
+**Where you see it:** a run of a [GeoLibre tool](analysis.md#geolibre-tools) with vector layers from the map and no raster input, whose data reach far enough from the zone's meridian that lengths there come out more than 0.5% too large (about 6° from it at the equator, farther at higher latitudes). The notice names the zone, how far the data reach, and by how much at most lengths and areas come out too large. RustGIS can't tell which tools measure, so every such run said it. Runs no longer report it: layers that reach that far from the zone RustGIS picks for them are refused instead, with the way to run them. The code is kept so that scripts naming it (`--allow approximated.staging-scale`) still run.
 
 **What to do:** Make a layer of the part within a few degrees of one zone (Make Layer From Selected Features, `select.layerFromSelection`) and run the tool on it, as a selection alone is staged in its whole layer's zone; or measure lengths and areas on the ellipsoid with Calculate Geometry (`edit.calculateGeometry`).
 

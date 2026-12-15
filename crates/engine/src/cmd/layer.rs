@@ -385,7 +385,7 @@ pub fn commands() -> Vec<C> {
         C::new("layer.lineStrokes", "Line Strokes", "Style › Drawing", line_strokes).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_lines_or_points)
             .params(
-                r##"{"layer"?, "strokes": [{"color"?: "#RRGGBB"|"#RRGGBBAA"|null (null: the renderer's line colour), "width"?: points|null (1/96 inch; null: the renderer's width), "offset"?: points (1/96 inch; positive: right of the line's direction, negative: left), "cap"?: "round"|"flat"|"square", "join"?: "round"|"miter"|"bevel", "level"?: 0..255|null (with layer.strokeLevels: the level it draws at; null: its place in the stack), "dash"?: [points, …]|null (dash, gap, … in turn, at most 8; null: solid), "markers"?: {"mark"?: "circle"|"square"|"triangle"|"diamond"|"star"|"character"|"image"|"hash" (a mark across the line), "char"?: text (a character of a font as the marker instead of a shape), "font"?: text (the installed family it is drawn from; none: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker instead of a shape: as wide as its size, as tall as its proportions make it; the stroke's colour and the outline don't show), "size"?: points (a marker's size, a hash mark's length; default 4), "at"?: "interval"|"vertices"|"innerVertices"|"first"|"last"|"middle"|"segmentMiddles" or a list of them (default "interval"), "interval"?: points (default 12), "offsetAlong"?: points (from the start, back from the end, on from the middle), "rotate"?: bool (turned with the line; default true), "averageAngle"?: points (the stretch of line a marker at an interval turns with; 0: its segment), "angle"?: degrees clockwise (a hash mark at 0 crosses the line square), "outline"?: "#RRGGBB"|"#RRGGBBAA" (the markers' outline, as wide as the stroke)}|null (markers or hash marks along the line in the stroke's colour, instead of a line; cap, join and dash don't apply)}] (drawn bottom first; [] goes back to the single stroke, or for a class to the layer's strokes; on a point layer they are its marks: each stroke's markers drawn at the point in place of the symbol's, "offsetAlong" shifting a mark right and "offset" down, both turned with its "angle", and "rotate" turning it by layer.markerRotation's field), "value"?: text|number (a Unique Values class's own strokes), "index"?: number (a Graduated Colors class's, 0 = the lowest), "other"?: true (Unique Values' <all other values>)}"##,
+                r##"{"layer"?, "strokes": [{"color"?: "#RRGGBB"|"#RRGGBBAA"|null (null: the renderer's line colour), "width"?: points|null (1/96 inch; null: the renderer's width), "offset"?: points (1/96 inch; positive: right of the line's direction, negative: left; a curved arrow's: away from its circle's centre, whichever way it turns), "cap"?: "round"|"flat"|"square", "join"?: "round"|"miter"|"bevel", "level"?: 0..255|null (with layer.strokeLevels: the level it draws at; null: its place in the stack), "dash"?: [points, …]|null (dash, gap, … in turn, at most 8; null: solid), "markers"?: {"mark"?: "circle"|"square"|"triangle"|"diamond"|"star"|"character"|"image"|"hash" (a mark across the line), "char"?: text (a character of a font as the marker instead of a shape), "font"?: text (the installed family it is drawn from; none: the label font), "image"?: text (a PNG, JPEG or SVG image as base64 of at most 2 MiB and 2048 × 2048 pixels (an SVG: as much to draw, with no filters, text, images, animation or links to other files), as the marker instead of a shape: as wide as its size, as tall as its proportions make it; the stroke's colour and the outline don't show), "size"?: points (a marker's size, a hash mark's length; default 4), "at"?: "interval"|"vertices"|"innerVertices"|"first"|"last"|"middle"|"segmentMiddles" or a list of them (default "interval"), "interval"?: points (default 12), "offsetAlong"?: points (from the start, back from the end, on from the middle), "rotate"?: bool (turned with the line; default true), "averageAngle"?: points (the stretch of line a marker at an interval turns with; 0: its segment), "angle"?: degrees clockwise (a hash mark at 0 crosses the line square), "outline"?: "#RRGGBB"|"#RRGGBBAA" (the markers' outline, as wide as the stroke)}|null (markers or hash marks along the line in the stroke's colour, instead of a line; cap, join and dash don't apply), "arrow"?: {"startWidth"?: points (the body's width at its tail; default 3.78, 1 mm), "endWidth"?: points (where it meets the head; default 3.78), "headLength"?: points (default 5.67, 1.5 mm), "headThickness"?: points (how far the head reaches from the line on each side; default 5.67), "heads"?: "end"|"start"|"both" (default "end"), "half"?: "whole"|"left"|"right" (the half left or right of the line's direction; default "whole"), "curved"?: bool (along the circle through the first, middle and last vertex, or per segment through each two segments; default true), "perSegment"?: bool (one per segment; false: one per part, from its first vertex to its last, curved or straight as "curved" says; default true), "outline"?: "#RRGGBB"|"#RRGGBBAA"|null (as wide as the stroke; null: none)}|null (lengths 0 to 100; an arrow along the line filled in the stroke's colour, instead of a line, shifted by "offset" (a curved one away from its circle's centre when positive); with markers too, both drawn, the arrow under them; on a point layer kept but not drawn, which is said; a key it doesn't read is said; cap, join and dash don't apply, said when given other than the stroke had)}] (drawn bottom first; [] goes back to the single stroke, or for a class to the layer's strokes; on a point layer they are its marks: each stroke's markers drawn at the point in place of the symbol's, "offsetAlong" shifting a mark right and "offset" down, both turned with its "angle", and "rotate" turning it by layer.markerRotation's field), "value"?: text|number (a Unique Values class's own strokes), "index"?: number (a Graduated Colors class's, 0 = the lowest), "other"?: true (Unique Values' <all other values>)}"##,
             ),
         C::new("layer.fillLayers", "Fill Layers", "Style › Drawing", fill_layers).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_polygon_features)
@@ -484,7 +484,7 @@ pub fn commands() -> Vec<C> {
             // images on the layer, but their decoding stays charged, and the decoded copies kept:
             // it took the time it stands for.
             let mut new = Vec::new();
-            let mut image = picture(p, &mut new)?;
+            let mut image = picture(p, Some(&mut new))?;
             keep_pictures(image.iter_mut(), new)?;
             let done = with(s, p, |l| {
                 l.renderer.map_symbols(|sym| {
@@ -883,7 +883,7 @@ fn need_lines_or_points(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if matches!(l.geometry_type(), GeometryType::Polyline | GeometryType::Point) && !l.graphics => None,
         Some(_) => Some("this works on line and point layers"),
-        None => Some("select a layer in the Layers pane first"),
+        None => Some(super::NO_ACTIVE_LAYER),
     }
 }
 
@@ -891,7 +891,7 @@ fn need_points(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.geometry_type() == GeometryType::Point && !l.graphics => None,
         Some(_) => Some("this works on point layers"),
-        None => Some("select a layer in the Layers pane first"),
+        None => Some(super::NO_ACTIVE_LAYER),
     }
 }
 
@@ -1228,6 +1228,7 @@ fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
 
 /// `layer.lineStrokes`: sets a line layer's stacked strokes, or one class's own.
 fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
+    let mut adjusted = 0usize;
     let class = class_ref(p)?;
     let list = p.get("strokes").and_then(Value::as_array).ok_or("strokes is a list of strokes ([] for the single stroke)")?;
     if list.len() > MAX_STROKES {
@@ -1241,10 +1242,22 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     if !(points || l.geometry_type() == GeometryType::Polyline) || l.graphics {
         return Err("this works on line and point layers".into());
     }
-    if let Some(c) = &class {
-        l.renderer.class_strokes(c)?;
-    }
+    // The strokes as they are, to tell what a call changes.
+    let before: Vec<LineStroke> = match &class {
+        Some(c) => l.renderer.class_strokes(c)?.to_vec(),
+        None => l.line_strokes.clone(),
+    };
     let (mut strokes, mut new) = (Vec::with_capacity(list.len()), Vec::new());
+    // Strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
+    // (given, or the default for one left out), which they keep but don't draw with.
+    let mut undrawn_line_keys = 0;
+    // Each stroke's markers, read once every stroke's other fields are: a call refused for any of
+    // them checks no new image, so it spends none of the run's image budget.
+    let mut marks: Vec<Option<&Value>> = Vec::with_capacity(list.len());
+    let mut ignored: Vec<&str> = Vec::new();
+    // The keys in `ignored`, to keep each once however many a call gives.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unseen_arrows = 0;
     for (i, v) in list.iter().enumerate() {
         let o = v.as_object().ok_or_else(|| format!("stroke {} is not an object", i + 1))?;
         let color = match o.get("color") {
@@ -1292,7 +1305,7 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
             )
         };
         // A pattern out of range is an error here, so a script learns of it; a project file's is
-        // brought into range instead (`de_dash`), so a hand-edited file still opens.
+        // repaired with a loss notice (`de_stroke_dash`), so a hand-edited file still opens.
         let dash = match o.get("dash") {
             None | Some(Value::Null) => None,
             Some(Value::Array(a)) => {
@@ -1306,13 +1319,37 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         if points && o.get("markers").is_none_or(Value::is_null) {
             return Err(format!("stroke {}: a point layer's strokes are markers", i + 1));
         }
-        let markers = match o.get("markers") {
+        marks.push(o.get("markers").filter(|m| !m.is_null()));
+        let arrow = match o.get("arrow") {
             None | Some(Value::Null) => None,
-            Some(m) => Some(line_markers(m, &mut new).map_err(|e| format!("stroke {}: markers: {e}", i + 1))?),
+            Some(a) => {
+                let (arrow, unknown) = line_arrow(a).map_err(|e| format!("stroke {}: arrow: {e}", i + 1))?;
+                ignored.extend(unknown.into_iter().filter(|k| seen.insert(*k)));
+                unseen_arrows += usize::from(points);
+                Some(arrow)
+            }
         };
-        strokes.push(
-            LineStroke { color, width: num("width")?, offset: num("offset")?.unwrap_or(0.0), cap, join, level, dash, markers }.clamped(),
-        );
+        let (width, offset) = (num("width")?, num("offset")?.unwrap_or(0.0));
+        let was = before.get(i).copied().unwrap_or_default();
+        let drawn_as_marks = arrow.is_some() || marks.last().is_some_and(Option::is_some);
+        undrawn_line_keys += usize::from(drawn_as_marks && (cap != was.cap || join != was.join || dash != was.dash));
+        strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow });
+    }
+    // Every stroke's markers read without their images first, then those checked: a call refused
+    // for a later stroke's markers checks no new image either (one kept already and refused is
+    // found refused when its stroke's turn comes).
+    for (i, m) in marks.iter().enumerate() {
+        if let Some(m) = m {
+            line_markers(m, None).map_err(|e| format!("stroke {}: markers: {e}", i + 1))?;
+        }
+    }
+    for (i, (st, m)) in strokes.iter_mut().zip(marks.iter().copied()).enumerate() {
+        if let Some(m) = m {
+            st.markers = Some(line_markers(m, Some(&mut new)).map_err(|e| format!("stroke {}: markers: {e}", i + 1))?);
+        }
+        let (kept, changed) = st.clamped_counted();
+        *st = kept;
+        adjusted = adjusted.saturating_add(changed);
     }
     // Every stroke checked: their new images are kept.
     let slots = strokes.iter_mut().filter_map(|st: &mut LineStroke| match st.markers.as_mut().map(|m| &mut m.mark) {
@@ -1320,14 +1357,45 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         _ => None,
     });
     keep_pictures(slots, new)?;
+    for (st, m) in strokes.iter_mut().zip(marks) {
+        if let (Some(LineMarkers { mark: LineMark::Marker(marker), .. }), Some(m)) = (st.markers.as_mut(), m) {
+            keep_font(marker, m);
+        }
+    }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let n = strokes.len();
     match class {
         Some(c) => l.renderer.set_class_strokes(&c, strokes)?,
         None => l.line_strokes = strokes,
     }
+    let name = l.name.clone();
+    if adjusted > 0 {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ChangedRepaired,
+            crate::notice_text::NoticeText::format(
+                "{layer}: {n} line stroke setting(s) brought into range",
+                [("layer", name.into()), ("n", adjusted.to_string().into())],
+            ),
+        );
+    }
+    if let Some(said) = crate::ignored_keys("layer.lineStrokes arrow", ignored, ARROW_KEYS) {
+        s.notify(said, false);
+    }
+    if undrawn_line_keys > 0 {
+        s.notify(
+            format!("{undrawn_line_keys} stroke(s) drawn as markers or an arrow now hold a cap, join or dash other than before, which the strokes aren't drawn with: they apply to a line"),
+            false,
+        );
+    }
+    if unseen_arrows > 0 {
+        s.notify(format!("{unseen_arrows} arrow(s) kept on a point layer's strokes but not drawn: a point draws its markers only"), false);
+    }
     Ok(json!({"strokes": n}))
 }
+
+/// The keys a stroke's `arrow` reads ([`line_arrow`]).
+pub(crate) const ARROW_KEYS: &[&str] =
+    &["startWidth", "endWidth", "headLength", "headThickness", "heads", "half", "curved", "perSegment", "outline"];
 
 /// The alpha a polygon fill gets back when No Fill is turned off: a new polygon symbol's.
 fn shown_fill_alpha() -> u8 {
@@ -1678,6 +1746,9 @@ fn fill_layers(s: &mut Session, p: &Value) -> CmdResult {
         l.renderer.class_fills(c)?;
     }
     let (mut fills, mut new) = (Vec::with_capacity(list.len()), Vec::new());
+    // The fills with an image, checked once every fill is read: a call refused for any field
+    // checks no new image, so it spends none of the run's image budget.
+    let mut images: Vec<(usize, &Value)> = Vec::new();
     for (i, v) in list.iter().enumerate() {
         let n = i + 1;
         let o = v.as_object().ok_or_else(|| format!("fill {n} is not an object"))?;
@@ -1750,9 +1821,13 @@ fn fill_layers(s: &mut Session, p: &Value) -> CmdResult {
                     Some(_) if o.get("marker").is_some_and(|m| !m.is_null()) => {
                         return Err(format!("fill {n}: give a marker or a char, not both"));
                     }
-                    Some(c) => Marker::Char(Glyph::new(c, o.get("font").and_then(Value::as_str).unwrap_or_default())),
-                    None => match picture(v, &mut new).map_err(|e| format!("fill {n}: {e}"))? {
-                        Some(img) => Marker::Picture(img),
+                    // In the label font until the call's images are kept ([`keep_font`]).
+                    Some(c) => Marker::Char(Glyph::new(c, "")),
+                    None => match picture(v, None).map_err(|e| format!("fill {n}: {e}"))? {
+                        Some(img) => {
+                            images.push((i, v));
+                            Marker::Picture(img)
+                        }
                         None => marker,
                     },
                 };
@@ -1864,12 +1939,23 @@ fn fill_layers(s: &mut Session, p: &Value) -> CmdResult {
         };
         fills.push(FillLayer { level, color: hex("color")?, pattern }.clamped());
     }
+    for (i, v) in images {
+        let img = picture(v, Some(&mut new)).map_err(|e| format!("fill {}: {e}", i + 1))?;
+        if let (Some(img), Some(FillPattern::Dots { marker, .. })) = (img, fills.get_mut(i).map(|f: &mut FillLayer| &mut f.pattern)) {
+            *marker = Marker::Picture(img);
+        }
+    }
     // Every fill checked: their new images are kept.
     let slots = fills.iter_mut().filter_map(|f: &mut FillLayer| match &mut f.pattern {
         FillPattern::Dots { marker: Marker::Picture(p), .. } => Some(p),
         _ => None,
     });
     keep_pictures(slots, new)?;
+    for (f, v) in fills.iter_mut().zip(list) {
+        if let FillPattern::Dots { marker, .. } = &mut f.pattern {
+            keep_font(marker, v);
+        }
+    }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     // A fill in the symbol's colour, or the symbol's own fill ([]), asked for after No Fill: the
     // symbols' fills are shown again, or they would draw nothing (#1301). A class's fills show
@@ -1942,7 +2028,9 @@ fn not_empty(image: Option<&Value>) -> Result<(), String> {
 /// checked, its base64 put in `new` and an empty picture returned in its place, for
 /// [`keep_pictures`] to keep once the whole call is checked: a call refused for a later stroke or
 /// fill keeps none of its images.
-fn picture<'a>(p: &'a Value, new: &mut Vec<&'a str>) -> Result<Option<Picture>, String> {
+/// `new: None` reads it without checking a new image (nor keeping one): a call reads every field
+/// so before it checks any image, as checking one spends the run's image budget.
+fn picture<'a>(p: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<Option<Picture>, String> {
     const WHAT: &str = "image is a PNG, JPEG or SVG image as base64, of at most 2048 × 2048 pixels or as much to draw";
     let b64 = match p.get("image") {
         None | Some(Value::Null) => return Ok(None),
@@ -1955,6 +2043,8 @@ fn picture<'a>(p: &'a Value, new: &mut Vec<&'a str>) -> Result<Option<Picture>, 
     // Checking decodes an image once for the run: one given again (the editor sends a stroke's or
     // a fill's image with every change, a slider every frame) is found decoded. One met earlier in
     // the call was checked then.
+    // Only read to see it's right: not decoded, so the run's budget isn't spent on it.
+    let Some(new) = new else { return Ok(Some(Picture::default())) };
     let refused = |why: rustgis_render::MarkerRefusal| format!("{WHAT}: this one {}", why.what());
     if let Some(kept) = Picture::kept(b64) {
         // One refused only for what the run has spent is kept as it is, drawn as a circle until a
@@ -1985,8 +2075,70 @@ fn keep_pictures<'a>(slots: impl Iterator<Item = &'a mut Picture>, new: Vec<&str
     Ok(())
 }
 
+/// Gives a character marker read in the label font the font `v` names, kept for the run: once
+/// the call can't be refused any more, so a refused one keeps no font name.
+fn keep_font(m: &mut Marker, v: &Value) {
+    if let Marker::Char(g) = m {
+        *g = Glyph::new(g.ch, v.get("font").and_then(Value::as_str).unwrap_or_default());
+    }
+}
+
+/// A stroke's `arrow` (`layer.lineStrokes`): lengths in points, each from 0 to
+/// [`rustgis_map::symbology::MAX_ARROW_SIZE`] (one outside is refused, so a script learns of it);
+/// what it leaves out takes QGIS's new arrow's. Also gives the keys it doesn't read, to be said.
+fn line_arrow(v: &Value) -> Result<(rustgis_map::LineArrow, Vec<&str>), String> {
+    use rustgis_map::{ArrowHalf, ArrowHeads, symbology::MAX_ARROW_SIZE};
+    let o = v.as_object().ok_or("an object, such as {\"endWidth\": 4, \"heads\": \"both\"}")?;
+    let d = rustgis_map::LineArrow::default();
+    let len = |k: &str, or: f32| -> Result<f32, String> {
+        match o.get(k) {
+            None | Some(Value::Null) => Ok(or),
+            Some(v) => v
+                .as_f64()
+                .filter(|x| (0.0..=f64::from(MAX_ARROW_SIZE)).contains(x))
+                .map(|x| x as f32)
+                .ok_or_else(|| format!("{k} is a length in points from 0 to {MAX_ARROW_SIZE}")),
+        }
+    };
+    let yes_no = |k: &str, or: bool| -> Result<bool, String> {
+        match o.get(k) {
+            None | Some(Value::Null) => Ok(or),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("{k} is true or false")),
+        }
+    };
+    let heads = match o.get("heads") {
+        None | Some(Value::Null) => d.heads,
+        Some(Value::String(h)) => ArrowHeads::from_code(h).ok_or_else(|| format!("unknown heads '{h}': \"end\", \"start\" or \"both\""))?,
+        Some(_) => return Err("heads is \"end\", \"start\" or \"both\"".into()),
+    };
+    let half = match o.get("half") {
+        None | Some(Value::Null) => d.half,
+        Some(Value::String(h)) => ArrowHalf::from_code(h).ok_or_else(|| format!("unknown half '{h}': \"whole\", \"left\" or \"right\""))?,
+        Some(_) => return Err("half is \"whole\", \"left\" or \"right\"".into()),
+    };
+    let outline = match o.get("outline") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) => Some(Rgba::from_hex(c).ok_or("outline must be #RRGGBB or #RRGGBBAA")?),
+        Some(_) => return Err("outline must be #RRGGBB or #RRGGBBAA".into()),
+    };
+    let unknown = o.keys().map(String::as_str).filter(|k| !ARROW_KEYS.contains(k)).collect();
+    let arrow = rustgis_map::LineArrow {
+        start_width: len("startWidth", d.start_width)?,
+        end_width: len("endWidth", d.end_width)?,
+        head_length: len("headLength", d.head_length)?,
+        head_thickness: len("headThickness", d.head_thickness)?,
+        heads,
+        half,
+        curved: yes_no("curved", d.curved)?,
+        per_segment: yes_no("perSegment", d.per_segment)?,
+        outline,
+    };
+    Ok((arrow, unknown))
+}
+
 /// A stroke's `markers`: what it draws along the line instead of a line, and where.
-fn line_markers<'a>(v: &'a Value, new: &mut Vec<&'a str>) -> Result<LineMarkers, String> {
+fn line_markers<'a>(v: &'a Value, new: Option<&mut Vec<&'a str>>) -> Result<LineMarkers, String> {
     let o = v.as_object().ok_or("an object, such as {\"mark\": \"circle\", \"interval\": 12}")?;
     let num = |k: &str| -> Result<Option<f32>, String> {
         match o.get(k) {
@@ -2030,7 +2182,8 @@ fn line_markers<'a>(v: &'a Value, new: &mut Vec<&'a str>) -> Result<LineMarkers,
         (Some(_), _) if o.get("mark").and_then(Value::as_str).is_some_and(|m| !m.trim().eq_ignore_ascii_case("character")) => {
             return Err("give a shape or a char, not both".into());
         }
-        (Some(c), font) => LineMark::Marker(Marker::Char(Glyph::new(c, font.and_then(Value::as_str).unwrap_or_default()))),
+        // In the label font until the call's images are kept ([`keep_font`]).
+        (Some(c), _) => LineMark::Marker(Marker::Char(Glyph::new(c, ""))),
         (None, _) => picture(v, new)?.map_or(mark, |img| LineMark::Marker(Marker::Picture(img))),
     };
     let bad_at = || format!("at is a placement or a list of them: {}", Placements::all_codes());
@@ -2065,8 +2218,7 @@ fn line_markers<'a>(v: &'a Value, new: &mut Vec<&'a str>) -> Result<LineMarkers,
         average_angle: num("averageAngle")?.unwrap_or(d.average_angle),
         angle: num("angle")?.unwrap_or(d.angle),
         outline,
-    }
-    .clamped())
+    })
 }
 
 pub(crate) fn s_req<'a>(p: &'a Value, k: &str) -> Result<&'a str, String> {
@@ -2729,6 +2881,10 @@ pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::Read
 /// DBF picks with geometry follow the full Shapefile import path.
 fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
+    // An Esri package is refused by name, saying how to get at its data (#4159).
+    if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)) {
+        return Err(format!("{path}: {refused}"));
+    }
     let encoding = dbf_encoding(p)?;
     if !takes_dbf_encoding(path) {
         dbf_encoding_ignored(s, encoding.as_deref());
@@ -6313,7 +6469,7 @@ fn need_streamed(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if l.is_streamed() => None,
         Some(_) => Some("this layer's features are already in memory"),
-        None => Some("select a layer in the Layers pane first"),
+        None => Some(super::NO_ACTIVE_LAYER),
     }
 }
 
@@ -6407,10 +6563,10 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
         layer.name = format!("{base} ({i})");
     }
     // Named as it is added.
-    if let Some((code, text)) = crate::levels_unread_notice([&layer], []) {
+    for (code, text) in crate::style_read_notices([&layer], []) {
         s.notify_loss(code, text);
     }
-    layer.levels_unread = rustgis_map::LevelsUnread::default();
+    layer.clear_read_counts();
     let id = s.map_mut().add_layer(layer);
     settle_added(s, &[id])?;
     s.active_layer = Some(id);
@@ -6676,6 +6832,12 @@ fn url_last_segment(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let path = path.split_once("://").map_or(path, |(_, rest)| rest.split_once('/').map_or("", |(_, p)| p));
     path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").chars().filter(|c| !c.is_control() && !matches!(c, '\\' | ':')).collect()
+}
+
+/// The refusal of an Esri package by the file name of its address `url`, its query and fragment
+/// left out ([`rustgis_data::formats::package_refusal`]); `None` for any other address.
+fn package_address(url: &str) -> Option<rustgis_data::DataError> {
+    rustgis_data::formats::package_refusal(Path::new(&url_last_segment(url)))
 }
 
 /// The longest file name [`url_file_name`] keeps.
@@ -7036,6 +7198,10 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         return Err("\"document\" is internal to service.add: leave it out".into());
     }
     let url = ps(p, "url").map(str::trim).filter(|u| !u.is_empty()).ok_or("url is required")?;
+    // An Esri package is refused by its address's file name, before anything is fetched (#4159).
+    if let Some(refused) = package_address(url) {
+        return Err(refused.to_string());
+    }
     let encoding = dbf_encoding(p)?;
     url_fields_heard(p, url)?;
     // A plugin command run again once the download it left to the app was added (#1202): what
@@ -9606,6 +9772,13 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let p = bound.as_ref();
     let id = f(p, "id").filter(|v| *v >= 0.0 && v.fract() == 0.0).map(|v| v as u64).ok_or("id is required")?;
     let url = ps(p, "url").unwrap_or("data").to_string();
+    // An Esri package downloaded all the same (by a plugin, or an app of another version): refused
+    // by its address's file name, its bytes let go (#4159).
+    if let Some(refused) = package_address(&url) {
+        s.downloaded.retain(|(d, _)| *d != id);
+        s.downloaded_reach.retain(|(d, _)| *d != id);
+        return Err(format!("{}: {refused}", crate::sources::address_in_message(&url)));
+    }
     let encoding = dbf_encoding(p)?;
     // Read before the download is taken, so a bad one leaves it to be added again.
     let service = super::b(p, "service").unwrap_or(false);
@@ -10767,7 +10940,7 @@ pub(crate) fn layer_ids(input: &impl super::InputSource, p: &Value) -> Result<Ve
         Some(_) => Ok(vec![s.layer_id(p)?]),
         None => {
             let ids = s.selected_layers();
-            if ids.is_empty() { Err("select a layer in the Layers pane first".into()) } else { Ok(ids) }
+            if ids.is_empty() { Err(rustgis_data::error::ErrorCode::NoActiveLayer.message(super::NO_ACTIVE_LAYER)) } else { Ok(ids) }
         }
     }
 }

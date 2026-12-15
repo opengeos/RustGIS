@@ -2304,6 +2304,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             level: None,
             dash: None,
             markers: None,
+            arrow: None,
         },
         LineStroke {
             color: Some(Rgba::rgb(0xFF, 0x8C, 0)),
@@ -2314,6 +2315,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             level: None,
             dash: None,
             markers: None,
+            arrow: None,
         },
         LineStroke { offset: -2.0, ..LineStroke::default() },
     ];
@@ -7096,6 +7098,7 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         renderer: project.maps[0].layers[0].renderer.clone(),
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
+        stroke_repairs: Default::default(),
         levels_unread: 0,
     });
     project.offline_areas.push(rustgis_engine::project::OfflineArea {

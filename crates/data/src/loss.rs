@@ -545,6 +545,12 @@ loss_codes! {
         "A terrain result measured a Mercator elevation model's cells as they are stored, not as long as they are on the ground, so its slopes or shading come out too flat (cells shorter on the ground) or too steep (cells longer on the ground), unless a zFactor already makes up for it.",
         "Project the elevation model to a local system (a UTM zone) before running slope or hillshade; when the zFactor is 1 the notice also gives a zFactor that fits the model's centre latitude, right only near it, unless the zFactor already makes up for it."
     ),
+    ApproximatedResampled => (
+        "approximated.resampled",
+        Approximated,
+        "A raster on another grid or coordinate system was resampled onto the output grid so its cells could be combined with the primary raster.",
+        "Project the raster onto the output grid beforehand (`raster.project` with `grid`), or pass `resampling` to choose how it is sampled."
+    ),
     ApproximatedStagingScale => (
         "approximated.staging-scale",
         Approximated,
@@ -568,6 +574,12 @@ loss_codes! {
         Dropped,
         "A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.",
         "Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport."
+    ),
+    DroppedElement => (
+        "dropped.element",
+        Dropped,
+        "An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.",
+        "Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them."
     ),
     ApproximatedPdfFont => (
         "approximated.pdf-font",
