@@ -1018,3 +1018,28 @@ fn a_folder_that_can_t_be_read_is_counted() {
     assert!(left.is_empty());
     assert!(contents(dir.path()).unwrap().left_out.is_empty());
 }
+
+#[test]
+fn what_only_an_older_version_holds_is_counted_by_kind_and_a_copy_once() {
+    let dir = folder_of(&[
+        "p30/a.geojson",
+        "p30/notes.txt",
+        "p30/sub/b.geojson",
+        "p20/a.geojson",
+        "p20/notes.txt",
+        "p20/stations.txt",
+        "p20/legacy.mdb",
+        "p20/old.aprx",
+        "p20/sub/b.geojson",
+        "p20/sub/c.geojson",
+    ]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/nowhere", dir.path().join("p20/elsewhere")).unwrap();
+    let found = contents(dir.path()).unwrap();
+    let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(names, ["p30/a.geojson", "p30/sub/b.geojson"]);
+    // The newest's notes once; p20's own text file and `sub/c.geojson`, its file no reader opens
+    // (and its link), counted; not its project, nor its copies of `a`, `notes` and `sub/b`.
+    let links = usize::from(cfg!(unix));
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1), (LeftOut::Unrecognised, 1 + links), (LeftOut::Text, 2)]);
+}

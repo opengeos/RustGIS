@@ -1286,16 +1286,21 @@ pub fn contents(folder: &Path) -> Result<Contents> {
             *left.entry(LeftOut::Outside).or_default() += outside.len();
         }
         walk(folder, Path::new(&newest), 0, &mut found.items, &mut left)?;
-        // An older version folder holds copies of the newest's data as a rule; a dataset it holds
-        // that the newest doesn't (by its path within the version folder) is counted as outside.
-        let in_newest: HashSet<PathBuf> =
-            found.items.iter().filter_map(|item| item.strip_prefix(&newest).ok()).map(Path::to_path_buf).collect();
+        // An older version folder holds copies of the newest's data as a rule: what it holds that
+        // the newest doesn't (by its path within the version folder) is counted by its kind, a
+        // dataset as outside. Its projects, maps, toolboxes and styles aren't: the version notice
+        // says the folder is left out.
         for older in &found.other_versions {
             let mut items = Vec::new();
-            walk(folder, Path::new(older), 0, &mut items, &mut Counts::new())?;
-            let only = items.iter().filter_map(|item| item.strip_prefix(older).ok()).filter(|rest| !in_newest.contains(*rest)).count();
-            if only > 0 {
-                *left.entry(LeftOut::Outside).or_default() += only;
+            let mut only = Counts::new();
+            walk_older(folder, Path::new(older), Path::new(&newest), Path::new(""), 0, &mut items, &mut only)?;
+            if !items.is_empty() {
+                *left.entry(LeftOut::Outside).or_default() += items.len();
+            }
+            for (kind, n) in only {
+                if !matches!(kind, LeftOut::Document | LeftOut::Toolbox | LeftOut::Style) {
+                    *left.entry(kind).or_default() += n;
+                }
             }
         }
         found.version = Some(newest);
@@ -1384,6 +1389,53 @@ fn walk(root: &Path, relative: &Path, depth: usize, items: &mut Vec<PathBuf>, le
     folders.sort();
     for folder in folders {
         walk(root, &folder, depth + 1, items, left)?;
+    }
+    Ok(())
+}
+
+/// [`walk`] of `inside`, a folder within the older version folder `older` (both inside `root`),
+/// leaving out each entry the version folder `newest` holds at the same path: a copy, counted with
+/// the newest's own. A folder both hold is still looked through, as it may hold other files.
+fn walk_older(
+    root: &Path,
+    older: &Path,
+    newest: &Path,
+    inside: &Path,
+    depth: usize,
+    items: &mut Vec<PathBuf>,
+    left: &mut Counts,
+) -> Result<()> {
+    crate::progress::check()?;
+    if depth > MAX_CONTENT_DEPTH {
+        *left.entry(LeftOut::TooDeep).or_default() += 1;
+        return Ok(());
+    }
+    let relative = older.join(inside);
+    let twin = |name: &str| fs::symlink_metadata(root.join(newest).join(inside).join(name)).is_ok();
+    let entries: Vec<(String, Kind)> = listing(&root.join(&relative), left)?;
+    // Files and links the newest doesn't hold, and geodatabases (a dataset each) it doesn't.
+    let own: Vec<(String, Kind)> = entries
+        .iter()
+        .filter(|(name, kind)| (*kind != Kind::Folder || is_geodatabase_name(Path::new(name))) && !twin(name))
+        .cloned()
+        .collect();
+    let (geodatabases, files): (Vec<_>, Vec<_>) = own.into_iter().partition(|(_, kind)| *kind == Kind::Folder);
+    items.extend(geodatabases.iter().map(|(name, _)| relative.join(name)));
+    walk_files(root, &relative, &files, items, left)?;
+    // A hidden folder isn't looked through; one holding something the newest doesn't is counted.
+    let hidden = entries.iter().filter(|(name, kind)| *kind == Kind::Folder && name.starts_with('.') && !twin(name));
+    let held = hidden.filter(|(name, _)| holds_any(&root.join(&relative).join(name))).count();
+    if held > 0 {
+        *left.entry(LeftOut::Unrecognised).or_default() += held;
+    }
+    let mut folders: Vec<&String> = entries
+        .iter()
+        .filter(|(name, kind)| *kind == Kind::Folder && !name.starts_with('.') && !is_geodatabase_name(Path::new(name)))
+        .map(|(name, _)| name)
+        .collect();
+    folders.sort();
+    for folder in folders {
+        walk_older(root, older, newest, &inside.join(folder), depth + 1, items, left)?;
     }
     Ok(())
 }
