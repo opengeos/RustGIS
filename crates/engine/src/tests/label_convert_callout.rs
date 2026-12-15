@@ -432,14 +432,16 @@ fn deleting_a_line_field_names_a_bounded_list_of_classes() {
     let default = s.map().layer_by_name("Cities Annotation").unwrap().labels.default.clone();
     for i in 0..30 {
         let mut c = default.clone();
-        c.name = format!("{i:02}{}", "x".repeat(300));
+        // The first reads as the start of a body to the redactor, which would cut the notice there.
+        c.name = if i == 0 { "<Null>".into() } else { format!("{i:02}{}", "x".repeat(300)) };
         s.map_mut().layer_mut(id).unwrap().labels.classes.push(c);
     }
     let mark = s.notice_mark();
     s.run("edit.deleteField", &json!({"layer": "Cities Annotation", "field": "FROM_X"})).unwrap();
     let said: Vec<_> =
-        s.notices_since(mark).into_iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).collect();
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).collect();
     assert_eq!(said.len(), 1);
+    assert!(said[0].text.contains("\u{2039}Null\u{203a}"), "{}", said[0].text);
     assert!(said[0].text.contains("and ") && said[0].text.contains(" more"), "{}", said[0].text);
     assert!(said[0].text.chars().count() < 700, "{}", said[0].text.chars().count());
 }

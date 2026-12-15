@@ -928,7 +928,7 @@ const CLASSES_SAID: usize = 4;
 
 /// Class names for a notice's argument: the first few, each clipped, and how many more.
 pub(crate) fn class_names_said(names: &[String]) -> String {
-    let mut said: Vec<String> = names.iter().take(CLASSES_SAID).map(|n| crate::clip(n, 100)).collect();
+    let mut said: Vec<String> = names.iter().take(CLASSES_SAID).map(|n| turned_brackets(&crate::clip(n, 100))).collect();
     if names.len() > CLASSES_SAID {
         said.push(format!("and {} more", names.len() - CLASSES_SAID));
     }
