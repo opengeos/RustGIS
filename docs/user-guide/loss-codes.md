@@ -52,7 +52,7 @@ A date-time was written to a date field, which keeps only the day, so the time o
 
 An exported frame shows only the middle of the map view, because fitting the whole view into it would zoom the map out past its farthest zoom.
 
-**Where you see it:** an animation exported as frames (`animation.export`) smaller than the map view, with keyframes near the map's farthest zoom. The notice gives how much of the view's width and height the frames hold.
+**Where you see it:** an animation exported as frames (`animation.export`) smaller than the map view, with keyframes near the map's farthest zoom; likewise a map (`share.exportMap`, PNG or GeoTIFF), an orbit (`map.exportOrbit`) or a time animation (`time.export`) given a size smaller than a view zoomed out near the farthest zoom. The notice gives how much of the view's width and height the frames hold.
 
 **What to do:** Set the keyframes at a closer scale, or export larger frames (up to 1920 × 1080).
 

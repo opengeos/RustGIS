@@ -95,6 +95,7 @@ mod cube_web;
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
+mod frame_export_limits;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
 mod keyframe_turn;

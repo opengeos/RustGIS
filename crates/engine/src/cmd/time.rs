@@ -402,7 +402,15 @@ pub(super) fn frames(
     gif: Option<u32>,
     mut go: impl FnMut(&mut Session, usize),
 ) -> Result<Vec<u8>, String> {
-    super::share::saying_shadows(s, what, |s| {
+    // Its steps keep the view: all frames hold as much of it (#4600).
+    let middle = super::share::middle_only(
+        what,
+        &format!("{w:.0} × {h:.0} frames"),
+        "they show",
+        super::share::view_held(s.map().camera, s.view_size, Some(w), Some(h)),
+        false,
+    );
+    let made = super::share::saying_shadows(s, what, |s| {
         animate(n, gif, |i| {
             go(s, i);
             // Natively the frame (through rustgis_render::render_complete) fetches the tiles it
@@ -415,7 +423,13 @@ pub(super) fn frames(
             s.notice_landed_rasters();
             Ok(png)
         })
-    })
+    });
+    if made.is_ok()
+        && let Some(note) = middle
+    {
+        s.say(note);
+    }
+    made
 }
 
 /// The `n` PNGs `frame` draws, one a call, as an animated GIF that loops, each frame shown for
