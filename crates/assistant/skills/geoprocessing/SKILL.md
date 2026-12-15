@@ -35,14 +35,17 @@ Based on the RustGIS user guide, Analysis › Geoprocessing tools
    them all among the layers it added: pick the layer the next step needs, or run that step on
    each.
 3. **The selection:** clear a selection only if it limits the tool's input and the user wants the
-   whole layer. For layer `L`, use `select.rows` `{"layer": L, "rows": [], "mode": "subset"}`.
+   whole layer or table. For layer `L`, use `select.rows` `{"layer": L, "rows": [], "mode": "subset"}`.
    The default mode clears other layers' selections too.
+   For a standalone table `T` (for example, the input to `xyTableToPoint`), clear only its selection
+   with `select.byAttributes` `{"table": T, "where": "1 = 0", "mode": "subset"}`.
    `selectByAttributes` and the default `new` mode of `selectByLocation` replace the input layer's
    selection and clear selections on other layers. For `selectByLocation` with `add`, `remove` or
    `subset`, keep the input selection so the tool can combine it with the matches.
    If the `select` layer has a selection, `selectByLocation` matches against only those features.
-   When `select` and `input` refer to different layers and the user wants all selecting features,
-   clear only the `select` layer's selection with `select.rows` as above.
+   If the user wants all selecting features, clear that selection with `select.rows` as above
+   when the layers differ or the mode is `new`. If both roles share a selection in `add`, `remove`
+   or `subset`, clearing it would discard the input selection too. Keep it and ask how to proceed.
 4. **Units:** `buffer` distances take `units`. Check `describe_tool` for the default and say which
    you used.
 5. **Check:** read the output with `list_layers` (feature count) or `read_features` before going on,
