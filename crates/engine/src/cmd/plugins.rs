@@ -727,15 +727,9 @@ impl Bridge<'_> {
             .get(id)
             .ok_or_else(|| rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{id}'")))?;
         let label = spec.label;
-        let named = params.get("layer").and_then(|_| self.s.layer_id(params).ok());
-        let active = self.s.active_layer;
-        if named.is_some() {
-            self.s.active_layer = named;
-        }
-        let blocked = self.s.check_conditions(&spec, params).0.unwrap_or(Some("unavailable"));
-        self.s.active_layer = active;
+        let (blocked, _, _) = self.s.conditions(&spec, params);
         if let Some(why) = blocked {
-            return Err(format!("{label}: {why}"));
+            return Err(self.s.condition_error(&spec, params, why));
         }
         // Without `network`, no command may bring in a tile address (a map file read from text
         // carries its tile layers), or introduce a new legend address on an existing tile layer
@@ -1482,6 +1476,13 @@ mod tests {
         let error = bridge.call("noSuchCommand", &json!({})).unwrap_err();
         assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::UnknownCommand), "{error}");
         assert!(error.contains("unknown command 'noSuchCommand'"));
+        for (params, code) in [
+            (json!({}), rustgis_data::error::ErrorCode::NoActiveLayer),
+            (json!({"layer": "missing raster"}), rustgis_data::error::ErrorCode::LayerNotFound),
+        ] {
+            let error = bridge.call("raster.info", &params).unwrap_err();
+            assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(code), "{error}");
+        }
         let _ = bridge.call("test.quietMap", &json!({}));
         assert!(bridge.s.declaration_broken.as_deref().is_some_and(|e| e.contains("test.quietMap")));
         rustgis_plugins::unload("eng-declared");
