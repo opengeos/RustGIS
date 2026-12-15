@@ -2097,7 +2097,7 @@ impl Project {
                 // A layer with no saved fields takes them from its source later, so says nothing.
                 // Only on opening, so a later repair doesn't say it again for every old layer. (A layer file
                 // added later carries its own fields, so one reaches this only by being written by hand.)
-                if opened && !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
+                if opened && l.labels.enabled && !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
                     unread_lines.push(l.name.clone());
                 }
                 let fields = l.dataset.fields.len();
@@ -2126,7 +2126,7 @@ impl Project {
                 ReadNotice::loss(
                     LossCode::DroppedCalloutLine,
                     NoticeText::format(
-                        "callout lines of label classes in {layers} start at fields the layer doesn't have, so their labels are drawn without a line until the fields return",
+                        "callout lines of label classes in {layers} start at fields the layer doesn't give as numbers, so their labels are drawn without a line until the fields return",
                         [("layers", format!("{}{more}", unread_lines.join(", ")).into())],
                     ),
                 ),

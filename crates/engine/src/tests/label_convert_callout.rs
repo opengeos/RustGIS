@@ -197,9 +197,10 @@ fn a_saved_line_setting_the_layer_cannot_read_is_kept_and_said_on_opening() {
         fields.as_array().unwrap().iter().find(|f| f["ty"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(ty))).map(|f| f["name"].clone())
     };
     let (number, text) = (named("double").or_else(|| named("integer")).expect("a number field"), named("text").expect("a text field"));
-    let said = |setting: serde_json::Value| {
+    let said_with = |setting: serde_json::Value, labels_on: bool| {
         let mut v = clean.clone();
         v["maps"][0]["layers"][0]["labels"]["callout_from"] = setting;
+        v["maps"][0]["layers"][0]["labels"]["enabled"] = json!(labels_on);
         let s = Session::new(Project::from_json(&v.to_string()).unwrap());
         let kept = s.map().layers[0].labels.default.callout_from.is_some();
         let notes: Vec<String> = s
@@ -210,11 +211,15 @@ fn a_saved_line_setting_the_layer_cannot_read_is_kept_and_said_on_opening() {
             .collect();
         (kept, notes)
     };
+    let said = |setting: serde_json::Value| said_with(setting, true);
     assert_eq!(said(json!([number, number])), (true, vec![]));
+    // Labels that are off draw nothing, so there is no line to lose and nothing is said.
+    assert_eq!(said_with(json!(["no_x", "no_y"]), false), (true, vec![]));
     for bad in [json!(["no_x", "no_y"]), json!([number, "no_y"]), json!([text, number])] {
         let (kept, notes) = said(bad.clone());
         assert!(kept, "{bad}: kept, the fields may be back by the next open");
         assert!(notes.len() == 1 && notes[0].contains("drawn without a line until the fields return"), "{bad}: {notes:?}");
+        assert!(notes[0].contains("give as numbers") && !notes[0].contains("doesn't have"), "{bad}: {notes:?}");
     }
 }
 
@@ -338,6 +343,7 @@ fn pasted_symbology_with_labels_off_does_not_carry_a_line_setting_to_a_layer_wit
 fn an_unread_line_setting_is_said_on_opening_and_not_by_a_later_repair() {
     let mut v: serde_json::Value = serde_json::to_value(&world().project).unwrap();
     v["maps"][0]["layers"][0]["labels"]["callout_from"] = json!(["no_x", "no_y"]);
+    v["maps"][0]["layers"][0]["labels"]["enabled"] = json!(true);
     let mut p = Project::from_json(&v.to_string()).unwrap();
     let said = |notes: Vec<String>| notes.iter().filter(|t| t.contains("drawn without a line")).count();
     assert_eq!(said(p.normalize_opened(false).into_iter().map(|(_, n)| n.english()).collect()), 1);

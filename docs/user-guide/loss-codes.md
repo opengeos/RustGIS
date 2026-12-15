@@ -448,8 +448,8 @@ or with them as text, is refused instead). Refreshing a service, replacing a Geo
 contents or opening a project whose layer lacks the fields keeps the setting and says so: the
 labels are drawn without a line, and the lines come back when the fields do.
 
-**What to do:** Convert the layer again in a system that can be given in longitude and latitude, or
-draw the line yourself; for a saved setting, convert the layer's labels again.
+**What to do:** Convert the layer again in a coordinate system that can give longitude and
+latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.
 
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
