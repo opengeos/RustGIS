@@ -34,7 +34,7 @@ fn cached_sample_projects_have_distinct_instance_ids() {
 
 #[test]
 fn worldview_swaps_only_untouched_sample_countries() {
-    sample::keep_downloads(false);
+    isolate();
     use sample::{Detail, View, Worldview, swap_countries};
     let countries = |s: &Session| s.map().layer_by_name("Countries").unwrap().dataset.features.len();
     // Japan's view, which no other test uses, given countries that differ from the built-in ones
@@ -80,7 +80,7 @@ fn worldview_swaps_only_untouched_sample_countries() {
 
 #[test]
 fn a_worldview_download_that_isnt_countries_is_refused() {
-    sample::keep_downloads(false);
+    isolate();
     use sample::{Detail, View, Worldview};
     let korea = View::new(Worldview::from_code("kor").unwrap(), Detail::Simplified);
     for bad in [b"\xff\xfe".to_vec(), b"<html>404</html>".to_vec(), sample::CITIES.as_bytes().to_vec()] {
@@ -100,7 +100,7 @@ fn a_worldview_download_that_isnt_countries_is_refused() {
 
 #[test]
 fn an_original_worldview_downloads_gzipped() {
-    sample::keep_downloads(false);
+    isolate();
     use sample::{Detail, View, Worldview};
     let gzip = |text: &[u8]| {
         let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
@@ -2304,6 +2304,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             level: None,
             dash: None,
             markers: None,
+            arrow: None,
         },
         LineStroke {
             color: Some(Rgba::rgb(0xFF, 0x8C, 0)),
@@ -2314,6 +2315,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             level: None,
             dash: None,
             markers: None,
+            arrow: None,
         },
         LineStroke { offset: -2.0, ..LineStroke::default() },
     ];
@@ -5241,8 +5243,10 @@ fn a_texture_outside_its_range_in_a_file_is_set_and_said() {
         let path = std::env::temp_dir().join(format!("rustgis-relief-range-{}-{nanos}.rgis", std::process::id()));
         std::fs::write(&path, fixture.to_string()).unwrap();
         let mut s = new_session(Project::default());
-        let _ = s.run("project.open", &json!({"path": path.display().to_string()}));
+        let done = s.run("project.open", &json!({"path": path.display().to_string()}));
         let _ = std::fs::remove_file(&path);
+        // A fixture that fails to open says why, rather than a NaN texture and no notice.
+        done.unwrap();
         let texture = match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
             Some(rustgis_map::RasterRenderer::ShadedRelief { texture, .. }) => *texture,
             _ => f64::NAN,
@@ -5570,6 +5574,9 @@ fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
         assert!(s.run("labels.move", &p).is_err(), "{bad}");
     }
     assert_eq!(moved(&s)[0].at, [1.0, 3.0]);
+    // A row of a layer that isn't there: the layer's error, not the row's.
+    let error = s.run("labels.move", &json!({"layer": "No Such Layer", "row": 3, "to": [1, 1]})).unwrap_err();
+    assert!(error.contains("No Such Layer") && !error.contains("loaded rows"), "{error}");
     // Left out by the definition query: moved, and said.
     s.run("layer.definitionQuery", &json!({"layer": id, "where": others})).unwrap();
     let mark = s.notice_mark();
@@ -7091,6 +7098,7 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         renderer: project.maps[0].layers[0].renderer.clone(),
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
+        stroke_repairs: Default::default(),
         levels_unread: 0,
     });
     project.offline_areas.push(rustgis_engine::project::OfflineArea {
@@ -11323,7 +11331,8 @@ fn contingent_values_refuse_more_combinations_than_they_hold() {
     let combos: Vec<Value> = (0..100_001).map(|i| json!([i, "paved"])).collect();
     let p = json!({"layer": "Roads", "name": "Big", "fields": ["kind", "surface"], "combos": combos});
     let err = s.run("data.contingentValues", &p).unwrap_err();
-    assert_eq!(err, "contingent values hold at most 100000 combinations, not 100001");
+    assert!(err.starts_with("contingent values hold at most 100000 combinations, not 100001; "), "{err}");
+    assert!(err.contains("data.attributeRule"), "{err}");
     assert!(s.map().layer_by_name("Roads").unwrap().design.contingent.is_empty(), "nothing is kept, not the first 100000");
     // At the limit, every combination is kept.
     let combos: Vec<Value> = (0..100_000).map(|i| json!([i, "paved"])).collect();

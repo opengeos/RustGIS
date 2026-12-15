@@ -70,11 +70,12 @@ fills the window rather than a strip under the map, with the same layer or table
 current cell and selected rows. It is the same table, not a copy: a row selected in it is selected
 on the map at once, and the other way round. **Attach**, or closing the window, puts it back under
 the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached": false}`; the other
-of the two without it; with no table open, it only puts the window back). Closing the table (**×**) closes its window too, and the next table opened
-(++ctrl+t++) opens in a window again until it is attached. In the desktop window the shortcuts with
-Ctrl (⌘) work as in the app, acting on the table (++ctrl+a++ selects all its rows), the arrow keys
-and Enter move and open the current cell, and other keys stay in the window. A modal dialog, a
-question or the command search comes up in the main window, which comes forward; the table waits,
+of the two without it; with no table open, it only puts the window back). Closing the table (**×**)
+closes its window too, and the next table opened (++ctrl+t++) opens in a window again until it is
+attached. In the desktop window the shortcuts with Ctrl (⌘) work as in the app, acting on the
+table (++ctrl+a++ selects all its rows), the arrow keys and Enter move and open the current cell,
+and other keys stay in the window. A modal dialog, a question or the command search comes up in
+the main window, which comes forward; the table waits,
 greyed, and says why. Whether the table is in its window, and where the desktop window was and how
 large, are kept in your settings (not the project, as the monitors belong to the computer) and come
 back the next time the app starts; a window whose place is on a monitor no longer there opens over
@@ -109,9 +110,9 @@ Undo takes the rename back. Scripts and the Assistant rename a column with `edit
 deviation of a number column in a small window, without making a table. With **Selected only** on
 it covers the selected rows, otherwise every row; the window says which. Rows the layer's
 definition query hides are left out, of the selection too, as the tools read a layer; the window
-and a notice say how many. A query that hides every row gives no numbers rather than an error, and
-a query that no longer reads isn't applied, with a notice. Empty values are counted
-apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
+and a notice say how many. A query that hides every row gives a count and sum of 0, with no
+mean, minimum, maximum or standard deviation, rather than an error, and a query that no longer
+reads isn't applied, with a notice. Empty values are counted apart, and numbers that aren't finite (NaN, infinity) are left out and counted in a notice. The
 standard deviation is the population one (divided by n), as in Summary Statistics. A column of
 whole numbers is added up exactly, so a sum, minimum or maximum past 2^53 keeps all its digits;
 when a column mixes whole numbers past 2^53 with decimals, a notice says how many were rounded. A
@@ -667,8 +668,8 @@ query, time window or display filters hide and saying how many (none, if they hi
 an optional `invert` (`"No"` or `"Yes"`), and a `mode` (**new** by default, **add**, **remove**,
 or **subset**, as in `select.byAttributes`; the notice and `selected` count report the resulting
 selection, which, as with `select.byAttributes`, keeps and counts a feature selected before the
-layer's definition query hid it under add and remove, and drops it under subset). Summarize Within counts the
-selected points against **all** input polygons, and Calculate Geometry Attributes updates **all**
+layer's definition query hid it under add and remove, and drops it under subset). Summarize Within summarizes the
+selected points, lines or polygons against **all** input polygons, and Calculate Geometry Attributes updates **all**
 rows, including the ones a definition query hides: the run says how many. For tools that create a map layer, `output` is the layer name; `vectorToPmtiles`
 uses it as a file destination.
 
@@ -1269,13 +1270,37 @@ For line layers, Dissolve also:
   leaving branches separate. Passing `unsplit: true` on a polygon layer is ignored with a notice.
 
 **Summarize Within**
-(`countPoints`) copies the polygons and adds `point_count`, the points inside each polygon or on
-its edge; a point where polygons overlap counts in each of them. It takes a polygon layer and a
-point layer, and refuses others (a layer with no geometry at all is taken, and meets nothing): to
-share numeric fields' sums out to zones by area, use Tabulate Intersection. A line or polygon in
-the point layer (read from a file of mixed geometries), or a feature with no geometry, is left
-out, with its values, and the tool says how many. A zone with no geometry, or a point or line,
-holds no point: it keeps a `point_count` of 0, and the tool says how many such zones there are.
+(`countPoints`) summarizes points, lines or polygons (`points`) inside each polygon of `polygons`
+(non-polygon zone layers are refused; a layer with no geometry at all is taken and meets nothing):
+
+- **Points** add `point_count`, the points inside each polygon or on its edge; a point where
+  polygons overlap counts in each of them.
+- **Lines** add `line_count` and geodesic length inside each polygon in `length_<unit>` (`lengthUnit`:
+  `m`, `km`, `ft` or `mi`; default `km`).
+- **Polygons** add `polygon_count` and geodesic area inside each polygon in `area_<unit>` (`areaUnit`:
+  `m2`, `km2`, `ha`, `ac`, `ft2` or `mi2`; default `km2`).
+
+Lengths and areas are summed feature by feature: where two summary lines or polygons overlap inside
+a zone, the overlap counts once for each of them, as each one's share of a `SUM` does, so `area_<unit>`
+can be more than the zone's own area. To measure the area the summary polygons cover once, dissolve
+them first. A line not split at the antimeridian has its share taken the long way round, as the map
+draws it, and the tool says so ([`approximated.overlay-share`](loss-codes.md#approximated.overlay-share)).
+A feature's share of a zone, which weights `SUM`, is measured as the overlay cuts it: a polygon's
+by its area with edges straight on the map, as in Tabulate Intersection, and a line's by its length
+on the ground along its segments as the map draws them, so the zones that divide a feature share
+out its value once. `area_<unit>` and `length_<unit>` measure each part on the ground between its
+vertices, as Calculate Geometry does, so for a feature with long east-west edges a zone's share
+can differ from its part of the feature's ground area or length.
+
+A feature in the summary layer with no geometry, coordinates that aren't finite (for points, none
+that is), no length or area, or a geometry of another kind (read from a file of mixed geometries) is left out, with its values,
+and the tool says how many. A zone with no geometry, or a point or line, holds no feature: with
+`keepAll: true` (the default) it keeps a count of 0 and area/length of 0, and the tool says how
+many such zones there are; `keepAll: false` drops zones that meet no summary feature. Give
+`groupField` (a field or list of fields of the summary features) to also produce a standalone table
+`<output>_Groups` with one row per `(zone_row, group value)` pair holding its count and, for lines
+or polygons, its geodesic length or area. `zone_row` is the zone's row in the input polygon layer,
+counted from 0, also with `keepAll: false`, which leaves rows out of the output layer.
 
 Both tools take `statistics` to add summary fields: the list Summary Statistics takes, with the
 same statistics, rules for text fields, empty values and output types (above), and `separator`
@@ -1284,21 +1309,30 @@ for `CONCATENATE`. Each pair adds a field `<STAT>_<field>` after the tool's own 
 ```text
 gp.run={"tool":"dissolve","params":{"input":"parcels","field":"county","statistics":[{"field":"pop","statistic":"SUM"},{"field":"owner","statistic":"FIRST"}]}}
 gp.run={"tool":"countPoints","params":{"polygons":"districts","points":"schools","statistics":[{"field":"pupils","statistic":"MEAN"}]}}
+gp.run={"tool":"countPoints","params":{"polygons":"zones","points":"lakes","areaUnit":"km2","statistics":[{"field":"capacity","statistic":"SUM"}],"groupField":"kind"}}
 ```
 
 The first adds `SUM_pop` and `FIRST_owner` after `county` and `count` (and `length_km` on line
-layers); the second adds `MEAN_pupils` after the districts' fields and `point_count`. Dissolve's
-statistics are of the input's fields, over exactly the records merged into each feature: a record
-without a polygon or line is left out of them, as it is of `count`. On line layers, statistics run
-over all merged records (so `SUM` of a length field still counts repeated segments — the notice says
-so; use `length_km` for the dissolved length). Summarize Within's are of the point layer's fields,
-over the points `point_count` counts; a polygon with no points (or no geometry) gets a `COUNT`,
-`UNIQUE` and `NULLS` of 0 and empty other statistics. Both use only the selected records or
-points when there is a selection, taken in record order for `FIRST`, `LAST` and `CONCATENATE`. A
-summary field can't share a name, in any case, with another output field: Dissolve's dissolve
-field, `count`, `length_km` (on lines), a field of Summarize Within's polygons, or another summary
-field. In the Tools pane, use **Add statistic** as in Summary Statistics. Without `statistics`,
-neither tool adds fields.
+layers); the second adds `MEAN_pupils` after the districts' fields and `point_count`; the third adds
+`polygon_count`, `area_km2` and `SUM_capacity`, plus a `zones_Summarize_Groups` table grouped by
+`kind`. Dissolve's statistics are of the input's fields, over exactly the records merged into each
+feature: a record without a polygon or line is left out of them, as it is of `count`. On line layers,
+statistics run over all merged records (so `SUM` of a length field still counts repeated segments — the notice says
+so; use `length_km` for the dissolved length). Summarize Within's are of the summary
+layer's fields, over the features counted in each zone; for line and polygon summary features,
+`weighted` (default `true`) shares `SUM` by the fraction of each feature's length or area inside the
+zone and weights `MEAN` by the length or area inside, while other statistics stay unweighted. Set
+`weighted: false` to use each feature's whole value in every zone it meets (the tool emits a notice
+saying so); for point input, `weighted: false` is ignored with a notice. A polygon with no features
+(or no geometry) gets a `COUNT`, `UNIQUE` and `NULLS` of 0 and empty other statistics. Both use
+only the selected records or summary features when there is a selection, taken in record order for
+`FIRST`, `LAST` and `CONCATENATE`. A summary field can't share a name, in any case, with another
+output field: Dissolve's dissolve field, `count`, `length_km` (on lines), a field of Summarize
+Within's polygons (or its count and area/length fields), or another summary field. Summarize
+Within's own count and area/length fields (`point_count`, `line_count`, `polygon_count`,
+`length_<unit>`, `area_<unit>`) get a `_2`, `_3`, … suffix when `polygons` already has a field of
+that name, keeping the existing field and noting the rename in the result. In the Tools pane, use
+**Add statistic** as in Summary Statistics. Without `statistics`, neither tool adds summary fields.
 
 **Pivot Table** (`pivotTable`) turns the values of one field into fields of their own. It makes a
 standalone table with a row for each combination of values of the row `fields` (one field, or
@@ -1797,18 +1831,24 @@ For plural field parameters, each choice appends a name, separated by a comma (o
 text already uses that separator). Follow the parameter's help if its runner needs different
 list syntax, and check the tool's own help for what a weight field left blank means.
 
-- Raster inputs are passed as their own files; vector layers (or their selection) are written
-  in the first raster input's coordinate system, or, with no raster input, the UTM zone around
-  the data. The latter uses metres; data spanning more than 40° of longitude stays in degrees.
-  With no raster input, the run's messages name that system. A tool that measures on the plane
+- Raster inputs are passed as their own files; vector layers (or their selection) are written in
+  the first raster input's coordinate system, or, with no raster input, the UTM zone around the
+  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. With
+  no raster input, the run's messages name that system. A tool that measures on the plane
   measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
   of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and
-  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths gain more than 0.5%,
-  the message also says how far, and by how much at most. To measure such data, make a layer of
-  the part within a few degrees of one zone with **Make Layer From Selected Features**
-  (`select.layerFromSelection`) and run the tool on it, since a selection alone is staged in its
-  whole layer's zone; or measure lengths and areas on the ellipsoid with **Calculate Geometry**
-  (`edit.calculateGeometry`).
+  areas 0.9%, 3.8% and 11%. Where the data reach far enough that lengths would gain more than
+  0.5% (about 6° from the meridian at the equator, 6.4° at 22°), a run of any GeoLibre tool other
+  than **Reproject Vector**, which converts rather than measures, is refused, saying how far they
+  reach and by how much. RustGIS can't tell which tools measure, so tools that don't are refused
+  too. The zone is chosen around whole layers, but how far they reach is measured over what is
+  staged, so a selection near the zone's meridian runs. To run the tool on such data, make a
+  layer of the part in one zone with **Make Layer From Selected Features**
+  (`select.layerFromSelection`) and run it on that, one zone at a time (a selection alone is
+  staged in its whole layer's zone). Or, on the desktop or command line, export the layers in one
+  projected system that suits the whole area, such as an equal-area one for areas
+  (`share.exportLayer` with a `crs`), and run the tool on the exported files by their paths: a
+  file named by its path is passed as it is, in its own system.
 - The runner writes vector outputs as GeoJSON, usually in WGS 84 longitude/latitude.
   **Reproject Vector**'s output is then held in the system you asked for (its EPSG code, or an ESRI
   code EPSG lacks, as the coordinate system boxes read a number), so it exports in that system by
@@ -1865,7 +1905,7 @@ click them on the map:
 
 | Workflow | What it does |
 | --- | --- |
-| Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (`(b4-b3)/(b4+b3)`), remapping, thresholds, resampling |
+| Raster Functions | Slope in degrees or percent, aspect, hillshade (8-bit shades from 1 to 255, with 0 for no data), NDVI, band math (functions, conditions and other raster layers, e.g. `con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)`), remapping, thresholds, resampling |
 | Function Editor | Chains raster functions, each on the previous output |
 | Process | Clips a raster to the view or to a polygon layer, or resamples it ([below](#zonal-statistics-and-polygon-clipping)) |
 | Mosaic Rasters | Joins tiles of one grid into one raster, in the order listed, and can write it to a GeoTIFF ([under Imagery](#imagery)) |
@@ -1959,6 +1999,37 @@ from its low end up to, but not including, its high end: `[21, 22, 1]` maps clas
 `[21, 21, 1]` matches nothing. The first range that matches a cell wins. One notice lists the
 ranges that can match nothing, and another says when a remap, or a suitability whose criteria
 score no cell in common, leaves no cells with values.
+
+**Band Math** (`raster.function` with `"function": "bandMath"`) evaluates a cell-by-cell expression
+on the primary raster (`layer`), whose grid sets the output grid:
+
+- **Variables:** `b1`, `b2`, … for bands of `layer`, or a quoted raster layer name (`'cover'` for
+  band 1, `'cover'.b2` for band 2; write `''` inside single quotes for a literal apostrophe).
+  `nodata` is a NoData literal.
+- **Arithmetic & power:** `+`, `-`, `*`, `/`, unary `-`/`+`, parentheses, and `^` (right-associative,
+  binding tighter than unary minus on its left: `-2^2 = -4`, `2^3^2 = 512`, `2^-3 = 0.125`).
+- **Functions** (case-insensitive): `sqrt(x)`, `pow(a, b)`, `abs(x)`, `exp(x)`, `ln(x)`, `log10(x)`,
+  `round(x)` (half away from zero), `floor(x)`, `ceil(x)`, `int(x)` (truncate toward zero),
+  `min(a, b, …)`, `max(a, b, …)`.
+- **Comparisons & logic** (case-insensitive, returning `1` for true and `0` for false):
+  `<`, `<=`, `>`, `>=`, `==`, `!=`, and `not`, `and`, `or`, with precedence
+  arithmetic > comparison > `not` > `and` > `or`.
+- **Conditions & NoData:** `con(cond, a, b)` (where `b` is optional and defaults to NoData when
+  `cond` is false), `setnull(cond, a)` (NoData when `cond` is true, else `a`), and `isnull(x)` (`1`
+  when `x` is NoData, else `0`). Any NoData operand makes the result NoData, except `isnull` (which
+  tests for it) and `con`/`setnull` (which only evaluate the chosen branch; a NoData condition
+  produces NoData). Non-finite results (division by zero, `sqrt` of a negative number, `ln` of zero)
+  become NoData, and finite results past the 32-bit float range are stored as NoData with a notice.
+  Unknown names are refused before running with the list of known functions and variables.
+- **Other raster layers:** Another layer already on `layer`'s grid (same size, transform and
+  coordinate system) is read directly with no notice. A layer on another grid or coordinate system
+  is resampled onto `layer`'s grid using the same projection code as `raster.project` (`nearest` by
+  default for integer rasters, `bilinear` otherwise, or an explicit `"resampling"` parameter:
+  `nearest`, `bilinear`, `cubic`, `average`, or `mode`), with one
+  [`approximated.resampled`](loss-codes.md#approximated.resampled) notice naming each resampled
+  layer (for example, `"cover resampled onto dem's grid, nearest"`). Cells outside a resampled
+  layer are NoData. Resampled bands and the output must fit within this computer's `rasterSamples`
+  memory budget, and a `layer` too large to read whole at its full size is refused: clip it first.
 
 Network routing solves each edge length on WGS 84 and reuses the most recent network graph
 across repeated routes, including command, model and script loops. Editing the network, changing
@@ -2275,9 +2346,22 @@ their name.
   out in the background with the script; one run from the command line or the assistant runs
   where the command runs.
 - **Save** keeps the model in the project; **Export** writes it as a `*.model.json` file, which
-  **Import** (or dropping the file on the window) opens again. A model from a file may not read
-  or write files, use the network or run other software, including plugin and GeoLibre tools. **Copy Command** copies a `model.run` command that runs the model from the
-  Script pane, the command line or Python.
+  **Import** (or dropping the file on the window) opens again. A model from a file may not read or
+  write files, use the network or run other software, including plugin and GeoLibre tools. **Copy
+  Command** copies a `model.run` command that runs the model from the Script pane, the command line
+  or Python. **Copy as Script** (or `model.script`) copies the model as script lines instead, one
+  `gp.run` per tool in run order, to carry on from there. Every layer a line makes is named by the
+  line, a name not yet on the map: an output node's, the tool's own output name, or the tool's. The
+  layers and feature counts are those of a run; results without an output node may be named
+  differently. An output keeps the name it asks for even where a run would number it, because a
+  temporary result took that name by default. Intermediate layers are kept (their `layer.remove`
+  lines are written commented out). Refused with a reason: a model from a file; a model saved as
+  steps, asked for by name; a tool that writes a file; a tool whose result's name isn't known before
+  it runs (Split, Kriging, Join Field, Flowpath Characteristics, GeoLibre and plugin tools); a tool
+  that reads one that makes no new layer (a selection, a change in place, a table), or an output
+  node after one; a layer typed into a tool that isn't on the map; and a result name over 200
+  characters. Run the script on a map that doesn't yet have its layers: a taken name gets a number,
+  and the next line would read the old layer.
 
 Import checks declared model and web-tool versions before interpreting their contents. Unsupported
 versions, unreadable nodes, connections or steps, and unknown file, graph, node, connection or step
@@ -2552,7 +2636,7 @@ and a **Mann–Kendall** test of whether the trend is significant.
   - a raster of several bands, a date each, as Earth Engine and openEO export, dated by the bands'
     names (the descriptions GDAL writes in the file, or in an `.aux.xml` next to it: `NDVI
     2024-06-01`) or `dates`: `{"layer": "ndvi_2015_2024", "dates": ["2015", "2016", …]}`;
-  - a STAC collection's band (desktop), read in place from its cloud-optimised GeoTIFFs over an
+  - a STAC collection's band, read in place from its cloud-optimised GeoTIFFs over an
     area, as Add as Time Series finds them (see [Web data](web-data.md)): `{"url":
     "https://data.inpe.br/bdc/stac/v1", "collection": "mod13q1-6.1", "asset": "NDVI", "bbox": [-46,
     -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`. Each date's files (a grid tile each,
@@ -2568,9 +2652,10 @@ and a **Mann–Kendall** test of whether the trend is significant.
     (`raster:bands` `nodata`). Where two tiles' files overlap on a date (items without a tile
     name are told apart by footprint), a cell is the mean of their values, while the data cube on
     the map shows one of them. This source is given as parameters (a script, the assistant, the
-    command line); `cube.trend` waits for the search and the reads with no Cancel, the app with
-    it, as for a Zarr store's address, so keep the area and period small there, or run a large
-    one from the command line (see **Long runs** below).
+    command line); on the desktop, `cube.trend` waits for the search and the reads with no Cancel,
+    the app with it, as for a Zarr store's address, so keep the area and period small there, or
+    run a large one from the command line (see **Long runs** below). The web app reads it too
+    (see **In the web app** below).
   - an entry of the catalog of data cubes (see [Web data](web-data.md)), by its id: `{"cube":
     "bdc-mod13q1-ndvi", "bbox": [-46, -10.95, -40.35, -2.7], "start": "2001", "end": "2025"}`
     fills in the collection's API, band, cell size and cloud cap, or a Zarr entry's store and
@@ -2606,7 +2691,21 @@ and a **Mann–Kendall** test of whether the trend is significant.
   16-day composites (645 × 984 cells × 576 dates) is six pieces. Its area is up to 25 million
   cells. The seasonal test compares only pairs within a season, so its time limit counts those.
   It runs in the background with progress and Cancel.
-- **Long runs:** in the app, a trend run from the Script pane or the assistant waits with no
+- **In the web app:** a STAC collection's trend or summary (`cube.trend`, `cube.reduce`) runs in
+  the browser too, from Trend Analysis, Command Search, a script or the assistant. The call
+  answers `{"pending": true, "summary": n}` at once, the dates are read one after another while
+  the status bar shows the progress and Cancel, and the layers are added once read, as one step of
+  Undo (a script's later lines run before they are added; a failure or a Cancel is said). They are
+  added to the map they were asked for on: with another map shown when they land, nothing is
+  added and that is said, and so is a caller (the assistant, a plugin) stopped since. Items
+  whose files are reached through signed addresses (the Planetary Computer's) are refused, as on
+  the desktop. A public bucket's region isn't probed there: an `s3://` file is read at the region
+  its address names, else at AWS's global endpoint, and a bucket that endpoint doesn't reach
+  (Digital Earth Africa's) fails when its file is read, naming it. The browser's limits apply (16
+  million values a piece, 50 million pairs of dates for a trend), the summaries waiting to be
+  added hold at most 512 MB together, and the files' servers have to allow the browser's requests
+  (CORS). A layer, a raster's bands or a Zarr variable is worked out in the call, as before.
+- **Long runs:** in the desktop app, a trend run from the Script pane or the assistant waits with no
   Cancel, so it takes a tenth of the panes' limit on pairs compared (2 billion), as Python does.
   `rustgis-cli run`, where nothing but a shell waits on it, takes the panes' limit (20 billion):
   Piauí's 576 composites at about 1 km with the seasonal test (about 4.4 billion pairs)
@@ -2712,7 +2811,8 @@ and firstDate is the data cube summary's only.
   **modeCount**, **variety**, **changes**, **longestRunLength** and **frequency** give 0 where a cell
   never had a value, and **mode** and **longestRun** give none.
 - **Size:** the slices are folded into running totals as they are read, so a long period takes no
-  more memory than a short one; a STAC collection's area is read in pieces, as for a trend. The
+  more memory than a short one; a STAC collection's area is read in pieces, as for a trend (the
+  web app reads it as it reads a trend's: see **In the web app** under Trend analysis). The
   outputs hold up to 32 million values (cells times groups; 8 million in the web app). A summary by
   month keeps every month's totals while it reads, up to five times the outputs' memory for
   **std** (three for mean, min, max, sum and countAbove), so a large area by month may need a

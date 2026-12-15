@@ -1878,10 +1878,11 @@ pub(crate) fn tiled_inputs(
         if rl.overview_reading() {
             return Err(format!("{}: {}", l.name, super::raster::OVERVIEW_PENDING));
         }
+        // A layer with no pixels says why (the error its read gave), by name, rather than being
+        // passed over or refused in words that name neither.
         if tiled == Tiled::Overview {
-            if let Some(overview) = rl.data.as_ref()
-                && let Some((fw, fh)) = overview.overview
-            {
+            let overview = super::raster::pixels_of(Some(rl), &l.name, String::new)?;
+            if let Some((fw, fh)) = overview.overview {
                 held_overviews.push(format!(
                     "{} at the {} × {} overview of the {fw} × {fh} raster it holds",
                     l.name, overview.width, overview.height
@@ -1889,7 +1890,8 @@ pub(crate) fn tiled_inputs(
             }
             continue;
         }
-        let displayed = rl.data.as_deref().ok_or("the raster pixels are unavailable. Use Reload Data")?;
+        let pixels = super::raster::pixels_of(Some(rl), &l.name, String::new)?;
+        let displayed = &*pixels;
         // In the units the layer holds.
         let (r, count, lost) = read_tiled(&l.name, path, displayed, &rl.open_guard)?;
         held.push(count);
@@ -1903,8 +1905,9 @@ pub(crate) fn tiled_inputs(
             held_overviews.join("; ")
         ));
     }
-    messages.extend(tiled_read_notes(&said, "the tool's"));
-    losses.extend(tiled_read_losses(&said));
+    let (plain, lost) = tiled_read_said(&said, "the tool's");
+    messages.extend(plain);
+    losses.extend(lost);
     Ok(read)
 }
 
@@ -2046,11 +2049,36 @@ pub(crate) fn tiled_read_losses(read: &[ReadNote]) -> Vec<LossMessage> {
     by.into_iter().map(|(code, all)| LossMessage { code, text: format!("as the file was read for the run: {}", all.join("; ")) }).collect()
 }
 
+/// All a run says of the raster files read in place it read again from their file: the plain
+/// notes of [`tiled_read_notes`], and its losses with [`tiled_read_losses`]'s, one per code, so
+/// values rounded as they were read and values scaled to 0 are one [`LossCode::ChangedRounded`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn tiled_read_said(read: &[ReadNote], whose: &str) -> (Vec<String>, Vec<LossMessage>) {
+    let (mut plain, mut losses) = (Vec::new(), Vec::<LossMessage>::new());
+    for note in tiled_read_notes(read, whose) {
+        match note.loss {
+            Some(code) => losses.push(LossMessage { code, text: note.text }),
+            None => plain.push(note.text),
+        }
+    }
+    for lost in tiled_read_losses(read) {
+        match losses.iter_mut().find(|l| l.code == lost.code) {
+            Some(same) => {
+                same.text.push_str("; ");
+                same.text.push_str(&lost.text);
+            }
+            None => losses.push(lost),
+        }
+    }
+    (plain, losses)
+}
+
 /// What a run says of the raster files read in place it read again from their file
 /// ([`read_tiled`]): one notice of each kind, naming each raster. `whose` says whose results are
-/// built on values rounded as they were read.
+/// built on values rounded as they were read; those are a loss ([`LossCode::ChangedRounded`]),
+/// the levels read an ordinary note.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<String> {
+pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<rustgis_data::loss::Note> {
     let (mut rounded, mut overviews) = (Vec::new(), Vec::new());
     for ReadNote { name, rounded: n, overview, part, at_most, some, .. } in read {
         if *some {
@@ -2070,13 +2098,16 @@ pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<String> {
     }
     let mut notes = Vec::new();
     if !rounded.is_empty() {
-        notes.push(format!(
-            "values rounded to 32-bit floats as the file was read for the run, {whose} results built on them: {}",
-            rounded.join("; ")
+        notes.push(rustgis_data::loss::Note::loss(
+            LossCode::ChangedRounded,
+            format!(
+                "values rounded to 32-bit floats as the file was read for the run, {whose} results built on them: {}",
+                rounded.join("; ")
+            ),
         ));
     }
     if !overviews.is_empty() {
-        notes.push(format!("read at the finest level each can hold: {}", overviews.join("; ")));
+        notes.push(rustgis_data::loss::Note::plain(format!("read at the finest level each can hold: {}", overviews.join("; "))));
     }
     notes
 }
@@ -2362,6 +2393,14 @@ fn streamed_inputs(
                 Some((_, mask)) if l.id == mask.id => loaded_mask.take(),
                 _ => None,
             };
+            let narrowed = match narrowed {
+                Some(read) => Some(read),
+                None => fields_alone(l, spec, params, has_environment_extent)
+                    .map(|keep| l.load_fields_counted(&keep))
+                    .transpose()
+                    .map_err(|e| format!("{}: {e}", l.name))?
+                    .flatten(),
+            };
             let (ds, unread) = match narrowed {
                 Some(read) => read,
                 None => whole(l)?,
@@ -2371,6 +2410,30 @@ fn streamed_inputs(
         }
     }
     Ok((full, said))
+}
+
+/// The fields of `l` a tool reads when it reads nothing else of it ([`rustgis_analysis::fields_read`]),
+/// so that a layer read in place is read for those alone: a few columns of a large table rather
+/// than every field and geometry. `None` when the run reads more of it: an environment extent
+/// (which places its rows), a definition query (whose fields and geometry it tests), or the layer
+/// named by another of the tool's parameters too.
+fn fields_alone(
+    l: &rustgis_map::Layer,
+    spec: Option<&rustgis_analysis::ToolSpec>,
+    params: &Value,
+    has_environment_extent: bool,
+) -> Option<Vec<usize>> {
+    if has_environment_extent || l.definition_query.is_some() {
+        return None;
+    }
+    let spec = spec?;
+    let mut naming =
+        spec.params.iter().filter(|p| params.get(p.name).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(&l.name)));
+    let param = naming.next()?;
+    if naming.next().is_some() || layer_names(Some(spec), params).iter().filter(|n| n.eq_ignore_ascii_case(&l.name)).count() != 1 {
+        return None;
+    }
+    rustgis_analysis::fields_read(spec.id, param.name, &l.dataset, params)
 }
 
 /// Bounds the mask by all its vertices in Clip's working plane, where Clip joins the vertices
@@ -4755,6 +4818,9 @@ fn apply_with(
     // File outputs reach the message publication below only after the native atomic write.
     // Pending browser downloads return above that point and are retained on delivery instead.
     let wrote_file = matches!(&result.output, Output::File { .. });
+    // The first content a tool adds to an empty map (a generator's) is framed, as an added
+    // layer is ([`super::map_is_empty`]).
+    let empty_before = super::map_is_empty(s);
     let out = match result.output {
         Output::File { file_name, bytes } => {
             #[cfg(test)]
@@ -4920,6 +4986,9 @@ fn apply_with(
         (None, Some(Value::Array(v))) => v.iter().filter_map(Value::as_u64).filter_map(|v| u32::try_from(v).ok()).collect(),
         _ => Vec::new(),
     };
+    if empty_before && !ids.is_empty() {
+        s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
+    }
     let outputs = ids.iter().filter_map(|id| s.map().layer(*id).map(|l| l.name.clone())).collect();
     s.push_gp_record(GpRecord { tool: name, id, params, command, at, ok: true, messages: result.messages, millis, outputs });
     if s.project.gp_history.len() > 500 {
@@ -4928,10 +4997,18 @@ fn apply_with(
     Ok((out, messages))
 }
 
-/// Says what reading a plugin tool's inputs lost, each as a loss with its code, under the tool's name.
+/// Says what reading a tool's inputs lost, as losses with their codes under the tool's name: one
+/// notice of each kind, what the inputs said of it joined, whichever input or read gave it.
 fn say_input_losses(s: &mut Session, tool: &str, lost: Vec<LossMessage>) {
+    let mut by: Vec<(LossCode, Vec<String>)> = Vec::new();
     for loss in lost {
-        publish_tool_loss(s, loss.code, &format!("{tool}: {}", loss.text), false);
+        match by.iter_mut().find(|(c, _)| *c == loss.code) {
+            Some((_, all)) => all.push(loss.text),
+            None => by.push((loss.code, vec![loss.text])),
+        }
+    }
+    for (code, all) in by {
+        publish_tool_loss(s, code, &format!("{tool}: {}", all.join("; ")), false);
     }
 }
 
@@ -4947,6 +5024,18 @@ fn publish_tool_loss(s: &mut Session, code: LossCode, text: &str, written: bool)
 #[cfg(test)]
 mod file_tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rounding_on_read_and_scaling_to_zero_are_one_notice() {
+        let scaled = rustgis_data::raster::ScaleCounts { underflowed: 3, ..Default::default() };
+        let read = [ReadNote::rounded("a", 5), ReadNote::rounded("b", 0).losses(scaled)];
+        let (plain, losses) = tiled_read_said(&read, "its");
+        assert!(plain.is_empty(), "{plain:?}");
+        assert_eq!(losses.len(), 1, "{losses:?}");
+        assert_eq!(losses[0].code, LossCode::ChangedRounded);
+        assert!(losses[0].text.contains("a 5") && losses[0].text.contains("b 3 nonzero"), "{}", losses[0].text);
+    }
 
     #[test]
     fn a_plugin_tools_input_losses_are_said_with_their_codes() {
@@ -4966,6 +5055,24 @@ mod file_tests {
                 (Some(LossCode::DroppedFeature), "Make Points: Sites: 2 rows couldn't be read and were left out".to_string()),
                 (Some(LossCode::DroppedValue), "Make Points: Sites: 1 value isn't a date and was read as empty, in 'day'".to_string()),
             ]
+        );
+        // One kind from two inputs (a streamed one and a raster read in place): one notice.
+        let mark = s.notice_mark();
+        let lost = vec![
+            LossMessage { code: LossCode::ChangedRounded, text: "Sites: 3 values rounded".into() },
+            LossMessage {
+                code: LossCode::ChangedRounded,
+                text: "as the file was read for the run: dem 2 nonzero value(s) scaled to 0".into(),
+            },
+        ];
+        say_input_losses(&mut s, "Zonal", lost);
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect();
+        assert_eq!(
+            said,
+            [(
+                Some(LossCode::ChangedRounded),
+                "Zonal: Sites: 3 values rounded; as the file was read for the run: dem 2 nonzero value(s) scaled to 0".to_string()
+            )]
         );
     }
 
@@ -9408,5 +9515,92 @@ mod clip_read_tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows.value(0, 0), &rustgis_data::Value::Int(1));
         assert_eq!(rows.value(1, 0), &rustgis_data::Value::Int(3));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fields_alone_tests {
+    use super::*;
+    use rustgis_data::{Field, FieldType, Geometry, GeometryType, Value};
+    use rustgis_geom::Coord;
+
+    /// Points with two fields the tools below group by, a number and a field none of them names.
+    fn points() -> Dataset {
+        let fields = vec![
+            Field::new("zone", FieldType::Text),
+            Field::new("note", FieldType::Text),
+            Field::new("value", FieldType::Double),
+            Field::new("tag", FieldType::Text),
+        ];
+        let mut ds = Dataset::new("pts", GeometryType::Point, fields);
+        for i in 0..300u32 {
+            let attrs = vec![
+                Value::Text(format!("z{}", i % 7)),
+                Value::Text(format!("n{i}")),
+                Value::Float(f64::from(i) * 1.5),
+                Value::Text(format!("t{}", i % 3)),
+            ];
+            ds.push_next(Some(Geometry::Point(Coord::new(f64::from(i % 20), f64::from(i / 20)))), attrs);
+        }
+        ds
+    }
+
+    /// A tool that reads only the fields it names reads only those of a GeoPackage read in place,
+    /// with no geometry, and gives the same table and notices as on the layer read whole.
+    #[test]
+    fn a_tool_reads_only_the_fields_it_names() {
+        let dir = std::env::temp_dir().join(format!("rustgis-fields-alone-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pts.gpkg");
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(points());
+        s.run("share.exportLayer", &json!({"layer": "pts", "path": path})).unwrap();
+        let open = |stream: bool| {
+            let mut s = Session::new(crate::Project::default());
+            s.run("layer.addData", &json!({"path": path, "name": "pts", "stream": stream})).unwrap();
+            s
+        };
+        let (mut streamed, mut whole) = (open(true), open(false));
+        assert!(streamed.map().layer_by_name("pts").unwrap().is_streamed());
+        for (tool, params, read) in [
+            ("summaryStatistics", json!({"input": "pts", "field": "value", "case": "zone"}), vec!["zone", "value"]),
+            (
+                "summaryStatistics",
+                json!({"input": "pts", "statistics": [{"field": "note", "statistic": "FIRST"}, {"field": "VALUE", "statistic": "SUM"}], "case": ["tag"]}),
+                vec!["note", "value", "tag"],
+            ),
+            (
+                "pivotTable",
+                json!({"input": "pts", "fields": "zone", "pivot": "tag", "value": "value", "statistic": "SUM"}),
+                vec!["zone", "value", "tag"],
+            ),
+        ] {
+            let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == tool);
+            let (data, _) = streamed_inputs(streamed.map(), spec, &params, false).unwrap();
+            let names: Vec<&str> = data["pts"].fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, read, "{tool}");
+            assert_eq!(data["pts"].features.len(), 300, "{tool}");
+            assert!((0..300).all(|r| data["pts"].features.geometry(r).is_none()), "{tool}");
+
+            let cmd = json!({"tool": tool, "params": params});
+            let marks = (streamed.notice_mark(), whole.notice_mark());
+            streamed.run("gp.run", &cmd).unwrap();
+            whole.run("gp.run", &cmd).unwrap();
+            let said = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+            assert_eq!(said(&streamed, marks.0), said(&whole, marks.1), "{tool}");
+            let (a, b) = (&streamed.project.tables.last().unwrap().dataset, &whole.project.tables.last().unwrap().dataset);
+            assert_eq!((&a.name, &a.fields), (&b.name, &b.fields), "{tool}");
+            assert_eq!(a.features, b.features, "{tool}");
+        }
+
+        // A definition query tests its own fields: the layer is read whole.
+        let id = streamed.map().layer_by_name("pts").unwrap().id;
+        streamed.map_mut().layer_mut(id).unwrap().definition_query = Some("note <> 'n0'".into());
+        let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "summaryStatistics");
+        let params = json!({"input": "pts", "field": "value"});
+        let (data, _) = streamed_inputs(streamed.map(), spec, &params, false).unwrap();
+        assert_eq!(data["pts"].fields.len(), 4);
+        drop((streamed, whole));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

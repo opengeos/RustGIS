@@ -18,6 +18,7 @@ mod geometry_kinds;
 pub mod globe;
 pub mod graphics;
 pub mod graticule;
+pub mod ground;
 pub mod label_by;
 pub mod layout;
 pub mod lod;
@@ -52,9 +53,9 @@ pub use globe::{Globe, Projection};
 pub use raster::{RasterClassRow, RasterDefaults, RasterLayer, RasterRenderer, RasterStyle, Resampling, RowsOf, Stretch};
 pub use shapes::Shapes;
 pub use symbology::{
-    ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher, LabelPlacement, Labeling,
-    LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements, Renderer, SquareSide, SquareTo,
-    Symbol,
+    ArrowHalf, ArrowHeads, ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher,
+    LabelPlacement, Labeling, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture, Placements,
+    Renderer, SquareSide, SquareTo, Symbol,
 };
 pub use tiles::{TileKind, TileLayer};
 
@@ -172,6 +173,9 @@ pub struct Unreadable {
     /// specific report instead of also emitting its generic already-dropped-Z/M warning.
     pub zm_noted: bool,
 }
+
+/// How many rows [`Layer::drawn_rows_on`] looks at between its looks at Cancel.
+pub const GROUND_CHECK_ROWS: usize = 4096;
 
 /// What a legend counts of a layer's features (#3237), added to as they are read
 /// ([`Layer::count_for_legend`]).
@@ -412,6 +416,10 @@ pub struct Layer {
     /// place of a layer held in another system takes long enough not to do it each frame.
     #[serde(skip)]
     extent_cache: ExtentCache,
+    /// Its rings whose area is ambiguous, as last counted ([`Layer::ambiguous_areas`]), so a
+    /// symbology reading `$area` applied again doesn't read every feature again.
+    #[serde(skip)]
+    areas_cache: AreasCache,
     /// A grid of its rows' boxes in its own coordinates, as last made ([`Layer::rows_touching`]).
     #[serde(skip)]
     row_boxes: row_boxes::Cache,
@@ -434,6 +442,9 @@ pub struct Layer {
     /// ([`fills::de_level`]); none for a layer not read from a file.
     #[serde(skip)]
     pub levels_unread: LevelsUnread,
+    /// Repairs of this layer's saved strokes, kept until its reader reports them.
+    #[serde(skip)]
+    pub stroke_reads: StrokeReads,
 }
 
 /// How many of a layer's fill and outline levels were read as other than saved
@@ -444,14 +455,24 @@ pub struct LevelsUnread {
     pub in_renderer: u32,
 }
 
+/// Saved stroke repairs, with the renderer's share kept for styles imported from this layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrokeReads {
+    pub all: symbology::StrokeRepairs,
+    pub renderer: symbology::StrokeRepairs,
+}
+
 thread_local! {
+    /// Stroke repairs of the renderer currently read for a layer.
+    static RENDERER_STROKES: std::cell::Cell<symbology::StrokeRepairs> = const { std::cell::Cell::new(symbology::StrokeRepairs { dropped: 0, adjusted: 0 }) };
     /// [`LevelsUnread::in_renderer`] of the layer being read, from [`de_renderer_counted`].
     static RENDERER_LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A layer's renderer, its levels read as other than saved counted apart too.
 fn de_renderer_counted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Renderer, D::Error> {
-    let (read, n) = fills::counted_within(|| Renderer::deserialize(d));
+    let ((read, strokes), n) = fills::counted_within(|| symbology::counted_stroke_repairs_within(|| Renderer::deserialize(d)));
+    RENDERER_STROKES.set(strokes);
     RENDERER_LEVELS.set(n);
     read
 }
@@ -465,11 +486,14 @@ impl Serialize for Layer {
 impl<'de> Deserialize<'de> for Layer {
     /// Read as saved, keeping the count of its own levels read as other than saved.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (read, all) = fills::counted(|| Layer::deserialize(d));
+        RENDERER_STROKES.take();
+        let ((read, strokes), all) = fills::counted(|| symbology::counted_stroke_repairs(|| Layer::deserialize(d)));
+        let renderer_strokes = RENDERER_STROKES.take();
         let in_renderer = RENDERER_LEVELS.take();
         let mut layer = read?;
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         layer.levels_unread = LevelsUnread { all: count(all), in_renderer: count(in_renderer) };
+        layer.stroke_reads = StrokeReads { all: strokes, renderer: renderer_strokes };
         Ok(layer)
     }
 }
@@ -485,6 +509,12 @@ fn next_layer_instance() -> u64 {
 }
 
 impl Layer {
+    /// Clears transient read repairs after their retained layer has reported them.
+    pub fn clear_read_counts(&mut self) {
+        self.levels_unread = LevelsUnread::default();
+        self.stroke_reads = StrokeReads::default();
+    }
+
     /// Whether saving this layer serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
     /// Exhaustively destructured so any new `Crs`-bearing field forces an explicit decision.
     pub fn needs_wkt(&self) -> bool {
@@ -552,12 +582,14 @@ impl Layer {
             unplaced: _,
             flat_unplaced: _,
             extent_cache: _,
+            areas_cache: _,
             row_boxes: _,
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
             geometry_rev: _,
             levels_unread: _,
+            stroke_reads: _,
         } = self;
         dataset.needs_wkt() || source.as_ref().is_some_and(source::SourceLayer::needs_wkt)
     }
@@ -663,7 +695,9 @@ impl Layer {
 
     /// Installs a fresh source, retaining styling except an untouched no-geometry default.
     /// Clears feature-specific state whose ids may identify different features, returning the
-    /// number of saved label moves reset for a notice.
+    /// number of saved label moves reset for a notice. For every vector format, a field of the
+    /// fresh source keeps the alias of the saved field of the same name
+    /// (`replacement_fields`).
     pub fn replace_source(&mut self, mut src: source::SourceLayer) -> usize {
         self.selection.clear();
         let moved = self.labels.in_order().map(|class| class.moved.len()).sum();
@@ -843,10 +877,12 @@ impl Layer {
             unplaced: Unplaced::default(),
             flat_unplaced: Unplaced::default(),
             extent_cache: ExtentCache::default(),
+            areas_cache: AreasCache::default(),
             row_boxes: Default::default(),
             drawn: DrawnBy::default(),
             geometry_rev: 0,
             levels_unread: LevelsUnread::default(),
+            stroke_reads: StrokeReads::default(),
             view_memory: Default::default(),
             geometry_kinds: Default::default(),
         }
@@ -1272,6 +1308,20 @@ impl Layer {
         self.load_all_with_notices(limit).map(Self::counted_report)
     }
 
+    /// [`Layer::load_all_counted`] of only the fields at `keep` (places in the layer's fields, in
+    /// ascending order) and no geometry, for a tool that reads nothing else of the layer: the
+    /// fields keep the layer's names and types. `None` when the source can't leave the rest
+    /// unread ([`rustgis_data::source::materialize_fields`]), and the caller reads it whole.
+    pub fn load_fields_counted(&self, keep: &[usize]) -> Result<Option<(Dataset, Unreadable)>, String> {
+        // An open source that can't is read whole without opening a copy only to be turned down.
+        if self.source.as_ref().is_none_or(|s| s.is_open() && !s.reads_fields(keep)) {
+            return Ok(None);
+        }
+        let Some(copy) = self.open_source()?.filter(|copy| copy.reads_fields(keep)) else { return Ok(None) };
+        let read = || copy.read_fields(keep).unwrap_or_else(|| Err("the layer's source can't read some fields alone".into()));
+        self.read_source_kept(&copy, Some(keep), read).map(|r| Some(Self::counted_report(r)))
+    }
+
     /// Reads a complete subset when the source can provide it and the caller can bound the
     /// request in the source's coordinates. Returns `None` when a whole read is needed.
     pub fn load_extent_counted(
@@ -1319,6 +1369,16 @@ impl Layer {
         copy: &source::SourceLayer,
         read: impl FnOnce() -> Result<(Dataset, rustgis_data::ReadReport), String>,
     ) -> Result<(Dataset, rustgis_data::ReadReport), String> {
+        self.read_source_kept(copy, None, read)
+    }
+
+    /// [`Layer::read_source_reported`] of a read that holds only the fields at `keep`, when given.
+    fn read_source_kept(
+        &self,
+        copy: &source::SourceLayer,
+        keep: Option<&[usize]>,
+        read: impl FnOnce() -> Result<(Dataset, rustgis_data::ReadReport), String>,
+    ) -> Result<(Dataset, rustgis_data::ReadReport), String> {
         // Refuse an incompatible header before reading an arbitrarily large source's rows.
         let fields = copy.info().map(|info| self.fields_from_source(&info.fields, info.format)).transpose()?;
         let (mut ds, mut report) = read()?;
@@ -1342,7 +1402,10 @@ impl Layer {
         }
         if let Some(fields) = fields {
             report.messages.extend(self.added_source_fields_note(&fields).map(|n| n.prefixed(&self.name)));
-            ds.fields = fields;
+            ds.fields = match keep {
+                Some(keep) => keep.iter().filter_map(|&k| fields.get(k).cloned()).collect(),
+                None => fields,
+            };
         }
         ds.source = self.dataset.source.clone();
         Ok((ds, report))
@@ -1526,6 +1589,12 @@ impl Layer {
     /// Whether some feature may be drawn with stacked fills ([`Layer::fills`]).
     pub fn has_fills(&self) -> bool {
         !self.graphics && (!self.fill_layers.is_empty() || self.renderer.has_class_fills())
+    }
+
+    /// Whether a stroke of the layer's, or of one of its classes', draws an arrow
+    /// ([`symbology::LineStroke::arrow`]).
+    pub fn draws_arrows(&self) -> bool {
+        symbology::strokes_have_arrows(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_arrows)
     }
 
     /// Whether any marker the layer keeps is an image ([`Marker::Picture`]): its renderer's, its
@@ -2223,6 +2292,7 @@ impl Layer {
         std::mem::swap(&mut self.unplaced, &mut live.unplaced);
         std::mem::swap(&mut self.flat_unplaced, &mut live.flat_unplaced);
         std::mem::swap(&mut self.extent_cache, &mut live.extent_cache);
+        std::mem::swap(&mut self.areas_cache, &mut live.areas_cache);
         std::mem::swap(&mut self.row_boxes, &mut live.row_boxes);
         std::mem::swap(&mut self.drawn, &mut live.drawn);
         std::mem::swap(&mut self.view_memory, &mut live.view_memory);
@@ -2308,20 +2378,68 @@ impl Layer {
         self.shown_legend_with(scale, &rustgis_data::query::Env::default())
     }
 
+    /// [`Layer::drawn_rows_with`] on the `ground` a layout's map frame shows (#4495), when given:
+    /// a row drawn at 1:`scale` whose shape lies off it is left out, as is one without a shape.
+    /// Every drawn row is kept when the ground has no place in the layer's own coordinates
+    /// ([`ground::Ground::in_own`]), or when it holds the whole layer ([`Layer::on_ground_whole`]),
+    /// which needs no walk over its shapes. Otherwise, one walk over the drawn rows' shapes, with
+    /// nothing kept beyond the row mask, one byte a row as [`Layer::drawn_rows_with`] makes it and
+    /// the renderer's classing reads it. It
+    /// looks at Cancel every [`GROUND_CHECK_ROWS`] rows, as the page drawing that asks for it
+    /// does (`rustgis_data::progress::check`, which a stopped drawing sets): cancelled, it stops
+    /// and keeps the rows it hasn't looked at, for a drawing that is thrown away.
+    pub fn drawn_rows_on(&self, scale: f64, env: &rustgis_data::query::Env, ground: Option<&ground::Ground>) -> Vec<bool> {
+        let mut rows = self.drawn_rows_with(scale, env);
+        // A ground that holds the whole layer keeps every row, without a walk over its shapes.
+        if let Some(own) = ground.filter(|g| !self.on_ground_whole(g)).and_then(|g| g.in_own(&self.dataset)) {
+            for (r, keep) in rows.iter_mut().enumerate() {
+                if r % GROUND_CHECK_ROWS == 0 && rustgis_data::progress::check().is_err() {
+                    break;
+                }
+                *keep = *keep && self.dataset.features.geometry(r).is_some_and(|g| own.meets(g));
+            }
+        }
+        rows
+    }
+
+    /// Whether every feature of this layer lies on `ground`: its extent ([`Layer::extent`], kept for
+    /// a layer in another system than longitude/latitude, a box of its rows otherwise, its source's
+    /// for one read in place) lies wholly on it ([`ground::Ground::holds_lonlat`]). A legend of it
+    /// then needs no walk over its shapes, as one beside a frame that shows it all.
+    pub fn on_ground_whole(&self, ground: &ground::Ground) -> bool {
+        ground.holds_lonlat(&self.extent())
+    }
+
+    /// The legend rows of the classes `rows` (one entry per row, [`Layer::drawn_rows_on`]) hold at
+    /// 1:`scale`, classed on the page `env`; `None` when they hold none.
+    pub fn legend_of_rows(&self, scale: f64, env: &rustgis_data::query::Env, rows: &[bool]) -> Option<Vec<symbology::LegendEntry>> {
+        rows.contains(&true).then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, rows, env.at_scale(Some(scale)))))
+    }
+
     /// Legend classes present in the drawn rows, using the page for filtering and classing.
     pub fn shown_legend_with(&self, scale: f64, env: &rustgis_data::query::Env) -> Option<Vec<symbology::LegendEntry>> {
+        self.shown_legend_on(scale, env, None)
+    }
+
+    /// [`Layer::shown_legend_with`] of the rows on the `ground` a layout's map frame shows, when
+    /// given ([`Layer::drawn_rows_on`], #4495).
+    pub fn shown_legend_on(
+        &self,
+        scale: f64,
+        env: &rustgis_data::query::Env,
+        ground: Option<&ground::Ground>,
+    ) -> Option<Vec<symbology::LegendEntry>> {
         if !self.in_scale_range(scale) {
             return None;
         }
         // Nothing to filter: every feature is drawn, and no row list needs building.
         let query = self.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty());
         let timed = self.time.as_ref().is_some_and(|t| t.window.is_some());
-        if !query && !timed && self.display_filters.is_empty() {
+        if !query && !timed && self.display_filters.is_empty() && ground.is_none_or(|g| self.on_ground_whole(g)) {
             return (!self.dataset.features.is_empty())
                 .then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &[], env.at_scale(Some(scale)))));
         }
-        let rows = self.drawn_rows_with(scale, env);
-        rows.contains(&true).then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &rows, env.at_scale(Some(scale)))))
+        self.legend_of_rows(scale, env, &self.drawn_rows_on(scale, env, ground))
     }
 
     /// [`Layer::shown_legend_with`] for a legend that counts features (#3237): its rows at 1:`scale`
@@ -2343,7 +2461,19 @@ impl Layer {
     /// Adds the features this layer holds and draws at 1:`scale` to a legend's `count`: a layer's
     /// own, or each chunk of a source read whole (#3238).
     pub fn count_for_legend(&self, scale: f64, env: &rustgis_data::query::Env, count: &mut LegendCount) {
-        let rows = self.drawn_rows_with(scale, env);
+        self.count_for_legend_on(scale, env, None, count);
+    }
+
+    /// [`Layer::count_for_legend`] of the rows on the `ground` a layout's map frame shows, when
+    /// given ([`Layer::drawn_rows_on`], #4495).
+    pub fn count_for_legend_on(
+        &self,
+        scale: f64,
+        env: &rustgis_data::query::Env,
+        ground: Option<&ground::Ground>,
+        count: &mut LegendCount,
+    ) {
+        let rows = self.drawn_rows_on(scale, env, ground);
         count.total += rows.iter().filter(|r| **r).count() as u64;
         // Bounded over every feature counted, however many chunks they come in.
         count.features = count.features.saturating_add(self.dataset.features.len());
@@ -2485,6 +2615,36 @@ impl Layer {
             (None, Some(s)) => s.info().map(|i| i.extent).filter(|e| !e.is_empty()).unwrap_or_else(|| self.dataset.lonlat_extent()),
             (None, None) => self.extent_cache.get(&self.dataset, self.geometry_rev),
         }
+    }
+
+    /// Its polygon rings whose area is ambiguous ([`source::AmbiguousAreas::from_features_in`]),
+    /// kept until its rows, revision or system change. A ring is ambiguous only through both
+    /// poles, so a layer whose box in longitude/latitude ([`Layer::extent`], kept for a layer in
+    /// another system) doesn't reach both has none, found without reading its rings. Its own rows:
+    /// a streamed layer's counts come from its source. Any layer's: one of mixed shapes can hold
+    /// polygons whatever kind it is declared.
+    pub fn ambiguous_areas(&self) -> source::AmbiguousAreas {
+        let (rev, shapes, len, crs) =
+            (self.geometry_rev, self.dataset.features.geometry_key(), self.dataset.features.len(), self.dataset.coord_crs());
+        let mut kept = self.areas_cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = kept.as_ref()
+            && k.shapes.ptr_eq(&shapes)
+            && (k.rev, k.len, k.crs) == (rev, len, crs)
+        {
+            return k.areas;
+        }
+        let extent = match self.source {
+            // Not the source's whole extent: the rows held here are what is counted.
+            Some(_) => self.dataset.lonlat_extent(),
+            None => self.extent_cache.get(&self.dataset, rev),
+        };
+        let areas = if rustgis_geom::extent_reaches_both_poles(&extent) {
+            source::AmbiguousAreas::from_features_in(&self.dataset.features, crs)
+        } else {
+            source::AmbiguousAreas::default()
+        };
+        *kept = Some(AreasKept { rev, shapes, len, crs, areas });
+        areas
     }
 
     /// Extent in longitude/latitude of the features the definition query lets through (the whole
@@ -5009,12 +5169,14 @@ impl Layer {
             unplaced: _,
             flat_unplaced: _,
             extent_cache: _,
+            areas_cache: _,
             row_boxes: _,
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
             geometry_rev: _,
             levels_unread: _,
+            stroke_reads: _,
             replacement_rev: _,
             diagram: _,
         } = self;
@@ -5092,12 +5254,11 @@ impl Clone for ExtentCache {
 
 impl ExtentCache {
     /// [`Dataset::lonlat_extent`] of `ds` at revision `rev`, kept until its rows, revision or
-    /// system change. Longitude/latitude rows are boxed as they are, which needs no keeping.
+    /// system change.
     fn get(&self, ds: &Dataset, rev: u64) -> Extent {
+        // Longitude/latitude rows are kept too: boxing them walks every place, which a legend
+        // beside a frame asks for each time it is drawn (#4495).
         let crs = ds.coord_crs();
-        if crs == Crs::LonLat {
-            return ds.extent();
-        }
         let (shapes, len) = (ds.features.geometry_key(), ds.features.len());
         let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(k) = kept.as_ref()
@@ -5109,6 +5270,27 @@ impl ExtentCache {
         let extent = ds.lonlat_extent();
         *kept = Some(ExtentKept { rev, shapes, len, crs, extent });
         extent
+    }
+}
+
+/// A layer's ambiguous polygon areas for its rows at a geometry revision in a coordinate system
+/// ([`Layer::ambiguous_areas`]), behind a lock, as they are counted through `&self`.
+#[derive(Debug, Default)]
+struct AreasCache(std::sync::Mutex<Option<AreasKept>>);
+
+#[derive(Clone, Debug)]
+struct AreasKept {
+    rev: u64,
+    /// Which geometry was counted, without keeping the rows alive.
+    shapes: std::sync::Weak<()>,
+    len: usize,
+    crs: Crs,
+    areas: source::AmbiguousAreas,
+}
+
+impl Clone for AreasCache {
+    fn clone(&self) -> Self {
+        AreasCache(std::sync::Mutex::new(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()))
     }
 }
 
@@ -5187,6 +5369,31 @@ fn shapes_of<'a>(own: bool, rows: &'a rustgis_data::Features, copies: &'a [Optio
 
 #[cfg(test)]
 mod tests {
+    /// A frame's ground that holds the whole layer keeps every drawn row, as no ground does, and
+    /// skips the walk over the shapes; one over part of the layer keeps that part (#4495).
+    #[test]
+    fn a_ground_holding_the_layer_keeps_every_row() {
+        use super::*;
+        let mut ds = Dataset::new("pts", GeometryType::Point, Vec::new());
+        for i in 0..10 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), Vec::new());
+        }
+        let mut map = Map::new("m");
+        let id = map.add_dataset(ds);
+        let l = map.layers.iter().find(|l| l.id == id).unwrap();
+        let rect = |x0: f64, x1: f64| {
+            ground::Ground::from_lonlat(&[(x0, -1.0), (x1, -1.0), (x1, 1.0), (x0, 1.0), (x0, -1.0)].map(|(x, y)| Some(Coord::new(x, y))))
+                .unwrap()
+        };
+        let env = rustgis_data::query::Env::default();
+        let (whole, part) = (rect(-1.0, 10.0), rect(2.5, 5.5));
+        assert!(l.on_ground_whole(&whole) && !l.on_ground_whole(&part));
+        assert_eq!(l.drawn_rows_on(1e6, &env, Some(&whole)), l.drawn_rows_on(1e6, &env, None));
+        assert_eq!(l.shown_legend_on(1e6, &env, Some(&whole)), l.shown_legend_on(1e6, &env, None));
+        let kept: Vec<usize> = l.drawn_rows_on(1e6, &env, Some(&part)).iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect();
+        assert_eq!(kept, [3, 4, 5]);
+    }
+
     #[test]
     fn a_globe_symbols_radius_is_its_farthest_side_shown() {
         let at = Coord::new(1000.0, 0.0);
@@ -5712,6 +5919,7 @@ mod tests {
         let text = serde_json::to_string(&l).unwrap();
         let back: Layer = serde_json::from_str(&text).unwrap();
         assert_eq!(back.line_strokes.len(), symbology::MAX_STROKES);
+        assert_eq!(back.stroke_reads.all, symbology::StrokeRepairs { dropped: 4984, adjusted: 32 });
         assert!(
             back.line_strokes.iter().all(|st| st.width == Some(symbology::MAX_STROKE_WIDTH) && st.offset == -symbology::MAX_STROKE_OFFSET)
         );
@@ -7401,5 +7609,38 @@ mod tests {
         assert_eq!(m.camera.res, view.res);
         assert!(m.fit_lonlat(&Extent::new(-10.0, 80.0, 10.0, 89.0), 800.0, 600.0));
         assert_ne!(m.camera.center, view.center);
+    }
+
+    /// A layer's ambiguous areas are counted once for its rows as they are, kept until they
+    /// change, and none away from a pole (#4381): Apply Style and Paste Symbology don't read
+    /// every feature each time.
+    #[test]
+    fn ambiguous_areas_are_counted_once_for_the_rows_as_they_are() {
+        let ring = |c: &[(f64, f64)]| Geometry::Polygon(vec![vec![c.iter().map(|&(x, y)| Coord::new(x, y)).collect()]]);
+        let polar = ring(&[(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)]);
+        let mut ds = Dataset::new("World", GeometryType::Polygon, vec![]);
+        ds.push(Some(polar.clone()), vec![]);
+        let mut l = Layer::new(0, ds);
+        let one = source::AmbiguousAreas { rings: 1, features: 1 };
+        assert_eq!(l.ambiguous_areas(), one);
+        // Asked again, the kept count answers: the rows aren't read.
+        let marked = source::AmbiguousAreas { rings: 7, features: 7 };
+        l.areas_cache.0.lock().unwrap().as_mut().unwrap().areas = marked;
+        assert_eq!(l.ambiguous_areas(), marked);
+        // Rows that change are counted again.
+        l.dataset.push(Some(polar), vec![]);
+        l.touch_geometry();
+        assert_eq!(l.ambiguous_areas(), source::AmbiguousAreas { rings: 2, features: 2 });
+        // A layer that doesn't reach both poles has none, and keeps that.
+        let mut ds = Dataset::new("Land", GeometryType::Polygon, vec![]);
+        ds.push(Some(ring(&[(0.0, -89.0), (10.0, -89.0), (10.0, 90.0), (0.0, -89.0)])), vec![]);
+        let l = Layer::new(0, ds);
+        assert_eq!(l.ambiguous_areas(), source::AmbiguousAreas::default());
+        assert!(l.areas_cache.0.lock().unwrap().is_some());
+        // A layer of mixed shapes declared points still counts its polygons.
+        let mut ds = Dataset::new("Mixed", GeometryType::Point, vec![]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+        ds.push(Some(ring(&[(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)])), vec![]);
+        assert_eq!(Layer::new(0, ds).ambiguous_areas(), one);
     }
 }

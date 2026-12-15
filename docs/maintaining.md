@@ -400,6 +400,12 @@ instead of drawing the layer's first rows and saving it again without (#3409). S
 one, require it too; `null` needs nothing. A saved `layout.import` whose `text` has such a table
 requires it as well.
 
+Projects with a layout table that lists only what its map frame shows (`in_frame_only`) require
+`layout-table-in-frame`, so an older reader refuses them instead of listing every row and saving it
+again without (#3409). Saved `layout.addElement` commands with `inFrameOnly` on, and
+`layout.update` commands that give it, require it too, as does a saved `layout.import` whose `text`
+has such a table.
+
 Projects with a layout colorbar whose labels aren't 8 points (`text_size`) or have their decimals
 chosen (`decimals`) require `layout-colorbar-labels`, so an older reader refuses them instead of
 drawing the default labels and saving the colorbar again without (#3437). In a hand-edited file, a
@@ -480,6 +486,14 @@ drops it. One on an ellipse also requires `layout-ellipse-shadow`, in a project 
 import, since a reader whose rectangles alone cast one would drop it. A saved `layout.update`
 doesn't say which kind it changes, and needs no more: that reader refuses the shadow there, saying
 so.
+
+Projects with an animation keyframe keeping the view's bearing or pitch (`bearing` or `pitch` on
+a keyframe, which `animation.add` always sets) require `keyframe-turn`, so an older reader refuses
+them instead of playing and exporting the animation at the camera's own bearing and pitch and
+saving the keyframes again without (#4497). A north-up, untilted keyframe (0) requires it too:
+saved again without its fields, it would follow the camera when read back. A keyframe without the
+fields (one saved before them) needs nothing and follows the camera, as it did. A saved
+`animation.add` needs nothing: it takes no new parameter, and the keyframe it adds is the view.
 
 Projects with a layout element other than a text turned (`rotation` on the element) require
 `layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
@@ -657,6 +671,14 @@ nothing. A saved `layout.import` or `report.existingTemplate` carrying such a fr
 well, as does a saved `project.openText` whose project has one, and a layout file (`.rgislayout`)
 with one lists it in its header.
 
+Projects with a map frame that leaves out its map's graticule (`hide_graticule` on a map frame
+element) require `layout-map-graticule`, so an older reader refuses them instead of drawing the
+graticule and saving the frame again without the setting (#3261). Saved `layout.addFrame`,
+`layout.update` and `layout.publication` commands whose `mapGraticule` is `false` require it too;
+`true` and `null` need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a
+frame requires it as well, as does a saved `project.openText` whose project has one, and a layout
+file (`.rgislayout`) with one lists it in its header.
+
 Projects with a map frame whose extent indicator is filled (`extent_fill` on a map frame element, or
 `fill` on one of its `more_extents`) require `layout-extent-fill`, so an older reader refuses them
 instead of drawing the outlines unfilled and saving the frame again without the fill (#4019). A saved
@@ -807,3 +829,23 @@ A proposal for a dependency answers:
 One maintainer takes the [release quality pass](contributing.md#releases) for each release and
 says so in the version-bump pull request. Each point left for the pass is fixed, filed as an issue,
 or dropped with a reply on its comment; none carries into a second release unrecorded.
+
+## Review outcomes
+
+The review-deferral check also reports **advisory** missing outcomes for categorized defects
+and human replies deferring a finding (including other reviewers' findings). It does not decide
+whether an unclassified suggestion is a defect. A PR author or maintainer records the outcome
+on a line of its own in the review thread:
+
+- `Review outcome: fixed <commit or other verification evidence>`
+- `Review outcome: rejected <reason the finding does not apply>`
+- `Review outcome: tracked https://github.com/opengeos/RustGIS/issues/123`
+
+Resolved threads are checked too: resolving a thread alone does not record its disposition.
+The latest explicit outcome is used. Tracked links must name an accessible issue in this
+repository; a privately drafted issue is not tracking. Open and closed issues both count, so a
+follow-up already fixed stays linked. Fixed/rejected explanations are human evidence, not proof
+that CI independently validates. These advisories leave the existing release-quality deferral
+rule in force and do not block merging. Categorized security findings are excluded from these advisories; they stay in private
+reporting and need no public issue or sensitive explanation. Categorized quality points use the
+existing quality marker instead of a defect outcome. The check never creates issues or posts replies.

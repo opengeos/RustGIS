@@ -109,7 +109,7 @@ pub fn commands() -> Vec<C> {
             let name = given.map(String::from).unwrap_or_else(|| l.name.clone());
             let (renderer, left_out) = super::layer::renderer_with_fills(l);
             let layer = l.name.clone();
-            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, levels_unread: 0 };
+            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, stroke_repairs: Default::default(), levels_unread: 0 };
             let (name, cut) = add_style(s, item);
             if cut {
                 s.notify(format!("New Style: the style takes the first {MAX_STYLE_NAME} characters of the layer's name"), false);
@@ -595,22 +595,25 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             for (code, text) in crate::project::label_losses::effect_notices(m.layers.iter()) {
                 s.notify_loss(code, text);
             }
+            if let Some(text) = crate::project::shared_files_lost(std::iter::once(&mut m)) {
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedReference, text);
+            }
             for notice in crate::project::picture_notices(&m.layers, []) {
                 s.notify_text(notice, false);
             }
-            if let Some((code, text)) = crate::levels_unread_notice(&m.layers, []) {
+            for (code, text) in crate::style_read_notices(&m.layers, []) {
                 s.notify_loss(code, text);
             }
-            m.layers.iter_mut().for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
+            m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
         }
         Err(_) => match Project::from_import_maps_json_within(&text, dir.as_deref(), MAX_IMPORTED_MAPS, reach, defer_databases) {
             Ok((mut project, named)) => {
                 // Only its first maps are imported: the levels read elsewhere in it go unsaid.
-                project.styles.iter_mut().for_each(|s| s.levels_unread = 0);
+                project.styles.iter_mut().for_each(crate::project::StyleItem::clear_read_counts);
                 let left = project.maps.iter_mut().skip(MAX_IMPORTED_MAPS).chain(project.offline_areas.iter_mut().map(|a| &mut a.data));
-                left.flat_map(|m| m.layers.iter_mut()).for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
+                left.flat_map(|m| m.layers.iter_mut()).for_each(rustgis_map::Layer::clear_read_counts);
                 let parts = [crate::project::ReadPart::Labels, crate::project::ReadPart::Diagrams, crate::project::ReadPart::Maps];
                 for notice in project.take_read_notices(&parts) {
                     s.say_read(notice);
@@ -758,10 +761,10 @@ fn add_file_styles(s: &mut Session, what: &str, items: Vec<StyleItem>) -> usize 
     }
     // The levels read otherwise of the styles added, not of those left out or replaced; said once.
     let added = |t: &StyleItem| names.contains(&t.name.to_ascii_lowercase());
-    if let Some((code, text)) = crate::levels_unread_notice([], s.project.styles.iter().filter(|t| added(t))) {
+    for (code, text) in crate::style_read_notices([], s.project.styles.iter().filter(|t| added(t))) {
         s.notify_loss(code, text);
     }
-    s.project.styles.iter_mut().filter(|t| added(t)).for_each(|t| t.levels_unread = 0);
+    s.project.styles.iter_mut().filter(|t| added(t)).for_each(crate::project::StyleItem::clear_read_counts);
     names.len()
 }
 
@@ -815,6 +818,7 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
             transparency: l.transparency,
             // A style keeps the layer's renderer: its levels, not the layer's own fills' or outlines'.
             levels_unread: l.levels_unread.in_renderer,
+            stroke_repairs: l.stroke_reads.renderer,
         })
         .collect();
     if items.is_empty() {
@@ -829,27 +833,82 @@ pub(super) struct LabelsPut {
     foreign: usize,
     lost: usize,
     relock: bool,
+    /// Classes whose field the layer doesn't have, labelling another of its fields instead: the
+    /// class, the field it named and the field it labels (#4382).
+    repointed: Vec<(String, String, String)>,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
 /// its own features, in the class of the same name (Default in Default). Unless `as_given` (a
 /// pasted symbology, whose fields were checked against the layer), the label field stays if the
-/// new one isn't in the layer, and classes on a missing field move to another.
+/// new one isn't in the layer, and classes on a missing field move to another; each class whose
+/// text that changes is returned to be said.
 pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labeling, as_given: bool) -> LabelsPut {
     let field = l.labels.default.field.clone();
     let (foreign, lost) = carry_moves(&l.labels, &mut labels);
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
     l.labels = labels;
+    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new() };
     if as_given {
-        return LabelsPut { foreign, lost, relock };
+        return put;
     }
-    if l.dataset.field_index(&l.labels.default.field).is_none() {
-        l.labels.default.field = field;
+    let default = &mut l.labels.default;
+    if l.dataset.field_index(&default.field).is_none() {
+        let named = std::mem::replace(&mut default.field, field);
+        // A class labelling by an expression that reads shows the same text, so it isn't named; one
+        // that named no field labels the layer's now, and is.
+        if !rustgis_map::symbology::labels_by_text(default, &l.dataset) && named != default.field {
+            put.repointed.push((default.name.clone(), named, default.field.clone()));
+        }
     }
-    l.labels.repoint_missing_fields(&l.dataset);
-    LabelsPut { foreign, lost, relock }
+    put.repointed.extend(l.labels.repoint_missing_fields(&l.dataset));
+    // A field the layer doesn't have either (its own label field deleted) labels nothing.
+    for (_, _, now) in &mut put.repointed {
+        if l.dataset.field_index(now).is_none() {
+            now.clear();
+        }
+    }
+    put
 }
+
+/// The notice, coded [`LossCode::ChangedLabelField`](rustgis_data::loss::LossCode::ChangedLabelField),
+/// for label classes in `what` ("style Roads") on a field the layer doesn't have (or on none):
+/// each class, the field it named and the field it labels now (blank: none). Names are said with
+/// their brackets turned, as the redactor reads `<Null>` or `{"a":1}` as the start of a body and
+/// cuts a notice there (#4220); the first [`CLASSES_SAID`] classes are named, each name cut to 180
+/// characters (a class) or 100 (a field, longer than any a layer gets), and the rest counted, so
+/// the notice stays within what a notice keeps.
+pub(crate) fn label_field_notice(what: &str, repointed: &[(String, String, String)]) -> String {
+    let turned = |t: String| {
+        t.chars()
+            .map(|c| match c {
+                '<' => '\u{2039}',
+                '>' => '\u{203a}',
+                '{' => '\u{ff5b}',
+                '}' => '\u{ff5d}',
+                '[' => '\u{ff3b}',
+                ']' => '\u{ff3d}',
+                c => c,
+            })
+            .collect::<String>()
+    };
+    let safe = |t: &str| turned(crate::clip(t, 100));
+    let field = |f: &str| if f.is_empty() { "no field".to_string() } else { format!("'{}'", safe(f)) };
+    let mut classes: Vec<String> = repointed
+        .iter()
+        .take(CLASSES_SAID)
+        .map(|(class, named, now)| format!("{} labels {} in place of {}", turned(crate::clip(class, 180)), field(now), field(named)))
+        .collect();
+    let more = repointed.len().saturating_sub(CLASSES_SAID);
+    if more > 0 {
+        classes.push(format!("and {more} more"));
+    }
+    format!("{} label class(es) in {} name a field the layer doesn't have, or none: {}", repointed.len(), safe(what), classes.join("; "))
+}
+
+/// The most label classes [`label_field_notice`] names.
+const CLASSES_SAID: usize = 4;
 
 impl LabelsPut {
     /// Put back on the layer they were copied from: the moves left out name its own features,
@@ -865,6 +924,7 @@ impl LabelsPut {
         self.foreign = self.foreign.max(other.foreign);
         self.lost = self.lost.saturating_add(other.lost);
         self.relock |= other.relock;
+        self.repointed.extend(other.repointed);
     }
 
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
@@ -881,6 +941,10 @@ impl LabelsPut {
         if self.lost > 0 {
             let text = format!("{} saved label move(s) dropped with label classes {what} doesn't have", self.lost);
             s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelMove, text.into());
+        }
+        if !self.repointed.is_empty() {
+            let text = label_field_notice(what, &self.repointed);
+            s.notify_loss(rustgis_data::loss::LossCode::ChangedLabelField, text.into());
         }
     }
 }

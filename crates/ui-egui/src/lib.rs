@@ -36,6 +36,7 @@ mod copernicusui;
 mod crsexplorer;
 mod crspicker;
 mod cswui;
+mod cubeland;
 mod cubesui;
 mod detach;
 mod diagnosticlog;
@@ -70,6 +71,7 @@ mod inuse;
 mod keymap;
 mod labelfonts;
 mod labelpane;
+mod labelweights;
 mod layerchooser;
 mod layerprops;
 mod layoutview;
@@ -221,6 +223,27 @@ fn complete_gp_file(result: Result<Value, String>, id: u64, completed: &Result<V
 /// in the window's `Ui` and draws the map with [`RustGisApp::map_view`] in what is left.
 pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
 
+/// Whether running `spec` changes the open project in place: an edit, Undo or Redo. A command that
+/// replaces the project is not one.
+fn changes_project(spec: &rustgis_engine::CommandSpec) -> bool {
+    use rustgis_engine::policy::Effect;
+    !spec.effects.contains(Effect::Replaces)
+        && (spec.mutates || spec.effects.contains(Effect::Edits) || spec.effects.contains(Effect::History))
+}
+
+/// Whether a project is being read to open on its own thread (the desktop's read queue).
+fn reading_a_project(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        readjob::opening(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
+
 /// Whether opening file `name` replaces the open project (a project, a package or a template),
 /// so a batch opens it before the data that came with it.
 fn replaces_project(name: &str) -> bool {
@@ -282,6 +305,76 @@ pub fn adds_layers(name: &str) -> bool {
 /// Files read asynchronously (browser uploads, drops) waiting to be opened: (file name, bytes).
 pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
 
+/// The pending state one desktop picker request owns, restored before its answer is handled so
+/// two pickers open at once can't run each other's command.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub(crate) struct PickKept {
+    open: Option<&'static str>,
+    csv: Option<Value>,
+    shapefile: Option<Value>,
+    marker: Option<MarkerImage>,
+    layout_picture: bool,
+    layout_picture_for: Option<(u64, u64)>,
+    picture: Option<Vec<rustgis_engine::geom::Coord>>,
+    tool_file: Option<(&'static str, &'static str)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PickKept {
+    pub(crate) fn of(ui: &UiState) -> Self {
+        Self {
+            open: ui.pending_open,
+            csv: ui.pending_csv.clone(),
+            shapefile: ui.pending_shapefile.clone(),
+            marker: ui.pending_marker_image.clone(),
+            layout_picture: ui.pending_layout_picture,
+            layout_picture_for: ui.pending_layout_picture_for,
+            picture: ui.pending_picture.clone(),
+            tool_file: ui.pending_tool_file,
+        }
+    }
+
+    /// Puts back only what `purpose`'s request set: another picker's pending state (an item
+    /// opened while this one was up, say) stays its own.
+    fn restore_for(self, purpose: &str, ui: &mut UiState) {
+        match purpose {
+            "text" => ui.pending_csv = self.csv,
+            "shapefile" => ui.pending_shapefile = self.shapefile,
+            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => ui.pending_open = self.open,
+            "picture" => {
+                ui.pending_layout_picture = self.layout_picture;
+                ui.pending_layout_picture_for = self.layout_picture_for;
+                ui.pending_picture = self.picture;
+                ui.pending_open = self.open;
+            }
+            p if p.starts_with("marker:") => ui.pending_marker_image = self.marker,
+            p if p.starts_with(TOOL_FILE_PURPOSE) => ui.pending_tool_file = self.tool_file,
+            _ => {}
+        }
+    }
+}
+
+/// Paths chosen by the desktop's asynchronous open picker, with the pending state its request
+/// owned. An empty path list is a cancelled picker.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PickedPaths {
+    pub(crate) purpose: String,
+    pub(crate) paths: Vec<std::path::PathBuf>,
+    pub(crate) kept: PickKept,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PickedPaths {
+    #[cfg(test)]
+    pub(crate) fn new(purpose: impl Into<String>, paths: Vec<std::path::PathBuf>) -> Self {
+        Self { purpose: purpose.into(), paths, kept: PickKept::default() }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type PathInbox = std::sync::Arc<std::sync::Mutex<Vec<PickedPaths>>>;
+
 /// Starts the name of a delimited-text picker answer from a shell that snapshots the options
 /// with the request, as the phone shell does.
 pub const DELIMITED_PICK: &str = "\u{1}delimited:";
@@ -338,6 +431,29 @@ pub const MARKER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "svg"];
 /// Extensions offered when opening a project, shared between desktop (`ui.open`) and browser
 /// (`purpose == "project"`).
 pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "geolibre", "json"];
+
+/// Extensions Add Data offers on the desktop and in the async picker, in one place so the two
+/// dialogs can't differ.
+pub(crate) fn add_data_extensions() -> Vec<&'static str> {
+    let mut exts = Vec::new();
+    exts.extend_from_slice(rustgis_engine::data::io::READ_EXTENSIONS);
+    exts.extend([
+        "jpg", "jpeg", "duckdb", "ddb", "pmtiles", "mbtiles", "dwg", "gdbtable", "tab", "osm", "tif", "tiff", "asc", "grb", "grib", "grb2",
+        "grib2",
+    ]);
+    exts.extend_from_slice(&rustgis_engine::data::raster::ELEVATION_EXTENSIONS);
+    // GrADS descriptors, read by path with the data file they name (#3888).
+    #[cfg(not(target_arch = "wasm32"))]
+    exts.extend(["ctl"]);
+    // Rasters GDAL reads (every one it is asked to read).
+    #[cfg(not(target_arch = "wasm32"))]
+    exts.extend_from_slice(rustgis_engine::data::raster::gdal::EXTENSIONS);
+    // PDF pages, GeoPDFs placed by their coordinates, where this build reads them (#2336).
+    if rustgis_engine::data::raster::PDF_PAGES {
+        exts.extend(["pdf"]);
+    }
+    exts
+}
 
 /// Extensions offered by the GeoLibre project import, on the desktop (`ui.openItem`) and in the
 /// browser (`purpose == "geolibre"`).
@@ -429,6 +545,16 @@ pub type Slot<T> = std::sync::Arc<std::sync::Mutex<Option<T>>>;
 pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
     let incident = rustgis_engine::data::incident::caught(payload);
     crate::i18n::fmt(
+        "{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report",
+        &[("what", what), ("id", &incident.id)],
+    )
+}
+
+/// [`bug`] in logical order, for a message that goes into another as one of its values
+/// ([`i18n::fmt`] puts the whole into display form once).
+pub(crate) fn bug_raw(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    let incident = rustgis_engine::data::incident::caught(payload);
+    crate::i18n::fmt_raw(
         "{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report",
         &[("what", what), ("id", &incident.id)],
     )
@@ -762,13 +888,22 @@ pub enum PrefUpdate {
     Refused,
 }
 
-/// Platform hooks. The desktop app leaves them empty and uses native file dialogs; the web app
-/// supplies an asynchronous file picker (results arrive in `inbox`) and browser downloads.
+/// Platform hooks. The desktop app supplies an asynchronous path picker (results arrive in
+/// `path_inbox`); the web app supplies an asynchronous file picker (results arrive in `inbox`) and
+/// browser downloads.
 #[derive(Default)]
 pub struct Services {
-    /// Opens a file picker for `"data"`, `"project"`, or `"shapefile"`; results land in `inbox`.
-    /// Shapefile picks carry [`SHAPEFILE_PICK`] after sidecars are gathered into ZIPs.
+    /// Opens a file picker for `"data"`, `"project"`, or `"shapefile"`; results land in `inbox`
+    /// (browser, phone) or `path_inbox` (desktop, when [`Self::path_picker`] is true). Shapefile
+    /// picks carry [`SHAPEFILE_PICK`] after sidecars are gathered into ZIPs.
     pub open_async: Option<Box<dyn Fn(&str)>>,
+    /// Whether `open_async` returns chosen paths in [`Self::path_inbox`] (the desktop app), not
+    /// bytes in `inbox`.
+    pub path_picker: bool,
+    /// Results of the desktop's asynchronous open picker: each purpose's chosen paths and the
+    /// pending state its request owned; an empty path list is a cancelled picker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub path_inbox: Option<PathInbox>,
     /// Snapshot the pending options immediately before a picker is submitted. Phone shells
     /// retain these only on admission, so a refused picker cannot overwrite an active request.
     pub open_options: Option<Box<dyn Fn(&UiState)>>,
@@ -1326,6 +1461,8 @@ pub struct UiState {
     /// The keyboard shortcuts.
     pub keymap: keymap::Keymap,
     pub(crate) shortcut_editor: shortcutui::Editor,
+    /// Whether the Label Weights window is open.
+    pub(crate) label_weights: bool,
     /// Preserve unreadable saved shortcuts until the user explicitly resets them.
     pub(crate) shortcut_preferences_blocked: bool,
     /// The shortcut changes are too many to save: they apply only to this session.
@@ -1507,6 +1644,9 @@ pub struct UiState {
     pub plugin_dialog: plugindialog::State,
     /// Plugin commands the user asked for, waiting for the window to show they started.
     plugin_start: pluginstart::State,
+    /// A data cube summary the web app read is being added (#3883): its starting call is the
+    /// task's step, so adding it records none.
+    landing_summary: bool,
     /// The search box at the foot of the left pane.
     pub search: searchbox::State,
     /// The Data Sources pane's boxes, and the sources' generation last kept in the preferences.
@@ -1526,16 +1666,24 @@ pub struct UiState {
     pub layout_arrangements_unreadable: bool,
     /// The relief presets as last kept with the preferences (#3150).
     pub relief_presets_saved: serde_json::Map<String, Value>,
+    /// The entries passed over as last kept with them: a removal can promote one, leaving the
+    /// kept presets as they were, and the preference must still be written again.
+    pub relief_presets_unread_saved: serde_json::Map<String, Value>,
     /// The saved relief presets couldn't be read: never saved over this session.
     pub relief_presets_unreadable: bool,
     /// Home › Add › Add Data › Zarr…: its store, choices and fetches.
     pub zarr: zarrui::State,
     /// Independent Zarr reads for imported GeoLibre layers; does not share the picker state.
     pub geolibre_zarr: Vec<geolibreui::Read>,
-    /// A layout picture waiting for its image file (web).
+    /// A layout picture waiting for its image file (web or desktop).
     pub pending_layout_picture: bool,
+    /// The project and layout instance a layout picture waits for: a picked picture is added to
+    /// that layout, or rejected if it left the project meanwhile.
+    pub pending_layout_picture_for: Option<(u64, u64)>,
     /// The corners of a picture graphic waiting for its image file.
     pub pending_picture: Option<Vec<rustgis_engine::geom::Coord>>,
+    /// The tool and file parameter a desktop Browse request is choosing for.
+    pub pending_tool_file: Option<(&'static str, &'static str)>,
     /// A marker whose «Image…» waits for its file (web and phone), which comes back marked
     /// ([`MARKER_PICK`]).
     pub pending_marker_image: Option<MarkerImage>,
@@ -1657,6 +1805,7 @@ impl Default for UiState {
             shortcuts: false,
             keymap: keymap::Keymap::default(),
             shortcut_editor: shortcutui::Editor::default(),
+            label_weights: false,
             shortcut_preferences_blocked: false,
             shortcut_preferences_full: false,
             tab_strip_rect: None,
@@ -1668,6 +1817,8 @@ impl Default for UiState {
             pending_picture: None,
             pending_marker_image: None,
             pending_layout_picture: false,
+            pending_layout_picture_for: None,
+            pending_tool_file: None,
             pending_open: None,
             style_with_next: None,
             web_file: None,
@@ -1728,6 +1879,7 @@ impl Default for UiState {
             plugin_panel: Default::default(),
             plugin_dialog: Default::default(),
             plugin_start: Default::default(),
+            landing_summary: false,
             search: Default::default(),
             sources: Default::default(),
             sources_saved: 0,
@@ -1738,6 +1890,7 @@ impl Default for UiState {
             layout_arrangements_unread: Default::default(),
             layout_arrangements_unreadable: false,
             relief_presets_saved: Default::default(),
+            relief_presets_unread_saved: Default::default(),
             relief_presets_unreadable: false,
             zarr: Default::default(),
             geolibre_zarr: Vec::new(),
@@ -2267,6 +2420,7 @@ impl RustGisApp {
             layout_favourite_saved: s.layout_favourite.clone(),
             layout_arrangements_saved: s.layout_arrangements.clone(),
             relief_presets_saved: s.relief_presets.clone(),
+            relief_presets_unread_saved: s.relief_presets_unread.clone(),
             // The project open now: reads registered before the first frame are for it.
             reads_opened: s.opened,
             ..UiState::default()
@@ -2536,6 +2690,7 @@ impl RustGisApp {
             }
         }
         self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
         // The favourite arrangement of publication layouts; one no longer valid is passed over,
         // said, and classic used.
         if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_FAVOURITE_PREF)) {
@@ -2641,6 +2796,31 @@ impl RustGisApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn enable_native_font_downloads(&mut self, ctx: &egui::Context) {
         fontloading::install(&mut self.services, ctx);
+    }
+
+    /// Installs the desktop's asynchronous open picker: `rfd` shows the system dialog on a worker
+    /// thread, lands the chosen paths in `path_inbox`, and wakes the window to open them.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub fn enable_desktop_file_pickers(&mut self, ctx: &egui::Context) {
+        let inbox: PathInbox = Default::default();
+        self.services.path_inbox = Some(inbox.clone());
+        self.services.path_picker = true;
+        let kept: std::sync::Arc<std::sync::Mutex<Option<PickKept>>> = Default::default();
+        let snapshot = kept.clone();
+        self.services.open_options = Some(Box::new(move |ui| {
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(PickKept::of(ui));
+        }));
+        let repaint = ctx.clone();
+        self.services.open_async = Some(Box::new(move |purpose: &str| {
+            let kept = kept.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+            let inbox = inbox.clone();
+            let ctx = repaint.clone();
+            let purpose_text = purpose.to_string();
+            filedialog::open_async(purpose, move |paths| {
+                inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PickedPaths { purpose: purpose_text, paths, kept });
+                ctx.request_repaint();
+            });
+        }));
     }
 
     /// Waits for a requested face and the frame that activates it, then checks the actual
@@ -3369,15 +3549,15 @@ impl RustGisApp {
             let text = std::str::from_utf8(bytes).map_err(|_| "not a RustGIS layout".to_string())?;
             return self.run("layout.import", json!({"text": text}));
         }
-        // A layout picture needs the layout still open.
-        if self.session.active_layout.is_none() {
-            self.ui.pending_layout_picture = false;
-        }
         if self.ui.pending_layout_picture && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
             use base64::Engine;
-            self.ui.pending_layout_picture = false;
+            let Some(li) = self.take_layout_picture_target() else { return Ok(Value::Null) };
             let image = base64::engine::general_purpose::STANDARD.encode(bytes);
-            return self.run("layout.addElement", json!({"kind": "picture", "image": image}));
+            let v = self.run("layout.addElement", json!({"layout": li, "kind": "picture", "image": image}))?;
+            if self.session.active_layout == Some(li) {
+                self.layout.selected = v["element"].as_u64().map(|v| v as u32);
+            }
+            return Ok(Value::Null);
         }
         if self.ui.pending_picture.is_some() && [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
             use base64::Engine;
@@ -3435,6 +3615,215 @@ impl RustGisApp {
         }
     }
 
+    /// Opens the project at `path` (desktop, from the sync or async picker).
+    fn open_project_by_path(&mut self, path: &str) -> Result<Value, String> {
+        // A QGIS project opens as a new map of this one.
+        let lower = path.to_ascii_lowercase();
+        let cmd = if lower.ends_with(".qgs") || lower.ends_with(".qgz") {
+            "project.importQgis"
+        } else {
+            rustgis_engine::project::open_command(path)
+        };
+        let r = self.run_by_user(cmd, json!({"path": path}));
+        // Asking to save first: the Project tab stays until the answer, so Cancel goes back to it.
+        if !saveprompt::waiting(self) {
+            self.ui.backstage = false;
+            self.map.invalidate();
+        }
+        r
+    }
+
+    /// Clears the pending state a cancelled asynchronous open picker left for `purpose`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn picked_paths_cancelled(&mut self, purpose: &str) {
+        match purpose {
+            "text" => self.ui.pending_csv = None,
+            p if p.starts_with("dxf:") => {
+                if let Some(id) = p.strip_prefix("dxf:").and_then(|s| s.parse::<u64>().ok()) {
+                    self.ui.pending_dxf.remove(&id);
+                }
+            }
+            "shapefile" => self.ui.pending_shapefile = None,
+            "item" | "geolibre" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
+            "picture" => {
+                self.ui.pending_layout_picture = false;
+                self.ui.pending_layout_picture_for = None;
+                self.ui.pending_picture = None;
+                self.ui.pending_open = None;
+            }
+            p if p.starts_with("marker:") => {
+                let id = p.strip_prefix("marker:").unwrap_or("");
+                if self.ui.pending_marker_image.as_ref().is_some_and(|m| m.request.to_string() == id) {
+                    self.ui.pending_marker_image = None;
+                }
+            }
+            p if p.starts_with(TOOL_FILE_PURPOSE) => self.ui.pending_tool_file = None,
+            _ => {}
+        }
+    }
+
+    /// Takes paths the desktop's asynchronous picker returned and opens them in the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_picked_paths(&mut self, ctx: &egui::Context) {
+        let arrived: Vec<PickedPaths> = match &self.services.path_inbox {
+            Some(inbox) => std::mem::take(&mut *inbox.lock().unwrap_or_else(|e| e.into_inner())),
+            None => return,
+        };
+        let mut held = 0usize;
+        for picked in arrived {
+            let PickedPaths { purpose, paths, kept } = picked;
+            // The answer owns the state its request set, even when another picker overwrote the
+            // single pending slots meanwhile.
+            kept.restore_for(&purpose, &mut self.ui);
+            // A project replaced elsewhere may still have the old canvas's confirmation up; clear
+            // it before it holds a path meant for the project now open.
+            modeldesigner::forget_old_project(self);
+            if paths.is_empty() {
+                self.picked_paths_cancelled(&purpose);
+                continue;
+            }
+            // A model's discard question keeps unrelated paths with it, as the save prompt does;
+            // another picked model waits for its own confirmation instead.
+            let model_import = purpose == "item" && self.ui.pending_open == Some("model.import");
+            if saveprompt::waiting(self) || (self.mb.asking() && !model_import) {
+                self.picked_paths_cancelled(&purpose);
+                held += 1;
+                continue;
+            }
+            if let Err(e) = self.paths_picked(&purpose, &paths, ctx) {
+                self.session.notify(e, true);
+            }
+        }
+        if held == 1 {
+            self.session.notify(tl!("Another file wasn't opened: open it again once you've answered about the unsaved changes."), false);
+        } else if held > 1 {
+            let text = crate::i18n::fmt(
+                "{n} other files weren't opened: open them again once you've answered about the unsaved changes.",
+                &[("n", &held.to_string())],
+            );
+            self.session.notify(text, false);
+        }
+    }
+
+    /// Opens the paths `purpose`'s asynchronous picker returned.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn paths_picked(&mut self, purpose: &str, paths: &[std::path::PathBuf], ctx: &egui::Context) -> Result<Value, String> {
+        if purpose == "assistantPicture" {
+            // A picture picked while the extension is off waits, as the byte-result path does.
+            if extensionsui::hidden(self, "ui.pane.assistant") {
+                self.assistant.late_pictures += paths.len();
+            } else {
+                let names = paths.iter().map(|p| p.display().to_string()).collect();
+                assistantpictures::attach_paths(self, names);
+            }
+            return Ok(Value::Null);
+        }
+        let Some(path) = paths.first() else { return Ok(Value::Null) };
+        self.path_picked(purpose, &path.display().to_string(), ctx)
+    }
+
+    /// The layout a pending picture was asked for, if that layout is still in the same project;
+    /// otherwise the request is rejected with a notice.
+    fn take_layout_picture_target(&mut self) -> Option<usize> {
+        self.ui.pending_layout_picture = false;
+        let (opened, layout) = self.ui.pending_layout_picture_for.take()?;
+        if opened != self.session.opened || !self.session.project.layouts.iter().any(|candidate| candidate.instance_id() == layout) {
+            self.session.notify(tl!("The layout the picture was for is no longer open: choose the picture again.").to_string(), false);
+            return None;
+        }
+        self.session.project.layouts.iter().position(|candidate| candidate.instance_id() == layout)
+    }
+
+    /// Opens one path returned by the desktop's asynchronous picker for `purpose`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn path_picked(&mut self, purpose: &str, path: &str, ctx: &egui::Context) -> Result<Value, String> {
+        match purpose {
+            "startupProject" => self.run("ui.startup", json!({"project": {"path": path}})),
+            "project" => self.open_project_by_path(path),
+            "data" => layerchooser::add_file(self, path),
+            "shapefile" => {
+                let options =
+                    self.ui.pending_shapefile.take().ok_or(tl!("Choose the source coordinate system before importing").to_string())?;
+                let crs =
+                    options.get("crs").and_then(Value::as_str).ok_or(tl!("Source coordinate system is required").to_string())?.to_string();
+                self.remember_crs_if_listed(&crs);
+                readjob::run(self, "layer.addData", json!({"path": path, "crs": crs}))
+            }
+            "text" => match self.ui.pending_csv.take() {
+                Some(Value::Null) => dialogs::open_csv(self, path, dialogs::CsvSource::Path(path.to_string())),
+                Some(mut q) => {
+                    q["path"] = json!(path);
+                    readjob::run(self, "layer.addData", q)
+                }
+                None => Ok(Value::Null),
+            },
+            p if p.starts_with("dxf:") => {
+                let id = p.strip_prefix("dxf:").and_then(|s| s.parse::<u64>().ok()).ok_or(tl!("Invalid DXF picker request").to_string())?;
+                let options = self.ui.pending_dxf.remove(&id).ok_or(tl!("DXF picker request is no longer available").to_string())?;
+                if options.is_null() {
+                    dialogs::open_dxf_path(self, path)
+                } else {
+                    let mut q = options;
+                    q["path"] = json!(path);
+                    dialogs::add_dxf_file(self, q)
+                }
+            }
+            "item" | "geolibre" | "qgisProject" | "ramp" => {
+                let Some(cmd) = self.ui.pending_open.take() else { return Ok(Value::Null) };
+                if cmd == "model.import" {
+                    modeldesigner::import_path(self, path);
+                    return Ok(Value::Null);
+                }
+                let r = self.run_by_user(cmd, json!({"path": path}));
+                self.map.invalidate();
+                r
+            }
+            "layout" => self.run("layout.import", json!({"path": path})),
+            "picture" => {
+                if self.ui.pending_picture.is_some() {
+                    return self.add_picture(json!({"path": path}));
+                }
+                if self.ui.pending_layout_picture {
+                    let Some(li) = self.take_layout_picture_target() else { return Ok(Value::Null) };
+                    let v = self.run("layout.addElement", json!({"layout": li, "kind": "picture", "path": path}))?;
+                    if self.session.active_layout == Some(li) {
+                        self.layout.selected = v["element"].as_u64().map(|v| v as u32);
+                    }
+                    return Ok(Value::Null);
+                }
+                if let Some(cmd) = self.ui.pending_open.take() {
+                    let r = self.run_by_user(cmd, json!({"path": path}));
+                    self.map.invalidate();
+                    return r;
+                }
+                Ok(Value::Null)
+            }
+            "video" => {
+                let cmd = self.ui.pending_open.take().unwrap_or("presentation.videoPage");
+                self.run(cmd, json!({"source": path}))
+            }
+            p if p.starts_with("marker:") => {
+                let id = p.strip_prefix("marker:").unwrap_or("");
+                markerpick::picked_path(self, id, path);
+                Ok(Value::Null)
+            }
+            "plugin" => {
+                pluginsui::install_from_file(self, Some(path));
+                Ok(Value::Null)
+            }
+            "shortcuts" => shortcutfile::run(self, "ui.shortcuts.import", &json!({"path": path})),
+            "script" => {
+                analysispane::open_script_path(self, ctx, path.to_string());
+                Ok(Value::Null)
+            }
+            p if p.starts_with(TOOL_FILE_PURPOSE) => {
+                panes::picked_path(self, path);
+                Ok(Value::Null)
+            }
+            _ => Err(format!("unknown file picker purpose '{purpose}'")),
+        }
+    }
+
     /// Downloads the project as `file` (web), naming the project after it as Save As does
     /// natively. A name without the `.rgis` extension gets it. Existing unsaved changes stay
     /// unsaved, and a rename makes a clean project unsaved: the browser doesn't say whether
@@ -3467,7 +3856,7 @@ impl RustGisApp {
     /// what is said once the host has taken it, else that it was offered.
     pub(crate) fn run_offering(&mut self, command: &str, name: &str, mut params: Value, offered: Option<String>) -> Result<Value, String> {
         // The file's name is offered in logical order; the parameters are a command's, as in `run`.
-        i18n::unmark_params(&mut params);
+        i18n::logical_params(&mut params);
         // A name is one file's: a `/` in a layer's isn't a folder.
         let name = i18n::outgoing(name).replace(['/', '\\'], "_");
         // Of something without a name: an extension alone isn't read as one.
@@ -3947,21 +4336,60 @@ impl RustGisApp {
                 self.session.notify(text, true);
                 false
             }
-            (None, StartWith::Last) => match self.ui.last_project.clone() {
-                Some(path) => self.open_start_project(&path),
-                None => false,
-            },
-            (None, StartWith::File(path)) => self.open_start_project(&path),
+            (None, StartWith::Last) => self.ui.last_project.clone().is_some_and(|path| self.start_project(&path)),
+            (None, StartWith::File(path)) => self.start_project(&path),
         };
+        // Read on its own thread once the window shows, the start-up project's view and history set
+        // first: anything that changed it after the open was asked for would leave the open. The
+        // shell's own view is for the project opened, so it is set as that one lands. Read here
+        // (tests, the browser), it is opened first, as before.
+        let start_path = match (&self.ui.start_with, opened) {
+            (StartWith::Last, true) => self.ui.last_project.clone(),
+            (StartWith::File(path), true) => Some(path.clone()),
+            _ => None,
+        };
+        let queued = start_path.is_some() && self.reads_off_frame;
+        let opened = match &start_path {
+            Some(path) if !queued => self.open_start_project(path),
+            _ => opened,
+        };
+        let (mut result, deferred) = self.start_view(overrides, opened, queued);
+        if queued && let Some(path) = &start_path {
+            if self.open_start_project(path) {
+                #[cfg(not(target_arch = "wasm32"))]
+                for (command, p) in deferred {
+                    readjob::start_view_after_open(self, command, p);
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = deferred;
+            } else {
+                // Refused as it was asked (moved, deleted): the start-up project's own view, then.
+                result = self.start_view(overrides, false, false).0;
+            }
+        }
+        result
+    }
+
+    /// Sets the start's projection and extent, those for a project `opened` at start or the
+    /// Start-up ones, and clears the history: the start is not an edit to undo. A shell's view
+    /// for a project still being read (`queued`) is given back to be set once it lands.
+    fn start_view(&mut self, overrides: &Start, opened: bool, queued: bool) -> (Result<(), String>, Vec<(&'static str, Value)>) {
+        let mut deferred: Vec<(&'static str, Value)> = Vec::new();
         // A project opened at start keeps its own projection and view: the Start-up projection and
         // extent are for the sample and a blank map. A shell's own still apply.
         let code = overrides.projection.clone().unwrap_or_else(|| if opened { String::new() } else { self.ui.start_projection.clone() });
         let mut result = Ok(());
         let mut projected = false;
         if !code.trim().is_empty() {
-            match self.run("map.projection", serde_json::json!({"type": code})) {
-                Ok(_) => projected = true,
-                Err(e) => result = Err(e),
+            let p = serde_json::json!({"type": code});
+            if queued {
+                deferred.push(("map.projection", p));
+                projected = true;
+            } else {
+                match self.run("map.projection", p) {
+                    Ok(_) => projected = true,
+                    Err(e) => result = Err(e),
+                }
             }
         }
         let extent = match &overrides.extent {
@@ -3976,25 +4404,41 @@ impl RustGisApp {
             None => self.ui.start_extent,
         };
         if let Some(e) = extent {
-            let _ = self.run("map.zoomToExtent", serde_json::json!({"extent": e}));
-            self.ui.start_view = Some(e);
+            deferred.push(("map.zoomToExtent", serde_json::json!({"extent": e})));
+            // The map view fits it to its size on its first draw: only for the project shown now,
+            // not one still being read, whose view is set as it lands.
+            if !queued {
+                self.ui.start_view = Some(e);
+            }
         } else if projected {
-            let _ = self.run("map.zoomFull", Value::Null);
+            deferred.push(("map.zoomFull", Value::Null));
+        }
+        if !queued {
+            for (command, p) in deferred.drain(..) {
+                let _ = self.run(command, p);
+            }
         }
         self.session.clear_history();
         self.map.invalidate();
-        result
+        (result, deferred)
+    }
+
+    /// Whether the Start With project at `path` is one to open: only a project file is (a
+    /// preference edited by hand can name anything), and one that isn't is said.
+    fn start_project(&mut self, path: &str) -> bool {
+        if rustgis_engine::project::is_project_file(path) {
+            return true;
+        }
+        let text = i18n::fmt("The start-up project {path} isn't a RustGIS project file.", &[("path", path)]);
+        self.session.notify(text, true);
+        false
     }
 
     /// Opens the Start With project. One that doesn't open (moved, deleted, unreadable) leaves
     /// what the app started with and says why; the next start tries again.
     fn open_start_project(&mut self, path: &str) -> bool {
-        // A preference edited by hand can name anything: only a project file is opened.
-        if !rustgis_engine::project::is_project_file(path) {
-            let text = i18n::fmt("The start-up project {path} isn't a RustGIS project file.", &[("path", path)]);
-            self.session.notify(text, true);
-            return false;
-        }
+        // Read on its own thread once the window shows, with progress and Cancel; a failure is said
+        // as it lands.
         match self.run("project.open", serde_json::json!({"path": path})) {
             Ok(_) => true,
             Err(e) => {
@@ -4093,7 +4537,7 @@ impl RustGisApp {
     /// Whether this shell opens files by path (the desktop app; the web app picks them in the
     /// browser instead).
     pub(crate) fn opens_files(&self) -> bool {
-        !cfg!(target_arch = "wasm32") && self.services.open_async.is_none()
+        !cfg!(target_arch = "wasm32") && (self.services.open_async.is_none() || self.services.path_picker)
     }
 
     /// Settings › Start-up › Last Project: once the open project's file changes, whoever opened
@@ -4130,7 +4574,7 @@ impl RustGisApp {
         mut params: Value,
         completed: Slot<Landed>,
     ) -> Result<Value, String> {
-        i18n::unmark_params(&mut params);
+        i18n::logical_params(&mut params);
         if !rustgis_engine::cmd::surface::COMMANDS.contains(&command) {
             let error = tl!("This completion path needs a map feature creation command.").to_string();
             *completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Landed::NotRun(error.clone()));
@@ -4228,8 +4672,8 @@ impl RustGisApp {
     /// Asks for plugin command `id`, which may wait for a server: the window says so first
     /// (#1319). Errors before it starts are notices too.
     pub(crate) fn ask_plugin(&mut self, id: &str, mut params: Value) -> Result<(), String> {
-        // Kept and run later, past `run`: its parameters lose the marks here.
-        i18n::unmark_params(&mut params);
+        // Kept and run later, past `run`: its parameters are put back in logical order here.
+        i18n::logical_params(&mut params);
         let notice_mark = self.session.notice_mark();
         pluginstart::ask(self, id, params).inspect_err(|e| self.command_failed(id, e, notice_mark))
     }
@@ -4388,7 +4832,7 @@ impl RustGisApp {
 
     fn run_inner(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // Names and values made from interface text are data from here on.
-        i18n::unmark_params(&mut params);
+        i18n::logical_params(&mut params);
         // Opened again while it is in a window of its own, the table's window comes forward.
         if id == "table.open" {
             self.table.window.forward = true;
@@ -4424,6 +4868,22 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
+            // Data asked for while a project opens waits for it, to go into it. Repairing a source,
+            // adding a service's layer or importing a QGIS project changes the project the open
+            // replaces: refused.
+            if readjob::opening(self) {
+                if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase") {
+                    return readjob::hold_for_open(self, id, params);
+                }
+                // Before the routes below start them (an export, a queued read or table edit, a
+                // workflow tool): each would change the project the open replaces. Selecting by
+                // radius is declared to change it but only selects, which is fine meanwhile.
+                if matches!(id, "service.add" | "layer.repairSource" | "project.importQgis")
+                    || (id != "select.byRadius" && rustgis_engine::cmd::spec(id).is_some_and(changes_project))
+                {
+                    return Err(self.refused_while_opening(id));
+                }
+            }
             if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
                 return spectralui::start(self, params, None);
             }
@@ -4513,6 +4973,21 @@ impl RustGisApp {
             if id == "project.importQgis" {
                 return readjob::run(self, "project.importQgis", params);
             }
+            // Opening a project reads and parses its file, up to a gigabyte, on a thread of its own,
+            // with progress and Cancel; the project is put in place as it lands.
+            if id == "project.open" {
+                return readjob::run(self, "project.open", params);
+            }
+            // Saving writes the whole project, up to a gigabyte, on a thread of its own, with
+            // progress and Cancel; the project is marked saved as it was when Save was asked.
+            if matches!(id, "project.save" | "project.saveAs") && self.services.download.is_none() {
+                let command = match id {
+                    "project.save" => "project.save",
+                    _ => "project.saveAs",
+                };
+                let mark = self.session.notice_mark();
+                return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
+            }
             // Publishing hashes, reads and writes the whole file: on a thread of its own, with
             // progress and Cancel, as an export is.
             if id == "source.publish" {
@@ -4551,6 +5026,12 @@ impl RustGisApp {
                 return readjob::run(self, "labels.convert", params);
             }
         }
+        // While a project is read to open, the one it replaces doesn't change: what changed would
+        // be lost, or keep the open from landing. Looking around, Add Data (which waits for the
+        // open and goes into its project) and replacing it again are fine.
+        if reading_a_project(self) && rustgis_engine::cmd::spec(id).is_some_and(changes_project) {
+            return Err(self.refused_while_opening(id));
+        }
         self.run_with_prepared(id, params, AppDispatch::Direct)
     }
 
@@ -4566,8 +5047,11 @@ impl RustGisApp {
 
     fn identify_in_popup(&mut self, params: &Value) -> Result<Value, String> {
         let mark = self.session.notice_mark();
-        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params)
-            .inspect_err(|error| self.command_failed("identify", error, mark))?;
+        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params).inspect_err(|error| {
+            // The last click's answer isn't this one's: it closes, as Explore's does.
+            self.map.popup = None;
+            self.command_failed("identify", error, mark);
+        })?;
         let info = ahead.identify_candidates().cloned().unwrap_or(Value::Null);
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {
@@ -4578,6 +5062,15 @@ impl RustGisApp {
             self.map.popup = None;
         }
         Ok(info)
+    }
+
+    /// `id` refused as it would change the project another replaces as it opens: said, as the
+    /// controls that ask for it (the Format pane's) don't say what they're answered.
+    fn refused_while_opening(&mut self, id: &str) -> String {
+        let error = tl!("A project is opening: wait for it, or cancel it, then try again.").to_string();
+        let mark = self.session.notice_mark();
+        self.command_failed(id, &error, mark);
+        error
     }
 
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
@@ -4848,6 +5341,14 @@ impl RustGisApp {
         {
             return None;
         }
+        // A data cube's trend or summary reads the active layer only when nothing else names its
+        // data: a catalogue's entry (`cube`, which refuses a `layer` beside it when it runs again),
+        // layers, a STAC collection or a Zarr store (#4510).
+        if matches!(id, "cube.trend" | "cube.reduce")
+            && ["cube", "layers", "collection", "path", "url"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
         // An edit of a standalone table acts on the table, not the active layer: a step naming
         // both would be refused when it runs again.
         if id.starts_with("edit.") && params.get("table").is_some_and(|t| !t.is_null()) {
@@ -4945,32 +5446,29 @@ impl RustGisApp {
             }
             finished = again;
             (id, &finished)
-        } else if id == "raster.reliefPreset" {
-            // A preset is named: a saved one lives in this app's preferences, and a built-in one
-            // may change between versions. The step holds the settings it applied (those given
-            // with it, as they are), so a replay elsewhere lights the layer the same.
+        } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
+            // A relief preset is named: a saved one lives in this app's preferences, and a
+            // built-in one may change between versions. The step holds the settings it applied (those
+            // given with it, as they are), so a replay elsewhere lights the layer the same.
             let mut again = params.clone();
-            if params.get("settings").is_none_or(Value::is_null) {
+            if id == "raster.reliefPreset" && params.get("settings").is_none_or(Value::is_null) {
                 let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
                 let settings = rustgis_engine::cmd::relief_presets::settings_of(&self.session, name);
                 if let (Some(o), Some(settings)) = (again.as_object_mut(), settings) {
                     o.insert("settings".into(), Value::Object(settings));
                 }
             }
-            // The pane names the layer by its id, which another map's layer can have: the step
-            // names it by its name, unless another layer of the map shares that name (case aside).
-            // Then a name would replay on the first of them, so the id is kept and that is said,
-            // once a recording for each name (on another map the id may be another layer's).
-            let map = self.session.map();
-            let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
-            let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() > 1);
-            match (named.map(|l| l.name.clone()), shared.is_some()) {
-                (Some(name), false) => {
+            // The Label Weights window names its layer by id, which another map's layer can have: the
+            // step names it by its name, unless another layer of the map shares that name (case aside).
+            // Then a name would replay on the first of them, so the id is kept and that is said, once a
+            // recording for each name (on another map the id may be another layer's).
+            match Self::layer_named_in(self.session.map(), params) {
+                Some((name, false)) => {
                     if let Some(o) = again.as_object_mut() {
                         o.insert("layer".into(), json!(name));
                     }
                 }
-                (Some(name), true) if !self.ws.recording_shared_said.contains(&name) => {
+                Some((name, true)) if !self.ws.recording_shared_said.contains(&name) => {
                     let text = crate::i18n::fmt(
                         "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
                         &[("name", &name)],
@@ -5039,11 +5537,19 @@ impl RustGisApp {
             self.session.notify(tl!("Shape conversion isn't recorded: its preview belongs to this session. Convert the polygon explicitly after reopening the project."), false);
             return;
         }
+        // A summary the web app read, added once it landed (#3883): the call that started it is
+        // the step (when it was made here), and a replay reads it again, so adding it records
+        // nothing and says nothing.
+        if self.ui.landing_summary && matches!(id, "cube.trend" | "cube.reduce") {
+            return;
+        }
         // Downloaded data is kept for this session only, and adding it uses it up: a task
         // couldn't add it again.
         // A result handed over by the app (`ran`: a summary worked out on a thread) is used up
         // the same way.
-        if id == "layer.addDownload" || (matches!(id, "layer.addZarr" | "cube.trend") && params.get("ran").is_some_and(|r| !r.is_null())) {
+        if id == "layer.addDownload"
+            || (matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()))
+        {
             let text = crate::i18n::fmt(
                 "{command} isn't recorded: the downloaded data is kept for this session only, so a task couldn't add it again.",
                 &[("command", tl_raw!(spec.label))],
@@ -5188,13 +5694,16 @@ impl RustGisApp {
     /// changed them (#3150), with the entries this version passed over as they were. Not for an
     /// embedded session, which leaves the host's preferences alone.
     fn save_relief_presets(&mut self) {
-        if self.session.relief_presets == self.ui.relief_presets_saved {
+        if self.session.relief_presets == self.ui.relief_presets_saved
+            && self.session.relief_presets_unread == self.ui.relief_presets_unread_saved
+        {
             return;
         }
         // The preference couldn't be read, so it is never written over: a preset saved or removed
         // now lasts until the app closes, and that is said as it happens, not only at launch.
         if self.ui.relief_presets_unreadable {
             self.ui.relief_presets_saved = self.session.relief_presets.clone();
+            self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
             self.session.notify(
                 tl!("The saved relief presets couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.").to_string(),
                 false,
@@ -5204,6 +5713,7 @@ impl RustGisApp {
         // Entries passed over are written back as they were: `raster.saveReliefPreset` refuses a
         // name one holds and a save past the limit, so none is replaced or dropped here.
         self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
         let text = rustgis_engine::cmd::relief_presets::to_saved(&self.session);
         self.save_pref(RELIEF_PRESETS_PREF, &text);
     }
@@ -5819,6 +6329,7 @@ impl RustGisApp {
             }
             "ui.shortcuts" => self.ui.shortcuts = true,
             "ui.customizeShortcuts" => self.ui.shortcut_editor.open = true,
+            "ui.labelWeights" => self.ui.label_weights = true,
             // Copy, cut and copy path also put their text on the system clipboard.
             "ui.copy" | "ui.cut" | "ui.copyPath" => {
                 let cmd = match id {
@@ -6130,27 +6641,7 @@ impl RustGisApp {
                         snapshot(&self.ui);
                     }
                     open("data");
-                } else if let Some(path) = dialogs::pick_open(
-                    &[
-                        rustgis_engine::data::io::READ_EXTENSIONS,
-                        &[
-                            "jpg", "jpeg", "duckdb", "ddb", "pmtiles", "mbtiles", "dwg", "gdbtable", "tab", "osm", "tif", "tiff", "asc",
-                            "grb", "grib", "grb2", "grib2",
-                        ][..],
-                        // SRTM height tiles and DTED, read natively.
-                        &rustgis_engine::data::raster::ELEVATION_EXTENSIONS[..],
-                        // GrADS descriptors, read by path with the data file they name (#3888).
-                        #[cfg(not(target_arch = "wasm32"))]
-                        &["ctl"][..],
-                        // Rasters GDAL reads (every one it is asked to read).
-                        #[cfg(not(target_arch = "wasm32"))]
-                        rustgis_engine::data::raster::gdal::EXTENSIONS,
-                        // PDF pages, GeoPDFs placed by their coordinates, where this build reads them (#2336).
-                        if rustgis_engine::data::raster::PDF_PAGES { &["pdf"][..] } else { &[][..] },
-                    ]
-                    .concat(),
-                    tl!("Vector and raster data"),
-                ) {
+                } else if let Some(path) = dialogs::pick_open(&add_data_extensions(), tl!("Vector and raster data")) {
                     return layerchooser::add_file(self, &path);
                 }
             }
@@ -6164,23 +6655,11 @@ impl RustGisApp {
                         snapshot(&self.ui);
                     }
                     open("project");
-                    self.ui.backstage = false;
-                } else if let Some(path) = dialogs::pick_open(PROJECT_EXTS, tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")) {
-                    // A QGIS project opens as a new map of this one.
-                    let lower = path.to_ascii_lowercase();
-                    let cmd = if lower.ends_with(".qgs") || lower.ends_with(".qgz") {
-                        "project.importQgis"
-                    } else {
-                        rustgis_engine::project::open_command(&path)
-                    };
-                    let r = self.run_by_user(cmd, json!({"path": path}));
-                    // Asking to save first: the Project tab stays until the answer, so Cancel
-                    // goes back to it.
-                    if !saveprompt::waiting(self) {
+                    if !self.services.path_picker {
                         self.ui.backstage = false;
-                        self.map.invalidate();
                     }
-                    return r;
+                } else if let Some(path) = dialogs::pick_open(PROJECT_EXTS, tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")) {
+                    return self.open_project_by_path(&path);
                 }
             }
             // Save writes back to the document the project came from, where the phone allows it;
@@ -6318,6 +6797,8 @@ impl RustGisApp {
                 let li = self.session.active_layout.ok_or("open a layout first")?;
                 if let Some(open) = &self.services.open_async {
                     self.ui.pending_layout_picture = true;
+                    self.ui.pending_layout_picture_for =
+                        self.session.project.layouts.get(li).map(|layout| (self.session.opened, layout.instance_id()));
                     self.ui.pending_picture = None;
                     self.ui.pending_open = None;
                     if let Some(snapshot) = &self.services.open_options {
@@ -6644,6 +7125,7 @@ impl RustGisApp {
             "ui.presentationPicture" => {
                 if let Some(open) = &self.services.open_async {
                     self.ui.pending_layout_picture = false;
+                    self.ui.pending_layout_picture_for = None;
                     self.ui.pending_picture = None;
                     self.ui.pending_open = Some("presentation.imagePage");
                     if let Some(snapshot) = &self.services.open_options {
@@ -6656,8 +7138,14 @@ impl RustGisApp {
             }
             "ui.presentationVideo" => {
                 // In the browser a video is a web address, typed in the pane.
-                if self.services.open_async.is_some() {
+                if !self.opens_files() {
                     self.ui.open_right(RightPane::Presentation);
+                } else if let Some(open) = &self.services.open_async {
+                    self.ui.pending_open = Some("presentation.videoPage");
+                    if let Some(snapshot) = &self.services.open_options {
+                        snapshot(&self.ui);
+                    }
+                    open("video");
                 } else if let Some(path) = dialogs::pick_open(&["mp4", "webm", "ogv", "mov"], tl!("Videos")) {
                     return self.run("presentation.videoPage", json!({"source": path}));
                 }
@@ -6769,6 +7257,9 @@ impl RustGisApp {
             "ui.importThumbnail" => {
                 let cmd = if p.get("map").and_then(Value::as_bool) == Some(true) { "map.thumbnail" } else { "project.thumbnail" };
                 if let Some(open) = &self.services.open_async {
+                    self.ui.pending_layout_picture = false;
+                    self.ui.pending_layout_picture_for = None;
+                    self.ui.pending_picture = None;
                     self.ui.pending_open = Some(cmd);
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
@@ -6786,6 +7277,7 @@ impl RustGisApp {
                     return Err("add at least two keyframes".into());
                 }
                 self.ws.playing = if self.ws.playing.is_some() { None } else { Some((0.0, 0)) };
+                self.ws.play_held = mapview::PlayHeld::now(&self.session);
             }
             "ui.exportAnimation" => {
                 if self.services.download.is_some() {
@@ -7145,6 +7637,7 @@ impl RustGisApp {
                 }
                 if let Some(open) = &self.services.open_async {
                     self.ui.pending_layout_picture = false;
+                    self.ui.pending_layout_picture_for = None;
                     self.ui.pending_open = None;
                     if let Some(snapshot) = &self.services.open_options {
                         snapshot(&self.ui);
@@ -8713,6 +9206,8 @@ impl RustGisApp {
         // Plugin commands that waited for `host.fetch` answers (the browser) run again once
         // they are in; their errors are notices already.
         pluginstart::run_again(self, ctx);
+        // Data cube summaries asked for directly in the browser add their layers once read.
+        cubeland::land(self);
         // A raster read in place whose overview couldn't be read is read again once its wait is over.
         self.session.read_in_place_again();
         // Started just now, or by a command since the last frame.
@@ -8941,6 +9436,9 @@ impl RustGisApp {
             };
             self.session.notify(text, false);
         }
+        // Paths chosen by the desktop's asynchronous open picker.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.take_picked_paths(ctx);
         // Files from the async picker or browser drops.
         let mut arrived: Vec<(String, Vec<u8>)> = match &self.services.inbox {
             Some(inbox) => std::mem::take(&mut *inbox.lock().unwrap_or_else(|e| e.into_inner())),
@@ -9054,6 +9552,8 @@ impl RustGisApp {
                     }
                     continue;
                 }
+                // A project is read on its own thread; the files dropped with it wait for it and go
+                // into it.
                 let _ = layerchooser::add_file(self, &p);
                 self.map.invalidate();
             }
@@ -9221,6 +9721,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
+        labelweights::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
         }
@@ -10390,6 +10891,28 @@ mod record_tests {
         assert_eq!(layers, [Some(&json!(dem.1)), None]);
     }
 
+    /// A data cube's trend or summary records the active layer only when nothing else names its
+    /// data (#4510): a step naming a catalogue's entry and a layer would be refused when it runs
+    /// again, and one naming a collection, layers or a store doesn't read the layer.
+    #[test]
+    fn a_cube_step_names_the_active_layer_only_when_it_reads_it() {
+        let mut app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.first().map(|l| l.id);
+        app.session.active_layer = layer;
+        for id in ["cube.reduce", "cube.trend"] {
+            for (params, names) in [
+                (json!({"cube": "bdc-mod13q1-ndvi", "bbox": "view", "start": "2024", "end": "2024"}), false),
+                (json!({"collection": "s2", "url": "https://example.org/v1"}), false),
+                (json!({"layers": ["a", "b"]}), false),
+                (json!({"path": "air.zarr", "variable": "t2m"}), false),
+                (json!({"stat": "mean"}), true),
+                (json!({"cube": null, "test": "original"}), true),
+            ] {
+                assert_eq!(app.layer_acted_on(id, &params).is_some(), names, "{id} {params}");
+            }
+        }
+    }
+
     /// A STAC search records the active layer only when its search area is that layer's selection.
     #[test]
     fn a_stac_search_names_the_active_layer_only_for_its_selection() {
@@ -10564,6 +11087,49 @@ mod record_tests {
         assert_eq!(prefs.lock().ok().and_then(|p| p.get(crate::RELIEF_PRESETS_PREF).cloned()), Some("[1]".to_string()), "left as it was");
     }
 
+    /// A removal that promotes a preset passed over at the limit changes only the entries passed
+    /// over once the kept presets are back as they were: the preference is written again all the
+    /// same, so a preset removed doesn't return at the next start.
+    #[test]
+    fn relief_presets_passed_over_alone_changed_are_saved() {
+        use std::sync::{Arc, Mutex};
+        let mut saved: serde_json::Map<String, serde_json::Value> =
+            (0..50).map(|i| (format!("p{i:02}"), json!({"altitude": 30 + i}))).collect();
+        saved.insert("zOver".into(), json!({"altitude": 20, "glow": 1}));
+        let prefs = Arc::new(Mutex::new(std::collections::BTreeMap::from([(
+            crate::RELIEF_PRESETS_PREF.to_string(),
+            serde_json::Value::Object(saved).to_string(),
+        )])));
+        let (read, write) = (prefs.clone(), prefs.clone());
+        let services = crate::Services {
+            load_pref: Some(Box::new(move |key| read.lock().ok().and_then(|p| p.get(key).cloned()))),
+            save_pref: Some(Box::new(move |key, value| {
+                if let Ok(mut p) = write.lock() {
+                    p.insert(key.into(), value.into());
+                }
+            })),
+            ..crate::Services::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        let written = || prefs.lock().ok().and_then(|p| p.get(crate::RELIEF_PRESETS_PREF).cloned()).unwrap_or_default();
+        // Nothing changed: nothing written.
+        if let Ok(mut p) = prefs.lock() {
+            p.insert(crate::RELIEF_PRESETS_PREF.to_string(), "untouched".into());
+        }
+        app.save_relief_presets();
+        assert_eq!(written(), "untouched");
+        let first = app.session.relief_presets.get("p00").cloned().unwrap_or_default();
+        // Run as one script would: the window saves once, after them all.
+        app.session.run("raster.saveReliefPreset", &json!({"remove": "p00"})).unwrap();
+        assert!(app.session.relief_presets.contains_key("zOver"), "the one past the limit takes the room");
+        app.session.run("raster.saveReliefPreset", &json!({"remove": "zOver"})).unwrap();
+        app.session.relief_presets.insert("p00".into(), first);
+        assert_eq!(app.session.relief_presets, app.ui.relief_presets_saved, "the kept presets are as they were");
+        app.save_relief_presets();
+        let text = written();
+        assert!(text.contains("p00") && !text.contains("zOver"), "{text}");
+    }
+
     /// A relief preset is recorded with the settings it applied (#3150), so a replay doesn't
     /// depend on the presets saved where it runs; a step that holds them already is kept.
     #[test]
@@ -10607,7 +11173,7 @@ mod record_tests {
         app.session.run("map.new", &json!({"name": "Other"})).unwrap();
         assert!(app.session.map().layer(second).is_none());
         let e = app.session.run("raster.reliefPreset", &recorded).unwrap_err();
-        assert_eq!(e, "Relief Preset: select a raster layer in the Layers pane first", "refused, not applied elsewhere");
+        assert_eq!(e, format!("[error.layer-not-found] no layer with id {second}"), "refused, not applied elsewhere");
         // Where another raster holds that id on the other map, the step applies to it: what the
         // notice at recording warns of.
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
@@ -10618,7 +11184,7 @@ mod record_tests {
         if first != second {
             // A raster there, but none with that id: refused by the id.
             let e = app.session.run("raster.reliefPreset", &recorded).unwrap_err();
-            assert_eq!(e, format!("no layer with id {second}"));
+            assert_eq!(e, format!("[error.layer-not-found] no layer with id {second}"));
         }
         let mut held = first;
         while held != second {
@@ -14224,6 +14790,23 @@ mod look_tests {
         log
     }
 
+    /// Recent Projects is kept with the preferences, except in an embedded app, which writes no
+    /// preference of the host's.
+    #[test]
+    fn recent_projects_are_saved_except_when_embedded() {
+        let mut app = RustGisApp::with_sample();
+        let log = saved_by(&mut app);
+        app.ui.recent_projects = vec!["a.rgis".into(), "b.rgis".into()];
+        app.save_recent_projects();
+        let recent = |log: &std::sync::Mutex<Vec<(String, String)>>| {
+            log.lock().expect("the log").iter().filter(|(k, _)| k == crate::backstage::RECENT_PREF).count()
+        };
+        assert_eq!(recent(&log), 1);
+        app.embedded = true;
+        app.save_recent_projects();
+        assert_eq!(recent(&log), 1, "an embedded app saved Recent Projects");
+    }
+
     #[test]
     fn choosing_a_theme_saves_the_choice() {
         let mut app = app_with(&[]);
@@ -14412,6 +14995,199 @@ mod datum_grid_setting_tests {
             assert!(!app.ui.download_grids && !rustgis_engine::grids::enabled());
         }
         assert_eq!(saved.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod desktop_path_picker_tests {
+    use super::*;
+
+    fn app_with_path_picker() -> (RustGisApp, PathInbox, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let mut app = RustGisApp::with_sample();
+        app.services.path_picker = true;
+        app.services.open_async = Some(Box::new(move |purpose| log.lock().unwrap().push(purpose.to_string())));
+        let inbox: PathInbox = Default::default();
+        app.services.path_inbox = Some(inbox.clone());
+        (app, inbox, asked)
+    }
+
+    #[test]
+    fn the_desktop_shell_installs_an_async_path_picker_and_keeps_opening_by_path() {
+        let mut app = RustGisApp::with_sample();
+        app.enable_desktop_file_pickers(&egui::Context::default());
+        assert!(app.services.path_picker);
+        assert!(app.services.path_inbox.is_some());
+        assert!(app.services.open_async.is_some());
+        assert!(app.opens_files(), "the desktop still opens local files by path");
+    }
+
+    #[test]
+    fn an_opened_project_path_opens_without_the_byte_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("from-picker.rgis");
+        let mut project = Project::default();
+        project.name = "From Picker".into();
+        let (text, _) = project.saved_text(None).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let (mut app, inbox, asked) = app_with_path_picker();
+        app.run("ui.open", Value::Null).unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["project"]);
+        assert_eq!(app.session.project.name, "World Atlas", "nothing opens until the picker answers");
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec![path.clone()]));
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.session.project.name, "from-picker");
+        assert_eq!(app.session.path.as_ref().and_then(|p| p.file_name()), path.file_name());
+    }
+
+    #[test]
+    fn a_cancelled_path_picker_clears_its_waiting_state() {
+        let (mut app, inbox, asked) = app_with_path_picker();
+        let ctx = egui::Context::default();
+        app.run("ui.addDelimited", Value::Null).unwrap();
+        assert!(app.ui.pending_csv.is_some());
+        let kept = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose: "text".into(), paths: Vec::new(), kept });
+        app.take_picked_paths(&ctx);
+        assert!(app.ui.pending_csv.is_none());
+        app.run("ui.addDxf", Value::Null).unwrap();
+        assert_eq!(app.ui.pending_dxf.len(), 1);
+        let purpose = asked.lock().unwrap().last().cloned().unwrap();
+        let kept = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose, paths: Vec::new(), kept });
+        app.take_picked_paths(&ctx);
+        assert!(app.ui.pending_dxf.is_empty());
+    }
+
+    #[test]
+    fn data_paths_open_through_add_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.csv");
+        let points = "name,lon,lat\nA,1,2\n";
+        std::fs::write(&path, points).unwrap();
+        let (mut app, inbox, asked) = app_with_path_picker();
+        app.run("ui.addData", Value::Null).unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["data"]);
+        inbox.lock().unwrap().push(PickedPaths::new("data", vec![path]));
+        app.take_picked_paths(&egui::Context::default());
+        assert!(app.session.map().layers.iter().any(|layer| layer.name == "points"), "{:?}", app.session.notices);
+    }
+
+    #[test]
+    fn the_desktop_video_picker_stays_a_path_picker() {
+        let (mut app, _inbox, asked) = app_with_path_picker();
+        app.run("ui.presentationVideo", Value::Null).unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["video"]);
+        assert_ne!(app.ui.right, Some(RightPane::Presentation));
+    }
+
+    #[test]
+    fn overlapping_browse_requests_keep_their_own_parameter() {
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.gp.tool = Some("buffer");
+        app.ui.pending_tool_file = Some(("buffer", "first"));
+        let first = PickKept::of(&app.ui);
+        app.ui.pending_tool_file = Some(("buffer", "second"));
+        let second = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose: "toolfile:".into(), paths: vec!["first.nc".into()], kept: first });
+        inbox.lock().unwrap().push(PickedPaths { purpose: "toolfile:".into(), paths: vec!["second.nc".into()], kept: second });
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.gp.values.get("first").map(String::as_str), Some("first.nc"));
+        assert_eq!(app.gp.values.get("second").map(String::as_str), Some("second.nc"));
+    }
+
+    #[test]
+    fn overlapping_open_items_keep_their_own_command() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.pending_open = Some("style.add");
+        let first = PickKept::of(&app.ui);
+        app.ui.pending_open = Some("ramp.add");
+        let second = PickKept::of(&app.ui);
+        first.restore_for("item", &mut app.ui);
+        assert_eq!(app.ui.pending_open, Some("style.add"));
+        second.restore_for("item", &mut app.ui);
+        assert_eq!(app.ui.pending_open, Some("ramp.add"));
+    }
+
+    #[test]
+    fn a_replaced_project_clears_a_stale_model_question_before_a_project_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replacement.rgis");
+        let mut project = Project::default();
+        project.name = "Replacement".into();
+        let (text, _) = project.saved_text(None).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.graph.nodes.push(Default::default());
+        modeldesigner::import_path(&mut app, "/first.model.json");
+        assert!(app.mb.asking());
+        // Another route replaces the project while the canvas still asks about the old one.
+        app.run("project.new", Value::Null).unwrap();
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec![path]));
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.session.project.name, "replacement");
+        assert!(!app.mb.asking(), "the old project's model question is gone");
+    }
+
+    #[test]
+    fn a_project_path_waits_while_a_model_import_asks() {
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.graph.nodes.push(Default::default());
+        modeldesigner::import_path(&mut app, "/first.model.json");
+        assert!(app.mb.asking());
+        let before = app.session.project.name.clone();
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec!["/missing.rgis".into()]));
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.session.project.name, before, "the project path waits for the model question");
+        assert!(app.session.notices.iter().any(|notice| notice.text.contains("Another file wasn't opened")), "{:?}", app.session.notices);
+    }
+
+    #[test]
+    fn a_thumbnail_picker_clears_other_picture_requests() {
+        let (mut app, _inbox, asked) = app_with_path_picker();
+        app.ui.pending_layout_picture = true;
+        app.ui.pending_layout_picture_for = Some((app.session.opened, 7));
+        app.ui.pending_picture = Some(Vec::new());
+        app.run("ui.importThumbnail", json!({"map": true})).unwrap();
+        assert_eq!(asked.lock().unwrap().last().map(String::as_str), Some("picture"));
+        assert!(!app.ui.pending_layout_picture);
+        assert!(app.ui.pending_layout_picture_for.is_none());
+        assert!(app.ui.pending_picture.is_none());
+        assert_eq!(app.ui.pending_open, Some("map.thumbnail"));
+    }
+
+    #[test]
+    fn a_byte_picture_for_a_layout_that_left_is_rejected() {
+        let mut app = RustGisApp::with_sample();
+        app.ui.pending_layout_picture = true;
+        app.ui.pending_layout_picture_for = Some((app.session.opened, 999_999));
+        app.open_bytes_with("missing.png", b"not a picture", None).unwrap();
+        assert!(app.ui.pending_layout_picture_for.is_none());
+        assert!(
+            app.session.notices.iter().any(|notice| notice.text.contains("layout the picture was for is no longer open")),
+            "{:?}",
+            app.session.notices
+        );
+    }
+
+    #[test]
+    fn a_layout_picture_for_a_layout_that_left_is_rejected() {
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        app.ui.pending_layout_picture = true;
+        app.ui.pending_layout_picture_for = Some((app.session.opened, 999_999));
+        let kept = PickKept::of(&app.ui);
+        inbox.lock().unwrap().push(PickedPaths { purpose: "picture".into(), paths: vec!["missing.png".into()], kept });
+        app.take_picked_paths(&egui::Context::default());
+        assert!(app.ui.pending_layout_picture_for.is_none());
+        assert_eq!(app.layout.selected, None);
+        assert!(
+            app.session.notices.iter().any(|notice| notice.text.contains("layout the picture was for is no longer open")),
+            "{:?}",
+            app.session.notices
+        );
     }
 }
 

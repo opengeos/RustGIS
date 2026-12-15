@@ -535,8 +535,20 @@ pub fn rounded_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<c
 }
 
 /// [`rounded_dates_note`], for a reader whose serial dates may be kept as text (a time without a
-/// day): said as date or time values when a counted field isn't a date-time field.
+/// day): said as date or time values when a counted field isn't a date-time field. A date field
+/// counts only a serial whose time rounds up to the next midnight, so one of date fields alone
+/// says the day moved.
 pub(crate) fn rounded_serials_note(fields: &[crate::Field], counts: &[usize]) -> Option<crate::loss::Note> {
+    let dates_only = fields.iter().zip(counts).all(|(f, n)| *n == 0 || f.ty == crate::FieldType::Date);
+    let total: usize = counts.iter().sum();
+    if dates_only && total > 0 {
+        let what = if total == 1 { "1 date moved".to_string() } else { format!("{total} dates moved") };
+        let text = format!(
+            "{what} to the next day, as the time stored with it was a fraction of a microsecond before midnight and rounds up to it, in {}",
+            crate::io::named_fields(fields, counts)
+        );
+        return Some(crate::loss::Note::loss(crate::loss::LossCode::ChangedRounded, text));
+    }
     let date_times = fields.iter().zip(counts).all(|(f, n)| *n == 0 || f.ty == crate::FieldType::DateTime);
     rounded_note(fields, counts, if date_times { ("date-time", "date-times") } else { ("date or time value", "date or time values") })
 }
@@ -734,6 +746,25 @@ pub trait FeatureSource: Send + Sync {
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         self.visit_whole_rows(check_workspace, visit)
+    }
+    /// Whether [`FeatureSource::visit_whole_fields_with_workspace`] reads only the fields it is
+    /// given, leaving the others and the geometry unread.
+    fn reads_fields_alone(&self) -> bool {
+        false
+    }
+    /// Like `visit_whole_rows_with_workspace`, each row holding only the fields at `keep` (places
+    /// in [`SourceInfo::fields`], in that order) and no geometry, for a source that can leave the
+    /// rest unread ([`FeatureSource::reads_fields_alone`]). The rows are those a whole read gives:
+    /// one it can't read is left out and counted here too.
+    #[doc(hidden)]
+    fn visit_whole_fields_with_workspace(
+        &self,
+        _keep: &[usize],
+        _check_workspace: &dyn Fn(usize) -> Result<()>,
+        _workspace_left: &dyn Fn() -> usize,
+        _visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        None
     }
     /// Whether [`FeatureSource::visit_ids_chunks`] is available.
     fn visits_ids(&self) -> bool {
@@ -1332,6 +1363,79 @@ impl FeatureSource for Fetching {
     fn read(&self, req: &Request) -> Result<Batch> {
         read_blocking(&self.0, req)
     }
+}
+
+/// A source read for only some of its fields and no geometry ([`materialize_fields`]).
+struct FieldsOnly<'a> {
+    source: &'a dyn FeatureSource,
+    keep: &'a [usize],
+    /// The source's, listing only the fields kept.
+    info: SourceInfo,
+}
+
+impl FeatureSource for FieldsOnly<'_> {
+    fn info(&self) -> &SourceInfo {
+        &self.info
+    }
+
+    fn coord_crs(&self) -> crate::raster::Crs {
+        self.source.coord_crs()
+    }
+
+    fn lost_to_crs(&self) -> bool {
+        self.source.lost_to_crs()
+    }
+
+    fn text_encoding(&self) -> &'static str {
+        self.source.text_encoding()
+    }
+
+    fn skipped_at_open(&self) -> usize {
+        self.source.skipped_at_open()
+    }
+
+    /// Read whole through [`FeatureSource::visit_whole_rows_with_workspace`], never a chunk at a time.
+    fn visits_chunks(&self) -> bool {
+        true
+    }
+
+    fn visit_chunks(&self, _extent: Option<Extent>, _bytes: usize, _visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        Err(DataError::Format(format!("{}: a read of some fields is read whole", self.info.name)))
+    }
+
+    fn visit_whole_rows_with_workspace(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        self.source.visit_whole_fields_with_workspace(self.keep, check_workspace, workspace_left, visit)
+    }
+
+    fn read(&self, _req: &Request) -> Result<Batch> {
+        Err(DataError::Format(format!("{}: a read of some fields is read whole", self.info.name)))
+    }
+}
+
+/// [`materialize`] of only the fields at `keep` (places in the source's fields, in ascending
+/// order) and no geometry, for a source that can leave the rest unread
+/// ([`FeatureSource::reads_fields_alone`]): a tool that reads a few fields of a large layer and
+/// nothing else, as Summary Statistics does, then reads only those. The dataset lists those
+/// fields alone, its rows in the order a whole read gives them. `None` for a source that can't,
+/// or places that aren't the source's, which a caller reads whole instead.
+pub fn materialize_fields(src: &dyn FeatureSource, keep: &[usize]) -> Option<Result<(Dataset, ReadReport)>> {
+    if !reads_fields(src, keep) {
+        return None;
+    }
+    let all = &src.info().fields;
+    let mut info = src.info().clone();
+    info.fields = keep.iter().filter_map(|&k| all.get(k).cloned()).collect();
+    Some(materialize(&FieldsOnly { source: src, keep, info }))
+}
+
+/// Whether [`materialize_fields`] reads the fields at `keep` of `src`.
+pub fn reads_fields(src: &dyn FeatureSource, keep: &[usize]) -> bool {
+    src.reads_fields_alone() && src.remote().is_none() && keep.is_sorted() && keep.iter().all(|&k| k < src.info().fields.len())
 }
 
 /// The vector layers in a file: the feature tables of a GeoPackage, or the one layer of others.

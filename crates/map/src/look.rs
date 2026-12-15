@@ -108,12 +108,14 @@ fn bare(layer: &Layer) -> Layer {
         unplaced: _,
         flat_unplaced: _,
         extent_cache: _,
+        areas_cache: _,
         row_boxes: _,
         drawn: _,
         view_memory: _,
         geometry_kinds: _,
         geometry_rev,
         levels_unread: _,
+        stroke_reads: _,
     } = layer;
     let crate::design::Design { domains, subtypes, rules, contingent, archive, templates } = design;
     let mut kept = Layer {
@@ -194,12 +196,14 @@ fn bare(layer: &Layer) -> Layer {
         unplaced: Default::default(),
         flat_unplaced: Default::default(),
         extent_cache: Default::default(),
+        areas_cache: Default::default(),
         row_boxes: Default::default(),
         drawn: Default::default(),
         view_memory: Default::default(),
         geometry_kinds: Default::default(),
         geometry_rev: *geometry_rev,
         levels_unread: crate::LevelsUnread::default(),
+        stroke_reads: Default::default(),
     };
     kept.dataset.features = Default::default();
     kept.clear_cache();
@@ -303,12 +307,14 @@ impl LayerLook {
             unplaced: _,
             flat_unplaced: _,
             extent_cache: _,
+            areas_cache: _,
             row_boxes: _,
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
             geometry_rev,
             levels_unread: _,
+            stroke_reads: _,
         } = &self.layer;
         let drawn = *id == layer.id
             && *name == layer.name

@@ -189,7 +189,18 @@ pub(crate) fn writes_file(context: &impl super::InputSource, id: &str, params: &
         return false;
     }
     let Some(name) = params.get("layer").and_then(Value::as_str) else { return false };
-    let Some((full, bands)) = Input::of(context, name).ok().and_then(|i| Some((too_large(&i)?, i.held().band_count()))) else {
+    let Ok(input) = Input::of(context, name) else { return false };
+    // Band math that reads another layer reads its own whole, never in blocks; a quote of its own
+    // layer is compared by the name the layer resolves to, as the run does.
+    if id == "raster.function"
+        && params.get("function").and_then(Value::as_str) == Some("bandMath")
+        && let Some(expr) = params.get("expression").and_then(Value::as_str)
+        && rustgis_analysis::rasterops::band_math_refs(expr)
+            .is_ok_and(|refs| refs.iter().any(|r| !r.layer.eq_ignore_ascii_case(input.layer_name())))
+    {
+        return false;
+    }
+    let Some((full, bands)) = too_large(&input).map(|full| (full, input.held().band_count())) else {
         return false;
     };
     match resample {
@@ -543,7 +554,7 @@ impl Blocks {
             let notes = super::gp::tiled_read_notes(&[note(rounded)], "its");
             let then: super::workflows::Then = Box::new(move |s: &mut Session, _: &mut Value| {
                 for note in notes {
-                    s.notify(note, false);
+                    s.say(note);
                 }
             });
             return super::workflows::made_then(r, None, Some(then));
@@ -659,18 +670,18 @@ pub(crate) fn file_layer(
     staged: rustgis_data::io::StagedWrite,
     overview: Option<Raster>,
     made: &str,
-    notes: Vec<String>,
+    notes: Vec<rustgis_data::loss::Note>,
 ) -> Result<Made, String> {
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     // The layer holds an overview of the file, as one added from it would.
     let overview = overview.ok_or("the result's overview wasn't kept")?;
     let file = dest.display().to_string();
     let rl = rustgis_map::RasterLayer::tiled_file(overview, file.clone());
-    let mut said = vec![format!("{out}: {made}, and written to {file}, where the layer reads it from")];
+    let mut said = vec![rustgis_data::loss::Note::plain(format!("{out}: {made}, and written to {file}, where the layer reads it from"))];
     said.extend(notes);
     let then: super::workflows::Then = Box::new(move |s: &mut Session, v: &mut Value| {
         for note in said {
-            s.notify(note, false);
+            s.say(note);
         }
         if let Some(o) = v.as_object_mut() {
             o.insert("path".into(), Value::String(file));

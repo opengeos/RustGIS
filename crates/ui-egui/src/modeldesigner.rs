@@ -94,6 +94,8 @@ pub struct ModelDesigner {
     waiting: bool,
     /// What to do once the user agrees to drop unsaved changes.
     confirm: Option<Pending>,
+    /// Model files picked while another confirmation was up, imported after it is answered.
+    queued_imports: std::collections::VecDeque<String>,
     /// The problems of the graph, kept until it or the project changes (the project's
     /// revision): checked every frame otherwise.
     problems: Option<(u64, ModelGraph, Vec<model::Problem>)>,
@@ -106,6 +108,7 @@ pub struct ModelDesigner {
 enum Pending {
     New,
     Open(String),
+    Import(String),
     Close,
 }
 
@@ -409,6 +412,23 @@ fn save(app: &mut RustGisApp) -> bool {
     }
 }
 
+/// Copies the canvas as script lines (`model.script`), saying why when it can't.
+fn copy_as_script(app: &mut RustGisApp, ctx: &egui::Context) {
+    // Refused here too: the canvas graph of a model from a file would pass as the user's own.
+    if app.mb.imported {
+        app.mb.log(tl!("A model from a file can't become a script.").to_string(), LogKind::Error);
+        return;
+    }
+    // No name: the engine would take an unsaved canvas for a file's model of the same name.
+    match app.run("model.script", json!({"graph": app.mb.graph})) {
+        Ok(v) => {
+            ctx.copy_text(v["text"].as_str().unwrap_or_default().to_string());
+            app.mb.log(tl!("Copied the script."), LogKind::Ok);
+        }
+        Err(e) => app.mb.log(e, LogKind::Error),
+    }
+}
+
 /// Runs the model on the canvas: on the desktop its tools on a thread of their own ([`readjob`]),
 /// the status bar showing it and Cancel; [`landed`] puts what it did in the canvas once it lands.
 fn run_model(app: &mut RustGisApp) {
@@ -545,12 +565,44 @@ pub(crate) const MODEL_EXTS: &[&str] = &["json", "rgistool"];
 pub(crate) fn import(app: &mut RustGisApp) {
     if let Some(open) = &app.services.open_async {
         app.ui.pending_open = Some("model.import");
+        if let Some(snapshot) = &app.services.open_options {
+            snapshot(&app.ui);
+        }
         open("item");
     } else if let Some(path) = crate::dialogs::pick_open(MODEL_EXTS, tl!("RustGIS model")) {
-        match app.run("model.import", json!({"path": path})) {
-            Ok(v) => imported(app, &v),
-            Err(e) => app.mb.log(e, LogKind::Error),
-        }
+        import_path(app, &path);
+    }
+}
+
+/// Imports the model file at `path`, asking first if the canvas has changes made meanwhile.
+pub(crate) fn import_path(app: &mut RustGisApp, path: &str) {
+    // A project picker and then a model picker can land in one frame: the canvas's project may
+    // still be the old one, which `follow_view` would then reset and close again.
+    forget_old_project(app);
+    if app.mb.confirm.is_some() {
+        app.mb.queued_imports.push_back(path.to_string());
+        return;
+    }
+    // A hidden canvas would draw its discard prompt nowhere; bring it forward first.
+    if app.mb.open && app.mb.dirty() {
+        show_view(app);
+    }
+    request(app, Pending::Import(path.to_string()));
+}
+
+/// Imports the next model picked while a confirmation was up, once that confirmation is answered.
+fn follow_queued_import(app: &mut RustGisApp) {
+    while app.mb.confirm.is_none() {
+        let Some(path) = app.mb.queued_imports.pop_front() else { break };
+        import_path(app, &path);
+    }
+}
+
+/// Imports the model file at `path` and opens it, logging a failure in Model Designer.
+fn import_path_now(app: &mut RustGisApp, path: &str) {
+    match app.run("model.import", json!({"path": path})) {
+        Ok(v) => imported(app, &v),
+        Err(e) => app.mb.log(e, LogKind::Error),
     }
 }
 
@@ -578,6 +630,7 @@ fn proceed(app: &mut RustGisApp, p: Pending) {
                 app.session.notify(error, true);
             }
         }
+        Pending::Import(path) => import_path_now(app, &path),
         Pending::Close => {
             app.mb.open = false;
             app.mb.active = false;
@@ -587,7 +640,11 @@ fn proceed(app: &mut RustGisApp, p: Pending) {
 }
 
 fn request(app: &mut RustGisApp, p: Pending) {
-    if app.mb.dirty() && !app.mb.graph.nodes.is_empty() {
+    // A confirmation is drawn inside the designer: a closed canvas gets no prompt to show.
+    // An import protects any dirty canvas, even one whose last node was deleted; the other
+    // actions keep their existing empty-canvas rule.
+    let asks = app.mb.dirty() && (!app.mb.graph.nodes.is_empty() || matches!(&p, Pending::Import(_)));
+    if app.mb.open && asks {
         app.mb.confirm = Some(p);
     } else {
         proceed(app, p);
@@ -814,6 +871,9 @@ fn toolbar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, problems: &[model::Pro
                         };
                         ui.ctx().copy_text(text);
                         app.mb.log(tl!("Copied the command."), LogKind::Ok);
+                    }
+                    if ui.button(tl!("Copy as Script")).on_hover_text(tl!("Copy the model as Script pane lines, one per tool")).clicked() {
+                        copy_as_script(app, ui.ctx());
                     }
                 });
             });
@@ -1361,8 +1421,8 @@ fn paint_node(
         if s.chars().count() > n { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) } else { s.to_string() }
     };
     painter.text(pos2(r.min.x + pad, top), Align2::LEFT_CENTER, clip(&kind, max_chars + 4), regular(9.5 * z), color);
-    let shown = if n.kind == ModelNodeKind::Tool { tl!(title).to_string() } else { title.to_string() };
-    painter.text(pos2(r.min.x + pad, top + 15.0 * z), Align2::LEFT_CENTER, clip(&shown, max_chars), semibold(12.5 * z), t.text);
+    let shown = if n.kind == ModelNodeKind::Tool { clip(tl!(title), max_chars) } else { crate::i18n::shaped(&clip(title, max_chars)) };
+    painter.text(pos2(r.min.x + pad, top + 15.0 * z), Align2::LEFT_CENTER, shown, semibold(12.5 * z), t.text);
     // Status, top right.
     let badge = pos2(r.max.x - 14.0 * z, r.min.y + 14.0 * z);
     match (status, problem) {
@@ -1470,11 +1530,11 @@ fn input_settings(app: &mut RustGisApp, ui: &mut Ui, i: usize, n: &ModelNode) {
     let shown = if cur.is_empty() { tl!("Choose a layer…").to_string() } else { cur.clone() };
     let mut picked = None;
     egui::ComboBox::from_id_salt(("mb_layer", &n.id))
-        .selected_text(shown)
+        .selected_text(crate::i18n::shaped(&shown))
         .width(ui.available_width() - 4.0)
         .show_ui(ui, |ui| {
             for name in names {
-                if ui.selectable_label(name == cur, &name).clicked() {
+                if ui.selectable_label(name == cur, crate::i18n::shaped(&name)).clicked() {
                     picked = Some(name);
                 }
             }
@@ -1548,7 +1608,7 @@ fn tool_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, n: &Mo
                 .collect();
             if !from.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("← {}", from.join(", "))).size(12.0).color(t.accent_text));
+                    ui.label(egui::RichText::new(crate::i18n::shaped(&format!("← {}", from.join(", ")))).size(12.0).color(t.accent_text));
                     if ui.small_button("×").on_hover_text(tl!("Disconnect")).clicked() {
                         unwire = Some(p.name);
                     }
@@ -1573,14 +1633,14 @@ fn tool_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, n: &Mo
                 .collect();
             let shown = if text.is_empty() { tl!("Connect, or pick a layer").to_string() } else { text.clone() };
             egui::ComboBox::from_id_salt(("mb_p", &n.id, p.name))
-                .selected_text(shown)
+                .selected_text(crate::i18n::shaped(&shown))
                 .width(ui.available_width() - 4.0)
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(text.is_empty(), "—").clicked() {
                         set = Some((p.name, Value::Null));
                     }
                     for name in names {
-                        if ui.selectable_label(name == text, &name).clicked() {
+                        if ui.selectable_label(name == text, crate::i18n::shaped(&name)).clicked() {
                             set = Some((p.name, json!(name)));
                         }
                     }
@@ -1852,7 +1912,8 @@ fn log_ui(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, problems: &[model::Prob
                     Some(n) => format!("{n}: {}", p.message),
                     None => p.message.clone(),
                 };
-                let r = ui.add(egui::Label::new(egui::RichText::new(line).size(11.5).color(t.red)).sense(Sense::click()));
+                let r =
+                    ui.add(egui::Label::new(egui::RichText::new(crate::i18n::shaped(&line)).size(11.5).color(t.red)).sense(Sense::click()));
                 if let Some(id) = &p.node
                     && r.on_hover_text(tl!("Click to select the node")).clicked()
                 {
@@ -1892,25 +1953,52 @@ fn confirm(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         });
     });
+    if let Some(answer) = answer {
+        answer_confirm(app, answer, p);
+    }
+}
+
+/// Applies the user's answer (`1` Save, `2` Discard, anything else Cancel) to the pending action.
+/// A failed save keeps the question and its action, and leaves queued imports waiting.
+fn answer_confirm(app: &mut RustGisApp, answer: i32, p: Pending) {
     match answer {
-        Some(1) => {
+        1 => {
             app.mb.confirm = None;
             if save(app) {
                 proceed(app, p);
+                follow_queued_import(app);
+            } else {
+                app.mb.confirm = Some(p);
             }
         }
-        Some(2) => {
+        2 => {
             app.mb.confirm = None;
             proceed(app, p);
+            follow_queued_import(app);
         }
-        Some(_) => app.mb.confirm = None,
-        None => {}
+        _ => {
+            app.mb.confirm = None;
+            follow_queued_import(app);
+        }
     }
 }
 
 /// Drops the canvas of a project no longer open (its model would be saved into this one).
-fn forget_old_project(app: &mut RustGisApp) {
+pub(crate) fn forget_old_project(app: &mut RustGisApp) {
     if app.mb.project != app.session.project_starts {
+        let dropped_imports = app.mb.queued_imports.len() + usize::from(matches!(app.mb.confirm, Some(Pending::Import(_))));
+        if dropped_imports == 1 {
+            app.session
+                .notify(tl!("A model file picked before another project opened wasn't imported: import it again.").to_string(), false);
+        } else if dropped_imports > 1 {
+            app.session.notify(
+                crate::i18n::fmt(
+                    "{n} model files picked before another project opened weren't imported: import them again.",
+                    &[("n", &dropped_imports.to_string())],
+                ),
+                false,
+            );
+        }
         // The runs still to land stay, so each one's landing is still matched with its own.
         app.mb = ModelDesigner {
             project: app.session.project_starts,
@@ -1957,6 +2045,113 @@ mod tests {
             },
             app,
         )
+    }
+
+    #[test]
+    fn a_model_result_refreshes_a_project_opened_since_the_canvas() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.run("project.new", Value::Null).unwrap();
+        let opened = app.session.project_starts;
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert_eq!(app.mb.project, opened, "the canvas follows the project the picker landed in");
+        assert!(app.mb.graph.nodes.is_empty(), "the old project's graph is gone");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_import_question_and_queue() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.name = "x".repeat(300);
+        import_path(&mut app, "/first.model.json");
+        import_path(&mut app, "/second.model.json");
+        let pending = app.mb.confirm.clone().expect("the first import asks");
+        answer_confirm(&mut app, 1, pending);
+        match &app.mb.confirm {
+            Some(Pending::Import(path)) => assert_eq!(path, "/first.model.json"),
+            other => panic!("expected the first import to remain asked, got {other:?}"),
+        }
+        assert_eq!(app.mb.queued_imports, ["/second.model.json"]);
+    }
+
+    #[test]
+    fn a_project_change_reports_model_imports_it_drops() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        import_path(&mut app, "/first.model.json");
+        import_path(&mut app, "/second.model.json");
+        let mark = app.session.notice_mark();
+        app.run("project.new", Value::Null).unwrap();
+        follow_view(&mut app);
+        let notices = app.session.notices_since(mark);
+        assert!(notices.iter().any(|notice| notice.text.contains("model files picked before another project opened")), "{notices:?}");
+        assert!(app.mb.queued_imports.is_empty() && app.mb.confirm.is_none());
+    }
+
+    #[test]
+    fn a_second_model_result_waits_for_the_first_confirmation() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        import_path(&mut app, "/first.model.json");
+        import_path(&mut app, "/second.model.json");
+        assert_eq!(app.mb.queued_imports, ["/second.model.json"]);
+        match &app.mb.confirm {
+            Some(Pending::Import(path)) => assert_eq!(path, "/first.model.json"),
+            other => panic!("expected the first import's confirmation, got {other:?}"),
+        }
+        // Answering the first lets the queued picker be handled; it asks for the same edits still.
+        app.mb.confirm = None;
+        follow_queued_import(&mut app);
+        match &app.mb.confirm {
+            Some(Pending::Import(path)) => assert_eq!(path, "/second.model.json"),
+            other => panic!("expected the queued import's confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn importing_a_model_asks_before_dropping_canvas_edits() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.active = false;
+        assert!(app.mb.dirty() && !app.mb.graph.nodes.is_empty());
+        assert!(!app.mb.shown());
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert!(app.mb.shown(), "the canvas comes forward so its discard prompt is visible");
+        assert!(matches!(app.mb.confirm, Some(Pending::Import(_))), "{:?}", app.mb.confirm);
+    }
+
+    #[test]
+    fn importing_into_a_dirty_empty_canvas_asks_and_shows_the_designer() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.saved = app.mb.graph.clone();
+        app.mb.graph.nodes.clear();
+        app.mb.graph.edges.clear();
+        app.mb.active = false;
+        assert!(app.mb.dirty() && app.mb.graph.nodes.is_empty() && !app.mb.shown());
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert!(app.mb.shown(), "the hidden canvas comes forward for its discard prompt");
+        assert!(matches!(app.mb.confirm, Some(Pending::Import(_))), "{:?}", app.mb.confirm);
+    }
+
+    #[test]
+    fn importing_into_a_closed_dirty_canvas_does_not_leave_a_hidden_prompt() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.modelDesigner", Value::Null).unwrap();
+        app.mb.add(&Add::Input, pos2(0.0, 0.0));
+        app.mb.open = false;
+        app.mb.active = false;
+        app.mb.saved_as = Some("Saved".into());
+        app.mb.name = "Renamed".into();
+        assert!(app.mb.dirty());
+        import_path(&mut app, "/does/not/matter.model.json");
+        assert!(app.mb.confirm.is_none(), "{:?}", app.mb.confirm);
     }
 
     /// A model built on the canvas runs: its tools in flow order, the intermediate result
@@ -2343,6 +2538,30 @@ mod tests {
         app.mb.running.push_back((app.session.project_starts, other));
         landed(&mut app, crate::Landed::NotRun("cancelled".into()));
         assert_eq!(app.mb.log, shown);
+    }
+
+    #[test]
+    fn copy_as_script_copies_lines_and_refuses_a_model_from_a_file() {
+        let mut app = RustGisApp::with_sample();
+        app.run("model.new", json!({"name": "M", "steps": [{"tool": "buffer", "params": {"input": "Cities", "distance": 5}}]})).unwrap();
+        app.run("ui.modelDesigner", json!({"name": "M"})).unwrap();
+        let ctx = egui::Context::default();
+        let copied = |app: &mut RustGisApp| {
+            let mut out = ctx.run_ui(Default::default(), |ui| copy_as_script(app, ui.ctx()));
+            out.textures_delta.clear();
+            out.platform_output.commands.into_iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+        };
+        assert!(copied(&mut app).unwrap().starts_with("gp.run "));
+        // A canvas of the user's own that shares a file's model's name is still theirs.
+        app.run("model.new", json!({"name": "Theirs", "graph": app.mb.graph, "imported": true})).unwrap();
+        app.mb.name = "Theirs".into();
+        assert!(copied(&mut app).is_some(), "{:?}", app.mb.log);
+        app.mb.imported = true;
+        assert_eq!(copied(&mut app), None);
+        assert!(matches!(app.mb.log.last(), Some((_, LogKind::Error))));
     }
 
     /// Old models (steps with `%n`) open on the canvas as graphs.

@@ -435,7 +435,7 @@ fn summarize_within_adds_statistics_of_the_points_in_each_polygon() {
             "Summarize Within: 8 points counted",
             "Summarize Within: 1 feature(s) of 'zones' hold no point, with a point_count of 0: no geometry, or a point or line rather than a polygon",
             "ChangedRounded: 4 results rounded in SUM_big, MAX_big: a decimal field holds whole numbers exactly only up to 2^53 (9007199254740992)",
-            "DroppedFeature: Summarize Within: 1 feature(s) of 'sites' left out, with their values: no geometry, or a line or polygon rather than a point"
+            "DroppedFeature: Summarize Within: 1 feature(s) of 'sites' left out, with their values: no geometry or no finite point, or a line or polygon rather than a point"
         ]
     );
     let out = layer(res);
@@ -560,10 +560,20 @@ fn summarize_within_refuses_bad_statistics_and_clashing_names() {
         err("zones", json!([{"field": "val", "statistic": "LAST"}, {"field": "val", "statistic": "last"}])),
         "LAST of 'val' is listed twice"
     );
-    // The polygons' existing point_count is reused, as without statistics, and other names pass.
-    let out = layer(run_with("counted", json!([{"field": "val", "statistic": "MAX"}])).unwrap());
-    assert_eq!(names(&out), ["point_count", "sum_VAL", "MAX_val"]);
-    assert_eq!(column(&out, "point_count"), [&int(4)]);
+    // The polygons' existing point_count is kept, the new count goes to point_count_2 with a
+    // notice, and non-clashing statistic names pass.
+    let res = run_with("counted", json!([{"field": "val", "statistic": "MAX"}])).unwrap();
+    assert!(
+        res.messages
+            .iter()
+            .any(|m| m == "Summarize Within: 1 output field was renamed because that name already exists: 'point_count' → 'point_count_2'"),
+        "{:?}",
+        res.messages
+    );
+    let out = layer(res);
+    assert_eq!(names(&out), ["point_count", "sum_VAL", "point_count_2", "MAX_val"]);
+    assert_eq!(column(&out, "point_count"), [&int(9)]);
+    assert_eq!(column(&out, "point_count_2"), [&int(4)]);
     assert_eq!(column(&out, "MAX_val"), [&float(8.0)]);
 }
 

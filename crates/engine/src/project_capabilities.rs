@@ -195,6 +195,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
         // And its classes' fill levels: an older reader would apply the style without them.
         (styles.iter().any(|s| s.renderer.any_class_fills(sets_fill_level)), super::FILL_LEVELS),
+        // And its classes' arrows: an older reader would apply the style with plain lines.
+        (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_arrows)), super::LINE_ARROWS),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -510,6 +512,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-chart-percent", command_uses_chart_percent),
     ("layout-table-look", command_uses_table_look),
     ("layout-table-rows", command_uses_table_rows),
+    ("layout-table-in-frame", command_uses_table_in_frame),
     ("layout-colorbar-labels", command_uses_colorbar_labels),
     ("layout-north-arrow-font", command_uses_north_arrow_font),
     ("layout-scale-bar-font", command_uses_scale_bar_font),
@@ -546,6 +549,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
+    ("layout-map-graticule", command_hides_graticule),
     ("layout-extent-fill", command_fills_extents),
     ("layout-frame-layer-shape", command_shapes_frames_by_layer),
     ("layout-legend-order", command_uses_legend_order),
@@ -571,6 +575,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
+    (super::LINE_ARROWS, command_draws_arrows),
     ("layer-glow", command_casts_glow),
     ("tile-resampling", command_resamples_tiles),
     ("raster-scaled", command_scales_tiles),
@@ -859,6 +864,19 @@ fn command_sets_fill_levels(id: &str, params: &Value) -> bool {
         }
         "layer.strokeLevels" => params.get("outlineLevel").is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_fill_levels)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.lineStrokes` step giving a stroke an arrow: an older reader would refuse the
+/// step, or draw the stroke as a plain line.
+fn command_draws_arrows(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.lineStrokes" => params
+            .get("strokes")
+            .and_then(Value::as_array)
+            .is_some_and(|l| l.iter().any(|st| st.get("arrow").is_some_and(|v| !v.is_null()))),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_draws_arrows)),
         _ => false,
     }
 }
@@ -1428,6 +1446,23 @@ fn command_numbers_extents(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame that numbers its extent indicators.
 fn extent_numbers_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.numbers_extents()
+}
+
+/// A layout command that leaves the map's graticule out of a frame (#3261): an older reader
+/// ignores `mapGraticule`, and a frame saved with it off, drawing the graticule. `true` and `null`
+/// ask for what it draws.
+fn command_hides_graticule(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addFrame" | "layout.update" | "layout.publication" => params.get("mapGraticule") == Some(&Value::Bool(false)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"hide_graticule\""], hide_graticule_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_hides_graticule)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame that leaves out its map's graticule.
+fn hide_graticule_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.hides_graticule()
 }
 
 /// A layout command that fills an extent indicator (#4019): an older reader refuses the key (on
@@ -2043,6 +2078,25 @@ fn command_uses_table_rows(id: &str, params: &Value) -> bool {
             imported_layout_uses(id, params, &["\"sort\"", "\"descending\"", "\"selected_only\""], tables_with_rows)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_table_rows)),
+        _ => false,
+    }
+}
+
+fn tables_in_frame(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.table_uses_in_frame()
+}
+
+/// A layout command that lists only what a table's frame shows (#3409). Off needs nothing on a new
+/// table; a saved `layout.update` isn't told what it changes, so the key given requires it there.
+fn command_uses_table_in_frame(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("table"))
+                && params.get("inFrameOnly").and_then(crate::cmd::bool_value) == Some(true)
+        }
+        "layout.update" => params.get("inFrameOnly").is_some_and(|v| !v.is_null()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"in_frame_only\""], tables_in_frame),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_table_in_frame)),
         _ => false,
     }
 }
@@ -3082,6 +3136,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (layer.renderer.has_off(), super::CLASSES_OFF),
         (layer.keeps_fill_levels(), super::FILL_LEVELS),
+        // An arrow along a line (#882 piece 9b): an older reader would draw a plain line.
+        (layer.draws_arrows(), super::LINE_ARROWS),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -3124,6 +3180,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut scaled = false;
     let mut classes_off = false;
     let mut fill_levels = false;
+    let mut arrows = false;
     let mut centre_outline = false;
     let (mut shadow, mut glow) = (false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
@@ -3147,7 +3204,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
+    let mut keyframe_turn = false;
     for map in maps {
+        // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
+        // and export it at the camera's own and save it without, so it would follow the camera.
+        keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.
@@ -3221,6 +3282,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
+        arrows |= map.layers.iter().any(Layer::draws_arrows);
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -3267,6 +3329,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (class_order, UNIQUE_KEEP_ORDER),
         (classes_off, super::CLASSES_OFF),
         (fill_levels, super::FILL_LEVELS),
+        (arrows, super::LINE_ARROWS),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -3288,6 +3351,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (grid_color, "graticule-color"),
         (shared, "raster-shared-files"),
         (ascii_crs, "ascii-grid-crs"),
+        (keyframe_turn, super::KEYFRAME_TURN),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -3431,6 +3495,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_percent), "layout-chart-percent"),
         (elements().any(tables_with_a_look), "layout-table-look"),
         (elements().any(tables_with_rows), "layout-table-rows"),
+        (elements().any(tables_in_frame), "layout-table-in-frame"),
         (elements().any(colorbars_with_labels), "layout-colorbar-labels"),
         (elements().any(north_arrows_with_font), "layout-north-arrow-font"),
         (elements().any(scale_bars_with_font), "layout-scale-bar-font"),
@@ -3468,6 +3533,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
+        (elements().any(hide_graticule_features), "layout-map-graticule"),
         (elements().any(extent_fill_features), "layout-extent-fill"),
         (elements().any(frame_layer_shape_features), "layout-frame-layer-shape"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
@@ -4862,6 +4928,7 @@ mod tests {
             (&["layout-chart-percent"], "layout.update", json!({"element": 1, "percent": true})),
             (&["layout-table-look"], "layout.update", json!({"element": 1, "header": false})),
             (&["layout-table-rows"], "layout.update", json!({"element": 1, "selectedOnly": true})),
+            (&["layout-table-in-frame"], "layout.update", json!({"element": 1, "inFrameOnly": true})),
             (&["layout-scale-bar-details"], "layout.update", json!({"element": 1, "subdivisions": 2})),
             (&["blank-paper"], "map.basemap", json!({"name": "blank", "color": "#112233"})),
             (&["blank-paper-white"], "map.basemap", json!({"name": "blank", "color": "#FFFFFF"})),
@@ -4878,6 +4945,7 @@ mod tests {
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
+            (&["layout-map-graticule"], "layout.update", json!({"element": 1, "mapGraticule": false})),
             (
                 &["layout-extent-indicators", "layout-extent-fill"],
                 "layout.addElement",
@@ -5086,6 +5154,9 @@ mod tests {
             (&[], "raster.symbology", json!({"type": "classify", "method": "quantile", "classes": 4})),
             (&[], "raster.symbology", json!({"type": "stretch", "method": "manual"})),
             (&["layout-multi-grid"], "layout.addElement", json!({"kind": "grid", "index": 1})),
+            // An arrow on a line stroke (#882 piece 9b); a null one draws the line as before.
+            (&["line-arrows"], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": {"heads": "both"}}]})),
+            (&[], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": null}]})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -5140,6 +5211,7 @@ mod tests {
             renderer: l.renderer.clone(),
             labels: l.labels.clone(),
             transparency: 0.0,
+            stroke_repairs: Default::default(),
             levels_unread: 0,
         };
         serde_json::to_string(&[item]).unwrap()
@@ -5319,6 +5391,30 @@ mod tests {
         }
     }
 
+    /// The same for adapting the light to the landforms (#3149): a saved import whose inline
+    /// project, map or layer adapts a Shaded Relief requires `shaded-relief-adapt`, in a script
+    /// too; one at 0, or with no `adapt`, needs nothing (#3790 review).
+    #[test]
+    fn a_saved_import_of_an_adapted_relief_requires_it() {
+        let text = include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis");
+        let project: Value = serde_json::from_str(text).unwrap();
+        let (layer, map) = (project["maps"][0]["layers"][0].to_string(), project["maps"][0].to_string());
+        let needs = |tool: &str, params: Value| model_capabilities(&[ModelStep { tool: tool.into(), params }], None);
+        let off = |text: &str| text.replace("\"adapt\":30.0", "\"adapt\":0.0");
+        let gone = |text: &str| text.replace("\"adapt\":30.0,", "").replace(",\"adapt\":30.0", "");
+        let steps = [("style.import", layer.as_str()), ("layer.addLayerFile", &layer), ("map.import", &map), ("project.openText", text)];
+        for (tool, text) in steps {
+            assert_eq!(needs(tool, json!({"text": text})), ["shaded-relief-adapt"], "{tool}");
+            for quiet in [off(text), gone(text)] {
+                assert_ne!(quiet, text);
+                let quiet = quiet.replace("\"requires\":[\"shaded-relief-adapt\"]", "\"requires\":[]");
+                assert!(needs(tool, json!({"text": quiet})).is_empty(), "{tool}: {quiet}");
+            }
+            let line = format!("{tool} {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), ["shaded-relief-adapt"], "script.run {tool}");
+        }
+    }
+
     /// An inline project requires `shaded-relief-generalize` as the same project saved does: for a
     /// saved step in it that adds a generalised layer from base64 `data`, and for a code cell of its
     /// own notebook that sets one; at 0, in a Markdown cell or in a Python notebook, nothing (#3434
@@ -5369,6 +5465,25 @@ mod tests {
         let needs =
             |id: &str, params: Value| model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&"layout-extent-numbers");
         for (text, wanted) in [(&on, true), (&off, false), (&on.replace("extent_numbers", "extent\\u005fnumbers"), true)] {
+            assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
+            let line = format!("project.openText {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
+    /// A saved step that opens a project from its text requires `layout-map-graticule` when that
+    /// project hides a frame's map graticule, header or not, in a script too.
+    #[test]
+    fn an_opened_project_that_hides_a_map_graticule_requires_it() {
+        let text = include_str!("../../../schema/fixtures/layout_map_graticule.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let on = project.to_string();
+        let off = on.replace("\"hide_graticule\":true", "\"hide_graticule\":false");
+        assert_ne!(on, off);
+        let needs =
+            |id: &str, params: Value| model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&"layout-map-graticule");
+        for (text, wanted) in [(&on, true), (&off, false)] {
             assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
             let line = format!("project.openText {}", json!({"text": text}));
             assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
@@ -7514,6 +7629,18 @@ mod tests {
         let mut unknown = saved;
         unknown["requires"] = json!(["blank-paper", "future-paper"]);
         assert!(Project::from_json(&unknown.to_string()).unwrap_err().contains("future-paper"));
+    }
+
+    /// The white-paper fixture (#3606) opens with its paper white, not the theme's default, and
+    /// saves again requiring both capabilities: its paper and its task that sets white paper.
+    #[test]
+    fn the_white_paper_fixture_keeps_its_white_paper() {
+        let p = Project::from_json(include_str!("../../../schema/fixtures/blank_paper_white.rgis")).unwrap();
+        assert_eq!(p.map().paper, Some(rustgis_map::Rgba::rgb(255, 255, 255)));
+        assert_eq!(p.map().blank_paper(), Some(rustgis_map::Rgba::rgb(255, 255, 255)));
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["requires"], json!(["blank-paper", "blank-paper-white"]));
+        assert_eq!(saved["maps"][0]["paper"], json!([255, 255, 255, 255]));
     }
 
     /// A map frame's border other than the default (#2557) is required where it is saved, so an

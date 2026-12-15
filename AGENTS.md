@@ -218,7 +218,7 @@ stub the effect or explain which cases the test skips and why.
 The tests `every_control_can_be_reached_*` (`crates/ui-egui/src/layout_reach/desktop.rs`, and the phone's in
 `crates/ui-touch/src/layout_reach.rs`; Linux) show each ribbon tab, Workflows section and listed pane, dialog and
 main view, and each of the phone's sheets, with every English word 40% longer (labels that hold a placeholder, and
-text that isn't passed through `tl!` or `tl_raw!`, keep their length), at 1280×720 and the smallest window (360×760
+text that isn't passed through `tl!`, `tl_raw!`, `t_raw` or `fmt`, keep their length), at 1280×720 and the smallest window (360×760
 and 800×360 on the phone). They open each menu, list and context menu on them in turn, and fail on a control that
 lies on another or that scrolling doesn't bring into view, and on text painted on other text: let the row wrap,
 scroll or shrink rather than listing it. `KNOWN` holds the problems there are; take lines out, don't add them. A
@@ -256,6 +256,10 @@ runs start the tests immediately; label-gated build jobs in `ci.yml` start from 
   CI's `Preflight` job (`No defect left for the release quality pass` step) fails, on each push and in the merge queue, when the marker answers
   a `bug`, `security` or `agents-md` finding, or one edited since it was posted. A maintainer
   overrides it for one finding by ending a reply in its thread with `<!-- deferral-approved -->`.
+
+The same check reports advisory missing review outcomes for categorized defects and human
+deferrals; record fixed evidence, a rejection reason, or a verified issue link as described in
+[Review outcomes](docs/maintaining.md#review-outcomes).
 
 ## Looking at the app
 - `cargo run --release -p rustgis` (opens the World Atlas sample).

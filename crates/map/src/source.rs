@@ -1383,8 +1383,9 @@ impl SourceLayer {
     }
 
     /// Forgets which read notes were said, so the next view read says them again: the source was
-    /// opened anew or its file written. Call it from a command, so a page copy made before gives
-    /// none of its own back.
+    /// opened anew or its file written. A page copy made before the command gives none of its own
+    /// back, but not because of this: the engine lands a copy's notes only when it was made at the
+    /// project's current revision (`Session::land_noted`).
     pub fn forget_read_notes(&mut self) {
         self.read_notes.clear();
         self.read_note_kinds.clear();
@@ -2528,6 +2529,19 @@ impl SourceLayer {
             }
             r => r,
         }
+    }
+
+    /// A whole read of only the fields at `keep` and no geometry
+    /// ([`rustgis_data::source::materialize_fields`]): `None` for a source that can't leave the
+    /// rest unread, or one read by its web address.
+    pub(crate) fn read_fields(&self, keep: &[usize]) -> Option<Result<(rustgis_data::Dataset, rustgis_data::ReadReport), String>> {
+        let h = self.handle.as_ref()?;
+        rustgis_data::source::materialize_fields(h.as_ref(), keep).map(|r| r.map_err(|e| e.to_string()))
+    }
+
+    /// Whether [`SourceLayer::read_fields`] reads the fields at `keep`.
+    pub(crate) fn reads_fields(&self, keep: &[usize]) -> bool {
+        self.handle.as_ref().is_some_and(|h| rustgis_data::source::reads_fields(h.as_ref(), keep))
     }
 
     pub fn window(&self) -> Option<&Window> {

@@ -12,6 +12,7 @@ mod legend_breaks;
 mod legend_effects;
 mod legend_flush;
 mod legend_font;
+mod legend_frame;
 mod legend_halo;
 mod legend_hidden;
 mod legend_levels;
@@ -19,6 +20,7 @@ mod legend_patch;
 mod legend_patch_shape;
 mod legend_row;
 mod legend_wrap;
+mod map_graticule;
 mod multi_grid;
 mod scale_bar_labels;
 mod statistic_passes;
@@ -1042,7 +1044,7 @@ fn layout_no_data_legend_follows_the_frame() {
     .unwrap();
     let fallback = l.renderer.symbol_for(&l.dataset, 2);
     let listed = |map: &mut Map, all: bool, show: bool| {
-        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &[], &mut None, &Env::default()).unwrap());
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &[], &mut None, (&Env::default(), None)).unwrap());
         let opts = LegendOptions {
             show_no_data: show,
             hide_other: true,
@@ -2627,6 +2629,7 @@ fn layer_names_can_be_left_off_a_legend() {
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
+            ground: None,
         };
         legend_sizes_asked_mm(&mut map.clone(), 1e6, &asked).unwrap()[0].1
     };
@@ -2775,6 +2778,7 @@ fn a_legends_fit_is_the_same_at_every_resolution() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     for (fit, room) in [(LegendFit::AdjustSize, (40.0, 20.0 * row)), (LegendFit::AdjustColumns, (100.0, 12.0 * row))] {
         let (page, mut maps, scale) = fit_page(rows_map(32), room, (1, fit), ("", 9.0));
@@ -2823,6 +2827,7 @@ fn a_fitted_legend_exports_as_a_manual_legend_of_its_fitted_size() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let info = PageInfo::default();
     let export = |(page, mut maps, _): (Layout, Vec<Map>, f64)| {
@@ -3161,6 +3166,7 @@ fn a_legend_measured_in_its_own_columns_lays_out_only_those() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let six = legend_sizes_asked_mm(&mut map, 1e6, &asked).unwrap();
     for (columns, laid_in) in [(0, 1), (1, 1), (2, 2), (3, 3), (6, 6), (9, 6)] {
@@ -3346,7 +3352,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
         (0..pm.height()).filter(|&y| (0..pm.width()).any(|x| pm.pixel(x, y).is_some_and(|p| p.red() < 200))).max().unwrap_or(0)
     };
     let depth = |map: &Map, drawn: Option<&[(u32, Vec<LegendEntry>)]>, hide_other: bool| depth_without(map, drawn, hide_other, &[]);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(drawn.len(), 1, "the empty layer draws nothing: {drawn:?}");
     let (shown, all) = (depth(&map, Some(&drawn), false), depth(&map, None, false));
     // The drawn legend is two rows (the layer's heading and "a"); every class makes it six
@@ -3420,7 +3426,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
     {
         classes.retain(|(k, _)| k != "a");
     }
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert!(depth(&map, Some(&drawn), false) > 0, "<all other values> alone is listed");
     assert_eq!(depth(&map, Some(&drawn), true), 0, "and hidden, the layer is left out");
     // So is one whose drawn features all fall in a fully transparent <all other values>,
@@ -3434,7 +3440,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
         }
     };
     set_other_alpha(&mut map, 0);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(depth(&map, Some(&drawn), false), 0, "the invisible fallback stands for nothing");
     set_other_alpha(&mut map, 255);
     // A class that bears the fallback's name is a class: hiding the fallback keeps it.
@@ -3453,7 +3459,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             rows.iter_mut().for_each(|f| f.attrs = vec![Value::Text(rustgis_map::symbology::OTHER_VALUES.into())]);
         });
     }
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert!(depth(&map, Some(&drawn), true) > 0, "the class named like the fallback is still listed");
     // A Graduated layer with no classes still shows its plain swatch, as before #207.
     if let Some(l) = map.layers.iter_mut().find(|l| l.id == pts) {
@@ -3497,6 +3503,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3645,6 +3652,43 @@ fn layout_exports_refuse_incomplete_in_place_rasters() {
     assert!(render_pending(&layout, &mut maps, 72.0, &PageInfo::default()).is_ok(), "previews retain the drawing notices");
 }
 
+/// An export cancelled while a raster read in place is drawn is said cancelled, as
+/// [`rustgis_data::DataError::Cancelled`]'s text the callers look for, not as that raster's failure
+/// (#3637): the map frame, page image and drawing, and the map's PNG and drawing alike.
+#[test]
+fn a_cancelled_export_of_a_raster_read_in_place_is_said_cancelled() {
+    struct Cancelled;
+    impl rustgis_data::progress::Probe for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
+    let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+    rl.in_place = true;
+    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    r.overview = Some((1000, 10));
+    rl.data = Some(std::sync::Arc::new(r));
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    let cancelled = rustgis_data::DataError::Cancelled.to_string();
+    let _installed = rustgis_data::progress::install(Some(std::sync::Arc::new(Cancelled)));
+    assert_eq!(frame_map(&mut map, camera, 64.0, 64.0, 1.0).err(), Some(cancelled.clone()), "map frame");
+    assert_eq!(crate::render_png(&mut map, &view).err(), Some(cancelled.clone()), "map PNG");
+    assert_eq!(crate::render_drawing(&mut map, &view).err(), Some(cancelled.clone()), "map drawing");
+    let mut layout = Layout::new("Cancelled raster", 64.0, 64.0);
+    let kind = serde_json::from_value(serde_json::json!({"MapFrame": {
+        "map": map.name, "center": {"x": 0.5, "y": 0.995}, "scale": 100.0 / rustgis_geom::PIXEL_M
+    }}))
+    .unwrap();
+    layout.add("Raster", (0.0, 0.0, 64.0, 64.0), kind);
+    let mut maps = vec![map];
+    assert_eq!(render(&layout, &mut maps, 72.0, &PageInfo::default()).err(), Some(cancelled.clone()), "page image");
+    assert_eq!(render_drawing(&layout, &mut maps, 72.0, &PageInfo::default()).err(), Some(cancelled), "page drawing");
+}
+
 /// A page with maps showing copies of one relief (each layer the first of its map, so with the
 /// same id), each under its own sun, drawn again until it has no shadows to come, as the
 /// Layout view draws it while they land. Panics if it never settles.
@@ -3699,6 +3743,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3783,6 +3828,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3892,6 +3938,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -4010,7 +4057,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
     };
     let want = ["[Land cover]", "Forest", "2", "3", "4", "5"];
     assert_eq!(labels(&legend_rows(&map, None, &opts)), want);
-    let drawn = shown_legends(&map, 1e6, false, &Env::default());
+    let drawn = shown_legends(&map, 1e6, false, &Env::default(), None);
     assert_eq!(labels(&legend_rows(&map, Some(&drawn), &opts)), want);
     // Its swatches are the pane's colours.
     let pane: Vec<Rgba> = map.layers[0]
@@ -4040,14 +4087,14 @@ fn a_legend_lists_a_classified_rasters_classes() {
     let exclude = ["land cover".to_string()];
     assert!(legend_rows(&map, None, &LegendOptions { exclude: &exclude, ..opts }).is_empty());
     map.layers[0].visible = false;
-    assert!(shown_legends(&map, 1e6, false, &Env::default()).is_empty());
+    assert!(shown_legends(&map, 1e6, false, &Env::default(), None).is_empty());
     assert!(legend_rows(&map, None, &opts).is_empty());
     // A raster on a ramp: a colorbar keys it, the legend doesn't list it.
     let ramp = ramp_map(
         rustgis_map::raster::RasterRenderer::Stretch { band: 0, ramp: rustgis_map::Ramp::Harbour, invert: false },
         rustgis_map::raster::Stretch::MinMax,
     );
-    assert!(legend_rows(&ramp, None, &opts).is_empty() && shown_legends(&ramp, 1e6, false, &Env::default()).is_empty());
+    assert!(legend_rows(&ramp, None, &opts).is_empty() && shown_legends(&ramp, 1e6, false, &Env::default(), None).is_empty());
 }
 
 /// A drawn legend fills each class's swatch with its colour, under the raster's name.
@@ -4079,6 +4126,7 @@ fn indicator_page(color: Rgba, width: f64) -> Pixmap {
         extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5179,6 +5227,7 @@ fn a_map_frame_border_takes_its_colour_and_width_or_none() {
                 extent_fill: None,
                 more_extents: Vec::new(),
                 extent_numbers: false,
+                hide_graticule: false,
                 border_color,
                 border_width,
                 bearing: 0.0,
@@ -5246,6 +5295,7 @@ fn an_extent_indicator_on_a_globe_lands_on_the_area() {
         extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5300,6 +5350,7 @@ fn a_frame_on_the_globe_is_outlined_by_what_it_shows() {
         extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5359,6 +5410,7 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
         extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5439,6 +5491,7 @@ fn a_globe_frame_across_the_antimeridian_is_outlined_in_one_piece() {
         extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5488,6 +5541,7 @@ fn outline_on(map: Map, source: (Coord, f64, f64, f64), locator: Map, view: (Coo
         extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5743,6 +5797,7 @@ fn a_flat_frame_wider_than_the_world_is_outlined_where_it_is() {
         extent_fill: None,
         more_extents: Vec::new(),
         extent_numbers: false,
+        hide_graticule: false,
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5962,6 +6017,62 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
     assert!(off.iter().any(|loss| loss.off_page), "{off:?}");
     // A page with room for the row under the wrapped title: nothing is lost.
     assert!(losses(head + 2.0 * row).iter().all(|loss| !loss.off_page));
+}
+
+/// A title wraps to its legend's box less the subtitle's row: in a box just tall enough for the
+/// whole wrapped title, the title gives up a line, said as cut by the box, rather than push its
+/// subtitle out of the box unsaid (#3522). The engine sizes the rows' room the same way.
+#[test]
+fn a_legends_wrapped_title_leaves_its_subtitle_room_in_the_box() {
+    let info = PageInfo::default();
+    let w = 30.0;
+    let whole = legend_title_block_mm(LONG_LEGEND_TITLE, (w, 60.0), 9.0);
+    assert!(whole > 2.0 * legend_title_mm(9.0), "the title wraps: {whole}");
+    let losses = |subtitle: &str| {
+        let mut l = Layout::new("Page", 120.0, 120.0);
+        let frame = l.add(
+            "Frame",
+            (60.0, 60.0, 5.0, 5.0),
+            serde_json::from_value(serde_json::json!({"MapFrame":{"map":"m", "center":{"x":0,"y":0}, "scale":1000000}})).unwrap(),
+        );
+        let kind = ElementKind::Legend {
+            frame,
+            title: LONG_LEGEND_TITLE.into(),
+            all_classes: false,
+            hide_other: false,
+            show_no_data: false,
+            exclude: vec![],
+            columns: 1,
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            patch_shape: Default::default(),
+            wrap_width: None,
+            one_row: false,
+            column_breaks: Default::default(),
+            layer_order: Default::default(),
+            labels: BTreeMap::new(),
+            class_labels: Default::default(),
+            hidden_classes: Default::default(),
+            color: None,
+            text_size: rustgis_map::layout::LEGEND_TEXT_PT,
+            fit: LegendFit::Manual,
+            show_layer_names: rustgis_map::layout::LayerNames::Shown,
+            show_counts: Default::default(),
+            sizes: Default::default(),
+            subtitle: subtitle.into(),
+            font: Default::default(),
+            font_name: None,
+            styles: Default::default(),
+            halo: Default::default(),
+        };
+        l.add("Legend", (0.0, 0.0, w, whole), kind);
+        text_losses(&l, &[Map::new("m")], 96.0, &info)
+    };
+    // Without a subtitle the whole title fits its box.
+    assert!(losses("").iter().all(|loss| loss.left_out == 0), "{:?}", losses(""));
+    // With one, the title's last line gives way to it, and that is said.
+    let cut = losses("Wg");
+    assert!(cut.iter().any(|loss| loss.left_out >= 1 && loss.below_box), "{cut:?}");
 }
 
 /// A box whose height is a title's two-line block to the pixel keeps the second line wherever it
@@ -6400,6 +6511,7 @@ fn colorbars_draw_the_raster_colour_scale() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6529,6 +6641,7 @@ fn grid_page(grid: rustgis_map::layout::Grid) -> Pixmap {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6575,6 +6688,7 @@ fn winterthur_page(grid: rustgis_map::layout::Grid, projection: rustgis_map::Pro
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6836,6 +6950,7 @@ fn a_measured_grid_on_the_globe_seen_whole_is_drawn() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6875,6 +6990,7 @@ fn a_grid_on_the_globe_is_drawn_on_it() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -7187,7 +7303,8 @@ fn a_text_graphic_in_a_tilted_frame_is_drawn_over_a_grid_label() {
                 );
             }
         }
-        let over = FrameOver { grids: std::slice::from_ref(&grid), comma: false, sections: &[], fills: &[], shape: None };
+        let over =
+            FrameOver { grids: std::slice::from_ref(&grid), comma: false, sections: &[], fills: &[], shape: None, hide_graticule: false };
         let canvas = frame_canvas(&mut m, &view, false, (&mut false, &mut false), over, &mut None, &Env::default()).unwrap().unwrap();
         canvas.pixmap().clone()
     };
@@ -8510,6 +8627,7 @@ fn colour_test_page() -> (Vec<Map>, Layout, u32) {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -10421,6 +10539,7 @@ fn section_lines_are_drawn_over_their_frame() {
             extent_fill: None,
             more_extents: Vec::new(),
             extent_numbers: false,
+            hide_graticule: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -10597,6 +10716,7 @@ fn a_legend_labels_a_layers_classes_itself() {
             font: Default::default(),
             styles: Default::default(),
             wrap: None,
+            ground: None,
         };
         legend_size_asked_mm(&mut map, 1e6, &asked, 1).unwrap().0
     };
@@ -10711,7 +10831,7 @@ fn a_legend_counts_the_features_of_each_row() {
     let mut own = ClassLabels::default();
     own.by_layer.insert("pts".into(), BTreeMap::from([("c0".into(), "First".into())]));
     let rows = |map: &mut Map, all: bool, counted: bool, own: &ClassLabels| -> Vec<String> {
-        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, false, &[], &mut None, &Env::default()).unwrap());
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, false, &[], &mut None, (&Env::default(), None)).unwrap());
         let opts = LegendOptions {
             show_no_data: false,
             hide_other: false,
@@ -10723,7 +10843,7 @@ fn a_legend_counts_the_features_of_each_row() {
             labels: &NO_LABELS,
             class_labels: own,
             hidden_classes: &NO_HIDDEN_CLASSES,
-            counts: counted.then_some(Counts { env: &env, streamed: &[] }),
+            counts: counted.then_some(Counts { env: &env, streamed: &[], framed: false }),
             scale: 1e6,
             size: 1.0,
             text_size: 9.0,
@@ -11615,4 +11735,174 @@ fn a_clock_printed_in_utc_for_want_of_a_time_zone_is_said() {
     let utc = said(&framed, std::slice::from_mut(&mut map), true);
     assert_eq!(utc.len(), 1, "{utc:?}");
     assert!(said(&framed, std::slice::from_mut(&mut map), false).is_empty());
+}
+
+/// What a frame shows of a layer: shapes reaching into its box, turned with the map, that its
+/// filters draw, whether or not the layer is on (#3409).
+#[test]
+fn a_frame_shows_the_features_reaching_into_its_box() {
+    use rustgis_data::{Dataset, Geometry};
+    // `push` takes any shape: one layer, whatever its type says, holds a row of each kind tried.
+    let mut ds = Dataset::new("shapes", GeometryType::Polygon, vec![]);
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    let square = |d: f64| vec![at(-d, -d), at(d, -d), at(d, d), at(-d, d), at(-d, -d)];
+    for g in [
+        Some(Geometry::Point(at(0.0, 0.0))),
+        Some(Geometry::Point(at(60.0, 0.0))),
+        // Crosses the frame with no corner in it.
+        Some(Geometry::Line(vec![vec![at(-60.0, 0.0), at(60.0, 0.0)]])),
+        // Holds the whole frame.
+        Some(Geometry::Polygon(vec![vec![square(50.0)]])),
+        None,
+    ] {
+        ds.push(g, vec![]);
+    }
+    let mut layer = rustgis_map::Layer::new(1, ds);
+    let map = Map::new("m");
+    let camera = frame_camera(&map, at(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let shown = |layer: &rustgis_map::Layer, map: &Map, camera: &rustgis_map::Camera| {
+        rows_in_frame(map, layer, camera, (400.0, 400.0), &Default::default(), &Env::default())
+    };
+    assert_eq!(shown(&layer, &map, &camera), [true, false, true, true, false]);
+    layer.visible = false;
+    assert_eq!(shown(&layer, &map, &camera), [true, false, true, true, false], "a layer turned off");
+    layer.definition_query = Some("1 = 0".into());
+    assert_eq!(shown(&layer, &map, &camera), [false; 5]);
+}
+
+/// A turned frame's box is turned too: a place in the north-up box around it, not in it, is out.
+#[test]
+fn a_turned_frame_shows_what_its_turned_box_holds() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let straight = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let turned = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 45.0, 0.0);
+    // Near the straight frame's corner: past the turned frame's side.
+    let corner = map.to_lonlat(straight.to_map(390.0, 10.0, 400.0, 400.0)).unwrap();
+    let mut ds = Dataset::new("p", GeometryType::Point, vec![]);
+    ds.push(Some(Geometry::Point(corner)), vec![]);
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = |camera| rows_in_frame(&map, &layer, camera, (400.0, 400.0), &Default::default(), &Env::default());
+    assert_eq!((shown(&straight), shown(&turned)), (vec![true], vec![false]));
+}
+
+/// Only what a tilted, round or globe frame draws: nothing over the horizon or in a circle's
+/// corner, and a polygon holding the frame's middle whatever its corners (#3409).
+#[test]
+fn a_shaped_tilted_or_globe_frame_shows_what_it_draws() {
+    use rustgis_data::{Dataset, Geometry};
+    use rustgis_map::layout::FrameShape;
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    // `push` takes any shape, so points go in too, whatever the layer's type says.
+    let of = |geometry: Vec<Geometry>| {
+        let mut ds = Dataset::new("g", GeometryType::Polygon, vec![]);
+        for g in geometry {
+            ds.push(Some(g), vec![]);
+        }
+        rustgis_map::Layer::new(1, ds)
+    };
+    let shown = |map: &Map, layer: &rustgis_map::Layer, camera: &rustgis_map::Camera, shape: &FrameShape| {
+        rows_in_frame(map, layer, camera, (400.0, 400.0), shape, &Env::default())
+    };
+    let flat = Map::new("m");
+    // A circle leaves its box's corners out.
+    let straight = frame_camera(&flat, at(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    let corner = flat.to_lonlat(straight.to_map(10.0, 10.0, 400.0, 400.0)).unwrap();
+    let points = of(vec![Geometry::Point(corner), Geometry::Point(at(0.0, 0.0))]);
+    assert_eq!(shown(&flat, &points, &straight, &FrameShape::Rectangle), [true, true]);
+    assert_eq!(shown(&flat, &points, &straight, &FrameShape::Circle), [false, true]);
+    // Past a steeply tilted camera's reach is sky: 30 degrees ahead at this scale.
+    let tilted = frame_camera(&flat, at(0.0, 0.0), 100_000.0, 0.0, 80.0);
+    assert!(tilted.sky_y(400.0).is_some());
+    let far = of(vec![Geometry::Point(at(0.0, 30.0)), Geometry::Point(at(0.0, 0.0))]);
+    assert_eq!(shown(&flat, &far, &tilted, &FrameShape::Rectangle), [false, true]);
+    // A circle in a wide box is the round one in its middle, as it is drawn.
+    let beside = flat.to_lonlat(straight.to_map(100.0, 200.0, 800.0, 400.0)).unwrap();
+    let wide = of(vec![Geometry::Point(beside), Geometry::Point(at(0.0, 0.0))]);
+    let in_wide = rows_in_frame(&flat, &wide, &straight, (800.0, 400.0), &FrameShape::Circle, &Env::default());
+    assert_eq!(in_wide, [false, true]);
+    // A triangle whose tip is over the sky is cut at the sky line, not bent down to it.
+    let sky = tilted.sky_y(400.0).unwrap();
+    let under = flat.to_lonlat(tilted.to_map(200.0 - sky / 4.0, sky + 5.0, 400.0, 400.0)).unwrap();
+    let triangle = FrameShape::Polygon(vec![(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+    assert_eq!(shown(&flat, &of(vec![Geometry::Point(under)]), &tilted, &triangle), [true]);
+    // On a globe, a polygon over the view with every corner behind the horizon.
+    let mut globe = Map::new("g");
+    globe.projection = rustgis_map::Projection::Globe;
+    let near = frame_camera(&globe, at(0.0, 0.0), 1_000_000.0, 0.0, 0.0);
+    let huge = vec![at(-80.0, -80.0), at(80.0, -80.0), at(80.0, 80.0), at(-80.0, 80.0), at(-80.0, -80.0)];
+    let layer = of(vec![Geometry::Polygon(vec![vec![huge]])]);
+    assert_eq!(shown(&globe, &layer, &near, &FrameShape::Rectangle), [true]);
+}
+
+/// The threaded path runs only on a computer with more than one core: the thread setting never goes
+/// above them.
+#[test]
+fn the_rows_in_frame_keep_their_order_across_threads() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let camera = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 0.0);
+    // Several blocks of rows, every third one at the centre and the rest far off the frame.
+    let mut ds = Dataset::new("g", GeometryType::Point, vec![]);
+    for row in 0..60_000 {
+        ds.push(Some(Geometry::Point(Coord::new(if row % 3 == 0 { 0.0 } else { 90.0 }, 0.0))), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&map, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, (0..60_000).map(|row| row % 3 == 0).collect::<Vec<_>>());
+}
+
+#[test]
+fn little_work_or_a_huge_row_is_placed_on_one_thread() {
+    assert_eq!(threads_for(10, 10, 8, false), 1, "little work");
+    assert_eq!(threads_for(usize::MAX, usize::MAX, 8, false), 1, "a row no second thread has room for");
+    assert_eq!(threads_for(usize::MAX, 1, 8, true), 1, "a globe");
+}
+
+#[test]
+fn a_line_through_a_frames_corners_reaches_into_it() {
+    use rustgis_data::Geometry;
+    let at = |x: f64, y: f64| Coord::new(x, y);
+    let square = [at(0.0, 0.0), at(400.0, 0.0), at(400.0, 400.0), at(0.0, 400.0)];
+    let line = |a: Coord, b: Coord| Geometry::Line(vec![vec![a, b]]);
+    assert!(reaches(&line(at(-10.0, -10.0), at(410.0, 410.0)), &square), "corner to corner");
+    assert!(reaches(&line(at(-10.0, 0.0), at(410.0, 0.0)), &square), "along an edge");
+    assert!(!reaches(&line(at(500.0, 0.0), at(600.0, 0.0)), &square), "further along the edge's line");
+    assert!(!reaches(&line(at(-10.0, 10.0), at(10.0, -10.0 - 1.0)), &square), "past a corner");
+}
+
+#[test]
+fn a_line_running_behind_the_globe_is_shown_up_to_the_horizon() {
+    use rustgis_data::{Dataset, Geometry};
+    let mut globe = Map::new("g");
+    globe.projection = rustgis_map::Projection::Globe;
+    let camera = frame_camera(&globe, Coord::new(0.0, 0.0), 1_000_000.0, 0.0, 0.0);
+    let mut ds = Dataset::new("g", GeometryType::Polyline, vec![]);
+    // Across the frame to behind the horizon, and round the back of the globe.
+    for (from, to) in [(30.0, -120.0), (120.0, -120.0)] {
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(from, 0.0), Coord::new(to, 0.0)]])), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&globe, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, [true, false]);
+}
+
+/// A vertex behind a tilted camera has no place on the screen: the frame's outline is taken to
+/// the ground instead.
+#[test]
+fn a_tilted_frame_takes_a_line_running_behind_its_camera_where_it_lies() {
+    use rustgis_data::{Dataset, Geometry};
+    let map = Map::new("m");
+    let camera = frame_camera(&map, Coord::new(0.0, 0.0), 10_000_000.0, 0.0, 60.0);
+    // Mercator places, `x` and `y` points of the ground at the centre from it.
+    let res = (camera.to_map(201.0, 200.0, 400.0, 400.0).x - camera.center.x).abs();
+    let at = |x: f64, y: f64| map.to_lonlat(Coord::new(camera.center.x + x * res, camera.center.y + y * res)).unwrap();
+    let mut ds = Dataset::new("g", GeometryType::Polyline, vec![]);
+    // One passing behind the frame, and one running from its middle to far behind the camera.
+    for [from, to] in [[at(-900.0, 250.0), at(1200.0, -1200.0)], [at(0.0, 0.0), at(0.0, -5000.0)]] {
+        ds.push(Some(Geometry::Line(vec![vec![from, to]])), vec![]);
+    }
+    let layer = rustgis_map::Layer::new(1, ds);
+    let shown = rows_in_frame(&map, &layer, &camera, (400.0, 400.0), &rustgis_map::layout::FrameShape::Rectangle, &Env::default());
+    assert_eq!(shown, [false, true]);
 }

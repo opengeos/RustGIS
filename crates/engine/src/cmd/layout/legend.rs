@@ -149,7 +149,15 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
 }
 
 /// Says what a legend loses in its box, as `layout.publication` does for its own, or that it can't
-/// tell. A manual legend is measured in its own columns at its own size; a fitted one by the
+/// tell.
+///
+/// It runs on the UI thread, within the `layout.addElement` or `layout.update` that changed the
+/// legend: a notice belongs to that command's run. As before #4495, it classes every row the
+/// frame's layers draw and reads a layer read in place whole; on the frame's ground it also
+/// tests each row's shape for a turned frame or one that cuts a layer (a frame holding a layer
+/// whole needs no test, [`rustgis_map::Layer::on_ground_whole`]). In a release build, on two
+/// million points of three classes, the test added about 60 ms to the classing's 66 for a turned
+/// frame cutting the layer, and nothing for a frame holding it. A manual legend is measured in its own columns at its own size; a fitted one by the
 /// drawing's own fit ([`crate::render::layout::legend_fitted_mm`]), in the room its wrapped title leaves,
 /// so it says nothing when the page draws it whole and what it tried when it can't.
 pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32) {
@@ -186,14 +194,21 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     else {
         return;
     };
+    // The frame as the page draws it, for the ground its legend lists (#4495).
+    let frame_element = l.element(*frame).cloned();
     let shown = match l.element(*frame).map(|f| &f.kind) {
         Some(ElementKind::MapFrame { map, center, scale, .. }) => Some((map.clone(), *center, *scale)),
         _ => None,
     };
-    // The title wraps to the box (#3129), and a subtitle takes a row under it: the rows have what is left.
-    let head =
-        crate::render::layout::legend_title_block_in_mm(title, (e.w, e.h), *text_size, ((*font, font_name.as_deref()), styles.title))
-            + crate::render::layout::legend_head_mm("", subtitle, *text_size);
+    // The title wraps to the box (#3129) less the row a subtitle takes under it (#3522): the rows
+    // have what is left.
+    let subtitle_mm = crate::render::layout::legend_head_mm("", subtitle, *text_size);
+    let head = crate::render::layout::legend_title_block_in_mm(
+        title,
+        (e.w, e.h - subtitle_mm),
+        *text_size,
+        ((*font, font_name.as_deref()), styles.title),
+    ) + subtitle_mm;
     let room = (e.w, e.h - head);
     let (all_classes, hide_other, show_no_data, exclude, columns, labels, text_size) =
         (*all_classes, *hide_other, *show_no_data, exclude.clone(), *columns, labels.clone(), *text_size);
@@ -215,6 +230,8 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         return;
     };
     let at = crate::render::layout::frame_render_scale(map, center, scale);
+    // What the frame shows, as the page lists it (#4495).
+    let ground = frame_element.and_then(|f| crate::render::layout::frame_ground(map, &f));
     let asked = crate::render::layout::LegendAsked {
         all_classes,
         hide_other,
@@ -234,6 +251,7 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
         font: (font, font_name.as_deref()),
         styles,
         wrap,
+        ground: ground.as_ref(),
     };
     // Broken into columns or in one row, how many it draws is the drawing's to say.
     let measured = if fit == LegendFit::Manual && column_breaks.is_empty() && !one_row {
