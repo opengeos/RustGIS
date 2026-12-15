@@ -11,7 +11,7 @@ Python data-loss warnings. Not every ordinary error has a code yet.
 
 The command identifier is not registered in this RustGIS session.
 
-**What to do:** Check the identifier with rustgis-cli commands.
+**What to do:** Check the command identifier in Command Search or in the list returned by rustgis-cli commands.
 
 ### `error.layer-not-found` { #error.layer-not-found }
 
@@ -60,3 +60,15 @@ A file exceeded the size the operating system or filesystem permits.
 The operating system reported that an allocation could not be satisfied.
 
 **What to do:** Close other programs or work on a smaller part of the data, for example by filtering or clipping first.
+
+### `error.missing-parameter` { #error.missing-parameter }
+
+A required command parameter was not supplied.
+
+**What to do:** Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.
+
+### `error.invalid-parameter` { #error.invalid-parameter }
+
+A supplied command parameter has an unsupported type, value or size.
+
+**What to do:** Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.

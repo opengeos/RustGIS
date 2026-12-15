@@ -867,7 +867,7 @@ fn need_polygon_features(s: &Session) -> Option<&'static str> {
     match s.active_layer.and_then(|id| s.map().layer(id)) {
         Some(l) if !l.is_raster() && l.has_geometry(GeometryType::Polygon) && !l.graphics => None,
         Some(_) => Some("this works on layers containing polygons"),
-        None => Some("select a layer containing polygons in the Layers pane first"),
+        None => Some(super::NO_ACTIVE_POLYGONS),
     }
 }
 
@@ -2487,12 +2487,28 @@ fn gdal_fallback_error(path: &str, native: &rustgis_data::DataError, fallback: &
     message
 }
 
+/// A combined failure has one code only when every failed read has that same code.
+#[cfg(not(target_arch = "wasm32"))]
+fn gdb_failed_error(path: &str, failed: &[String]) -> String {
+    use rustgis_data::error::ErrorCode;
+    let Some(first) = failed.first() else { return ErrorCode::with_context("nothing could be added", path) };
+    if failed.len() == 1 {
+        return first.clone();
+    }
+    let code = ErrorCode::from_message(first);
+    if code.is_some() && failed.iter().all(|failure| ErrorCode::from_message(failure) == code) {
+        return failed.join("; ");
+    }
+    ErrorCode::with_context(&format!("several datasets couldn't be added: {}", failed.join("; ")), path)
+}
+
 /// Adds a File Geodatabase's feature classes, tables and raster datasets (`"layer"` picks one).
 /// Feature classes and tables are read without GDAL (falling back to GDAL's vector route when
 /// needed); raster datasets are read through GDAL 3.7+'s `OpenFileGDB` raster route into a cached
 /// COG, or skipped with one notice when GDAL 3.7+ isn't available.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
+    use rustgis_data::error::ErrorCode;
     let layer = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty());
     let read = match rustgis_data::filegdb::read_dir(Path::new(path), layer) {
         Ok(read) => read,
@@ -2541,9 +2557,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         }
         match gdal.then(|| add_gdal(s, &q, path)) {
             Some(Ok(r)) => results.push(r),
-            Some(Err(g)) => {
-                failed.push(rustgis_data::error::ErrorCode::with_context(&g, format!("{path}: {table} not read: {why}; through GDAL")))
-            }
+            Some(Err(g)) => failed.push(ErrorCode::with_context(&g, format!("{path}: {table} not read: {why}; through GDAL"))),
             None if rustgis_data::RUNS_PROGRAMS => failed.push(format!("{path}: {table} not read: {why} (GDAL, when installed, reads it)")),
             // Installing GDAL is no help where no program runs (a phone, #1902).
             None => failed
@@ -2609,7 +2623,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     if results.is_empty() {
         failed.extend(raster_failed.into_iter().map(|(_, e)| e));
         failed.extend(rasters);
-        return Err(if failed.is_empty() { format!("{path}: nothing could be added") } else { failed.join("; ") });
+        return Err(gdb_failed_error(path, &failed));
     }
     // Something was added: the layers read natively that couldn't be and unread tables are still
     // said, and any raster datasets left out (unavailable, probe failure, or conversion failure) as
@@ -3425,7 +3439,7 @@ fn read_shapefile_with(path: &str, name: &str, crs: Option<rustgis_data::raster:
         let mut read = rustgis_data::io::read_shapefile_with_encoding(Path::new(path), name, crs, encoding).map_err(|e| {
             if crs.is_some() {
                 // Keep the CRS reader's own diagnostics; typed I/O failures also name the path.
-                if e.code().is_some() { e.with_context(path) } else { e.to_string() }
+                if matches!(&e, rustgis_data::DataError::Io(_)) { e.with_context(path) } else { e.to_string() }
             } else {
                 whole_read_error(path, e)
             }
@@ -11814,6 +11828,34 @@ mod tests {
         let other = DataError::Io(Error::other("other system failure"));
         let combined = super::gdal_fallback_error(path, &other, &unknown.with_context(path));
         assert_eq!(C::from_message(&combined), None, "{combined}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn geodatabase_failure_aggregation_keeps_only_a_shared_code() {
+        use rustgis_data::error::ErrorCode as C;
+        let missing = C::FileNotFound.message("missing table");
+        let denied = C::PermissionDenied.message("unreadable raster");
+        let path = "[error.storage-full] roads.gdb";
+        for failures in
+            [vec![missing.clone(), denied.clone()], vec![denied.clone(), missing.clone()], vec![missing.clone(), "plain failure".into()]]
+        {
+            let error = super::gdb_failed_error(path, &failures);
+            assert_eq!(C::from_message(&error), None, "{error}");
+            for failure in failures {
+                assert!(error.contains(&failure), "{error}");
+            }
+        }
+        let error = super::gdb_failed_error(path, &[missing.clone(), C::FileNotFound.message("missing raster")]);
+        assert_eq!(C::from_message(&error), Some(C::FileNotFound));
+        assert_eq!(super::gdb_failed_error(path, std::slice::from_ref(&missing)), missing);
+        assert_eq!(C::from_message(&super::gdb_failed_error(path, &[])), None);
+        // GDAL's version-check failure names the absolute source before its untyped error.
+        let source = std::path::absolute(path).unwrap();
+        let fallback = rustgis_data::DataError::Format(format!("{}: unsupported GDAL version", source.display()));
+        let native = rustgis_data::DataError::Format("unclassified native failure".into());
+        let error = super::gdal_fallback_error(path, &native, &fallback.with_context(path));
+        assert_eq!(C::from_message(&error), None, "{error}");
     }
 
     /// A read made ahead is keyed without the address's password, and still by its address.

@@ -32,7 +32,7 @@ error_codes! {
     UnknownCommand => (
         "error.unknown-command",
         "The command identifier is not registered in this RustGIS session.",
-        "Check the identifier with rustgis-cli commands.",
+        "Check the command identifier in Command Search or in the list returned by rustgis-cli commands.",
     ),
     LayerNotFound => (
         "error.layer-not-found",
@@ -74,6 +74,22 @@ error_codes! {
         "The operating system reported that an allocation could not be satisfied.",
         "Close other programs or work on a smaller part of the data, for example by filtering or clipping first.",
     ),
+    MissingParameter => (
+        "error.missing-parameter",
+        "A required command parameter was not supplied.",
+        "Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.",
+    ),
+    InvalidParameter => (
+        "error.invalid-parameter",
+        "A supplied command parameter has an unsupported type, value or size.",
+        "Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.",
+    ),
+}
+
+// Typed errors without a classified cause can contain arbitrary file or layer names.
+pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Display) -> String {
+    let context = context.to_string();
+    if context.starts_with('[') { format!("\"{context}\": {message}") } else { format!("{context}: {message}") }
 }
 
 impl ErrorCode {
@@ -110,10 +126,7 @@ impl ErrorCode {
     pub fn with_context(message: &str, context: impl std::fmt::Display) -> String {
         match Self::split_message(message) {
             Some((code, detail)) => code.message(format!("{context}: {detail}")),
-            None => {
-                let context = context.to_string();
-                if context.starts_with('[') { format!("\"{context}\": {message}") } else { format!("{context}: {message}") }
-            }
+            None => uncoded_with_context(message, context),
         }
     }
 

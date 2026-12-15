@@ -54,7 +54,7 @@ pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
         Some(l) if l.raster.as_ref().is_some_and(|r| r.data.is_some()) => None,
         Some(l) if l.raster.as_ref().is_some_and(|r| r.overview_reading()) => Some(OVERVIEW_PENDING),
         Some(l) if l.is_raster() => Some("the raster's data couldn't be read"),
-        _ => Some("select a raster layer in the Layers pane first"),
+        _ => Some(super::NO_ACTIVE_RASTER),
     }
 }
 
@@ -534,6 +534,17 @@ pub(crate) fn band_number(p: &Value, k: &str, default: u64) -> Result<u64, Strin
     match p.get(k).filter(|v| !v.is_null()) {
         None => Ok(default),
         Some(v) => uint(p, k).filter(|b| *b >= 1).ok_or_else(|| format!("{k} {v}: a band is a whole number from 1")),
+    }
+}
+
+/// Only automatic Classify methods take a count. Manual bounds set their own count.
+fn automatic_class_count(p: &Value) -> Result<usize, String> {
+    match p.get("classes") {
+        None | Some(Value::Null) => Ok(5),
+        Some(v) => uint(p, "classes")
+            .filter(|n| (1..=32).contains(n))
+            .map(|n| n as usize)
+            .ok_or_else(|| format!("classes {v}: Classify takes a whole number of classes from 1 to 32")),
     }
 }
 
@@ -2387,7 +2398,6 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                 }
             }
             "classify" => {
-                let classes = f(p, "classes").map(|c| c.clamp(1.0, 32.0) as usize).unwrap_or(5);
                 // Left out, a Classify keeps its own ramp, even a qualitative one, so applying it
                 // again on the same breaks keeps the colours set by hand.
                 let keep_ramp = matches!(rl.style.renderer, RasterRenderer::Classify { .. }).then(|| cur_ramp.clone()).flatten();
@@ -2414,7 +2424,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                         }
                         _ => return Err("manual classes need their breaks: give \"breaks\", the classes' upper bounds".into()),
                     },
-                    _ => classify_masked(r, bi, classes, method, ramp, &rl.style.mask),
+                    _ => classify_masked(r, bi, automatic_class_count(p)?, method, ramp, &rl.style.mask),
                 };
                 if let (
                     RasterRenderer::Classify {
