@@ -2379,12 +2379,13 @@ fn gdb_path(path: &str) -> std::borrow::Cow<'_, str> {
 /// (or its probe failed): one for them all, naming the first 12, or None when there are none.
 #[cfg(not(target_arch = "wasm32"))]
 fn gdb_raster_notice_with_reason(path: &str, names: &[String], reason: &str) -> Option<String> {
-    let first = names.first()?;
+    // Names as notices show them: a dataset's name is the file's, and may hold control characters.
+    let first = rustgis_data::loss::shown(names.first()?);
     let more = names.len().saturating_sub(12);
     let what = match names.len() {
         1 => format!("{first} is a raster dataset"),
         n => {
-            let listed = names.iter().take(12).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let listed = names.iter().take(12).map(|n| rustgis_data::loss::shown(n)).collect::<Vec<_>>().join(", ");
             let more = if more > 0 { format!(" and {more} more") } else { String::new() };
             format!("{n} raster datasets ({listed}{more}) weren't read")
         }
@@ -2409,9 +2410,9 @@ fn gdb_raster_failed_notice(path: &str, failures: &[(String, String)]) -> Option
     let reason = first_reason.strip_prefix(&prefix).unwrap_or(first_reason.as_str());
     let more = failures.len().saturating_sub(12);
     let what = match failures.len() {
-        1 => format!("raster dataset {first} couldn't be read"),
+        1 => format!("raster dataset {} couldn't be read", rustgis_data::loss::shown(first)),
         n => {
-            let listed = failures.iter().take(12).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+            let listed = failures.iter().take(12).map(|(n, _)| rustgis_data::loss::shown(n)).collect::<Vec<_>>().join(", ");
             let more = if more > 0 { format!(" and {more} more") } else { String::new() };
             format!("{n} raster datasets ({listed}{more}) couldn't be read")
         }
@@ -2493,6 +2494,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     // custom "name" and consuming an off-frame read prepared by `add_data_ahead`).
     if read.layers.is_empty()
         && read.unread.is_empty()
+        && read.notes.is_empty()
         && let [raster_name] = read.rasters.as_slice()
     {
         let mut q = p.clone();
@@ -2524,13 +2526,15 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
             o.insert("layer".into(), json!(table));
             o.remove("name");
         }
+        // The name as notices show it: a table's name is the file's, and may hold control characters.
+        let shown = rustgis_data::loss::shown(&table);
         match gdal.then(|| add_gdal(s, &q, path)) {
             Some(Ok(r)) => results.push(r),
-            Some(Err(g)) => failed.push(format!("{path}: {table} not read: {why}; through GDAL: {g}")),
-            None if rustgis_data::RUNS_PROGRAMS => failed.push(format!("{path}: {table} not read: {why} (GDAL, when installed, reads it)")),
+            Some(Err(g)) => failed.push(format!("{path}: {shown} not read: {why}; through GDAL: {g}")),
+            None if rustgis_data::RUNS_PROGRAMS => failed.push(format!("{path}: {shown} not read: {why} (GDAL, when installed, reads it)")),
             // Installing GDAL is no help where no program runs (a phone, #1902).
             None => failed
-                .push(format!("{path}: {table} not read: {why} (GDAL reads it, a program {} can't run)", rustgis_data::no_programs_here())),
+                .push(format!("{path}: {shown} not read: {why} (GDAL reads it, a program {} can't run)", rustgis_data::no_programs_here())),
         }
     }
     let physical = scaled(p);
@@ -2592,11 +2596,15 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     if results.is_empty() {
         failed.extend(raster_failed.into_iter().map(|(_, e)| e));
         failed.extend(rasters);
+        failed.extend(read.notes.into_iter().map(|n| n.text));
         return Err(if failed.is_empty() { format!("{path}: nothing could be added") } else { failed.join("; ") });
     }
-    // Something was added: the layers read natively that couldn't be and unread tables are still
-    // said, and any raster datasets left out (unavailable, probe failure, or conversion failure) as
-    // a loss, in one notice.
+    // Something was added: what the geodatabase as a whole lost (tables past the limit), the
+    // layers read natively that couldn't be and unread tables are still said, and any raster
+    // datasets left out (unavailable, probe failure, or conversion failure) as a loss, in one notice.
+    for note in read.notes {
+        s.say(note);
+    }
     for e in failed {
         s.notify(e, true);
     }
@@ -3888,8 +3896,8 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
                 }
             }
             None => {
-                if let Ok(entries) = rustgis_data::filegdb::list(Path::new(&path)) {
-                    match entries.as_slice() {
+                if let Ok(listing) = rustgis_data::filegdb::list(Path::new(&path)) {
+                    match listing.entries.as_slice() {
                         [only] if only.raster => {
                             let raster_name = only.name.clone();
                             let key = super::raster::gdal_key(&path, physical);
@@ -3900,7 +3908,7 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
                         }
                         _ => {
                             let raster_names: Vec<String> =
-                                entries.into_iter().filter(|e| e.raster).map(|e| e.name).take(MAX_GDB_RASTERS_AHEAD).collect();
+                                listing.entries.into_iter().filter(|e| e.raster).map(|e| e.name).take(MAX_GDB_RASTERS_AHEAD).collect();
                             if !raster_names.is_empty() {
                                 let key = gdb_rasters_key(&path, physical, crs.as_deref());
                                 return Some(ahead(NAME, key, move || read_gdb_rasters(&path, raster_names, crs.as_deref(), physical)));
@@ -4465,12 +4473,17 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_data::filegdb::is_geodatabase(Path::new(path)) {
         match rustgis_data::filegdb::list(Path::new(path)) {
-            Ok(entries) => {
-                let layers: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-                let rasters: Vec<&str> = entries.iter().filter(|e| e.raster).map(|e| e.name.as_str()).collect();
+            Ok(listing) => {
+                let layers: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+                let rasters: Vec<&str> = listing.entries.iter().filter(|e| e.raster).map(|e| e.name.as_str()).collect();
                 let mut out = json!({"count": layers.len(), "layers": layers});
                 if !rasters.is_empty() {
                     out["rasters"] = json!(rasters);
+                }
+                // The datasets past the limit aren't listed: counted, and said with their first names.
+                if let Some((left_out, note)) = listing.past_limit {
+                    out["leftOut"] = json!(left_out);
+                    s.say(note);
                 }
                 return Ok(out);
             }
@@ -12674,6 +12687,47 @@ mod geodatabase_tests {
         Blob(&'static str),
         Text(&'static str, &'static str),
         Point(f64, f64),
+    }
+
+    /// A File Geodatabase past the 512-table limit: `info.fileLayers` counts those left out in
+    /// `"leftOut"` and `layer.addData` adds the first 512, each saying the rest in one
+    /// `dropped.over-limit` notice; a table named in `"layer"` past the limit is added. Failed before
+    /// the change: 512 listed and added without a word, and "no layer 't515'" (#4585).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filegdb_past_the_table_limit_is_said_and_a_table_named_past_it_is_added() {
+        use crate::Session;
+        use rustgis_data::loss::LossCode;
+        use serde_json::json;
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-many-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let gdb = dir.0.join("many.gdb");
+        let names: Vec<String> = (0..520).map(|i| format!("t{i:03}")).collect();
+        let entries: Vec<(&str, TestGdbTable)> = names.iter().map(|n| (n.as_str(), TestGdbTable::Text("note", "row"))).collect();
+        write_test_gdb(&gdb, &entries).unwrap();
+        let path = gdb.display().to_string();
+        let over = "many: 8 datasets past the first 512 aren't";
+        let rest = "t512, t513, t514, t515, t516 and 3 more";
+
+        let mut s = Session::new(crate::Project::default());
+        let mark = s.notice_mark();
+        let listed = s.run("info.fileLayers", &json!({"path": path})).unwrap();
+        assert_eq!((listed["count"].clone(), listed["leftOut"].clone()), (json!(512), json!(8)), "{listed}");
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+        assert_eq!(notices, [(format!("{over} listed: {rest}"), Some(LossCode::DroppedOverLimit))]);
+
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+        assert_eq!(s.project.tables.len(), 512);
+        // The losses said; the session log's own note on its 1,000-odd inputs isn't one.
+        let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| (n.text.clone(), n.loss())).collect();
+        assert_eq!(notices, [(format!("{over} read: {rest}"), Some(LossCode::DroppedOverLimit))]);
+
+        let mut s = Session::new(crate::Project::default());
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": path, "layer": "t515"})).unwrap();
+        assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["t515"]);
+        assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
     }
 
     /// A raster-only File Geodatabase lists the raster in `info.fileLayers` marked in `"rasters"`

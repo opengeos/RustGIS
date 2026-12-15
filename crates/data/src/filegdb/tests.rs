@@ -1623,7 +1623,7 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
 
     // `list` marks raster datasets explicitly while keeping `fras_*` storage tables hidden.
     assert_eq!(
-        list(&mixed).unwrap(),
+        list(&mixed).unwrap().entries,
         vec![
             LayerEntry { name: "Roads".into(), raster: false },
             LayerEntry { name: "int8".into(), raster: true },
@@ -1736,4 +1736,181 @@ pub(crate) fn write_mixed_raster_fixture(dir: &std::path::Path) {
     for (name, bytes) in files {
         std::fs::write(dir.join(name), bytes).unwrap();
     }
+}
+
+/// A geodatabase of `n` one-row attribute tables, `t000`, `t001`, …, in catalog order, then the
+/// tables of `after`.
+fn many_tables_then(n: usize, after: Vec<(&'static str, (Vec<u8>, Vec<u8>))>) -> Vec<(String, Vec<u8>)> {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| (0..MAX_TABLES + 8).map(|i| format!("t{i:03}")).collect());
+    assert!(n <= NAMES.len());
+    let tables = NAMES
+        .iter()
+        .take(n)
+        .map(|name| (name.as_str(), table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]])))
+        .chain(after)
+        .collect();
+    geodatabase(tables)
+}
+
+fn many_tables(n: usize) -> Vec<(String, Vec<u8>)> {
+    many_tables_then(n, Vec::new())
+}
+
+fn read_many(files: &[(String, Vec<u8>)], layer: Option<&str>) -> Read {
+    read("many", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), layer).unwrap()
+}
+
+fn own(names: &[&str]) -> Vec<OwnTable> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| OwnTable { row: i as u64 + 2, name: n.to_string(), compressed: false, raster: false, name_unreadable: 0 })
+        .collect()
+}
+
+/// The tables past the limit are counted and named, the first five, as a loss; none at the limit.
+/// Failed before the change: they were cut without a word (#4585).
+#[test]
+fn tables_past_the_limit_are_counted_and_named() {
+    let names: Vec<String> = (0..MAX_TABLES + 8).map(|i| format!("t{i:03}")).collect();
+    let with = |n: usize| own(&names.iter().take(n).map(String::as_str).collect::<Vec<_>>());
+    let cut = |n: usize, done: &str| {
+        let mut tables = with(n);
+        let said = cut_to_limit("many", &mut tables, done).map(|(count, note)| (count, note.loss, note.text));
+        assert_eq!(tables.len(), n.min(MAX_TABLES));
+        assert_eq!(tables.last().map(|t| t.name.as_str()), names.get(n.min(MAX_TABLES) - 1).map(String::as_str));
+        said
+    };
+    assert_eq!(cut(MAX_TABLES, "read"), None);
+    let over = Some(crate::loss::LossCode::DroppedOverLimit);
+    assert_eq!(cut(MAX_TABLES + 1, "read"), Some((1, over, "many: 1 dataset past the first 512 isn't read: t512".into())));
+    assert_eq!(cut(MAX_TABLES + 2, "listed"), Some((2, over, "many: 2 datasets past the first 512 aren't listed: t512 and t513".into())));
+    assert_eq!(
+        cut(MAX_TABLES + 8, "read"),
+        Some((8, over, "many: 8 datasets past the first 512 aren't read: t512, t513, t514, t515, t516 and 3 more".into()))
+    );
+    // A name's control characters are written as escapes, as in every notice.
+    let mut tables = with(MAX_TABLES);
+    tables.extend(own(&["roads\n\u{1b}[31mFAKE"]));
+    let (_, note) = cut_to_limit("many", &mut tables, "read").unwrap();
+    assert_eq!(note.text, "many: 1 dataset past the first 512 isn't read: roads\\u{a}\\u{1b}[31mFAKE");
+}
+
+/// A geodatabase of more tables than the limit reads the first 512 and says the rest; one named in
+/// `layer` is read wherever it is in the catalog. Failed before the change: 512 read and nothing
+/// said, and `"layer": "t515"` gave "no layer 't515'" (#4585).
+#[test]
+fn a_geodatabase_past_the_table_limit_says_the_rest_and_finds_one_by_name() {
+    let files = many_tables(MAX_TABLES + 8);
+    let all = read_many(&files, None);
+    assert_eq!(all.layers.len(), MAX_TABLES);
+    assert!(all.unread.is_empty(), "{:?}", all.unread);
+    let notes: Vec<_> = all.notes.iter().map(|n| (n.loss, n.text.as_str())).collect();
+    assert_eq!(
+        notes,
+        [(
+            Some(crate::loss::LossCode::DroppedOverLimit),
+            "many: 8 datasets past the first 512 aren't read: t512, t513, t514, t515, t516 and 3 more"
+        )]
+    );
+    let picked = read_many(&files, Some("T515"));
+    assert_eq!(picked.layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(), ["t515"]);
+    assert!(picked.notes.is_empty() && picked.unread.is_empty());
+    // None of the first 512 readable (their files gone): the error says the rest weren't tried.
+    let catalog_only: Vec<_> = many_tables(MAX_TABLES + 1).into_iter().filter(|(n, _)| n.starts_with("a00000001.")).collect();
+    let err = read("many", &|name: &str| Ok(catalog_only.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unsupported file type: many: t000: its files a00000002.gdbtable and a00000002.gdbtablx are missing; many: 1 dataset past the first 512 isn't read: t512"
+    );
+    // At the limit, nothing is said.
+    let at = read_many(&many_tables(MAX_TABLES), None);
+    assert_eq!(at.layers.len(), MAX_TABLES);
+    assert!(at.notes.is_empty(), "{:?}", at.notes);
+}
+
+/// Listing a geodatabase folder past the limit counts and says those left out, and a raster dataset
+/// past it is still found by name. Failed before the change: 512 listed, nothing counted, and
+/// "no raster dataset 'dem'" (#4585).
+#[test]
+fn listing_a_geodatabase_past_the_table_limit_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("many.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    // 514 tables, then a raster dataset, `dem`, the 515th (its storage table isn't listed).
+    let raster =
+        vec![("dem", table(0, &[F::Oid, F::Raster("RASTER")], &[])), ("fras_bnd_dem", table(0, &[F::Oid, F::Int("band_id")], &[]))];
+    for (name, bytes) in many_tables_then(MAX_TABLES + 2, raster) {
+        std::fs::write(gdb.join(name), bytes).unwrap();
+    }
+    let listing = list(&gdb).unwrap();
+    assert_eq!(listing.entries.len(), MAX_TABLES);
+    assert_eq!(
+        listing.past_limit.map(|(count, n)| (count, n.loss, n.text)),
+        Some((
+            3,
+            Some(crate::loss::LossCode::DroppedOverLimit),
+            "many: 3 datasets past the first 512 aren't listed: t512, t513 and dem".into()
+        ))
+    );
+    assert_eq!(layers(&gdb).unwrap().len(), MAX_TABLES);
+    // A raster dataset past the limit is still found by name, by itself or by its storage table.
+    for named in ["dem", "fras_bnd_DEM"] {
+        let files = raster_files(&gdb, Some(named)).unwrap();
+        assert_eq!((files.name.as_str(), files.files.len()), ("dem", 4), "{named}");
+    }
+    assert_eq!(read_dir(&gdb, Some("dem")).unwrap().rasters, ["dem"]);
+}
+
+/// A table whose file isn't a regular file (a folder here; a named pipe on Unix below) is refused
+/// before it is opened, and said by name. Failed before the change: a folder gave the system's
+/// read error, and a named pipe waited for a writer (#4585).
+#[test]
+fn a_table_file_that_isnt_a_regular_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("odd.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    for (name, bytes) in many_tables(2) {
+        if name != "a00000002.gdbtable" {
+            std::fs::write(gdb.join(name), bytes).unwrap();
+        }
+    }
+    std::fs::create_dir(gdb.join("a00000002.gdbtable")).unwrap();
+    let read = read_dir(&gdb, None).unwrap();
+    assert_eq!(read.layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(), ["t001"]);
+    assert_eq!(read.unread, [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+}
+
+/// A named pipe in place of a table's file is refused without waiting for a writer (#4585).
+#[cfg(unix)]
+#[test]
+fn a_table_file_that_is_a_named_pipe_is_refused_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let gdb = dir.path().join("pipe.gdb");
+    std::fs::create_dir(&gdb).unwrap();
+    for (name, bytes) in many_tables(2) {
+        if name != "a00000002.gdbtable" {
+            std::fs::write(gdb.join(name), bytes).unwrap();
+        }
+    }
+    assert!(std::process::Command::new("mkfifo").arg(gdb.join("a00000002.gdbtable")).status().unwrap().success());
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = done.send(read_dir(&gdb, None).map(|r| r.unread).map_err(|e| e.to_string()));
+        })
+        .unwrap();
+    // test-wait: a read that opened the pipe would never finish; the deadline makes that a failure, not a hang.
+    let unread = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("reading a named pipe must not wait on it");
+    assert_eq!(unread.unwrap(), [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+}
+
+/// When no table can be read, the error shows the first one's name as notices do, its control
+/// characters escaped. Failed before the change: a line break and an ESC reached the error (#4585).
+#[test]
+fn the_error_of_an_unreadable_geodatabase_escapes_the_table_name() {
+    let mut files = geodatabase(vec![("roads\n\u{1b}[31mFAKE", table(0, &[F::Oid, F::Text("note")], &[vec![V::Text(Some("row"))]]))]);
+    files.retain(|(n, _)| n != "a00000002.gdbtable");
+    let err = read("ctrl", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).unwrap_err();
+    assert_eq!(err.to_string(), "unsupported file type: ctrl: roads\\u{a}\\u{1b}[31mFAKE: its file a00000002.gdbtable is missing");
 }
