@@ -54,7 +54,7 @@ pub(in crate::cmd::layout) fn frame_zoom_inputs(input: &crate::cmd::InputContext
         _ => crate::cmd::Inputs::layers(std::iter::empty()),
     };
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"layout":index(input,p)?,"frame":frame});
+    inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame});
     Ok(inputs)
 }
 /// Binds a new series to its actual frame map, unless the call only turns it off.
@@ -68,7 +68,7 @@ pub(in crate::cmd::layout) fn series_inputs(input: &crate::cmd::InputContext<'_>
     let map = frame_map(input, layout, frame)?;
     let mut inputs = crate::cmd::Inputs::given(map, p, "layer")?.ok_or("layer is required")?;
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"layout":index(input,p)?,"frame":frame});
+    inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame});
     Ok(inputs)
 }
 /// Binds the stored series frame/layer before changing its current page.
@@ -79,7 +79,7 @@ pub(in crate::cmd::layout) fn series_page_inputs(input: &crate::cmd::InputContex
     let mut inputs = crate::cmd::Inputs::layers(
         s.project.maps.iter().flat_map(|m| m.layers.iter().filter(|l| std::ptr::eq(*l, layer)).map(move |l| (m, l))),
     );
-    inputs.state = json!({"layout":li,"series":s.project.layouts.get(li).and_then(|l|l.series.as_ref())});
+    inputs.state = json!({"layout":li,"instance":s.project.layouts.get(li).map(|l|l.instance_id()),"series":s.project.layouts.get(li).and_then(|l|l.series.as_ref())});
     Ok(inputs)
 }
 /// Collects only the selectors the requested surround validates, including chart field precedence.
@@ -130,7 +130,7 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         let name = added_profile_layer(map, p)?;
         let mut inputs = crate::cmd::Inputs::named(map, [name.as_str()])?;
         inputs.maps.push(map.instance_id());
-        inputs.state = json!({"layout":index(input,p)?,"frame":frame});
+        inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame});
         return Ok(inputs);
     }
     if !matches!(kind, "table" | "chart" | "colorbar" | "legend") {
@@ -172,7 +172,7 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         legend_inputs(&mut inputs, map, names, [order, breaks], labels, classes);
     }
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"layout":index(input,p)?,"frame":frame,"selectors":inputs.state});
+    inputs.state = json!({"layout":index(input,p)?,"instance":layout.instance_id(),"frame":frame,"selectors":inputs.state});
     Ok(inputs)
 }
 /// Resolves the same active/name/index layout used by export before its dependency walk.
@@ -193,7 +193,7 @@ pub(crate) fn render_inputs_at(input: &impl crate::cmd::InputSource, li: usize) 
             inputs.extend(crate::cmd::tiles::render_inputs(map));
         }
     }
-    inputs.state = json!({"layout":li,"name":layout.name,"selectors":layout.elements.iter().filter_map(|e| element_selectors(&e.kind).map(|v|(e.id,v))).collect::<Vec<_>>(),"series":layout.series,"tiles":inputs.state});
+    inputs.state = json!({"layout":li,"name":layout.name,"instance":layout.instance_id(),"selectors":layout.elements.iter().filter_map(|e| element_selectors(&e.kind).map(|v|(e.id,v))).collect::<Vec<_>>(),"series":layout.series,"tiles":inputs.state});
     inputs
 }
 
@@ -355,7 +355,7 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
         }
         _ => {}
     }
-    inputs.state = json!({"layout":li,"element":id,"kind":l.element(id).map(|e|e.kind.code()),"stored":l.element(id).and_then(|e|element_selectors(&e.kind)),"selectors":inputs.state});
+    inputs.state = json!({"layout":li,"instance":l.instance_id(),"element":id,"kind":l.element(id).map(|e|e.kind.code()),"stored":l.element(id).and_then(|e|element_selectors(&e.kind)),"selectors":inputs.state});
     Ok(inputs)
 }
 
@@ -390,7 +390,7 @@ pub(in crate::cmd::layout) fn object_inputs(input: &crate::cmd::InputContext<'_>
     let i = index(input, p)?;
     let layout = s.project.layouts.get(i).ok_or("no layout")?;
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
-    inputs.state = json!({"layout":i,"name":layout.name});
+    inputs.state = json!({"layout":i,"name":layout.name,"instance":layout.instance_id()});
     // A name is approved as the element that has it then.
     if p.get("element").is_some_and(Value::is_string) {
         inputs.state["element"] = json!(element_id(input, p).ok());

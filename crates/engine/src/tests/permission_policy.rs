@@ -1504,6 +1504,46 @@ fn permission_policy_effects_follow_saved_locator_streamed_and_time_sources() {
     assert!(matches!(s.review(&scope, &Call::command("time.step", json!({"direction":"next"}))), Outcome::NeedsApproval(_)));
 }
 
+/// An approval of a layout command is of that layout: one removed and replaced by another with the
+/// same name, place and element id is a different layout (#4611).
+#[test]
+fn permission_policy_a_layout_approval_is_refused_for_a_replacement_of_the_same_name() {
+    let mut s = world();
+    let made = |s: &mut Session| {
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        let id = s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap()["element"].clone();
+        s.run("layout.update", &json!({"element":id,"name":"Logo"})).unwrap();
+        id
+    };
+    // Keeps the task's `layer.addUrl` off the network.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.leave_downloads = true;
+    }
+    let first = made(&mut s);
+    s.run(
+        "task.new",
+        &json!({"name":"Drop logo","steps":[
+            {"title":"Step","command":"layout.removeElement","params":{"element":"Logo"}},
+            {"title":"Step","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+        ]}),
+    )
+    .unwrap();
+    let (scope, _) = assistant(125);
+    let call = Call::command("task.run", json!({"task":"Drop logo"}));
+    // Control: with the layout untouched, the approved plan runs.
+    let p = pending(&s, &scope, &call);
+    s.run_permitted(scope.clone(), p.allow(), &call).unwrap();
+    assert!(s.project.layouts[0].named("Logo").next().is_none());
+    s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+    made(&mut s);
+    let p = pending(&s, &scope, &call);
+    s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+    assert_eq!(made(&mut s), first, "the replacement has the same element id");
+    assert!(s.run_permitted(scope, p.allow(), &call).unwrap_err().contains("changed since you approved it"));
+    assert!(s.project.layouts[0].named("Logo").next().is_some(), "the new layout's Logo stays");
+}
+
 /// Cross-map frames and detached clipboards bind their actual owners; managed shares bind saved paths.
 #[test]
 fn permission_policy_stored_cross_map_clipboard_and_managed_share_targets() {
