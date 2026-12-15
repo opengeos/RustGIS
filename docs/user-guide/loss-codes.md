@@ -319,9 +319,9 @@ An ArcGIS package held data outside the folders RustGIS opens (its commondata fo
 
 ### `dropped.package-item` { #dropped.package-item }
 
-An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt) or a style (.stylx, .style) that RustGIS does not use, so it was left out.
+An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt), an ArcGIS style (.stylx, .style), or a style beside a dataset (.qml, .sld) that Add Data does not use, so it was left out.
 
-**What to do:** Use the toolbox or the style in ArcGIS; the package's data is added without them.
+**What to do:** Use the toolbox or the style in ArcGIS; the package's data is added without them. A QGIS style (.qml) is applied when its dataset is added by itself, from the folder the package was unpacked to.
 
 ### `dropped.anchored` { #dropped.anchored }
 

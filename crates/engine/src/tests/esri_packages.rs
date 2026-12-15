@@ -472,6 +472,8 @@ fn datasets_whose_layers_can_t_be_listed_are_said_in_one_notice() {
     assert!(
         said[0].contains("the layers of 2 datasets couldn't be listed") && said[0].contains("p30/a.gpkg") && said[0].contains("p30/b.gpkg")
     );
+    // In the answer too, for the layer picker, whose listing's notices nobody reads.
+    assert_eq!(listed["unlistedSaid"], said[0]);
 }
 
 #[test]
@@ -692,4 +694,21 @@ fn adding_it_by_itself_is_advised_only_of_what_may_open() {
         assert!(said.contains(" left out; ") && said.contains("folder the package was unpacked to"), "{file}: {notices:?}");
         assert_eq!(said.contains("with \"layer\""), advised, "{file}: {said}");
     }
+}
+
+#[test]
+fn a_style_beside_a_dataset_in_a_package_is_said_to_be_left_out() {
+    let dir = dir("package-dataset-style");
+    let path = dir.0.join("Towns.lpkx");
+    let towns = point("A", 1.0, 2.0);
+    let style = r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#;
+    std::fs::write(&path, package(&[("esriinfo/item.pkinfo", PKINFO), ("p30/towns.geojson", &towns), ("p30/towns.qml", style)])).unwrap();
+    // The package's own style, applied, isn't one left out.
+    std::fs::write(dir.0.join("Towns.qml"), style).unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    let notices = s.notices_since(mark);
+    let said: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedPackageItem)).map(|n| n.text.as_str()).collect();
+    assert_eq!(said, ["Towns.lpkx: 1 style left out; its data is added without them"], "{notices:?}");
 }

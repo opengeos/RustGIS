@@ -1199,7 +1199,7 @@ pub enum LeftOut {
     Document,
     /// A geoprocessing toolbox (`.atbx`, `.tbx`, `.pyt`).
     Toolbox,
-    /// A style (`.stylx`, `.style`).
+    /// A style: ArcGIS's own (`.stylx`, `.style`), or one beside a dataset (`.qml`, `.sld`).
     Style,
     /// A dataset outside the folders looked through: in a folder at the package's top that is
     /// neither `commondata/` nor a version folder (the older version folders aren't counted:
@@ -1458,6 +1458,9 @@ fn walk_files(
     let path = root.join(relative);
     // Every name there, links among them, for a file's companions (a world file, a `.shp`).
     let beside: HashSet<String> = entries.iter().map(|(name, _)| name.to_lowercase()).collect();
+    // The datasets here by their names without the extension, and the styles that may be theirs.
+    let mut dressed: HashSet<String> = beside.iter().filter_map(|name| name.strip_suffix(".gdb")).map(str::to_string).collect();
+    let mut styles: Vec<String> = Vec::new();
     // Hidden files, RustGIS's own marker among them, aren't the package's data.
     for (file, kind) in entries.iter() {
         crate::progress::check()?;
@@ -1491,11 +1494,20 @@ fn walk_files(
             continue;
         }
         match judge(stem, ext, &beside, &path.join(file)) {
-            Judged::Data => items.push(relative.join(file)),
+            Judged::Data => {
+                items.push(relative.join(file));
+                dressed.insert(stem.to_string());
+            }
+            Judged::Passed if matches!(ext, "qml" | "sld") => styles.push(stem.to_string()),
             Judged::Passed => {}
             Judged::Unrecognised => *left.entry(LeftOut::Unrecognised).or_default() += 1,
             Judged::Text => *left.entry(LeftOut::Text).or_default() += 1,
         }
+    }
+    // A style beside a dataset isn't applied to it: counted. One beside nothing is passed over.
+    let left_styles = styles.iter().filter(|stem| dressed.contains(*stem)).count();
+    if left_styles > 0 {
+        *left.entry(LeftOut::Style).or_default() += left_styles;
     }
     Ok(())
 }

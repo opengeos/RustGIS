@@ -641,7 +641,9 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
             layers.push(name);
         }
     }
-    // One notice for the datasets whose layers couldn't be listed, with how many and the first few.
+    let mut out = json!({"count": layers.len(), "layers": layers, "folder": unpacked.folder.display().to_string()});
+    // One notice for the datasets whose layers couldn't be listed, with how many and the first few;
+    // in the answer too, for a picker, which lists in a session whose notices nobody reads.
     if let Some(first) = unlisted.first() {
         let text = if unlisted.len() == 1 {
             format!("{shown}: the layers of 1 dataset couldn't be listed, so it is listed by its name: {first}")
@@ -650,9 +652,9 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
             let more = if unlisted.len() > MAX_NAMED { "; …" } else { "" };
             format!("{shown}: the layers of {} datasets couldn't be listed, so each is listed by its name: {named}{more}", unlisted.len())
         };
+        out["unlistedSaid"] = json!(text);
         s.notify(text, false);
     }
-    let mut out = json!({"count": layers.len(), "layers": layers, "folder": unpacked.folder.display().to_string()});
     if !rasters.is_empty() {
         out["rasters"] = json!(rasters);
     }
