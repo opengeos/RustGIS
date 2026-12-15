@@ -1042,6 +1042,182 @@ fn command_search_workflow_collects_inputs_before_georeferencing() {
     assert_eq!(h.state().ui.right, Some(rustgis_ui_egui::RightPane::Workflows));
 }
 
+/// The Georeference table's rows for control points typed one per line: column row x y.
+fn rows(text: &str) -> Vec<(bool, [String; 4])> {
+    text.lines()
+        .map(|l| {
+            let mut c = l.split_whitespace().map(String::from);
+            (true, std::array::from_fn(|_| c.next().unwrap_or_default()))
+        })
+        .collect()
+}
+
+/// #4714: control points are entered in a table: a row is added, its cells typed, and it is taken away.
+#[test]
+fn georeference_points_are_typed_in_a_table() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness();
+    let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+    h.state_mut().run("layer.addDataBytes", json!({"fileName":"grid.asc", "data":grid})).unwrap();
+    search_layer_command(&mut h, "raster.georeference");
+    h.step();
+    assert!(h.state().workflow.georef.is_empty());
+    assert!(h.query_by_label("No control points yet.").is_some());
+    for _ in 0..2 {
+        h.get_by_label("Add Point").click();
+        h.step();
+        h.step();
+    }
+    assert_eq!(h.state().workflow.georef.len(), 2);
+    assert!(h.state().workflow.georef.iter().all(|r| r.0), "a new point is in use");
+    assert_eq!(h.query_all_by_label("Use this point").count(), 2, "each point's box is named for a screen reader");
+    // The table's cells are the last text boxes drawn: the other boxes (search, filters) come first.
+    let others = h.query_all_by_role(Role::TextInput).count() - 8;
+    for (i, text) in ["0", "0", "10", "50", "2", "2", "10.02", "49.98"].into_iter().enumerate() {
+        let cell = h.query_all_by_role(Role::TextInput).nth(others + i).unwrap();
+        cell.click();
+        cell.type_text(text);
+        h.step();
+    }
+    assert_eq!(h.state().workflow.georef[1].1, ["2", "2", "10.02", "49.98"].map(String::from));
+    // Typed points are what Apply sends: shift and scale, which takes two.
+    h.get_by_label("Apply Control Points").click();
+    h.step();
+    h.step();
+    assert!(h.state().workflow.error.is_none(), "{:?}", h.state().workflow.error);
+    // The first point is taken away: the one left is used.
+    h.query_all_by_label("×").next().unwrap().click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().workflow.georef.len(), 1);
+    assert_eq!(h.state().workflow.georef[0].1[0], "2");
+}
+
+/// #4714: Compare All says why a transformation's "Left out" cell is empty, as a single fit does.
+#[test]
+fn compare_all_says_why_a_left_out_cell_is_empty() {
+    let mut h = harness();
+    search_layer_command(&mut h, "raster.georeference");
+    let note = "the leave-one-out error is left out above 250 points";
+    let rmse = json!({"pixels": 0.1, "map": 0.001});
+    h.state_mut().workflow.result = Some(json!({
+        "recommended": "affine",
+        "transforms": [
+            {"transform": "affine", "rmse": rmse, "leaveOneOut": null, "leaveOneOutNote": note},
+            {"transform": "spline", "rmse": rmse, "leaveOneOut": null, "leaveOneOutNote": note},
+        ],
+    }));
+    h.step();
+    h.step();
+    assert_eq!(h.query_all_by_label(note).count(), 1, "the reason is said once under the table");
+}
+
+/// #4714: the Georeference pane sends the chosen transformation, and checks the fit.
+#[test]
+fn georeference_pane_sends_the_chosen_transform_and_checks_the_fit() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness();
+    let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+    let grid_id =
+        h.state_mut().run("layer.addDataBytes", json!({"fileName":"grid.asc", "data":grid})).unwrap()["layer"].as_u64().unwrap() as u32;
+    search_layer_command(&mut h, "raster.georeference");
+    // Ten points on a grid of columns and rows, an exact affine map to degrees.
+    let ten: String = (0..10)
+        .map(|i| {
+            format!(
+                "{} {} {} {}\n",
+                i % 4,
+                i / 4,
+                10.0 + 0.01 * (i % 4 + i / 4) as f64,
+                50.0 - 0.01 * (i % 4) as f64 + 0.01 * (i / 4) as f64
+            )
+        })
+        .collect();
+    h.state_mut().workflow.georef = rows(&ten);
+    // The pane starts as it always did: shift and scale, no transform.
+    h.step();
+    assert_eq!(h.state().workflow.transform, "Shift and scale only");
+    let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, format: &str, button: &str| {
+        h.state_mut().workflow.transform = format.into();
+        h.step();
+        h.get_by_label(button).click();
+        h.step();
+        h.step();
+    };
+    click(&mut h, "Affine", "Check Fit");
+    let fit = h.state().workflow.result.clone().unwrap();
+    assert_eq!(fit["transform"], "affine");
+    assert_eq!(fit["residuals"].as_array().map(Vec::len), Some(10));
+    // The table is drawn: its header line, and each point's row.
+    assert!(h.query_by_label_contains("RMSE").is_some());
+    assert!(h.query_by_label("10").is_some());
+    click(&mut h, "Affine", "Compare All");
+    assert!(h.state().workflow.result.as_ref().unwrap()["transforms"].is_array());
+    assert!(h.query_by_label_contains("★").is_some(), "the recommended transformation is marked");
+    // Shift and scale fits nothing, so there is no fit to check.
+    h.state_mut().workflow.transform = "Shift and scale only".into();
+    h.step();
+    assert!(h.get_by_label("Check Fit").accesskit_node().is_disabled());
+    // A cell that isn't a number is reported, with its point and field, not skipped, by every button.
+    h.state_mut().workflow.georef = rows("0 0 10 50\n");
+    h.state_mut().workflow.georef[0].1[3] = "".into();
+    click(&mut h, "Affine", "Check Fit");
+    let error = h.state().workflow.error.clone().unwrap_or_default();
+    assert!(error.contains("Point 1") && error.contains("Lat"), "{error}");
+    // A point left out isn't used: with two in use, Automatic is a similarity, not an affine.
+    h.state_mut().workflow.georef = rows(&ten);
+    for r in h.state_mut().workflow.georef.iter_mut().skip(2) {
+        r.0 = false;
+    }
+    click(&mut h, "Automatic", "Check Fit");
+    assert_eq!(h.state().workflow.result.as_ref().unwrap()["transform"], "similarity");
+    h.state_mut().workflow.georef = rows(&ten);
+    let (id, before) = (grid_id, h.state().session.map().layer(grid_id).unwrap().extent());
+    let layers = h.state().session.map().layers.len();
+    click(&mut h, "Affine", "Apply Control Points");
+    assert!(h.state().workflow.error.is_none(), "{:?}", h.state().workflow.error);
+    let result = h.state().workflow.result.clone().unwrap();
+    assert_eq!(result["transform"], "affine");
+    // The warp is a new layer and the source stays, so applying again starts from the source.
+    let warped = result["layer"].as_u64().unwrap() as u32;
+    assert_ne!(warped, id);
+    assert_eq!(h.state().session.map().layers.len(), layers + 1);
+    assert_eq!(h.state().session.map().layer(id).unwrap().extent(), before);
+    let placed = h.state().session.map().layer(warped).unwrap().extent();
+    assert_ne!(placed, before);
+    click(&mut h, "Affine", "Apply Control Points");
+    let again = h.state().workflow.result.as_ref().unwrap()["layer"].as_u64().unwrap() as u32;
+    assert_eq!(h.state().session.map().layer(again).unwrap().extent(), placed, "a second Apply moved the raster");
+    // One Undo step takes the last warp away.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.map().layers.len(), layers + 1);
+    // Automatic is affine from three points, and shift and scale sends no transform.
+    click(&mut h, "Automatic", "Apply Control Points");
+    assert_eq!(h.state().workflow.result.as_ref().unwrap()["transform"], "affine");
+    // (Shift and scale takes points that keep north up: the ten are turned.)
+    h.state_mut().workflow.georef = rows("0 0 10 50\n2 2 10.02 49.98\n");
+    click(&mut h, "Shift and scale only", "Apply Control Points");
+    assert!(h.state().workflow.error.is_none(), "{:?}", h.state().workflow.error);
+    assert!(h.state().workflow.result.as_ref().unwrap().get("transform").is_none());
+    h.state_mut().workflow.georef = rows(&ten);
+    // Automatic is what `raster.gcpFit` picks with no transform, at 10 and at 2 points.
+    for text in [ten.clone(), "0 0 10 50\n3 0 10.03 50\n".to_string()] {
+        let points: Vec<Vec<f64>> = text.lines().map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect()).collect();
+        let engine = h.state_mut().run("raster.gcpFit", json!({"points": points})).unwrap()["transform"].clone();
+        h.state_mut().workflow.georef = rows(&text);
+        click(&mut h, "Automatic", "Check Fit");
+        assert_eq!(h.state().workflow.result.as_ref().unwrap()["transform"], engine, "{points:?}");
+    }
+    assert_eq!(h.state().workflow.result.as_ref().unwrap()["transform"], "similarity");
+    // A value another section left in `format` (a Change method) isn't one of Convert's formats.
+    h.state_mut().workflow.format = "difference".into();
+    h.state_mut().run("ui.pane.workflows", json!({"section": "interop"})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.state().workflow.format, "kml");
+}
+
 /// Clipping follows a selection until the user explicitly opts out, even after changing it.
 #[test]
 fn polygon_clip_defaults_to_selection_and_honors_opt_out() {

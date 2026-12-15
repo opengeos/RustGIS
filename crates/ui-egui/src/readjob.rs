@@ -304,6 +304,7 @@ fn run_presented(
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
                 | "style.importQgis"
+                | "raster.georeference"
         )
         || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))

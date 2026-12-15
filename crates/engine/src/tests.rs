@@ -12343,6 +12343,96 @@ fn a_warp_through_a_known_affine_puts_pixels_where_the_matrix_says() {
     );
 }
 
+/// #4714: without a transform a control point left out (`on: false`) isn't used, as with one.
+#[test]
+fn shift_and_scale_leaves_out_the_points_switched_off() {
+    let mut s = world();
+    scan_layer(&mut s, "scan");
+    let good = json!([[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]);
+    let id = s.map().layer_by_name("scan").unwrap().id;
+    s.run("raster.georeference", &json!({"layer": "scan", "points": good})).unwrap();
+    let wanted = s.map().layer(id).unwrap().extent();
+    // The same layer, placed again from a third point that is wrong and left out.
+    scan_layer(&mut s, "again");
+    let id = s.map().layer_by_name("again").unwrap().id;
+    let with_off = json!([[0, 0, 10.0, 50.0], [50, 40, 99.0, -5.0, false], [100, 80, 10.1, 49.92]]);
+    s.run("raster.georeference", &json!({"layer": "again", "points": with_off})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
+    // What isn't a switch is refused, as with a transform, and so are more points than a fit takes: none is cut off unsaid.
+    for points in [json!([[0, 0, 10.0, 50.0, "no"], [100, 80, 10.1, 49.92]]), Value::Array(vec![json!([0, 0, 10.0, 50.0]); 1001])] {
+        let error = s.run("raster.georeference", &json!({"layer": "again", "points": points})).unwrap_err();
+        let with_transform = s.run("raster.georeference", &json!({"layer": "again", "points": points, "transform": "affine"})).unwrap_err();
+        assert_eq!(error, with_transform);
+    }
+}
+
+/// #4714: a warp made ahead on a thread (the desktop app, with Cancel) lands the layer the command
+/// makes here, bit for bit and with what it says besides; a Cancel stops it before a layer is added;
+/// a request that writes a file is made where the command runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_warp_made_ahead_lands_what_the_command_makes_here() {
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    scan_layer(&mut s, "scan");
+    let map = |c: f64, r: f64| (500_000.0 + 10.0 * c + 2.0 * r, 4_000_000.0 - 10.0 * r + c);
+    let asked = |name: &str| json!({"layer": "scan", "transform": "affine", "pointsCrs": 32613, "crs": 32613, "points": points_of(map), "name": name});
+    let here = s.run("raster.georeference", &asked("here")).unwrap();
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("ahead")).unwrap().run(&Control::new()).unwrap();
+    let there = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    let bits = |v: &Value| -> Vec<u32> { out_raster(&s, v).bands.iter().flat_map(|b| b.data.iter().map(|x| x.to_bits())).collect() };
+    assert_eq!(bits(&here), bits(&there));
+    let besides = |v: &Value| {
+        v.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| !["layer", "name"].contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(besides(&here), besides(&there));
+    assert!(s.map().layer_by_name("ahead").is_some_and(|l| l.id == there["layer"].as_u64().unwrap() as u32));
+    // The source is kept, whichever way the warp was made.
+    assert!(s.map().layer_by_name("scan").is_some());
+
+    // Cancelled: it stops, and no layer is added.
+    let run = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("cancelled")).unwrap();
+    let control = Control::new();
+    control.cancel();
+    assert!(run.run(&control).is_err());
+    assert!(s.map().layer_by_name("cancelled").is_none());
+
+    // A request that is wrong is refused as it starts, as the command refuses it.
+    let mut wrong = asked("wrong");
+    wrong["resampling"] = json!("sharp");
+    let started = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &wrong).err();
+    assert!(started.is_some());
+    assert_eq!(started, s.run("raster.georeference", &wrong).err());
+    // A fit that fails is the warp's error: it lands as the command's own.
+    let mut few = asked("few");
+    few["points"] = json!([[0, 0, 1, 1]]);
+    let here = s.run("raster.georeference", &few).unwrap_err();
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &few).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap_err(), here);
+    assert!(s.map().layer_by_name("few").is_none());
+
+    // With a file to write, or without a transform, there is nothing to make ahead: the command does
+    // it where it runs, as it always did.
+    let dir = std::env::temp_dir().join(format!("rustgis-warp-ahead-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("warped.tif");
+    let mut written = asked("written");
+    written["path"] = json!(file.display().to_string());
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &written).unwrap().run(&Control::new()).unwrap();
+    let there = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    let wrote = file.exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrote && there["path"] == written["path"], "{there}");
+    let shifted = json!({"layer": "scan", "points": [[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]});
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &shifted).unwrap().run(&Control::new()).unwrap();
+    assert!(crate::cmd::reads::read_land(&mut s, read).is_ok());
+}
+
 /// A 30° rotation, nearest sampling, replacing the layer's raster: the cells of the bright pixel
 /// are centred within half a cell of its place, and the grid's corners outside the turned image
 /// are no data.
