@@ -2032,7 +2032,8 @@ fn read_target(t: Option<&Input>) -> Result<Option<Read>, String> {
     let Some(t) = t else { return Ok(None) };
     let t = t.read()?;
     if t.width as usize * t.height as usize > rasterops::max_pixels() {
-        return Err(format!("the target grid is larger than this computer's {} cells", rasterops::max_pixels()));
+        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded
+            .message(format!("the target grid is larger than this computer's {} cells", rasterops::max_pixels())));
     }
     Ok(Some(t))
 }
@@ -2543,7 +2544,7 @@ fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String> {
         let mut remaps = Remaps::default();
         for (i, (st, target)) in steps.iter().zip(&targets).enumerate() {
             let f = func(st);
-            let target = read_target(target.as_ref()).map_err(|e| format!("step {} ({f}): {e}", i + 1))?;
+            let target = read_target(target.as_ref()).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))?;
             let input = cur.as_ref().unwrap_or(&src);
             let pixels = apply_function(input, st, target.as_deref(), &[], &mut remaps, None, None)
                 .map_err(|e| format!("step {} ({f}): {e}", i + 1))?;

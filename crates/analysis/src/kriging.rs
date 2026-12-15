@@ -354,7 +354,8 @@ fn kriging_on(
     }
     let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
     if w.saturating_mul(h) > max_pixels() / 4 {
-        return Err(format!("{w} × {h} cells is too many, more than this computer's {}; use a larger cell size", max_pixels() / 4));
+        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded
+            .message(format!("{w} × {h} cells is too many, more than this computer's {}; use a larger cell size", max_pixels() / 4)));
     }
     let geographic = crs.is_geographic();
     let k = if neighbours == 0 { 12.min(points.len()) } else { neighbours.clamp(2, points.len().min(32)) };
@@ -374,12 +375,12 @@ fn kriging_on(
         .saturating_add(std::mem::size_of::<KrigingBuffers>() + KrigingBuffers::HEAP_BYTES);
     let budget = crate::parallel::scratch_budget();
     if index_bytes.saturating_add(per_thread_scratch) > budget {
-        return Err(format!(
+        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
             "not enough memory to index {} points (needs about {} MiB, more than this computer's {} MiB scratch budget); filter or clip the points first",
             points.len(),
             index_bytes.saturating_add(per_thread_scratch).div_ceil(1 << 20),
             budget / (1 << 20),
-        ));
+        )));
     }
     let remaining_budget = budget.saturating_sub(index_bytes);
     let threads = threads.unwrap_or_else(|| {

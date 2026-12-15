@@ -55,6 +55,12 @@ A file exceeded the size the operating system or filesystem permits.
 
 **What to do:** Write the output in smaller pieces, or choose a filesystem that supports larger files.
 
+### `error.memory-budget-exceeded` { #error.memory-budget-exceeded }
+
+The operation was refused because its estimated memory exceeds its planned budget.
+
+**What to do:** Filter or clip the input first, or work on the data in smaller pieces.
+
 ### `error.out-of-memory` { #error.out-of-memory }
 
 The operating system reported that an allocation could not be satisfied.

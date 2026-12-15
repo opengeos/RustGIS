@@ -3008,3 +3008,34 @@ fn a_covering_layers_conversion_is_said() {
         "the covering layer named once: {fell_back:?}"
     );
 }
+
+/// Tiny inputs ask for a grid far beyond the plan, before any output is allocated.
+#[test]
+fn interpolation_memory_budget_codes_reach_session_diagnostics() {
+    use rustgis_data::error::ErrorCode;
+    let mut s = session(UTM);
+    add_in(
+        &mut s,
+        "Samples",
+        GeometryType::Point,
+        vec![Geometry::Point(Coord::new(500_000.0, 5_000_000.0)), Geometry::Point(Coord::new(501_000.0, 5_001_000.0))],
+        UTM,
+    );
+    for tool in ["idwInterpolation", "kriging", "kernelDensity"] {
+        s.diagnostics.clear();
+        let error = s
+            .run(
+                "gp.run",
+                &json!({"tool": tool, "params": {
+                    "input": "Samples", "field": "v", "pixelSize": 0.001,
+                    "radius": 100, "output": "TooBig"
+                }}),
+            )
+            .unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::MemoryBudgetExceeded), "{tool}: {error}");
+        let records = s.diagnostics.records();
+        let record = records.last().unwrap();
+        assert_eq!(ErrorCode::from_message(&record.message), Some(ErrorCode::MemoryBudgetExceeded), "{tool}: {}", record.message);
+        assert!(s.map().layer_by_name("TooBig").is_none());
+    }
+}

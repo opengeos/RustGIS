@@ -84,6 +84,11 @@ error_codes! {
         "A file exceeded the size the operating system or filesystem permits.",
         "Write the output in smaller pieces, or choose a filesystem that supports larger files.",
     ),
+    MemoryBudgetExceeded => (
+        "error.memory-budget-exceeded",
+        "The operation was refused because its estimated memory exceeds its planned budget.",
+        "Filter or clip the input first, or work on the data in smaller pieces.",
+    ),
     OutOfMemory => (
         "error.out-of-memory",
         "The operating system reported that an allocation could not be satisfied.",
