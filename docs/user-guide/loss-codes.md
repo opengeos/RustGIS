@@ -396,7 +396,7 @@ Draw effects of an imported style were left out: the drop shadows and outer glow
 
 ### `dropped.arrow-line` { #dropped.arrow-line }
 
-Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined colours and outline widths of an arrow's fill symbol.
+Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol or under the top layer of a print layout's line (which draws only that), and the data-defined colours and outline widths of an arrow's fill symbol.
 
 **Where you see it:** importing a QGIS project or style with arrow lines (`.qgs`, `.qgz`, `.qml`).
 
@@ -691,7 +691,7 @@ Draw effects of an imported style were drawn otherwise than QGIS draws them: a s
 
 ### `approximated.arrow-line` { #approximated.arrow-line }
 
-Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour, and an arrow line in a line pattern fill or an annotation as a plain line as wide as its body, without heads or outline.
+Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour with one outline, and an arrow line in a line pattern fill, an annotation or a print layout's line as a plain line as wide as its body, without heads or outline.
 
 **Where you see it:** importing a QGIS project or style with arrow lines (`.qgs`, `.qgz`, `.qml`).
 

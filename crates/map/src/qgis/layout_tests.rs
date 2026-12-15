@@ -708,6 +708,40 @@ fn arrowheads_go_on_the_edges_drawn() {
     assert_eq!(heads, vec![LineHead::Both]);
 }
 
+/// A line drawn with an arrow line is drawn as its body, its heads and outline left out, said with
+/// the arrow's loss code; one under the line's top layer is left out, said; a simple line isn't.
+#[test]
+fn a_layout_lines_arrow_is_said() {
+    for (class, said) in [("ArrowLine", true), ("SimpleLine", false)] {
+        let qgs = format!(
+            r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65645" position="1,1,mm" size="10,1,mm"><nodes><node x="0" y="0"/><node x="10" y="0"/></nodes>
+            <symbol type="line" name="" alpha="1"><layer class="{class}" enabled="1"><Option type="Map"><Option name="arrow_width" value="2"/></Option>
+            <symbol type="fill" name="@0@0" alpha="1"><layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" value="255,0,0,255"/><Option name="outline_style" value="no"/></Option></layer></symbol>
+            </layer></symbol></LayoutItem></Layout></Layouts></qgis>"#
+        );
+        let mut report = Report::default();
+        read(&qgs, &mut report);
+        let noted = report.notes.iter().any(|n| {
+            n.text.contains("arrow lines, drawn as lines as wide as their bodies, without heads or outline (1)")
+                && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedArrowLine)
+        });
+        assert_eq!(noted, said, "{class}: {:?}", report.notes);
+        // Under a simple line on top, it isn't drawn at all: said so, not as drawn.
+        let under = qgs.replace(
+            "</layer></symbol></LayoutItem>",
+            r#"</layer><layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_color" value="0,0,255,255"/><Option name="line_width" value="0.5"/></Option></layer></symbol></LayoutItem>"#,
+        );
+        let mut report = Report::default();
+        read(&under, &mut report);
+        let left_out = report.notes.iter().any(|n| {
+            n.text.contains("arrow lines under a line's top layer, left out (1)")
+                && n.loss == Some(rustgis_data::loss::LossCode::DroppedArrowLine)
+        });
+        assert_eq!(left_out, said, "{class}: {:?}", report.notes);
+        assert!(!report.notes.iter().any(|n| n.text.contains("drawn as lines as wide as their bodies")), "{:?}", report.notes);
+    }
+}
+
 /// An item narrower than an element can be is widened to it, and said; one of a usual size isn't.
 #[test]
 fn tiny_items_are_said() {

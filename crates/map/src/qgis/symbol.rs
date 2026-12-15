@@ -1017,13 +1017,15 @@ fn arrow_line(l: Node, p: &Props, reference: Option<f64>, levels: bool, layer: &
             "data-defined colours and outline widths of an arrow line's fill",
         );
     }
-    // Several fills, or a pattern: the colour a legend shows for them.
-    if !fill.fills.is_empty() {
+    // Several layers, or a pattern: the colour a legend shows for them, and one of their outlines
+    // (said, not matched to QGIS's drawing of each).
+    let layers = sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).count();
+    if !fill.fills.is_empty() || layers > 1 {
         report.lost(
             layer,
             NoteKind::Approximated,
             LossCode::ApproximatedArrowLine,
-            "arrow lines filled with a pattern or several fills, filled in one colour",
+            "arrow lines filled with a pattern or several layers, filled in one colour with one outline",
         );
     }
     let s = fill.symbol;

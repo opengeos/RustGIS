@@ -338,8 +338,9 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
             let mut g = Graphic::new(shape, geometry);
             if let Some(c) = symbol_of(want, report) {
                 let s = c.symbol;
-                // (A lone arrow line is said as an arrow, below; one among other layers as both.)
-                let arrow = matches!(c.strokes.as_slice(), [s] if s.arrow.is_some());
+                // (A lone arrow line is said as an arrow, below; one with an offset, which the
+                // graphic's line hasn't, or among other layers, as both.)
+                let arrow = matches!(c.strokes.as_slice(), [s] if s.arrow.is_some() && s.offset == 0.0);
                 read.plain_symbols += usize::from((c.stacked() && !arrow) || c.fills.len() > 1);
                 read.arrows += usize::from(c.strokes.iter().any(|s| s.arrow.is_some()));
                 read.round_markers += usize::from(kind == "marker" && s.marker != crate::Marker::Circle);

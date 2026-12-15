@@ -147,6 +147,10 @@ pub(super) struct Tally {
     oversized: usize,
     polygon_fills: usize,
     joined_lines: usize,
+    /// Lines drawn with an arrow line on top, drawn as their bodies.
+    arrow_lines: usize,
+    /// Lines with an arrow line under their top layer, which only that is drawn of.
+    arrows_under: usize,
     unplaced: usize,
     over: usize,
     pixels: usize,
@@ -1388,6 +1392,10 @@ fn line_item(
             Some(s) => {
                 let c = symbol::read_alone(s, "", &mut tally.notes);
                 let dash = c.strokes.first().and_then(|st| st.dash);
+                // (A line is drawn as its symbol's top layer: an arrow under it isn't drawn.)
+                let top = c.strokes.last().is_some_and(|st| st.arrow.is_some());
+                tally.arrow_lines += usize::from(top);
+                tally.arrows_under += usize::from(c.strokes.iter().rev().skip(1).any(|st| st.arrow.is_some()));
                 (fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
             }
             None => (fade(Rgba::rgb(0, 0, 0)), 0.3 * crate::layout::PT_PER_MM, None),
@@ -1578,6 +1586,25 @@ impl Tally {
             if n > 0 {
                 report.lost("", NoteKind::Skipped, code, format!("its print layouts' {what} ({n})"));
             }
+        }
+        if self.arrow_lines > 0 {
+            report.lost(
+                "",
+                NoteKind::Approximated,
+                LossCode::ApproximatedArrowLine,
+                format!(
+                    "its print layouts' arrow lines, drawn as lines as wide as their bodies, without heads or outline ({})",
+                    self.arrow_lines
+                ),
+            );
+        }
+        if self.arrows_under > 0 {
+            report.lost(
+                "",
+                NoteKind::Skipped,
+                LossCode::DroppedArrowLine,
+                format!("its print layouts' arrow lines under a line's top layer, left out ({})", self.arrows_under),
+            );
         }
         for (n, what) in skipped {
             if n > 0 {

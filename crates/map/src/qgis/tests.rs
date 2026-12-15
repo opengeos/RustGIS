@@ -1705,6 +1705,12 @@ fn an_annotations_arrow_line_is_drawn_as_its_body() {
     let line = layer.annotations.iter().find(|a| a.graphic.outline == Some(Rgba::rgb(200, 100, 0))).unwrap();
     assert!(crate::graphics::cut(&line.graphic), "{line:?}");
     assert!(report.notes.iter().any(|n| n.kind == NoteKind::Approximated && n.text.contains("line larger")), "{:?}", report.notes);
+    // An arrow with an offset, which the graphic's line hasn't, is said as a plain symbol too.
+    let offset = text
+        .replace(r#"<Option name="arrow_width" value="2"/>"#, r#"<Option name="arrow_width" value="2"/><Option name="offset" value="1"/>"#);
+    let mut report = Report::default();
+    read_project(&offset, "/p/qgs", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.starts_with("2 annotations' symbols of dashes, offsets")), "{:?}", report.notes);
 }
 
 /// A point text without an alignment (a file from before QGIS wrote one) is left aligned, as
@@ -2125,6 +2131,7 @@ fn arrow_lines_carry_over_as_arrows() {
     );
     let (strokes, report) = read(&arrow_qml("1", "", &two));
     assert_eq!(strokes[0].width, Some(1.0));
+    assert!(said(&report, NoteKind::Approximated, "filled with a pattern or several layers"), "{:?}", report.notes);
     assert!(
         said(&report, NoteKind::Approximated, "hairline") && !said(&report, NoteKind::Approximated, "outlines wider"),
         "{:?}",
