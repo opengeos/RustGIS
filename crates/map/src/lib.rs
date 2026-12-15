@@ -520,6 +520,9 @@ impl Layer {
     pub fn clear_read_counts(&mut self) {
         self.levels_unread = LevelsUnread::default();
         self.stroke_reads = StrokeReads::default();
+        if let Some(block) = self.dataset.crs_block.as_mut() {
+            block.clear_unread();
+        }
     }
 
     /// Whether saving this layer serializes a [`rustgis_data::raster::Crs`] requiring `crs-wkt`.
@@ -5224,6 +5227,7 @@ impl Layer {
             zm_dropped: _,
             windowed: _,
             held_in: _,
+            crs_block: _,
             shown_in: _,
         } = dataset;
         if let Some(v) = provenance {

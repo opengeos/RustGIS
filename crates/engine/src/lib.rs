@@ -5691,6 +5691,26 @@ fn take_cjk_scan_summary_for_session() -> Option<rustgis_render::fonts::CjkRootS
     rustgis_render::fonts::take_cjk_scan_summary()
 }
 
+/// What a read says of the vertical coordinate systems in `read` (each dataset with its layer's or
+/// table's name) that this version can't use (`CrsBlock::unread`): taken as unknown and saved again
+/// unchanged, so nothing is lost: one plain notice with the count and the first names.
+pub(crate) fn vertical_unread_notice<'a>(
+    read: impl IntoIterator<Item = (&'a str, &'a rustgis_data::Dataset)>,
+) -> Option<notice_text::NoticeText> {
+    use notice_text::NoticeText;
+    let names: Vec<NoticeText> = read
+        .into_iter()
+        .filter(|(_, ds)| ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::unread))
+        .map(|(name, _)| format!("'{}'", project::short_name(name)).into())
+        .collect();
+    (!names.is_empty()).then(|| {
+        NoticeText::format(
+            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, taken as unknown and kept unchanged: {names}",
+            [("n", names.len().to_string().into()), ("names", NoticeText::list_capped(names))],
+        )
+    })
+}
+
 /// Coded repairs of the layers and styles retained by a read. Dropped strokes and changed
 /// settings have separate counts; unrelated layers and styles contribute nothing.
 pub(crate) fn style_read_notices<'a>(

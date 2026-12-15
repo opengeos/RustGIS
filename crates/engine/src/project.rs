@@ -153,6 +153,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-section",
     "layout-profile",
     NATIVE_COORDINATES,
+    CRS_BLOCK,
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
@@ -247,6 +248,9 @@ pub(crate) const FIELD_CONFLICTS: &str = "field-conflicts";
 /// A layer or table saved in a coordinate system of its own, not longitude/latitude
 /// (`Dataset::held_in`, #2032 C2d): an older reader would read its coordinates as degrees.
 pub(crate) const NATIVE_COORDINATES: &str = "native-coordinates";
+/// A layer or table with a coordinate system block (`Dataset::crs_block`, #1853 piece 7): the
+/// vertical system of its heights, which an older reader would save again without.
+pub(crate) const CRS_BLOCK: &str = "crs-block";
 /// A project with a coordinate system of its own, or taking one from its first layer
 /// (`Project::coordinate_system`, `Project::crs_from_first_layer`, #2032 C3a): an older reader
 /// would save it again without them.
@@ -781,12 +785,28 @@ struct TableFile {
     /// The system its features are in, when not longitude/latitude (`Dataset::held_in`).
     #[serde(default)]
     held_in: Option<rustgis_data::raster::Crs>,
+    /// The vertical system of its heights (`Dataset::crs_block`).
+    #[serde(default)]
+    crs_block: Option<rustgis_data::crs_block::CrsBlock>,
 }
 
 impl From<TableFile> for Table {
     /// Loads stored data under a fresh runtime identity, never one supplied by the file.
     fn from(t: TableFile) -> Self {
-        let TableFile { id, name, geometry_type, fields, features, source, dbf_encoding, crs, crs_incomplete, zm_dropped, held_in } = t;
+        let TableFile {
+            id,
+            name,
+            geometry_type,
+            fields,
+            features,
+            source,
+            dbf_encoding,
+            crs,
+            crs_incomplete,
+            zm_dropped,
+            held_in,
+            crs_block,
+        } = t;
         Table {
             id,
             instance_id: next_table_instance(),
@@ -804,6 +824,7 @@ impl From<TableFile> for Table {
                 windowed: false,
                 // As `Dataset`'s own saving writes them.
                 held_in: held_in.unwrap_or(rustgis_data::raster::Crs::LonLat),
+                crs_block,
                 shown_in: None,
             },
         }
@@ -1751,8 +1772,11 @@ impl Project {
                     .into_iter()
                     .map(ReadNotice::from),
             );
-            for (code, text) in crate::style_read_notices(layers, &self.styles) {
+            for (code, text) in crate::style_read_notices(layers.clone(), &self.styles) {
                 notices.push(ReadNotice::loss(code, text));
+            }
+            if let Some(notice) = crate::vertical_unread_notice(layers.map(|l| (l.name.as_str(), &l.dataset))) {
+                notices.push(notice.into());
             }
             // Said once.
             let layers =
@@ -2426,6 +2450,15 @@ impl Project {
             p.read_notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, text)));
         }
         p.read_notices.extend(repair_notices);
+        // Tables' vertical systems this version can't use, as the whole project opens (the
+        // layers' are said with their maps, `take_read_notices`).
+        if map_limit.is_none() && !styles_only {
+            let tables = p.tables.iter().map(|t| (t.dataset.name.as_str(), &t.dataset));
+            if let Some(notice) = crate::vertical_unread_notice(tables) {
+                p.read_notices.push((ReadPart::Items, notice.into()));
+            }
+        }
+        p.tables.iter_mut().filter_map(|t| t.dataset.crs_block.as_mut()).for_each(rustgis_data::crs_block::CrsBlock::clear_unread);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system
         // in degrees or geocentric (its cell size would be read in the wrong units) or one this
         // version can't project to, and a cell size that isn't above 0.
@@ -3533,6 +3566,7 @@ impl Durable for Table {
             zm_dropped: _,
             windowed: _,
             held_in: _,
+            crs_block: _,
             shown_in: _,
         } = dataset;
         if let Some(v) = provenance {

@@ -6715,6 +6715,9 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     for (code, text) in crate::style_read_notices([&layer], []) {
         s.notify_loss(code, text);
     }
+    if let Some(notice) = crate::vertical_unread_notice([(layer.name.as_str(), &layer.dataset)]) {
+        s.notify_text(notice, false);
+    }
     layer.clear_read_counts();
     let id = s.map_mut().add_layer(layer);
     settle_added(s, &[id])?;
