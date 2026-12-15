@@ -7088,14 +7088,15 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Ext
     let placed =
         |e: String| format!("the extent of '{name}' can't be placed in {}: {e}; give the extent as xmin,ymin,xmax,ymax", crs.label());
     // A system in another unit, such as grads, is held to the same angles in that unit (100 grads
-    // are the pole), allowing for the rounding of the unit as a WKT writes it, a degree's included.
+    // are the pole). To a billionth of a degree: the unit as a WKT writes it is rounded, a degree's
+    // included, and so is a row of cells centred on a pole, which may come out 1e-14° past it.
     let in_degrees = |e: &Extent, held: Crs, whose: &str| {
         if !held.is_geographic() {
             return Ok(());
         }
         let unit = held.degrees_per_unit();
         let degrees = (unit - 1.0).abs() < 1e-9;
-        let deg = |v: f64| if degrees { v } else { (v * unit * 1e9).round() / 1e9 };
+        let deg = |v: f64| (v * unit * 1e9).round() / 1e9;
         if beyond_degrees(&Extent::new(deg(e.min_x), deg(e.min_y), deg(e.max_x), deg(e.max_y))) {
             let units = if degrees {
                 format!("degrees ({DEGREES_HOLD})")
@@ -16050,6 +16051,17 @@ mod tests {
             let with_world = RasterMap { datasets: datasets.clone(), rasters: HashMap::from([("world".to_string(), &world)]) };
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "world", "pixelSize": 25, "crs": "EPSG:4326"});
             run(&with_world, tool, &p);
+            // So is one whose last row is centred on the pole, up to rounding (1.4e-14° past it), and
+            // one of a cell so wide that a billionth of it past the pole is no rounding.
+            for (extent, cell) in [("0,-90,2,-15.9", 0.2), ("-1,-90,1,89.9999997", 360.0)] {
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": extent, "pixelSize": cell, "crs": "EPSG:4326"});
+                let (made, _, cut) = run(&m, tool, &p);
+                let (_, bottom) = centres(&made);
+                assert!((bottom + 90.0).abs() < 1e-10 && cut.is_empty(), "{tool} {extent}: the last row is centred at {bottom}, {cut:?}");
+                let again = RasterMap { datasets: datasets.clone(), rasters: HashMap::from([("made".to_string(), &made)]) };
+                let p = serde_json::json!({"input": "pts", "field": "v", "extent": "made", "pixelSize": 25, "crs": "EPSG:4326"});
+                run(&again, tool, &p);
+            }
             // A cell size that divides the latitudes asked for says nothing.
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-80,180,80", "pixelSize": 10, "crs": "EPSG:4326"});
             let (g, said, cut) = run(&m, tool, &p);

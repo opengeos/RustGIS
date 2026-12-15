@@ -1189,7 +1189,8 @@ fn viewshed_on(
 
 /// Refuses a cell size an interpolation's grid can't be made with: one that isn't above zero and,
 /// in degrees, one wider than the world, such as one given in metres. Its one cell was centred
-/// far past the world's longitudes, and rounding could put it past a pole too (#4592).
+/// far past the world's longitudes, and rounding could put it past a pole too (#4592). A geographic
+/// `crs` is EPSG:4326, as in [`grid_over`].
 pub(crate) fn usable_cell(cell: f64, crs: Crs) -> Result<(), String> {
     if !(cell.is_finite() && cell > 0.0) {
         return Err("the cell size must be positive".into());
@@ -1209,17 +1210,23 @@ pub(crate) fn usable_cell(cell: f64, crs: Crs) -> Result<(), String> {
 /// where the grid stops instead (#4592): rounding up reached past the south pole, and a raster
 /// named as the extent can reach half its cell past the north one. Under a cell so large that no
 /// row would be centred within the poles, one row is, on the pole: it covers the extent up to it.
+///
+/// A geographic `crs` is always EPSG:4326 here, so its units are degrees: the interpolations refuse
+/// any other geographic system for their grid ([`crate::projected_crs`]), one in grads included.
 pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> (usize, usize, f64, Option<String>) {
     let (w, h) = ((extent.width() / cell).ceil().max(1.0) as usize, (extent.height() / cell).ceil().max(1.0) as usize);
-    if !crs.is_geographic() {
+    // A count past what `usize` holds is left for the callers to refuse: the rows past a pole
+    // can't be told from the others in it.
+    if !crs.is_geographic() || h == usize::MAX {
         return (w, h, extent.max_y, None);
     }
     // The rows at the top centred past the north pole, and the end of those centred within the
     // south one. A row centred on a pole is kept: a global grid registered on its cells' centres
-    // has one there, which rounding (90.025 - 90) / 0.05 would put a hair past it.
-    const ON_THE_POLE: f64 = 1e-9;
-    let skip = ((extent.max_y - 90.0) / cell - 0.5 - ON_THE_POLE).ceil().max(0.0) as usize;
-    let last = ((extent.max_y + 90.0) / cell - 0.5 + ON_THE_POLE).floor();
+    // has one there, which rounding (90.025 - 90) / 0.05 would put a hair past it. The hair, in
+    // rows, is at most 1e-10°: less than a raster named as an extent may reach past the pole.
+    let on_the_pole = (1e-10 / cell).min(1e-9);
+    let skip = ((extent.max_y - 90.0) / cell - 0.5 - on_the_pole).ceil().max(0.0) as usize;
+    let last = ((extent.max_y + 90.0) / cell - 0.5 + on_the_pole).floor();
     // Clamped before the cast: a tiny cell puts `last` past what `usize` holds, and adding one
     // after a saturating cast would overflow; the grid's size is then refused by its callers.
     let end = if last < 0.0 { 0 } else { (last + 1.0).min(h as f64) as usize };
@@ -1234,7 +1241,7 @@ pub(crate) fn grid_over(extent: &Extent, cell: f64, crs: Crs) -> (usize, usize, 
     }
     // A row left out only because rounding up added it to an extent the grid already covers says
     // nothing.
-    if end < h && bottom > extent.min_y + ON_THE_POLE * cell {
+    if end < h && bottom > extent.min_y + on_the_pole * cell {
         cut.push(format!("stops at {}, short of the extent's {}", latitude(bottom), latitude(extent.min_y)));
     }
     let note = (!cut.is_empty())
@@ -4015,6 +4022,8 @@ mod tests {
         assert!((10..=11).contains(&h) && note.is_none(), "{h} {note:?}");
         let (w, h, _, note) = grid_over(&Extent::new(0.0, 0.0, 1.0, 1.0), 1e-300, Crs::LonLat);
         assert_eq!((w, h, note), (usize::MAX, usize::MAX, None));
+        // Nor is the grid cut at the pole down to one row when every count is past it.
+        assert_eq!(grid_over(&Extent::new(0.0, -90.5, 1e-20, 90.5), 1e-20, Crs::LonLat), (1, usize::MAX, 90.5, None));
         // An extent by a pole under a cell larger than it is high, whose one row would be centred
         // past the pole: it is centred on it, and covers the extent as far as the pole. What the
         // second one asks for past 90.5° is no place, and no tool passes such an extent.
