@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::symbology::{
     ClassMethod, Dash, LineStroke, MAX_MARKER_SIZE, MAX_PICTURE_BYTES, MAX_STROKE_WIDTH, Marker, OTHER_FILL, Picture, normalize_label,
@@ -188,23 +188,30 @@ fn unique(layer: &mut Layer, r: &Value, g: GeometryType, pictures: &mut Pictures
     let infos = r.get("uniqueValueInfos").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let (ramp, n) = (Ramp::default(), infos.len().min(MAX_CLASSES));
     let mut classes: Vec<(String, Symbol)> = Vec::new();
-    let mut seen = BTreeSet::new();
+    // Each value's first entry, for a value listed again.
+    let mut seen: BTreeMap<String, &Value> = BTreeMap::new();
     let (mut class_labels, mut class_strokes) = (BTreeMap::new(), BTreeMap::new());
     for info in infos {
         let Some(value) = info.get("value").and_then(|v| class_value(v, ty)) else {
             notes.add("classes with no value RustGIS can read, left out");
             continue;
         };
-        // A value listed again is drawn as its first class, as ArcGIS draws it.
-        if seen.contains(&value) {
-            notes.add("values listed twice, drawn as their first class");
+        // A value listed again is drawn as its first class, as ArcGIS draws it. Listed again the
+        // same way (its label and symbol), the map and its legend are as ArcGIS's: no loss. With
+        // another label or symbol, that one is left out of the legend (#4456).
+        if let Some(first) = seen.get(&value) {
+            if same_class(first, info, &["label", "symbol"]) {
+                notes.add_as_arcgis("values listed again the same way, drawn once, as ArcGIS draws them");
+            } else {
+                notes.add("values listed twice, drawn as their first class");
+            }
             continue;
         }
         if classes.len() >= MAX_CLASSES {
             notes.add("classes past the first 4096, drawn as all other values");
             break;
         }
-        seen.insert(value.clone());
+        seen.insert(value.clone(), info);
         let color = ramp.pick(classes.len(), n);
         let (symbol, dash) = class_symbol(info.get("symbol"), g, Some(color), color, pictures, notes);
         if let Some(label) = label(info, "label", notes).filter(|l| *l != value) {
@@ -235,7 +242,7 @@ fn unique(layer: &mut Layer, r: &Value, g: GeometryType, pictures: &mut Pictures
                 rustgis_data::Value::Text(t) => t.clone(),
                 v => v.to_string(),
             };
-            if (0..ds.features.len()).any(|row| !seen.contains(&printed(ds.value(row, fi)))) {
+            if (0..ds.features.len()).any(|row| !seen.contains_key(&printed(ds.value(row, fi)))) {
                 notes.add_as_arcgis("features of values it doesn't list, not drawn, as ArcGIS draws them");
             }
             (
@@ -294,10 +301,25 @@ fn class_breaks(layer: &mut Layer, r: &Value, g: GeometryType, pictures: &mut Pi
     };
     infos.sort_by(|a, b| a.0.total_cmp(&b.0));
     // A class whose upper bound one before has is never drawn: what it holds is in that one.
-    let listed = infos.len();
-    infos.dedup_by(|b, a| b.0 == a.0);
-    if infos.len() < listed {
+    // Listed again the same way (its lower bound, label and symbol), the map and its legend are
+    // as ArcGIS's: no loss; otherwise that one is left out (#4456).
+    let (mut differ, mut same) = (false, false);
+    infos.dedup_by(|b, a| {
+        let repeat = b.0 == a.0;
+        if repeat {
+            if same_class(a.1, b.1, &["classMinValue", "label", "symbol"]) {
+                same = true;
+            } else {
+                differ = true;
+            }
+        }
+        repeat
+    });
+    if differ {
         notes.add("classes with the upper bound of one before, left out");
+    }
+    if same {
+        notes.add_as_arcgis("classes listed again the same way, drawn once, as ArcGIS draws them");
     }
     // A lower bound that is there but isn't a number is read as if it weren't.
     let unread = |v: Option<&Value>| v.is_some_and(|v| !v.is_null()) && finite(v).is_none();
@@ -403,6 +425,12 @@ fn class_value(v: &Value, ty: FieldType) -> Option<String> {
         .or_else(|| t.parse::<f64>().ok().filter(|v| v.is_finite()).map(rustgis_data::Value::Float))
         .map(|v| v.to_string());
     Some(printed.unwrap_or(text))
+}
+
+/// Whether two classes' entries have the same `keys`: absent and `null` alike.
+fn same_class(a: &Value, b: &Value, keys: &[&str]) -> bool {
+    let of = |v: &Value, k: &str| v.get(k).filter(|v| !v.is_null()).cloned();
+    keys.iter().all(|k| of(a, k) == of(b, k))
 }
 
 /// A legend label (`key`), when there is one, as one typed by hand is kept (one line, at most
@@ -1430,6 +1458,58 @@ mod tests {
         assert_eq!(class_labels.iter().collect::<Vec<_>>(), [(&1, &"800,000 – 1,500,000".to_string())]);
         assert_eq!(l.renderer.symbol_for(&l.dataset, 0).fill, Rgba::rgb(255, 0, 0));
         assert_eq!(l.renderer.symbol_for(&l.dataset, 1).fill, Rgba::rgb(0, 0, 255));
+    }
+
+    /// A value or a class bound listed again the same way draws, and shows in the legend, as
+    /// ArcGIS's: said, but no loss; listed again with another label or symbol (or, for a class,
+    /// another lower bound), that one is left out of the legend, a loss (#4456).
+    #[test]
+    fn a_class_listed_again_the_same_way_is_no_loss() {
+        use rustgis_data::Value as V;
+        let fill = |c: [u8; 4]| json!({"type": "esriSFS", "style": "esriSFSSolid", "color": c});
+        let red = fill([255, 0, 0, 255]);
+        let unique = |again: Value| {
+            let info = json!({"renderer": {"type": "uniqueValue", "field1": "NAME", "defaultSymbol": fill([9, 9, 9, 255]),
+                "uniqueValueInfos": [{"value": "A", "label": "Ay", "symbol": red}, again]}});
+            styled_rows(with_rows(GeometryType::Polygon, FieldType::Integer, &[("A", V::Null)]), info).1
+        };
+        let notes = unique(json!({"value": "A", "label": "Ay", "symbol": red}));
+        assert_eq!(
+            (notes.losses().as_str(), notes.as_arcgis().as_str()),
+            ("", "values listed again the same way, drawn once, as ArcGIS draws them")
+        );
+        for again in
+            [json!({"value": "A", "label": "Other", "symbol": red}), json!({"value": "A", "label": "Ay", "symbol": fill([0, 0, 255, 255])})]
+        {
+            let notes = unique(again.clone());
+            assert_eq!(
+                (notes.losses().as_str(), notes.as_arcgis().as_str()),
+                ("values listed twice, drawn as their first class", ""),
+                "{again}"
+            );
+        }
+        let breaks = |again: Value| {
+            let info = json!({"renderer": {"type": "classBreaks", "field": "CODE", "minValue": 0,
+                "classBreakInfos": [{"classMinValue": 0, "classMaxValue": 10, "label": "Low", "symbol": red}, again]}});
+            styled_rows(with_rows(GeometryType::Polygon, FieldType::Integer, &[("a", V::Int(5))]), info).1
+        };
+        let notes = breaks(json!({"classMinValue": 0, "classMaxValue": 10, "label": "Low", "symbol": red}));
+        assert_eq!(
+            (notes.losses().as_str(), notes.as_arcgis().as_str()),
+            ("", "classes listed again the same way, drawn once, as ArcGIS draws them")
+        );
+        for again in [
+            json!({"classMinValue": 0, "classMaxValue": 10, "label": "Other", "symbol": red}),
+            json!({"classMinValue": 0, "classMaxValue": 10, "label": "Low", "symbol": fill([0, 0, 255, 255])}),
+            json!({"classMinValue": 5, "classMaxValue": 10, "label": "Low", "symbol": red}),
+        ] {
+            let notes = breaks(again.clone());
+            assert_eq!(
+                (notes.losses().as_str(), notes.as_arcgis().as_str()),
+                ("classes with the upper bound of one before, left out", ""),
+                "{again}"
+            );
+        }
     }
 
     #[test]
