@@ -98,7 +98,7 @@ pub fn lists_layers(path: &str) -> bool {
     }
     // An ArcGIS package, unpacked to list the datasets it holds (#4159).
     #[cfg(not(target_arch = "wasm32"))]
-    if rustgis_engine::data::formats::esri_package(lower.rsplit('.').next().unwrap_or_default()).is_some() {
+    if is_package(&lower) {
         return true;
     }
     // Of the formats read in place, only a GeoPackage holds several layers.
@@ -190,8 +190,9 @@ fn list_in_background(
 
 /// What [`list_in_background`] runs on its thread: `info.fileLayers` with Add Data's question,
 /// which a `stop` already set (or set while it runs) leaves unmade. The listing itself still runs to
-/// the end, but for a package's, whose unpack and datasets look at it. What it said of the datasets it left out (a File Geodatabase's past its 512th) is kept
-/// in `"leftOutSaid"`, for the app to say when it offers the rest ([`show`]).
+/// the end, but for a package's, whose unpack and datasets look at it. What it said of the datasets
+/// it left out (a File Geodatabase's past its 512th) is kept in `"leftOutSaid"`, for the app to say
+/// when it offers the rest ([`show`]).
 fn list_layers(path: &str, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Value, String> {
     let _stop = rustgis_engine::data::progress::also_stop_when(stop);
     let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
@@ -922,6 +923,7 @@ mod tests {
             assert!(lists_layers(p), "{p}");
         }
         for p in [
+            "ppkx",
             "x.geojson",
             "x.kml",
             "x.zip",

@@ -586,3 +586,33 @@ fn a_package_that_isn_t_there_keeps_the_error_s_code() {
     assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::FileNotFound), "{error}");
     assert!(error.contains("Gone.ppkx"), "{error}");
 }
+
+#[test]
+fn a_package_inside_a_package_is_not_unpacked_by_the_command() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+    let dir = dir("package-nested");
+    let path = dir.0.join("Outer.ppkx");
+    let towns = point("A", 1.0, 2.0);
+    let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+    w.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+    let files =
+        [("esriinfo/item.pkinfo", PKINFO.as_bytes().to_vec()), ("p30/towns.geojson", towns.into_bytes()), ("p30/nested.ppkx", chile())];
+    for (name, bytes) in files {
+        w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(bytes))).unwrap();
+    }
+    std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+    let mut s = session(&dir);
+    // Not one of the layers offered.
+    let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(listed["layers"], json!(["p30/towns.geojson"]));
+    // Named, it is refused with where it is, and nothing is unpacked from it.
+    let p = json!({"path": path.display().to_string(), "layer": "p30/nested.ppkx"});
+    let error = s.run("layer.addData", &p).unwrap_err();
+    let inside = dir.0.join("Packages").join("Outer").join("p30").join("nested.ppkx");
+    assert!(error.contains("p30/nested.ppkx is a package of its own") && error.contains(&inside.display().to_string()), "{error}");
+    assert!(!dir.0.join("Packages/nested").exists());
+    assert!(s.map().layers.is_empty(), "{:?}", names(&s));
+    // Added by itself from there, as the error says, it opens.
+    s.run("layer.addData", &json!({"path": inside.display().to_string()})).unwrap();
+    assert_eq!(s.map().layers.len(), 5, "{:?}", names(&s));
+}

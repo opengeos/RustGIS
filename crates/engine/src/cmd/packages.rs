@@ -78,10 +78,9 @@ fn item_name(item: &Path) -> String {
 
 /// Whether `layer` names a layer of the dataset at `dataset`: one `info.fileLayers` lists for it
 /// (as the layer picker offers them), or a PDF's page or a subdataset of a raster GDAL reads,
-/// which its reader checks itself. Of a
-/// dataset of one layer (a GeoJSON), whose reader would pass the name over, it names nothing.
-/// Listed with `p`'s options (its `crs`, which a model file may need); a listing that fails is
-/// the error.
+/// which its reader checks itself. Of a dataset of one layer (a GeoJSON), whose reader would pass
+/// the name over, it names nothing. Listed with `p`'s options (its `crs`, which a model file may
+/// need); a listing that fails is the error.
 fn names_a_layer(dataset: &Path, layer: &str, p: &Value) -> Result<bool, String> {
     if dataset.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) || is_gdal_raster(dataset) {
         return Ok(true);
@@ -114,9 +113,9 @@ fn listing_params(dataset: &Path, p: &Value) -> Value {
 
 /// A file or file geodatabase inside the folder `unpacked` named by `want` (a path inside the
 /// package, `/` between its parts), when it is one: what the package holds that isn't added with
-/// the rest (a text file, data outside the folders looked through), added by itself. Not a link, nor a file reached
-/// through one (a symbolic link or a Windows junction at any part of `want`, which may lead out of
-/// the folder), a hidden file, or a path out of the folder.
+/// the rest (a text file, data outside the folders looked through), added by itself. Not a link,
+/// nor a file reached through one (a symbolic link or a Windows junction at any part of `want`,
+/// which may lead out of the folder), a hidden file, or a path out of the folder.
 fn file_inside(unpacked: &Path, want: &str) -> Option<PathBuf> {
     let parts: Vec<&str> = want.split('/').collect();
     let plain = parts.iter().all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':']));
@@ -211,7 +210,16 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
                 }
                 Some(found) => Some(found),
                 // A file the package holds that isn't added with the rest (a text file), by itself.
-                None => file_inside(&unpacked.folder, &want).map(|item| (item, want.clone(), None)),
+                // Not a package: its own unpack belongs on Add Data's read thread, not here.
+                None => match file_inside(&unpacked.folder, &want) {
+                    Some(item) if is_package(&want) => {
+                        return Err(format!(
+                            "{shown}: {want} is a package of its own, which isn't unpacked with this one; add it by itself with Add Data: {}",
+                            unpacked.folder.join(item).display()
+                        ));
+                    }
+                    inside => inside.map(|item| (item, want.clone(), None)),
+                },
             };
             let Some((item, name, layer)) = found else {
                 let mut listed = names.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
