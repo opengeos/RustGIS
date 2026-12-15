@@ -554,7 +554,7 @@ fn items(t: &[u8], x: &[u8]) -> std::result::Result<Vec<Item>, String> {
     let table = Table::parse(t).map_err(|e| format!("its table doesn't parse: {e}"))?;
     let rows = row_offsets(x).map_err(|e| format!("its row index doesn't parse: {e}"))?;
     let (Some(name_at), Some(def_at)) = (table.field("Name"), table.field("Definition")) else {
-        return Err("it has no Name and Definition fields".into());
+        return Err("it lacks its Name or Definition field".into());
     };
     let text = |xml: &str, tag: &str| -> Option<String> {
         let open = format!("<{tag}>");

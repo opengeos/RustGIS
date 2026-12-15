@@ -1995,7 +1995,7 @@ fn item_definitions_that_cant_be_read_are_said() {
     assert_eq!(
         with_items(table(0, &[F::Oid, F::Text("Name")], &[])),
         [
-            "many: its item definitions (GDB_Items) couldn't be read: it has no Name and Definition fields; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
+            "many: its item definitions (GDB_Items) couldn't be read: it lacks its Name or Definition field; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
         ]
     );
     // A refused catalog index is an error its callers keep from GDAL; another error isn't one.
