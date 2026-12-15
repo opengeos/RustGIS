@@ -148,17 +148,11 @@ fn a_service_refresh_keeps_callout_lines_whose_fields_the_service_dropped_and_sa
     let mut s = Session::new(crate::Project::default());
     s.run("service.import", &json!({"url": server.root()})).unwrap();
     let id = s.map().layer_by_name("Places").unwrap().id;
-    let numeric = s.map().layer(id).unwrap().dataset.fields.iter().find(|f| f.ty.is_numeric()).map(|f| f.name.clone());
     let line = |names: [&str; 2]| Some(names.map(String::from));
-    if let Some(own) = numeric {
-        s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = line([&own, &own]);
-        let mark = s.notice_mark();
-        s.run("service.refresh", &json!({"layer": id})).unwrap();
-        assert!(coded(&s, mark, LossCode::DroppedCalloutLine).is_empty(), "{:?}", said(&s, mark));
-    }
-    s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = line(["dropped_x", "dropped_y"]);
+    // (The fixture has no numeric field, so a refresh that keeps a readable setting can't be shown here.)
     s.map_mut().layer_mut(id).unwrap().labels.enabled = true;
     s.map_mut().layer_mut(id).unwrap().labels.default.callout = Some(60.0);
+    s.map_mut().layer_mut(id).unwrap().labels.default.callout_from = line(["dropped_x", "dropped_y"]);
     let mark = s.notice_mark();
     s.run("service.refresh", &json!({"layer": id})).unwrap();
     let notes = coded(&s, mark, LossCode::DroppedCalloutLine);
