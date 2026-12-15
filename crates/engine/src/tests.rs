@@ -100,6 +100,7 @@ mod cube_web;
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
+mod frame_export_limits;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
 mod keyframe_turn;
@@ -5293,7 +5294,7 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
     let script = [
         format!("project.open {}", json!({"path": local.display().to_string()})),
         format!("time.set {}", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})),
-        format!("time.export {}", json!({"path": zip.display().to_string(), "width": 64, "height": 48})),
+        format!("time.export {}", json!({"path": zip.display().to_string(), "width": 64, "height": 64})),
         format!("layer.remove {}", json!({"layer": "No such layer"})),
     ]
     .join("\n");
@@ -5311,7 +5312,7 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
         t.map_mut().sync_sources(&rustgis_geom::Extent::new(-180.0, -90.0, 180.0, 90.0), 1000.0, true);
         let script = [
             format!("time.set {}", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})),
-            format!("time.export {}", json!({"path": to.display().to_string(), "width": 64, "height": 48})),
+            format!("time.export {}", json!({"path": to.display().to_string(), "width": 64, "height": 64})),
             then.to_string(),
         ]
         .join("\n");
@@ -5337,7 +5338,7 @@ fn reliefs_downloaded_after_the_project_opens_say_their_values_when_they_land() 
     let script = [
         format!("layer.remove {}", json!({"layer": "odd"})),
         format!("time.set {}", json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})),
-        format!("time.export {}", json!({"path": dir.join("frames3.zip").display().to_string(), "width": 64, "height": 48})),
+        format!("time.export {}", json!({"path": dir.join("frames3.zip").display().to_string(), "width": 64, "height": 64})),
         failing.clone(),
     ]
     .join("\n");
@@ -24830,7 +24831,7 @@ fn exporting_a_dated_cog_series_says_each_dates_header_losses() {
         let mark = s.notice_mark();
         s.run("map.addTiles", &p).unwrap();
         let zip = std::env::temp_dir().join(format!("rustgis-cog-series-{}-{n}.zip", std::process::id()));
-        let r = s.run("time.export", &json!({"path": zip.display().to_string(), "width": 64, "height": 48})).unwrap();
+        let r = s.run("time.export", &json!({"path": zip.display().to_string(), "width": 64, "height": 64})).unwrap();
         let _ = std::fs::remove_file(&zip);
         assert_eq!(r["frames"], 3, "{r}");
         s.notice_landed_rasters();
@@ -27038,7 +27039,7 @@ fn a_zarr_variable_follows_the_time_slider() {
     assert_eq!(first(&s), Some(208.0));
     // The animation reads each step's slice.
     let zip = std::env::temp_dir().join(format!("rustgis-zarr-frames-{}.zip", std::process::id()));
-    let r = s.run("time.export", &json!({"path": zip.display().to_string(), "width": 64, "height": 48})).unwrap();
+    let r = s.run("time.export", &json!({"path": zip.display().to_string(), "width": 64, "height": 64})).unwrap();
     assert_eq!(r["frames"], 4, "{r}");
     // After the export the slider is back at its step, and the layer shows it.
     assert_eq!(first(&s), Some(208.0), "the layer shows the step the slider is back at");
@@ -27223,7 +27224,7 @@ fn a_zarr_step_is_read_off_the_frame_in_the_app() {
     // The animation's frames draw their own steps: step 2 is read before its frame.
     let zip = std::env::temp_dir().join(format!("rustgis-zarr-offframe-{}.zip", std::process::id()));
     s.run("time.goTo", &json!({"step": 0})).unwrap();
-    let r = s.run("time.export", &json!({"path": zip.display().to_string(), "width": 64, "height": 48, "from": "2001-03-01"})).unwrap();
+    let r = s.run("time.export", &json!({"path": zip.display().to_string(), "width": 64, "height": 64, "from": "2001-03-01"})).unwrap();
     assert_eq!(r["frames"], 1, "{r}");
     let _ = std::fs::remove_file(zip);
     let _ = std::fs::remove_dir_all(dir);
@@ -47350,10 +47351,33 @@ fn ordinary_error_codes_reach_command_results() {
 }
 
 #[test]
+fn named_table_failures_precede_wrong_layer_type() {
+    use rustgis_data::error::ErrorCode;
+    let mut session = with_raster();
+    session.map_mut().editing.settings.enabled = true;
+    let raster = session.active_layer.unwrap();
+    for active in [None, Some(raster)] {
+        session.active_layer = active;
+        for table in [json!("missing"), json!(u32::MAX)] {
+            let error = session.run("edit.addFeature", &json!({"table": table, "attributes": {}})).unwrap_err();
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::TableNotFound), "{error}");
+        }
+        let error = session.run("edit.addFeature", &json!({"table": true, "attributes": {}})).unwrap_err();
+        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
+        assert!(error.contains("give the table's name or id"), "{error}");
+    }
+    session.active_layer = Some(raster);
+    let error = session.run("edit.addFeature", &json!({"table": null, "attributes": {}})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "null keeps the layer default: {error}");
+    let table = session.project.add_table(rustgis_data::Dataset::new("table", rustgis_data::GeometryType::None, vec![]));
+    session.run("edit.addFeature", &json!({"table": table, "attributes": {}})).unwrap();
+}
+
+#[test]
 fn selection_condition_codes_distinguish_absence_from_wrong_type() {
     use rustgis_data::error::ErrorCode;
     let mut s = Session::new(Project::default());
-    for command in ["raster.info", "layer.noFill", "layer.restoreFill"] {
+    for command in ["raster.info", "raster.rotation", "layer.noFill", "layer.restoreFill", "layer.defineProjection"] {
         for active in [None, Some(u32::MAX)] {
             s.active_layer = active;
             let error = s.run(command, &json!({})).unwrap_err();
@@ -47364,16 +47388,21 @@ fn selection_condition_codes_distinguish_absence_from_wrong_type() {
     }
     let points =
         s.map_mut().add_layer(rustgis_map::Layer::new(0, rustgis_data::Dataset::new("points", rustgis_data::GeometryType::Point, vec![])));
-    for command in ["raster.info", "layer.noFill"] {
+    for command in ["raster.info", "raster.rotation", "layer.noFill"] {
         s.active_layer = Some(points);
         let active_error = s.run(command, &json!({})).unwrap_err();
-        assert_eq!(ErrorCode::from_message(&active_error), None, "{active_error}");
+        assert_eq!(
+            ErrorCode::from_message(&active_error),
+            if matches!(command, "raster.info" | "raster.rotation") { Some(ErrorCode::WrongLayerType) } else { None },
+            "{active_error}"
+        );
         s.active_layer = None;
         for layer in [json!("points"), json!(["points"])] {
             let error = s.run(command, &json!({"layer": layer})).unwrap_err();
             assert_eq!(error, active_error);
         }
     }
+    s.run("layer.defineProjection", &json!({"layer": points, "crs": "EPSG:4326"})).unwrap();
     // A refused shape conversion resolves the target inside its preview before reporting
     // the editing condition. The preview uses its actual numeric layer-id representation.
     s.map_mut().editing.settings.enabled = false;
@@ -47389,6 +47418,13 @@ fn selection_condition_codes_distinguish_absence_from_wrong_type() {
     let raster = s.active_layer.unwrap();
     s.active_layer = None;
     s.run("raster.info", &json!({"layer": raster})).unwrap();
+    for layer in [json!(raster), json!([raster])] {
+        let error = s.run("layer.defineProjection", &json!({"layer": layer, "crs": "EPSG:4326"})).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
+    }
+    s.active_layer = Some(raster);
+    let error = s.run("layer.defineProjection", &json!({"crs": "EPSG:4326"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::WrongLayerType), "{error}");
     s.map_mut().layer_mut(raster).unwrap().raster.as_mut().unwrap().data = None;
     let error = s.run("raster.info", &json!({"layer": raster})).unwrap_err();
     assert_eq!(ErrorCode::from_message(&error), None, "{error}");
