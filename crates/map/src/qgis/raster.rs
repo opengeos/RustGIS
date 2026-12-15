@@ -171,7 +171,8 @@ fn renderer_style(node: Node, pipe: Node, r: Node, kind: &str, layer: &str, repo
     let mut held = |what: &str, v: f64, (lo, hi): (f64, f64)| {
         let to = v.clamp(lo, hi);
         if to != v {
-            report.approximated(layer, format!("its raster {what} of {}, drawn as {}", short_num(v), short_num(to)));
+            let text = format!("its raster {what} of {}, drawn as {}", short_num(v), short_num(to));
+            report.lost(layer, NoteKind::Approximated, LossCode::ChangedRepaired, text);
         }
         to
     };
@@ -198,7 +199,7 @@ fn renderer_style(node: Node, pipe: Node, r: Node, kind: &str, layer: &str, repo
     if style.dra
         && let Some((_, Some(note))) = worked_out
     {
-        report.approximated(layer, note);
+        report.lost(layer, NoteKind::Approximated, LossCode::ChangedRepaired, note);
     }
     Some(style)
 }

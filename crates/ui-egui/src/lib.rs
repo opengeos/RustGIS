@@ -1654,8 +1654,8 @@ pub struct UiState {
     pub sources: sourcespane::State,
     pub sources_saved: u64,
     pub connections_saved: u64,
-    /// The default raster style last kept in the preferences.
-    pub raster_defaults_saved: rustgis_engine::map::RasterDefaults,
+    /// The choice of a default raster style last kept in the preferences.
+    pub raster_defaults_saved: u64,
     /// The favourite arrangement last saved, to save it again only when it changes.
     pub layout_favourite_saved: Value,
     /// The arrangements saved by name last kept in the preferences, likewise.
@@ -2636,10 +2636,10 @@ impl RustGisApp {
             && let Ok(d) = serde_json::from_str::<rustgis_engine::map::RasterDefaults>(&d)
         {
             // Said when past its ranges, at each start: the preference is kept as it was saved (a
-            // newer version may take it) until another default is chosen.
+            // newer version may take it) until a default is chosen.
             rustgis_engine::cmd::raster::use_default_style(&mut self.session, d);
         }
-        self.ui.raster_defaults_saved = self.session.raster_defaults.clone();
+        self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
         // The arrangements saved by name, before the favourite, which may name one; those this
         // version can't use are said, and kept as they are with the preference. Text that isn't a
         // list of them is said and never saved over: arrangements saved then last the session.
@@ -5721,12 +5721,13 @@ impl RustGisApp {
         self.save_pref(RELIEF_PRESETS_PREF, &text);
     }
 
-    /// Keeps the default raster style with the preferences when it changed.
+    /// Keeps the default raster style with the preferences when one was chosen, even the one in use:
+    /// the preference may hold another, past its ranges.
     fn save_raster_defaults(&mut self) {
-        if self.session.raster_defaults == self.ui.raster_defaults_saved {
+        if self.session.raster_defaults_chosen == self.ui.raster_defaults_saved {
             return;
         }
-        self.ui.raster_defaults_saved = self.session.raster_defaults.clone();
+        self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
         if let (Some(save), Ok(text)) = (&self.services.save_pref, serde_json::to_string(&self.session.raster_defaults)) {
             save(RASTER_DEFAULTS_PREF, &text);
         }

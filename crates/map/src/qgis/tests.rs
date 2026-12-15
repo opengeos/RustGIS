@@ -1462,7 +1462,8 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
 }
 
 /// A raster's brightness, contrast, gamma, cumulative cut or deviations past what RustGIS takes is
-/// drawn as the nearest it does, and noted with both values; at the ends of the ranges nothing is.
+/// drawn as the nearest it does, and noted with both values and a loss code, as a file's are; at
+/// the ends of the ranges nothing is.
 #[test]
 fn raster_settings_past_rustgis_ranges_are_noted() {
     use crate::raster::Stretch;
@@ -1473,7 +1474,7 @@ fn raster_settings_past_rustgis_ranges_are_noted() {
         );
         let mut report = Report::default();
         let s = read_style(&raster_qml(&gray, pipe), "R", &mut report).unwrap().raster.unwrap();
-        let notes: Vec<_> = report.notes.into_iter().map(|n| (n.kind, n.text)).collect();
+        let notes: Vec<_> = report.notes.into_iter().map(|n| (n.kind, n.loss, n.text)).collect();
         (s, notes)
     };
     let cut = |lower: &str, upper: &str| {
@@ -1483,7 +1484,8 @@ fn raster_settings_past_rustgis_ranges_are_noted() {
     };
     let deviations = |n: &str| format!("<limits>StdDev</limits><stdDevFactor>{n}</stdDevFactor>");
     let enhanced = |b: &str, c: &str, g: &str| format!(r#"<brightnesscontrast brightness="{b}" contrast="{c}" gamma="{g}"/>"#);
-    let noted = |texts: &[&str]| texts.iter().map(|t| (NoteKind::Approximated, t.to_string())).collect::<Vec<_>>();
+    let noted =
+        |texts: &[&str]| texts.iter().map(|t| (NoteKind::Approximated, Some(LossCode::ChangedRepaired), t.to_string())).collect::<Vec<_>>();
 
     let (s, notes) = read(&cut("0.6", "0.98"), &enhanced("300", "-101", "20"));
     assert_eq!((s.brightness, s.contrast, s.gamma), (100.0, -100.0, 10.0));

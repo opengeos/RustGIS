@@ -615,6 +615,14 @@ fn set_default_style(s: &mut Session, p: &Value) -> CmdResult {
         d.resampling = Resampling::from_name(name).ok_or_else(|| format!("unknown resampling '{name}'"))?;
     }
     use_default_style(s, d);
+    let flag = |k: &str| b(p, k) == Some(true);
+    if flag("reset")
+        || flag("fromLayer")
+        || b(p, "invert").is_some()
+        || ["ramp", "stretch", "resampling"].iter().any(|k| ps(p, k).is_some())
+    {
+        s.raster_defaults_chosen = s.raster_defaults_chosen.wrapping_add(1);
+    }
     notify_left_aside(s, p, ps(p, "stretch"), b(p, "fromLayer") == Some(true));
     Ok(default_style_json(&s.raster_defaults))
 }
@@ -2915,7 +2923,8 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
 /// Its light adapted to the landforms (#3149) likewise, within 0 to 45°
 /// ([`say_adapt_out_of_range`]), and its light colours (#3772)
 /// the command would refuse are made usable too ([`repair_relief_light_colours`]). A raster's
-/// stretch and enhancement, whatever its symbology, go with them ([`say_style_out_of_range`]).
+/// stretch and enhancement, whatever its symbology, go with them ([`say_style_out_of_range`]), so every
+/// raster layer passes here, not only a Shaded Relief.
 pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let (mut generalized, mut textured, mut holes, mut odd, mut landing) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for m in s.project.maps.get_mut(range.clone()).unwrap_or_default() {
