@@ -154,7 +154,8 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
         Severity::Warning => (tl!("Warning"), t.amber),
         Severity::Info => (tl!("Info"), t.accent_text),
     };
-    let (error_code, message, context) = display_message(record.severity, record.loss.is_some(), &record.message);
+    let DisplayMessage { code: error_code, primary: message, context } =
+        display_message(record.severity, record.loss.is_some(), &record.message);
     ui.horizontal_wrapped(|ui| {
         if standalone {
             ui.label(RichText::new(time(record.timestamp_ms)).small().monospace().color(t.text_dim));
@@ -185,7 +186,7 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
             ui.label(RichText::new(source).small().color(t.text_dim));
         }
     });
-    let summary_is_message = error_code.is_some_and(state_summary);
+    let summary_is_message = error_code.is_some_and(shows_catalog_summary);
     let message = if summary_is_message { crate::i18n::t(message) } else { message };
     ui.add(egui::Label::new(crate::i18n::shaped(message)).wrap().selectable(true));
     let explanation = record
@@ -229,7 +230,7 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
             });
     }
     if context.is_some() || !record.details.is_empty() || record.network.is_some() {
-        egui::CollapsingHeader::new(tl!("Technical details")).id_salt("technical_details").show(ui, |ui| {
+        egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
             if let Some(context) = context {
                 ui.add(egui::Label::new(crate::i18n::shaped(context)).wrap().selectable(true));
             }
@@ -260,30 +261,39 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
     }
 }
 
+/// The primary text and optional retained diagnostic shown for one message.
+#[derive(Debug, PartialEq, Eq)]
+struct DisplayMessage<'a> {
+    code: Option<ErrorCode>,
+    primary: &'a str,
+    context: Option<&'a str>,
+}
+
 /// Only a recognized leading ordinary-error code defines the display boundary. Keep the
 /// original record intact for Copy diagnostics and callers outside this pane.
-fn display_message(severity: Severity, loss: bool, message: &str) -> (Option<ErrorCode>, &str, Option<&str>) {
+fn display_message(severity: Severity, loss: bool, message: &str) -> DisplayMessage<'_> {
+    let original = DisplayMessage { code: None, primary: message, context: None };
     if severity != Severity::Error || loss {
-        return (None, message, None);
+        return original;
     }
     let Some(code) = ErrorCode::from_message(message) else {
-        return (None, message, None);
+        return original;
     };
     let Some((_, body)) = message.split_once("] ") else {
-        return (None, message, None);
+        return original;
     };
-    if state_summary(code) {
+    if shows_catalog_summary(code) {
         // These state refusals have a complete, specific cause in the catalog. Their script
         // line and command context remain available verbatim, rather than leading the message.
-        return (Some(code), code.spec().meaning, Some(message));
+        return DisplayMessage { code: Some(code), primary: code.spec().meaning, context: Some(message) };
     }
     // Other diagnostics keep their specific input, target, dimensions and recovery text.
     // Producers can put secondary context after a blank paragraph without changing the log.
     let (primary, context) = body.split_once("\n\n").map_or((body, None), |(primary, _)| (primary, Some(message)));
-    (Some(code), primary, context)
+    DisplayMessage { code: Some(code), primary, context }
 }
 
-fn state_summary(code: ErrorCode) -> bool {
+fn shows_catalog_summary(code: ErrorCode) -> bool {
     matches!(code, ErrorCode::EditingDisabled | ErrorCode::DatabaseNotConnected | ErrorCode::ProjectPathRequired)
 }
 
@@ -298,16 +308,20 @@ fn time(timestamp_ms: u64) -> String {
 mod tests {
     #[test]
     fn ordinary_error_display_keeps_known_prefix_and_specific_message() {
-        use super::{ErrorCode, Severity, display_message};
+        use super::{DisplayMessage, ErrorCode, Severity, display_message};
         let raw = "[error.invalid-parameter] Cell size must be positive.\n\nOriginal input: -1";
         assert_eq!(
             display_message(Severity::Error, false, raw),
-            (Some(ErrorCode::InvalidParameter), "Cell size must be positive.", Some(raw))
+            DisplayMessage { code: Some(ErrorCode::InvalidParameter), primary: "Cell size must be positive.", context: Some(raw) }
         );
         let scripted = ErrorCode::with_context(raw, "line 2: raster.resample");
         assert_eq!(
             display_message(Severity::Error, false, &scripted),
-            (Some(ErrorCode::InvalidParameter), "Cell size must be positive.", Some(scripted.as_str()))
+            DisplayMessage {
+                code: Some(ErrorCode::InvalidParameter),
+                primary: "Cell size must be positive.",
+                context: Some(scripted.as_str())
+            }
         );
         for (severity, loss, message) in [
             (Severity::Warning, false, raw),
@@ -315,7 +329,7 @@ mod tests {
             (Severity::Error, false, "[unknown] failure"),
             (Severity::Error, false, "file: [error.invalid-parameter] failure"),
         ] {
-            assert_eq!(display_message(severity, loss, message), (None, message, None));
+            assert_eq!(display_message(severity, loss, message), DisplayMessage { code: None, primary: message, context: None });
         }
     }
 

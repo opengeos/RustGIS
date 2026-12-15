@@ -65,7 +65,7 @@ Editing is turned off for the current map.
 
 No database is connected for this operation.
 
-**What to do:** For PostGIS, open Home › Add Data › Database and choose Load for editing.
+**What to do:** If you meant to disconnect, no further action is needed. To use PostGIS data, open Home › Add Data › Database and choose Load for editing.
 
 ### `error.storage-full` { #error.storage-full }
 
