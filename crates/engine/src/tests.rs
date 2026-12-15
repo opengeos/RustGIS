@@ -86,17 +86,22 @@ mod cube_rgb;
 #[path = "tests/cube_strips.rs"]
 mod cube_strips;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/cube_web.rs"]
+mod cube_web;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod keyframe_turn;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_repel;
 mod label_shrink;
 mod label_stack;
+mod line_arrows;
 #[path = "tests/point_clusters.rs"]
 mod point_clusters;
 #[path = "tests/point_displacement.rs"]
@@ -220,6 +225,9 @@ mod tile_fetch_error;
 
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
+
+#[path = "tests/layout_legend_frame.rs"]
+mod layout_legend_frame;
 
 #[path = "tests/layout_legend_hidden_classes.rs"]
 mod layout_legend_hidden_classes;
@@ -7947,6 +7955,98 @@ fn terrain_is_set_from_a_dem_or_tiles() {
 }
 
 #[test]
+fn terrain_exaggeration_clamp_gives_a_notice() {
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    let max = rustgis_map::view::MAX_EXAGGERATION;
+
+    // Turning terrain on with an exaggeration above the limit clamps it and says what was given,
+    // the range and what is drawn (#4507).
+    let mark = s.notice_mark();
+    let v = s.run("map.terrain", &json!({"layer": dem, "exaggeration": 45})).unwrap();
+    assert_eq!(v["exaggeration"], max);
+    let clamped: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("exaggeration")).collect();
+    assert_eq!(clamped.len(), 1, "{:?}", s.notices_since(mark));
+    assert!(
+        clamped[0].text.contains("45")
+            && clamped[0].text.contains(&format!("0 to {max}"))
+            && clamped[0].text.contains(&format!("drawn at {max}")),
+        "{}",
+        clamped[0].text
+    );
+
+    // Clean cases within 0..=MAX_EXAGGERATION (including both bounds and -0.0) give no notice.
+    for (params, expected) in [
+        (json!({"exaggeration": max}), max),
+        (json!({"exaggeration": 1.5}), 1.5),
+        (json!({"exaggeration": 0}), 0.0),
+        (json!({"exaggeration": -0.0}), 0.0),
+    ] {
+        let mark = s.notice_mark();
+        let v = s.run("map.terrain", &params).unwrap();
+        assert_eq!(v["exaggeration"], expected, "params={params}");
+        assert!(s.notices_since(mark).is_empty(), "params={params}: {:?}", s.notices_since(mark));
+    }
+
+    // Null or omitted exaggeration keeps whatever was set and gives no notice.
+    for params in [json!({"exaggeration": null}), json!({})] {
+        s.run("map.terrain", &json!({"exaggeration": 2.5})).unwrap();
+        let mark = s.notice_mark();
+        let v = s.run("map.terrain", &params).unwrap();
+        assert_eq!(v["exaggeration"], 2.5, "params={params}");
+        assert!(s.notices_since(mark).is_empty(), "params={params}: {:?}", s.notices_since(mark));
+    }
+
+    // Above the limit on an already-on terrain gives one translatable notice.
+    let mark = s.notice_mark();
+    let v = s.run("map.terrain", &json!({"exaggeration": 45})).unwrap();
+    assert_eq!(v["exaggeration"], max);
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].text.contains("45")
+            && notices[0].text.contains(&format!("0 to {max}"))
+            && notices[0].text.contains(&format!("drawn at {max}")),
+        "{}",
+        notices[0].text
+    );
+    let translated = notices[0].translated(|key, args| {
+        assert!(key.contains("above the most") && key.contains("{asked}") && key.contains("{max}") && key.contains("{drawn}"), "{key}");
+        args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+    });
+    assert_eq!(translated.as_deref(), Some(notices[0].text.as_str()));
+
+    // Below 0 clamps to 0 and gives one translatable notice naming the given value, the range and 0.
+    let mark = s.notice_mark();
+    let v = s.run("map.terrain", &json!({"exaggeration": -3})).unwrap();
+    assert_eq!(v["exaggeration"], 0.0);
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].text.contains("-3") && notices[0].text.contains(&format!("0 to {max}")) && notices[0].text.contains("drawn at 0"),
+        "{}",
+        notices[0].text
+    );
+    let translated = notices[0].translated(|key, args| {
+        assert!(key.contains("below the least") && key.contains("{asked}") && key.contains("{max}") && key.contains("{drawn}"), "{key}");
+        args.iter().fold(key.to_string(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+    });
+    assert_eq!(translated.as_deref(), Some(notices[0].text.as_str()));
+
+    // A refused call does not emit a clamp notice.
+    let mark = s.notice_mark();
+    assert!(s.run("map.terrain", &json!({"layer": "Nowhere", "exaggeration": 45})).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("exaggeration")), "{:?}", s.notices_since(mark));
+
+    s.run("map.terrain", &json!({"off": true})).unwrap();
+    s.active_layer = s.map().layer_by_name("Countries").map(|l| l.id);
+    let mark = s.notice_mark();
+    assert!(s.run("map.terrain", &json!({"exaggeration": 45})).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("exaggeration")), "{:?}", s.notices_since(mark));
+}
+
+#[test]
 fn symbology_classes_follow_the_definition_query() {
     let mut s = world();
     s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": "continent = 'Europe'"})).unwrap();
@@ -8062,6 +8162,7 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
+        stroke_repairs: Default::default(),
         levels_unread: 0,
     };
     s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
@@ -8392,6 +8493,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let rows = legend_sizes(&mut s, frame, &asked)[0];
     let title = crate::render::layout::legend_title_mm(9.0);
@@ -8441,6 +8543,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -8502,6 +8605,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -8590,6 +8694,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -8664,6 +8769,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         font: Default::default(),
         styles: Default::default(),
         wrap: None,
+        ground: None,
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -16126,6 +16232,34 @@ fn view_of(s: &mut Session, e: rustgis_geom::Extent) -> crate::render::View {
     s.view_size = (800.0, 600.0);
     s.zoom_to(&e);
     crate::render::View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false }
+}
+
+/// Select By Attributes on a layer read in place tried the clause on the part read for the view
+/// only, and says so, instead of "0 features selected" alone (#4498).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn select_by_attributes_on_a_streamed_layer_says_how_much_it_searched() {
+    let path = grid_fgb("bysearched", 50);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    // Nothing is read yet: the clause saw no feature.
+    let mark = s.notice_mark();
+    let r = s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
+    assert_eq!(r, json!({"selected": 0, "matched": 0}));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let first = said;
+    // A corner in view: the count of those read is said.
+    let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 20.0, 20.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let read = s.map().layers[0].dataset.features.len();
+    assert!(read > 0 && read < 2500, "{read}");
+    let mark = s.notice_mark();
+    s.run("select.byAttributes", &json!({"layer": "bysearched", "where": "x > 0"})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    // Removed before the checks, so a failure leaves no file.
+    let _ = std::fs::remove_file(path);
+    assert!(first.iter().any(|m| m.starts_with("Only the 0 of the layer's 2500 features read for the view were searched")), "{first:?}");
+    assert!(said.iter().any(|m| m.starts_with(&format!("Only the {read} of the layer's 2500 features"))), "{said:?}");
 }
 
 #[test]
@@ -42780,6 +42914,16 @@ fn output_names_over_their_limit_are_refused() {
 /// and range (empty for a whole file).
 #[cfg(not(target_arch = "wasm32"))]
 fn serve_ranged_files(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    serve_ranged_files_with(files, std::sync::Arc::new(|_: &str| {}))
+}
+
+/// [`serve_ranged_files`], `before` called with each request's path before it is answered (on
+/// the request's own thread), so a test can hold one.
+#[cfg(not(target_arch = "wasm32"))]
+fn serve_ranged_files_with(
+    files: Vec<(String, Vec<u8>)>,
+    before: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -42789,7 +42933,7 @@ fn serve_ranged_files(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
-            let (files, log) = (files.clone(), log.clone());
+            let (files, log, before) = (files.clone(), log.clone(), before.clone());
             std::thread::spawn(move || {
                 // The request's whole head (to its blank line, at most 16 KB), however it arrives.
                 let (mut head, mut buf) = (Vec::new(), [0u8; 4096]);
@@ -42803,7 +42947,11 @@ fn serve_ranged_files(files: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<
                 let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let range = req.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(|r| r.trim().to_string()));
                 log.lock().unwrap().push((path.clone(), range.clone().unwrap_or_default()));
-                let Some((_, body)) = files.iter().find(|(p, _)| *p == path) else {
+                before(&path);
+                // A path not listed is looked for without its query (`/v1/search?…`).
+                let bare = path.split('?').next().unwrap_or_default();
+                let found = files.iter().find(|(p, _)| *p == path).or_else(|| files.iter().find(|(p, _)| p == bare));
+                let Some((_, body)) = found else {
                     let missing = if files.iter().any(|(p, _)| p == "/!403") { "403 Forbidden" } else { "404 Not Found" };
                     let _ = write!(s, "HTTP/1.1 {missing}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return;
@@ -46154,6 +46302,55 @@ fn database_project(dsn: &str, layers: usize, before: usize) -> String {
     serde_json::to_string(&s.project).unwrap()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connections_open_read_has_its_own_passwords() {
+    if isolate_process_test("tests::connections_open_read_has_its_own_passwords") {
+        return;
+    }
+    use rustgis_data::source::duckdb;
+    for activated in [true, false] {
+        let server = HeldPostgres::start(1);
+        let address = server.dsn();
+        let (duckdb::Database::Postgres(dsn), _) = duckdb::Database::parse_secret(&address) else {
+            panic!("expected a PostgreSQL address");
+        };
+        let path = temp_path(&format!("rustgis-open-logins-{}-{}.rgis", std::process::id(), server.port));
+        std::fs::write(&path, database_project(&address, 1, 0)).unwrap();
+        if activated {
+            duckdb::set_connection_password(&dsn, "open-project", Some("test password"));
+        } else {
+            duckdb::remember_password(&dsn, "test password");
+        }
+
+        let mut session = Session::new(Project::default());
+        // Open this layer during the read, as a session that waits for its layers would.
+        session.in_place_wait = true;
+        let ahead = crate::cmd::reads::read_ahead(&mut session, "project.open", &json!({"path":path})).unwrap();
+        let worker = std::thread::spawn(move || ahead.run(&rustgis_analysis::control::Control::new()));
+        server.wait_accepted(1);
+        let password_available = duckdb::has_password(&dsn);
+        server.let_go();
+        // Discard the read as the window would on Cancel, without landing a replacement.
+        drop(worker.join().unwrap().unwrap());
+        std::fs::remove_file(path).unwrap();
+
+        assert!(password_available, "the open project's password must be available while the read waits");
+        assert!(duckdb::has_password(&dsn), "discarding the read must leave the password available");
+        let sent = server.passwords.lock().unwrap().clone();
+        if activated {
+            assert!(sent.is_empty(), "the read must send no password from the open project's saved connections");
+        } else {
+            // A password typed for the address serves the read, as it did before it was isolated,
+            // so a session that opens its layers as it reads (the command line, Python) has them.
+            assert!(
+                !sent.is_empty() && sent.iter().all(|p| p == "test password"),
+                "the read uses the password typed for its address: {sent:?}"
+            );
+        }
+    }
+}
+
 /// Lets the window's database opens land, taking them as each frame does.
 #[cfg(not(target_arch = "wasm32"))]
 fn land_databases(t: &mut Session) {
@@ -46656,4 +46853,22 @@ fn band_math_functions_conditions_and_other_rasters() {
             .unwrap_err()
             .contains("2 arguments")
     );
+}
+
+#[test]
+fn ordinary_error_codes_reach_command_results() {
+    use rustgis_data::error::ErrorCode;
+    let mut session = Session::new(Project::default());
+    let unknown = session.run("not-a-command", &serde_json::json!({})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&unknown), Some(ErrorCode::UnknownCommand));
+    let absent = session.run("layer.zoomTo", &serde_json::json!({"layer": "missing layer"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&absent), Some(ErrorCode::LayerNotFound));
+    assert!(absent.contains("missing layer"));
+    let no_selection = session.run("layer.zoomTo", &serde_json::json!({})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&no_selection), Some(ErrorCode::NoActiveLayer));
+    let missing_id = session.run("info.infographic", &serde_json::json!({"layer": "9999"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&missing_id), Some(ErrorCode::LayerNotFound));
+    assert!(missing_id.contains("no layer with id 9999"));
+    let missing_raster = session.run("raster.reliefPreset", &serde_json::json!({"layer": 9999, "preset": "alpine"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&missing_raster), Some(ErrorCode::LayerNotFound));
 }
