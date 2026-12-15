@@ -56,7 +56,11 @@ pub struct Read {
     pub layers: Vec<(Dataset, ReadReport)>,
     pub unread: Vec<(String, String)>,
     pub rasters: Vec<String>,
-    /// What the geodatabase as a whole lost: the tables past the first 512 left out.
+    /// The tables refused because a file of theirs isn't a regular file (by name, with why): not
+    /// for GDAL, whose open would wait on that file just the same.
+    pub refused: Vec<(String, String)>,
+    /// What the geodatabase as a whole lost or couldn't read: the tables past the first 512 left
+    /// out; its item definitions, when a table was read without them.
     pub notes: Vec<crate::loss::Note>,
 }
 
@@ -116,16 +120,10 @@ pub fn list(dir: &Path) -> Result<Listing> {
     Ok(Listing { entries, past_limit })
 }
 
-/// The names of a geodatabase folder's feature classes, tables and raster datasets, from its
-/// catalog alone (leaving out `GDB_…` bookkeeping and raster datasets' internal `fras_…` storage
-/// tables): the first 512, as [`list`] gives them, without its note on the rest.
-pub fn layers(dir: &Path) -> Result<Vec<String>> {
-    Ok(list(dir)?.entries.into_iter().map(|e| e.name).collect())
-}
-
 /// Resolves a raster dataset in a geodatabase folder (`layer` by name, ignoring case, or by one of
-/// its `fras_*` storage tables, wherever it is in the catalog; the first raster when `None`) and returns its catalog name and the
-/// sorted `aXXXXXXXX.gdbtable` / `aXXXXXXXX.gdbtablx` file names belonging to that raster.
+/// its `fras_*` storage tables, wherever it is in the catalog; the first raster when `None`) and
+/// returns its catalog name and the sorted `aXXXXXXXX.gdbtable` / `aXXXXXXXX.gdbtablx` file names
+/// belonging to that raster.
 pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
     let listed = read_catalog(dir)?;
     let tables = own_tables(listed.clone());
@@ -173,13 +171,70 @@ pub fn raster_files(dir: &Path, layer: Option<&str>) -> Result<RasterFiles> {
     Ok(RasterFiles { name: chosen.name.clone(), files, others })
 }
 
+/// Why the table files `file`.gdbtable and `file`.gdbtablx can't be read when `t` (the first) or `x`
+/// (the second) is missing.
+fn missing_files(file: &str, t: bool, x: bool) -> String {
+    match (t, x) {
+        (true, false) => format!("its file {file}.gdbtable is missing"),
+        (false, true) => format!("its file {file}.gdbtablx is missing"),
+        _ => format!("its files {file}.gdbtable and {file}.gdbtablx are missing"),
+    }
+}
+
+/// Why `file`, a file of a geodatabase folder that isn't a regular file, isn't read: [`read_file`]
+/// says it, and [`read`] knows the refusal by it, to keep that table from GDAL.
+fn not_regular(file: &str) -> String {
+    format!("its file {file} isn't a regular file")
+}
+
+/// Whether `e` is [`read_file`]'s refusal of a geodatabase file that isn't a regular file: a caller
+/// doesn't hand that geodatabase to GDAL, whose open would wait on the file too.
+pub fn refuses(e: &DataError) -> bool {
+    matches!(e, DataError::Format(text) if text.starts_with("its file ") && text.ends_with(" isn't a regular file"))
+}
+
+/// The first file of geodatabase folder `dir`, by name, that GDAL may open but that isn't a regular
+/// file (a named pipe, a device, a folder named like a table file), said as [`read_file`] says it;
+/// `None` when there is none or `dir` can't be listed. GDAL isn't given that folder: its open would
+/// wait on a pipe (#4585). A `.gdb` path that is itself such a file is named the same.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn special_file(dir: &Path) -> Option<String> {
+    let table_file = |name: &str| {
+        let b = name.as_bytes();
+        b.len() > 10 && b[0] == b'a' && b[1..9].iter().all(u8::is_ascii_hexdigit) && b[9] == b'.'
+    };
+    let itself = std::fs::metadata(dir).ok()?;
+    if !itself.is_dir() && !itself.is_file() {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Some(not_regular(&crate::loss::shown(&name)));
+    }
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // The listing gives each entry's type without opening it; only a link is followed.
+            let kind = entry.file_type().ok()?;
+            let (file, folder) = if kind.is_symlink() {
+                let meta = std::fs::metadata(entry.path()).ok()?;
+                (meta.is_file(), meta.is_dir())
+            } else {
+                (kind.is_file(), kind.is_dir())
+            };
+            (!file && (!folder || table_file(&name))).then_some(name)
+        })
+        .collect();
+    found.sort();
+    found.first().map(|file| not_regular(&crate::loss::shown(file)))
+}
+
 /// One file of a geodatabase folder, `None` when it isn't there. One past [`MAX_TABLE_BYTES`], or
 /// one that isn't a regular file (a FIFO would wait for a writer), is refused before it is read;
 /// the handle opened is checked again, so a file swapped in between isn't read either.
 fn read_file(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
     use std::io::Read as _;
     let path = dir.join(file);
-    let not_regular = || DataError::Format(format!("its file {file} isn't a regular file"));
+    let not_regular = || DataError::Format(not_regular(file));
     let too_large = || DataError::Unsupported(format!("{file} is too large to read here"));
     let size = match std::fs::metadata(&path) {
         Ok(m) if !m.is_file() => return Err(not_regular()),
@@ -236,7 +291,7 @@ fn raster_companion_suffix(name: &str) -> Option<&str> {
 /// The tables the catalog lists that hold the geodatabase's data, not its own bookkeeping
 /// (`GDB_…`), not a raster dataset's internal `fras_…` storage tables, nor nothing at all: their
 /// number, name, whether they are compressed and whether they are a raster dataset. What
-/// [`layers`] lists and [`read`] reads (or says it can't), once [`cut_to_limit`] has kept the
+/// [`list`] lists and [`read`] reads (or says it can't), once [`cut_to_limit`] has kept the
 /// first [`MAX_TABLES`].
 fn own_tables(listed: Vec<(u64, String, Option<f64>, usize)>) -> Vec<OwnTable> {
     let candidates: Vec<(u64, String, bool, usize)> = listed
@@ -336,16 +391,30 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
     let t = open("a00000001.gdbtable")?.ok_or_else(|| DataError::Format(format!("{name}: not a File Geodatabase (no system catalog)")))?;
     let x = open("a00000001.gdbtablx")?.ok_or_else(|| DataError::Format(format!("{name}: the system catalog has no row index")))?;
     let listed = catalog(name, &t, &x)?;
-    // What the item definitions say of each table, by its name.
-    let items = listed
-        .iter()
-        .find(|(_, n, _, _)| n == "GDB_Items")
-        .and_then(|(row, _, _, _)| {
-            let file = format!("a{row:08x}");
-            Some(items(&open(&format!("{file}.gdbtable")).ok()??, &open(&format!("{file}.gdbtablx")).ok()??))
-        })
-        .unwrap_or_default();
     let mut out = Read::default();
+    // What the item definitions say of each table, by its name. Definitions the catalog lists but
+    // that can't be read are said once a table is read without them: its system then comes from
+    // its own WKT, and its area and length fields are found by their names.
+    let mut items_unread: Option<String> = None;
+    let mut items_refused = false;
+    let items = match listed.iter().find(|(_, n, _, _)| n == "GDB_Items") {
+        None => Vec::new(),
+        Some((row, _, _, _)) => {
+            let file = format!("a{row:08x}");
+            match open(&format!("{file}.gdbtable")).and_then(|t| Ok((t, open(&format!("{file}.gdbtablx"))?))) {
+                Ok((Some(t), Some(x))) => items(&t, &x),
+                Ok((t, x)) => {
+                    items_unread = Some(missing_files(&file, t.is_none(), x.is_none()));
+                    Vec::new()
+                }
+                Err(e) => {
+                    items_refused = refuses(&e);
+                    items_unread = Some(e.to_string());
+                    Vec::new()
+                }
+            }
+        }
+    };
     // A table named in `layer` is looked for in the whole catalog: the limit is on what is read.
     let mut tables = own_tables(listed);
     if let Some(l) = layer {
@@ -371,18 +440,14 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
         let files = open(&format!("{file}.gdbtable")).and_then(|t| Ok((t, open(&format!("{file}.gdbtablx"))?)));
         let (t, x) = match files {
             Ok((Some(t), Some(x))) => (t, x),
-            // Listed, but its files aren't there: said by name, as `layers` lists it.
+            // Listed, but its files aren't there: said by name, as `list` lists it.
             Ok((t, x)) => {
-                let missing: Vec<String> = [(t.is_none(), "gdbtable"), (x.is_none(), "gdbtablx")]
-                    .iter()
-                    .filter(|(gone, _)| *gone)
-                    .map(|(_, e)| format!("{file}.{e}"))
-                    .collect();
-                let why = match missing.as_slice() {
-                    [one] => format!("its file {one} is missing"),
-                    _ => format!("its files {} are missing", missing.join(" and ")),
-                };
-                out.unread.push((table_name, why));
+                out.unread.push((table_name, missing_files(&file, t.is_none(), x.is_none())));
+                continue;
+            }
+            // Not a regular file: refused, and kept from GDAL, which would wait on it too.
+            Err(e) if refuses(&e) => {
+                out.refused.push((table_name, e.to_string()));
                 continue;
             }
             Err(e) => {
@@ -412,8 +477,21 @@ pub fn read(name: &str, open: &dyn Fn(&str) -> Result<Option<Vec<u8>>>, layer: O
             Err(e) => out.unread.push((table_name, e.to_string())),
         }
     }
-    if out.layers.is_empty() && out.rasters.is_empty() {
-        // The tables past the limit, never tried, are said in the error too.
+    // Item definitions that aren't a regular file keep every table from GDAL too: its open reads them.
+    if items_refused {
+        let why = items_unread.as_deref().unwrap_or_default();
+        out.refused.extend(out.unread.drain(..).map(|(table, unread)| (table, format!("{unread}; GDAL isn't tried: {why}"))));
+    }
+    if let Some(why) = items_unread.filter(|_| !out.layers.is_empty()) {
+        out.notes.push(crate::loss::Note::plain(format!(
+            "{name}: its item definitions (GDB_Items) couldn't be read: {why}; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
+        )));
+    }
+    // A table refused as not a regular file leaves the read to its caller, which says it rather
+    // than trying the whole folder through GDAL (whose open would wait on that file).
+    if out.layers.is_empty() && out.rasters.is_empty() && out.refused.is_empty() {
+        // What the geodatabase as a whole lost (the tables past the limit, never tried) is said in
+        // the error too.
         let past: String = out.notes.iter().map(|n| format!("; {}", n.text)).collect();
         return Err(match (out.unread.first(), layer) {
             (Some((table, why)), _) => DataError::Unsupported(format!("{name}: {}: {why}{past}", crate::loss::shown(table))),

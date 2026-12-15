@@ -304,6 +304,11 @@ pub(crate) fn one_layer_geodatabase() -> Vec<(String, Vec<u8>)> {
     geodatabase(vec![("Parcels", table(4, &fields, &rows))])
 }
 
+/// The names [`list`] gives a geodatabase folder.
+fn names(dir: &Path) -> Vec<String> {
+    list(dir).unwrap().entries.into_iter().map(|e| e.name).collect()
+}
+
 fn read_files(files: &[(String, Vec<u8>)]) -> Result<Vec<(Dataset, ReadReport)>> {
     read("test", &|name: &str| Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())), None).map(|r| r.layers)
 }
@@ -924,7 +929,7 @@ fn reads_what_gdal_writes_when_gdal_is_installed() {
     run(&["-f", "OpenFileGDB", "-a_srs", "EPSG:4326", "-nlt", "POINT", "-nln", "places", "-oo", "AUTODETECT_TYPE=YES", &gdb_s, &points_s]);
     run(&["-f", "OpenFileGDB", "-update", "-a_srs", "EPSG:2056", "-nlt", "GEOMETRYCOLLECTIONZ", "-nln", "blocks", &gdb_s, &tins_s]);
     assert!(is_geodatabase(&gdb));
-    assert_eq!(layers(&gdb).unwrap(), ["places", "blocks"]);
+    assert_eq!(names(&gdb), ["places", "blocks"]);
     let read = read_dir(&gdb, None).unwrap().layers;
     let (places, report) = &read[0];
     assert_eq!(report.skipped, 0, "{report:?}");
@@ -1571,7 +1576,7 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
         ("fras_bnd_int8", int_tbl()),
     ]);
     write_gdb(&raster_only, &files);
-    assert_eq!(layers(&raster_only).unwrap(), ["int8"]);
+    assert_eq!(names(&raster_only), ["int8"]);
     let r = read_dir(&raster_only, None).unwrap();
     assert!(r.layers.is_empty(), "{:?}", r.layers);
     assert!(r.unread.is_empty(), "{:?}", r.unread);
@@ -1608,7 +1613,7 @@ fn raster_dataset_hides_fras_tables_and_reports_rasters() {
         ("solo_raster_field", raster_tbl()),
     ]);
     write_gdb(&mixed, &files);
-    assert_eq!(layers(&mixed).unwrap(), ["Roads", "int8", "dem", "fras_notes", "fras_ras_orphan", "solo_raster_field"]);
+    assert_eq!(names(&mixed), ["Roads", "int8", "dem", "fras_notes", "fras_ras_orphan", "solo_raster_field"]);
     let r = read_dir(&mixed, None).unwrap();
     let names: Vec<&str> = r.layers.iter().map(|(ds, _)| ds.name.as_str()).collect();
     assert_eq!(names, ["Roads", "fras_notes", "fras_ras_orphan"]);
@@ -1853,7 +1858,7 @@ fn listing_a_geodatabase_past_the_table_limit_counts_the_rest() {
             "many: 3 datasets past the first 512 aren't listed: t512, t513 and dem".into()
         ))
     );
-    assert_eq!(layers(&gdb).unwrap().len(), MAX_TABLES);
+    assert_eq!(names(&gdb).len(), MAX_TABLES);
     // A raster dataset past the limit is still found by name, by itself or by its storage table.
     for named in ["dem", "fras_bnd_DEM"] {
         let files = raster_files(&gdb, Some(named)).unwrap();
@@ -1863,8 +1868,8 @@ fn listing_a_geodatabase_past_the_table_limit_counts_the_rest() {
 }
 
 /// A table whose file isn't a regular file (a folder here; a named pipe on Unix below) is refused
-/// before it is opened, and said by name. Failed before the change: a folder gave the system's
-/// read error, and a named pipe waited for a writer (#4585).
+/// before it is opened, by name, apart from the tables GDAL may read. Failed before the change: a
+/// folder gave the system's read error, and a named pipe waited for a writer (#4585).
 #[test]
 fn a_table_file_that_isnt_a_regular_file_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -1878,7 +1883,23 @@ fn a_table_file_that_isnt_a_regular_file_is_refused() {
     std::fs::create_dir(gdb.join("a00000002.gdbtable")).unwrap();
     let read = read_dir(&gdb, None).unwrap();
     assert_eq!(read.layers.iter().map(|(ds, _)| ds.name.as_str()).collect::<Vec<_>>(), ["t001"]);
-    assert_eq!(read.unread, [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+    assert!(read.unread.is_empty(), "{:?}", read.unread);
+    assert_eq!(read.refused, [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+    // Asked for alone, it is refused the same, not turned into an error its caller would hand
+    // to GDAL.
+    let alone = read_dir(&gdb, Some("t000")).unwrap();
+    assert!(alone.layers.is_empty() && alone.unread.is_empty());
+    assert_eq!(alone.refused, read.refused);
+    // GDAL isn't given that folder either, nor one whose catalog is such a file (which isn't a
+    // geodatabase to the native reader); another folder inside it is no table file.
+    assert_eq!(special_file(&gdb).as_deref(), Some("its file a00000002.gdbtable isn't a regular file"));
+    std::fs::remove_dir(gdb.join("a00000002.gdbtable")).unwrap();
+    std::fs::create_dir(gdb.join("notes")).unwrap();
+    assert_eq!(special_file(&gdb), None);
+    std::fs::remove_file(gdb.join("a00000001.gdbtable")).unwrap();
+    std::fs::create_dir(gdb.join("a00000001.gdbtable")).unwrap();
+    assert!(!is_geodatabase(&gdb));
+    assert_eq!(special_file(&gdb).as_deref(), Some("its file a00000001.gdbtable isn't a regular file"));
 }
 
 /// A named pipe in place of a table's file is refused without waiting for a writer (#4585).
@@ -1894,15 +1915,70 @@ fn a_table_file_that_is_a_named_pipe_is_refused_without_waiting() {
         }
     }
     assert!(std::process::Command::new("mkfifo").arg(gdb.join("a00000002.gdbtable")).status().unwrap().success());
+    // GDAL isn't given the folder either (its open would wait on the pipe), nor a `.gdb` path
+    // that is itself a pipe.
+    assert_eq!(special_file(&gdb).as_deref(), Some("its file a00000002.gdbtable isn't a regular file"));
+    let piped = dir.path().join("piped.gdb");
+    assert!(std::process::Command::new("mkfifo").arg(&piped).status().unwrap().success());
+    assert_eq!(special_file(&piped).as_deref(), Some("its file piped.gdb isn't a regular file"));
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            let _ = done.send(read_dir(&gdb, None).map(|r| r.unread).map_err(|e| e.to_string()));
+            let _ = done.send(read_dir(&gdb, None).map(|r| r.refused).map_err(|e| e.to_string()));
         })
         .unwrap();
     // test-wait: a read that opened the pipe would never finish; the deadline makes that a failure, not a hang.
-    let unread = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("reading a named pipe must not wait on it");
-    assert_eq!(unread.unwrap(), [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+    let refused = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("reading a named pipe must not wait on it");
+    assert_eq!(refused.unwrap(), [("t000".to_string(), "its file a00000002.gdbtable isn't a regular file".to_string())]);
+}
+
+/// Item definitions the catalog lists but that can't be read are said, with what follows from it;
+/// the tables are still read. Definitions refused as not a regular file keep the unread tables from
+/// GDAL too, and a refused catalog index is an error [`refuses`] knows. Failed before the change:
+/// they were dropped without a word, or the refusal was the system's read error (#4585).
+#[test]
+fn item_definitions_that_cant_be_read_are_said() {
+    // t000 (row 2) readable, t001 (row 3) without its files, GDB_Items (row 4) refused.
+    let files: Vec<_> = many_tables_then(2, vec![("GDB_Items", table(0, &[F::Oid, F::Text("Name")], &[]))])
+        .into_iter()
+        .filter(|(n, _)| !n.starts_with("a00000003."))
+        .collect();
+    let refusing = |refused: &'static str| {
+        let files = files.clone();
+        move |name: &str| {
+            if name.starts_with(refused) {
+                return Err(DataError::Format(not_regular(name)));
+            }
+            Ok(files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()))
+        }
+    };
+    let without = read("many", &refusing("a00000004."), None).unwrap();
+    assert_eq!(without.layers.len(), 1);
+    let notes: Vec<_> = without.notes.iter().map(|n| (n.loss, n.text.as_str())).collect();
+    assert_eq!(
+        notes,
+        [(
+            None,
+            "many: its item definitions (GDB_Items) couldn't be read: its file a00000004.gdbtable isn't a regular file; each table's coordinate system is read from its own WKT, and its area and length fields are found by their names"
+        )]
+    );
+    assert!(without.unread.is_empty(), "{:?}", without.unread);
+    assert_eq!(
+        without.refused,
+        [(
+            "t001".to_string(),
+            "its files a00000003.gdbtable and a00000003.gdbtablx are missing; GDAL isn't tried: its file a00000004.gdbtable isn't a regular file".to_string()
+        )]
+    );
+    // Readable definitions say nothing, and the table without its files is left for GDAL.
+    let plain = read_many(&files, None);
+    assert!(plain.notes.is_empty() && plain.refused.is_empty());
+    assert_eq!(plain.unread.len(), 1);
+    // A refused catalog index is an error its callers keep from GDAL; another error isn't one.
+    let err = read("many", &refusing("a00000001.gdbtablx"), None).unwrap_err();
+    assert_eq!(err.to_string(), "its file a00000001.gdbtablx isn't a regular file");
+    assert!(refuses(&err));
+    assert!(!refuses(&DataError::Format("its file a00000002.gdbtable is missing".into())));
 }
 
 /// When no table can be read, the error shows the first one's name as notices do, its control

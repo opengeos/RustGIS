@@ -2482,7 +2482,8 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     let layer = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty());
     let read = match rustgis_data::filegdb::read_dir(Path::new(path), layer) {
         Ok(read) => read,
-        Err(e) if rustgis_data::source::gdal::available() => {
+        // A geodatabase file that isn't a regular file isn't for GDAL, whose open would wait on it.
+        Err(e) if rustgis_data::source::gdal::available() && !rustgis_data::filegdb::refuses(&e) => {
             return add_gdal(s, p, path).map_err(|g| format!("{path}: {e}; through GDAL: {g}"));
         }
         Err(e) => return Err(format!("{path}: {e}")),
@@ -2494,6 +2495,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     // custom "name" and consuming an off-frame read prepared by `add_data_ahead`).
     if read.layers.is_empty()
         && read.unread.is_empty()
+        && read.refused.is_empty()
         && read.notes.is_empty()
         && let [raster_name] = read.rasters.as_slice()
     {
@@ -2520,7 +2522,14 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         }
     }
     let gdal = rustgis_data::source::gdal::available();
+    // A file of the geodatabase that isn't a regular file keeps GDAL from all of it: its open
+    // would wait on that file (#4585).
+    let kept_from_gdal = read.refused.first().map(|(_, why)| why.clone());
     for (table, why) in read.unread {
+        if let Some(refusal) = &kept_from_gdal {
+            failed.push(format!("{path}: {} not read: {why}; GDAL isn't tried: {refusal}", rustgis_data::loss::shown(&table)));
+            continue;
+        }
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
             o.insert("layer".into(), json!(table));
@@ -2536,6 +2545,10 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
             None => failed
                 .push(format!("{path}: {shown} not read: {why} (GDAL reads it, a program {} can't run)", rustgis_data::no_programs_here())),
         }
+    }
+    // A table whose file isn't a regular file isn't offered to GDAL: its open would wait on it too.
+    for (table, why) in read.refused {
+        failed.push(format!("{path}: {} not read: {why}", rustgis_data::loss::shown(&table)));
     }
     let physical = scaled(p);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
@@ -2599,9 +2612,10 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
         failed.extend(read.notes.into_iter().map(|n| n.text));
         return Err(if failed.is_empty() { format!("{path}: nothing could be added") } else { failed.join("; ") });
     }
-    // Something was added: what the geodatabase as a whole lost (tables past the limit), the
-    // layers read natively that couldn't be and unread tables are still said, and any raster
-    // datasets left out (unavailable, probe failure, or conversion failure) as a loss, in one notice.
+    // Something was added: what the geodatabase as a whole lost or couldn't read (tables past the
+    // limit, item definitions), the layers read natively that couldn't be and unread tables are
+    // still said, and any raster datasets left out (unavailable, probe failure, or conversion
+    // failure) as a loss, in one notice.
     for note in read.notes {
         s.say(note);
     }
@@ -4487,7 +4501,7 @@ fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 return Ok(out);
             }
-            Err(_) if rustgis_data::source::gdal::available() => {}
+            Err(e) if rustgis_data::source::gdal::available() && !rustgis_data::filegdb::refuses(&e) => {}
             Err(e) => return Err(err(e)),
         }
     }
@@ -12728,6 +12742,52 @@ mod geodatabase_tests {
         s.run("layer.addData", &json!({"path": path, "layer": "t515"})).unwrap();
         assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["t515"]);
         assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    }
+
+    /// A table whose file isn't a regular file is said and not offered to GDAL, whose open would
+    /// wait on it too, whether the other tables are added or it is asked for alone; a refused
+    /// catalog index fails both commands, also without GDAL. Failed before the change: GDAL was
+    /// tried when installed, or the words said GDAL would read it (#4585).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filegdb_table_file_that_isnt_a_regular_file_is_said_without_gdal() {
+        use crate::Session;
+        use serde_json::json;
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-gdb-odd-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let gdb = dir.0.join("odd.gdb");
+        write_test_gdb(&gdb, &[("t000", TestGdbTable::Text("note", "row")), ("t001", TestGdbTable::Text("note", "row"))]).unwrap();
+        std::fs::remove_file(gdb.join("a00000002.gdbtable")).unwrap();
+        std::fs::create_dir(gdb.join("a00000002.gdbtable")).unwrap();
+        let path = gdb.display().to_string();
+        let mut s = Session::new(crate::Project::default());
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+        assert_eq!(s.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["t001"]);
+        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(notices, [format!("{path}: t000 not read: its file a00000002.gdbtable isn't a regular file")]);
+        // Asked for by name, it fails with the same words: the folder isn't handed to GDAL either.
+        let err = s.run("layer.addData", &json!({"path": path, "layer": "t000"})).unwrap_err();
+        assert_eq!(err, format!("{path}: t000 not read: its file a00000002.gdbtable isn't a regular file"));
+        // A table GDAL would be asked for (here one whose files are gone) isn't, GDAL installed
+        // or not: the refused file keeps GDAL from the whole folder.
+        for ext in ["gdbtable", "gdbtablx"] {
+            std::fs::remove_file(gdb.join(format!("a00000003.{ext}"))).unwrap();
+        }
+        let err = s.run("layer.addData", &json!({"path": path})).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "{path}: t001 not read: its files a00000003.gdbtable and a00000003.gdbtablx are missing; GDAL isn't tried: its file a00000002.gdbtable isn't a regular file"
+            )),
+            "{err}"
+        );
+        // The catalog's own row index refused: an error, without a GDAL attempt on the folder.
+        std::fs::remove_file(gdb.join("a00000001.gdbtablx")).unwrap();
+        std::fs::create_dir(gdb.join("a00000001.gdbtablx")).unwrap();
+        let err = s.run("layer.addData", &json!({"path": path})).unwrap_err();
+        assert_eq!(err, format!("{path}: its file a00000001.gdbtablx isn't a regular file"));
+        let err = s.run("info.fileLayers", &json!({"path": path})).unwrap_err();
+        assert_eq!(err, format!("{path}: its file a00000001.gdbtablx isn't a regular file"));
     }
 
     /// A raster-only File Geodatabase lists the raster in `info.fileLayers` marked in `"rasters"`
