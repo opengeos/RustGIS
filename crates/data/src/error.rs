@@ -97,7 +97,7 @@ error_codes! {
     DatabaseNotConnected => (
         "error.database-not-connected",
         "No database is connected for this operation.",
-        "If you meant to disconnect, no further action is needed. To use PostGIS data, open Home › Add Data › Database and choose Load for editing.",
+        "If you meant to disconnect, no further action is needed. To use PostGIS data, use the desktop app: open Home › Add Data › Database and choose Load for editing.",
     ),
     StorageFull => (
         "error.storage-full",
