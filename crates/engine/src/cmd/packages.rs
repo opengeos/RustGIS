@@ -203,19 +203,39 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
 
 #[cfg(test)]
 thread_local! {
-    /// The memory [`within_memory`] plans for on this thread, instead of the computer's.
-    static PLANNED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The memory [`within_memory`] plans for on this thread instead of the computer's: `Some(Some(n))`
+    /// n bytes, `Some(None)` memory not known; `None` the computer's.
+    static PLANNED: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// [`UNKNOWN_MEMORY_FLOOR`] on this thread, when set.
+    static FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// The memory a package's datasets are sized against when the computer's isn't known (an
+/// unusual system, or one that doesn't say): 1 GiB, a job's share ([`rustgis_data::memory::SHARE`])
+/// of a computer of 4 GiB, the smallest RustGIS plans for. As [`rustgis_data::memory::planned`]
+/// falls back to a floor, so an unknown computer still has a limit rather than none.
+const UNKNOWN_MEMORY_FLOOR: u64 = 1 << 30;
+
 /// The memory a package's datasets may take, all read ahead before the first lands: what RustGIS
-/// plans for a job now ([`rustgis_data::memory::share`]), `None` when it isn't known.
-fn planned() -> Option<u64> {
+/// plans for a job now ([`rustgis_data::memory::share`]), or [`UNKNOWN_MEMORY_FLOOR`] when that
+/// isn't known.
+fn planned() -> u64 {
+    let floor = {
+        #[cfg(test)]
+        if let Some(floor) = FLOOR.with(std::cell::Cell::get) {
+            floor
+        } else {
+            UNKNOWN_MEMORY_FLOOR
+        }
+        #[cfg(not(test))]
+        UNKNOWN_MEMORY_FLOOR
+    };
     #[cfg(test)]
     if let Some(planned) = PLANNED.with(std::cell::Cell::get) {
-        return Some(planned);
+        return planned.unwrap_or(floor);
     }
     use rustgis_data::memory;
-    memory::share(memory::physical(), memory::held(), memory::available())
+    memory::share(memory::physical(), memory::held(), memory::available()).unwrap_or(floor)
 }
 
 /// How many times its size on disk a dataset may take once read, at most, as the sizing assumes:
@@ -281,7 +301,7 @@ fn within_memory(path: &str, opened: Opened) -> Result<Opened, String> {
     let paths: Vec<&Path> = opened.members.iter().filter_map(|m| ps(&m.params, "path")).map(Path::new).collect();
     let bytes = disk_bytes(&paths)?;
     match planned() {
-        Some(room) if bytes.saturating_mul(READ_FACTOR) > room => {
+        room if bytes.saturating_mul(READ_FACTOR) > room => {
             let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
             Err(format!(
                 "{shown}: its {} dataset(s) take {} on disk, and up to {READ_FACTOR} times that once read: more than the {} of memory RustGIS plans for reading them together; add them one at a time by name with \"layer\" (Add Data's layer picker lists them)",
@@ -627,7 +647,7 @@ mod tests {
         let mut s = Session::new(crate::Project::default());
         s.set_packages_folder(Some(dir.join("Packages")));
         let p = json!({"path": path.display().to_string()});
-        PLANNED.with(|planned| planned.set(Some(16)));
+        PLANNED.with(|planned| planned.set(Some(Some(16))));
         let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
         let read = ready.value.downcast_ref::<PackageRead>().unwrap();
         let error = read.opened.as_ref().err().unwrap();
@@ -646,6 +666,30 @@ mod tests {
 
     /// Two datasets of one name in a folder (`a.geojson`, `a.csv`) are each counted once, not
     /// once for each; a Shapefile's parts with it.
+    /// Memory not known: a package is sized against a floor, not let through whole.
+    #[test]
+    fn a_package_is_sized_against_a_floor_when_memory_isn_t_known() {
+        let dir = std::env::temp_dir().join(format!("rustgis-package-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = package(&dir);
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let p = json!({"path": path.display().to_string()});
+        PLANNED.with(|planned| planned.set(Some(None)));
+        // Over the floor (made small here): refused, with the way out.
+        FLOOR.with(|floor| floor.set(Some(16)));
+        let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+        let error = ready.value.downcast_ref::<PackageRead>().unwrap().opened.as_ref().err().cloned().unwrap_or_default();
+        assert!(error.contains("add them one at a time by name with \"layer\""), "{error}");
+        // Under it (the real floor): opened.
+        FLOOR.with(|floor| floor.set(None));
+        let ready = ahead(&s, &p, true).unwrap().run_here().unwrap();
+        assert!(ready.value.downcast_ref::<PackageRead>().unwrap().opened.is_ok());
+        PLANNED.with(|planned| planned.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One geodatabase read whole is sized as a whole package is; one of its layers isn't.
     #[test]
     fn a_package_of_one_geodatabase_read_whole_is_sized() {
@@ -666,7 +710,7 @@ mod tests {
         std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
         let mut s = Session::new(crate::Project::default());
         s.set_packages_folder(Some(dir.join("Packages")));
-        PLANNED.with(|planned| planned.set(Some(16)));
+        PLANNED.with(|planned| planned.set(Some(Some(16))));
         let error = add(&mut s, &json!({"path": path.display().to_string()})).unwrap_err();
         assert!(error.contains("its 1 dataset(s) take") && error.contains("\"layer\""), "{error}");
         // A layer of it, named, isn't refused for its size (it fails as the junk it is).

@@ -106,6 +106,7 @@ pub fn lists_layers(path: &str) -> bool {
 }
 
 /// Whether `path` names an ArcGIS package (#4159).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn is_package(path: &str) -> bool {
     let lower = path.trim().to_ascii_lowercase();
     crate::ESRI_PACKAGE_EXTS.iter().any(|ext| lower.ends_with(&format!(".{ext}")))

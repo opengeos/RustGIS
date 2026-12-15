@@ -474,10 +474,10 @@ pub(crate) fn open_filter() -> String {
 }
 
 pub(crate) fn open_extensions() -> Vec<&'static str> {
-    let mut exts = PROJECT_EXTS.to_vec();
     #[cfg(not(target_arch = "wasm32"))]
-    exts.extend_from_slice(&ESRI_PACKAGE_EXTS);
-    exts
+    return [PROJECT_EXTS, &ESRI_PACKAGE_EXTS[..]].concat();
+    #[cfg(target_arch = "wasm32")]
+    PROJECT_EXTS.to_vec()
 }
 
 /// Extensions offered by the GeoLibre project import, on the desktop (`ui.openItem`) and in the
