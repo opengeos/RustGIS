@@ -4680,16 +4680,14 @@ impl Labeling {
         })
     }
 
-    /// Takes the callout line setting off every class `unread` says of, returning the names of those
-    /// that drew lines (a class with callouts off draws none, so it loses nothing to say).
+    /// Takes the callout line setting off every class `unread` says of, returning their names: it is
+    /// saved data, so each one is said, whether or not the class draws lines at the moment.
     pub fn drop_callout_lines(&mut self, unread: impl Fn(&[String; 2]) -> bool) -> Vec<String> {
         let mut dropped = Vec::new();
         for c in std::iter::once(&mut self.default).chain(self.classes.iter_mut()) {
             if c.callout_from.as_ref().is_some_and(&unread) {
                 c.callout_from = None;
-                if c.callout.is_some() {
-                    dropped.push(c.name.clone());
-                }
+                dropped.push(c.name.clone());
             }
         }
         dropped

@@ -359,10 +359,11 @@ fn a_layer_file_with_an_unread_line_setting_says_so_once_and_a_later_one_does_no
     assert_eq!(coded(&s, mark), 0, "a later, clean one says nothing about the first");
 }
 
-/// A class with callouts off draws no line, so its line fields are no reason to refuse a paste or
-/// to say lines are lost (#4558).
+/// A class with callouts off draws no line, so its line fields are no reason to refuse a paste;
+/// the setting still names fields the target doesn't have, so it is dropped and said, as saved
+/// data (#4558).
 #[test]
-fn a_class_with_callouts_off_needs_no_line_fields() {
+fn a_class_with_callouts_off_needs_no_line_fields_but_a_dropped_setting_is_said() {
     let mut s = crowded();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     s.run("labels.convert", &json!({"layer": "Countries"})).unwrap();
@@ -372,7 +373,8 @@ fn a_class_with_callouts_off_needs_no_line_fields() {
     let mark = s.notice_mark();
     let pasted = s.run("layer.pasteSymbology", &json!({"layer": "Countries Annotation"}));
     assert!(pasted.is_ok(), "{pasted:?}");
-    assert!(!dropped_line_notice(&s, mark), "no line was drawn, so none is lost");
+    assert!(!keeps_lines(&s, "Countries Annotation"), "the target has no FROM_X to start a line at");
+    assert!(dropped_line_notice(&s, mark), "a saved setting was cleared, so it is said");
     let target = s.map().layer_by_name("Countries Annotation").unwrap();
     assert!(!target.labels.default.callout_line_unread(&target.dataset));
 }
