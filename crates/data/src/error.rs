@@ -89,6 +89,11 @@ error_codes! {
         "A required command parameter was not supplied.",
         "Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.",
     ),
+    InvalidExpression => (
+        "error.invalid-expression",
+        "An expression could not be read because its syntax is invalid.",
+        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
+    ),
     InvalidParameter => (
         "error.invalid-parameter",
         "A supplied command parameter has an unsupported type, value or size.",
