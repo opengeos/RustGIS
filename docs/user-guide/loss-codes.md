@@ -799,15 +799,16 @@ such pages are.
 
 ### `approximated.label-repel` { #approximated.label-repel }
 
-Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, and crowded labels past the 300 one drawing moves apart together.
+Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, and crowded labels whose moving apart took more work than one drawing allows.
 
 **Where you see it:** a drawing or export of a map whose label class has `repel` set. One notice
 names each layer whose labels along a line, turned, curved, moved by hand, all shown or with
 duplicates removed weren't moved apart; another counts the crowded labels past the first 300 of a
-drawing. Those labels are placed as without `repel`: each takes the first free place its class
-offers, or is left out.
+drawing; a third counts the crowded labels left when moving them apart took more work than one
+drawing allows (a pile of many labels on one spot). Those labels are placed as without `repel`:
+each takes the first free place its class offers, or is left out.
 
-**What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where more than 300 are crowded, zoom in, or filter the layer so that fewer of them are drawn.
+**What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.
 
 ## Assumed
 

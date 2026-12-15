@@ -12081,7 +12081,7 @@ impl Repelled {
                     }
                 })
         };
-        let mut moved = repel::repel(&movers, &fixed, w, h);
+        let (mut moved, ended) = repel::repel(&movers, &fixed, w, h);
         // None the placement showed is left out: one the steps leave out goes back where it was
         // placed (its text there, or its icon alone where only that was shown), and one moved
         // onto a label put back goes back too, or is left out. (Those put back never meet: the
@@ -12117,6 +12117,22 @@ impl Repelled {
         // Kept only when it shows more of them than the placement did.
         let before = part.iter().filter(|s| self.placed.contains_key(&s.key)).count();
         let shown = moved.iter().zip(&back).filter(|(by, back)| by.is_some() || **back).count();
+        // A pass cut short by its bound on work says how many crowded labels it didn't move apart,
+        // those left out where they started for their `max_overlaps` aside: all the others where
+        // its result isn't kept. (A frame asked to stop says nothing: it is drawn again.)
+        if let repel::Ended::Bound(cut) = &ended {
+            let kept = shown > before;
+            let left = part.iter().zip(&moved).zip(cut).filter(|((s, by), cut)| **cut && crowded(s) && !(kept && by.is_some())).count();
+            if left > 0 {
+                approximations::note_loss(
+                    "repel_bounded".into(),
+                    rustgis_data::loss::LossCode::ApproximatedLabelRepel,
+                    format!(
+                        "{left} crowded label(s) were placed one at a time, as moving them apart took more work than one drawing allows"
+                    ),
+                );
+            }
+        }
         if shown <= before {
             return;
         }
@@ -15659,6 +15675,31 @@ mod tests {
         place_labels_with_previews(crowd(40), Vec::new(), Vec::new(), 400.0, 200.0, false, false);
         let said = approximations::take();
         assert!(!said.iter().any(|n| n.contains("crowded label(s)")), "{said:?}");
+    }
+
+    /// A pile that spends the pass's bound on work says how many crowded labels it didn't move
+    /// apart (#4528); a small crowd, moved apart within it, says nothing.
+    #[test]
+    fn repel_says_when_its_work_runs_out() {
+        let repel = rustgis_map::LabelRepel { max_overlaps: None, max_iterations: 10_000, ..rustgis_map::LabelRepel::default() };
+        let pile = |n: u64| {
+            (0..n).map(move |i| {
+                let mut l = label("Piled", 100.0, None, 0.0);
+                l.collide.callout_anchor = Some([0.0, 30.0]);
+                Candidate { repel: Some(repel), marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+            })
+        };
+        let bounded = |n: u64| {
+            let _ = approximations::take();
+            place_labels_with_previews(pile(n), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+            approximations::take().into_iter().filter(|n| n.contains("took more work than one drawing allows")).collect::<Vec<_>>()
+        };
+        let said = bounded(120);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedLabelRepel));
+        let left: usize = said[0].text.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        assert!((1..=120).contains(&left), "{}", said[0].text);
+        assert!(bounded(3).is_empty());
     }
 
     /// A lock keeps repelled labels where the pass put them, their lines too, and replays them

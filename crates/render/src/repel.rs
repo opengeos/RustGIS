@@ -149,12 +149,28 @@ fn push(a: &[f32; 4], b: &[f32; 4], direction: RepelDirection, after: bool) -> [
     }
 }
 
+/// How the steps of [`repel`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// They ran: the labels stopped moving, or their classes' steps were all taken.
+    Ran,
+    /// Their bound on work ([`MOST_PAIRS`]) was spent: the steps stopped where they were, or a
+    /// look before or after them that couldn't finish kept none moved. For each label, whether
+    /// the bound may have kept it from being moved apart: all but those left out where they
+    /// started, crowded by more than their `max_overlaps` (all of them, where a look before the
+    /// steps couldn't finish).
+    Bound(Vec<bool>),
+    /// The frame was asked to stop: none moved.
+    Asked,
+}
+
 /// Moves `movers` apart in a `w` × `h` view, keeping off what `fixed` says. Each one's offset from
 /// where it started, in their order, or none for one left out: crowded by more than its
 /// `max_overlaps` others where it started, or still overlapping another (one before it in the
 /// list wins), something fixed or its own point once the steps are done; none at all in a frame
-/// asked to stop.
-pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<Option<[f32; 2]>> {
+/// asked to stop or where a look before or after the steps couldn't finish. With it, how the
+/// steps ended.
+pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> (Vec<Option<[f32; 2]>>, Ended) {
     let n = movers.len();
     let padded: Vec<[f32; 4]> = movers.iter().map(|m| grown(&m.text, m.repel.box_padding / 2.0)).collect();
     let mut hits = Vec::new();
@@ -168,7 +184,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         hits.clear();
         let looked = fixed(i, &padded[i], movers[i].repel.point_padding, pairs_left, &mut hits);
         if looked > pairs_left {
-            return vec![None; n];
+            return (vec![None; n], Ended::Bound(vec![true; n]));
         }
         pairs_left -= looked;
         let others = (0..n).filter(|&j| j != i && overlaps(&padded[i], &padded[j])).count();
@@ -195,7 +211,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         // A frame asked to stop (gone out of date on screen, or an export cancelled) keeps none
         // moved: its caller keeps them where they were placed one at a time.
         if step % STOP_EVERY == 0 && (rustgis_data::progress::check().is_err() || crate::cancel::requested()) {
-            return vec![None; n];
+            return (vec![None; n], Ended::Asked);
         }
         let settling = step >= settle_from;
         for &i in &active {
@@ -330,7 +346,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         hits.clear();
         let looked = fixed(i, &b, (m.repel.point_padding - TOLERANCE).max(0.0), looks_left, &mut hits);
         if looked > looks_left {
-            return vec![None; n];
+            return (vec![None; n], Ended::Bound(dropped.iter().map(|d| !d).collect()));
         }
         looks_left -= looked;
         let text = moved(&m.text, at[i]);
@@ -343,7 +359,9 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, w: f32, h: f32) -> Vec<
         kept.push(b);
         out.push(Some(at[i]));
     }
-    out
+    // (The steps stop as soon as their bound is spent, the step under way left unapplied.)
+    let ended = if pairs_left == 0 { Ended::Bound(dropped.iter().map(|d| !d).collect()) } else { Ended::Ran };
+    (out, ended)
 }
 
 #[cfg(test)]
@@ -362,7 +380,7 @@ mod tests {
     #[test]
     fn two_labels_on_top_of_each_other_move_apart() {
         let movers = [mover([100.0, 100.0, 160.0, 112.0]), mover([110.0, 104.0, 170.0, 116.0])];
-        let out = repel(&movers, &none, 400.0, 300.0);
+        let out = repel(&movers, &none, 400.0, 300.0).0;
         let [Some(a), Some(b)] = out[..] else { panic!("both kept: {out:?}") };
         let (ta, tb) = (moved(&movers[0].text, a), moved(&movers[1].text, b));
         assert!(!overlaps(&ta, &tb), "{ta:?} {tb:?}");
@@ -374,7 +392,7 @@ mod tests {
     /// A label clear of everything stays where it starts.
     #[test]
     fn a_free_label_stays() {
-        let out = repel(&[mover([10.0, 10.0, 50.0, 20.0]), mover([200.0, 10.0, 240.0, 20.0])], &none, 400.0, 300.0);
+        let out = repel(&[mover([10.0, 10.0, 50.0, 20.0]), mover([200.0, 10.0, 240.0, 20.0])], &none, 400.0, 300.0).0;
         assert_eq!(out, [Some([0.0, 0.0]), Some([0.0, 0.0])]);
     }
 
@@ -382,7 +400,7 @@ mod tests {
     #[test]
     fn the_heavier_moves_less() {
         let heavy = Mover { weight: 9, ..mover([100.0, 100.0, 160.0, 112.0]) };
-        let out = repel(&[heavy, mover([100.0, 106.0, 160.0, 118.0])], &none, 400.0, 300.0);
+        let out = repel(&[heavy, mover([100.0, 106.0, 160.0, 118.0])], &none, 400.0, 300.0).0;
         let [Some(a), Some(b)] = out[..] else { panic!("{out:?}") };
         assert!(a[1].abs() < b[1].abs(), "{a:?} {b:?}");
     }
@@ -392,7 +410,7 @@ mod tests {
     fn a_direction_holds_labels_to_one_axis() {
         let x = LabelRepel { direction: RepelDirection::X, ..LabelRepel::default() };
         let movers = [Mover { repel: x, ..mover([100.0, 100.0, 160.0, 112.0]) }, Mover { repel: x, ..mover([110.0, 100.0, 170.0, 112.0]) }];
-        let out = repel(&movers, &none, 400.0, 300.0);
+        let out = repel(&movers, &none, 400.0, 300.0).0;
         assert!(out.iter().all(|o| o.is_some_and(|[_, dy]| dy == 0.0)), "{out:?}");
         let [Some(a), Some(b)] = out[..] else { panic!("{out:?}") };
         assert!(!overlaps(&moved(&movers[0].text, a), &moved(&movers[1].text, b)));
@@ -409,12 +427,12 @@ mod tests {
             }
             1
         };
-        let out = repel(&[mover([100.0, 90.0, 160.0, 102.0])], &fixed, 400.0, 300.0);
+        let out = repel(&[mover([100.0, 90.0, 160.0, 102.0])], &fixed, 400.0, 300.0).0;
         let [Some(a)] = out[..] else { panic!("{out:?}") };
         assert!(90.0 + a[1] >= 100.0, "below the wall: {a:?}");
         // Held across, it can't get off.
         let y = LabelRepel { direction: RepelDirection::X, ..LabelRepel::default() };
-        let out = repel(&[Mover { repel: y, ..mover([100.0, 90.0, 160.0, 102.0]) }], &fixed, 400.0, 300.0);
+        let out = repel(&[Mover { repel: y, ..mover([100.0, 90.0, 160.0, 102.0]) }], &fixed, 400.0, 300.0).0;
         assert_eq!(out, [None]);
     }
 
@@ -430,8 +448,8 @@ mod tests {
             1
         };
         let one = LabelRepel { max_iterations: 1, ..LabelRepel::default() };
-        assert_eq!(repel(&[Mover { repel: one, ..mover([100.0, 88.0, 160.0, 100.0]) }], &fixed, 400.0, 300.0), [None]);
-        assert!(repel(&[mover([100.0, 88.0, 160.0, 100.0])], &fixed, 400.0, 300.0)[0].is_some());
+        assert_eq!(repel(&[Mover { repel: one, ..mover([100.0, 88.0, 160.0, 100.0]) }], &fixed, 400.0, 300.0).0, [None]);
+        assert!(repel(&[mover([100.0, 88.0, 160.0, 100.0])], &fixed, 400.0, 300.0).0[0].is_some());
     }
 
     /// A class of few steps, all of them without the pull, still moves its labels apart: the
@@ -441,7 +459,8 @@ mod tests {
         let few = LabelRepel { max_iterations: 60, ..LabelRepel::default() };
         let movers =
             [Mover { repel: few, ..mover([100.0, 100.0, 160.0, 112.0]) }, Mover { repel: few, ..mover([110.0, 104.0, 170.0, 116.0]) }];
-        let out = repel(&movers, &none, 400.0, 300.0);
+        let (out, ended) = repel(&movers, &none, 400.0, 300.0);
+        assert_eq!(ended, Ended::Ran);
         let [Some(a), Some(b)] = out[..] else { panic!("{out:?}") };
         assert!(!overlaps(&moved(&movers[0].text, a), &moved(&movers[1].text, b)));
     }
@@ -457,8 +476,25 @@ mod tests {
             if most < MOST_PAIRS { most.saturating_add(1) } else { 0 }
         };
         let movers = [mover([100.0, 100.0, 160.0, 112.0]), mover([110.0, 104.0, 170.0, 116.0])];
-        assert_eq!(repel(&movers, &fixed, 400.0, 300.0), [Some([0.0, 0.0]), None]);
+        assert_eq!(repel(&movers, &fixed, 400.0, 300.0), (vec![Some([0.0, 0.0]), None], Ended::Bound(vec![true; 2])));
         assert!(most_given.get() < MOST_PAIRS, "{}", most_given.get());
+    }
+
+    /// The labels the spent bound may have kept from moving apart leave out one crowded by more
+    /// than its `max_overlaps` where it started: it was never moved.
+    #[test]
+    fn the_bound_spent_leaves_out_those_crowded_where_they_start() {
+        let fixed = |_: usize, _: &[f32; 4], _: f32, most: u64, _: &mut Vec<[f32; 4]>| {
+            if most < MOST_PAIRS { most.saturating_add(1) } else { 0 }
+        };
+        let alone = LabelRepel { max_overlaps: Some(0), ..LabelRepel::default() };
+        let movers = [
+            mover([100.0, 100.0, 160.0, 112.0]),
+            mover([110.0, 104.0, 170.0, 116.0]),
+            Mover { repel: alone, ..mover([90.0, 96.0, 150.0, 108.0]) },
+        ];
+        let (_, ended) = repel(&movers, &fixed, 400.0, 300.0);
+        assert_eq!(ended, Ended::Bound(vec![true, true, false]));
     }
 
     /// A look that can't finish within its bound, before the steps or after them, keeps none
@@ -477,11 +513,15 @@ mod tests {
                 looks.set(looks.get() + 1);
                 if looks.get() == past { most.saturating_add(1) } else { 0 }
             };
-            assert_eq!(repel(&movers(max_overlaps), &fixed, 400.0, 300.0), [None, None], "{max_overlaps:?}");
+            assert_eq!(
+                repel(&movers(max_overlaps), &fixed, 400.0, 300.0),
+                (vec![None, None], Ended::Bound(vec![true; 2])),
+                "{max_overlaps:?}"
+            );
         }
         // A look that ends at its bound has finished.
         let fixed = |_: usize, _: &[f32; 4], _: f32, most: u64, _: &mut Vec<[f32; 4]>| most;
-        assert_eq!(repel(&movers(None), &fixed, 400.0, 300.0)[0], Some([0.0, 0.0]));
+        assert_eq!(repel(&movers(None), &fixed, 400.0, 300.0).0[0], Some([0.0, 0.0]));
     }
 
     /// A label of a class of few steps moved with others of more takes the last of its own steps
@@ -499,7 +539,7 @@ mod tests {
         let many = LabelRepel { max_iterations: 2000, ..LabelRepel::default() };
         let movers =
             [Mover { repel: few, ..mover([100.0, 88.0, 160.0, 100.0]) }, Mover { repel: many, ..mover([100.0, 250.0, 160.0, 262.0]) }];
-        let out = repel(&movers, &fixed, 400.0, 300.0);
+        let out = repel(&movers, &fixed, 400.0, 300.0).0;
         assert!(out[0].is_some_and(|[_, dy]| 88.0 + dy >= 100.0), "{out:?}");
     }
 
@@ -508,9 +548,9 @@ mod tests {
     #[test]
     fn a_label_out_of_the_view_is_left_out() {
         let y = LabelRepel { direction: RepelDirection::Y, ..LabelRepel::default() };
-        let out = repel(&[Mover { repel: y, ..mover([450.0, 100.0, 510.0, 112.0]) }], &none, 400.0, 300.0);
+        let out = repel(&[Mover { repel: y, ..mover([450.0, 100.0, 510.0, 112.0]) }], &none, 400.0, 300.0).0;
         assert_eq!(out, [None]);
-        assert!(repel(&[Mover { repel: y, ..mover([350.0, 100.0, 410.0, 112.0]) }], &none, 400.0, 300.0)[0].is_some());
+        assert!(repel(&[Mover { repel: y, ..mover([350.0, 100.0, 410.0, 112.0]) }], &none, 400.0, 300.0).0[0].is_some());
     }
 
     /// A label crowded by more than its most overlaps where it starts is left out, and takes no
@@ -520,11 +560,11 @@ mod tests {
         let few = LabelRepel { max_overlaps: Some(1), ..LabelRepel::default() };
         let movers: Vec<Mover> =
             (0..3).map(|i| Mover { repel: few, ..mover([100.0 + i as f32 * 4.0, 100.0, 160.0 + i as f32 * 4.0, 112.0]) }).collect();
-        let out = repel(&movers, &none, 400.0, 300.0);
+        let out = repel(&movers, &none, 400.0, 300.0).0;
         assert_eq!(out.iter().filter(|o| o.is_none()).count(), 3, "each overlaps two: {out:?}");
         let all = LabelRepel { max_overlaps: None, ..few };
         let movers: Vec<Mover> = movers.into_iter().map(|m| Mover { repel: all, ..m }).collect();
-        assert!(repel(&movers, &none, 400.0, 300.0).iter().all(Option::is_some));
+        assert!(repel(&movers, &none, 400.0, 300.0).0.iter().all(Option::is_some));
     }
 
     /// A frame asked to stop moves none: they stay where they were placed one at a time.
@@ -533,7 +573,7 @@ mod tests {
         let movers = [mover([100.0, 100.0, 160.0, 112.0]), mover([110.0, 104.0, 170.0, 116.0])];
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let _stop = crate::cancel::install(flag);
-        assert_eq!(repel(&movers, &none, 400.0, 300.0), [None, None]);
+        assert_eq!(repel(&movers, &none, 400.0, 300.0).0, [None, None]);
     }
 
     /// Labels piled on one spot with no most overlaps end: some kept, none over another, the same
@@ -552,7 +592,7 @@ mod tests {
     }
 
     fn repel_all(movers: &[Mover]) -> Vec<Option<[f32; 2]>> {
-        repel(movers, &none, 400.0, 300.0)
+        repel(movers, &none, 400.0, 300.0).0
     }
 
     /// The same labels always end in the same places.
@@ -570,8 +610,8 @@ mod tests {
                 ])
             })
             .collect();
-        let a = repel(&movers, &none, 400.0, 300.0);
+        let a = repel(&movers, &none, 400.0, 300.0).0;
         assert!(a.iter().all(Option::is_some), "{a:?}");
-        assert_eq!(a, repel(&movers, &none, 400.0, 300.0));
+        assert_eq!(a, repel(&movers, &none, 400.0, 300.0).0);
     }
 }
