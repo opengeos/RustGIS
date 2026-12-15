@@ -857,8 +857,8 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // back: the setting goes whatever state the layer's labels are in (kept, it would name fields
     // that aren't there), and is said, as saved data (#4558). Pasted symbology is
     // dropped here too: the paste refuses a missing field only when the copied labels are on.
-    // (A layer with no fields yet takes them from its source later, as when opening: nothing is dropped.)
-    if !l.dataset.fields.is_empty() {
+    // (A layer whose fields come later, from its source, as when opening: nothing is dropped.)
+    if !l.fields_come_later() {
         put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
     }
     if as_given {

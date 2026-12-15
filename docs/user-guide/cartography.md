@@ -1129,7 +1129,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   distance from the line are left out, and the conversion says how many, and how many of them
   belong to a class that repeats along lines (each becomes one point).
   A label the map draws a line from back to its feature (one a callout moved, or one moved by hand
-  in a class with callouts) keeps that line: the annotation gets two number fields,
+  in a class with callouts; not one along a line, which becomes a point at its line's middle
+  vertex and gets none) keeps that line: the annotation gets two number fields,
   `FROM_X` and `FROM_Y`, holding the feature's place in longitude and latitude as the map drew it,
   and its classes draw the line from there to the text, with the length and style of the class's
   callouts at the conversion. The fields exist only when the map draws such a line, and are empty

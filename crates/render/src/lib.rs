@@ -9256,6 +9256,7 @@ fn render_frame_attempt(
                             // isn't in view.
                             if let Some((fx, fy)) = first
                                 && !own_seen
+                                && from.is_none()
                             {
                                 anchor = Some((f64::from(fx), f64::from(fy)));
                             }

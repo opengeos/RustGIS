@@ -1221,7 +1221,7 @@ mod tests {
                         stroke_repairs: Default::default(),
                         levels_unread: 0,
                     });
-                    (if family == "graduated" { 32 } else { 38 }, 256 * size_of::<(f64, Rgba)>())
+                    (if family == "graduated" { 36 } else { 42 }, 256 * size_of::<(f64, Rgba)>())
                 }
             };
             let added = super::owned_buffer_bytes(&project) - before;

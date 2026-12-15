@@ -1735,6 +1735,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // it labels with Default's field instead. A class clause naming it no longer reads, and takes
     // no features, which go on to the next class: it is kept to edit, not dropped with its text
     // symbol; a class whose clause would read its twin was turned off above.
+    // A class whose callout lines start at the deleted field loses its line setting: it can't come
+    // back. Counted before Default starts again, which clears its own.
+    let lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let mut restart_note = None;
     if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
@@ -1757,8 +1760,6 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Another class on the deleted field labels with Default's field instead, said (#1955). One
     // whose text is an expression shows the same text either way.
     let moved = l.labels.repoint_fields(&l.dataset, names_removed);
-    // A class whose callout lines start at the deleted field loses its line setting: it can't come back.
-    let lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let lines_note = (!lines_gone.is_empty()).then(|| {
         NoticeText::format(
             "{layer}: the callout lines of its label class(es) {classes} started at the deleted field {field}, so their line setting is removed",

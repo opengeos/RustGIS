@@ -509,6 +509,13 @@ fn next_layer_instance() -> u64 {
 }
 
 impl Layer {
+    /// Whether the fields it will read haven't come yet: a streamed, linked or raster layer holds
+    /// none until its source gives them. A layer with no fields and none coming (one with only
+    /// geometry) has what it will ever have.
+    pub fn fields_come_later(&self) -> bool {
+        self.dataset.fields.is_empty() && (self.source.is_some() || self.raster.is_some() || self.dataset.source.is_some())
+    }
+
     /// Clears transient read repairs after their retained layer has reported them.
     pub fn clear_read_counts(&mut self) {
         self.levels_unread = LevelsUnread::default();

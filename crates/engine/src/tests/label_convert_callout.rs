@@ -379,10 +379,11 @@ fn a_class_with_callouts_off_needs_no_line_fields_but_a_dropped_setting_is_said(
     assert!(!target.labels.default.callout_line_unread(&target.dataset));
 }
 
-/// A style put on a layer with no fields yet keeps its line setting: the fields come from the
-/// source later, as when a project opens, so nothing is dropped or said (#4558).
+/// A style put on a layer whose fields come later (from its source) keeps its line setting, as
+/// when a project opens; on one with no fields and none coming (only geometry) the setting can't
+/// be read, so it is dropped and said (#4558).
 #[test]
-fn a_style_put_on_a_layer_with_no_fields_yet_keeps_its_line_setting() {
+fn a_style_put_on_a_layer_with_no_fields_keeps_its_line_setting_only_if_a_source_will_give_them() {
     let mut s = crowded();
     s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
     let ann = s.map().layer_by_name("Cities Annotation").unwrap();
@@ -396,11 +397,49 @@ fn a_style_put_on_a_layer_with_no_fields_yet_keeps_its_line_setting() {
         stroke_repairs: Default::default(),
     };
     s.project.styles.push(style);
+    let coming = rustgis_data::Dataset::new("Coming", rustgis_data::GeometryType::Point, vec![]);
+    let id = s.map_mut().add_dataset(coming);
+    s.map_mut().layer_mut(id).unwrap().dataset.source = Some("later.geojson".into());
+    let mark = s.notice_mark();
+    s.run("style.apply", &json!({"layer": "Coming", "name": "lines"})).unwrap();
+    assert!(keeps_lines(&s, "Coming") && !dropped_line_notice(&s, mark));
     let bare = rustgis_data::Dataset::new("Bare", rustgis_data::GeometryType::Point, vec![]);
     s.map_mut().add_dataset(bare);
     let mark = s.notice_mark();
     s.run("style.apply", &json!({"layer": "Bare", "name": "lines"})).unwrap();
-    assert!(keeps_lines(&s, "Bare") && !dropped_line_notice(&s, mark));
+    assert!(!keeps_lines(&s, "Bare") && dropped_line_notice(&s, mark));
+}
+
+/// Opening says a kept line setting a layer with no fields can't read, unless its fields come
+/// later from a source (#4558).
+#[test]
+fn opening_a_layer_with_no_fields_says_its_line_setting_unless_a_source_gives_them() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let mut layer = s.map().layer_by_name("Cities Annotation").unwrap().clone();
+    layer.dataset = rustgis_data::Dataset::new("Bare", rustgis_data::GeometryType::Point, vec![]);
+    layer.labels.enabled = true;
+    let said = |l: &rustgis_map::Layer| {
+        crate::project::label_losses::effect_notices(std::iter::once(l))
+            .iter()
+            .any(|(code, _)| *code == rustgis_data::loss::LossCode::DroppedCalloutLine)
+    };
+    assert!(said(&layer), "no fields and none coming: the setting can't be read");
+    layer.dataset.source = Some("later.geojson".into());
+    assert!(!said(&layer), "its fields come from the source later");
+}
+
+/// Deleting a field Default labels with, which also starts its line, says the line setting is
+/// gone: Default starts again, which clears it (#4558).
+#[test]
+fn deleting_the_field_default_labels_with_and_starts_its_line_at_says_the_line_is_gone() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().labels.default.field = "FROM_X".into();
+    let mark = s.notice_mark();
+    s.run("edit.deleteField", &json!({"layer": "Cities Annotation", "field": "FROM_X"})).unwrap();
+    assert!(dropped_line_notice(&s, mark));
 }
 
 /// A class with callouts off draws no line, so the annotation gives it no line setting; a class

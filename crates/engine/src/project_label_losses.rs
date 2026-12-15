@@ -812,9 +812,9 @@ pub(crate) fn effect_notices<'a>(
         }
         // Callout lines that start at fields the layer doesn't give as numbers (a project written
         // by hand, or fields a source lost): kept, and drawn without a line until they return. A
-        // layer with no saved fields takes them from its source later, and labels that are off
-        // draw nothing, so neither says anything (#4558).
-        if l.labels.enabled && !l.dataset.fields.is_empty() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
+        // layer whose fields come later from its source, and labels that are off draw nothing, so
+        // neither says anything (#4558).
+        if l.labels.enabled && !l.fields_come_later() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
             unread_lines.push(&l.name);
         }
     }
