@@ -400,6 +400,10 @@ pub struct Style {
     /// taken back where the layer they go on draws neither ([`Style::not_grouped`]). Import
     /// metadata only.
     pub grouping_notes: Vec<(NoteKind, Option<LossCode>, String)>,
+    /// Its renderer draws no feature (QGIS's null renderer, or a rule-based one with no rule that
+    /// draws): a point cluster or displacement renderer around it has no point to group, as in
+    /// QGIS. Import metadata only.
+    pub draws_nothing: bool,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields

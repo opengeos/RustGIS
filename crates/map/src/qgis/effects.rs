@@ -38,6 +38,13 @@ impl Effects {
 /// glow, with what doesn't read that way noted on `layer`. `None` when it has none on, or only
 /// the plain drawing QGIS's stack starts with.
 pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut Report) -> Option<Effects> {
+    read_taking(node, reference, layer, report, (true, true))
+}
+
+/// [`read`] for a layer that takes the stack's shadow, its glow, or each (`take`; one it has
+/// already from a renderer around this one it doesn't): how one it doesn't take would be drawn
+/// isn't said, only what of the stack is left out.
+pub(super) fn read_taking(node: Node, reference: Option<f64>, layer: &str, report: &mut Report, take: (bool, bool)) -> Option<Effects> {
     if !super::has_effect(node) {
         return None;
     }
@@ -51,6 +58,8 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
     // A nested stack keeps its switch as an attribute: off where it says so.
     let on = |e: &Node| e.attribute("enabled") != Some("0") && prop(&props(*e), "enabled").is_none_or(|v| v == "1");
     let mut out = Effects::default();
+    // The notes of a shadow or glow not taken, not said.
+    let mut unsaid = Report::default();
     let mut unread: Vec<&'static str> = Vec::new();
     let mut source = false;
     let mut over_source = false;
@@ -64,14 +73,14 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
             "dropShadow" if draws => {
                 over_source |= source;
                 match out.shadow {
-                    None => out.shadow = Some(shadow(&p, reference, layer, report)),
+                    None => out.shadow = Some(shadow(&p, reference, layer, if take.0 { &mut *report } else { &mut unsaid })),
                     Some(_) => second = true,
                 }
             }
             "outerGlow" if draws => {
                 over_source |= source;
                 match out.glow {
-                    None => out.glow = Some(glow(&p, reference, layer, report)),
+                    None => out.glow = Some(glow(&p, reference, layer, if take.1 { &mut *report } else { &mut unsaid })),
                     Some(_) => second = true,
                 }
             }
@@ -93,10 +102,12 @@ pub(super) fn read(node: Node, reference: Option<f64>, layer: &str, report: &mut
     if second {
         dropped(report, layer, "a second drop shadow or outer glow in one effect stack");
     }
-    if over_source {
+    // How the stack is drawn, said where the layer takes one of its effects.
+    let taken = (out.shadow.is_some() && take.0) || (out.glow.is_some() && take.1);
+    if over_source && taken {
         approximated(report, layer, "drop shadows and outer glows drawn over its symbols, drawn under them");
     }
-    if !out.is_empty() && !source {
+    if taken && !source {
         approximated(report, layer, "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them");
     }
     (!out.is_empty()).then_some(out)
