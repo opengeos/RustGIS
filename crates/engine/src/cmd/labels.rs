@@ -1470,6 +1470,22 @@ pub(crate) fn has_label_text(l: &rustgis_map::Layer, scale: f64) -> bool {
     })
 }
 
+/// What a label the map draws a callout line from keeps of it: the point its line starts at, and
+/// whether the line is lost because that point couldn't be given in longitude and latitude, which
+/// is counted and said (#4558). A label with no line, or not placed, loses nothing.
+fn kept_line(drawn: Option<&Site>) -> (Option<Coord>, bool) {
+    let from = drawn.and_then(|site| site.from);
+    (from, drawn.is_some() && from.is_none())
+}
+
+/// The notice for `n` callout lines of layer `name` that couldn't be kept.
+fn lost_lines_note(name: &str, n: usize) -> NoticeText {
+    NoticeText::format(
+        "{name}: {n} callout line(s) couldn't be kept (the feature's point has no longitude and latitude), so those labels have no line",
+        [("name", name.to_string().into()), ("n", n.to_string().into())],
+    )
+}
+
 /// A label as the map placed it: its middle in longitude/latitude, its angle in degrees
 /// clockwise when it was turned, and the form it took to fit (#3779, #3898).
 struct Site {
@@ -1876,9 +1892,9 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
                 // The feature's own point, in longitude and latitude, for a label the map draws a line from.
                 let moved_by_callout = by_callout(i) && !along_line;
                 let drawn = site.filter(|site| moved_by_callout && site.callout);
-                let from = drawn.and_then(|site| site.from);
+                let (from, lost) = kept_line(drawn);
                 kept_callouts += usize::from(from.is_some());
-                lost_callouts += usize::from(drawn.is_some() && from.is_none());
+                lost_callouts += usize::from(lost);
                 let [x, y] = from.map_or([Attr::Null, Attr::Null], |c| [Attr::Float(c.x), Attr::Float(c.y)]);
                 attrs.extend([x, y]);
             }
@@ -2070,12 +2086,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
             [("name", ds.name.clone().into()), ("n", kept_callouts.to_string().into())],
         )
     });
-    let callouts_lost_note = (lost_callouts > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} callout line(s) couldn't be kept (the feature's point has no longitude and latitude), so those labels have no line",
-            [("name", ds.name.clone().into()), ("n", lost_callouts.to_string().into())],
-        )
-    });
+    let callouts_lost_note = (lost_callouts > 0).then(|| lost_lines_note(&ds.name, lost_callouts));
     if let Some(held) = held {
         s.notify(held, false);
     }
@@ -2132,4 +2143,30 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         unread.say(s);
     }
     Ok(json!({"layer": new_id, "annotations": n}))
+}
+
+#[cfg(test)]
+mod callout_line_tests {
+    use super::*;
+
+    fn site(callout: bool, from: Option<Coord>) -> Site {
+        Site { at: None, angle: None, text: None, size: None, callout, from }
+    }
+
+    /// A line whose start the map couldn't give in longitude and latitude (the inverse projection
+    /// failed or wasn't finite) is lost and counted; one that has it is kept; a label with no line
+    /// or not placed loses nothing (#4558).
+    #[test]
+    fn a_line_without_a_start_is_lost_and_one_with_it_is_kept() {
+        let start = Coord::new(1.5, -2.5);
+        assert_eq!(kept_line(Some(&site(true, Some(start)))), (Some(start), false));
+        assert_eq!(kept_line(Some(&site(true, None))), (None, true));
+        assert_eq!(kept_line(None), (None, false), "not placed: no line either side");
+    }
+
+    #[test]
+    fn the_lost_line_notice_names_the_layer_and_the_count() {
+        let said = lost_lines_note("Cities", 3).english();
+        assert!(said.starts_with("Cities: 3 callout line(s) couldn't be kept"), "{said}");
+    }
 }
