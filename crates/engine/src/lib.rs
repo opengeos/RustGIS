@@ -2455,12 +2455,12 @@ impl Session {
             if !history_deferred && (history_grew || (res.is_ok() && self.history_position() != history_before)) {
                 self.trim_undo_memory();
             }
-            // Reads kept of layers since removed, replaced or loaded go before what is held is counted,
-            // and those that would lower what the next job plans for.
+            // Reads kept of layers since removed, replaced or loaded go before what is held is counted.
             self.kept_read.retain_layers(&self.project);
-            self.kept_read.make_way(|_, _| false);
             // What the session holds now, for the limits that plan for what is left (#2431).
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
+            // Then the reads kept that would lower what the next job plans for, against what is held now.
+            self.kept_read.make_way(|_, _| false);
             // And the coordinate systems that needed a missing datum grid, after every command:
             // those said before again when its data went through them, not when it only drew.
             if self.converts_data(id) {
