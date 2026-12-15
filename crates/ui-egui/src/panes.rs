@@ -4398,6 +4398,49 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
     }
 }
 
+/// A resolved input binding for a tool form, kept across its asynchronous output pickers.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum GpBinding {
+    Layer(u32, u64),
+    Table(u32, u64),
+}
+
+/// Resolves the tool form's non-empty layer/table inputs to live identities before a picker opens.
+#[cfg(not(target_arch = "wasm32"))]
+fn input_bindings(app: &RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec) -> Vec<(&'static str, GpBinding)> {
+    let map = app.session.map();
+    spec.params
+        .iter()
+        .filter_map(|p| {
+            let value = app.gp.values.get(p.name).filter(|v| !v.trim().is_empty())?;
+            match p.kind {
+                ParamKind::Layer => {
+                    if let Some(id) = app.gp.tables.get(p.name).copied() {
+                        app.session.project.table(id).map(|t| (p.name, GpBinding::Table(id, t.instance_id())))
+                    } else {
+                        map.layer_by_name(value).map(|l| (p.name, GpBinding::Layer(l.id, l.instance_id())))
+                    }
+                }
+                ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::RasterLayer | ParamKind::VectorLayer => {
+                    map.layer_by_name(value).map(|l| (p.name, GpBinding::Layer(l.id, l.instance_id())))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether every captured input binding still resolves to the same live layer/table.
+#[cfg(not(target_arch = "wasm32"))]
+fn bindings_alive(app: &RustGisApp, bindings: &[(&'static str, GpBinding)]) -> bool {
+    let map = app.session.map();
+    bindings.iter().all(|(_, binding)| match binding {
+        GpBinding::Layer(id, instance) => map.layer(*id).is_some_and(|l| l.instance_id() == *instance),
+        GpBinding::Table(id, instance) => app.session.project.table(*id).is_some_and(|t| t.instance_id() == *instance),
+    })
+}
+
 /// Fills a blank Save File output through Save As, one after another, then starts the tool run.
 /// Cancelling leaves the tool unrun.
 #[cfg(not(target_arch = "wasm32"))]
@@ -4407,9 +4450,10 @@ fn finish_tool_run(
     ctx: egui::Context,
     opened: u64,
     owner: crate::dialogs::MapOwner,
+    bindings: Vec<(&'static str, GpBinding)>,
 ) -> Result<Value, String> {
     let generation = app.gp.generation;
-    if app.session.opened != opened || app.gp.tool != Some(spec.id) || !owner.holds(&app.session) {
+    if app.session.opened != opened || app.gp.tool != Some(spec.id) || !owner.holds(&app.session) || !bindings_alive(app, &bindings) {
         if app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
             app.gp.picking_save = None;
         }
@@ -4439,8 +4483,12 @@ fn finish_tool_run(
                     crate::stale_pick(app, crate::tl!("the project, map or tool"));
                     return Ok(Value::Null);
                 }
+                if !bindings_alive(app, &bindings) {
+                    crate::stale_pick(app, crate::tl!("the input layer or table"));
+                    return Ok(Value::Null);
+                }
                 app.gp.values.insert(param, path);
-                finish_tool_run(app, spec, next, opened, owner)
+                finish_tool_run(app, spec, next, opened, owner, bindings)
             });
             if result.is_err() && app.gp.generation == generation && app.gp.picking_save == Some(spec.id) {
                 app.gp.picking_save = None;
@@ -4928,7 +4976,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let owner = crate::dialogs::MapOwner::of(&app.session);
-                let _ = finish_tool_run(app, spec, ui.ctx().clone(), app.session.opened, owner);
+                let bindings = input_bindings(app, spec);
+                let _ = finish_tool_run(app, spec, ui.ctx().clone(), app.session.opened, owner, bindings);
             }
             #[cfg(target_arch = "wasm32")]
             launch_tool_form(app, spec, ui.ctx());

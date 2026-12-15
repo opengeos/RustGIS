@@ -1943,6 +1943,16 @@ const CAPTURE_MIN_DPI: f64 = 36.0;
 /// hands over on coming back is taken whole into a track.
 pub const FIXES_KEPT: usize = 200_000;
 
+/// Removes offline areas made for a field package that wasn't saved, and marks the project
+/// unsaved when that changes what it holds.
+fn rollback_offline_areas(app: &mut RustGisApp, ids: &[String]) {
+    let before = app.session.project.offline_areas.len();
+    rustgis_engine::cmd::field::forget_areas(&mut app.session, ids);
+    if app.session.project.offline_areas.len() != before {
+        app.session.mark_unsaved();
+    }
+}
+
 /// Says a path picked for an action was not used because what it was for changed meanwhile.
 pub(crate) fn stale_pick(app: &mut RustGisApp, what: &str) {
     app.session.notify(i18n::fmt("Not used: {what} changed while the picker was open. Choose it again.", &[("what", what)]), true);
@@ -7166,7 +7176,7 @@ impl RustGisApp {
                             rustgis_engine::cmd::field::forget_new_areas(&mut self.session, areas);
                             self.session.notify(e.clone(), true);
                         })?;
-                let made_areas: Vec<String> = self.session.project.offline_areas.iter().skip(areas).map(|a| a.name.clone()).collect();
+                let made_areas: Vec<String> = self.session.project.offline_areas.iter().skip(areas).map(|a| a.id.clone()).collect();
                 if self.services.download.is_some() {
                     // Not handed over (the failure is said): the area made for it goes too.
                     if self.download(&name, bytes) {
@@ -7174,11 +7184,11 @@ impl RustGisApp {
                             self.session.say(note);
                         }
                     } else {
-                        rustgis_engine::cmd::field::forget_areas(&mut self.session, &made_areas);
+                        rollback_offline_areas(self, &made_areas);
                     }
                     // An offline area made for the package is a change to the project, to be saved:
                     // Bring Back needs it. (Saving here runs no command, so nothing else marks it.)
-                    if made_areas.iter().any(|name| self.session.project.offline_areas.iter().any(|a| a.name == *name)) {
+                    if made_areas.iter().any(|id| self.session.project.offline_areas.iter().any(|a| a.id == *id)) {
                         self.session.mark_unsaved();
                     }
                 } else {
@@ -7188,7 +7198,7 @@ impl RustGisApp {
                     return self.ask_save(&name, &[ext], &label, move |app, picked| {
                         let Some(path) = picked else {
                             if app.session.opened == opened {
-                                rustgis_engine::cmd::field::forget_areas(&mut app.session, &made_areas);
+                                rollback_offline_areas(app, &made_areas);
                             }
                             return Ok(Value::Null);
                         };
@@ -7197,14 +7207,14 @@ impl RustGisApp {
                             return Ok(Value::Null);
                         }
                         if let Err(e) = rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), &bytes) {
-                            rustgis_engine::cmd::field::forget_areas(&mut app.session, &made_areas);
+                            rollback_offline_areas(app, &made_areas);
                             return Err(e.to_string());
                         }
                         for note in notes {
                             app.session.say(note);
                         }
                         app.session.notify(i18n::fmt("Saved {name}", &[("name", &path)]), false);
-                        if made_areas.iter().any(|name| app.session.project.offline_areas.iter().any(|a| a.name == *name)) {
+                        if made_areas.iter().any(|id| app.session.project.offline_areas.iter().any(|a| a.id == *id)) {
                             app.session.mark_unsaved();
                         }
                         Ok(Value::Null)
