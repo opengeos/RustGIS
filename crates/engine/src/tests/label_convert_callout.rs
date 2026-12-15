@@ -495,3 +495,18 @@ fn deleting_the_text_field_default_labels_with_says_its_line_setting_went_with_t
     assert!(!keeps_lines(&s, "Cities Annotation"));
     assert!(dropped_line_notice(&s, mark), "the restart cleared the line setting: it is said");
 }
+
+/// The restart clears Default's line setting whether or not its callouts are on: it is saved data,
+/// so it is said either way (#4558).
+#[test]
+fn deleting_the_text_field_default_labels_with_says_its_line_setting_went_even_with_callouts_off() {
+    let mut s = crowded();
+    s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let id = s.map().layer_by_name("Cities Annotation").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().labels.default.callout = None;
+    assert!(keeps_lines(&s, "Cities Annotation"));
+    let mark = s.notice_mark();
+    s.run("edit.deleteField", &json!({"layer": "Cities Annotation", "field": "TEXT"})).unwrap();
+    assert!(!keeps_lines(&s, "Cities Annotation"));
+    assert!(dropped_line_notice(&s, mark), "the restart cleared the saved setting: it is said");
+}

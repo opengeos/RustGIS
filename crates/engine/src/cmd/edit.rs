@@ -1748,7 +1748,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             let was_on = l.labels.enabled;
             // Starting again clears Default's line setting with the rest of its symbol, though its
             // fields may be there still: said apart from the count above (#4558).
-            restart_line = l.labels.default.callout.is_some() && l.labels.default.callout_from.is_some();
+            // (Whether or not its callouts are on: the setting is saved data.)
+            restart_line = l.labels.default.callout_from.is_some();
             l.labels.restart_default(&l.dataset);
             let d = &l.labels.default;
             let on = if d.field.is_empty() { "with no field and".to_string() } else { format!("on field {} with", d.field) };
