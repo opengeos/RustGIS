@@ -1486,6 +1486,28 @@ mod tests {
     }
 
     #[test]
+    fn two_tiles_with_the_same_name_and_repair_report_once_each_across_frames() {
+        let (mut map, view, _, _) = map();
+        crate::tiles::tests::serve();
+        for (path, overlay) in [("repaired.json", false), ("other-repaired.json", true)] {
+            let mut tile = rustgis_map::TileLayer::new("Rows", rustgis_map::TileKind::Raster, format!("https://tiles.test/{path}"));
+            assert!(tile.id.is_empty());
+            tile.overlay = overlay;
+            map.tiles.push(tile);
+        }
+        crate::render_complete(&mut map, &view).expect("tiles loaded");
+        let _ = crate::approximations::take();
+        render(&mut map, &view).expect("first frame");
+        render(&mut map, &view).expect("second frame");
+        let repairs: Vec<_> = crate::approximations::take()
+            .into_iter()
+            .filter(|n| n.loss == Some(rustgis_data::loss::LossCode::ChangedRepaired))
+            .map(|n| n.text)
+            .collect();
+        assert_eq!(repairs, ["Rows: source raster: took minzoom -5 as 0"; 2]);
+    }
+
+    #[test]
     fn a_kept_basemap_reports_the_same_source_repair_after_notices_are_taken() {
         let (mut map, view, _, above) = map();
         crate::tiles::tests::serve();

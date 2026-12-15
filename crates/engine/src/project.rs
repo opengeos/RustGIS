@@ -1762,6 +1762,8 @@ impl Project {
     /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self, defer_point_clouds: bool) -> Vec<(ReadPart, ReadNotice)> {
         let mut notices = self.repair(true, "while opening the project", defer_point_clouds, defer_point_clouds);
+        let ignored = self.maps.iter().flat_map(|m| &m.tiles).filter_map(crate::cmd::tiles::ignored_tms);
+        notices.extend(ignored.map(|text| (ReadPart::Maps, text.into())));
         // Frames centred where their map's projection can't show the centre (a pole on Web
         // Mercator) are drawn centred elsewhere: one counted notice for them all, as
         // `layout.import` says it (#2684). Said as the project opens only, not on each later

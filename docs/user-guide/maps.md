@@ -686,8 +686,9 @@ TileJSON and MapLibre sources use `scheme` to set the direction of tile rows. In
 count from the south. In `xyz` (the default), they count from the north. A style source's
 explicit scheme takes precedence over its TileJSON's. An invalid scheme falls back to `xyz`
 with a notice. An explicit `{-y}` always counts from
-the south. Use `"tms": true` in `map.addTiles` for a direct template. The command reports
-when it ignores that option because the source sets its own row order.
+the south. Use `"tms": true` in `map.addTiles` for a direct template. RustGIS reports when
+it ignores that option on adding a layer, opening a project or importing a map. A GeoLibre
+layer's TMS setting does not override a TileJSON. Without a scheme, the default is XYZ.
 
 A blend mode (Multiply, Screen, Overlay, Darken, Lighten, Difference) combines a tile layer with
 what is drawn beneath it (tile layers, the basemap, and map layers when it's placed over them): stack imagery over a hillshade and set it to Multiply to
