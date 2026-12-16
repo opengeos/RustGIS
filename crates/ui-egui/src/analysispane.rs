@@ -416,6 +416,7 @@ fn georef_pick(app: &mut RustGisApp) {
     }
     let done = match (&app.workflow.georef_image, points.get(1)) {
         (Some((_, col, row)), Some(m)) if !other_layer => {
+            // A tenth of a pixel is finer than a click, and fits its cell.
             let cells = [format!("{col:.1}"), format!("{row:.1}"), format!("{:.7}", m.x), format!("{:.7}", m.y)];
             app.workflow.georef.push((true, cells));
             true
@@ -486,7 +487,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
                         used.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, name.clone()));
                         used.on_hover_text(name);
                     });
-                    // The column and row are whole numbers, narrow; the coordinates take the room.
+                    // The column and row are short, narrow; the coordinates take the room.
                     for (cell, head) in cells.iter_mut().zip(&head_ids) {
                         row.col(|ui| {
                             let edit = ui.add_sized(
@@ -501,7 +502,8 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
                             // In pixels, the length of the (x, y) offset; blank for a point left out of the fit.
                             let offset = res.get(i).filter(|_| *on).and_then(|r| r["pixels"].as_array());
                             if let Some([x, y]) = offset.map(Vec::as_slice) {
-                                let px = x.as_f64().unwrap_or(0.0).hypot(y.as_f64().unwrap_or(0.0));
+                                let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else { return };
+                                let px = x.hypot(y);
                                 let decimals = if px < 100.0 { 2 } else { 0 };
                                 ui.label(egui::RichText::new(format!("{px:.decimals$}")).small());
                             }

@@ -3998,6 +3998,8 @@ pub(crate) mod tests {
         for (lon, blend) in [(-22.5, 32.5), (337.5, 32.5), (22.5, 17.5)] {
             assert!(at(lon).is_some_and(|v| (v - blend).abs() < 1e-9), "{lon}: {:?}", at(lon));
         }
+        // A place picked west of the grid's start is at its far columns.
+        assert_eq!(r.pixel_position(Coord::new(-22.5, 0.0)).map(|p| p.0), Some(3.75));
         // Inside, as before.
         assert!(at(90.0).is_some_and(|v| (v - 15.0).abs() < 1e-9), "{:?}", at(90.0));
         // A grid short of a turn keeps the nearest cell there.
