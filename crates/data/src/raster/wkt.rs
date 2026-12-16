@@ -222,13 +222,38 @@ impl Parser<'_> {
 }
 
 fn parse(text: &str) -> Result<Node, String> {
+    parse_to(text).map(|(root, _)| root)
+}
+
+/// The system in `text` (after a byte order mark), and the byte, in the text without the mark,
+/// where it ends. A `.prj` with heights can give them as Esri writes it: a `,VERTCS[…]` after the
+/// system, with no compound system around the two. That is read as a compound system is
+/// ([`wkt1`]), as its horizontal part; other text after the system is refused.
+fn parse_to(text: &str) -> Result<(Node, usize), String> {
     let mut p = Parser { s: text.trim_start_matches('\u{feff}').as_bytes(), at: 0 };
     p.peek();
     let root = p.node(0)?;
+    let end = p.at;
+    if p.peek() == Some(b',') {
+        p.at += 1;
+        p.peek();
+        let vertical = p.node(0).is_ok_and(|n| n.name.eq_ignore_ascii_case("VERTCS") || n.name.eq_ignore_ascii_case("VERT_CS"));
+        if vertical && p.peek().is_none() {
+            return Ok((root, end));
+        }
+        return Err("text follows the coordinate system".into());
+    }
     match p.peek() {
-        None => Ok(root),
+        None => Ok((root, end)),
         Some(_) => Err("text follows the coordinate system".into()),
     }
+}
+
+/// `text` without a vertical system after its own ([`parse_to`]), as terrio-crs and the kept WKT
+/// take it; other text as it is.
+fn horizontal_text(text: &str) -> &str {
+    let text = text.trim_start_matches('\u{feff}');
+    parse_to(text).ok().and_then(|(_, end)| text.get(..end)).unwrap_or(text)
 }
 
 /// Upper case with spaces, dashes and slashes as underscores, runs of them as one: Esri and EPSG
@@ -267,7 +292,7 @@ pub fn crs_from_wkt(text: &str) -> Result<Crs, String> {
 pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
     // As the parser reads it: without a byte order mark (a `.prj` saved on Windows) or the space
     // around it, which terrio-crs doesn't take and the kept WKT doesn't need.
-    let text = text.trim_start_matches('\u{feff}').trim();
+    let text = horizontal_text(text.trim_start_matches('\u{feff}').trim());
     read_tree(&tree(text)?, None, text)
 }
 
@@ -284,7 +309,7 @@ pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
 /// The code stands in for the text's own `AUTHORITY`, and the same rule applies ([`read_root`]).
 /// EPSG's codes are the Earth's, so another body's system is read from its text whatever the code.
 pub fn read_wkt_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<Note>), String>> {
-    let text = text.trim_start_matches('\u{feff}').trim();
+    let text = horizontal_text(text.trim_start_matches('\u{feff}').trim());
     // Another body is looked for in the text first: `tree` can't parse a WKT2 whose longitudes
     // count west, so a check on the tree would miss it.
     if planetary_datum(text).is_some() {
@@ -5650,6 +5675,32 @@ pub(crate) mod tests {
             "{:?}",
             crs.custom_def()
         );
+    }
+
+    /// An Esri `.prj` can give heights after its system, a `,VERTCS[…]` with no compound system
+    /// around the two (#4785): it reads as the horizontal system alone, as a compound system does.
+    /// Other text after a system is still refused.
+    #[test]
+    fn a_vertical_system_after_the_horizontal_one_reads_as_the_horizontal_one() {
+        let grid = r#"PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],PARAMETER["Central_Meridian",114.1785555555556],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]]"#;
+        let heights = r#",VERTCS["Hong_Kong_Principal_Datum",VDATUM["Hong_Kong_Principal_Datum"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
+        let prj = format!("\u{feff}{grid}{heights}\r\n");
+        let (crs, note) = read_wkt(&prj).unwrap();
+        assert_eq!((crs, note), read_wkt(grid).unwrap());
+        assert!(parses(&prj));
+        assert_eq!(read_wkt_over_code(&prj, 2326), read_wkt_over_code(grid, 2326));
+        // The grid's false origin, in Hong Kong.
+        let ll = crs.transformer().unwrap().to_lonlat(Coord::new(836_694.05, 819_069.8)).unwrap();
+        assert!((ll.x - 114.18).abs() < 0.01 && (ll.y - 22.31).abs() < 0.01, "{ll:?}");
+        for bad in [
+            format!("{grid},"),
+            format!("{grid}{heights} trailing"),
+            format!("{grid}{heights}{heights}"),
+            format!("{grid},{GEOG_4326}"),
+            format!("{grid},VERTCS["),
+        ] {
+            assert_eq!(read_wkt(&bad).unwrap_err(), "text follows the coordinate system", "{bad}");
+        }
     }
 
     #[test]
