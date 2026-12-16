@@ -1615,6 +1615,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             if tilted {
                 rustgis_engine::render::sync_tilted_view(app.session.map_mut(), &view);
             }
+            // The worker draws the reads just taken in: its frame's key says so, or the next frame
+            // would draw the same picture again.
+            let key = Key { shown: shown_layers(&app.session), ..key };
             let backend = if gpu_ok { rustgis_engine::render::Backend::GpuLive } else { rustgis_engine::render::Backend::Cpu };
             let upload = gpu_upload(app, gpu_ok);
             app.map.tilt_settle.start_prepared(ui.ctx(), key, app.session.map().clone(), view, backend, upload);
@@ -9209,9 +9212,16 @@ mod tests {
     /// (a second full redraw after every read, 12 s on a 448k-parcel layer).
     #[test]
     fn a_frame_that_takes_in_a_read_isnt_drawn_again() {
-        let dir = std::env::temp_dir().join(format!("rustgis-redraw-once-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pts.geojson");
+        // Flat, drawn on the UI thread; tilted, drawn by a worker.
+        for pitch in [0.0, 30.0] {
+            drawn_once_for_a_read(pitch);
+        }
+    }
+
+    fn drawn_once_for_a_read(pitch: f64) {
+        // Removed however the test ends.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pts.geojson");
         let features: Vec<String> = (0..50)
             .map(|i| {
                 format!(
@@ -9228,6 +9238,7 @@ mod tests {
         app.reads_off_frame = true;
         // No tiles: a map with tiles composes its frames off the UI thread.
         app.run("map.basemap", serde_json::json!({"name": "blank"})).unwrap();
+        app.session.map_mut().camera.set_pitch(pitch);
         let mut h =
             egui_kittest::Harness::builder().with_size(vec2(1200.0, 700.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
                 |ui, app: &mut RustGisApp| {
@@ -9250,25 +9261,28 @@ mod tests {
                 // Drawn again with nothing changed but the layers' state the last frame took in.
                 if let Some(p) = last.filter(|p| !p.draft) {
                     let same = Key { shown: p.shown, ..k };
-                    assert_ne!(same, p, "the map was drawn again for the read the frame before took in");
+                    assert_ne!(same, p, "pitch {pitch}: the map was drawn again for the read the frame before took in");
                 }
                 last = Some(k);
             }
             drew
         };
-        // Until the map was drawn without the layer's read and again with it, and frames went by
-        // after that in which it could be drawn a third time.
+        // Until the layer's read has landed and been drawn, and frames went by after that in
+        // which the same picture could be drawn again.
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let (mut drawn, mut after) = (0, 0);
+        let read = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.state().session.map().layer_by_name("pts").is_some_and(|l| l.dataset.features.len() == 50)
+        };
+        let (mut drawn_after_read, mut after) = (false, 0);
         while after < 20 {
-            assert!(std::time::Instant::now() < end, "the read was never drawn");
+            assert!(std::time::Instant::now() < end, "pitch {pitch}: the read was never drawn");
             std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: a read on its own thread
-            drawn += usize::from(step(&mut h));
-            if drawn > 1 {
+            // A frame that draws the layer takes its finished read in as it draws.
+            drawn_after_read |= step(&mut h) && read(&h);
+            if drawn_after_read {
                 after += 1;
             }
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Frames drawn mid-motion stay at full resolution unless the map draws slowly, and even
