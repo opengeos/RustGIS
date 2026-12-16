@@ -2643,15 +2643,6 @@ impl Project {
     }
 }
 
-/// Starts reading the overviews of a map's raster layers read in place and not read yet, all at
-/// once (see [`rustgis_map::raster::read_together`]): a project or an import of several waits for
-/// the slowest, not for each in turn, where the session waits for them
-/// ([`crate::Session::wait_in_place_reads`]); elsewhere they land as the map draws. One read from
-/// an S3 bucket waits for its connection (see [`crate::s3_connections::resolve_project_s3`]). One
-/// that failed is left to [`crate::Session::read_in_place_again`], which reads it again once its
-/// wait is over, and one that couldn't start (an address the project keeps that can't be read)
-/// stays as it is, said once: a repair of the project (a layer file added, maps imported) doesn't
-/// start either over.
 /// Opens the saved database layers of `maps` side by side, each database's together
 /// ([`rustgis_map::source::open_databases_in_place`]), for a project opened in place: those a
 /// window would open off the frame ([`crate::connections::defers_database`]), not open, opening or
@@ -2661,7 +2652,8 @@ fn open_databases_in_place(maps: &mut [Map]) {
     use crate::connections::{database_key, defers_database, layer_database};
     let mut databases = std::collections::BTreeMap::<(&'static str, String), Vec<rustgis_map::source::LocalOpen>>::new();
     for src in maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter_map(|l| l.source.as_mut()) {
-        if !defers_database(src) {
+        // As the repair below: a layer read from an S3 bucket waits for its connection.
+        if !defers_database(src) || src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed) {
             continue;
         }
         let Some(key) = layer_database(src).and_then(|(_, db)| database_key(&crate::sources::redact(db))) else { continue };
@@ -2672,6 +2664,15 @@ fn open_databases_in_place(maps: &mut [Map]) {
     rustgis_map::source::open_databases_in_place(databases.into_values().collect());
 }
 
+/// Starts reading the overviews of a map's raster layers read in place and not read yet, all at
+/// once (see [`rustgis_map::raster::read_together`]): a project or an import of several waits for
+/// the slowest, not for each in turn, where the session waits for them
+/// ([`crate::Session::wait_in_place_reads`]); elsewhere they land as the map draws. One read from
+/// an S3 bucket waits for its connection (see [`crate::s3_connections::resolve_project_s3`]). One
+/// that failed is left to [`crate::Session::read_in_place_again`], which reads it again once its
+/// wait is over, and one that couldn't start (an address the project keeps that can't be read)
+/// stays as it is, said once: a repair of the project (a layer file added, maps imported) doesn't
+/// start either over.
 pub(crate) fn read_in_place(m: &mut Map) {
     let mut named: Vec<(String, &mut rustgis_map::raster::RasterLayer)> = m
         .layers

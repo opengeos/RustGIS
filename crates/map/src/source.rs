@@ -1154,8 +1154,12 @@ fn side_by_side<T: Send>(
 ) {
     let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|o| Mutex::new(Some(o))).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // A project read's own logins (`with_isolated_passwords`) on every worker, as on this thread:
+    // none falls back to the session's saved connections' before the project lands.
+    let passwords = rustgis_data::source::duckdb::password_scope();
     let work = || {
         let _diagnostics = capture.enter();
+        let _passwords = passwords.enter();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(slot) = slots.get(i) else { return };
@@ -2437,9 +2441,13 @@ impl SourceLayer {
 
     /// Whether a project opening in a window opens this saved database layer off the frame
     /// ([`SourceLayer::defer_database_open`]), rather than as it is read. One waiting to be
-    /// connected again by hand isn't.
+    /// connected again by hand isn't, nor one whose remote path is read before its database, as
+    /// [`SourceLayer::open_saved`] reads it.
     pub fn reopens_database(&self) -> bool {
-        cfg!(not(target_arch = "wasm32")) && self.is_database() && !self.reconnect_required
+        cfg!(not(target_arch = "wasm32"))
+            && self.is_database()
+            && !self.reconnect_required
+            && !self.path.as_deref().is_some_and(rustgis_data::source::is_remote_name)
     }
 
     /// Makes this saved database layer wait for an open off the frame, run with its database's
@@ -3732,11 +3740,12 @@ mod tests {
         }
         assert_eq!(Arc::strong_count(&connection), 1);
 
+        let before = opened.load(Ordering::Relaxed);
         let mut stopped = layers();
         let given = opens(&mut stopped, &check);
         let _stop = rustgis_data::progress::also_stop_when(Arc::new(AtomicBool::new(true)));
         super::open_databases_in_place(vec![given]);
-        assert_eq!(opened.load(Ordering::Relaxed), 3);
+        assert_eq!(opened.load(Ordering::Relaxed), before);
         for l in &mut stopped {
             assert!(l.open().unwrap_err().contains("cancel"), "{:?}", l.error);
         }
