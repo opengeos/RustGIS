@@ -405,7 +405,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   the page and the elements under the frame show through, and the frame's border runs along it.
   The outline is thinned: as a block diagram's cut is, or, where that would be coarser than 0.1 mm
   on the page (polygons that reach far past the frame, or a large page) or leave polygons out, to
-  about 0.05 mm on the page for the part the frame shows. Rings narrower than that spacing are left
+  about 0.05 mm on the page for the part the frame shows. Where a polygon of the layer can't be
+  placed on the frame's map, or crosses that map's edge, the frame keeps the coarser one, and says
+  so. Rings narrower than that spacing are left
   out, which is said ([`approximated.frame-shape`](loss-codes.md#approximated.frame-shape)),
   and the outline stops at 85.05° north and south. The frame's box
   stays a rectangle for moving and aligning. A frame whose map has no polygon layer of that name

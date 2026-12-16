@@ -607,6 +607,23 @@ mod tests {
         assert!(offset_rings(&[vec![(0.0, 0.0), (f64::NAN, 1.0), (1.0, 1.0)]], 2.0, 1e-4).is_empty());
     }
 
+    /// Grown by nothing, rings are joined as they are: two squares that overlap are one ring of their
+    /// own corners, with a hole only where neither lies.
+    #[test]
+    fn rings_offset_by_nothing_are_joined_as_they_are() {
+        let square = |x: f64, y: f64, w: f64| vec![(x, y), (x + w, y), (x + w, y + w), (x, y + w)];
+        let mut hole = square(1.0, 1.0, 2.0);
+        hole.reverse();
+        let joined = offset_rings(&[square(0.0, 0.0, 10.0), square(5.0, 5.0, 10.0), hole.clone()], 0.0, 1e-4);
+        assert_eq!(joined.len(), 2, "{joined:?}");
+        let mut areas = areas(&joined);
+        areas.sort_by(f64::total_cmp);
+        assert!((areas[0] + 4.0).abs() < 1e-6 && (areas[1] - 175.0).abs() < 1e-6, "{areas:?}");
+        assert_eq!(joined.iter().map(Vec::len).max(), Some(8), "no corner is rounded: {joined:?}");
+        let filled = offset_rings(&[square(0.0, 0.0, 10.0), square(0.5, 0.5, 5.0), hole], 0.0, 1e-4);
+        assert_eq!(filled.len(), 1, "a ring over the hole fills it: {filled:?}");
+    }
+
     /// The round corners of a map frame's widest buffer, 100 mm, stray from the arc by the tolerance
     /// at most, in no more sides than that takes.
     #[test]

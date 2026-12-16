@@ -128,13 +128,17 @@ fn placed(map: &Map, view: &View, c: Coord) -> Option<(f64, f64)> {
 }
 
 /// Whether the block's `outline` will do for a frame `w` × `h` mm: it holds every ring (it leaves
-/// the smallest out past 65 535 sides, which may be the frame's own), and its spacing, taken where
-/// the frame shows its middle and corners, is at most [`OUTLINE_SPACING_MM`] there. So it is for
-/// polygons that fit an ordinary page; for ones reaching far past the frame, or a large page, not.
-fn fine_enough(map: &Map, view: &View, outline: &crate::terrain::Outline, (w, h): (f64, f64)) -> bool {
-    if outline.dropped() > 0 {
-        return false;
-    }
+/// the smallest out past 65 535 sides, which may be the frame's own), and its [`page_spacing`] is at
+/// most [`OUTLINE_SPACING_MM`]. So it is for polygons that fit an ordinary page; for ones reaching
+/// far past the frame, or a large page, not.
+fn fine_enough(map: &Map, view: &View, outline: &crate::terrain::Outline, size: (f64, f64)) -> bool {
+    outline.dropped() == 0 && page_spacing(map, view, outline, size) <= OUTLINE_SPACING_MM
+}
+
+/// How far apart (mm) two corners in a row of the block's `outline` may lie on a frame `w` × `h` mm:
+/// the widest its spacing is where the frame shows its middle and corners, infinite past a place
+/// the map can't give.
+fn page_spacing(map: &Map, view: &View, outline: &crate::terrain::Outline, (w, h): (f64, f64)) -> f64 {
     let spacing = outline.spacing().0;
     let on_page = |(u, v): (f64, f64)| {
         let at = view.camera.to_map(u * view.width, v * view.height, view.width, view.height);
@@ -146,7 +150,7 @@ fn fine_enough(map: &Map, view: &View, outline: &crate::terrain::Outline, (w, h)
         });
         Some(far[0].max(far[1]))
     };
-    [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().filter_map(on_page).all(|mm| mm <= OUTLINE_SPACING_MM)
+    [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().filter_map(on_page).max_by(f64::total_cmp).unwrap_or(0.0)
 }
 
 /// What an outline made for a frame depends on, besides the layer's rows: its name and queries, the
@@ -285,6 +289,15 @@ fn placed_rings(
         }
         (None, Some(block)) => {
             lost.extend(block.simplified(layer, "map frame"));
+            // Asked for and not made: what is drawn is coarser than a frame should be. (A draw no
+            // longer wanted isn't shown.)
+            let apart = page_spacing(map, view, block, size);
+            if !fine && apart > OUTLINE_SPACING_MM && !stopped() {
+                let apart = if apart.is_finite() { format!("up to {apart:.2} mm") } else { format!("over {OUTLINE_SPACING_MM} mm") };
+                lost.push(format!(
+                    "the map frame is cut to a coarse outline of '{layer}', its corners {apart} apart on the page: no finer one could be made, as a polygon of it can't be placed on the frame's map or crosses that map's edge, or none lies on the frame"
+                ));
+            }
             block
         }
         (None, None) => return Err(unshaped_reason(map, layer, filter)),
@@ -298,7 +311,7 @@ fn placed_rings(
             )
         })?;
         // Once the buffer is worked out, so one refused costs no more.
-        let closed = if buffer < 0.0 { closed_holes(outline, &rings, buffer, size) } else { 0 };
+        let closed = if buffer < 0.0 && !stopped() { closed_holes(outline, &rings, buffer, size) } else { 0 };
         rings = whole;
         if closed > 0 {
             lost.push(format!(
@@ -323,7 +336,8 @@ fn placed_rings(
 /// How many of `outline`'s holes, its rings placed as `rings` in a frame `w` × `h` mm, an inward
 /// `buffer` closes ([`BUFFER_CLOSES_MM`]) where an exact one would have widened them into it. A hole
 /// is a ring of its own, so it is told apart from the gaps thinning leaves between neighbours; one
-/// other polygons fill ([`left_open`]) is no hole of the shape.
+/// other polygons fill ([`left_open`]) is no hole of the shape. None once the draw is no longer
+/// wanted, looked for at each hole: it is thrown away, and a count of some of them would be wrong.
 fn closed_holes(outline: &crate::terrain::Outline, rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64)) -> usize {
     let reach = Extent::new(0.0, 0.0, w, h).padded(0.0, buffer.abs());
     let rings: Vec<Vec<(f64, f64)>> = rings.iter().map(|r| r.iter().map(|&(x, y)| (x * w, y * h)).collect()).collect();
@@ -358,11 +372,16 @@ fn closed_holes(outline: &crate::terrain::Outline, rings: &[Vec<(f64, f64)>], bu
     let middle_open = |ground: Vec<Coord>| {
         rustgis_data::Geometry::Polygon(vec![vec![ground]]).label_point().is_some_and(|inside| !outline.contains(inside))
     };
-    let holes = outline.rings().enumerate().filter(|(r, _)| outline.kind(*r as u32).1);
-    holes
-        .filter(|(r, _)| rings.get(*r).zip(boxes.get(*r)).is_some_and(|(hole, around)| closes(hole, around)))
-        .filter_map(|(r, ground)| (middle_open(ground.collect()) || left_open(&rings, &boxes, r)).then_some(()))
-        .count()
+    let mut closed = 0;
+    for (r, ground) in outline.rings().enumerate().filter(|(r, _)| outline.kind(*r as u32).1) {
+        if stopped() {
+            return 0;
+        }
+        if rings.get(r).zip(boxes.get(r)).is_some_and(|(hole, around)| closes(hole, around)) {
+            closed += usize::from(middle_open(ground.collect()) || left_open(&rings, &boxes, r));
+        }
+    }
+    closed
 }
 
 /// Whether the polygons of `rings`, whose `boxes` are round them, leave open more than a quarter of

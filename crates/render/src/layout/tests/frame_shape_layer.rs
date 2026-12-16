@@ -500,6 +500,29 @@ fn a_buffer_stops_when_its_drawing_does() {
     assert!(unchanged(), "an export cancelled");
 }
 
+/// Nor are the holes it closed counted, which looks at the polygons round each.
+#[test]
+fn a_drawing_no_longer_wanted_counts_no_closed_holes() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let holes = [0.3, -0.3].map(|x| square((x, 0.2), 0.005).into_iter().rev().collect());
+    let map = area_map(vec![[vec![square((0.0, 0.0), 1.0)], holes.to_vec()].concat()]);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), SCALE, 0.0, 0.0);
+    let view = View { width: 80.0 * PT_PER_MM, height: 80.0 * PT_PER_MM, pixels_per_point: 1.0, camera, sky: false };
+    let said = || {
+        crate::approximations::take();
+        assert!(super::super::frame::layer_rings(&map, &view, &buffered(-2.0), (80.0, 80.0)).is_some_and(|r| r.is_ok()));
+        crate::approximations::take().len()
+    };
+    assert_eq!(said(), 1, "a drawing still wanted says them");
+    let asked = || Arc::new(AtomicBool::new(true));
+    {
+        let _stop = crate::cancel::install(asked());
+        assert_eq!(said(), 0, "a drawing no longer wanted");
+    }
+    let _cancel = rustgis_data::progress::also_stop_when(asked());
+    assert_eq!(said(), 0, "an export cancelled");
+}
+
 /// On a frame wider than it is high, the buffer is as wide across as down.
 #[test]
 fn a_buffer_is_as_wide_across_a_frame_as_down_it() {
@@ -692,6 +715,33 @@ fn a_polygon_across_a_world_maps_edge_is_told_apart_from_one_along_it() {
     assert!(
         said.iter().any(|s| s.loss == Some(LossCode::ChangedFrameShape) && s.text.contains("crosses the edge of the frame's map")),
         "{said:?}"
+    );
+}
+
+/// A corner of a wide polygon a hair past the edge of a world projection's map isn't in the block's
+/// outline, but keeps the frame from having its own: cut to the block's, the frame says how coarse
+/// it is there.
+#[test]
+fn a_frame_cut_to_a_coarse_outline_for_want_of_its_own_says_so() {
+    let said = |past: f64| {
+        let ring =
+            [(100.0, -20.0), (179.98, -20.0), (179.98, 0.0), (past, 0.005), (179.98, 0.01), (179.98, 20.0), (100.0, 20.0), (100.0, -20.0)];
+        let mut map = area_map(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]]);
+        map.set_projection(rustgis_map::Projection::Custom("ESRI:54030".into()));
+        crate::approximations::take();
+        let pm = page(map, Coord::new(100.0, 0.0), shaped(None), NO_BORDER);
+        // Straight between corners 20° north and south, which Robinson draws nearer its middle.
+        assert!(red_at(&pm, (12.0, 50.0)) && !red_at(&pm, (16.0, 50.0)), "{past}: cut along its west side");
+        crate::approximations::take().into_iter().map(|s| (s.loss, s.text)).collect::<Vec<_>>()
+    };
+    assert_eq!(said(179.99), [], "its own outline");
+    let told = said(180.01);
+    assert!(
+        told.len() == 1
+            && told[0].0 == Some(LossCode::ApproximatedFrameShape)
+            && told[0].1.contains("the map frame is cut to a coarse outline of 'Area', its corners up to 0.")
+            && told[0].1.contains(" mm apart on the page"),
+        "{told:?}"
     );
 }
 
