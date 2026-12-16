@@ -1464,8 +1464,10 @@ impl PostgisSource {
              FROM (SELECT c, {extent} AS b FROM (SELECT {count} AS c OFFSET 0) n OFFSET 0) s",
             self.zm_sql()
         );
-        let params = [(&t.schema, Type::TEXT), (&t.name, Type::TEXT), (&t.column, Type::TEXT)];
-        let params: Vec<(&(dyn ToSql + Sync), Type)> = params.iter().map(|(v, ty)| (*v as &(dyn ToSql + Sync), ty.clone())).collect();
+        // A test makes the statement fail, for the separate statements below to answer.
+        #[cfg(test)]
+        let sql = if tests::FAIL_PROBE.get() { "SELECT no_such_column".to_string() } else { sql };
+        let params: [(&(dyn ToSql + Sync), Type); 3] = [(&t.schema, Type::TEXT), (&t.name, Type::TEXT), (&t.column, Type::TEXT)];
         let row = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| c.query_typed_one(sql.as_str(), &params));
         let (count, measured, zm) = match row {
             Ok(r) => {
@@ -1489,7 +1491,20 @@ impl PostgisSource {
                     let row = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| c.query_typed_one(sql.as_str(), &params));
                     row.ok().and_then(|r| r.try_get::<_, bool>(0).ok())
                 };
-                (count, None, zm)
+                // The extent is asked alone too, under the probe's own rule (no catalog extent,
+                // and a count below the threshold): it costs only itself.
+                let measured = match count {
+                    Some(n) if catalog.extent.is_none() && (n as f64) < EXACT_COUNT_BELOW => {
+                        let sql = format!(
+                            "SELECT ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b) FROM (SELECT ST_Extent({}) AS b FROM {from} WHERE {filter}) s WHERE b IS NOT NULL",
+                            self.native
+                        );
+                        let row = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| c.query_typed_opt(sql.as_str(), &[]));
+                        row.ok().flatten().and_then(|r| row_extent(&r, 0))
+                    }
+                    _ => None,
+                };
+                (count, measured, zm)
             }
         };
         self.info.count = estimate.map(|n| n as u64).or(count);
@@ -2557,6 +2572,11 @@ mod tests {
         assert!(src.narrowed(&query, &renamed).is_none());
     }
 
+    thread_local! {
+        /// Makes [`PostgisSource::probe`]'s one statement fail ([`postgis_live_one_catalog_statement_says_what_the_separate_ones_do`]).
+        pub(super) static FAIL_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// What the catalog says of a table and of a view as they open, asked in one statement
     /// ([`columns`]), is what the separate statements of its fallback say, and the count and extent
     /// the probe finds are the table's. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
@@ -2583,7 +2603,12 @@ mod tests {
              CREATE VIEW {name}_v AS SELECT * FROM {name};"
         );
         writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
-        for (relation, indexed) in [(name.clone(), true), (format!("{name}_v"), false)] {
+        // The view twice: the second time the probe's one statement fails, and the count and
+        // the measured extent are asked alone.
+        for (relation, indexed, failing) in
+            [(name.clone(), true, false), (format!("{name}_v"), false, false), (format!("{name}_v"), false, true)]
+        {
+            FAIL_PROBE.set(failing);
             let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
             let table = find_table(&conn, &relation).unwrap_or_else(|e| panic!("{e}"));
             let (_, catalog) = columns(&conn, &table).unwrap_or_else(|e| panic!("{relation}: {e}"));
@@ -2597,8 +2622,9 @@ mod tests {
             assert_eq!(src.info.count, Some(50), "{relation}");
             let e = src.info.extent;
             // An estimated extent may be padded a little; a measured one is exact.
-            assert!(e.min_x <= 1.0 && e.min_x > 0.0 && e.max_x >= 50.0 && e.max_x < 51.0, "{relation}: {e:?}");
+            assert!(e.min_x <= 1.0 && e.min_x > 0.0 && e.max_x >= 50.0 && e.max_x < 51.0, "{relation} failing {failing}: {e:?}");
         }
+        FAIL_PROBE.set(false);
     }
 
     /// A view holding no more rows than the limit is read whole, its count the rows read, at the
