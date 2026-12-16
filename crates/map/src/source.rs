@@ -1539,7 +1539,10 @@ impl SourceLayer {
     pub fn read_error(&self) -> Option<String> {
         let error = self.error.as_ref()?;
         Some(match self.linked_file() {
-            Some(path) => rustgis_data::error::ErrorCode::with_context(error, format!("could not read {path}; {REPAIR_SOURCE}")),
+            Some(path) if rustgis_data::error::ErrorCode::from_message(error).is_some() => {
+                rustgis_data::error::ErrorCode::with_context(error, format!("could not read {path}; {REPAIR_SOURCE}"))
+            }
+            Some(path) => format!("could not read {path}: {error}; {REPAIR_SOURCE}"),
             None => error.clone(),
         })
     }

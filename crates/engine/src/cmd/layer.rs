@@ -154,12 +154,28 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"layer"?: name|id | [name|id] (default: the layer selection), "to": position (0 = top; past the end, the bottom). Several keep their order, the topmost landing at "to" as one layer would, and go only to the top or the bottom (one in a group, to its group's): with 4 layers and 2 of them, 2 or more is the bottom, 1 is refused}"#),
         C::new("layer.zoomTo", "Zoom To Layer", "Layers", |s, p| {
             let ids = layer_ids(s, p)?;
+            // A raster read whole after its project showed has no extent until it lands (#4383):
+            // refused before zooming, so a selection with a loaded layer beside it isn't framed on
+            // that layer alone as though it were all of them. One read in place whose extent is
+            // known (its preview drawn as its overview loads) is zoomed to as before.
+            let unplaced = ids
+                .iter()
+                .filter_map(|id| s.map().layer(*id))
+                .any(|l| l.raster.as_ref().is_some_and(|r| r.is_reading() && r.drawing_grid().is_none()));
+            if unplaced {
+                return Err(if ids.len() > 1 {
+                    "a raster is still being read: zoom to the layers once it has loaded"
+                } else {
+                    "the raster is still being read: zoom to it once it has loaded"
+                }
+                .into());
+            }
             super::shown::measure(s, "layer.zoomTo", p)?;
             if s.zoom_to_layers_at_point_scale(&ids, rustgis_map::ExtentOf::Shown).is_none() {
                 return Err(if ids.len() > 1 { "the layers have no features" } else { "the layer has no features" }.into());
             }
             Ok(Value::Null)
-        }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id | [name|id] (default: the layer selection; zooms to all of them)}"#)
+        }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id | [name|id] (default: the layer selection; zooms to all of them, refused while a raster among them is still being read)}"#)
         .view()
         // A layer read in place measures the features its definition query shows.
         .read_ahead("Zoom To Layer", true, |s, p, _| Ok(super::shown::ahead(s, "layer.zoomTo", p).into()))
@@ -6677,6 +6693,8 @@ fn load_all(s: &mut Session, p: &Value) -> CmdResult {
     // Named as the layer is now: it may have been renamed while the read ran.
     ds.name = l.dataset.name.clone();
     ds.dbf_encoding = l.source.as_ref().and_then(|source| source.dbf_encoding.clone());
+    // The vertical system of its heights, which the source read doesn't give.
+    ds.crs_block = l.dataset.crs_block.clone();
     let n = ds.features.len();
     unread.say(s);
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
@@ -6742,6 +6760,9 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     }
     // Named as it is added.
     for (code, text) in crate::style_read_notices([&layer], []) {
+        s.notify_loss(code, text);
+    }
+    if let Some((code, text)) = crate::vertical_unread_notice([(layer.name.as_str(), &layer.dataset)]) {
         s.notify_loss(code, text);
     }
     layer.clear_read_counts();

@@ -2633,8 +2633,8 @@ fn geojson_collection_import_reports_loss_even_without_surviving_geometry() {
 }
 
 /// A PostGIS layer in a project names its connection without the password, and opening the
-/// project never sends the user's own credentials: a server that wants one is reported, with how
-/// to connect again.
+/// project never sends the user's own credentials. A refused transport is reported without
+/// password advice; a login refusal retains its separate recovery guidance.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn postgis_layers_reopen_without_secrets() {

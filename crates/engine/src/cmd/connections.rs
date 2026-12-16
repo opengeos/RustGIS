@@ -686,9 +686,10 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
             // The server has already refused this attempt's password: the group's other layers
             // must not send it again (one attempt per database, typed or saved).
             src.login = true;
+            src.clear_error();
             src.error = refusal.clone();
-            if let Some(error) = &src.error {
-                result.failures.push(error, layer.name.clone());
+            if let Some(error) = src.error_unsaid() {
+                result.failures.push(&error, layer.name.clone());
             }
             result.failed += 1;
             continue;
@@ -705,6 +706,7 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
                 if src.login {
                     refusal = Some(e.clone());
                 }
+                let _ = src.error_unsaid();
                 result.failures.push(&e, layer.name.clone());
             }
         }

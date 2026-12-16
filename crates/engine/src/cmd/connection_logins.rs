@@ -217,7 +217,8 @@ pub(crate) fn notice_landed(s: &mut Session) {
                 stopped += usize::from(counted.insert(open));
                 continue;
             }
-            let Some(src) = l.source.as_ref() else { continue };
+            let Some(src) = l.source.as_mut() else { continue };
+            let reported = src.error_unsaid();
             if !counted.insert(open) {
                 continue;
             }
@@ -227,8 +228,8 @@ pub(crate) fn notice_landed(s: &mut Session) {
                 result.failed += 1;
                 result.refused |= src.login;
                 refused += usize::from(src.login);
-                if let Some(e) = &src.error {
-                    result.failures.push(e, l.name.clone());
+                if let Some(e) = reported {
+                    result.failures.push(&e, l.name.clone());
                 }
             }
         }
@@ -250,7 +251,7 @@ pub(crate) fn notice_landed(s: &mut Session) {
             // nothing: they wait, refused, for a Log In, which reopens them with what is in use.
             let name =
                 o.login.as_ref().map_or_else(|| "their connection".to_string(), |w| format!("the connection '{}'", w.connection.name));
-            for notice in std::mem::take(&mut result.failures).notices(false) {
+            for notice in std::mem::take(&mut result.failures).notices_after_login_change() {
                 s.notify(rustgis_data::error::ErrorCode::with_context(&notice.english(), &name), true);
             }
             continue;
