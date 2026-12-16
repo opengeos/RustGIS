@@ -1863,6 +1863,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             || app.map.key.is_some_and(|k| k.rev != key.rev || k.size != key.size))
     {
         let t0 = web_time::Instant::now();
+        let shown_before = app.map.last_render;
         let view = View { width: vw, height: vh, pixels_per_point: vppp as f64, camera: cam, sky: true };
         let mut rendered_gpu = false;
         // Tile pictures already drawn stand in for missing ones mid-motion, and pictures are
@@ -1924,6 +1925,16 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         }
         app.map.filling = lacks == Some(Unfinished::Next);
         app.map.render_ms = t0.elapsed().as_millis() as u64;
+        // Drawing it took in the reads of streamed layers that had finished (`Layer::sync_source`),
+        // which changes the layers' state in the key: the frame shows that state, so its key says
+        // so. Otherwise the next frame saw the key change and drew the same picture again, a
+        // second full redraw after every read (12 s on a 448k-parcel layer).
+        if app.map.last_render == time
+            && shown_before != time
+            && let Some(k) = app.map.key.as_mut()
+        {
+            k.shown = shown_layers(&app.session);
+        }
         let view = View { width: vw, height: vh, pixels_per_point: vppp as f64, camera: cam, sky: true };
         app.map.motion_cost = full_cost(t0.elapsed().as_secs_f64() * 1000.0, &view, (w, h), ppp);
         if motion.is_some() {
@@ -9191,6 +9202,74 @@ mod tests {
         // Held still: drawn at the new size.
         settled(&mut h, "the map was not drawn once the drag stopped");
         assert_ne!(h.state().map.key.map(|k| k.size), before);
+    }
+
+    /// A frame drawn on the UI thread takes in the streamed layers' finished reads as it draws, and
+    /// its key holds the layers as it drew them: the next frame doesn't draw the same picture again
+    /// (a second full redraw after every read, 12 s on a 448k-parcel layer).
+    #[test]
+    fn a_frame_that_takes_in_a_read_isnt_drawn_again() {
+        let dir = std::env::temp_dir().join(format!("rustgis-redraw-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pts.geojson");
+        let features: Vec<String> = (0..50)
+            .map(|i| {
+                format!(
+                    r#"{{"type":"Feature","properties":{{"n":{i}}},"geometry":{{"type":"Point","coordinates":[{},{}]}}}}"#,
+                    i - 25,
+                    i % 10
+                )
+            })
+            .collect();
+        std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))).unwrap();
+        let mut app = RustGisApp::with_sample();
+        // Read off the UI thread, as on the desktop: a read lands between frames, and the next
+        // frame drawn takes it in.
+        app.reads_off_frame = true;
+        // No tiles: a map with tiles composes its frames off the UI thread.
+        app.run("map.basemap", serde_json::json!({"name": "blank"})).unwrap();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(1200.0, 700.0)).with_step_dt(1.0 / 60.0).with_max_steps(10_000).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        // Added once the harness has drawn its first frames, so each frame of the layer's is seen.
+        let start = rustgis_engine::map::source::generation();
+        h.state_mut().run("layer.addData", serde_json::json!({"path": path, "name": "pts", "stream": true})).unwrap();
+        let mut drawn = 0;
+        let mut last: Option<Key> = None;
+        let mut step = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            let before = h.state().map.last_render;
+            h.step();
+            if h.state().map.last_render != before {
+                drawn += 1;
+                let k = h.state().map.key.unwrap();
+                // Drawn again with nothing changed but the layers' state the last frame took in.
+                if let Some(p) = last.filter(|p| !p.draft) {
+                    let same = Key { shown: p.shown, ..k };
+                    assert_ne!(same, p, "the map was drawn again for the read the frame before took in");
+                }
+                last = Some(k);
+            }
+        };
+        // Until the layer's read has landed (the source generation moved) and frames were drawn
+        // after it.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut after = 0;
+        while after < 20 {
+            assert!(std::time::Instant::now() < end, "no read landed");
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: a read on its own thread
+            step(&mut h);
+            if rustgis_engine::map::source::generation() != start {
+                after += 1;
+            }
+        }
+        assert!(drawn > 1, "the map was drawn, then drawn again with the read");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Frames drawn mid-motion stay at full resolution unless the map draws slowly, and even
