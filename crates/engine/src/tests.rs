@@ -12557,6 +12557,24 @@ fn shift_and_scale_leaves_out_the_points_switched_off() {
     }
 }
 
+/// #4800: shift and scale reads the points in the file's pixels, as a transform does, also on a raster
+/// read at a step.
+#[test]
+fn shift_and_scale_takes_the_files_pixels_on_a_raster_read_at_a_step() {
+    let mut s = world();
+    scan_layer(&mut s, "whole");
+    let id = s.map().layer_by_name("whole").unwrap().id;
+    s.run("raster.georeference", &json!({"layer": "whole", "points": [[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]})).unwrap();
+    let wanted = s.map().layer(id).unwrap().extent();
+    scan_layer(&mut s, "reduced");
+    let id = s.map().layer_by_name("reduced").unwrap().id;
+    let raster = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+    let held = (*raster.data.take().unwrap()).clone();
+    raster.data = Some(std::sync::Arc::new(held.read_at_step(2, (200, 160))));
+    s.run("raster.georeference", &json!({"layer": "reduced", "points": [[0, 0, 10.0, 50.0], [200, 160, 10.1, 49.92]]})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
+}
+
 /// #4714: a typed coordinate system's note is said once for a warp made ahead, as for one made here: the
 /// request is checked as it starts and again as it lands, and only the landing says it.
 #[cfg(not(target_arch = "wasm32"))]

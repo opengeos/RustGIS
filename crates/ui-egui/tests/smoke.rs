@@ -1227,6 +1227,13 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     click(&mut h, 0.5, 1.75);
     assert_eq!(h.state().workflow.error.as_deref(), Some("the file is gone"));
     (raster(&mut h).data, raster(&mut h).error) = (pixels, None);
+    // A layer read at every second pixel: the column and row are the file's.
+    let held = raster(&mut h).data.clone().unwrap();
+    raster(&mut h).data = Some(std::sync::Arc::new((*held).clone().read_at_step(2, (4, 4))));
+    click(&mut h, 0.5, 1.75);
+    click(&mut h, 10.0, 50.0);
+    assert_eq!(h.state_mut().workflow.georef.pop().unwrap().1, ["1.0", "0.5", "10.0000000", "50.0000000"].map(String::from));
+    raster(&mut h).data = Some(held);
     // On it, then anywhere on the map: a row.
     click(&mut h, 0.5, 1.75);
     assert!(h.state().workflow.error.is_none());
@@ -1241,6 +1248,14 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.step();
     h.step();
     assert_eq!(pending(&h), 0);
+    // So does another map, even with a layer of the same name.
+    h.state_mut().run("map.new", json!({"name": "Other Map"})).unwrap();
+    h.state_mut().run("layer.addDataBytes", json!({"fileName":"other.asc", "data":grid})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.state().workflow.layer, "other");
+    assert_eq!(pending(&h), 0);
+    assert_eq!(h.state().workflow.georef.len(), 1);
     // Turned off, nothing is left waiting.
     click(&mut h, 0.5, 1.75);
     h.get_by_label("Pick on Map").click();

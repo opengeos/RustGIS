@@ -46,8 +46,9 @@ pub struct Workflow {
     pub transform: String,
     /// The Georeference control points: whether each is used, and its column, row, x and y as typed.
     pub georef: GeorefRows,
-    /// The image point of a Georeference pick that waits for its map click: layer, column, row.
-    georef_image: Option<(String, f64, f64)>,
+    /// The image point of a Georeference pick that waits for its map click: the map and layer it was
+    /// clicked on, column, row.
+    georef_image: Option<((u64, String), f64, f64)>,
     /// What the latest Check Fit was asked of (layer, transformation, points): its residuals show
     /// beside the points while the table still holds them.
     georef_fit: Option<(String, String, GeorefRows)>,
@@ -394,7 +395,8 @@ fn georef_points(rows: &[(bool, [String; 4])]) -> Result<Vec<Value>, (usize, usi
         .collect()
 }
 
-/// The column and row, in the layer's pixels, of a place clicked on its image, or why there is none.
+/// The column and row of a place clicked on a layer's image, in its file's pixels as
+/// `raster.georeference` takes them, or why there is none.
 fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), String> {
     let layer = app.session.map().layer_by_name(&app.workflow.layer);
     let raster = layer.and_then(|l| l.raster.as_ref()).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
@@ -403,8 +405,11 @@ fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f
         .data
         .as_ref()
         .ok_or_else(|| raster.error.clone().unwrap_or_else(|| tl!("The layer's pixels aren't read yet").to_string()))?;
+    // A layer read reduced holds bigger pixels than its file's.
+    let ((sx, sy), (ox, oy)) = (r.file_pixels(), r.file_origin());
     r.pixel_position(c)
         .filter(|(col, row)| (0.0..=f64::from(r.width)).contains(col) && (0.0..=f64::from(r.height)).contains(row))
+        .map(|(col, row)| (col * sx + ox, row * sy + oy))
         .ok_or_else(|| tl!("Click inside the image of the layer").to_string())
 }
 
@@ -416,11 +421,13 @@ fn georef_pick(app: &mut RustGisApp) {
         app.workflow.georef_image = None;
         return;
     };
-    let other_layer = app.workflow.georef_image.as_ref().is_some_and(|i| i.0 != app.workflow.layer);
+    // Another map may hold a layer of the same name.
+    let target = (app.session.map().instance_id(), app.workflow.layer.clone());
+    let other_layer = app.workflow.georef_image.as_ref().is_some_and(|i| i.0 != target);
     if !other_layer && app.workflow.georef_image.is_none() {
         let found = image_position(app, first);
         app.workflow.error = found.as_ref().err().cloned();
-        app.workflow.georef_image = found.ok().map(|(col, row)| (app.workflow.layer.clone(), col, row));
+        app.workflow.georef_image = found.ok().map(|(col, row)| (target, col, row));
     }
     let done = match (&app.workflow.georef_image, points.get(1)) {
         (Some((_, col, row)), Some(m)) if !other_layer => {

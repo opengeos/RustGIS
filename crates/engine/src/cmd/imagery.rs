@@ -335,6 +335,9 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         if pts.len() < 2 {
             return Err("give at least two control points [column, row, lon, lat]".into());
         }
+        // The points are in the file's pixels, as a transform's are; the layer may hold bigger ones.
+        let ((sx, sy), (ox, oy)) = (r.file_pixels(), r.file_origin());
+        let pts: Vec<[f64; 4]> = pts.into_iter().map(|[c, row, x, y]| [(c - ox) / sx, (row - oy) / sy, x, y]).collect();
         // y = a·t + b by least squares.
         let fit = |ts: &[f64], ys: &[f64]| -> Option<(f64, f64)> {
             let n = ts.len() as f64;
