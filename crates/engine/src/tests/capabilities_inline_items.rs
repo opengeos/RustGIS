@@ -33,8 +33,9 @@ fn layer(key: Option<&str>) -> Layer {
         Some("stack") => class.stack = true,
         Some("min_size") => class.min_size = Some(6.0),
         Some("overrun") => class.overrun = Some(30.0),
-        Some("repel") => class.repel = Some(rustgis_map::LabelRepel { breaks: 1, ..Default::default() }),
-        Some("repel_breaks") => class.repel = Some(rustgis_map::LabelRepel::default()),
+        Some("repel") => class.repel = Some(rustgis_map::LabelRepel::default()),
+        // (On one line too.)
+        Some("repel_breaks") => class.repel = Some(rustgis_map::LabelRepel { breaks: 1, ..Default::default() }),
         Some("callout_from") => class.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]),
         Some("guide") => class.guide = Some(LabelGuide { layer: "Rivers".into(), field: None }),
         _ => {}

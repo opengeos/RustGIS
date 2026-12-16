@@ -55,15 +55,16 @@ fn a_file_without_breaks_opens_with_the_default() {
     assert_eq!(serde_json::to_value(&read).unwrap()["requires"], json!(["label-repel", "label-repel-breaks"]));
 }
 
-/// Names kept on one line need no reader that breaks them.
+/// Names kept on one line require a reader that knows `breaks` too: one without it would save the
+/// file again without the key, and they would break when it is next opened.
 #[test]
-fn names_that_repel_on_one_line_dont_require_breaks() {
+fn names_that_repel_require_breaks_on_one_line_too() {
     let mut s = world();
-    for (breaks, requires) in [(1, json!(["label-repel"])), (2, json!(["label-repel", "label-repel-breaks"]))] {
+    for breaks in [1, 2] {
         s.run("labels.placement", &json!({"layer": "Cities", "repel": {"breaks": breaks}})).unwrap();
         assert_eq!(repel(&s, "Cities"), Some(LabelRepel { breaks, ..LabelRepel::default() }));
         let saved = serde_json::to_value(&s.project).unwrap();
-        assert_eq!(saved["requires"], requires, "{breaks}");
+        assert_eq!(saved["requires"], json!(["label-repel", "label-repel-breaks"]), "{breaks}");
         let read = Session::new(Project::from_json(&saved.to_string()).unwrap());
         assert_eq!(repel(&read, "Cities").unwrap().breaks, breaks, "read back as saved");
     }
@@ -263,7 +264,7 @@ fn a_saved_step_that_repels_requires_label_repel() {
     assert_eq!(required("labels.placement", json!({"layer": "Cities", "repel": {}})), needs);
     for one in [json!(1), json!("1")] {
         let params = json!({"layer": "Cities", "repel": {"breaks": one}});
-        assert_eq!(required("labels.placement", params), Some(json!(["label-repel"])), "{one}: on one line");
+        assert_eq!(required("labels.placement", params), needs, "{one}: on one line");
     }
     assert_eq!(required("labels.placement", json!({"layer": "Cities", "repel": false})), None);
     assert_eq!(required("labels.placement", json!({"layer": "Cities", "repel": null})), None);
