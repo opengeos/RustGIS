@@ -340,7 +340,7 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         let kind = || layouts.get(*l).and_then(|x| x.element(*id)).map(|e| &e.kind);
         match field {
             format::Field::Grid(g) => kind().is_some_and(|k| format::grid_at(k, *g).is_some()),
-            format::Field::Section(name) => kind().is_some_and(|k| format::section_named(k, name).is_some()),
+            format::Field::Section(s, name) => kind().is_some_and(|k| format::section_held(k, *s, name).is_some()),
             _ => true,
         }
     };
@@ -966,7 +966,7 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
     app.layout.sent.retain(|(l, id, field), sent| {
         let drawn = std::mem::take(&mut sent.drawn);
         let kept = match field {
-            format::Field::Own(_) | format::Field::Grid(_) | format::Field::Section(_) => drawn,
+            format::Field::Own(_) | format::Field::Grid(_) | format::Field::Section(..) => drawn,
             format::Field::Label { layer, class } => layouts
                 .get(*l)
                 .and_then(|x| x.element(*id))
@@ -1019,7 +1019,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             (Field::Own(format::SHAPE_FILTER), ElementKind::MapFrame { shape: FrameShape::Layer { filter, .. }, .. }) => {
                 Some(filter.clone().unwrap_or_default())
             }
-            (Field::Section(name), kind) => format::section_named(kind, name).map(|s| s.name.clone()),
+            (Field::Section(s, name), kind) => format::section_held(kind, *s, name).map(|s| s.name.clone()),
             _ => None,
         });
         // A field with no value here (a chart's automatic title) stays being typed.

@@ -32,10 +32,10 @@ fn section_rows(
         ui.push_id(("section", id, &s.name), |ui| {
             egui::Grid::new("section_place").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                 let label = ui.label(tl!("Name"));
-                let key = (li, id, Field::Section(s.name.as_str().into()));
+                let key = (li, id, Field::Section(s.instance.id(), s.name.as_str().into()));
                 let mut name = draft(app, &key, &s.name);
                 // The box's own id, so the keys stay in this line's when an earlier one goes.
-                let boxed = egui::TextEdit::singleline(&mut name).id(egui::Id::unique(("section_name", li, id, &s.name)));
+                let boxed = egui::TextEdit::singleline(&mut name).id(egui::Id::unique(("section_name", layout.instance_id(), id, &s.name)));
                 let r = ui.add(boxed.desired_width(60.0)).labelled_by(label.id);
                 if r.lost_focus() {
                     if let Some(name) = send(app, &key, &s.name, name) {
@@ -109,7 +109,7 @@ fn section_rows(
     add
 }
 
-/// The options of a map frame's grid at `n` (from 0); `set` sends the changed ones. A frame with one
+/// The options of a map frame's grid; `set` sends the changed ones. A frame with one
 /// grid or none (`alone`) turns it on and off here (`set` of `false` removes it).
 fn grid_properties(
     app: &mut RustGisApp,
@@ -125,7 +125,7 @@ fn grid_properties(
     }
     let Some(g) = grid else { return };
     // The grid's widgets are its own, not its place's (#4353).
-    let uid = grid.map_or(0, |g| g.instance.id());
+    let uid = g.instance.id();
     // Each number kept across a drag until it is let go (#607).
     let key = |field: &str| egui::Id::unique(("grid_drag", id, uid, field));
     let measured = g.kind == GridKind::Measured;
@@ -376,7 +376,12 @@ fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, (li, id): (usize, u32), 
         )
     };
     // The box's own id, so the keys stay in this grid's when an earlier one goes.
-    let boxed = egui::TextEdit::singleline(&mut buf).id(egui::Id::unique(("grid_crs", li, id, g.instance.id())));
+    let boxed = egui::TextEdit::singleline(&mut buf).id(egui::Id::unique((
+        "grid_crs",
+        app.session.project.layouts.get(li).map(Layout::instance_id),
+        id,
+        g.instance.id(),
+    )));
     let r = ui.add(boxed.hint_text(hint).desired_width(150.0)).labelled_by(input_label.id).on_hover_text(help);
     if r.lost_focus() {
         if let Some(crs) = send(app, &key, &current, buf.trim().to_string()) {

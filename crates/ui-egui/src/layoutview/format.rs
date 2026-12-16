@@ -63,8 +63,9 @@ pub(super) enum Field {
     Label { layer: Arc<str>, class: Option<Arc<str>> },
     /// A map frame's grid's coordinate system, by the grid's instance, not its place (#4353).
     Grid(u64),
-    /// A section line's name box, by the name it has, which is its frame's only one.
-    Section(Arc<str>),
+    /// A section line's name box, by the line's instance and the name it has: a line renamed
+    /// from outside drops the text, as one removed does.
+    Section(u64, Arc<str>),
 }
 
 impl From<&'static str> for Field {
@@ -97,10 +98,10 @@ pub(super) fn grid_at(kind: &ElementKind, instance: u64) -> Option<(usize, &rust
     kind.grid_list().enumerate().find(|(_, g)| g.instance.id() == instance)
 }
 
-/// A frame's section line with that name.
-pub(super) fn section_named<'a>(kind: &'a ElementKind, name: &str) -> Option<&'a rustgis_engine::map::layout::Section> {
+/// A frame's section line with that instance, while it has that name.
+pub(super) fn section_held<'a>(kind: &'a ElementKind, instance: u64, name: &str) -> Option<&'a rustgis_engine::map::layout::Section> {
     let ElementKind::MapFrame { sections, .. } = kind else { return None };
-    sections.iter().find(|s| s.name == name)
+    sections.iter().find(|s| s.instance.id() == instance && s.name == name)
 }
 
 /// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
@@ -108,7 +109,7 @@ pub(super) fn section_named<'a>(kind: &'a ElementKind, name: &str) -> Option<&'a
 pub(super) fn field_change(field: &Field, current: &str, text: String, place: usize) -> Value {
     match field {
         // A section line is told by its name.
-        Field::Section(_) => json!({"section": {"name": current, "newName": text}}),
+        Field::Section(..) => json!({"section": {"name": current, "newName": text}}),
         // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
         Field::Grid(_) => match place {
             0 => json!({"grid": {"crs": text.trim()}}),
@@ -156,7 +157,7 @@ pub(super) fn send(app: &mut RustGisApp, key: &DraftKey, current: &str, text: St
     // A blank label where the legend has none of its own changes nothing either.
     let unchanged = match &key.2 {
         Field::Own("name") => text.trim() == current || text.trim().is_empty(),
-        Field::Section(_) => text.trim() == current,
+        Field::Section(..) => text.trim() == current,
         Field::Own(_) | Field::Grid(_) => false,
         Field::Label { .. } => current.is_empty() && text.trim().is_empty(),
     };

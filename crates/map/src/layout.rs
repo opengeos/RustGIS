@@ -659,11 +659,19 @@ pub struct Layout {
 }
 
 /// Identifies a live layout, whatever its name or place among the project's layouts (#2802), or
-/// one of a frame's grids (#4353). Not part of the value: values that differ only by it are equal.
-#[derive(Clone, Copy, Debug)]
+/// one of a frame's grids or section lines (#4353). Not part of the value: values that differ only
+/// by it are equal and print alike.
+#[derive(Clone, Copy)]
 pub struct Instance(u64);
 
+impl std::fmt::Debug for Instance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Instance")
+    }
+}
+
 impl Instance {
+    /// The number telling it from every other one of this process.
     pub fn id(self) -> u64 {
         self.0
     }

@@ -15,6 +15,9 @@ pub struct Section {
     /// Dashed: the pattern along the line, in points ([`Dash`]); `None` is solid.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::symbology::de_dash")]
     pub dash: Option<Dash>,
+    /// Tells it from another line given its name once it is gone (#4353).
+    #[serde(skip)]
+    pub instance: Instance,
 }
 
 /// Where a section line runs: across the frame, straight on the page, through a place
@@ -70,7 +73,7 @@ impl SectionLine {
 impl Section {
     /// A section line named `name`, in the default look.
     pub fn new(name: String, line: SectionLine) -> Section {
-        Section { name, line, color: SECTION_COLOR, width: SECTION_WIDTH, dash: None }
+        Section { name, line, color: SECTION_COLOR, width: SECTION_WIDTH, dash: None, instance: Instance::default() }
     }
 
     /// The first letter from A to Z that no section of `sections` is named, or `None` when all 26 are.
