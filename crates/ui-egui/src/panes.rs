@@ -5325,7 +5325,7 @@ fn fill_outside_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::
 /// Under the Fill outside box: a layer set to be filled outside its polygons that draws them as
 /// they are ([`rustgis_engine::map::Layer::inverted_apart_on`]).
 fn inverted_but_drawn(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t: &Tokens) {
-    let Some(_) = l.inverted_apart_on(globe) else { return };
+    let Some(_) = l.inverted_apart_on(globe, l.source.is_some()) else { return };
     let text = if !l.inverts() {
         tl!("Not filled outside while features are styled one by one (by expression, by field or proportional) or extruded")
     } else if l.source.is_some() {

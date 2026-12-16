@@ -7542,18 +7542,25 @@ fn render_frame_attempt(
             // features themselves. On the flat map only, and not a layer read in place, whose
             // batches would each fill the view; all said, as is a layer whose rings in view are
             // more than memory allows copying.
-            if let Some(why) = layer.inverted_apart_on(on_globe) {
+            if let Some(why) = layer.inverted_apart_on(on_globe, in_place) {
                 approximations::inverted_not_drawn(&layer.name, why);
             }
             let inverted = (layer.inverts() && !on_globe && !in_place)
                 .then(|| {
                     // A tilted view's bands each show what the whole view does.
                     let view_box = TILTED_VIEW.with(std::cell::Cell::get).unwrap_or_else(|| cull_extent(view, 0.0));
-                    // Its outline, and a drop shadow's reach, well past the view.
-                    let frame = ctx.cull.padded(0.1, 0.0);
+                    // Its outline, a drop shadow's and an effect's reach, past the view by a
+                    // whole view each way: an outline as wide as the view stays outside it, at a
+                    // symbol reference scale too. The fill and the strokes are clipped to the
+                    // picture, so the room costs nothing drawn.
+                    let frame = ctx.cull.padded(1.0, 0.0);
                     let classes = !matches!(layer.renderer, rustgis_map::Renderer::Single(_));
                     let room = rustgis_map::merge::room(inverted::BYTES_PER_VERTEX);
-                    let made = inverted::invert(drawn, drawn_extents, &rows, |r| styler.class_key(r), classes, frame, view_box, room);
+                    // Whether a class is in view is asked of its features, not of the shapes merged
+                    // from them: two polygons on either side of the view merge into one whose box
+                    // spans it.
+                    let seen = inverted::Seen { drawn: &unmerged, extents };
+                    let made = inverted::invert(drawn, drawn_extents, seen, &rows, |r| styler.class_key(r), classes, frame, view_box, room);
                     if made.is_err() {
                         approximations::inverted_past_memory(&layer.name);
                         // A frame kept from it would go on drawing the polygons filled, unsaid.

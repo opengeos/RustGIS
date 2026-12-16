@@ -488,7 +488,7 @@ pub fn commands() -> Vec<C> {
             let same = l.inverted == on;
             l.inverted = on;
             // Where it is kept but not drawn: features of one class that look different.
-            let why = l.inverted_apart_on(globe);
+            let why = l.inverted_apart_on(globe, l.source.is_some());
             let answer = json!({"on": l.inverted, "drawn": l.inverted && why.is_none(), "why": why});
             // Set as it was already: nothing changed, so no step to undo.
             if same {

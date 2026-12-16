@@ -26,15 +26,24 @@ pub(crate) struct Inverted {
     pub(crate) hosts: Vec<usize>,
 }
 
+/// The features a class is seen in view by: the layer's own, where `drawn` are the shapes merged
+/// from them, whose boxes can span a view none of them is in.
+#[derive(Clone, Copy)]
+pub(crate) struct Seen<'a> {
+    pub(crate) drawn: &'a [Option<&'a Geometry>],
+    pub(crate) extents: &'a [Extent],
+}
+
 /// The classes' fills outside the polygons `drawn` (those of `rows`, with their `extents`), each
 /// row in the class `class` gives it: a layer without classes (`classes` false) is filled even
 /// where none of its polygons is in `view`, as QGIS fills it; a class of a layer with classes only
-/// where one of its polygons is in `view`. The fill reaches `frame`, past the view. `Err` with the
-/// vertices it would copy (each ring counted as [`VERTICES_PER_RING`] more) when they are more
-/// than `room`.
+/// where one of its polygons is in `view`, asked of the features `seen`. The fill reaches `frame`,
+/// past the view. `Err` with the vertices it would copy (each ring counted as
+/// [`VERTICES_PER_RING`] more) when they are more than `room`.
 pub(crate) fn invert(
     drawn: &[Option<&Geometry>],
     extents: &[Extent],
+    seen: Seen<'_>,
     rows: &[bool],
     class: impl Fn(usize) -> Option<usize>,
     classes: bool,
@@ -44,7 +53,6 @@ pub(crate) fn invert(
 ) -> Result<Inverted, usize> {
     struct Class {
         host: usize,
-        shown: bool,
         rows: Vec<usize>,
     }
     let polygons = |r: usize| match drawn.get(r) {
@@ -58,9 +66,8 @@ pub(crate) fn invert(
     let mut vertices = 0usize;
     for r in 0..drawn.len() {
         let Some(parts) = polygons(r) else { continue };
-        let c = by_class.entry(class(r)).or_insert(Class { host: r, shown: false, rows: Vec::new() });
+        let c = by_class.entry(class(r)).or_insert(Class { host: r, rows: Vec::new() });
         let e = extent(r);
-        c.shown |= e.intersects(&view);
         // A polygon all outside the frame changes nothing drawn inside it.
         if e.intersects(&frame) {
             c.rows.push(r);
@@ -78,7 +85,18 @@ pub(crate) fn invert(
         Coord::new(frame.min_x, frame.min_y),
     ];
     let (mut shapes, mut hosts) = (Vec::new(), Vec::new());
-    for c in by_class.into_values().filter(|c| c.shown || !classes) {
+    // The classes with one of their features in view.
+    let mut shown = std::collections::BTreeSet::<Option<usize>>::new();
+    if classes {
+        for r in 0..seen.drawn.len() {
+            let Some(Some(g @ Geometry::Polygon(_))) = seen.drawn.get(r) else { continue };
+            let e = seen.extents.get(r).copied().unwrap_or_else(|| g.extent());
+            if rows.get(r) == Some(&true) && e.intersects(&view) {
+                shown.insert(class(r));
+            }
+        }
+    }
+    for (_, c) in by_class.into_iter().filter(|(k, _)| !classes || shown.contains(k)) {
         let mut rings = vec![ring.clone()];
         rings.extend(c.rows.iter().filter_map(|&r| polygons(r)).flatten().flatten().cloned());
         shapes.push(Geometry::Polygon(vec![rings]));
@@ -101,6 +119,11 @@ mod tests {
         ]]])
     }
 
+    /// Seen by the polygons drawn themselves, as where the layer doesn't merge.
+    fn seen<'a>(drawn: &'a [Option<&'a Geometry>]) -> Seen<'a> {
+        Seen { drawn, extents: &[] }
+    }
+
     fn rings(g: &Geometry) -> usize {
         match g {
             Geometry::Polygon(p) => p.iter().map(Vec::len).sum(),
@@ -115,7 +138,7 @@ mod tests {
         let drawn: Vec<Option<&Geometry>> = g.iter().map(Some).collect();
         let class = |r: usize| Some([1, 0, 1, 2][r]);
         let (view, frame) = (Extent::new(-1.0, -1.0, 6.0, 2.0), Extent::new(-2.0, -2.0, 7.0, 3.0));
-        let inv = invert(&drawn, &[], &[true; 4], class, true, frame, view, usize::MAX).unwrap();
+        let inv = invert(&drawn, &[], seen(&drawn), &[true; 4], class, true, frame, view, usize::MAX).unwrap();
         assert_eq!(inv.hosts, [1, 0], "class 0 first, then class 1; class 2 isn't in view");
         assert_eq!(rings(&inv.shapes[0]), 2, "the frame and one ring");
         assert_eq!(rings(&inv.shapes[1]), 3, "the frame and two rings");
@@ -125,9 +148,9 @@ mod tests {
     fn a_layer_without_classes_is_filled_with_none_of_its_polygons_in_view() {
         let g = [square(100.0, 100.0, 1.0)];
         let (view, frame) = (Extent::new(0.0, 0.0, 1.0, 1.0), Extent::new(-1.0, -1.0, 2.0, 2.0));
-        let inv = invert(&[Some(&g[0])], &[], &[true], |_| None, false, frame, view, usize::MAX).unwrap();
+        let inv = invert(&[Some(&g[0])], &[], seen(&[Some(&g[0])]), &[true], |_| None, false, frame, view, usize::MAX).unwrap();
         assert_eq!((inv.hosts.as_slice(), rings(&inv.shapes[0])), ([0].as_slice(), 1), "the frame alone");
-        let inv = invert(&[Some(&g[0])], &[], &[true], |_| Some(0), true, frame, view, usize::MAX).unwrap();
+        let inv = invert(&[Some(&g[0])], &[], seen(&[Some(&g[0])]), &[true], |_| Some(0), true, frame, view, usize::MAX).unwrap();
         assert!(inv.shapes.is_empty(), "a class with none in view isn't drawn");
     }
 
@@ -137,10 +160,36 @@ mod tests {
         let drawn: Vec<Option<&Geometry>> = g.iter().map(Some).collect();
         let e = Extent::new(-1.0, -1.0, 4.0, 2.0);
         // Two rings of five vertices, each counted three more.
-        assert_eq!(invert(&drawn, &[], &[true; 2], |_| None, false, e, e, 15).err(), Some(16));
-        assert!(invert(&drawn, &[], &[true; 2], |_| None, false, e, e, 16).is_ok());
+        assert_eq!(invert(&drawn, &[], seen(&drawn), &[true; 2], |_| None, false, e, e, 15).err(), Some(16));
+        assert!(invert(&drawn, &[], seen(&drawn), &[true; 2], |_| None, false, e, e, 16).is_ok());
         // A row not drawn (filtered out, say) is left out.
-        let inv = invert(&drawn, &[], &[true, false], |_| None, false, e, e, 8).unwrap();
+        let inv = invert(&drawn, &[], seen(&drawn), &[true, false], |_| None, false, e, e, 8).unwrap();
         assert_eq!(rings(&inv.shapes[0]), 2);
+    }
+
+    #[test]
+    fn a_class_merged_across_the_view_is_in_view_only_by_one_of_its_features() {
+        // Two polygons of one class either side of the view, merged into one shape whose box
+        // spans it: not in view. One of them moved into the view: in view.
+        let apart = [square(-10.0, 0.0, 1.0), square(10.0, 0.0, 1.0)];
+        let merged = Geometry::Polygon(vec![rings_of(&apart[0]), rings_of(&apart[1])]);
+        let drawn = [Some(&merged), None];
+        let (view, frame) = (Extent::new(0.0, 0.0, 2.0, 2.0), Extent::new(-20.0, -20.0, 22.0, 22.0));
+        let features = [Some(&apart[0]), Some(&apart[1])];
+        let inv =
+            invert(&drawn, &[], Seen { drawn: &features, extents: &[] }, &[true; 2], |_| Some(0), true, frame, view, usize::MAX).unwrap();
+        assert!(inv.shapes.is_empty(), "neither feature is in view");
+        let near = [square(0.5, 0.5, 1.0), square(10.0, 0.0, 1.0)];
+        let features = [Some(&near[0]), Some(&near[1])];
+        let inv =
+            invert(&drawn, &[], Seen { drawn: &features, extents: &[] }, &[true; 2], |_| Some(0), true, frame, view, usize::MAX).unwrap();
+        assert_eq!(inv.hosts, [0], "one of them is");
+    }
+
+    fn rings_of(g: &Geometry) -> Vec<Vec<Coord>> {
+        match g {
+            Geometry::Polygon(p) => p.iter().flatten().cloned().collect(),
+            _ => Vec::new(),
+        }
     }
 }

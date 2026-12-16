@@ -1583,9 +1583,10 @@ impl Layer {
 
     /// Why a polygon layer set to be filled outside its polygons ([`Layer::inverted`]) draws them
     /// as they are on a map, on the globe when `globe`: styled feature by feature, extruded, read
-    /// in place from its file, or the globe. `None` when it is filled outside them, isn't set to
-    /// be, or isn't such a layer. What `layer.invertPolygons` answers and the Symbology pane shows.
-    pub fn inverted_apart_on(&self, globe: bool) -> Option<&'static str> {
+    /// in place from its file (`read_in_place`: a streamed batch is drawn from a copy without its
+    /// source), or the globe. `None` when it is filled outside them, isn't set to be, or isn't
+    /// such a layer. What `layer.invertPolygons` answers and the Symbology pane shows.
+    pub fn inverted_apart_on(&self, globe: bool, read_in_place: bool) -> Option<&'static str> {
         if !self.inverted || self.graphics || self.geometry_type() != rustgis_data::GeometryType::Polygon {
             None
         } else if !self.inverts() {
@@ -1596,7 +1597,7 @@ impl Layer {
             } else {
                 "symbols by expression or sizes by field style each feature"
             })
-        } else if self.source.is_some() {
+        } else if self.source.is_some() || read_in_place {
             Some("it is read in place from its file, a batch and a view at a time: load all its features to fill outside them")
         } else if globe {
             Some("the globe draws each feature on its own: the flat map fills outside them")
