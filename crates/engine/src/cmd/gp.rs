@@ -2458,7 +2458,6 @@ fn streamed_inputs_with(
         if let Some(l) = map.layer_by_name(n).filter(|l| reads_full_source(l, spec)) {
             let narrowed = match &area {
                 Some(a) if l.id == a.read.id => {
-                    taken = true;
                     let mask_key = a.mask.name.to_ascii_lowercase();
                     let read = l.load_extent_counted(|crs, bounds| {
                         area_attempted = true;
@@ -2472,15 +2471,24 @@ fn streamed_inputs_with(
                     });
                     let refusal = |e: &String| a.refusal(&rustgis_data::error::ErrorCode::with_context(e, &l.name));
                     match read {
-                        Ok(read) => read,
+                        Ok(read) => {
+                            // A request declined (a mask over most of the layer, a pole) reads it
+                            // whole: nothing narrowed.
+                            taken = read.is_some();
+                            read
+                        }
                         // A tool other than Clip read the layer whole before it could read an
                         // area, and still does when the area read is refused (a remote
-                        // GeoParquet's covering lookups can cost more than its whole read). If
-                        // that fails too, the area read's refusal says more.
+                        // GeoParquet's covering lookups can cost more than its whole read). When
+                        // that is refused for its size too, the area read's refusal says more;
+                        // any other failure, a Cancel among them, is its own.
                         Err(e) if !a.clip => {
                             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                            taken = false;
-                            Some(whole(l).map_err(|_| refusal(&e))?)
+                            Some(whole(l).map_err(|w| {
+                                let advice = rustgis_data::source::WHOLE_READ_ADVICE;
+                                let too_large = w.contains(advice) || w.contains("read at once");
+                                if too_large && rustgis_data::progress::check().is_ok() { refusal(&e) } else { w }
+                            })?)
                         }
                         Err(e) => return Err(refusal(&e)),
                     }
@@ -2526,8 +2534,8 @@ struct AreaRead<'m> {
 /// whole. Not with an environment extent or a definition query, whose checks see all the rows the
 /// run would read; nor for a layer with a selection, which reads only its selected window; nor
 /// for a tool that converts its inputs to longitude/latitude, where its edges don't run as the
-/// reader's box assumes. Of two that could be, the one with more features, for the other is read
-/// whole to make the area.
+/// reader's box assumes. Of two that could be, the layer with more features is read for the
+/// other's area, and the other is read whole to make it.
 fn area_read<'m>(
     map: &'m rustgis_map::Map,
     spec: Option<&rustgis_analysis::ToolSpec>,
@@ -9700,7 +9708,7 @@ mod clip_read_tests {
 
     /// A source whose area read is refused, as a remote GeoParquet's can be when its covering
     /// lookups cost more than its whole read.
-    struct RefusedArea(Box<dyn FeatureSource>);
+    struct RefusedArea(Box<dyn FeatureSource>, Option<&'static str>);
 
     impl FeatureSource for RefusedArea {
         fn info(&self) -> &SourceInfo {
@@ -9716,7 +9724,25 @@ mod clip_read_tests {
             Err(rustgis_data::DataError::Format(format!("{OVER}; use a smaller {}", source::CLIP_AREA)))
         }
         fn read(&self, req: &Request) -> rustgis_data::Result<source::Batch> {
-            self.0.read(req)
+            match self.1 {
+                Some(whole) => Err(rustgis_data::DataError::Format(whole.into())),
+                None => self.0.read(req),
+            }
+        }
+    }
+
+    /// When the whole read Spatial Join falls back to fails too, its own error is shown, unless it
+    /// too is refused for size, where the area read's refusal says more.
+    #[test]
+    fn spatial_join_says_why_its_whole_read_failed() {
+        let (mut mask, input) = clip_datasets();
+        mask.hold_in(input.coord_crs()).unwrap();
+        for (whole, expected) in [("the file is damaged", "the file is damaged"), ("more than the 10 read at once", OVER)] {
+            let (_, parquet) = fixture();
+            let mut s = session(mask.clone(), Box::new(RefusedArea(parquet, Some(whole))));
+            let p = json!({"target": "Mask", "join": "Roads", "output": "Joined"});
+            let Err(e) = s.run("gp.run", &json!({"tool": "spatialJoin", "params": p})) else { panic!("joined") };
+            assert!(e.to_string().contains(expected), "{e}");
         }
     }
 
@@ -9727,7 +9753,7 @@ mod clip_read_tests {
         let (mut mask, input) = clip_datasets();
         mask.hold_in(input.coord_crs()).unwrap();
         let (_, parquet) = fixture();
-        let mut s = session(mask, Box::new(RefusedArea(parquet)));
+        let mut s = session(mask, Box::new(RefusedArea(parquet, None)));
         let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "spatialJoin");
         let p = json!({"target": "Mask", "join": "Roads", "output": "Joined"});
         let (data, _) = streamed_inputs(s.map(), spec, &p, false, None).unwrap();
