@@ -9141,6 +9141,13 @@ mod tests {
         h.step();
         assert_eq!(h.state().map.key, Some(shown), "a coarse preview replaced the frame on screen");
         exact(&mut h, "the exact frame of the hidden layer did not arrive");
+        // Nor does a selection: the frame stands in while the worker draws it.
+        h.state_mut().map.render_ms = 20;
+        let shown = h.state().map.key.expect("a frame");
+        h.state_mut().run("select.rows", json!({"layer": "Cities", "rows": [0, 1, 2]})).expect("select");
+        h.step();
+        assert_eq!(h.state().map.key, Some(shown), "a coarse preview replaced the frame on screen for a selection");
+        exact(&mut h, "the exact frame of the selection did not arrive");
     }
 
     /// A style change on a flat map without tile layers settles off the UI thread, keeping the
