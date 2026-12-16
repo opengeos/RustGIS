@@ -745,6 +745,40 @@ fn a_frame_cut_to_a_coarse_outline_for_want_of_its_own_says_so() {
     );
 }
 
+/// A frame whose centre its map's projection can't place is drawn where the map's own view is. Off the
+/// projection there, with its middle and corners on no place of the map, how coarse the block's
+/// outline is on it isn't known: it takes its own, which keeps a strip the block's leaves out. With
+/// no polygon on it, only that is said.
+#[test]
+fn a_frame_with_its_middle_and_corners_off_the_map_takes_its_own_outline() {
+    let drawn = |polygons: Vec<Vec<Coord>>| {
+        let mut map = area_map(polygons.into_iter().map(|ring| vec![ring]).collect());
+        // Equal-area round the south pole, a disc some 12,700 km in radius: the frame's lower side
+        // enters it from above, 10,700 km from the pole.
+        map.set_projection(rustgis_map::Projection::Custom("ESRI:102020".into()));
+        map.camera.center = Coord::new(0.0, 1.87e7);
+        let centre = Coord::new(0.0, 90.0);
+        assert!(map.to_map(centre).is_none());
+        let kind = serde_json::json!({"MapFrame": {"map": "m", "center": {"x": centre.x, "y": centre.y}, "scale": 2e8, "shape": {"Layer": {"layer": "Area"}}}});
+        let mut l = Layout::new("Layout", 100.0, 100.0);
+        let id = l.add("Massif", (10.0, 10.0, 80.0, 80.0), serde_json::from_value(kind).unwrap());
+        let lost = frame_shape_lost(&map, l.element(id).unwrap());
+        crate::approximations::take();
+        render(&l, &mut [map], 96.0, &PageInfo::default()).unwrap();
+        (lost, crate::approximations::take().into_iter().map(|s| (s.loss, s.text)).collect::<Vec<_>>())
+    };
+    let far = || vec![square((-170.0, -60.0), 1.0), square((170.0, -60.0), 1.0)];
+    // 14 km wide, under the block's 19 km, and 0.1 mm on the page.
+    let strip = [(-0.065, 27.0), (0.065, 27.0), (0.065, 30.0), (-0.065, 30.0), (-0.065, 27.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    assert_eq!(drawn([far(), vec![strip]].concat()), (None, vec![]), "shaped by the strip");
+    let (lost, said) = drawn(far());
+    assert_eq!(lost, None);
+    assert!(
+        said.len() == 1 && said[0].0 == Some(LossCode::ChangedFrameShape) && said[0].1.contains("lie wholly outside the frame"),
+        "{said:?}"
+    );
+}
+
 /// Polygons thinned away from the shape (a strip some 1100 m by 5 m beside a square) are said at
 /// each draw, with their code, as a project opened or a layout exported draws them, when they lie
 /// on the frame; polygons that lose nothing there say nothing (#3457).

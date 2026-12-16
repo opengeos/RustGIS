@@ -625,11 +625,11 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
-A map frame shaped by a layer's polygons was cut to a thinned outline of them: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides, or lie over 0.1 mm apart on the page, as a polygon of the layer can't be placed on the frame's map or crosses its edge; or an inward buffer closed holes of the polygons no wider than 0.3 mm on the page, which it would have widened.
+A map frame shaped by a layer's polygons was cut to a thinned outline of them. The notice says what that lost: rings narrower than the outline's spacing; corners merged to stay under 65535 sides; detail finer than the whole layer's outline, where a polygon that can't be placed on the frame's map, or crosses its edge, keeps the frame from having its own; or holes no wider than 0.3 mm on the page, which an inward buffer closed instead of widening.
 
-**Where you see it:** adding a map frame shaped by a layer's polygons, or changing its shape or map (`layout.addFrame`, `layout.update`), and drawing or exporting its layout. The notice names the frame, the layer and what was left out.
+**Where you see it:** drawing or exporting the layout (`layout.export`) of a map frame shaped by a layer's polygons. Adding the frame, or changing its shape or map (`layout.addFrame`, `layout.update`), says only which rings the layer's outline left out or merged: detail lost to that outline, and holes a buffer closed, are said once the layout is drawn. The notice names the frame, the layer and what was left out.
 
-**What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for corners far apart, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.
+**What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for detail lost to the whole layer's outline, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.
 
 ### `changed.grid-type-step` { #changed.grid-type-step }
 

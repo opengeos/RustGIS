@@ -136,8 +136,8 @@ fn fine_enough(map: &Map, view: &View, outline: &crate::terrain::Outline, size: 
 }
 
 /// How far apart (mm) two corners in a row of the block's `outline` may lie on a frame `w` × `h` mm:
-/// the widest its spacing is where the frame shows its middle and corners, infinite past a place
-/// the map can't give.
+/// the widest its spacing is where the frame shows its middle and corners, infinite where that isn't
+/// known: next to a place the map can't give, or with none of them on it.
 fn page_spacing(map: &Map, view: &View, outline: &crate::terrain::Outline, (w, h): (f64, f64)) -> f64 {
     let spacing = outline.spacing().0;
     let on_page = |(u, v): (f64, f64)| {
@@ -150,7 +150,11 @@ fn page_spacing(map: &Map, view: &View, outline: &crate::terrain::Outline, (w, h
         });
         Some(far[0].max(far[1]))
     };
-    [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().filter_map(on_page).max_by(f64::total_cmp).unwrap_or(0.0)
+    [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        .into_iter()
+        .filter_map(on_page)
+        .max_by(f64::total_cmp)
+        .unwrap_or(f64::INFINITY)
 }
 
 /// What an outline made for a frame depends on, besides the layer's rows: its name and queries, the
@@ -293,9 +297,13 @@ fn placed_rings(
             // longer wanted isn't shown.)
             let apart = page_spacing(map, view, block, size);
             if !fine && apart > OUTLINE_SPACING_MM && !stopped() {
-                let apart = if apart.is_finite() { format!("up to {apart:.2} mm") } else { format!("over {OUTLINE_SPACING_MM} mm") };
+                let apart = if apart.is_finite() {
+                    format!("{apart:.2} mm apart on the page")
+                } else {
+                    format!("{:.0} m apart", block.spacing().0)
+                };
                 lost.push(format!(
-                    "the map frame is cut to a coarse outline of '{layer}', its corners {apart} apart on the page: no finer one could be made, as a polygon of it can't be placed on the frame's map or crosses that map's edge, or none lies on the frame"
+                    "the map frame is cut to a coarse outline of '{layer}', its corners up to {apart}: no finer one could be made, as a polygon of it can't be placed on the frame's map or crosses that map's edge, or none lies on the frame"
                 ));
             }
             block
