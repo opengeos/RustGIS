@@ -116,9 +116,9 @@ A raster band's scale or offset was not applied, so its values are as stored rat
 
 Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.
 
-**Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`).
+**Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`). IDW Interpolation, Ordinary Kriging and the Geostatistical Wizard give it too: a grid in degrees leaves out a row that would be centred past a pole, and a grid in Web Mercator stops at its limit of 85.05°. The notice says where the grid starts or stops instead.
 
-**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster.
+**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For an interpolation, give a cell size that divides the latitudes asked for, or, near a pole, a `crs` that holds it, such as a polar stereographic one.
 
 ### `dropped.overlap` { #dropped.overlap }
 
@@ -477,11 +477,10 @@ the moves belong to.
 ### `dropped.callout-line` { #dropped.callout-line }
 
 A callout's line back to its feature was left out: Convert To Annotation could not give the feature's
-point in longitude and latitude, or converted labels moved apart (repel) whose class has callouts
-off, a saved callout line setting of a label class did not read when a project was opened, the
-fields its lines start at were deleted or are missing from the layer a style was put on, or a layer
-no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer
-file added). The label is drawn without that line.
+point in longitude and latitude, a saved callout line setting of a label class did not read when a
+project was opened, the fields its lines start at were deleted or are missing from the layer a style
+was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a
+project opened or a layer file added). The label is drawn without that line.
 
 **Where you see it:** converting a layer's labels (`labels.convert`) whose class has callouts or
 repels, for a label with a line; opening a project whose label class holds a callout line setting that is
@@ -490,11 +489,11 @@ pasting symbology onto a layer without the annotation fields (repairing a data s
 or with them as text, is refused instead). Refreshing a service, replacing a GeoPackage table's
 contents, opening a project, importing maps or adding a layer file whose layer lacks the fields
 keeps the setting and says so: the labels are drawn without a line, and the lines come back when
-the fields do.
+the fields do. So does turning labels on (`labels.enable`, `labels.field`, or `labels.by` when the class has a
+text expression) while a class's line fields can't be read.
 
 **What to do:** Convert the layer again in a coordinate system that can give longitude and
-latitude, or draw the line yourself; for a saved setting, convert the layer's labels again; for
-labels moved apart (repel), undo the conversion, turn the class's callouts on and convert again.
+latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.
 
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
@@ -625,11 +624,11 @@ A map frame's graticule or measured grid was drawn at a wider step than asked, b
 
 ### `changed.frame-shape` { #changed.frame-shape }
 
-A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.
+A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, an inward buffer leaves nothing of them in the frame, a buffer is too much to work out round so many corners, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.
 
-**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, or that the frame's map can't place). The notice names the frame and the reason.
+**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, a buffer that leaves nothing in it or is too much to work out, or that the frame's map can't place). The notice names the frame and the reason.
 
-**What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.
+**What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
