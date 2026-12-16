@@ -3370,11 +3370,23 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     }
     let pts: Vec<Coord> = given.iter().map(point).collect::<Result<_, _>>()?;
     let kind = ps(p, "kind").ok_or("kind is required")?;
-    let dem = super::given_layer_name(s.map(), p, "layer")?.map(|n| raster_named(s, n)).transpose()?;
+    let held = super::given_layer_name(s.map(), p, "layer")?.map(|n| raster_named(s, n)).transpose()?;
     // A scan's heights would be read at the made-up place it is laid.
-    if let Some(d) = &dem {
+    if let Some(d) = &held {
         d.require_coordinates()?;
     }
+    // A layer read in place from a file holds a small overview: the heights a distance, a height
+    // and a volume read are the file's under the points, or the run says it read the overview
+    // (#4740).
+    let read = match (&held, kind) {
+        (Some(_), "distance" | "volume") => Some(super::workspace::ground(s, p, &[&pts], "raster.measure")?),
+        (Some(_), "height") => Some(super::workspace::ground(s, p, &[pts.get(..2).unwrap_or(&pts)], "raster.measure")?),
+        _ => None,
+    };
+    let dem: Option<&Raster> = match &read {
+        Some(r) => Some(&**r),
+        None => held.as_deref(),
+    };
     let z = |c: Coord| dem.as_ref().and_then(|d| rasterops::elevation_at(d, 0, c));
     // Ground lengths and areas on the map's body: the Earth measures on the WGS 84 ellipsoid, as the
     // Measure tool and the geoprocessing tools do (#939, #2568); another body measures on its

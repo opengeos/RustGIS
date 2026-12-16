@@ -1582,6 +1582,79 @@ fn line_of_sight_and_profiles_read_the_file_along_their_line() {
     assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
 }
 
+/// `raster.measure` on a layer read in place reads the file under its points, as Line Of Sight does
+/// (#4740): a distance, a height and a volume give what the same raster held whole gives, with
+/// nothing said. On the app's window thread, which doesn't wait for a file, each reads the overview
+/// and says so, with its size and the raster's.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn measuring_a_layer_read_in_place_reads_the_file_or_says_it_read_the_overview() {
+    let d = dir("4740");
+    // The ground at 100 m and a wall 150 m high down columns 513 and 514 of 10 m cells, which the
+    // layer's overview averages with the ground beside it.
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| if matches!(i % W, 513 | 514) { 150.0 } else { 100.0 }).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let ll = |x: f64, y: f64| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        json!([c.x, c.y])
+    };
+    let at = |col: u32| ll(500_005.0 + 10.0 * f64::from(col), 5_444_875.0);
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let measures = [
+        json!({"layer": "dem", "kind": "distance", "points": [at(400), at(600)]}),
+        json!({"layer": "dem", "kind": "height", "points": [at(400), at(513)]}),
+        json!({"layer": "dem", "kind": "volume", "base": 100, "points": [
+            ll(505_100.0, 5_445_000.0), ll(505_200.0, 5_445_000.0), ll(505_200.0, 5_444_900.0), ll(505_100.0, 5_444_900.0)]}),
+    ];
+    let open = || {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        s
+    };
+    // The same ground held whole.
+    let whole: Vec<_> = {
+        let _held = HeldWhole::at(100_000_000);
+        let mut s = open();
+        assert!(!raster(&s, "dem").tiled);
+        measures.iter().map(|m| s.run("raster.measure", m).unwrap()).collect()
+    };
+    assert_eq!(whole[1]["metres"], 50.0, "the wall is 50 m above the ground: {}", whole[1]);
+    let _held = HeldWhole::at(1000);
+    let mut s = open();
+    assert!(raster(&s, "dem").tiled);
+    let held = raster(&s, "dem").data.clone().unwrap();
+    assert_eq!(held.overview, Some((W, H)));
+    let losses = |s: &Session, mark: u64| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // Read from the file: what the whole raster gives, and nothing said.
+    let mark = s.notice_mark();
+    for (m, want) in measures.iter().zip(&whole) {
+        let got = s.run("raster.measure", m).unwrap();
+        assert_eq!(&got, want, "{}", m["kind"]);
+    }
+    assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
+    // On the window's thread: the overview, said once for each, with its size and the raster's.
+    s.statistics_need_read_ahead(true);
+    let mark = s.notice_mark();
+    let height = s.run("raster.measure", &measures[1]).unwrap();
+    assert!(height["metres"].as_f64().unwrap() < 50.0, "the overview averages the wall down: {height}");
+    s.run("raster.measure", &measures[0]).unwrap();
+    s.run("raster.measure", &measures[2]).unwrap();
+    let said = losses(&s, mark);
+    let size = format!("{} × {} overview the layer holds, not its {W} × {H} raster", held.width, held.height);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said.iter().all(|t| t.starts_with("raster.measure: dem read at the ") && t.contains(&size)), "{said:?}");
+}
+
 /// A raster read in place that goes all the way round from 0° to 360°: a line in western
 /// longitudes, or across 180°, has the part of its file under it read, where its columns are; one
 /// across 0°, the grid's own edge, reads the overview the layer holds, and says so (#4597).
