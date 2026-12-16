@@ -1878,9 +1878,10 @@ impl Project {
         let mut added_fields: Vec<String> = Vec::new();
         let mut notices: Vec<(ReadPart, ReadNotice)> = layout_notices(&self.name, when, layouts_dropped, &repairs)
             .into_iter()
-            .map(|(code, text)| (ReadPart::Layouts, ReadNotice { text, loss: Some(code) }))
+            .map(|(code, text)| (ReadPart::Layouts, ReadNotice::loss(code, text)))
             .collect();
         let mut done = Repaired::default();
+        let (mut unread_rasters, mut unread_vectors, mut unread_tiles) = (Tally::default(), Tally::default(), Tally::default());
         // Files skip the commands' limits, and notebooks and presentations are found (and
         // notebooks trusted) by name, so names are made unique.
         for (what, len) in [
@@ -2009,11 +2010,6 @@ impl Project {
             m.camera.clamp();
             // The time slider's window and dated tile addresses, before the addresses are checked.
             m.apply_time();
-            for t in &mut m.tiles {
-                if let Some(f) = t.local_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
-                    t.error = Some(rustgis_map::paths::unknown_folder(f));
-                }
-            }
             // Tile layers with an address that can't be fetched (a hand edit) are dropped.
             let mut kept_tiles = 0usize;
             m.tiles.retain_mut(|t| match t.repair_counted() {
@@ -2057,13 +2053,22 @@ impl Project {
             }
             done.tiles_over_limit.add(m.tiles.len().saturating_sub(rustgis_map::tiles::MAX_TILE_LAYERS), &m.name);
             m.tiles.truncate(rustgis_map::tiles::MAX_TILE_LAYERS);
-            #[cfg(not(target_arch = "wasm32"))]
             for t in &mut m.tiles {
+                if t.error.is_some() {
+                    continue;
+                }
+                if let Some(f) = t.local_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
+                    t.error = Some(rustgis_map::paths::unknown_folder(f));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 if t.error.is_none()
                     && let Some(f) = t.archive_file()
                     && !Path::new(f.strip_prefix("file://").unwrap_or(f)).is_file()
                 {
                     t.error = Some(format!("{f}: the file isn't there"));
+                }
+                if t.error.is_some() {
+                    unread_tiles.add(1, &t.name);
                 }
             }
             // The DEMs saved terrain blocks stand on, read as the project opens ([`defers_at_open`]).
@@ -2089,6 +2094,9 @@ impl Project {
                 if let Some(p) = &unresolved {
                     let error = rustgis_map::paths::unknown_folder(p);
                     if let Some(rl) = &mut l.raster {
+                        if !rl.reads_in_place() && rl.error.as_ref() != Some(&error) {
+                            unread_rasters.add(1, &l.name);
+                        }
                         rl.error = Some(error.clone());
                         rl.data = None;
                     }
@@ -2107,9 +2115,16 @@ impl Project {
                     && raster_needs_read(rl)
                     && unresolved.is_none()
                     && !(defer_point_clouds && defers_at_open(rl, &l.name, &block_dems))
-                    && let Err(e) = rl.reload()
                 {
-                    log::warn!("{}: {e}", l.name);
+                    let previous_error = rl.error.clone();
+                    if let Err(e) = rl.reload() {
+                        log::warn!("{}: {e}", l.name);
+                        // Imports repair the same raster again when installing its map. Reads
+                        // in place have their own once-per-failure notice when they land.
+                        if !rl.reads_in_place() && previous_error.as_deref() != Some(e.as_str()) {
+                            unread_rasters.add(1, &l.name);
+                        }
+                    }
                 }
                 // A streamed layer's features are read again from its source. One read from an S3
                 // bucket waits for [`crate::s3_connections::resolve_project_s3`], which opens it
@@ -2127,7 +2142,13 @@ impl Project {
                         match l.open_saved_source() {
                             Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
                             Ok(None) => {}
-                            Err(e) => log::warn!("{}: {e}", l.name),
+                            Err(e) => {
+                                log::warn!("{}: {e}", l.name);
+                                // The session already reports errors that name a local file.
+                                if l.source.as_ref().is_some_and(|src| src.linked_file().is_none()) {
+                                    unread_vectors.add(1, &l.name);
+                                }
+                            }
                         }
                     }
                 }
@@ -2141,6 +2162,19 @@ impl Project {
                 l.touch_geometry();
             }
             read_in_place(m);
+        }
+        for (unread, one, many) in [
+            (&unread_rasters, "1 raster layer could not be read: {layers}", "{n} raster layers could not be read: {layers}"),
+            (&unread_vectors, "1 vector layer could not be read: {layers}", "{n} vector layers could not be read: {layers}"),
+            (&unread_tiles, "1 tile layer's file could not be opened: {layers}", "{n} tile layers' files could not be opened: {layers}"),
+        ] {
+            if unread.count > 0 {
+                let text = NoticeText::format(
+                    if unread.count == 1 { one } else { many },
+                    [("n", unread.count.to_string().into()), ("layers", unread.places())],
+                );
+                notices.push((ReadPart::Maps, ReadNotice::warning(text)));
+            }
         }
         // One notice, however many layers gained fields: the first few of them by name.
         if !added_fields.is_empty() {
@@ -3025,11 +3059,16 @@ impl UnknownKeys {
 pub(crate) struct ReadNotice {
     pub(crate) text: NoticeText,
     pub(crate) loss: Option<LossCode>,
+    pub(crate) warning: bool,
 }
 
 impl ReadNotice {
     pub(crate) fn loss(code: LossCode, text: NoticeText) -> Self {
-        ReadNotice { text, loss: Some(code) }
+        ReadNotice { text, loss: Some(code), warning: true }
+    }
+
+    fn warning(text: NoticeText) -> Self {
+        ReadNotice { text, loss: None, warning: true }
     }
 
     pub(crate) fn english(&self) -> String {
@@ -3039,7 +3078,7 @@ impl ReadNotice {
 
 impl From<NoticeText> for ReadNotice {
     fn from(text: NoticeText) -> Self {
-        ReadNotice { text, loss: None }
+        ReadNotice { text, loss: None, warning: false }
     }
 }
 
