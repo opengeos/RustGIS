@@ -256,6 +256,19 @@ fn horizontal_text(text: &str) -> &str {
     parse_to(text).ok().and_then(|(_, end)| text.get(..end)).unwrap_or(text)
 }
 
+/// What a reader says of a vertical system after the system in `text` ([`parse_to`]), which
+/// isn't kept: a `dropped.vertical-crs` loss naming it. `None` when there is none.
+pub fn vertical_note(text: &str) -> Option<Note> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let (_, end) = parse_to(text).ok()?;
+    let rest = text.get(end..)?.trim_start().strip_prefix(',')?;
+    let vertical = parse(rest).ok()?;
+    Some(Note::loss(
+        LossCode::DroppedVerticalCrs,
+        format!("its vertical system for heights ('{}') isn't kept; heights are read as they are", clip(vertical.title())),
+    ))
+}
+
 /// Upper case with spaces, dashes and slashes as underscores, runs of them as one: Esri and EPSG
 /// spellings of a name compare equal (`WGS 84 / UTM zone 31N` → `WGS_84_UTM_ZONE_31N`).
 fn norm(s: &str) -> String {
@@ -292,8 +305,10 @@ pub fn crs_from_wkt(text: &str) -> Result<Crs, String> {
 pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
     // As the parser reads it: without a byte order mark (a `.prj` saved on Windows) or the space
     // around it, which terrio-crs doesn't take and the kept WKT doesn't need.
-    let text = horizontal_text(text.trim_start_matches('\u{feff}').trim());
-    read_tree(&tree(text)?, None, text)
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let horizontal = horizontal_text(text);
+    let (crs, note) = read_tree(&tree(horizontal)?, None, horizontal)?;
+    Ok((crs, joined(note, vertical_note(text))))
 }
 
 /// Whether WKT `text` is read in place of the EPSG `code` RustGIS knows that comes with it (a
@@ -308,8 +323,17 @@ pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
 ///
 /// The code stands in for the text's own `AUTHORITY`, and the same rule applies ([`read_root`]).
 /// EPSG's codes are the Earth's, so another body's system is read from its text whatever the code.
+///
+/// A vertical system after the text's own is said with the system read from the text
+/// ([`vertical_note`]); when the code is used, the caller says it.
 pub fn read_wkt_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<Note>), String>> {
-    let text = horizontal_text(text.trim_start_matches('\u{feff}').trim());
+    let vertical = vertical_note(text);
+    read_horizontal_over_code(horizontal_text(text.trim_start_matches('\u{feff}').trim()), code)
+        .map(|read| read.map(|(crs, note)| (crs, joined(note, vertical))))
+}
+
+/// [`read_wkt_over_code`] for text without a vertical system after its own.
+fn read_horizontal_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<Note>), String>> {
     // Another body is looked for in the text first: `tree` can't parse a WKT2 whose longitudes
     // count west, so a check on the tree would miss it.
     if planetary_datum(text).is_some() {
@@ -5685,10 +5709,20 @@ pub(crate) mod tests {
         let grid = r#"PROJCS["Hong_Kong_1980_Grid",GEOGCS["GCS_Hong_Kong_1980",DATUM["D_Hong_Kong_1980",SPHEROID["International_1924",6378388.0,297.0]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",836694.05],PARAMETER["False_Northing",819069.8],PARAMETER["Central_Meridian",114.1785555555556],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",22.31213333333334],UNIT["Meter",1.0]]"#;
         let heights = r#",VERTCS["Hong_Kong_Principal_Datum",VDATUM["Hong_Kong_Principal_Datum"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
         let prj = format!("\u{feff}{grid}{heights}\r\n");
+        let said = Note::loss(
+            LossCode::DroppedVerticalCrs,
+            "its vertical system for heights ('Hong_Kong_Principal_Datum') isn't kept; heights are read as they are",
+        );
         let (crs, note) = read_wkt(&prj).unwrap();
-        assert_eq!((crs, note), read_wkt(grid).unwrap());
+        assert_eq!((crs, note), (read_wkt(grid).unwrap().0, Some(said.clone())));
+        assert_eq!(read_wkt(grid).unwrap().1, None);
         assert!(parses(&prj));
-        assert_eq!(read_wkt_over_code(&prj, 2326), read_wkt_over_code(grid, 2326));
+        assert_eq!(vertical_note(&prj), Some(said.clone()));
+        assert_eq!(vertical_note(grid), None);
+        // With a code beside it, the text is read as without the heights; where the code is used
+        // (`None`), the caller says them (`declared_reproject`, `esri_crs`).
+        let over = read_wkt_over_code(grid, 2326).map(|read| read.map(|(crs, note)| (crs, joined(note, Some(said.clone())))));
+        assert_eq!(read_wkt_over_code(&prj, 2326), over);
         // The grid's false origin, in Hong Kong.
         let ll = crs.transformer().unwrap().to_lonlat(Coord::new(836_694.05, 819_069.8)).unwrap();
         assert!((ll.x - 114.18).abs() < 0.01 && (ll.y - 22.31).abs() < 0.01, "{ll:?}");

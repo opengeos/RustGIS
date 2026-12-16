@@ -610,6 +610,10 @@ pub(crate) fn esri_crs(code: Option<u32>, wkt: Option<&str>, report: &mut ReadRe
             if let Some(note) = note {
                 report.messages.push(note.prefixed("coordinate system"));
             }
+            // A vertical system the WKT gives after its own isn't kept by the code either.
+            if let Some(note) = wkt.and_then(crate::raster::wkt::vertical_note) {
+                report.messages.push(note.prefixed("coordinate system"));
+            }
             by_code
         }
         (None, Some(wkt)) => match over_code.unwrap_or_else(|| crate::raster::wkt::read_wkt(wkt)) {
