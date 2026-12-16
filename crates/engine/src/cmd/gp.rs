@@ -4695,7 +4695,7 @@ struct Ran {
 #[cfg(not(target_arch = "wasm32"))]
 fn write_file_output(s: &Session, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     refuse_own_source(s, path)?;
-    rustgis_data::io::write_atomic(path, bytes).map_err(|error| error.to_string())
+    rustgis_data::io::write_atomic(path, bytes).map_err(|error| super::exports::io_error(&error, path.display()))
 }
 
 /// `path` resolved: a new file has no canonical path yet, so its folder is resolved instead, and a

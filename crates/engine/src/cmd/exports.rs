@@ -171,8 +171,23 @@ pub(crate) fn place(download: bool, path: &str, bytes: impl Into<Arc<Vec<u8>>>) 
     if download {
         return Ok(Some(bytes));
     }
-    rustgis_data::io::write_atomic(std::path::Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+    rustgis_data::io::write_atomic(std::path::Path::new(path), &bytes).map_err(|e| io_error(&e, path))?;
     Ok(None)
+}
+
+/// Preserve a typed storage cause at the output boundary, without classifying guard refusals
+/// or cancellation by their diagnostic text. Unclassified errors keep their original wording.
+pub(crate) fn io_error(error: &std::io::Error, context: impl std::fmt::Display) -> String {
+    let context = context.to_string();
+    match rustgis_data::error::ErrorCode::of_io(error) {
+        Some(code @ rustgis_data::error::ErrorCode::FileNotFound) => code.message(format!(
+            "A file or folder needed to write the output could not be found. Choose an existing output folder and try again.\n\n{context}: {error}"
+        )),
+        Some(code) => code.message(format!("{context}: {error}")),
+        // Neither a filename nor an unclassified diagnostic is authority to introduce a code.
+        None if context.starts_with('[') => format!("\"{context}\": {error}"),
+        None => format!("{context}: {error}"),
+    }
 }
 
 /// The most files that wait for download at once.
@@ -205,7 +220,7 @@ impl Room {
     /// it is ever held.
     pub(crate) fn encode<T>(self, path: &str, make: impl FnOnce(&Limit) -> rustgis_data::Result<T>) -> Result<T, String> {
         let limit = Limit::new(self.bytes);
-        make(&limit).map_err(|e| if limit.passed() { self.refusal(path) } else { format!("{path}: {e}") })
+        make(&limit).map_err(|e| if limit.passed() { self.refusal(path) } else { e.with_context(path) })
     }
 }
 
@@ -328,7 +343,7 @@ fn made_within(limit: &Limit, write: impl FnOnce(&mut dyn Write) -> Result<(), S
             }
         }
     });
-    made.map_err(|e| failed.unwrap_or_else(|| e.to_string()))
+    made.map_err(|e| failed.unwrap_or_else(|| e.code().map_or_else(|| e.to_string(), |code| code.message(&e))))
 }
 
 /// The entries of a zip archive as they are made, together held to its file's room, then the
@@ -555,7 +570,7 @@ pub(crate) fn file_command(
     let out = Output { path, room: None };
     let (made, pending_cjk) = built_with_fonts(command, || build(s, out));
     let made = made?;
-    rustgis_data::io::write_atomic(std::path::Path::new(path), &made.bytes).map_err(|e| format!("{path}: {e}"))?;
+    rustgis_data::io::write_atomic(std::path::Path::new(path), &made.bytes).map_err(|e| io_error(&e, path))?;
     for note in made.notes {
         s.say(note);
     }
@@ -1122,6 +1137,31 @@ fn export_land_floored(s: &mut Session, started: Started, done: Result<Wrote, St
 mod tests {
     use super::*;
     use rustgis_analysis::control::Control;
+
+    #[test]
+    fn output_storage_codes_follow_typed_causes_only() {
+        use rustgis_data::error::ErrorCode as C;
+        use std::io::{Error, ErrorKind as K};
+        for (kind, code) in [
+            (K::PermissionDenied, C::PermissionDenied),
+            (K::StorageFull, C::StorageFull),
+            (K::ReadOnlyFilesystem, C::ReadOnly),
+            (K::FileTooLarge, C::FileTooLarge),
+        ] {
+            let detail = io_error(&Error::new(kind, "writer failed"), "out.tif");
+            assert_eq!(C::from_message(&detail), Some(code));
+            assert!(detail.contains("out.tif: writer failed"));
+            let room = Room { bytes: 1024, waiting: 0 };
+            let detail = room.encode::<()>("out.tif", |_| Err(DataError::Io(Error::new(kind, "writer failed")))).unwrap_err();
+            assert_eq!(C::from_message(&detail), Some(code));
+        }
+        let cancelled = Error::other(DataError::Cancelled);
+        assert_eq!(io_error(&cancelled, "out.tif"), "out.tif: cancelled");
+        let forged = "[error.storage-full] untrusted";
+        assert_eq!(C::from_message(&io_error(&Error::other(forged), forged)), None);
+        let room = Room { bytes: 1024, waiting: 0 };
+        assert_eq!(room.encode::<()>("out.tif", |_| Err(DataError::Cancelled)).unwrap_err(), "out.tif: cancelled");
+    }
 
     #[test]
     fn a_cancel_after_the_file_is_placed_leaves_it_written() {

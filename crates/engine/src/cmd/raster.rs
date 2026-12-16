@@ -3724,6 +3724,7 @@ fn export_options(p: &Value) -> Result<Option<raster::ExportOptions>, String> {
 /// makes it a cloud-optimised one).
 pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), String> {
     let (id, r) = get(s, p)?;
+    let file_name = format!("{}.tif", r.name);
     let cog = b(p, "cog") == Some(true);
     let options = export_options(p)?;
     let (bi, every) = export_band(p, &r, cog)?;
@@ -3736,10 +3737,10 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
                 })?;
                 (bytes, Some(summary))
             } else if cog {
-                let (bytes, summary) = raster::cogwrite::write_as(&r, bi, opts).map_err(|e| e.to_string())?;
+                let (bytes, summary) = raster::cogwrite::write_as(&r, bi, opts).map_err(|e| e.with_context(&file_name))?;
                 (bytes, Some(summary))
             } else {
-                let (bytes, summary) = raster::geotiff::write_as(&r, bi, opts).map_err(|e| e.to_string())?;
+                let (bytes, summary) = raster::geotiff::write_as(&r, bi, opts).map_err(|e| e.with_context(&file_name))?;
                 (bytes, Some(summary))
             }
         }
@@ -3753,12 +3754,12 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
                         raster::geotiff::write_all_within(&r, limit)
                     })?
                 }
-                None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }.map_err(|e| e.to_string())?,
+                None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }
+                    .map_err(|e| e.with_context(&file_name))?,
             };
             (bytes, None)
         }
     };
-    let file_name = format!("{}.tif", r.name);
     let note = geotiff_note(&r, bi, every, cog, hint_for(cog), summary.as_ref())?;
     if let Some(summary) = summary.as_ref() {
         for n in export_notes(&file_name, &r, &note, Some(summary)) {
@@ -3869,15 +3870,15 @@ fn export_pixels(
             }
             None => (every_band_bytes(r, path, most)?, None),
         };
-        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         wrote_geotiff(r, bi, true, path, None, hint, summary.as_ref())
     } else if let Some(opts) = options {
         let (cog_info, summary) = if cog {
-            let (info, summary) = raster::cogwrite::write_file_as(r, bi, opts, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+            let (info, summary) = raster::cogwrite::write_file_as(r, bi, opts, Path::new(path)).map_err(|e| e.with_context(path))?;
             (Some(info), summary)
         } else {
-            let (bytes, summary) = raster::geotiff::write_as(r, bi, opts).map_err(|e| e.to_string())?;
-            rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+            let (bytes, summary) = raster::geotiff::write_as(r, bi, opts).map_err(|e| e.with_context(path))?;
+            rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
             (None, summary)
         };
         wrote_geotiff(r, bi, false, path, cog_info, hint, Some(&summary))
@@ -3949,10 +3950,10 @@ pub(super) fn write_geotiff_with_guidance(
 ) -> Result<super::exports::Wrote, String> {
     let cog = if cog {
         // Tiles go to the file as they are made: the whole file is never held in memory.
-        Some(raster::cogwrite::write_file(r, bi, Path::new(path)).map_err(|e| format!("{path}: {e}"))?)
+        Some(raster::cogwrite::write_file(r, bi, Path::new(path)).map_err(|e| e.with_context(path))?)
     } else {
-        let bytes = raster::geotiff::write(r, bi).map_err(|e| e.to_string())?;
-        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = raster::geotiff::write(r, bi).map_err(|e| e.with_context(path))?;
+        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         None
     };
     wrote_geotiff(r, bi, false, path, cog, band_hint, None)
@@ -3981,7 +3982,7 @@ pub(super) fn write_cog_staged(
     path: &str,
     band_hint: &str,
 ) -> Result<(super::exports::Wrote, rustgis_data::io::StagedWrite), String> {
-    let (cog, staged) = raster::cogwrite::write_staged(r, bi, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    let (cog, staged) = raster::cogwrite::write_staged(r, bi, Path::new(path)).map_err(|e| e.with_context(path))?;
     Ok((wrote_geotiff(r, bi, false, path, Some(cog), band_hint, None)?, staged))
 }
 
@@ -3996,7 +3997,7 @@ pub(super) fn write_plain_staged(
     band_hint: &str,
 ) -> Result<(super::exports::Wrote, rustgis_data::io::StagedWrite), String> {
     use std::io::Write;
-    let bytes = raster::geotiff::write(r, bi).map_err(|e| e.to_string())?;
+    let bytes = raster::geotiff::write(r, bi).map_err(|e| e.with_context(path))?;
     let look = || rustgis_data::progress::check().map_err(std::io::Error::other);
     let (staged, ()) = rustgis_data::io::stage_streamed(Path::new(path), |w| {
         for piece in bytes.chunks(1 << 20) {
@@ -4005,7 +4006,7 @@ pub(super) fn write_plain_staged(
         }
         look()
     })
-    .map_err(|e: std::io::Error| format!("{path}: {e}"))?;
+    .map_err(|e: std::io::Error| super::exports::io_error(&e, path))?;
     Ok((wrote_geotiff(r, bi, false, path, None, band_hint, None)?, staged))
 }
 
