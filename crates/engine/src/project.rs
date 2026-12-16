@@ -1814,7 +1814,10 @@ impl Project {
     /// With `defer_databases`, its saved database layers are left for a window to open off the
     /// frame (`connection_logins::resolve_project`).
     pub(crate) fn normalize_after(&mut self, when: &'static str, defer_databases: bool) -> Vec<ReadNotice> {
-        self.repair(false, when, false, defer_databases).into_iter().map(|(_, n)| n).collect()
+        let mut notices: Vec<ReadNotice> = self.repair(false, when, false, defer_databases).into_iter().map(|(_, n)| n).collect();
+        // Only an open counts these with reads of its own; here they are said with the rest.
+        notices.extend(std::mem::take(&mut self.unread_rasters).raster_read_warning());
+        notices
     }
 
     /// [`Project::normalize`] for a project read from its file, which also opens its plain COG

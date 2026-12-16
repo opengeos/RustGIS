@@ -614,7 +614,7 @@ loss_codes! {
     DroppedUnreadableLayer => (
         "dropped.unreadable-layer",
         Dropped,
-        "A layer's data couldn't be read when the project opened or its maps were imported (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.",
+        "A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.",
         "Restore the file and open the project again, or point the layer at its data with Repair Data Source."
     ),
     DroppedPackageItem => (

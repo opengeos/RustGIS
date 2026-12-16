@@ -869,7 +869,7 @@ pub(crate) fn take_read_notices(
         let note = note.prefixed(name);
         match note.loss {
             Some(code) => ReadNotice::loss(code, note.text.into()),
-            None => ReadNotice::from(note.text.to_string()),
+            None => ReadNotice::from(note.text),
         }
     }));
     if let Some(r) = pixels.as_deref() {

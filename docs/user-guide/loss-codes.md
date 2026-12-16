@@ -319,9 +319,9 @@ An ArcGIS package held data outside the folders RustGIS opens (its commondata fo
 
 ### `dropped.unreadable-layer` { #dropped.unreadable-layer }
 
-A layer's data couldn't be read when the project opened or its maps were imported (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.
+A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.
 
-**Where you see it:** opening a project or importing maps whose vector, raster or tile layers can't be read, one notice per kind naming the layers. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
+**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read or whose tile layers' files are missing, and when a raster read in the background after the project showed fails; one notice per kind naming the layers. A tile archive that is there but damaged isn't checked as the project opens. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
 
 **What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source.
 

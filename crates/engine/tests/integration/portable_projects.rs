@@ -193,6 +193,10 @@ fn project_open_reports_missing_or_unreadable_layer_files() {
     let project = f.file("survey/map.rgis");
     s.run("project.saveAs", &json!({"path": project})).unwrap();
     drop(s);
+    // The saved map with its links to the files, as a map file beside the project.
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
+    let map_file = f.file("survey/map.rgismap");
+    std::fs::write(&map_file, serde_json::to_vec(&saved["maps"][0]).unwrap()).unwrap();
 
     let expected = [
         ("1 linked layer could not be read", vec![city_name.as_str()]),
@@ -234,6 +238,14 @@ fn project_open_reports_missing_or_unreadable_layer_files() {
     for prefix in ["1 linked layer could not be read", "2 raster layers could not be read", "1 tile layer's file could not be opened"] {
         assert_eq!(notices.iter().filter(|n| n.text.starts_with(prefix)).count(), 1, "{prefix}: {notices:?}");
     }
+
+    // A map file's import reads its rasters as it adds the map (CodeRabbit on #4782).
+    let mut from_map_file = session();
+    from_map_file.run("map.import", &json!({"path": map_file})).unwrap();
+    let notices = from_map_file.notices_since(0);
+    let rasters: Vec<_> = notices.iter().filter(|n| n.text.starts_with("2 raster layers could not be read")).collect();
+    assert_eq!(rasters.len(), 1, "{notices:?}");
+    assert_eq!(rasters[0].loss(), Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer));
 }
 
 #[test]
