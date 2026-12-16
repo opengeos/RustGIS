@@ -3817,18 +3817,13 @@ impl Session {
             );
         }
         let how = if whole_failed { "" } else { " in place" };
-        // Left out of the map as the synchronous reads' layers are, with their code.
-        let unread = |text: String| (notice_text::NoticeText::from(text), Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer));
-        let said = match &failed[..] {
-            [] => None,
-            [(one, e)] => Some(unread(format!("{}: couldn't be read{how}: {e}", clip(one, 80)))),
+        match &failed[..] {
+            [] => {}
+            [(one, e)] => self.notify(format!("{}: couldn't be read{how}: {e}", clip(one, 80)), true),
             many => {
                 let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
-                Some(unread(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names))))
+                self.notify(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)), true);
             }
-        };
-        if let Some((text, loss)) = said {
-            self.publish_text(text, rustgis_data::diagnostics::Severity::Error, loss);
         }
         match &held[..] {
             [] => {}
