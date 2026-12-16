@@ -1464,9 +1464,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // cached flat picture keeps navigation and layer changes responsive while they finish.
     let tiled_flat = !globe_view && cam.bearing == 0.0 && cam.pitch == 0.0 && !app.session.map().tiles.is_empty();
     // A flat, north-up map's exact frame after a pan, zoom or same-view content restyle, and after
-    // a change to what is drawn or to the view's size (below), is drawn off the UI thread too (#1750): its last frame stays on screen until the new one arrives, and
-    // moving again stops it. The browser has one thread: there the worker draws it at once, as
-    // before.
+    // a change to what is drawn or to the view's size (below), is drawn off the UI thread too
+    // (#1750): its last frame stays on screen until the new one arrives, and moving again stops
+    // it. The browser has one thread: there the worker draws it at once, as before.
     // Opening a linked raster also uses the worker, so a wave of newly available tiles can be
     // composed while the already drawn ones stay on the map.
     let off_thread = cfg!(not(target_arch = "wasm32"))
@@ -1622,8 +1622,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             }
         }
         // A frame still being drawn of what the map showed before another change to it (a
-        // selection switched while the last one draws) is stopped: the next one starts at once
-        // rather than after it.
+        // selection switched while the last one draws) is stopped: it hands back at its next
+        // check, and the next one starts then rather than after the whole frame.
         if contents_off && app.map.tilt_settle.key().is_some_and(|k| (k.shown, k.size) != (key.shown, key.size)) {
             app.map.tilt_settle.cancel();
         }
