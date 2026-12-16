@@ -310,7 +310,7 @@ fn merge_class<'a>(rows: &[usize], geometry: &impl Fn(usize) -> Option<&'a Geome
     // A polygon the union would leave out is drawn as unmerged instead: one with a place that
     // isn't finite whole, and any part with no area (rings collapsed to a line, still outlined
     // unmerged) on its own, while the row's other parts merge.
-    let twice_area = |r: &Vec<Coord>| r.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>();
+    let flat_ring = |r: &Vec<Coord>| has_no_area(r);
     let finite = |p: &Vec<Vec<Vec<Coord>>>| p.iter().flatten().flatten().all(|c| c.x.is_finite() && c.y.is_finite());
     let mut shapes = Vec::new();
     let mut whole: Vec<(usize, std::borrow::Cow<'a, Geometry>)> = Vec::new();
@@ -321,7 +321,7 @@ fn merge_class<'a>(rows: &[usize], geometry: &impl Fn(usize) -> Option<&'a Geome
             shapes.push(own(r, g.clone()));
             continue;
         }
-        let (flat, area): (Vec<_>, Vec<_>) = p.iter().partition(|rings| rings.first().is_none_or(|outer| twice_area(outer) == 0.0));
+        let (flat, area): (Vec<_>, Vec<_>) = p.iter().partition(|rings| rings.first().is_none_or(flat_ring));
         if flat.is_empty() {
             whole.push((r, std::borrow::Cow::Borrowed(g)));
             continue;
@@ -500,6 +500,21 @@ pub fn lines<'a>(geoms: impl Iterator<Item = &'a Geometry>, directed: bool) -> O
     Some(Geometry::Line(joined))
 }
 
+/// Whether `ring` has no area within the rounding of its coordinates: measured from its first
+/// vertex, so that places far from the origin (LV95's millions of metres) round only by their own
+/// size, with the shoelace sum allowed the error that rounding gives (four units in the last place
+/// of the ring's largest coordinate, times the coordinates' sizes). A real polygon, a thin one too, has
+/// more area than that.
+fn has_no_area(ring: &[Coord]) -> bool {
+    let Some(o) = ring.first() else { return true };
+    let largest = ring.iter().fold(1.0f64, |m, c| m.max(c.x.abs()).max(c.y.abs()));
+    let ulp = 4.0 * f64::EPSILON * largest;
+    let (sum, size) = ring.windows(2).fold((0.0f64, 0.0f64), |(sum, size), w| {
+        let (ax, ay, bx, by) = (w[0].x - o.x, w[0].y - o.y, w[1].x - o.x, w[1].y - o.y);
+        (sum + ax * by - bx * ay, size + ax.abs() + ay.abs() + bx.abs() + by.abs())
+    });
+    sum.abs() <= ulp * size
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,5 +840,43 @@ mod tests {
         ROOM_AT_MOST.with(|a| a.set(None));
         assert!(none.is_none(), "no room: drawn apart");
         assert!(kept.at_level.is_empty(), "the older level let go to make room first");
+    }
+
+    #[test]
+    fn a_ring_collapsed_to_a_line_far_from_the_origin_has_no_area() {
+        // LV95-like places with decimals: the shoelace sum isn't exactly zero.
+        let c = |a: f64, b: f64| Coord::new(2_600_000.0 + a, 1_200_000.0 + b);
+        // On one line through (0.123, 0.457) along (1.3, 3.7); its plain shoelace sum is -0.00049.
+        let p = |t: f64| Coord::new(2_600_000.123 + 1.3 * t, 1_200_000.457 + 3.7 * t);
+        let flat = Geometry::Polygon(vec![vec![vec![p(0.0), p(0.37), p(8.3), p(0.0)]]]);
+        let square = Geometry::Polygon(vec![vec![vec![c(10.0, 0.0), c(11.0, 0.0), c(11.0, 1.0), c(10.0, 1.0), c(10.0, 0.0)]]]);
+        let g = [square, flat];
+        let shapes = merge(&[0, 1], |r| g.get(r), |_| None, false).unwrap();
+        assert_eq!(shapes.iter().map(|s| s.row).collect::<Vec<_>>(), [0, 1], "the flat ring on its own: {shapes:?}");
+    }
+
+    #[test]
+    fn a_thin_polygon_far_from_the_origin_has_area() {
+        // Half a metre by twenty, fifty vertices, at LV95 places with decimals: 10 m².
+        let (x, y) = (2_600_000.123, 1_200_000.457);
+        let mut ring: Vec<Coord> = (0..25).map(|i| Coord::new(x + 20.0 * f64::from(i) / 24.0, y)).collect();
+        ring.extend((0..25).map(|i| Coord::new(x + 20.0 - 20.0 * f64::from(i) / 24.0, y + 0.5)));
+        ring.push(ring[0]);
+        assert!(!has_no_area(&ring));
+        // A millimetre wide still has area; a line drawn there and back hasn't.
+        let mm = [Coord::new(x, y), Coord::new(x + 20.0, y), Coord::new(x + 20.0, y + 0.001), Coord::new(x, y + 0.001), Coord::new(x, y)];
+        assert!(!has_no_area(&mm));
+        let line = [Coord::new(x, y), Coord::new(x + 20.0, y + 7.3), Coord::new(x, y)];
+        assert!(has_no_area(&line));
+        // A line from near the origin out ten kilometres and back, rounded on the way.
+        let near = [
+            Coord::new(0.0, 0.0),
+            Coord::new(-8951.756526075305, -3312.149914647863),
+            Coord::new(9050.439244802288, 3348.6625205768464),
+            Coord::new(9514.82982166301, 3520.487034015314),
+            Coord::new(-7777.494590371765, -2877.672998437553),
+            Coord::new(0.0, 0.0),
+        ];
+        assert!(has_no_area(&near));
     }
 }

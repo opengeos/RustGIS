@@ -947,7 +947,6 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// The built-in world outline in a custom projection's coordinates (kept per projection).
 /// Whether a layer draws from its display copy alone, and whether a merge of it has room: a layer
 /// merging here (`merges_here`: in memory, on the flat map) is merged from its projected copy at
 /// full detail. One that holds that copy anyway (for its labels, or with no display copy to be
@@ -960,6 +959,7 @@ fn merge_room_and_display(merges_here: bool, display_wanted: bool, fits: bool, p
     (display_only, room || !display_only)
 }
 
+/// The built-in world outline in a custom projection's coordinates (kept per projection).
 fn world_in(wv: sample_data::View, flat: &rustgis_map::projection::Flat, key: &str) -> std::rc::Rc<Vec<Geometry>> {
     WORLD_IN.with(|cell| {
         let lonlat = world_lonlat_of(wv);
@@ -6126,7 +6126,8 @@ fn render_frame_attempt(
     // A layer drawn without its drop shadow, as the pictures it needs couldn't be had: the frame
     // isn't kept, so the next one draws the layer again, with its shadow once they can be. Nor is
     // one with a line that left marks out (#4079), or a layer drawn partly out of its symbol
-    // levels: a frame drawn from it wouldn't say so.
+    // levels, or a layer set to merge drawn apart for want of memory: a frame drawn from it
+    // wouldn't say so.
     let mut shadow_left_out = false;
     // The label candidates each layer drawn gives the frame, kept for the next (see `frame_cache`).
     let mut layer_labels: frame_cache::LayerLabels = Vec::new();
@@ -7312,7 +7313,9 @@ fn render_frame_attempt(
                 && layer.extrusion.is_none()
                 && (!complete_source || thin_complete)
                 && layer.diagram.is_none();
-            let merges_here = layer.merges() && layer.source.is_none() && globe.is_none();
+            // Not read in place (a streamed chunk's own source is cleared before it is drawn, so the
+            // layer's is asked) nor on the globe or its drape, which draw it apart.
+            let merges_here = layer.merges() && !in_place && globe.is_none() && !DRAPING_GLOBE.with(std::cell::Cell::get);
             let (display_only, merge_room) =
                 merge_room_and_display(merges_here, display_wanted, merges_here && display_wanted && layer.merge_fits_projected(), || {
                     layer.prepare_display(&flat, thin_tol, complete_source)
@@ -7498,6 +7501,11 @@ fn render_frame_attempt(
                     made
                 })
                 .flatten();
+            if merging && !in_place && merged.is_none() {
+                // Drawn apart for want of memory: a frame kept from it would go on drawing the
+                // layer apart, unsaid, once there is room.
+                shadow_left_out = true;
+            }
             let (merged_drawn, merged_extents): (Vec<Option<&Geometry>>, Vec<Extent>) = match &merged {
                 Some(shapes) => {
                     let point = |g: &&Geometry| matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_));

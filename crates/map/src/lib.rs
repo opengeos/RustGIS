@@ -1586,10 +1586,12 @@ impl Layer {
         }
     }
 
-    /// Whether its lines draw arrows or markers along them, which follow each line's direction:
+    /// Whether its lines draw arrows, markers or an offset along them, which follow each line's
+    /// direction:
     /// merged, its lines are joined only head to tail ([`merge::lines`]).
     pub fn draws_along_lines(&self) -> bool {
-        let along = |strokes: &[LineStroke]| strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some());
+        // An offset stroke too: turned round, a line's offset would move to its other side.
+        let along = |strokes: &[LineStroke]| strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some() || s.offset != 0.0);
         along(&self.line_strokes) || self.renderer.any_class_strokes(along)
     }
 
@@ -1599,7 +1601,8 @@ impl Layer {
     /// draws its features apart, saying so, rather than holding the copy. Its vertices are counted
     /// once a geometry revision.
     pub fn merge_fits_projected(&self) -> bool {
-        if self.projected_vertices > 0 {
+        // A projected copy of these rows (not one of rows read before, a window's, say).
+        if self.projected_vertices > 0 && self.projected_rev == self.geometry_rev {
             return true;
         }
         let mut kept = self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1624,6 +1627,10 @@ impl Layer {
     /// a drawing that keeps the merge classes no row. Drawn thinned (`level`), the merge is thinned
     /// once for that level ([`merge::Kept::thinned`]), not merged again. `None` when it is larger
     /// than memory allows merging (refused, kept refused while the same).
+    ///
+    /// The merge is made holding the layer's kept merge, shared with its copies: a copy drawn on
+    /// another thread at the same time waits for it rather than merging the same rows twice, and
+    /// letting the merge go ([`Layer::release_merged`]) waits for one being made.
     #[expect(clippy::too_many_arguments, reason = "the merge's key is made of these; a struct would only rename them")]
     pub fn merged_shapes<'g>(
         &self,
