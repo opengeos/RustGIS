@@ -2586,6 +2586,7 @@ fn toast_new_notices(app: &mut RustGisApp, now: f64) {
 /// Toasts for recent notices (errors stay longer, and any stays while the pointer is on it, so
 /// its text can be selected and copied).
 pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
+    const KEPT_OPEN: usize = 3;
     let t = Tokens::get(ctx);
     let now = ctx.input(|i| i.time);
     toast_new_notices(app, now);
@@ -2604,7 +2605,7 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     let has_messages = app.chrome.is_none();
     let width = 340.0_f32.min((screen.width() - 56.0).max(1.0));
     let mut open_messages = false;
-    for (i, toast) in app.map.toasts.iter_mut().rev().take(3).enumerate() {
+    for (i, toast) in app.map.toasts.iter_mut().rev().take(KEPT_OPEN).enumerate() {
         // Keyed by the notice, not the slot, so a selection stays with its text as toasts come and go.
         let id = egui::Id::unique(("toast", toast.id));
         // Its height when last drawn (a one-line toast's before it is measured): an older one that
@@ -2657,6 +2658,14 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
                                             if ui.button(tl!("Copy diagnostics")).clicked() {
                                                 ui.ctx().copy_text(details.clone());
                                             }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(tl!("Only the three newest expanded messages stay available."))
+                                                        .small()
+                                                        .color(t.text_dim),
+                                                )
+                                                .wrap(),
+                                            );
                                             ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
                                         });
                                         details_open = shown.body_returned.is_some();
@@ -2670,6 +2679,11 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
             toast.at = now;
         }
         y = shown.response.rect.min.y - 8.0;
+    }
+    // A fourth expansion releases the oldest owner, including its retained original text.
+    // Ordinary transient notices do not withdraw an expanded message.
+    if let Some(oldest) = app.map.toasts.iter().rev().filter(|toast| toast.details_open).nth(KEPT_OPEN - 1).map(|toast| toast.id) {
+        app.map.toasts.retain(|toast| !toast.details_open || toast.id >= oldest);
     }
     if open_messages {
         app.ui.backstage = false;

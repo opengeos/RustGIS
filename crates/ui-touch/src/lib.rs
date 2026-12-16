@@ -2756,6 +2756,54 @@ mod tests {
         assert!(h.query_by_label("Technical details").is_none());
     }
 
+    #[test]
+    fn expanded_toast_ownership_is_bounded_without_losing_kept_details() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.chrome = Some(chrome);
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(360.0, 760.0)).with_max_steps(12).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        for n in 0..8 {
+            h.state_mut().session.notify(
+                format!("[error.memory-budget-exceeded] Output {n} is too large.\n\n{}", "Original diagnostic context\n".repeat(100)),
+                true,
+            );
+            h.run();
+            h.get_all_by_label("Technical details").next().unwrap().click();
+            h.run();
+            h.remove_cursor();
+            h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+            h.run();
+            assert_eq!(h.state().map.toasts.len(), (n + 1).min(3), "expired owners must release their full strings");
+            assert!(h.state().map.toasts.iter().all(|t| t.details_open && t.details.is_some()));
+            assert!(h.state().map.toasts.iter().filter_map(|t| t.details.as_ref()).map(String::len).sum::<usize>() <= 3 * 8192);
+        }
+        assert_eq!(h.state().map.toasts.first().unwrap().text, "Output 5 is too large.");
+        let kept: Vec<u64> = h.state().map.toasts.iter().map(|t| t.id).collect();
+        for n in 0..3 {
+            h.state_mut().session.notify(format!("Later information {n}"), false);
+        }
+        h.run();
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run();
+        assert_eq!(h.state().map.toasts.iter().map(|t| t.id).collect::<Vec<_>>(), kept);
+        h.get_by_label("Copy diagnostics");
+        for _ in 0..3 {
+            h.get_all_by_label("Technical details").next().unwrap().click();
+            h.run();
+            h.remove_cursor();
+            h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+            h.run();
+        }
+        assert!(h.state().map.toasts.is_empty());
+    }
+
     /// Toasts stand above the map's foot, as many of them as fit there, never over the sheet.
     #[test]
     fn toasts_stand_over_the_map_and_off_the_sheet() {
