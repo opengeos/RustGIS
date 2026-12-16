@@ -955,6 +955,16 @@ pub fn find_table(conn: &Conn, name: &str) -> Result<Table> {
         .ok_or_else(|| DataError::Format(format!("no table '{name}' with a geometry column")))
 }
 
+/// A row for each spatial index (GiST, SP-GiST or BRIN) on the column `$2` of the table `$1`: one
+/// definition for [`columns`] and its fallback [`PostgisSource::has_index`].
+const SPATIAL_INDEX: &str = "SELECT 1 FROM pg_index x JOIN pg_class xc ON xc.oid = x.indexrelid JOIN pg_am am ON am.oid = xc.relam \
+     JOIN pg_attribute xa ON xa.attrelid = x.indrelid AND xa.attnum = ANY(x.indkey) \
+     WHERE x.indrelid = $1::text::regclass AND am.amname IN ('gist', 'spgist', 'brin') AND xa.attname = $2";
+
+/// The planner's estimate of the rows of the table `$1`: one definition for [`columns`] and its
+/// fallback [`PostgisSource::row_estimate`].
+const ROW_ESTIMATE: &str = "SELECT reltuples::float8 FROM pg_class WHERE oid = $1::text::regclass";
+
 /// What the catalog says of a table as it opens ([`PostgisSource::open`]).
 struct Catalog {
     /// Whether it has a spatial index on the column (a view has none of its own).
@@ -981,10 +991,7 @@ fn columns(conn: &Conn, table: &Table) -> Result<(Vec<postgres::Row>, Option<Cat
     let estimated = if table.geography { "NULL::box2d" } else { "ST_EstimatedExtent($3, $4, $2)" };
     let sql = format!(
         "{COLUMNS}, k.indexed, k.estimate, ST_XMin(k.b), ST_YMin(k.b), ST_XMax(k.b), ST_YMax(k.b){FROM} \
-         CROSS JOIN (SELECT EXISTS (SELECT 1 FROM pg_index x JOIN pg_class xc ON xc.oid = x.indexrelid JOIN pg_am am ON am.oid = xc.relam \
-         JOIN pg_attribute xa ON xa.attrelid = x.indrelid AND xa.attnum = ANY(x.indkey) \
-         WHERE x.indrelid = $1::text::regclass AND am.amname IN ('gist', 'spgist', 'brin') AND xa.attname = $2) AS indexed, \
-         (SELECT reltuples::float8 FROM pg_class WHERE oid = $1::text::regclass) AS estimate, {estimated} AS b OFFSET 0) k{WHERE}"
+         CROSS JOIN (SELECT EXISTS ({SPATIAL_INDEX}) AS indexed, ({ROW_ESTIMATE}) AS estimate, {estimated} AS b OFFSET 0) k{WHERE}"
     );
     let mut params: Vec<(&(dyn ToSql + Sync), Type)> = vec![(&rel, Type::TEXT), (&table.column, Type::TEXT)];
     if !table.geography {
@@ -1400,12 +1407,7 @@ impl PostgisSource {
         let rel = format!("{}.{}", ident(&self.table.schema), ident(&self.table.name));
         self.conn
             .with(|c| {
-                c.query_typed_opt(
-                    "SELECT 1 FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid JOIN pg_am am ON am.oid = x.relam \
-                     JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-                     WHERE i.indrelid = $1::text::regclass AND am.amname IN ('gist', 'spgist', 'brin') AND a.attname = $2 LIMIT 1",
-                    &[(&rel, Type::TEXT), (&self.table.column, Type::TEXT)],
-                )
+                c.query_typed_opt(format!("{SPATIAL_INDEX} LIMIT 1").as_str(), &[(&rel, Type::TEXT), (&self.table.column, Type::TEXT)])
             })
             .ok()
             .flatten()
@@ -1415,11 +1417,7 @@ impl PostgisSource {
     /// The planner's estimate of the table's rows (`-1` for a table never analyzed).
     fn row_estimate(&self) -> Option<f64> {
         let rel = format!("{}.{}", ident(&self.table.schema), ident(&self.table.name));
-        self.conn
-            .with(|c| c.query_typed_opt("SELECT reltuples::float8 FROM pg_class WHERE oid = $1::text::regclass", &[(&rel, Type::TEXT)]))
-            .ok()
-            .flatten()
-            .and_then(|r| r.try_get::<_, f64>(0).ok())
+        self.conn.with(|c| c.query_typed_opt(ROW_ESTIMATE, &[(&rel, Type::TEXT)])).ok().flatten().and_then(|r| r.try_get::<_, f64>(0).ok())
     }
 
     /// The planner's estimate of the table's extent, in its own system (none for a geography
@@ -1447,8 +1445,9 @@ impl PostgisSource {
     /// or M values: a column declared with them, or (an unconstrained one) Z or M in the first rows
     /// this layer reads, for a layer with a row to read (an empty one, or one its filter leaves
     /// empty, loses nothing). One statement in one snapshot, within the probe's time. When it
-    /// fails (or times out), the count and a measured extent are left unknown, and Z and M are
-    /// checked alone; `None` when that fails too.
+    /// fails (or times out), the count and the Z and M check are each asked alone, within their
+    /// own probe time, and a measured extent is left unknown; `None` when the Z and M check fails
+    /// too.
     fn probe(&mut self, catalog: &Catalog) -> Option<bool> {
         let t = &self.table;
         let (from, filter) = (t.sql_from(), self.filter(false));
@@ -1461,7 +1460,7 @@ impl PostgisSource {
         };
         // Each level fenced (`OFFSET 0`), so the count isn't run again for each use of it.
         let sql = format!(
-            "SELECT c, ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b), {} \
+            "SELECT c, ST_XMin(b), ST_YMin(b), ST_XMax(b), ST_YMax(b), CASE WHEN c = 0 THEN false ELSE {} END \
              FROM (SELECT c, {extent} AS b FROM (SELECT {count} AS c OFFSET 0) n OFFSET 0) s",
             self.zm_sql()
         );
@@ -1473,9 +1472,24 @@ impl PostgisSource {
                 (r.try_get::<_, Option<i64>>(0).ok().flatten().map(|n| n.max(0) as u64), row_extent(&r, 1), r.try_get::<_, bool>(5).ok())
             }
             Err(_) => {
-                let sql = format!("SELECT {}", self.zm_sql());
-                let zm = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| c.query_typed_one(sql.as_str(), &params));
-                (None, None, zm.ok().and_then(|r| r.try_get::<_, bool>(0).ok()))
+                // A slow extent or Z/M check costs only itself: the count is asked alone, within
+                // its own probe time, as it was before the three were asked together.
+                let count = if estimate.is_none() {
+                    let sql = format!("SELECT count(*) FROM {from} WHERE {filter}");
+                    let row = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| c.query_typed_one(sql.as_str(), &[]));
+                    row.ok().and_then(|r| r.try_get::<_, i64>(0).ok()).map(|n| n.max(0) as u64)
+                } else {
+                    None
+                };
+                // An empty layer loses nothing: no Z/M check for it.
+                let zm = if count == Some(0) {
+                    Some(false)
+                } else {
+                    let sql = format!("SELECT {}", self.zm_sql());
+                    let row = self.conn.snapshot(Some(PROBE_TIMEOUT), |c| c.query_typed_one(sql.as_str(), &params));
+                    row.ok().and_then(|r| r.try_get::<_, bool>(0).ok())
+                };
+                (count, None, zm)
             }
         };
         self.info.count = estimate.map(|n| n as u64).or(count);
@@ -2541,6 +2555,50 @@ mod tests {
         let renamed = [Field::new("wk", FieldType::Integer), Field::new("site", FieldType::Text)];
         let query = crate::query::parse("wk = 49", &crate::Dataset::new("t", GeometryType::Point, renamed.to_vec())).unwrap();
         assert!(src.narrowed(&query, &renamed).is_none());
+    }
+
+    /// What the catalog says of a table and of a view as they open, asked in one statement
+    /// ([`columns`]), is what the separate statements of its fallback say, and the count and extent
+    /// the probe finds are the table's. `RUSTGIS_TEST_POSTGIS` must allow creating a table.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_one_catalog_statement_says_what_the_separate_ones_do() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}catalog_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                // Best effort, in a drop: one left behind is dropped by the setup of the next run.
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP VIEW IF EXISTS {0}_v; DROP TABLE IF EXISTS {0}", self.1)));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        let setup = format!(
+            "DROP VIEW IF EXISTS {name}_v; DROP TABLE IF EXISTS {name}; \
+             CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(Point, 4326)); \
+             INSERT INTO {name} SELECT i, ST_SetSRID(ST_MakePoint(i, i), 4326) FROM generate_series(1, 50) i; \
+             CREATE INDEX ON {name} USING gist (geom); ANALYZE {name}; \
+             CREATE VIEW {name}_v AS SELECT * FROM {name};"
+        );
+        writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        for (relation, indexed) in [(name.clone(), true), (format!("{name}_v"), false)] {
+            let conn = connect(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+            let table = find_table(&conn, &relation).unwrap_or_else(|e| panic!("{e}"));
+            let (_, catalog) = columns(&conn, &table).unwrap_or_else(|e| panic!("{relation}: {e}"));
+            let src = PostgisSource::open(conn, table, None, None).unwrap_or_else(|e| panic!("{relation}: {e}"));
+            if let Some(catalog) = catalog {
+                assert_eq!(catalog.indexed, src.has_index(), "{relation}");
+                assert_eq!(catalog.estimate, src.row_estimate(), "{relation}");
+                assert_eq!(catalog.extent, src.estimated_extent(), "{relation}");
+            }
+            assert_eq!(src.info.indexed, indexed, "{relation}");
+            assert_eq!(src.info.count, Some(50), "{relation}");
+            let e = src.info.extent;
+            // An estimated extent may be padded a little; a measured one is exact.
+            assert!(e.min_x <= 1.0 && e.min_x > 0.0 && e.max_x >= 50.0 && e.max_x < 51.0, "{relation}: {e:?}");
+        }
     }
 
     /// A view holding no more rows than the limit is read whole, its count the rows read, at the
