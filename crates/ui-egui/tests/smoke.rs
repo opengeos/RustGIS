@@ -1218,6 +1218,15 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     click(&mut h, 5.0, 5.0);
     assert!(h.state().workflow.error.is_some());
     assert_eq!(pending(&h), 0);
+    // A layer whose read failed says why.
+    fn raster<'a>(h: &'a mut egui_kittest::Harness<'_, RustGisApp>) -> &'a mut rustgis_engine::map::raster::RasterLayer {
+        h.state_mut().session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap()
+    }
+    let pixels = raster(&mut h).data.take();
+    raster(&mut h).error = Some("the file is gone".into());
+    click(&mut h, 0.5, 1.75);
+    assert_eq!(h.state().workflow.error.as_deref(), Some("the file is gone"));
+    (raster(&mut h).data, raster(&mut h).error) = (pixels, None);
     // On it, then anywhere on the map: a row.
     click(&mut h, 0.5, 1.75);
     assert!(h.state().workflow.error.is_none());

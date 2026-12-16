@@ -395,12 +395,17 @@ fn georef_points(rows: &[(bool, [String; 4])]) -> Result<Vec<Value>, (usize, usi
 }
 
 /// The column and row, in the layer's pixels, of a place clicked on its image, or why there is none.
-fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), &'static str> {
-    let layer = app.session.map().layer_by_name(&app.workflow.layer).ok_or_else(|| tl!("Choose a raster layer"))?;
-    let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).ok_or_else(|| tl!("The layer's pixels aren't read yet"))?;
+fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), String> {
+    let layer = app.session.map().layer_by_name(&app.workflow.layer);
+    let raster = layer.and_then(|l| l.raster.as_ref()).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
+    // A read that failed says why, rather than sounding like a wait.
+    let r = raster
+        .data
+        .as_ref()
+        .ok_or_else(|| raster.error.clone().unwrap_or_else(|| tl!("The layer's pixels aren't read yet").to_string()))?;
     r.pixel_position(c)
         .filter(|(col, row)| (0.0..=f64::from(r.width)).contains(col) && (0.0..=f64::from(r.height)).contains(row))
-        .ok_or_else(|| tl!("Click inside the image of the layer"))
+        .ok_or_else(|| tl!("Click inside the image of the layer").to_string())
 }
 
 /// Takes the map clicks of a control point pick: the first on the image, the second where it
@@ -414,7 +419,7 @@ fn georef_pick(app: &mut RustGisApp) {
     let other_layer = app.workflow.georef_image.as_ref().is_some_and(|i| i.0 != app.workflow.layer);
     if !other_layer && app.workflow.georef_image.is_none() {
         let found = image_position(app, first);
-        app.workflow.error = found.err().map(str::to_string);
+        app.workflow.error = found.as_ref().err().cloned();
         app.workflow.georef_image = found.ok().map(|(col, row)| (app.workflow.layer.clone(), col, row));
     }
     let done = match (&app.workflow.georef_image, points.get(1)) {
