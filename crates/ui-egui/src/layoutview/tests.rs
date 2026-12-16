@@ -4461,6 +4461,7 @@ fn a_capture_keeps_the_text_being_typed() {
 }
 
 /// The draft field of a section line's name box.
+/// A name with no line now (removed before the field is built) gets no line's instance.
 fn section_field(app: &RustGisApp, li: usize, frame: u32, name: &str) -> super::format::Field {
     let kind = &app.session.project.layouts[li].element(frame).unwrap().kind;
     let instance = match kind {

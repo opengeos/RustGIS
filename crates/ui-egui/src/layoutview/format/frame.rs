@@ -29,13 +29,14 @@ fn section_rows(
             p["section"]["name"] = json!(s.name);
             update(app, p);
         };
-        ui.push_id(("section", id, &s.name), |ui| {
+        ui.push_id(("section", id, s.instance.id()), |ui| {
             egui::Grid::new("section_place").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                 let label = ui.label(tl!("Name"));
                 let key = (li, id, Field::Section(s.instance.id(), s.name.as_str().into()));
                 let mut name = draft(app, &key, &s.name);
                 // The box's own id, so the keys stay in this line's when an earlier one goes.
-                let boxed = egui::TextEdit::singleline(&mut name).id(egui::Id::unique(("section_name", layout.instance_id(), id, &s.name)));
+                let boxed =
+                    egui::TextEdit::singleline(&mut name).id(egui::Id::unique(("section_name", layout.instance_id(), id, s.instance.id())));
                 let r = ui.add(boxed.desired_width(60.0)).labelled_by(label.id);
                 if r.lost_focus() {
                     if let Some(name) = send(app, &key, &s.name, name) {
@@ -60,7 +61,7 @@ fn section_rows(
                 for (text, axis, current, most) in [("Longitude", 0, at.x, 180.0), ("Latitude", 1, at.y, 90.0)] {
                     let label = ui.label(tl!(text));
                     let mut v = current;
-                    let drag = Dragged::lend(ui, egui::Id::unique(("section_drag", id, &s.name, text)), &mut v);
+                    let drag = Dragged::lend(ui, egui::Id::unique(("section_drag", id, s.instance.id(), text)), &mut v);
                     let field = egui::DragValue::new(&mut v).update_while_editing(false).range(-most..=most).speed(0.01).max_decimals(5);
                     let r = ui.add(field.suffix("°")).labelled_by(label.id);
                     if drag.settled(ui, &r, &mut v) && (v - current).abs() > 1e-9 {
@@ -79,7 +80,7 @@ fn section_rows(
             let (least, most) = rustgis_engine::map::layout::SECTION_WIDTHS;
             let line = Outline {
                 key: "section",
-                drag: egui::Id::unique(("section_drag", id, &s.name, "width")),
+                drag: egui::Id::unique(("section_drag", id, s.instance.id(), "width")),
                 color: s.color,
                 width: s.width,
                 range: least..=most,

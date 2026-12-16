@@ -15,7 +15,7 @@ pub struct Section {
     /// Dashed: the pattern along the line, in points ([`Dash`]); `None` is solid.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::symbology::de_dash")]
     pub dash: Option<Dash>,
-    /// Tells it from every other line, one given its name after it is gone included (#4353).
+    /// Tells this line from every other, one that later takes its name included (#4353).
     #[serde(skip)]
     pub instance: Instance,
 }
