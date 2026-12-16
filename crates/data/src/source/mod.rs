@@ -2196,6 +2196,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                     notes.extend(passed_over("its WKT1 definition"));
                 }
                 notes.extend(note.map(|n| n.prefixed(what)));
+                notes.extend(named.and_then(crate::raster::wkt::vertical_note).map(|n| n.prefixed(what)));
                 return Some(Ok(Reproject::from_crs(crs, notes)));
             }
             // Another body's system that can't be read: not returned here, as the definition path
@@ -2227,7 +2228,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
     if let Some(mut definition) = definition {
         // The definition read is the WKT2 whenever there is one.
         let from_wkt2 = wkt2.is_some();
-        let mut read = crate::raster::wkt::read_wkt(definition);
+        let mut read = crate::raster::wkt::read_wkt_noted(definition);
         // A WKT2 this build can't read gives way to the WKT1 definition, which should define the
         // same system. Said, as the two may differ.
         if let Err(e) = &read
@@ -2242,11 +2243,11 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
             }
             notes.push(format!("{what}: its WKT2 definition can't be read ({e}), so its WKT1 definition is used"));
             definition = wkt1;
-            read = crate::raster::wkt::read_wkt(wkt1);
+            read = crate::raster::wkt::read_wkt_noted(wkt1);
         }
         let crs = match read {
-            Ok((crs, note)) => {
-                notes.extend(note.map(|n| n.prefixed(what)));
+            Ok((crs, said)) => {
+                notes.extend(said.into_iter().map(|n| n.prefixed(what)));
                 // An IAU code names another body's system, so an Earth definition read in its
                 // place is said.
                 if !crs.is_planetary()

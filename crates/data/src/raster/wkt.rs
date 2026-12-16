@@ -305,10 +305,21 @@ pub fn crs_from_wkt(text: &str) -> Result<Crs, String> {
 pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
     // As the parser reads it: without a byte order mark (a `.prj` saved on Windows) or the space
     // around it, which terrio-crs doesn't take and the kept WKT doesn't need.
+    read_parts(text).map(|(crs, note, vertical)| (crs, joined(note, vertical)))
+}
+
+/// [`read_wkt`] for a reader that passes its notes on: a vertical system's ([`vertical_note`]) apart
+/// from the rest, so each keeps its own loss code.
+pub fn read_wkt_noted(text: &str) -> Result<(Crs, Vec<Note>), String> {
+    read_parts(text).map(|(crs, note, vertical)| (crs, note.into_iter().chain(vertical).collect()))
+}
+
+/// The system WKT `text` describes, what [`read_wkt`] says of it, and of a vertical system after it.
+fn read_parts(text: &str) -> Result<(Crs, Option<Note>, Option<Note>), String> {
     let text = text.trim_start_matches('\u{feff}').trim();
     let horizontal = horizontal_text(text);
     let (crs, note) = read_tree(&tree(horizontal)?, None, horizontal)?;
-    Ok((crs, joined(note, vertical_note(text))))
+    Ok((crs, note, vertical_note(text)))
 }
 
 /// Whether WKT `text` is read in place of the EPSG `code` RustGIS knows that comes with it (a
@@ -324,16 +335,10 @@ pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
 /// The code stands in for the text's own `AUTHORITY`, and the same rule applies ([`read_root`]).
 /// EPSG's codes are the Earth's, so another body's system is read from its text whatever the code.
 ///
-/// A vertical system after the text's own is said with the system read from the text
-/// ([`vertical_note`]); when the code is used, the caller says it.
+/// A vertical system after the text's own isn't said here, whichever system is used: the caller
+/// says it with [`vertical_note`], so it keeps its own loss code.
 pub fn read_wkt_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<Note>), String>> {
-    let vertical = vertical_note(text);
-    read_horizontal_over_code(horizontal_text(text.trim_start_matches('\u{feff}').trim()), code)
-        .map(|read| read.map(|(crs, note)| (crs, joined(note, vertical))))
-}
-
-/// [`read_wkt_over_code`] for text without a vertical system after its own.
-fn read_horizontal_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<Note>), String>> {
+    let text = horizontal_text(text.trim_start_matches('\u{feff}').trim());
     // Another body is looked for in the text first: `tree` can't parse a WKT2 whose longitudes
     // count west, so a check on the tree would miss it.
     if planetary_datum(text).is_some() {
@@ -5719,10 +5724,15 @@ pub(crate) mod tests {
         assert!(parses(&prj));
         assert_eq!(vertical_note(&prj), Some(said.clone()));
         assert_eq!(vertical_note(grid), None);
-        // With a code beside it, the text is read as without the heights; where the code is used
-        // (`None`), the caller says them (`declared_reproject`, `esri_crs`).
-        let over = read_wkt_over_code(grid, 2326).map(|read| read.map(|(crs, note)| (crs, joined(note, Some(said.clone())))));
-        assert_eq!(read_wkt_over_code(&prj, 2326), over);
+        assert_eq!(read_wkt_noted(&prj), Ok((crs, vec![said.clone()])));
+        // With a code beside it, the text is read as without the heights, which the caller says.
+        assert_eq!(read_wkt_over_code(&prj, 2326), read_wkt_over_code(grid, 2326));
+        // Beside another loss, each keeps its own code (a datum without a shift to WGS 84).
+        let unshifted = r#"GEOGCS["g",DATUM["Unheard_Of",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        let (_, alone) = read_wkt_noted(unshifted).unwrap();
+        let (_, both) = read_wkt_noted(&format!("{unshifted}{heights}")).unwrap();
+        assert!(alone.len() == 1 && alone[0].loss.is_some_and(|c| c != LossCode::DroppedVerticalCrs), "{alone:?}");
+        assert_eq!(both, [alone, vec![said]].concat());
         // The grid's false origin, in Hong Kong.
         let ll = crs.transformer().unwrap().to_lonlat(Coord::new(836_694.05, 819_069.8)).unwrap();
         assert!((ll.x - 114.18).abs() < 0.01 && (ll.y - 22.31).abs() < 0.01, "{ll:?}");
