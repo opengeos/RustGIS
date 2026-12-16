@@ -59,7 +59,8 @@ pub(crate) fn frame_shape(p: &Value) -> Result<FrameShape, String> {
 ///
 /// Runs on the UI thread with the command, as `map.terrain` reads a block's polygons: one pass
 /// over the layer's rows and each picked ring's corners once, with no progress or Cancel, kept
-/// (`Outline::of`) for the draws that follow, which read it again only after the layer is edited.
+/// (`Outline::of`) for the draws that follow, which read it again only after the layer is edited; and
+/// a second when those polygons are all too narrow for that outline, kept for them too.
 pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u32) {
     let Some(e) = s.project.layouts.get(li).and_then(|l| l.element(id)) else { return };
     let ElementKind::MapFrame { map, shape: FrameShape::Layer { .. }, .. } = &e.kind else { return };

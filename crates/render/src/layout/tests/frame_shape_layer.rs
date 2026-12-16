@@ -213,6 +213,50 @@ fn a_small_polygon_among_too_many_larger_ones_shapes_the_frame() {
     assert!(!red_at(&pm, (60.0, 50.0)) && red_at(&pm, (55.0, 50.0)), "cut to the small one");
 }
 
+/// Polygons all too narrow for the block's outline, of which it has none, shape a frame that shows
+/// them wide enough: one 120° long and 0.8 mm wide on the page.
+#[test]
+fn a_polygon_too_narrow_for_the_blocks_outline_shapes_the_frame() {
+    let long = [(-60.0, -0.02), (60.0, -0.02), (60.0, 0.02), (-60.0, 0.02), (-60.0, -0.02)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    let map = area_map(vec![vec![long]]);
+    let kind = serde_json::json!({"MapFrame": {"map": "m", "center": {"x": 0.0, "y": 0.0}, "scale": SCALE, "shape": {"Layer": {"layer": "Area"}}}});
+    let mut l = Layout::new("Layout", 100.0, 100.0);
+    let id = l.add("Massif", (10.0, 10.0, 80.0, 80.0), serde_json::from_value(kind).unwrap());
+    assert_eq!(frame_shape_lost(&map, l.element(id).unwrap()), None, "the command that sets it says what the page does");
+    crate::approximations::take();
+    let pm = page(map, Coord::new(0.0, 0.0), shaped(None), NO_BORDER);
+    assert_eq!(crate::approximations::take().into_iter().map(|s| s.text).collect::<Vec<_>>(), Vec::<String>::new());
+    assert!(!red_at(&pm, (20.0, 50.0)) && !red_at(&pm, (80.0, 50.0)), "the map along it");
+    assert!(red_at(&pm, (30.0, 47.0)) && red_at(&pm, (30.0, 53.0)), "the page beside it");
+}
+
+/// Define Projection gives a layer another system and keeps its rows: a frame's own outline, kept
+/// by its rows, is made again.
+#[test]
+fn a_frames_own_outline_follows_the_layers_system() {
+    let at = |x: f64| vec![square((x, 45.0), 1.0)];
+    let mut map = area_map(vec![at(-40.0), at(40.0), at(0.0)]);
+    let drawn = |map: &Map| page(map.clone(), Coord::new(0.0, 45.0), shaped(None), NO_BORDER);
+    let [web, world] = [3857, 3395].map(|code| rustgis_data::raster::Crs::from_epsg(code).unwrap());
+    let area = map.layers.iter_mut().find(|l| l.name == "Area").unwrap();
+    area.dataset = rustgis_data::io::project(&area.dataset, web).unwrap();
+    area.touch_geometry();
+    let before = drawn(&map);
+    let area = map.layers.iter_mut().find(|l| l.name == "Area").unwrap();
+    let rows = area.dataset.features.allocation_key();
+    area.dataset = rustgis_data::io::define_projection(&area.dataset, world).unwrap();
+    area.touch_geometry();
+    assert!(rows.ptr_eq(&area.dataset.features.allocation_key()), "the same rows");
+    let redefined = drawn(&map);
+    assert!(before.data() != redefined.data(), "some 5 mm further north");
+    // The same places in rows of their own, read for the first time.
+    let area = map.layers.iter_mut().find(|l| l.name == "Area").unwrap();
+    let own = area.dataset.features.row(0).and_then(|r| r.geometry().cloned());
+    area.dataset.features.set_geometry(0, own).expect("a row");
+    area.touch_geometry();
+    assert!(redefined.data() == drawn(&map).data(), "cut to where they are now");
+}
+
 /// The outline made for a frame is kept for the next draw of the page: an edit of the layer, another
 /// buffer and another filter each take their own.
 #[test]
@@ -266,6 +310,14 @@ fn a_hole_an_inward_buffer_closes_is_said() {
         assert_eq!(said(vec![holed(r)], -2.0), [], "a hole 0.4 mm across, or a millimetre, stays open");
     }
     assert_eq!(said(vec![holed(0.005), vec![square((0.3, 0.2), 0.005)]], -2.0), [], "another polygon fills it");
+    assert_eq!(said(vec![holed(0.005), vec![square((0.3, 0.2), 0.0025)]], -2.0).len(), 1, "another lies in the middle of it");
+    // Filled by two, one lying over the ground round it too, and the middle of neither.
+    let halves = [(0.29, 0.3), (0.3, 0.305)].map(|(west, east)| {
+        vec![[(west, 0.19), (east, 0.19), (east, 0.21), (west, 0.21), (west, 0.19)].map(|(x, y)| Coord::new(x, y)).to_vec()]
+    });
+    let [west, east] = halves;
+    assert_eq!(said(vec![holed(0.005), west.clone(), east], -2.0), [], "two fill it");
+    assert_eq!(said(vec![holed(0.005), west], -2.0).len(), 1, "one fills half of it");
     assert_eq!(said(vec![holed(0.005)], 2.0), [], "an outward buffer closes it anyway");
     assert_eq!(said(vec![holed(0.005)], 0.0), [], "and without one it is cut");
     let beside = |x: f64| [(x, -1.0), (x + 1.0, -1.0), (x + 1.0, 1.0), (x, 1.0), (x, -1.0)].map(|(x, y)| Coord::new(x, y)).to_vec();

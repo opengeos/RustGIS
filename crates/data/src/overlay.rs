@@ -521,10 +521,11 @@ fn rings<'a>(polys: impl Iterator<Item = &'a Polygon<f64>>, on: &Grid) -> Vec<Ve
 /// overlapping rings as one) grown by `by` all round, or shrunk when it is negative, with round
 /// corners whose sides stray from the arc by about `tolerance` (#3457): its rings, outer ones
 /// counterclockwise (positive area) and holes clockwise. Rings with fewer than three corners or a
-/// coordinate that isn't finite are left out; nothing is left when the shrink takes it all. However
-/// small `tolerance` is, i_overlay gives a full turn about 200 sides at most. Runs a union and an
-/// outline pass, each without a Cancel check inside, whose time and memory grow with how often the
-/// moved sides cross: a caller bounds the corners and the offset ([`thinned_rings`]).
+/// coordinate that isn't finite are left out; nothing is left when the shrink takes it all. Zero
+/// joins them as they are. However small `tolerance` is, i_overlay gives a full turn about 200 sides
+/// at most. Runs a union and an outline pass, each without a Cancel check inside, whose time and
+/// memory grow with how often the moved sides cross: a caller bounds the corners and the offset
+/// ([`thinned_rings`]).
 pub fn offset_rings(rings: &[Vec<(f64, f64)>], by: f64, tolerance: f64) -> Vec<Vec<(f64, f64)>> {
     let paths: Vec<Vec<Point>> = rings
         .iter()
@@ -537,7 +538,7 @@ pub fn offset_rings(rings: &[Vec<(f64, f64)>], by: f64, tolerance: f64) -> Vec<V
     // The outline takes rings by their way round, so they are filled first.
     let filled = FloatOverlay::with_subj(&paths).overlay(OverlayRule::Subject, FillRule::NonZero);
     // An offset that isn't a number leaves them as they are: the outline would panic on it.
-    let grown = if by.is_finite() {
+    let grown = if by.is_finite() && by != 0.0 {
         // The angle a side of a corner turns through: its middle is `tolerance` inside the arc.
         let turn = (2.0 * (1.0 - (tolerance / by.abs()).min(1.0)).acos()).min(std::f64::consts::FRAC_PI_4);
         filled.outline(&OutlineStyle::new(by).line_join(LineJoin::Round(turn)))
