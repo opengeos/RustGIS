@@ -11730,8 +11730,11 @@ fn place_labels_with_previews(
             }
             // A label that may take another form tries its places again in each after them all as
             // built: where each of those is, and which way it lies (none: not that one). Any place
-            // may, whether or not its own does.
-            let may_reshape = lock_form == 0 && forms.available() > 1 && (way.is_some() || alternatives.iter().any(|p| p.way.is_some()));
+            // may, whether or not its own does. (Not one a lock holds in a form, or on lines.)
+            let may_reshape = lock_form == 0
+                && lock_lines == 0
+                && forms.available() > 1
+                && (way.is_some() || alternatives.iter().any(|p| p.way.is_some()));
             let bases: Option<Vec<_>> = may_reshape.then(|| {
                 std::iter::once((l.x, l.y, l.angle, way, fits))
                     .chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way, p.fits)))
@@ -14409,7 +14412,8 @@ mod tests {
     }
 
     /// A label with a background and a callout is drawn as one piece, as by itself: its line, then
-    /// its box over the line's end, then its text.
+    /// its box, then its text. The line ends at most the room every label keeps short of the box,
+    /// wherever the label is on the pixels (its text's width, so the fonts, says where).
     #[test]
     fn a_callout_and_its_labels_background_stay_together() {
         let background = rustgis_map::symbology::LabelBackground {
@@ -14417,21 +14421,23 @@ mod tests {
             stroke: Some(Rgba::rgb(40, 40, 40)),
             ..Default::default()
         };
-        let mut l = PlacedLabel { y: 30.0, background: Some(background), ..label("Santa", 100.0, None, 0.0) };
-        let edge = label_extent(&l).unwrap()[0] - l.x;
-        l.collide.callout = Some([-80.0, 0.0, edge, 0.0]);
         let picture = |draw: &dyn Fn(&mut Canvas)| {
             let mut pm = Canvas::new(200, 60).unwrap();
             pm.fill(tiny_skia::Color::WHITE);
             draw(&mut pm);
             pm.pixels().pixels().to_vec()
         };
-        let alone = picture(&|pm| text::draw(pm, &l, 1.0));
-        let drawn = picture(&|pm| draw_labels(pm, (&[], std::slice::from_ref(&l), &LabelLayers::default()), &Map::new("Map"), 1.0));
-        assert!(alone == drawn);
-        // No gap between the line and the box: ink all the way to the text's middle.
-        let row = &drawn[30 * 200..31 * 200];
-        assert!(row[25..100].iter().all(|p| (p.red(), p.green(), p.blue()) != (255, 255, 255)), "a gap");
+        for part in [0.0, 0.25, 0.5, 0.75] {
+            let mut l = PlacedLabel { y: 30.0, background: Some(background.clone()), ..label("Santa", 100.0 + part, None, 0.0) };
+            let edge = label_extent(&l).unwrap()[0] - l.x;
+            l.collide.callout = Some([-80.0, 0.0, edge, 0.0]);
+            let alone = picture(&|pm| text::draw(pm, &l, 1.0));
+            let drawn = picture(&|pm| draw_labels(pm, (&[], std::slice::from_ref(&l), &LabelLayers::default()), &Map::new("Map"), 1.0));
+            assert!(alone == drawn, "{part}");
+            let row = &drawn[30 * 200..31 * 200];
+            let bare = row[25..100].iter().filter(|p| (p.red(), p.green(), p.blue()) == (255, 255, 255)).count();
+            assert!(bare as f32 <= rustgis_map::symbology::DEFAULT_LABEL_CLEARANCE, "{part}: {bare} pixels with no ink");
+        }
     }
 
     /// A bold label draws more ink than a regular one: in a bold face, or, where the fonts have no
@@ -16192,6 +16198,29 @@ mod tests {
         m.layers[0].labels.default.remove_duplicates = Some(1.0);
         let texts = |l: &[(String, f32, f32, Option<[f32; 4]>)]| l.iter().map(|l| l.0.clone()).collect::<Vec<_>>();
         assert_eq!(texts(&sorted(render(&mut m, &view).unwrap().labels)), texts(&free));
+    }
+
+    /// A lock replays a name repel broke on those lines and no others, though its class stacks too
+    /// (#4528): panned just out of the view, it doesn't come back on two lines, which are wider.
+    #[test]
+    fn a_locked_broken_name_takes_no_other_form() {
+        let name = "Santa Maria de Itabira";
+        let width = |lines| text::label_width(&label(&rustgis_map::symbology::broken(name, lines).unwrap(), 0.0, None, 0.0));
+        let (three, two) = (width(3), width(2));
+        let placed = |x: f32| {
+            let locked = Candidate {
+                way: Some(LabelPlacement::Above),
+                forms: Forms::new(true, 11.0, None),
+                lock_lines: 3,
+                ..(label(name, x, None, 0.0), 0.0, (1, 0, 0, 0)).into()
+            };
+            place_labels(vec![locked], Vec::new(), 400.0, 200.0, true).labels.into_iter().map(|l| l.text).collect::<Vec<_>>()
+        };
+        assert_eq!(placed(100.0), [rustgis_map::symbology::broken(name, 3).unwrap()]);
+        // Out to the left on three lines (its box's room included), but not on two.
+        let x = -(three + two) / 4.0 - rustgis_map::symbology::DEFAULT_LABEL_CLEARANCE;
+        assert!(two > three + 4.0, "{three}, {two}");
+        assert_eq!(placed(x), Vec::<String>::new());
     }
 
     /// Repel takes part only where labels crowd (#4528): a class whose labels all fit where they
