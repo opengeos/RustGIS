@@ -176,14 +176,19 @@ pub(crate) fn place(download: bool, path: &str, bytes: impl Into<Arc<Vec<u8>>>) 
 }
 
 /// Preserve a typed storage cause at the output boundary, without classifying guard refusals
-/// or cancellation by their diagnostic text. Unclassified errors keep their original wording.
+/// or cancellation by their diagnostic text. Unclassified errors retain their system detail.
 pub(crate) fn io_error(error: &std::io::Error, context: impl std::fmt::Display) -> String {
+    output_io_error(error, context, false)
+}
+
+fn output_io_error(error: &std::io::Error, context: impl std::fmt::Display, reads_input: bool) -> String {
     use rustgis_data::error::ErrorCode;
     let Some(code) = ErrorCode::of_io(error) else {
         return DataError::Format(error.to_string()).with_context(context);
     };
     let primary = match code {
-        ErrorCode::FileNotFound => "A file or folder needed to write the output could not be found. Choose an existing output folder and check that the input files are still available, then try again.".to_string(),
+        ErrorCode::FileNotFound if reads_input => "A file or folder needed to write the output could not be found. Choose an existing output folder and check that the input files are still available, then try again.".to_string(),
+        ErrorCode::FileNotFound => "A file or folder needed to write the output could not be found. Choose an existing output folder and try again.".to_string(),
         _ => format!("{} {}", code.spec().meaning, code.spec().action),
     };
     code.message(format!("{primary}\n\n{context}: {}", rustgis_data::io_text(error)))
@@ -192,7 +197,7 @@ pub(crate) fn io_error(error: &std::io::Error, context: impl std::fmt::Display) 
 /// A writer may also fail while reading its input; retain the typed cause and original context.
 pub(crate) fn data_error(error: &DataError, context: impl std::fmt::Display) -> String {
     match error {
-        DataError::Io(error) => io_error(error, context),
+        DataError::Io(error) => output_io_error(error, context, true),
         _ => error.with_context(context),
     }
 }

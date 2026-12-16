@@ -1385,6 +1385,17 @@ fn native_file_output_retains_storage_code_and_history() {
     let history = s.project.gp_history.last().unwrap();
     assert!(!history.ok);
     assert_eq!(history.messages.last().unwrap(), &error);
+    let directory = dir.path().join("blocked.pmtiles");
+    std::fs::create_dir(&directory).unwrap();
+    let mut blocked = params.clone();
+    blocked["params"]["output"] = json!(directory);
+    let error = s.run("gp.run", &blocked).unwrap_err();
+    // Linux reports directory replacement as an unclassified write refusal.
+    #[cfg(target_os = "linux")]
+    assert_eq!(ErrorCode::from_message(&error), None, "{error}");
+    assert_eq!(error.matches(directory.to_str().unwrap()).count(), 1, "{error}");
+    assert_eq!(s.project.gp_history.last().unwrap().messages.last().unwrap(), &error);
+    assert!(directory.is_dir());
     let accepted = dir.path().join("out.pmtiles");
     let mut params = params;
     params["params"]["output"] = json!(accepted);
