@@ -5766,7 +5766,7 @@ pub fn holds_coordinates(ds: &Dataset, field: usize) -> bool {
 /// Typed WKT retains its explicit method warning, and says a shift it gives that isn't applied; a
 /// code alone follows the compatibility policy.
 fn crs_with_compatibility_note(text: &str) -> Result<(Crs, Option<Note>), String> {
-    let crs = Crs::parse(text)?;
+    let crs = Crs::parse_coded(text)?;
     Ok((crs, rustgis_data::raster::wkt::typed_crs_note(text, crs)))
 }
 
@@ -6557,7 +6557,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
 
 fn select_by_attributes(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
-    let hits = rustgis_data::query::select(s(p, "where"), ds)?;
+    let hits = rustgis_data::query::select_with_diagnostics(s(p, "where"), ds)?;
     let n = hits.len();
     Ok(ToolResult {
         losses: Vec::new(),
@@ -7302,7 +7302,7 @@ fn layer_extent_in(inp: &dyn Inputs, name: &str, crs: Crs) -> Result<Option<(Ext
         in_degrees(&e, crs, "the system the raster is made in")?;
         (e, own, ds.coord_crs())
     } else if let Some(r) = inp.raster(name) {
-        r.raster.require_coordinates()?;
+        r.raster.require_coordinates_coded()?;
         let (t, w, h) = (r.raster.transform, f64::from(r.raster.width), f64::from(r.raster.height));
         // Its cells' centres, where its values are: a global grid registered on them reaches half
         // a cell past the poles and the antimeridian at its edges. They are looked at in its own
@@ -10228,7 +10228,7 @@ fn export_features(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut rs = rows(inp, p, "input", ds);
     let w = s(p, "where").trim();
     if !w.is_empty() {
-        let e = rustgis_data::query::parse(w, ds)?;
+        let e = rustgis_data::query::parse_with_diagnostics(w, ds)?;
         crate::control::begin(rs.len());
         let mut kept = Vec::new();
         for (i, &r) in rs.iter().enumerate() {
@@ -11595,7 +11595,7 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
     }
     let r_input = inp.raster(r_name).ok_or_else(|| format!("no raster layer named '{r_name}'"))?;
     let r = r_input.raster;
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
 
     let poly_param = "polygons";
     let poly_ds = input(inp, p, poly_param)?;

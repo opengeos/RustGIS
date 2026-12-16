@@ -134,12 +134,13 @@ fn export_log(s: &mut Session, p: &Value) -> CmdResult {
     let answer = |path: &str| json!({"path": path, "entries": n, "format": format});
     if s.downloads_files() {
         return super::exports::download_command(s, "project.exportLog", p, |s, out| {
-            let bytes = out.file(|w| s.log.write(w, format == "csv").map_err(|e| format!("{}: {e}", out.path)))?;
+            let bytes = out.file(|w| s.log.write(w, format == "csv").map_err(|e| super::exports::io_error(&e, out.path)))?;
             let path = out.path;
             Ok(super::exports::Made { done: Some(said(path)), ..super::exports::Made::new(bytes, answer(path)) })
         });
     }
-    rustgis_data::io::write_atomic_with(&path, |w| s.log.write(w, format == "csv")).map_err(|e| format!("{}: {e}", path.display()))?;
+    rustgis_data::io::write_atomic_with(&path, |w| s.log.write(w, format == "csv"))
+        .map_err(|e: std::io::Error| super::exports::io_error(&e, path.display()))?;
     let path = path.display().to_string();
     s.notify_written(said(&path));
     Ok(answer(&path))
@@ -435,12 +436,31 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let (deferred_point_clouds, deferred_databases) = {
+    let in_steps = {
+        // A task's, a notebook's, a script's or a plugin's next step, or an agent's next call (the
+        // Assistant's, an MCP client's), may read its rasters, and no frame lands them before it:
+        // read here, waited for, as before #4383. Only the user's own open shows first.
+        let in_steps = s.task_running || s.notebook_running || s.steps_running > 0 || !s.policy_user();
+        if defer_point_clouds(s) && in_steps {
+            for layer in p.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if raster_needs_open(layer)
+                    && let Some(rl) = layer.raster.as_mut()
+                    && let Err(e) = rl.reload()
+                {
+                    log::warn!("{}: {e}", layer.name);
+                }
+            }
+        }
+        in_steps
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let (deferred_point_clouds, deferred_databases, deferred_rasters) = {
         let layers = || p.maps.iter().flat_map(|map| &map.layers);
         let defers = defer_point_clouds(s);
         let clouds = defers && layers().any(point_cloud_needs_open);
         let databases = defers && layers().any(database_needs_open);
-        if clouds || databases {
+        let rasters = defers && !in_steps && layers().any(raster_needs_open);
+        if clouds || databases || rasters {
             use rustgis_data::source::remote::{check_still, current_still};
 
             if let Err(error) = check_still(&current_still()) {
@@ -448,9 +468,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                 return Err(error);
             }
             let still = s.replacement_still();
-            (clouds.then(|| still.clone()), databases.then_some(still))
+            (clouds.then(|| still.clone()), databases.then(|| still.clone()), rasters.then_some(still))
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
     s.exchange = None;
@@ -496,6 +516,28 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
             for warning in warnings {
                 s.warn(warning);
+            }
+        });
+    }
+    // Its plain raster files, read whole, start now under its own generation, so the window
+    // shows the project before they are read and they land as it draws, with the status row's
+    // Cancel (#4383). The others were read with the project, as before (`defers_at_open`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(still) = deferred_rasters {
+        rustgis_data::source::remote::with_captured_still(Some(still), || {
+            for layer in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if !raster_needs_open(layer) {
+                    continue;
+                }
+                let Some(rl) = layer.raster.as_mut() else { continue };
+                // The session log lists the files the open read; these are read after it, on a
+                // thread of their own, so it names each and says so rather than leave it out.
+                if let Some(path) = &rl.path {
+                    rustgis_data::provenance::incomplete(std::path::Path::new(path), "read after the project showed: not listed");
+                }
+                if let Err(e) = rl.begin_reload() {
+                    log::warn!("{}: {e}", layer.name);
+                }
             }
         });
     }
@@ -849,6 +891,13 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
     })
 }
 
+/// A saved raster a window reads off the frame once its project is in: one repair left unread
+/// ([`crate::project::raster_needs_read`]) and not failed already (its folder unknown).
+#[cfg(not(target_arch = "wasm32"))]
+fn raster_needs_open(layer: &rustgis_map::Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|rl| crate::project::raster_needs_read(rl) && rl.error.is_none())
+}
+
 /// A saved database layer a window opens off the frame ([`rustgis_map::source::open_databases`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
@@ -1190,7 +1239,7 @@ pub fn recovery_base_in(text: &str, package: bool, dir: Option<&std::path::Path>
 fn write_work(s: &Session, p: &Value, rename: bool) -> Result<super::exports::Work, String> {
     let path = if rename { PathBuf::from(ps(p, "path").ok_or("path is required")?) } else { save_path(s, p)? };
     let path = project_path(path)?;
-    let destination = std::path::absolute(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let destination = std::path::absolute(&path).map_err(|error| super::exports::io_error(&error, path.display()))?;
     let construction_notes = s.construction_output_notes()?;
     let mut project = s.project.clone();
     // The file holds the name Save As gives the project; the project takes it once written.
@@ -1399,9 +1448,13 @@ fn coordinate_system(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Null) => None,
         Some(Value::String(t)) if t.trim().is_empty() => None,
         Some(Value::String(t)) => {
-            Some(rustgis_data::raster::Crs::parse(super::within("crs", "a coordinate system", t, 64 * 1024)?.as_str())?)
+            Some(rustgis_data::raster::Crs::parse_coded(super::within("crs", "a coordinate system", t, 64 * 1024)?.as_str())?)
         }
-        Some(_) => return Err("crs is a coordinate system's code, WKT or PROJ string, or null".into()),
+        Some(_) => {
+            return Err(
+                rustgis_data::error::ErrorCode::InvalidParameter.message("crs is a coordinate system's code, WKT or PROJ string, or null")
+            );
+        }
     };
     let from_first = match from_first {
         None => s.project.crs_from_first_layer,

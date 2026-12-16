@@ -3634,8 +3634,7 @@ impl Session {
         let mut landed = Vec::new();
         let mut dates: Vec<rustgis_data::loss::Note> = Vec::new();
         let mut not_utf8 = Vec::new();
-        let mut source_errors = Vec::new();
-        let mut source_error_count = 0;
+        let mut source_errors = notice_text::SourceFailures::default();
         for map in &mut self.project.maps {
             for layer in &mut map.layers {
                 // Only a source with a local file is said here; others keep their error for their own reports.
@@ -3644,14 +3643,7 @@ impl Session {
                     && let Some(error) = source.error_unsaid()
                     && let Some(path) = source.linked_file()
                 {
-                    source_error_count += 1;
-                    // Keep a moved folder's notice readable, marking every failure said.
-                    if source_errors.len() < 5 {
-                        source_errors.push(notice_text::NoticeText::format(
-                            "{name}: {path} ({error})",
-                            [("name", layer.name.clone().into()), ("path", path.to_string().into()), ("error", error.into())],
-                        ));
-                    }
+                    source_errors.push(&error, format!("{}: {path}", layer.name));
                 }
                 // Values in date fields that weren't dates, once for a layer read in place.
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
@@ -3707,17 +3699,20 @@ impl Session {
                 None => self.notify_text(note, false),
             }
         }
-        if let Some(message) = notice_text::NoticeText::source_errors(source_error_count, source_errors, source_error_count) {
+        for message in source_errors.notices(true) {
             self.notify_text(message, true);
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut preview_notices = Vec::new();
         let mut assumed_rgb = 0u32;
+        // A file read whole off the window failed among them: not said to be read in place.
+        let mut whole_failed = false;
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
                 rl.poll_preview_hold();
                 if let Some(e) = rl.error_unsaid() {
+                    whole_failed |= !rl.reads_in_place();
                     failed.push((l.name.clone(), e));
                 }
                 let dropped_here = rl.dropped_unsaid();
@@ -3816,12 +3811,13 @@ impl Session {
                 false,
             );
         }
+        let how = if whole_failed { "" } else { " in place" };
         match &failed[..] {
             [] => {}
-            [(one, e)] => self.notify(format!("{}: couldn't be read in place: {e}", clip(one, 80)), true),
+            [(one, e)] => self.notify(format!("{}: couldn't be read{how}: {e}", clip(one, 80)), true),
             many => {
                 let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
-                self.notify(format!("{} raster layers couldn't be read in place: {}", many.len(), names_said(&names)), true);
+                self.notify(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)), true);
             }
         }
         match &held[..] {
@@ -5740,6 +5736,27 @@ fn take_cjk_scan_summary_for_session() -> Option<rustgis_render::fonts::CjkRootS
         return summary;
     }
     rustgis_render::fonts::take_cjk_scan_summary()
+}
+
+/// What a read says of the vertical coordinate systems in `read` (each dataset with its layer's or
+/// table's name) that this version can't use (`CrsBlock::unread`): their heights taken as in an
+/// unknown one, an `assumed.vertical-crs` loss, one notice with the count and the first names.
+pub(crate) fn vertical_unread_notice<'a>(
+    read: impl IntoIterator<Item = (&'a str, &'a rustgis_data::Dataset)>,
+) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    use notice_text::NoticeText;
+    let names: Vec<NoticeText> = read
+        .into_iter()
+        .filter(|(_, ds)| ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::unread))
+        .map(|(name, _)| format!("'{}'", project::short_name(name)).into())
+        .collect();
+    (!names.is_empty()).then(|| {
+        let text = NoticeText::format(
+            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, so their heights are taken as in an unknown one (the definition is kept and saved again unchanged): {names}",
+            [("n", names.len().to_string().into()), ("names", NoticeText::list_capped(names))],
+        );
+        (rustgis_data::loss::LossCode::AssumedVerticalCrs, text)
+    })
 }
 
 /// Coded repairs of the layers and styles retained by a read. Dropped strokes and changed

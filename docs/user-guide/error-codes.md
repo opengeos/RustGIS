@@ -19,6 +19,24 @@ The command identifier is not registered in this RustGIS session.
 
 **What to do:** Check the command identifier in Command Search or in the list returned by rustgis-cli commands.
 
+### `error.missing-georeferencing` { #error.missing-georeferencing }
+
+This raster has no known position on the map.
+
+**What to do:** Georeference the image first, or choose a raster with known coordinates.
+
+### `error.incompatible-coordinate-body` { #error.incompatible-coordinate-body }
+
+These coordinates and the map refer to different celestial bodies.
+
+**What to do:** Use coordinates and a coordinate system for the same body as the map.
+
+### `error.coordinate-conversion-failed` { #error.coordinate-conversion-failed }
+
+This position could not be converted using the selected coordinate system.
+
+**What to do:** Check the coordinates and their source coordinate system. Make sure the position is within the supported area.
+
 ### `error.layer-not-found` { #error.layer-not-found }
 
 The requested layer is not in the current map.
@@ -113,7 +131,7 @@ The operating system reported that an allocation could not be satisfied.
 
 An expression could not be read because its syntax is invalid.
 
-**What to do:** Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.
+**What to do:** Check the expression for missing quotes or brackets and unexpected characters, then try again.
 
 ### `error.missing-parameter` { #error.missing-parameter }
 
