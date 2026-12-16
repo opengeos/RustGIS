@@ -47370,16 +47370,18 @@ fn a_database_without_a_saved_connection_says_its_refusals_and_failures() {
     land_databases(&mut t);
     assert!(t.map().layers[1].source.as_ref().is_some_and(|src| src.login));
     assert!(
-        t.notices
-            .iter()
-            .any(|n| n.error && n.text.starts_with("[error.source-access-denied]") && n.text.contains("1 layer could not be read")),
+        t.notices.iter().any(|n| n.error
+            && n.text.starts_with("[error.source-access-denied]")
+            && n.text.contains("1 layer could not be read")
+            && n.text.contains("Choose Log In on the connection or layer")),
         "{:?}",
         t.notices
     );
     assert!(
         t.notices.iter().any(|n| n.error
             && rustgis_data::error::ErrorCode::from_message(&n.text).is_none()
-            && n.text.contains("1 layer could not be read")),
+            && n.text.contains("1 layer could not be read")
+            && !n.text.contains("Choose Log In")),
         "{:?}",
         t.notices
     );
@@ -47425,6 +47427,41 @@ fn synchronous_database_open_reports_unretried_failures_once() {
     crate::cmd::connections::resolve_project(&mut s);
     assert_eq!(s.notices.len(), count, "waiting for authorized reconnect is not a new opening failure");
     assert_eq!(server.accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn database_retry_does_not_hide_another_maps_same_layer_id() {
+    if isolate_process_test("tests::database_retry_does_not_hide_another_maps_same_layer_id") {
+        return;
+    }
+    let a = HeldPostgres::starting(0, false);
+    let b = HeldPostgres::starting(0, true);
+    let mut s = Session::new(Project::default());
+    s.run("connection.new", &json!({"kind":"postgres","name":"Database A","address":a.dsn()})).unwrap();
+    s.run("connection.login", &json!({"id":"Database A","password":"test password"})).unwrap();
+    let mut project: Project = serde_json::from_str(&database_project(&a.dsn(), 1, 0)).unwrap();
+    let mut other: Project = serde_json::from_str(&database_project(&b.dsn(), 1, 0)).unwrap();
+    project.maps[0].name = "Map A".into();
+    project.maps[0].layers.truncate(1);
+    project.maps[0].layers[0].name = "Retried A".into();
+    other.maps[0].name = "Map B".into();
+    other.maps[0].layers.truncate(1);
+    other.maps[0].layers[0].name = "Unretried B".into();
+    project.maps.push(other.maps.remove(0));
+    assert_eq!(project.maps[0].layers[0].id, project.maps[1].layers[0].id);
+    s.project = project;
+    s.project.maps[1].layers[0].source.as_mut().unwrap().open().unwrap_err();
+    s.notices.clear();
+    crate::cmd::connections::resolve_project(&mut s);
+    for name in ["Retried A", "Unretried B"] {
+        assert_eq!(s.notices.iter().filter(|n| n.error && n.text.contains(name)).count(), 1, "{:?}", s.notices);
+    }
+    let count = s.notices.len();
+    crate::cmd::connections::resolve_project(&mut s);
+    assert_eq!(s.notices.len(), count);
+    assert_eq!(a.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(b.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// Every copy of a layer duplicated while it opened takes what landed; each open is said once.

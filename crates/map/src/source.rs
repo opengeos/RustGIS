@@ -734,7 +734,7 @@ fn rerun(d: &DuckdbOrigin) -> rustgis_data::Result<std::path::PathBuf> {
         .ok_or_else(|| rustgis_data::DataError::Format(format!("the query returns no {} any more", d.family.label())))
 }
 
-/// Adds the manual reconnect hint without losing a refused-password classification.
+/// Adds the manual reconnect hint to Login failures, preserving their classification.
 #[cfg(not(target_arch = "wasm32"))]
 fn database_open_error(e: rustgis_data::DataError) -> rustgis_data::DataError {
     match e {
@@ -3494,7 +3494,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        let mut missing = super::SourceLayer { path: Some("/rustgis-missing-batch4/source.geojson".into()), ..Default::default() };
+        let mut missing = super::SourceLayer { path: Some("/rustgis-missing-source/source.geojson".into()), ..Default::default() };
         let error = missing.open().unwrap_err();
         assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound));
         let uncoded = super::OpenFailure::typed(DataError::Format("[error.file-not-found] source text".into())).message();

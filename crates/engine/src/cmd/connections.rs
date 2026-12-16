@@ -706,6 +706,7 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
                 if src.login {
                     refusal = Some(e.clone());
                 }
+                // This attempt is reported below; later scans must not report it again.
                 let _ = src.error_unsaid();
                 result.failures.push(&e, layer.name.clone());
             }

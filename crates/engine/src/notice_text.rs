@@ -181,7 +181,7 @@ impl SourceFailures {
                         ErrorCode::FileNotFound => "The source file could not be found.",
                         ErrorCode::PermissionDenied => "Access to the source was denied.",
                         ErrorCode::SourceAccessDenied if login_changed => "An earlier database sign-in failed. The newer sign-in has not been tried on these layers. Choose Log In on the connection or layer to retry.",
-                        ErrorCode::SourceAccessDenied => "The database sign-in failed.",
+                        ErrorCode::SourceAccessDenied => "The database sign-in failed. Choose Log In on the connection or layer to retry.",
                         _ => code.spec().meaning,
                     };
                     let key = match (count, linked) {

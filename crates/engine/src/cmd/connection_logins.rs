@@ -59,7 +59,7 @@ pub(crate) fn resolve_project(s: &mut Session) {
         // A project a window opened opens its database layers off the frame, once the saved
         // logins they are read with are in.
         let deferred = s.deferred_databases.take();
-        let retried = resolve(s, None, deferred.is_some());
+        resolve(s, None, deferred.is_some());
         if let Some(still) = deferred {
             open_deferred(s, still);
         } else {
@@ -73,9 +73,7 @@ pub(crate) fn resolve_project(s: &mut Session) {
                 if layer_database(src).is_none() {
                     continue;
                 }
-                if let Some(error) = src.error_unsaid()
-                    && !retried.contains(&layer.id)
-                {
+                if let Some(error) = src.error_unsaid() {
                     failures.push(&error, layer.name.clone());
                 }
             }
@@ -319,11 +317,10 @@ pub(crate) fn resolve_keys(s: &mut Session, keys: &[(&'static str, String)]) {
 /// With `defer`, a login found is only made ready: the layers open off the frame after
 /// ([`open_deferred`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve(s: &mut Session, only: Option<&[(&'static str, String)]>, defer: bool) -> std::collections::HashSet<u32> {
+fn resolve(s: &mut Session, only: Option<&[(&'static str, String)]>, defer: bool) {
     if !s.policy_allows_reserved() {
-        return std::collections::HashSet::new();
+        return;
     }
-    let mut retried = std::collections::HashSet::new();
     for ((kind, key), layers) in groups(s) {
         if let Some(only) = only
             && !only.iter().any(|(k, database)| *k == kind && *database == key)
@@ -381,7 +378,6 @@ fn resolve(s: &mut Session, only: Option<&[(&'static str, String)]>, defer: bool
                         given_back: false,
                     });
                 } else {
-                    retried.extend(layers);
                     super::reopen(s, &c, saved, !saved, super::ReopenMode::Automatic);
                 }
             }
@@ -398,5 +394,4 @@ fn resolve(s: &mut Session, only: Option<&[(&'static str, String)]>, defer: bool
             }
         }
     }
-    retried
 }
