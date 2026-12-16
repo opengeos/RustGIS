@@ -7319,7 +7319,7 @@ impl RustGisApp {
             }
             "ui.magnifier" => self.map.magnifier = p.get("on").and_then(Value::as_bool).unwrap_or(!self.map.magnifier),
             "ui.layoutSelect" => {
-                // As `layout.*` does (#4398): an id, or a name, of an element of the open layout; null selects nothing.
+                // As `layout.*` does (#4398): an id, or a name, of an element of the open layout; null, or no `element`, selects nothing.
                 self.layout.selected = match p.get("element") {
                     None | Some(Value::Null) => None,
                     Some(v) => {
