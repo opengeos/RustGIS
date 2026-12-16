@@ -178,15 +178,22 @@ pub(crate) fn place(download: bool, path: &str, bytes: impl Into<Arc<Vec<u8>>>) 
 /// Preserve a typed storage cause at the output boundary, without classifying guard refusals
 /// or cancellation by their diagnostic text. Unclassified errors keep their original wording.
 pub(crate) fn io_error(error: &std::io::Error, context: impl std::fmt::Display) -> String {
-    let context = context.to_string();
-    match rustgis_data::error::ErrorCode::of_io(error) {
-        Some(code @ rustgis_data::error::ErrorCode::FileNotFound) => code.message(format!(
-            "A file or folder needed to write the output could not be found. Choose an existing output folder and try again.\n\n{context}: {error}"
-        )),
-        Some(code) => code.message(format!("{context}: {error}")),
-        // Neither a filename nor an unclassified diagnostic is authority to introduce a code.
-        None if context.starts_with('[') => format!("\"{context}\": {error}"),
-        None => format!("{context}: {error}"),
+    use rustgis_data::error::ErrorCode;
+    let Some(code) = ErrorCode::of_io(error) else {
+        return DataError::Format(error.to_string()).with_context(context);
+    };
+    let primary = match code {
+        ErrorCode::FileNotFound => "A file or folder needed to write the output could not be found. Choose an existing output folder and check that the input files are still available, then try again.".to_string(),
+        _ => format!("{} {}", code.spec().meaning, code.spec().action),
+    };
+    code.message(format!("{primary}\n\n{context}: {}", rustgis_data::io_text(error)))
+}
+
+/// A writer may also fail while reading its input; retain the typed cause and original context.
+pub(crate) fn data_error(error: &DataError, context: impl std::fmt::Display) -> String {
+    match error {
+        DataError::Io(error) => io_error(error, context),
+        _ => error.with_context(context),
     }
 }
 
@@ -220,7 +227,7 @@ impl Room {
     /// it is ever held.
     pub(crate) fn encode<T>(self, path: &str, make: impl FnOnce(&Limit) -> rustgis_data::Result<T>) -> Result<T, String> {
         let limit = Limit::new(self.bytes);
-        make(&limit).map_err(|e| if limit.passed() { self.refusal(path) } else { e.with_context(path) })
+        make(&limit).map_err(|e| if limit.passed() { self.refusal(path) } else { data_error(&e, path) })
     }
 }
 
@@ -1150,7 +1157,10 @@ mod tests {
         ] {
             let detail = io_error(&Error::new(kind, "writer failed"), "out.tif");
             assert_eq!(C::from_message(&detail), Some(code));
-            assert!(detail.contains("out.tif: writer failed"));
+            let (primary, diagnostic) = detail.split_once("\n\n").unwrap();
+            assert!(primary.contains(code.spec().meaning), "{detail}");
+            assert!(diagnostic.contains("out.tif") && diagnostic.contains("writer failed"));
+            assert_eq!(data_error(&DataError::Io(Error::new(kind, "writer failed")), "out.tif"), detail);
             let room = Room { bytes: 1024, waiting: 0 };
             let detail = room.encode::<()>("out.tif", |_| Err(DataError::Io(Error::new(kind, "writer failed")))).unwrap_err();
             assert_eq!(C::from_message(&detail), Some(code));

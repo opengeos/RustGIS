@@ -1351,8 +1351,8 @@ fn output_missing_parent_keeps_code_through_command_and_background() {
         }
         let error = s.run(command, &params).unwrap_err();
         assert_eq!(C::from_message(&error), Some(C::FileNotFound), "{command}: {error}");
-        if command == "project.saveAs" {
-            assert!(error.contains("Choose an existing output folder"), "{error}");
+        {
+            assert!(error.split_once("\n\n").unwrap().0.contains("Choose an existing output folder"), "{command}: {error}");
             assert!(error.contains(&path.to_string_lossy().to_string()), "{error}");
         }
         assert!(!path.exists());
@@ -1367,4 +1367,28 @@ fn output_missing_parent_keeps_code_through_command_and_background() {
             assert!(!path.exists());
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_file_output_retains_storage_code_and_history() {
+    use rustgis_data::error::ErrorCode;
+    let dir = Files::new();
+    let mut s = places();
+    let path = dir.path().join("missing").join("out.pmtiles");
+    let params = json!({"tool":"vectorToPmtiles", "params":{"input":"Places", "minZoom":0,"maxZoom":0,"output":path}});
+    let error = s.run("gp.run", &params).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FileNotFound), "{error}");
+    assert!(error.contains("Choose an existing output folder"), "{error}");
+    assert_eq!(error.matches(path.to_str().unwrap()).count(), 1, "{error}");
+    assert!(!path.exists());
+    let history = s.project.gp_history.last().unwrap();
+    assert!(!history.ok);
+    assert_eq!(history.messages.last().unwrap(), &error);
+    let accepted = dir.path().join("out.pmtiles");
+    let mut params = params;
+    params["params"]["output"] = json!(accepted);
+    s.run("gp.run", &params).unwrap();
+    assert!(accepted.exists());
+    assert!(s.project.gp_history.last().unwrap().ok);
 }

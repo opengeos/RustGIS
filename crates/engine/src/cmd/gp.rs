@@ -4905,7 +4905,11 @@ fn apply_with(
             {
                 let path = params.get("output").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).unwrap_or(&file_name);
                 if let Err(error) = write_file_output(s, std::path::Path::new(path), &bytes) {
-                    let error = format!("{path}: {error}");
+                    let error = if rustgis_data::error::ErrorCode::from_message(&error).is_some() {
+                        error
+                    } else {
+                        rustgis_data::error::ErrorCode::with_context(&error, path)
+                    };
                     result.messages.extend(result.losses.into_iter().map(|loss| loss.text));
                     result.messages.push(error.clone());
                     s.push_gp_record(GpRecord {
