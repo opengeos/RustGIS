@@ -4478,7 +4478,11 @@ impl Map {
                 src.grids = Some(grids);
                 let changed = src.projection.as_ref().is_some_and(|p| p != &self.projection) || new_grids;
                 let mode_changed = src.full_read != block;
-                let budget_changed = src.byte_budget != bytes;
+                // A share changed by another streamed layer added or removed reads the view again
+                // only where it reads more: a larger one, for a window the old share cut short (fewer
+                // features than the view's limit). A window a smaller one can't hold is let go below;
+                // any other stays as it is, rather than each layer reading again for each one added.
+                let budget_changed = bytes > src.budget() && src.window().is_some_and(|w| !w.complete && w.kept < src.view_limit());
                 src.projection = Some(self.projection.clone());
                 src.byte_budget = bytes;
                 src.full_read = block;
