@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 
+/// The purpose of a Georeference control point pick.
+pub(crate) const GCP_PURPOSE: &str = "gcp";
+
 /// What the next map clicks are for, and the points so far.
 #[derive(Clone, Debug, Default)]
 pub struct Pick {
@@ -403,7 +406,7 @@ fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f
 /// Takes the map clicks of a control point pick: the first on the image, the second where it
 /// belongs, then a row is added and the pick waits for the next.
 fn georef_pick(app: &mut RustGisApp) {
-    let points = app.workflow.pick.as_ref().filter(|p| p.purpose == "gcp").map(|p| p.points.clone()).unwrap_or_default();
+    let points = app.workflow.pick.as_ref().filter(|p| p.purpose == GCP_PURPOSE).map(|p| p.points.clone()).unwrap_or_default();
     let Some(&first) = points.first() else {
         app.workflow.georef_image = None;
         return;
@@ -1769,13 +1772,13 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let residuals = app.workflow.result.as_ref().filter(|_| fitted).and_then(|r| r["residuals"].as_array());
             georef_table(ui, &mut app.workflow.georef, residuals.map(Vec::as_slice));
             ui.horizontal_wrapped(|ui| {
-                pick_button(app, ui, "gcp", 2, "Pick on Map");
+                pick_button(app, ui, GCP_PURPOSE, 2, "Pick on Map");
                 if ui.button(tl!("Add Row")).on_hover_text(tl!("Type the point's numbers yourself")).clicked() {
                     app.workflow.georef.push((true, Default::default()));
                 }
             });
             georef_pick(app);
-            if app.workflow.pick.as_ref().is_some_and(|p| p.purpose == "gcp") {
+            if app.workflow.pick.as_ref().is_some_and(|p| p.purpose == GCP_PURPOSE) {
                 let next = if app.workflow.georef_image.is_none() {
                     tl!("1. Click the point on the image")
                 } else {
@@ -2226,7 +2229,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     // The spectral profile picks on until turned off: its button shows it, with no count. A control
     // point pick says beside its button which click comes next.
-    if let Some(p) = app.workflow.pick.as_ref().filter(|p| p.purpose != crate::spectralui::PURPOSE && p.purpose != "gcp") {
+    if let Some(p) = app.workflow.pick.as_ref().filter(|p| p.purpose != crate::spectralui::PURPOSE && p.purpose != GCP_PURPOSE) {
         ui.label(
             egui::RichText::new(crate::i18n::fmt(
                 "Click the map: {n} of {total}",

@@ -68,7 +68,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     }
     // So for the spectral profile's points and control points, which go on being picked until turned off.
     if app.ui.right != Some(RightPane::Workflows)
-        && app.workflow.pick.as_ref().is_some_and(|p| p.purpose == crate::spectralui::PURPOSE || p.purpose == "gcp")
+        && app
+            .workflow
+            .pick
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::spectralui::PURPOSE || p.purpose == crate::analysispane::GCP_PURPOSE)
     {
         app.workflow.pick = None;
     }
