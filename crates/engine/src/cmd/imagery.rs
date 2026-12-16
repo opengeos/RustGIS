@@ -1464,11 +1464,12 @@ fn fit_key(p: &Value) -> String {
 /// wrong is refused here, as it starts and as the command runs.
 fn fit_request(p: &Value) -> Result<(Vec<Gcp>, Option<Kind>, bool), String> {
     let pts = gcps(p)?;
-    // Read here, as the request starts: a value that can't be read is said by the command, not by a thread.
-    let leave_one_out = b(p, "leaveOneOut").unwrap_or(true);
     if b(p, "compare").unwrap_or(false) {
-        return Ok((pts, None, leave_one_out));
+        return Ok((pts, None, true));
     }
+    // Read here, as the request starts, for a single fit (Compare All ignores it): a value that can't be read
+    // is said by the command, not by a thread.
+    let leave_one_out = b(p, "leaveOneOut").unwrap_or(true);
     let kind = match ps(p, "transform") {
         Some(t) => Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))?,
         None if pts.iter().filter(|g| g.on).count() < 3 => Kind::Similarity,

@@ -12597,6 +12597,13 @@ fn a_fit_made_ahead_lands_what_the_command_answers_here() {
     let read = crate::cmd::reads::read_ahead(&mut s, "raster.gcpFit", &typo).unwrap().run(&Control::new()).unwrap();
     crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert_eq!(said(&s, mark), here);
+    // Compare All ignores the parameter, here and made ahead: it says nothing of it.
+    let compare = json!({"points": points_of(map), "compare": true, "leaveOneOut": "ture"});
+    let mark = s.notice_mark();
+    s.run("raster.gcpFit", &compare).unwrap();
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.gcpFit", &compare).unwrap().run(&Control::new()).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(said(&s, mark), 0, "a parameter the comparison ignores isn't said");
 }
 
 /// #4714: a warp made ahead on a thread (the desktop app, with Cancel) lands the layer the command
