@@ -1987,8 +1987,17 @@ fn say_uncut(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize], kept:
 /// Says how many input lines have a coordinate that isn't finite: [`part`] breaks them there, without
 /// the segments that meet it.
 fn say_broken(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize]) {
+    say_broken_count(r, tool, ds, broken_lines(ds, rows));
+}
+
+/// The line features of `ds` at `rows` with a coordinate that isn't a number ([`say_broken`]).
+fn broken_lines(ds: &Dataset, rows: &[usize]) -> usize {
     let broken = |g: &Geometry| matches!(g, Geometry::Line(parts) if parts.iter().flatten().any(crate::convert::not_finite));
-    let n = rows.iter().filter(|&&r| ds.features.geometry(r).is_some_and(broken)).count();
+    rows.iter().filter(|&&r| ds.features.geometry(r).is_some_and(broken)).count()
+}
+
+/// [`say_broken`] of `n` line features of `ds`.
+fn say_broken_count(r: &mut ToolResult, tool: &str, ds: &Dataset, n: usize) {
     if n > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedGeometry,
@@ -3263,11 +3272,10 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     let mut slivers = 0;
     // Polygon features written as the overlay gave them, their own vertices not put back.
     let mut rounded = 0;
-    let input_rows = rows(inp, p, "input", ds);
     let nothing = |g: &Geometry| g.coord_count() == 0 || polygon_not_finite(g);
     // Input features without geometry, with an empty one, or a polygon with a coordinate that isn't
-    // finite: nothing of them can be kept.
-    let without = input_rows.iter().filter(|&&r| ds.features.row(r).is_some_and(|f| f.geometry().is_none_or(nothing))).count();
+    // finite: nothing of them can be kept. And line features broken where they are cut ([`say_broken`]).
+    let (mut without, mut broken) = (0, 0);
     // The masks whose extents meet a feature's, and the poles' for a point at one.
     let near_of = |g: &Geometry| {
         let ext = projected_extent(g);
@@ -3305,123 +3313,168 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     // of the masks it meets. A part also holds the mask's vertices inside the feature, so it can
     // have more than the feature's, beyond what this counts.
     let candidates = masks.len().max(index.references);
-    let largest_polygon = input_rows
-        .iter()
-        .filter_map(|&r| ds.features.geometry(r))
-        .filter(|g| matches!(g, Geometry::Polygon(_)))
-        .map(coord_bytes)
-        .max()
-        .unwrap_or(0);
-    let largest_line = input_rows
-        .iter()
-        .filter_map(|&r| ds.features.geometry(r))
-        .filter(|g| matches!(g, Geometry::Line(_)))
-        .map(coord_bytes)
-        .max()
-        .unwrap_or(0);
-    let feature_work = clip_feature_work(largest(ds, &input_rows), largest_polygon, largest_line, candidates);
-    // As many threads as there could be, if no feature met several masks: they size the batches.
-    let most_threads = threads_for(input_rows.len(), feature_work.saturating_add(largest_mask)).max(1);
-    // Each feature is looked at twice: for the size of the masks it meets together, then to
-    // be clipped. Only those sizes are kept between the two, not the masks.
-    crate::control::begin(input_rows.len().saturating_mul(2));
-    // In batches, so the clipped features held before they're added to the output stay few.
-    for batch in input_rows.chunks(most_threads.saturating_mul(CLIP_BATCH)) {
-        let unions = crate::parallel::try_map_on(
-            batch,
-            most_threads,
-            || (),
-            |_, _, &r| Ok::<_, String>(ds.features.geometry(r).map_or(0, |g| union_bytes(&near_of(g).0))),
-        )?;
-        // The batch's threads, by its largest union too.
-        let largest_union = unions.into_iter().max().unwrap_or(0);
-        let clip_threads = threads_for(batch.len(), feature_work.saturating_add(largest_mask.max(largest_union))).min(most_threads);
-        // Single candidates reuse their normalized mask. Each thread keeps eight recent multi-mask
-        // unions, so alternating neighbourhoods can reuse work too, the least recently used going
-        // first; the threads' unions together stay within their share of the scratch memory.
-        // The masks' edge indexes made so far come out of the unions' share, at what each holds
-        // ([`MaskEdges::bytes`]): they are shared by the threads and kept for the run.
-        let index_bytes = edges.iter().filter_map(std::sync::OnceLock::get).fold(0usize, |a, e| a.saturating_add(e.bytes));
-        let cache_cap =
-            cache_bytes.unwrap_or_else(|| (crate::parallel::scratch_budget() / 2).saturating_sub(index_bytes)) / clip_threads.max(1);
-        let clipped = crate::parallel::try_map_on(
-            batch,
-            clip_threads,
-            || MaskCache::new(cache_cap),
-            |cache, _, &r| {
-                let Some(g) = ds.features.geometry(r).filter(|g| !nothing(g)) else {
-                    return Ok::<_, String>(None);
-                };
-                let (near, ext) = near_of(g);
-                if near.is_empty() {
-                    // A big union is kept only while the features next to each other meet it.
-                    cache.big = None;
-                    return Ok(None);
-                }
-                let shape = dissolved(g);
-                // A polygon feature wholly inside one mask is kept as it is, and the masks it is
-                // wholly outside take nothing from it: the overlay (and the union of the masks
-                // it meets) is only for those whose edges it may cross.
-                let mut crossing = Cow::Borrowed(near.as_slice());
-                if let Some(whole) = to_multipolygon(&shape).filter(|whole| fit_to_place(whole, &ext)) {
-                    let mut edge = Vec::with_capacity(near.len());
-                    let mut valid = None;
-                    for &i in &near {
-                        // A mask that isn't there (not so, as `near` is of the masks) is left to the overlay.
-                        let place = masks.get(i).zip(edges.get(i)).map_or(Place::Edge, |((mask, _), cell)| {
-                            place_against(&whole, &ext, mask, cell.get_or_init(|| MaskEdges::new(mask)))
-                        });
-                        match place {
-                            // Kept as it is only if it is one valid shape (no ring crossing itself or
-                            // another, a hole inside its polygon, its interior in one piece) in the
-                            // run's plane, where the overlay works: it would have rewritten anything
-                            // else, and a ring simple in longitude/latitude can cross itself once
-                            // projected. Looked at once; a feature of more than [`KEEP_WHOLE_COORDS`]
-                            // coordinates, which the check would need about 100 bytes each for, goes
-                            // to the overlay.
-                            Place::Inside
-                                if *valid.get_or_insert_with(|| {
-                                    shape.coord_count() <= KEEP_WHOLE_COORDS
-                                        && crate::validity::check(Some(&in_plane(&whole)), crate::validity::MAX_WORK).problems.is_empty()
-                                }) =>
-                            {
-                                cache.big = None;
-                                // As the layer has it, not taken to the plane and back, which can move
-                                // a coordinate by a bit, so it shares its borders exactly (#4122). A
-                                // feature of several polygons was unioned: its vertices are put back
-                                // where the union moved them, or it is as the union gives it, and counted.
-                                if let Geometry::Polygon(polys) = g
-                                    && let [_] = polys.as_slice()
-                                {
-                                    return Ok(Some((wound(polys), false, false)));
-                                }
-                                let (kept, rounded) = with_own_vertices(&whole.orient(Direction::Default), g, own_grid_step(g));
-                                return Ok(kept.map(|g| (g, false, rounded)));
-                            }
-                            Place::Inside | Place::Edge => edge.push(i),
-                            Place::Outside => {}
-                        }
-                    }
-                    if edge.is_empty() {
+    // The features of `ds` at `input_rows` clipped, and added to the output in their order: the
+    // whole input, or one piece of it at a time ([`Inputs::pieces`]), which comes to the same
+    // output. Progress is counted here only when `counted`.
+    let mut clip_rows = |ds: &Dataset, input_rows: &[usize], counted: bool, out: &mut Dataset| -> Result<(), String> {
+        without += input_rows.iter().filter(|&&r| ds.features.row(r).is_some_and(|f| f.geometry().is_none_or(nothing))).count();
+        broken += broken_lines(ds, input_rows);
+        let largest_polygon = input_rows
+            .iter()
+            .filter_map(|&r| ds.features.geometry(r))
+            .filter(|g| matches!(g, Geometry::Polygon(_)))
+            .map(coord_bytes)
+            .max()
+            .unwrap_or(0);
+        let largest_line = input_rows
+            .iter()
+            .filter_map(|&r| ds.features.geometry(r))
+            .filter(|g| matches!(g, Geometry::Line(_)))
+            .map(coord_bytes)
+            .max()
+            .unwrap_or(0);
+        let feature_work = clip_feature_work(largest(ds, input_rows), largest_polygon, largest_line, candidates);
+        // As many threads as there could be, if no feature met several masks: they size the batches.
+        let most_threads = threads_for(input_rows.len(), feature_work.saturating_add(largest_mask)).max(1);
+        // Each feature is looked at twice: for the size of the masks it meets together, then to
+        // be clipped. Only those sizes are kept between the two, not the masks.
+        if counted {
+            crate::control::begin(input_rows.len().saturating_mul(2));
+        }
+        // In batches, so the clipped features held before they're added to the output stay few.
+        for batch in input_rows.chunks(most_threads.saturating_mul(CLIP_BATCH)) {
+            let unions = crate::parallel::try_map_on(
+                batch,
+                most_threads,
+                || (),
+                |_, _, &r| Ok::<_, String>(ds.features.geometry(r).map_or(0, |g| union_bytes(&near_of(g).0))),
+            )?;
+            // The batch's threads, by its largest union too.
+            let largest_union = unions.into_iter().max().unwrap_or(0);
+            let clip_threads = threads_for(batch.len(), feature_work.saturating_add(largest_mask.max(largest_union))).min(most_threads);
+            // Single candidates reuse their normalized mask. Each thread keeps eight recent multi-mask
+            // unions, so alternating neighbourhoods can reuse work too, the least recently used going
+            // first; the threads' unions together stay within their share of the scratch memory.
+            // The masks' edge indexes made so far come out of the unions' share, at what each holds
+            // ([`MaskEdges::bytes`]): they are shared by the threads and kept for the run.
+            let index_bytes = edges.iter().filter_map(std::sync::OnceLock::get).fold(0usize, |a, e| a.saturating_add(e.bytes));
+            let cache_cap =
+                cache_bytes.unwrap_or_else(|| (crate::parallel::scratch_budget() / 2).saturating_sub(index_bytes)) / clip_threads.max(1);
+            let clipped = crate::parallel::try_map_on(
+                batch,
+                clip_threads,
+                || MaskCache::new(cache_cap),
+                |cache, _, &r| {
+                    let Some(g) = ds.features.geometry(r).filter(|g| !nothing(g)) else {
+                        return Ok::<_, String>(None);
+                    };
+                    let (near, ext) = near_of(g);
+                    if near.is_empty() {
+                        // A big union is kept only while the features next to each other meet it.
                         cache.big = None;
                         return Ok(None);
                     }
-                    crossing = Cow::Owned(edge);
-                }
-                Ok(if let [i] = crossing.as_ref() {
-                    cache.big = None;
-                    masks.get(*i).and_then(|(m, _)| clip_part(&shape, g, m))
-                } else {
-                    clip_part(&shape, g, &cache.union_of(&crossing, &masks))
-                })
-            },
-        )?;
-        for (&r, c) in batch.iter().zip(clipped) {
-            let (Some(f), Some((c, sliver, overlaid))) = (ds.features.row(r), c) else { continue };
-            slivers += usize::from(sliver);
-            rounded += usize::from(overlaid);
-            out.push(Some(c), f.values().cloned().collect());
+                    let shape = dissolved(g);
+                    // A polygon feature wholly inside one mask is kept as it is, and the masks it is
+                    // wholly outside take nothing from it: the overlay (and the union of the masks
+                    // it meets) is only for those whose edges it may cross.
+                    let mut crossing = Cow::Borrowed(near.as_slice());
+                    if let Some(whole) = to_multipolygon(&shape).filter(|whole| fit_to_place(whole, &ext)) {
+                        let mut edge = Vec::with_capacity(near.len());
+                        let mut valid = None;
+                        for &i in &near {
+                            // A mask that isn't there (not so, as `near` is of the masks) is left to the overlay.
+                            let place = masks.get(i).zip(edges.get(i)).map_or(Place::Edge, |((mask, _), cell)| {
+                                place_against(&whole, &ext, mask, cell.get_or_init(|| MaskEdges::new(mask)))
+                            });
+                            match place {
+                                // Kept as it is only if it is one valid shape (no ring crossing itself or
+                                // another, a hole inside its polygon, its interior in one piece) in the
+                                // run's plane, where the overlay works: it would have rewritten anything
+                                // else, and a ring simple in longitude/latitude can cross itself once
+                                // projected. Looked at once; a feature of more than [`KEEP_WHOLE_COORDS`]
+                                // coordinates, which the check would need about 100 bytes each for, goes
+                                // to the overlay.
+                                Place::Inside
+                                    if *valid.get_or_insert_with(|| {
+                                        shape.coord_count() <= KEEP_WHOLE_COORDS
+                                            && crate::validity::check(Some(&in_plane(&whole)), crate::validity::MAX_WORK)
+                                                .problems
+                                                .is_empty()
+                                    }) =>
+                                {
+                                    cache.big = None;
+                                    // As the layer has it, not taken to the plane and back, which can move
+                                    // a coordinate by a bit, so it shares its borders exactly (#4122). A
+                                    // feature of several polygons was unioned: its vertices are put back
+                                    // where the union moved them, or it is as the union gives it, and counted.
+                                    if let Geometry::Polygon(polys) = g
+                                        && let [_] = polys.as_slice()
+                                    {
+                                        return Ok(Some((wound(polys), false, false)));
+                                    }
+                                    let (kept, rounded) = with_own_vertices(&whole.orient(Direction::Default), g, own_grid_step(g));
+                                    return Ok(kept.map(|g| (g, false, rounded)));
+                                }
+                                Place::Inside | Place::Edge => edge.push(i),
+                                Place::Outside => {}
+                            }
+                        }
+                        if edge.is_empty() {
+                            cache.big = None;
+                            return Ok(None);
+                        }
+                        crossing = Cow::Owned(edge);
+                    }
+                    Ok(if let [i] = crossing.as_ref() {
+                        cache.big = None;
+                        masks.get(*i).and_then(|(m, _)| clip_part(&shape, g, m))
+                    } else {
+                        clip_part(&shape, g, &cache.union_of(&crossing, &masks))
+                    })
+                },
+            )?;
+            for (&r, c) in batch.iter().zip(clipped) {
+                let (Some(f), Some((c, sliver, overlaid))) = (ds.features.row(r), c) else { continue };
+                slivers += usize::from(sliver);
+                rounded += usize::from(overlaid);
+                out.push(Some(c), f.values().cloned().collect());
+            }
         }
+        Ok(())
+    };
+    // An input read a piece at a time is clipped a piece at a time: what is held at once is a
+    // piece and the output, not the whole input. The reader counts the progress then, each
+    // piece's clipping looking at Cancel without counting.
+    // What it keeps is refused past the read budget, which the area read whole couldn't have
+    // passed: measured each time the output has grown by a quarter, and at the end, so measuring
+    // it costs no more than holding it.
+    let pieces = p.get("input").filter(|v| !v.is_number()).map(|_| s(p, "input"));
+    let budget = std::cell::LazyCell::new(rustgis_data::source::read_budget::bytes);
+    let within = |out: &Dataset, name: &str| match out.features.held_bytes() as u64 {
+        kept if kept > *budget => Err(format!(
+            "Clip: the features kept of '{name}' hold more than the {} MiB read budget; use a smaller clip area or filter '{name}' first, or change the read budget in {}",
+            *budget >> 20,
+            rustgis_data::source::budget_setting()
+        )),
+        _ => Ok(()),
+    };
+    let mut measured = 0usize;
+    let piecewise = pieces.and_then(|name| {
+        let read = inp.pieces(name, &mut |piece| {
+            let all: Vec<usize> = (0..piece.features.len()).collect();
+            crate::control::uncounted(|| clip_rows(piece, &all, false, &mut out))?;
+            if out.features.len() <= measured.saturating_add(measured / 4) {
+                return Ok(());
+            }
+            measured = out.features.len();
+            within(&out, name)
+        });
+        read.map(|read| read.and_then(|()| within(&out, name)))
+    });
+    match piecewise {
+        Some(done) => done?,
+        None => clip_rows(ds, &rows(inp, p, "input", ds), true, &mut out)?,
     }
     let n = out.features.len();
     keep_source_crs(&mut out, ds, clip_ds);
@@ -3438,7 +3491,7 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     if rounded > 0 {
         r.losses.push(overlay_rounded("Clip", rounded, ds));
     }
-    say_broken(&mut r, "Clip", ds, &input_rows);
+    say_broken_count(&mut r, "Clip", ds, broken);
     r.messages.extend(left.notes("Clip", &clip_ds.name));
     if slivers > 0 {
         r.messages.push(format!("Clip: {slivers} output feature(s) have less than one millionth of their input feature's area in the overlay plane; they may be slivers along the clip boundary (kept unchanged)"));

@@ -7459,3 +7459,66 @@ fn a_failed_area_read_keeps_the_error_that_says_why() {
     assert_eq!(damaged, "big: damaged file");
     assert!(matches!(area_or_whole(over(), DataError::Cancelled), DataError::Cancelled));
 }
+
+/// An area read a piece at a time ([`visit_extent`]) gives the same features in the same order,
+/// and says the same, as the area read whole ([`materialize_extent`]): from GeoParquet written in
+/// several row groups and from an indexed GeoPackage, each in several pieces.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_area_read_in_pieces_matches_the_area_read_whole() {
+    let fields = vec![Field::new("n", FieldType::Integer), Field::new("day", FieldType::Date)];
+    let mut ds = Dataset::new("lines", GeometryType::Polyline, fields);
+    for i in 0..1_200i64 {
+        let (x, y) = ((i % 40) as f64, (i / 40) as f64);
+        // Some without a place, which an area read keeps.
+        let line = (i % 97 != 0).then(|| Geometry::Line(vec![vec![Coord::new(x, y), Coord::new(x + 0.5, y + 0.5)]]));
+        ds.push_next(line, vec![Value::Int(i), Value::Null]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lines.gpkg");
+    gpkg::write(&ds, &path).unwrap();
+    // Dates that aren't dates, said once for the whole read. The index is built; its triggers call
+    // a function plain SQLite lacks, so they go before the update.
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let triggers: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'lines'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    for t in triggers {
+        c.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
+    }
+    assert_eq!(c.execute("UPDATE lines SET day = 'not a date' WHERE fid IN (215, 700)", []).unwrap(), 2);
+    drop(c);
+    let rows: Vec<Feature> = ds.features.rows().map(|r| r.to_feature()).collect();
+    let (bytes, _, _) =
+        parquet::write_features(ds.geometry_type, &ds.fields, Crs::LonLat, Vec::new(), &mut |add| rows.chunks(150).try_for_each(&mut *add))
+            .unwrap();
+    let sources: [Arc<dyn FeatureSource>; 2] =
+        [Arc::from(open_path(&path, None).unwrap()), Arc::from(open_bytes("lines.parquet", bytes, None).unwrap())];
+    // Over 1,000 of the rows, so the GeoPackage fetches them in several goes.
+    let req = Request { extent: Some(Extent::new(2.0, 2.0, 38.0, 29.0)), ..Request::all() };
+    for src in sources {
+        let name = src.info().name.clone();
+        let (whole, report) = materialize_extent(&src, &req).unwrap();
+        let mut pieces = Vec::new();
+        let said = visit_extent(&src, &req, 1, &mut |piece| {
+            pieces.push(piece);
+            Ok(())
+        })
+        .unwrap();
+        assert!(pieces.len() > 2, "{name}: {} pieces", pieces.len());
+        let read: Vec<Feature> = pieces.iter().flat_map(|p| p.features.rows().map(|r| r.to_feature())).collect();
+        assert_eq!(read, whole.features.rows().map(|r| r.to_feature()).collect::<Vec<_>>(), "{name}");
+        assert!(read.len() > 300 && read.iter().any(|f| f.geometry.is_none()), "{name}: {}", read.len());
+        assert_eq!(said, report, "{name}");
+        for p in &pieces {
+            assert_eq!(
+                (&p.name, p.geometry_type, &p.fields, p.crs, p.coord_crs()),
+                (&whole.name, whole.geometry_type, &whole.fields, whole.crs, whole.coord_crs())
+            );
+        }
+    }
+}

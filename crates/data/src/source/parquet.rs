@@ -851,15 +851,25 @@ impl FeatureSource for ParquetSource {
     }
 
     fn read_complete_extent(&self, req: &Request) -> Result<Batch> {
-        self.read_batch(req, true, true, None)
+        self.read_batch(req, true, true, None, None)
+    }
+
+    /// Hands over the features kept, a row group at a time, once they hold `bytes`.
+    fn visit_complete_extent(
+        &self,
+        req: &Request,
+        bytes: usize,
+        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.read_batch(req, true, true, None, Some((bytes, visit))))
     }
 
     fn read_url_area(&self, req: &Request, filter: Option<&super::AreaQuery>) -> Result<Batch> {
-        self.read_batch(req, true, false, filter)
+        self.read_batch(req, true, false, filter, None)
     }
 
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_batch(req, false, false, None)
+        self.read_batch(req, false, false, None, None)
     }
 
     fn remote(&self) -> Option<Arc<Remote>> {
@@ -894,8 +904,18 @@ impl ParquetSource {
     /// budget before decoding, count rows and check Cancel between them. They decode every selected group's geometry
     /// and fields before sampling matches; a refused view therefore scans the selected file.
     /// Complete extent reads never thin groups or rows. They use the whole-read budget for
-    /// feature storage and check Cancel between groups and rows as in an unbounded scan.
-    fn read_batch(&self, req: &Request, complete_extent: bool, keep_unlocated: bool, filter: Option<&super::AreaQuery>) -> Result<Batch> {
+    /// feature storage and check Cancel between groups and rows as in an unbounded scan. With
+    /// `pieces`, a complete extent read hands the features it keeps to its visitor before the
+    /// next row group once they hold its bytes, and at the end, and returns none: the budget then
+    /// bounds what one piece holds ([`FeatureSource::visit_complete_extent`]).
+    fn read_batch(
+        &self,
+        req: &Request,
+        complete_extent: bool,
+        keep_unlocated: bool,
+        filter: Option<&super::AreaQuery>,
+        mut pieces: Option<(usize, &mut dyn FnMut(Vec<Feature>) -> Result<()>)>,
+    ) -> Result<Batch> {
         self.attribute();
         let decoded = std::cell::LazyCell::new(|| self.decoded_limit());
         let limit = clamp_limit(req.limit);
@@ -1124,6 +1144,16 @@ impl ParquetSource {
             if checked {
                 crate::progress::check()?;
             }
+            // A piece ends between row groups, its features in the order they were read, at its
+            // bytes or half what the read may hold, whichever is less.
+            if let Some((bytes, visit)) = pieces.as_mut()
+                && complete_extent
+                && !sample.items.is_empty()
+                && held.get() >= (*bytes as u64).min(held_limit / 2)
+            {
+                visit(std::mem::take(&mut sample.items))?;
+                held.set(0);
+            }
             if !take.iter().any(|&t| t) {
                 continue;
             }
@@ -1345,17 +1375,17 @@ impl ParquetSource {
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
         let mut notes = crate::loss::Notes::default();
         notes.extend(super::unlocated_area_note(unlocated));
-        Ok(Batch {
-            matched,
-            complete: sample.complete() && thinned == 1,
-            skipped,
-            features: sample.items,
-            unread_dates,
-            rounded_dates,
-            null_text: Vec::new(),
-            notes,
-            not_utf8: Vec::new(),
-        })
+        let complete = sample.complete() && thinned == 1;
+        let features = match pieces {
+            Some((_, visit)) if complete_extent => {
+                if !sample.items.is_empty() {
+                    visit(sample.items)?;
+                }
+                Vec::new()
+            }
+            _ => sample.items,
+        };
+        Ok(Batch { matched, complete, skipped, features, unread_dates, rounded_dates, null_text: Vec::new(), notes, not_utf8: Vec::new() })
     }
 
     /// A row group at a time, in file order: the features, ids and skipped rows of a complete

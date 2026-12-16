@@ -546,8 +546,16 @@ impl GpkgSource {
     }
 
     /// Reads indexed matches and rows missing from the index, in the same order as a whole
-    /// read. The ids and fetches share a snapshot, on a connection separate from map reads.
-    fn read_clip_area(&self, req: &Request, budget: usize) -> Result<Batch> {
+    /// read. The ids and fetches share a snapshot, on a connection separate from map reads. With
+    /// `pieces`, the features kept are handed to its visitor before the next rows are fetched once
+    /// they hold its bytes, and at the end, and none are returned: the budget then bounds the ids
+    /// and what one piece holds, not the whole area ([`FeatureSource::visit_complete_extent`]).
+    fn read_clip_area(
+        &self,
+        req: &Request,
+        budget: usize,
+        mut pieces: Option<(usize, &mut dyn FnMut(Vec<Feature>) -> Result<()>)>,
+    ) -> Result<Batch> {
         use crate::progress;
         use rusqlite::limits::Limit;
 
@@ -594,7 +602,10 @@ impl GpkgSource {
         let mut picked = Vec::new();
         // The list and its growth stay within a quarter of the budget. Candidate ids are
         // bounded even when rounded index envelopes give more hits than the shapes do.
-        let key_limit = super::MAX_LIMIT.min(budget / (4 * size_of::<i64>()));
+        // Read in pieces, the features aren't all held at once: only the budget bounds the ids.
+        let by_budget = budget / (4 * size_of::<i64>());
+        let key_limit = if pieces.is_some() { by_budget } else { super::MAX_LIMIT.min(by_budget) };
+        let past_budget = pieces.is_some() || key_limit < super::MAX_LIMIT;
         // Rows without a location aren't in the index: past the cap they are what fills it, so the
         // refusal says so instead of asking for a smaller area, which wouldn't help.
         // Which cap they reach: the read budget's (which a larger budget lifts) or the feature limit.
@@ -613,7 +624,7 @@ impl GpkgSource {
                     progress::check()?;
                 }
                 if picked.len() == key_limit {
-                    return Err(match (unlocated, key_limit < super::MAX_LIMIT) {
+                    return Err(match (unlocated, past_budget) {
                         (true, by_budget) => unlocated_too_many(by_budget),
                         (false, true) => area_too_large(),
                         (false, false) => too_many(super::MAX_LIMIT),
@@ -675,9 +686,19 @@ impl GpkgSource {
         let held_limit = room / 2;
         let mut held = 0usize;
         let mut out = Batch { complete: true, ..Batch::default() };
+        let mut kept = 0u64;
         progress::begin(picked.len());
         for chunk in picked.chunks(CHUNK) {
             progress::check()?;
+            // A piece ends between fetches, its features in the order they were read, at its
+            // bytes or half what the read may hold, whichever is less.
+            if let Some((bytes, visit)) = pieces.as_mut()
+                && !out.features.is_empty()
+                && held >= (*bytes).min(held_limit / 2)
+            {
+                visit(std::mem::take(&mut out.features))?;
+                held = 0;
+            }
             let marks = vec!["?"; chunk.len()].join(",");
             let sql = format!("SELECT {select} FROM {table} WHERE {by} IN ({marks}) AND ({length_check}) ORDER BY {by}");
             let mut st = conn.prepare(&sql).map_err(sql_error)?;
@@ -716,6 +737,7 @@ impl GpkgSource {
                         }
                         out.features.try_reserve_exact(slots - len).map_err(|_| area_too_large())?;
                         out.features.push(f);
+                        kept += 1;
                     }
                     Row::Skip => {}
                     Row::Bad => out.skipped += 1,
@@ -725,7 +747,13 @@ impl GpkgSource {
             conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_LENGTH_MAX).map_err(sql_error)?;
         }
         progress::check()?;
-        out.matched = out.features.len() as u64;
+        out.matched = kept;
+        if let Some((_, visit)) = pieces {
+            let last = std::mem::take(&mut out.features);
+            if !last.is_empty() {
+                visit(last)?;
+            }
+        }
         Ok(out)
     }
 
@@ -902,7 +930,18 @@ impl FeatureSource for GpkgSource {
 
     fn read_complete_extent(&self, req: &Request) -> Result<Batch> {
         let budget = super::read_budget::reserve();
-        self.read_clip_area(req, usize::try_from(budget.bytes()).unwrap_or(usize::MAX))
+        self.read_clip_area(req, usize::try_from(budget.bytes()).unwrap_or(usize::MAX), None)
+    }
+
+    /// Hands over the features kept, the rows fetched together at a time, once they hold `bytes`.
+    fn visit_complete_extent(
+        &self,
+        req: &Request,
+        bytes: usize,
+        visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        let budget = super::read_budget::reserve();
+        Some(self.read_clip_area(req, usize::try_from(budget.bytes()).unwrap_or(usize::MAX), Some((bytes, visit))))
     }
 
     /// Samples native-envelope matches, or decoded view matches when the native box is refused.
@@ -2479,7 +2518,7 @@ mod tests {
         assert!(err.contains("3 feature read limit") && err.contains("use a smaller clip area"), "{err}");
 
         db.execute("UPDATE points SET label = CAST(zeroblob(2000000) AS TEXT) WHERE fid = 1", []).unwrap();
-        let err = src.read_clip_area(&req, 1 << 20).unwrap_err().to_string();
+        let err = src.read_clip_area(&req, 1 << 20, None).unwrap_err().to_string();
         assert!(err.contains("read budget") && err.contains("use a smaller clip area"), "{err}");
     }
 

@@ -222,6 +222,14 @@ pub trait Inputs {
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// A layer read a piece at a time rather than whole, for a tool that keeps none of its
+    /// features once it is done with them (Clip's input): each piece in turn, every row of it, in
+    /// the layer's order and the system the run works in, to `visit`; [`Inputs::dataset`] then
+    /// gives the layer with no features, its fields and system as whole. `None` where the layer
+    /// is read whole, as by default. An error of `visit`'s ends the read and is returned.
+    fn pieces(&self, _layer: &str, _visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        None
+    }
     /// A raster layer by name.
     fn raster(&self, _layer: &str) -> Option<RasterInput<'_>> {
         None
