@@ -1845,20 +1845,26 @@ impl Layer {
         // fields to it): its copy, not a second one. Rows drawn as they are keep none to share.
         let shapes = self.dataset.features.geometry_key();
         // Taken before the copy is made: a grid that arrives meanwhile makes the next one anew.
-        let grids = rustgis_data::raster::crs::grid_generation();
+        let mut grids = rustgis_data::raster::crs::grid_generation();
         if let Some(copy) = shared_projection::find(&shapes, crs, key, grids) {
             // The conversion is still asked for, not run: that is what records a direct pair or an
             // approximation for this session's notices and grid downloads, as a fill of its own would.
             if crs != Crs::LonLat {
                 let _ = flat.held(crs);
             }
-            if let Some(count) = copy.unplaced {
-                self.flat_unplaced = Unplaced::new(self, count);
+            // A grid that arrived since the copy was looked up could change the conversion just
+            // asked for: then the copy is made anew with it rather than taken.
+            let now = rustgis_data::raster::crs::grid_generation();
+            if now == grids {
+                if let Some(count) = copy.unplaced {
+                    self.flat_unplaced = Unplaced::new(self, count);
+                }
+                self.projected = copy.geoms;
+                (self.projected_extents, self.projected_vertices) = (copy.extents, copy.vertices);
+                self.after_fill(key, crs);
+                return;
             }
-            self.projected = copy.geoms;
-            (self.projected_extents, self.projected_vertices) = (copy.extents, copy.vertices);
-            self.after_fill(key, crs);
-            return;
+            grids = now;
         }
         let mut unplaced = None;
         let projected: Vec<Option<Geometry>> = if crs == Crs::LonLat {
