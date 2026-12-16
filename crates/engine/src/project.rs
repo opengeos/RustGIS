@@ -2651,7 +2651,13 @@ impl Project {
 fn open_databases_in_place(maps: &mut [Map]) {
     use crate::connections::{database_key, defers_database, layer_database};
     let mut databases = std::collections::BTreeMap::<(&'static str, String), Vec<rustgis_map::source::LocalOpen>>::new();
-    for src in maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter_map(|l| l.source.as_mut()) {
+    for l in maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
+        // As the repair below: a layer with a path it can't place (a project-relative one, read
+        // without its folder) is refused there before its source opens, so it isn't opened here.
+        if l.file_paths_mut().into_iter().any(|(p, record)| !record && rustgis_map::paths::is_project_relative(p)) {
+            continue;
+        }
+        let Some(src) = l.source.as_mut() else { continue };
         // As the repair below: a layer read from an S3 bucket waits for its connection.
         if !defers_database(src) || src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed) {
             continue;

@@ -3682,6 +3682,30 @@ mod tests {
     /// opening any; a connection is kept, for the opens to share, until all of them, the first
     /// among them, have run side by side. Opened in place, they also stop with the waiting run.
     #[cfg(not(target_arch = "wasm32"))]
+    /// The threads that open a project read's databases use the read's own passwords: a saved
+    /// connection's login in the session's cache isn't theirs to send.
+    #[test]
+    fn database_open_workers_use_the_project_reads_passwords() {
+        use rustgis_data::source::duckdb;
+        let saved = "host=worker-scope-saved dbname=a";
+        duckdb::set_connection_password(saved, "worker-scope", Some("saved"));
+        let capture = rustgis_data::diagnostics::Capture::current();
+        // Both items wait for each other, so one of them runs on the worker thread.
+        let both = std::sync::Barrier::new(2);
+        let seen = std::sync::Mutex::new(Vec::new());
+        duckdb::with_isolated_passwords(|| {
+            super::side_by_side(vec![0, 1], 2, &capture, |_, _| {
+                both.wait();
+                seen.lock().unwrap().push((std::thread::current().id(), duckdb::has_password(saved)));
+            });
+        });
+        duckdb::forget_connection_password("worker-scope");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0].0, seen[1].0, "one item ran on a worker");
+        assert!(seen.iter().all(|(_, has)| !has), "{seen:?}");
+    }
+
     #[test]
     fn a_database_checks_its_login_alone_then_opens_its_layers_together() {
         use rustgis_data::DataError;

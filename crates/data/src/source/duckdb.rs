@@ -1316,6 +1316,8 @@ mod tests {
 
     #[test]
     fn a_project_reads_own_passwords_reach_the_threads_it_starts() {
+        // A cache of the test's own, so another test that clears the session's can't clear it.
+        let _own = PasswordScope(Some(Default::default())).enter();
         let (saved, typed) = ("host=scope-test-saved dbname=a", "host=scope-test-typed dbname=a");
         set_connection_password(saved, "scope-test", Some("saved"));
         remember_password(typed, "typed");
@@ -1334,7 +1336,6 @@ mod tests {
         });
         // Outside the read, the session's own cache is back.
         let after = has_password(saved);
-        forget_connection_password("scope-test");
         assert_eq!(seen, (false, true));
         assert!(after);
     }
