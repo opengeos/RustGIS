@@ -6106,6 +6106,21 @@ fn a_typed_crs_does_not_move_to_a_grid_an_undo_restores() {
     assert_eq!(grid_crs(&app, li, frame), [None, Some("EPSG:25832".to_string()), None]);
 }
 
+/// A line renamed from outside keeps that name: what was typed for it is dropped, for good.
+#[test]
+fn a_typed_section_name_is_dropped_when_its_line_is_renamed_from_outside() {
+    let (mut app, li, frame) = frame_with_three_grids_and_sections();
+    app.layout.typing.insert((li, frame, section_field(&app, li, frame, "A")), "North".into());
+    app.run("layout.update", json!({"layout": li, "element": frame, "section": {"name": "A", "newName": "Z"}})).unwrap();
+    super::follow_project(&mut app);
+    app.layout.drawn = None;
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).0, ["Z", "B", "C"]);
+    app.run("edit.undo", json!({})).unwrap();
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).0, ["A", "B", "C"]);
+}
+
 /// What was typed for a grid removed from outside is not saved to it when an undo brings it back.
 #[test]
 fn a_dropped_crs_does_not_come_back_with_its_grid() {
