@@ -1544,15 +1544,14 @@ fn permission_policy_a_layout_approval_is_refused_for_a_replacement_of_the_same_
     assert!(s.project.layouts[0].named("Logo").next().is_some(), "the new layout's Logo stays");
 }
 
-/// The layout states that returned early, or held no name, bind the layout too (#4611): turning a
-/// series off, closing, and an element update each ask again once the layout is replaced or renamed.
+/// The layout states that returned early bind the layout too (#4611): turning a series off, closing
+/// and an element update each ask again once the layout is replaced.
 #[test]
-fn permission_policy_every_layout_state_binds_the_layout_and_its_name() {
-    for (command, params, rename) in [
-        ("layout.series", json!({"layout":0,"off":true}), false),
-        ("layout.close", json!({}), false),
-        ("layout.update", json!({"layout":0,"element":1,"x":20}), true),
-        ("layout.update", json!({"layout":0,"element":1,"x":20}), false),
+fn permission_policy_every_layout_state_binds_the_layout() {
+    for (command, params) in [
+        ("layout.series", json!({"layout":0,"off":true})),
+        ("layout.close", json!({})),
+        ("layout.update", json!({"layout":0,"element":1,"x":20})),
     ] {
         let mut s = world();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1572,16 +1571,39 @@ fn permission_policy_every_layout_state_binds_the_layout_and_its_name() {
         let (scope, _) = assistant(126);
         let call = Call::command("task.run", json!({"task":"T"}));
         let p = pending(&s, &scope, &call);
-        if rename {
-            s.run("layout.rename", &json!({"layout":"Poster","newName":"Sheet"})).unwrap();
-        } else {
-            s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
-            s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
-            s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
-        }
+        s.run("layout.remove", &json!({"layout":"Poster"})).unwrap();
+        s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+        s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
         let refused = s.run_permitted(scope, p.allow(), &call).unwrap_err();
-        assert!(refused.contains("changed since you approved it"), "{command} (rename {rename}): {refused}");
+        assert!(refused.contains("changed since you approved it"), "{command}: {refused}");
     }
+}
+
+/// A task that renames a layout and then edits it by place runs as approved (#4611): the layout is the
+/// same one, so only a replacement, not a rename the task itself makes, asks again.
+#[test]
+fn permission_policy_a_task_renaming_a_layout_then_updating_it_runs_as_approved() {
+    let mut s = world();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.leave_downloads = true;
+    }
+    s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
+    s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
+    s.run(
+        "task.new",
+        &json!({"name":"T","steps":[
+            {"title":"Rename","command":"layout.rename","params":{"layout":0,"newName":"Sheet"}},
+            {"title":"Move","command":"layout.update","params":{"layout":0,"element":1,"x":20}},
+            {"title":"Fetch","command":"layer.addUrl","params":{"url":"https://example.invalid/no-send.csv"}}
+        ]}),
+    )
+    .unwrap();
+    let (scope, _) = assistant(127);
+    let call = Call::command("task.run", json!({"task":"T"}));
+    let p = pending(&s, &scope, &call);
+    s.run_permitted(scope, p.allow(), &call).unwrap();
+    assert_eq!(s.project.layouts[0].name, "Sheet");
 }
 
 /// Cross-map frames and detached clipboards bind their actual owners; managed shares bind saved paths.
