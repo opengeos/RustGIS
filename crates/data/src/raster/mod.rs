@@ -1949,6 +1949,12 @@ impl Raster {
         self.pixel_at_world(self.transformer.from_lonlat(lonlat)?)
     }
 
+    /// The fractional column and row under a longitude/latitude point, on or off the raster.
+    pub fn pixel_position(&self, lonlat: Coord) -> Option<(f64, f64)> {
+        let (col, row) = self.transform.to_pixel(self.transformer.from_lonlat(lonlat)?);
+        Some((self.wrap_col(col), row))
+    }
+
     /// The pixel under a place in the raster's own system.
     pub fn pixel_at_world(&self, w: Coord) -> Option<(i64, i64)> {
         let (c, r) = self.transform.to_pixel(w);

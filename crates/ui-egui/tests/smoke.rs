@@ -1223,7 +1223,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     assert!(h.state().workflow.error.is_none());
     assert!(h.state().workflow.georef.is_empty());
     click(&mut h, 10.0, 50.0);
-    assert_eq!(h.state().workflow.georef, vec![(true, ["0", "0", "10.000000", "50.000000"].map(String::from))]);
+    assert_eq!(h.state().workflow.georef, vec![(true, ["0.5", "0.2", "10.0000000", "50.0000000"].map(String::from))]);
     assert_eq!(pending(&h), 0, "picking goes on");
     // Another layer drops the image point that was waiting.
     click(&mut h, 0.5, 1.75);
@@ -1247,10 +1247,26 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.step();
     h.step();
     assert_eq!(h.query_all_by_label("Error").count(), 1, "the table has the residuals' column");
+    // A point left out has a residual from the engine, and none is shown for it.
+    let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_all_by_label("0.00").count();
+    let all = shown(&h);
+    h.state_mut().workflow.georef[3].0 = false;
+    h.step();
+    h.get_by_label("Check Fit").click();
+    h.step();
+    h.step();
+    assert_eq!(shown(&h), all - 1);
     h.state_mut().workflow.georef[0].1[0] = "1".into();
     h.step();
     h.step();
     assert_eq!(h.query_all_by_label("Error").count(), 0);
+    // Another pane in view ends the pick, so map clicks are the map's again.
+    h.get_by_label("Pick Point").click();
+    h.step();
+    h.state_mut().run("ui.pane.symbology", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.state().workflow.pick.is_none());
 }
 
 /// #4714: Compare All says why a transformation's "Left out" cell is empty, as a single fit does.

@@ -391,12 +391,13 @@ fn georef_points(rows: &[(bool, [String; 4])]) -> Result<Vec<Value>, (usize, usi
         .collect()
 }
 
-/// The column and row, in the layer's pixels, of a place clicked on its image; none off the image.
-fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Option<(f64, f64)> {
-    let r = app.session.map().layer_by_name(&app.workflow.layer)?.raster.as_ref()?.data.as_ref()?;
-    let (col, row) = r.transform.to_pixel(r.crs.transformer().ok()?.from_lonlat(c)?);
-    let col = r.wrap_col(col);
-    ((0.0..=f64::from(r.width)).contains(&col) && (0.0..=f64::from(r.height)).contains(&row)).then_some((col, row))
+/// The column and row, in the layer's pixels, of a place clicked on its image, or why there is none.
+fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), &'static str> {
+    let layer = app.session.map().layer_by_name(&app.workflow.layer);
+    let r = layer.and_then(|l| l.raster.as_ref()?.data.as_ref()).ok_or_else(|| tl!("The layer's pixels aren't read yet"))?;
+    r.pixel_position(c)
+        .filter(|(col, row)| (0.0..=f64::from(r.width)).contains(col) && (0.0..=f64::from(r.height)).contains(row))
+        .ok_or_else(|| tl!("Click inside the image of the layer"))
 }
 
 /// Takes the map clicks of a control point pick: the first on the image, the second where it
@@ -409,12 +410,13 @@ fn georef_pick(app: &mut RustGisApp) {
     };
     let other_layer = app.workflow.georef_image.as_ref().is_some_and(|i| i.0 != app.workflow.layer);
     if !other_layer && app.workflow.georef_image.is_none() {
-        app.workflow.georef_image = image_position(app, first).map(|(col, row)| (app.workflow.layer.clone(), col, row));
-        app.workflow.error = app.workflow.georef_image.is_none().then(|| tl!("Click inside the image of the layer").to_string());
+        let found = image_position(app, first);
+        app.workflow.error = found.err().map(str::to_string);
+        app.workflow.georef_image = found.ok().map(|(col, row)| (app.workflow.layer.clone(), col, row));
     }
     let done = match (&app.workflow.georef_image, points.get(1)) {
         (Some((_, col, row)), Some(m)) if !other_layer => {
-            let cells = [format!("{col:.0}"), format!("{row:.0}"), format!("{:.6}", m.x), format!("{:.6}", m.y)];
+            let cells = [format!("{col:.1}"), format!("{row:.1}"), format!("{:.7}", m.x), format!("{:.7}", m.y)];
             app.workflow.georef.push((true, cells));
             true
         }
@@ -439,7 +441,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
         // Only the rows in view are laid out: the engine takes up to 1000 points, and a frame that laid out
         // all their widgets (a box, four cells and a button each) would cost over 20 times a table of none.
         let height = ui.spacing().interact_size.y;
-        let widths = [44.0, 30.0, 50.0, 50.0];
+        let widths = [44.0, 40.0, 45.0, 45.0];
         let mut table = egui_extras::TableBuilder::new(ui)
             .id_salt("wf_gcps")
             .striped(true)
@@ -492,11 +494,12 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
                     }
                     if let Some(res) = residuals {
                         row.col(|ui| {
-                            // In pixels, the length of the (x, y) offset; a point left out has none.
-                            let offset = res.get(i).and_then(|r| r["pixels"].as_array());
+                            // In pixels, the length of the (x, y) offset; blank for a point left out of the fit.
+                            let offset = res.get(i).filter(|_| *on).and_then(|r| r["pixels"].as_array());
                             if let Some([x, y]) = offset.map(Vec::as_slice) {
                                 let px = x.as_f64().unwrap_or(0.0).hypot(y.as_f64().unwrap_or(0.0));
-                                ui.label(egui::RichText::new(format!("{px:.2}")).small());
+                                let decimals = if px < 100.0 { 2 } else { 0 };
+                                ui.label(egui::RichText::new(format!("{px:.decimals$}")).small());
                             }
                         });
                     }
