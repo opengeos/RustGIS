@@ -3998,8 +3998,6 @@ pub(crate) mod tests {
         for (lon, blend) in [(-22.5, 32.5), (337.5, 32.5), (22.5, 17.5)] {
             assert!(at(lon).is_some_and(|v| (v - blend).abs() < 1e-9), "{lon}: {:?}", at(lon));
         }
-        // A place picked west of the grid's start is at its far columns.
-        assert_eq!(r.pixel_position(Coord::new(-22.5, 0.0)).map(|p| p.0), Some(3.75));
         // Inside, as before.
         assert!(at(90.0).is_some_and(|v| (v - 15.0).abs() < 1e-9), "{:?}", at(90.0));
         // A grid short of a turn keeps the nearest cell there.
@@ -4008,6 +4006,24 @@ pub(crate) mod tests {
             Raster::new("s", 4, 2, vec![row.iter().chain(&row).copied().collect()], gt, Crs::LonLat, None, ColorHint::Gray, "Float32")
                 .unwrap();
         assert_eq!(short.bilinear(0, Coord::new(5.0, 0.0)), Some(10.0));
+    }
+
+    /// A geographic grid takes a place a turn away onto itself; a projected one gives the column
+    /// as it falls, off the grid too.
+    #[test]
+    fn pixel_position_wraps_only_a_geographic_grid() {
+        let grid = |x0: f64, width: f64, crs: Crs| {
+            let gt = GeoTransform { origin_x: x0, origin_y: 1.0, pixel_width: width, pixel_height: -1.0 };
+            Raster::new("g", 4, 2, vec![vec![1.0; 8]], gt, crs, None, ColorHint::Gray, "Float32").unwrap()
+        };
+        let world = grid(0.0, 90.0, Crs::LonLat);
+        let col = |r: &Raster, lon: f64| r.pixel_position(Coord::new(lon, 0.0)).map(|p| p.0);
+        assert_eq!(col(&world, -22.5), Some(3.75));
+        assert_eq!(col(&world, 382.5), Some(0.25));
+        let utm = Crs::parse("EPSG:32618").unwrap();
+        let here = utm.transformer().unwrap().from_lonlat(Coord::new(-75.0, 0.0)).unwrap();
+        let projected = grid(here.x + 22.5, 90.0, utm);
+        assert!(col(&projected, -75.0).is_some_and(|c| (c + 0.25).abs() < 1e-6));
     }
 
     #[test]

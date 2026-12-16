@@ -45,7 +45,7 @@ pub struct Workflow {
     /// The Georeference pane's transformation, one of [`GEOREF_CHOICES`]' labels (empty: the default).
     pub transform: String,
     /// The Georeference control points: whether each is used, and its column, row, x and y as typed.
-    pub georef: Vec<(bool, [String; 4])>,
+    pub georef: GeorefRows,
     /// The image point of a Georeference pick that waits for its map click: layer, column, row.
     georef_image: Option<(String, f64, f64)>,
     /// What the latest Check Fit was asked of (layer, transformation, points): its residuals show
