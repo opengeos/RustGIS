@@ -658,10 +658,16 @@ pub struct Layout {
     instance: Instance,
 }
 
-/// Identifies a live layout, whatever its name or place among the project's layouts (#2802). Not
-/// part of the layout's value: layouts that differ only by it are equal.
+/// Identifies a live layout, whatever its name or place among the project's layouts (#2802), or
+/// one of a frame's grids (#4353). Not part of the value: values that differ only by it are equal.
 #[derive(Clone, Copy, Debug)]
-struct Instance(u64);
+pub struct Instance(u64);
+
+impl Instance {
+    pub fn id(self) -> u64 {
+        self.0
+    }
+}
 
 impl Default for Instance {
     fn default() -> Self {

@@ -4460,6 +4460,17 @@ fn a_capture_keeps_the_text_being_typed() {
     assert_eq!(text, "Typed");
 }
 
+/// The draft field of a section line's name box.
+fn section_field(name: &str) -> super::format::Field {
+    super::format::Field::Section(name.into())
+}
+
+/// The draft field of the coordinate system box of the frame's grid at place `n`.
+fn grid_field(app: &RustGisApp, li: usize, frame: u32, n: usize) -> super::format::Field {
+    let kind = &app.session.project.layouts[li].element(frame).unwrap().kind;
+    super::format::Field::Grid(kind.grid_list().nth(n).unwrap().instance.id())
+}
+
 /// A map frame with a measured grid and two section lines, A and B, in a new layout.
 fn frame_with_grid_and_sections() -> (RustGisApp, usize, u32) {
     let mut app = RustGisApp::with_sample();
@@ -4492,8 +4503,8 @@ fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes(
     let (names, _) = names_and_crs(&app, li, frame);
     assert_eq!(names.len(), 2, "{names:?}");
     let (depth, accepted) = (app.session.undo_depth(), app.session.notice_mark());
-    app.layout.typing.insert((li, frame, "section A".into()), " North ".into());
-    app.layout.typing.insert((li, frame, "crs".into()), " EPSG:25832 ".into());
+    app.layout.typing.insert((li, frame, section_field("A")), " North ".into());
+    app.layout.typing.insert((li, frame, grid_field(&app, li, frame, 0)), " EPSG:25832 ".into());
     app.layout.drawn = None;
     super::save_drafts(&mut app);
     let (saved, crs) = names_and_crs(&app, li, frame);
@@ -4504,15 +4515,15 @@ fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes(
     assert!(app.session.notices_since(accepted).iter().all(|n| !n.error), "an accepted save raises no error");
 
     // Unchanged text sends nothing.
-    app.layout.typing.insert((li, frame, "section A".into()), "North".into());
-    app.layout.typing.insert((li, frame, "crs".into()), "EPSG:25832".into());
+    app.layout.typing.insert((li, frame, section_field("North")), "North".into());
+    app.layout.typing.insert((li, frame, grid_field(&app, li, frame, 0)), "EPSG:25832".into());
     super::save_drafts(&mut app);
     assert_eq!(app.session.undo_depth(), depth + 2, "unchanged");
 
     // A refused name (another section line's, in any case) leaves the name and says why.
     let mark = app.session.notice_mark();
     let other = saved[1].to_lowercase();
-    app.layout.typing.insert((li, frame, "section A".into()), other);
+    app.layout.typing.insert((li, frame, section_field("North")), other);
     super::save_drafts(&mut app);
     assert_eq!(names_and_crs(&app, li, frame).0, saved);
     assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
@@ -4520,14 +4531,14 @@ fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes(
 
     // A CRS the command refuses stays unchanged and says why, once.
     let mark = app.session.notice_mark();
-    app.layout.typing.insert((li, frame, "crs".into()), "not a coordinate system".into());
+    app.layout.typing.insert((li, frame, grid_field(&app, li, frame, 0)), "not a coordinate system".into());
     super::save_drafts(&mut app);
     assert_eq!(names_and_crs(&app, li, frame).1.as_deref(), Some("EPSG:25832"));
     assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
     assert!(app.layout.typing.is_empty());
 
     // Emptied, the CRS goes back to the default; the frame being shown keeps its box's text.
-    app.layout.typing.insert((li, frame, "crs".into()), "".into());
+    app.layout.typing.insert((li, frame, grid_field(&app, li, frame, 0)), "".into());
     app.layout.drawn = Some((li, frame));
     super::save_drafts(&mut app);
     assert_eq!(names_and_crs(&app, li, frame).1.as_deref(), Some("EPSG:25832"), "still being typed");
@@ -4542,12 +4553,13 @@ fn a_typed_section_name_or_crs_with_no_box_left_is_dropped() {
     let (mut app, li, frame) = frame_with_grid_and_sections();
     super::follow_project(&mut app);
     let (names, _) = names_and_crs(&app, li, frame);
+    let gone = grid_field(&app, li, frame, 0);
     app.session.run("layout.update", &json!({"layout": li, "element": frame, "section": {"name": names[1], "remove": true}})).unwrap();
     app.session.run("layout.update", &json!({"layout": li, "element": frame, "grid": false})).unwrap();
     let before = (names_and_crs(&app, li, frame), app.session.undo_depth());
-    app.layout.typing.insert((li, frame, "section B".into()), "Gone".into());
-    app.layout.typing.insert((li, frame, "section Z".into()), "Nowhere".into());
-    app.layout.typing.insert((li, frame, "crs".into()), "EPSG:25832".into());
+    app.layout.typing.insert((li, frame, section_field("B")), "Gone".into());
+    app.layout.typing.insert((li, frame, section_field("Z")), "Nowhere".into());
+    app.layout.typing.insert((li, frame, gone), "EPSG:25832".into());
     app.layout.drawn = None;
     super::save_drafts(&mut app);
     assert_eq!((names_and_crs(&app, li, frame), app.session.undo_depth()), before);
@@ -6038,4 +6050,125 @@ fn removing_a_grid_keeps_what_is_typed_for_another() {
     let grids: Vec<_> =
         h.state().session.project.layouts[li].element(frame).unwrap().kind.grid_list().map(|g| (g.step, g.crs.clone())).collect();
     assert_eq!(grids, [(500.0, Some("EPSG:25832".to_string()))]);
+}
+
+/// The frame of [`frame_with_grid_and_sections`] with three grids alike and a third section line.
+fn frame_with_three_grids_and_sections() -> (RustGisApp, usize, u32) {
+    let (mut app, li, frame) = frame_with_grid_and_sections();
+    for n in 1..3 {
+        app.run("layout.update", json!({"layout": li, "element": frame, "grid": {"index": n, "type": "measured"}})).unwrap();
+    }
+    app.run("layout.addElement", json!({"layout": li, "kind": "section", "frame": frame})).unwrap();
+    super::follow_project(&mut app);
+    (app, li, frame)
+}
+
+fn grid_crs(app: &RustGisApp, li: usize, frame: u32) -> Vec<Option<String>> {
+    app.session.project.layouts[li].element(frame).unwrap().kind.grid_list().map(|g| g.crs.clone()).collect()
+}
+
+/// A grid removed from outside the pane: what was typed for another grid never lands on the one
+/// that took its place (#4353).
+#[test]
+fn a_typed_crs_does_not_move_to_another_grid() {
+    // Typed for the grid removed, then for the one after it.
+    for typed in [0, 1] {
+        let (mut app, li, frame) = frame_with_three_grids_and_sections();
+        app.layout.typing.insert((li, frame, grid_field(&app, li, frame, typed)), "EPSG:25832".into());
+        app.run("layout.addElement", json!({"layout": li, "kind": "grid", "frame": frame, "index": 0, "off": true})).unwrap();
+        app.layout.drawn = None;
+        super::save_drafts(&mut app);
+        let crs = grid_crs(&app, li, frame);
+        // The last grid was never typed into; the first's text went with it.
+        let untouched = if typed == 0 { &crs[..] } else { &crs[1..] };
+        assert!(untouched.iter().all(Option::is_none), "typed in grid {typed}: {crs:?}");
+        // The second grid's text followed it.
+        assert_eq!(crs[0].as_deref(), (typed == 1).then_some("EPSG:25832"), "typed in grid {typed}: {crs:?}");
+    }
+}
+
+/// An undo that puts a removed grid back: the text stays off the restored grid (#4353).
+#[test]
+fn a_typed_crs_does_not_move_to_a_grid_an_undo_restores() {
+    let (mut app, li, frame) = frame_with_three_grids_and_sections();
+    app.run("layout.addElement", json!({"layout": li, "kind": "grid", "frame": frame, "index": 0, "off": true})).unwrap();
+    super::follow_project(&mut app);
+    app.layout.typing.insert((li, frame, grid_field(&app, li, frame, 0)), "EPSG:25832".into());
+    app.run("edit.undo", json!({})).unwrap();
+    app.layout.drawn = None;
+    super::save_drafts(&mut app);
+    assert_eq!(grid_crs(&app, li, frame).first(), Some(&None));
+}
+
+/// A section line removed from outside the pane: the name typed for it renames no other (#4353).
+#[test]
+fn a_typed_section_name_does_not_rename_another_line() {
+    let (mut app, li, frame) = frame_with_three_grids_and_sections();
+    let (names, _) = names_and_crs(&app, li, frame);
+    app.layout.typing.insert((li, frame, section_field("A")), "North".into());
+    app.run("layout.update", json!({"layout": li, "element": frame, "section": {"name": names[0], "remove": true}})).unwrap();
+    app.layout.drawn = None;
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).0, names[1..]);
+}
+
+/// In the Format pane itself: the keys stay in the grid's or the line's box when an earlier one is
+/// removed from outside, and what is typed is saved to it (#4353).
+#[test]
+fn the_box_being_typed_in_follows_its_grid_or_section_line() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    for section in [false, true] {
+        let (mut app, li, frame) = frame_with_three_grids_and_sections();
+        app.run("ui.pane.format", json!({})).unwrap();
+        app.layout.selected = Some(frame);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 6000.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                with_format(app, ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        // The second grid's box, or line B's name.
+        if section {
+            h.query_all_by_role(Role::TextInput).find(|n| n.value().as_deref() == Some("B")).unwrap().focus();
+        } else {
+            h.query_all_by_role_and_label(Role::TextInput, "Coordinate system").nth(1).unwrap().focus();
+        }
+        h.run_steps(2);
+        let focused = |h: &egui_kittest::Harness<'_, RustGisApp>, text: &str| {
+            h.query_all_by_role(Role::TextInput).find(|n| n.is_focused()).unwrap().type_text(text)
+        };
+        focused(&h, if section { "1" } else { "EPSG:" });
+        h.run_steps(2);
+        let off = if section {
+            json!({"layout": li, "element": frame, "section": {"name": "A", "remove": true}})
+        } else {
+            json!({"layout": li, "element": frame, "grid": false})
+        };
+        if section {
+            h.state_mut().run("layout.update", off).unwrap();
+        } else {
+            h.state_mut().run("layout.addElement", json!({"layout": li, "kind": "grid", "frame": frame, "index": 0, "off": true})).unwrap();
+        }
+        h.run_steps(3);
+        if !section {
+            focused(&h, "2056");
+            h.run_steps(2);
+        }
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        if section {
+            let names = names_and_crs(h.state(), li, frame).0;
+            assert!(names[0].contains('1') && names[1] == "C", "{names:?}");
+        } else {
+            assert_eq!(grid_crs(h.state(), li, frame), [Some("EPSG:2056".to_string()), None]);
+        }
+    }
 }

@@ -69,6 +69,9 @@ pub struct Grid {
     /// border, unless set, and left out then, so layouts saved before keep their bytes.
     #[serde(default = "grid_halo", deserialize_with = "de_grid_halo", skip_serializing_if = "is_grid_halo")]
     pub halo: TextHalo,
+    /// Tells it from the frame's other grids while they change places (#4353).
+    #[serde(skip)]
+    pub instance: Instance,
 }
 
 /// A grid's halo unless set: on, as its labels have always been drawn.
@@ -219,6 +222,7 @@ impl Default for Grid {
             mgrs: false,
             label_size: GRID_LABEL_PT,
             halo: GRID_HALO,
+            instance: Instance::default(),
         }
     }
 }
