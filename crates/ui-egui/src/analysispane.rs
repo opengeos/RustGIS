@@ -51,6 +51,10 @@ pub struct Workflow {
     /// The Line Of Sight section's latest run: only its answer may be shown there.
     #[cfg(not(target_arch = "wasm32"))]
     sight_request: u64,
+    /// The Georeference section's latest attempt (Check Fit, Compare All or Apply, a refused one too):
+    /// only its answer may be shown there.
+    #[cfg(not(target_arch = "wasm32"))]
+    georef_request: u64,
     pub script: String,
     /// Focus the editor when the Script pane next draws, after Command Search closes.
     pub(crate) script_focus_requested: bool,
@@ -550,13 +554,13 @@ fn model_ran(app: &mut RustGisApp, landed: crate::Landed) {
 }
 
 /// Check Fit and Compare All: the fit grows with the points, so on the desktop it is made on a thread of
-/// its own, with Cancel, and shown as it lands ([`georeference_ran`]); the browser makes it here.
+/// its own, with Cancel, and shown as it lands ([`georef_ran`]); the browser makes it here.
 fn fit_points(app: &mut RustGisApp, p: Value) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         (app.workflow.result, app.workflow.error) = (None, None);
         // A request refused before it starts never lands: its error is shown here.
-        if let Err(e) = crate::readjob::run_then(app, "raster.gcpFit", p, Some(georeference_ran)) {
+        if let Err(e) = crate::readjob::run_workflow_georef(app, "raster.gcpFit", p, app.workflow.georef_request) {
             app.workflow.error = Some(e);
         }
     }
@@ -564,11 +568,15 @@ fn fit_points(app: &mut RustGisApp, p: Value) {
     run(app, "raster.gcpFit", p);
 }
 
-/// A warp from the Georeference pane landed, or never ran ([`readjob::run_then`]): shown in its
-/// section while that is open.
+/// A fit or a warp from the Georeference pane numbered `request` landed, or never ran: shown in its
+/// section while that is open, unless the pane has had a newer attempt since (a refused one too).
 #[cfg(not(target_arch = "wasm32"))]
-fn georeference_ran(app: &mut RustGisApp, landed: crate::Landed) {
-    landed_in(app, "georeference", landed);
+pub(crate) fn georef_ran(app: &mut RustGisApp, request: u64, landed: crate::Landed) {
+    if app.workflow.georef_request == request {
+        landed_in(app, "georeference", landed);
+    } else {
+        app.map.invalidate();
+    }
 }
 
 /// Shows how the Line Of Sight run numbered `request` went as its read lands, unless the section
@@ -1539,6 +1547,11 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if !(applies || check || compare) {
                     return;
                 }
+                // Every attempt is numbered, a refused one too: an older fit still being made doesn't land over it.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    app.workflow.georef_request = app.workflow.georef_request.wrapping_add(1);
+                }
                 match georef_points(&app.workflow.georef) {
                     Err((point, field)) => {
                         let field = [tl!("Column"), tl!("Row"), tl!("Lon"), tl!("Lat")][field].to_string();
@@ -1562,12 +1575,14 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             let name = format!("{} georeferenced", app.workflow.layer);
                             let p = json!({"layer": app.workflow.layer, "points": pts, "transform": t, "name": name});
                             // The warp is the work that grows with the raster: on a thread of its own, with
-                            // Cancel, as it lands the result is shown ([`georeference_ran`]).
+                            // Cancel, as it lands the result is shown ([`georef_ran`]).
                             #[cfg(not(target_arch = "wasm32"))]
                             {
                                 (app.workflow.result, app.workflow.error) = (None, None);
                                 // A request refused before it starts never lands: its error is shown here.
-                                if let Err(e) = crate::readjob::run_then(app, "raster.georeference", p, Some(georeference_ran)) {
+                                if let Err(e) =
+                                    crate::readjob::run_workflow_georef(app, "raster.georeference", p, app.workflow.georef_request)
+                                {
                                     app.workflow.error = Some(e);
                                 }
                             }
@@ -3393,6 +3408,24 @@ mod tests {
         assert_eq!(georef_points(&[row(true, ["nan", "2", "3", "4"])]), Err((1, 0)));
         assert_eq!(georef_points(&[row(true, ["1", "inf", "3", "4"])]), Err((1, 1)));
         assert_eq!(georef_points(&[]), Ok(Vec::new()));
+    }
+
+    /// #4714: a fit or a warp that lands after the pane has had a newer attempt (a refused one, which starts
+    /// nothing, too) leaves that attempt's error and result as they are; the latest attempt's answer is shown.
+    #[test]
+    fn an_older_georeference_answer_does_not_replace_a_newer_attempts_error() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.section = "georeference";
+        // Attempt 1 is still being made when attempt 2 is refused for a cell that isn't a number.
+        app.workflow.georef_request = 2;
+        app.workflow.error = Some("Point 1: Lon isn't a number".into());
+        georef_ran(&mut app, 1, crate::Landed::Ran(Ok(json!({"transform": "affine"}))));
+        assert_eq!(app.workflow.error.as_deref(), Some("Point 1: Lon isn't a number"), "the newer error stays");
+        assert!(app.workflow.result.is_none(), "the older answer isn't shown");
+        // The latest attempt's answer is shown as before.
+        georef_ran(&mut app, 2, crate::Landed::Ran(Ok(json!({"transform": "affine"}))));
+        assert!(app.workflow.error.is_none());
+        assert_eq!(app.workflow.result.as_ref().unwrap()["transform"], "affine");
     }
 
     /// A run asked now in project `opened`, running `script`.
