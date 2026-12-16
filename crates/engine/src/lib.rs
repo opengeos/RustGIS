@@ -4454,11 +4454,7 @@ impl Session {
 
     /// Says a notice of what a read changed, as a loss when it has a code.
     pub(crate) fn say_read(&mut self, notice: project::ReadNotice) {
-        match notice.loss {
-            Some(code) => self.notify_loss(code, notice.text),
-            None if notice.warning => self.publish_text(notice.text, rustgis_data::diagnostics::Severity::Warning, None),
-            None => self.notify_text(notice.text, false),
-        }
+        self.publish_text(notice.text, notice.severity, notice.loss);
     }
 
     /// Redacts deferred translations as well as the English notice before retaining them.

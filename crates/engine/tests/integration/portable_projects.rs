@@ -231,7 +231,9 @@ fn project_open_reports_missing_or_unreadable_layer_files() {
     let mut imported = session();
     imported.run("map.import", &json!({"path": project})).unwrap();
     let notices = imported.notices_since(0);
-    assert_eq!(notices.iter().filter(|n| n.text.starts_with("2 raster layers could not be read")).count(), 1, "{notices:?}");
+    for prefix in ["1 linked layer could not be read", "2 raster layers could not be read", "1 tile layer's file could not be opened"] {
+        assert_eq!(notices.iter().filter(|n| n.text.starts_with(prefix)).count(), 1, "{prefix}: {notices:?}");
+    }
 }
 
 #[test]

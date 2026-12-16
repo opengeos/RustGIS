@@ -2098,7 +2098,7 @@ impl Project {
                 if let Some(p) = &unresolved {
                     let error = rustgis_map::paths::unknown_folder(p);
                     if let Some(rl) = &mut l.raster {
-                        if !rl.reads_in_place() && rl.error.as_ref() != Some(&error) {
+                        if !rl.reads_off_window() && rl.error.as_ref() != Some(&error) {
                             unread_rasters.add(1, &l.name);
                         }
                         rl.error = Some(error.clone());
@@ -2123,9 +2123,9 @@ impl Project {
                     let previous_error = rl.error.clone();
                     if let Err(e) = rl.reload() {
                         log::warn!("{}: {e}", l.name);
-                        // Imports repair the same raster again when installing its map. Reads
-                        // in place have their own once-per-failure notice when they land.
-                        if !rl.reads_in_place() && previous_error.as_deref() != Some(e.as_str()) {
+                        // Imports repair the same raster again when installing its map.
+                        // Off-window reads have their own notice when they land.
+                        if !rl.reads_off_window() && previous_error.as_deref() != Some(e.as_str()) {
                             unread_rasters.add(1, &l.name);
                         }
                     }
@@ -2167,19 +2167,13 @@ impl Project {
             }
             read_in_place(m);
         }
-        for (unread, one, many) in [
-            (&unread_rasters, "1 raster layer could not be read: {layers}", "{n} raster layers could not be read: {layers}"),
-            (&unread_vectors, "1 vector layer could not be read: {layers}", "{n} vector layers could not be read: {layers}"),
-            (&unread_tiles, "1 tile layer's file could not be opened: {layers}", "{n} tile layers' files could not be opened: {layers}"),
-        ] {
-            if unread.count > 0 {
-                let text = NoticeText::format(
-                    if unread.count == 1 { one } else { many },
-                    [("n", unread.count.to_string().into()), ("layers", unread.places())],
-                );
-                notices.push((ReadPart::Maps, ReadNotice::warning(text)));
-            }
-        }
+        let failed_reads = [
+            unread_rasters.raster_read_warning(),
+            unread_vectors.read_warning("1 vector layer could not be read: {layers}", "{n} vector layers could not be read: {layers}"),
+            unread_tiles
+                .read_warning("1 tile layer's file could not be opened: {layers}", "{n} tile layers' files could not be opened: {layers}"),
+        ];
+        notices.extend(failed_reads.into_iter().flatten().map(|notice| (ReadPart::Maps, notice)));
         // One notice, however many layers gained fields: the first few of them by name.
         if !added_fields.is_empty() {
             let more = added_fields.len().saturating_sub(5);
@@ -3063,16 +3057,16 @@ impl UnknownKeys {
 pub(crate) struct ReadNotice {
     pub(crate) text: NoticeText,
     pub(crate) loss: Option<LossCode>,
-    pub(crate) warning: bool,
+    pub(crate) severity: rustgis_data::diagnostics::Severity,
 }
 
 impl ReadNotice {
     pub(crate) fn loss(code: LossCode, text: NoticeText) -> Self {
-        ReadNotice { text, loss: Some(code), warning: true }
+        ReadNotice { text, loss: Some(code), severity: rustgis_data::diagnostics::Severity::Warning }
     }
 
     fn warning(text: NoticeText) -> Self {
-        ReadNotice { text, loss: None, warning: true }
+        ReadNotice { text, loss: None, severity: rustgis_data::diagnostics::Severity::Warning }
     }
 
     pub(crate) fn english(&self) -> String {
@@ -3082,7 +3076,7 @@ impl ReadNotice {
 
 impl From<NoticeText> for ReadNotice {
     fn from(text: NoticeText) -> Self {
-        ReadNotice { text, loss: None, warning: false }
+        ReadNotice { text, loss: None, severity: rustgis_data::diagnostics::Severity::Info }
     }
 }
 
@@ -3132,7 +3126,7 @@ fn layout_names(
 /// A count of one kind of repair and where it was made: the first few names (of maps, layers or
 /// items) and how many there were in all.
 #[derive(Default)]
-struct Tally {
+pub(crate) struct Tally {
     count: usize,
     names: Vec<String>,
     places: usize,
@@ -3141,7 +3135,7 @@ struct Tally {
 
 impl Tally {
     /// Adds `n` repairs made in `place`; nothing when `n` is 0.
-    fn add(&mut self, n: usize, place: &str) {
+    pub(crate) fn add(&mut self, n: usize, place: &str) {
         if n == 0 {
             return;
         }
@@ -3150,6 +3144,20 @@ impl Tally {
         if self.names.len() < 3 {
             self.names.push(place.to_string());
         }
+    }
+
+    /// Reports synchronous raster failures that have no background read to announce them.
+    pub(crate) fn raster_read_warning(&self) -> Option<ReadNotice> {
+        self.read_warning("1 raster layer could not be read: {layers}", "{n} raster layers could not be read: {layers}")
+    }
+
+    fn read_warning(&self, one: &'static str, many: &'static str) -> Option<ReadNotice> {
+        (self.count > 0).then(|| {
+            ReadNotice::warning(NoticeText::format(
+                if self.count == 1 { one } else { many },
+                [("n", self.count.to_string().into()), ("layers", self.places())],
+            ))
+        })
     }
 
     /// Adds `n` repairs of the kind of item `what` (as "notebook(s)"); nothing when `n` is 0.
