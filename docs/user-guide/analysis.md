@@ -2484,7 +2484,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   than EPSG:4326 is refused.
 - **Georeference** places a raster from control points (column, row, longitude, latitude) or
   stretches it over the map view (**Fit To Map View**, `"extent": "view"`). Those only shift and
-  scale a north-up grid, as RustGIS's geotransform has no rotation. **Pick Point** adds a
+  scale a north-up grid, as RustGIS's geotransform has no rotation. **Pick on Map** adds a
   control point from two clicks, on the image and then where it belongs on the map, and stays on
   for the next one; hide or fade the image if it covers the place. After **Check Fit** the table
   shows each point's residual in pixels. Fitted to the view, the raster
@@ -2519,7 +2519,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   file. A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
-  In the pane the control points are a table: **Add Point** adds a row (its box switches the point
+  In the pane the control points are a table: **Add Row** adds a row (its box switches the point
   in use or out, a point out is left out of every fit), and each row is the column and row in the
   raster and the longitude and latitude, in WGS 84 whatever the map uses, where it belongs. A point
   is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`

@@ -1145,7 +1145,7 @@ fn georeference_points_are_typed_in_a_table() {
     assert!(h.state().workflow.georef.is_empty());
     assert!(h.query_by_label("No control points yet.").is_some());
     for _ in 0..2 {
-        h.get_by_label("Add Point").click();
+        h.get_by_label("Add Row").click();
         h.step();
         h.step();
     }
@@ -1166,15 +1166,15 @@ fn georeference_points_are_typed_in_a_table() {
     // None of the table's text boxes lacks a name.
     let unnamed = h.unnamed_widgets();
     assert!(unnamed.is_empty(), "each coordinate cell is named for a screen reader: {unnamed:?}");
-    // The table's cells are the text boxes between its "Column" heading and "Add Point": wherever the other
+    // The table's cells are the text boxes between its "Column" heading and "Add Row": wherever the other
     // boxes (search, filters) are, and however many rows there are.
     let cells = |h: &egui_kittest::Harness<'_, RustGisApp>| {
-        let (top, bottom) = (h.get_by_role_and_label(Role::Label, "Column").rect().bottom(), h.get_by_label("Add Point").rect().top());
+        let (top, bottom) = (h.get_by_role_and_label(Role::Label, "Column").rect().bottom(), h.get_by_label("Add Row").rect().top());
         h.query_all_by_role(Role::TextInput).filter(|n| n.rect().top() > top && n.rect().bottom() < bottom).count()
     };
     assert_eq!(cells(&h), 8, "two rows of four");
     for (i, text) in ["0", "0", "10", "50", "2", "2", "10.02", "49.98"].into_iter().enumerate() {
-        let (top, bottom) = (h.get_by_role_and_label(Role::Label, "Column").rect().bottom(), h.get_by_label("Add Point").rect().top());
+        let (top, bottom) = (h.get_by_role_and_label(Role::Label, "Column").rect().bottom(), h.get_by_label("Add Row").rect().top());
         let cell = h.query_all_by_role(Role::TextInput).filter(|n| n.rect().top() > top && n.rect().bottom() < bottom).nth(i).unwrap();
         cell.click();
         cell.type_text(text);
@@ -1211,7 +1211,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
         h.step();
     };
     let pending = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().workflow.pick.as_ref().unwrap().points.len();
-    h.get_by_label("Pick Point").click();
+    h.get_by_label("Pick on Map").click();
     h.step();
     h.step();
     // Off the image, the first click is refused and the pick waits for another.
@@ -1234,7 +1234,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     assert_eq!(pending(&h), 0);
     // Turned off, nothing is left waiting.
     click(&mut h, 0.5, 1.75);
-    h.get_by_label("Pick Point").click();
+    h.get_by_label("Pick on Map").click();
     h.step();
     h.step();
     assert!(h.state().workflow.pick.is_none());
@@ -1265,7 +1265,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.step();
     assert_eq!(h.query_all_by_label("Error").count(), 0);
     // Another pane in view ends the pick, so map clicks are the map's again.
-    h.get_by_label("Pick Point").click();
+    h.get_by_label("Pick on Map").click();
     h.step();
     h.state_mut().run("ui.pane.symbology", json!({})).unwrap();
     h.step();

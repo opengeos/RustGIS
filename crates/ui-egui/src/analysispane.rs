@@ -523,9 +523,6 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
     if let Some(i) = remove {
         rows.remove(i);
     }
-    if ui.button(tl!("Add Point")).clicked() {
-        rows.push((true, Default::default()));
-    }
 }
 
 /// The `transform` a choice sends for `points` control points: none for shift and scale, and for
@@ -1766,21 +1763,26 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             if ui.button(tl!("Fit To Map View")).clicked() {
                 run(app, "raster.georeference", json!({"layer": app.workflow.layer, "extent": "view"}));
             }
-            pick_button(app, ui, "gcp", 2, "Pick Point");
-            georef_pick(app);
-            if app.workflow.pick.as_ref().is_some_and(|p| p.purpose == "gcp") {
-                let next = if app.workflow.georef_image.is_none() {
-                    tl!("Click the point on the image")
-                } else {
-                    tl!("Click where it belongs on the map")
-                };
-                ui.label(egui::RichText::new(next).small().weak());
-            }
             let fitted = app.workflow.georef_fit.as_ref().is_some_and(|(layer, transform, rows)| {
                 *layer == app.workflow.layer && *transform == app.workflow.transform && *rows == app.workflow.georef
             });
             let residuals = app.workflow.result.as_ref().filter(|_| fitted).and_then(|r| r["residuals"].as_array());
             georef_table(ui, &mut app.workflow.georef, residuals.map(Vec::as_slice));
+            ui.horizontal_wrapped(|ui| {
+                pick_button(app, ui, "gcp", 2, "Pick on Map");
+                if ui.button(tl!("Add Row")).on_hover_text(tl!("Type the point's numbers yourself")).clicked() {
+                    app.workflow.georef.push((true, Default::default()));
+                }
+            });
+            georef_pick(app);
+            if app.workflow.pick.as_ref().is_some_and(|p| p.purpose == "gcp") {
+                let next = if app.workflow.georef_image.is_none() {
+                    tl!("1. Click the point on the image")
+                } else {
+                    tl!("2. Click where it belongs on the map")
+                };
+                ui.label(egui::RichText::new(next).small().weak());
+            }
             let choices: Vec<String> = GEOREF_CHOICES.iter().map(|(label, _)| label.to_string()).collect();
             if !choices.contains(&app.workflow.transform) {
                 // Today's behaviour until another is chosen: Apply keeps the pixels and only places the raster.
