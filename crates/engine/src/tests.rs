@@ -2483,7 +2483,11 @@ fn expression_syntax_codes_reach_command_results() {
     for command in ["select.byAttributes", "layer.definitionQuery", "edit.calculateField"] {
         let params = json!({"layer": "Cities", "field": "name", "where": "'unfinished", "expression": "'unfinished"});
         let error = s.run(command, &params).unwrap_err();
-        assert_eq!(error, ErrorCode::InvalidExpression.message("unterminated quote"), "{command}");
+        assert_eq!(
+            error,
+            ErrorCode::InvalidExpression.message("The expression is missing a closing quote.\n\nunterminated quote"),
+            "{command}"
+        );
         // Target resolution precedes expression parsing.
         let mut missing = params.clone();
         missing["layer"] = json!("absent expression target");
