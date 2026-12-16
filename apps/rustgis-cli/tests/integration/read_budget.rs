@@ -88,9 +88,9 @@ fn a_refused_clip_says_what_would_let_it_read_only_the_area() {
     let err = clip("fgb");
     assert!(err.contains("whole-read budget is 1 MiB") && err.contains("save the layer as GeoParquet"), "{err}");
     assert!(!err.contains("Clip or filter it first"), "{err}");
-    // GeoParquet: the area read's own refusal (here its row group's), not the whole read's.
+    // GeoParquet: the area read's own refusal, not the whole read's. The read budget limits what
+    // its row group may decode, so the refusal names where the budget is changed.
     let err = clip("parquet");
-    assert!(err.contains("Parquet: row group 0 exceeds"), "{err}");
-    // The row group's limit isn't the read budget: no setting is named for it.
-    assert!(!err.contains("whole-read budget") && !err.contains("change the read budget"), "{err}");
+    assert!(err.contains("the requested area exceeds the read budget; use a smaller clip area"), "{err}");
+    assert!(err.contains("change the read budget in") && !err.contains("whole-read budget"), "{err}");
 }
