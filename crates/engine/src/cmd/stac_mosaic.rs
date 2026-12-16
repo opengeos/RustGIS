@@ -30,6 +30,9 @@ fn add_mosaic(s: &mut Session, p: &Value) -> CmdResult {
 /// What `stac.addMosaic` reads of the session (nothing), and the work that reads the list and its
 /// tiles and makes the layer.
 pub(crate) fn mosaic_work(_: &Session, p: &Value) -> Result<Work, String> {
+    if let Some(key) = ["asset", "name"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null() && !v.is_string())) {
+        return Err(format!("{key} is text"));
+    }
     let given = |key: &str| ps(p, key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     let path = given("path").ok_or("path is a STAC ItemCollection: a .json file listing GeoTIFF tiles on this computer")?;
     let asset = given("asset");
@@ -42,6 +45,8 @@ pub(crate) fn mosaic_work(_: &Session, p: &Value) -> Result<Work, String> {
     #[cfg(not(target_arch = "wasm32"))]
     Ok(Box::new(move || {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        // Absolute, as a raster file's path is kept, so a project saved elsewhere finds the list.
+        let path = std::path::absolute(&path).map(|p| p.display().to_string()).unwrap_or(path);
         let mut raster = rustgis_data::raster::read_path_with(std::path::Path::new(&path), asset.as_deref(), None)
             .map_err(|e| format!("{path}: {e}"))?;
         if let Some(name) = name {

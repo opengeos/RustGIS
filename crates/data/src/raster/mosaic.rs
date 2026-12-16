@@ -138,6 +138,9 @@ struct TileRead {
 /// item (else its first GeoTIFF). A tile that can't be read is said and left out; tiles in
 /// different coordinate systems, or whose bands, colours, no-data values or cell types differ, are
 /// refused: the whole has one of each.
+///
+/// Cancel is looked at between tiles. The list's parse (up to `MAX_LIST_BYTES`) and one tile's read
+/// are each a single step that isn't stopped part way.
 pub(crate) fn read(path: &Path, asset: Option<&str>) -> Result<Raster> {
     read_within(path, asset, TARGET_SAMPLES.min(super::max_samples()))
 }
@@ -206,6 +209,9 @@ pub(crate) fn read_within(path: &Path, asset: Option<&str>, budget: usize) -> Re
         if r.raster.color != first.raster.color {
             return Err(differs("band colours (transparency or a colour table)"));
         }
+        if r.raster.white_is_zero != first.raster.white_is_zero {
+            return Err(differs("grey directions (0 is white in one and black in the other)"));
+        }
         // Gaps are found by the first tile's no-data value: under another's, its values would read as gaps.
         let same = match (r.raster.nodata, first.raster.nodata) {
             (Some(a), Some(b)) => a == b || (a.is_nan() && b.is_nan()),
@@ -239,10 +245,20 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
         return Err(bad(name, "a tile isn't a north-up grid, which isn't read yet"));
     }
     let (cw, ch) = grids.iter().fold((0.0f64, 0.0f64), |(w, h), g| (w.max(g.pixel_width), h.max(-g.pixel_height)));
+    // Each tile's own left, right, top and bottom: cells read every k-th pixel can reach past them.
+    let bounds: Vec<(f64, f64, f64, f64)> = reads
+        .iter()
+        .zip(&grids)
+        .map(|(r, g)| {
+            let ((sx, sy), (ox, oy)) = (r.raster.file_pixels(), r.raster.file_origin());
+            let (pw, ph) = (g.pixel_width / sx, g.pixel_height / sy);
+            let (left, top) = (g.origin_x - ox * pw, g.origin_y - oy * ph);
+            (left, left + f64::from(r.full.0) * pw, top, top + f64::from(r.full.1) * ph)
+        })
+        .collect();
     let mut edges = (f64::MAX, f64::MIN, f64::MIN, f64::MAX);
-    for (r, g) in reads.iter().zip(&grids) {
-        let (x1, y1) = (g.origin_x + f64::from(r.raster.width) * g.pixel_width, g.origin_y + f64::from(r.raster.height) * g.pixel_height);
-        edges = (edges.0.min(g.origin_x), edges.1.max(x1), edges.2.max(g.origin_y), edges.3.min(y1));
+    for b in &bounds {
+        edges = (edges.0.min(b.0), edges.1.max(b.1), edges.2.max(b.2), edges.3.min(b.3));
     }
     let (x0, x1, y0, y1) = edges;
     let (w, h) = (cells(x1 - x0, cw), cells(y0 - y1, ch));
@@ -258,7 +274,7 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
     // Values of later tiles that differ from the one already in their cell, and so aren't shown.
     let mut covered = 0u64;
     crate::progress::begin(reads.len().saturating_mul(h as usize));
-    for (r, g) in reads.iter().zip(&grids) {
+    for ((r, g), b) in reads.iter().zip(&grids).zip(&bounds) {
         // The rows and columns of the whole this tile covers.
         let c_from = (((g.origin_x - x0) / cw).floor().max(0.0) as usize).min(w as usize);
         let c_to = (((g.origin_x + f64::from(r.raster.width) * g.pixel_width - x0) / cw).ceil().max(0.0) as usize).min(w as usize);
@@ -269,14 +285,14 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
             for row in start.max(r_from)..end.min(r_to) {
                 let y = y0 - (row as f64 + 0.5) * ch;
                 let src_row = ((y - g.origin_y) / g.pixel_height).floor();
-                if src_row < 0.0 || src_row >= f64::from(r.raster.height) {
+                if src_row < 0.0 || src_row >= f64::from(r.raster.height) || y > b.2 || y <= b.3 {
                     continue;
                 }
                 let src_row = src_row as usize;
                 for col in c_from..c_to {
                     let x = x0 + (col as f64 + 0.5) * cw;
                     let src_col = ((x - g.origin_x) / g.pixel_width).floor();
-                    if src_col < 0.0 || src_col >= f64::from(r.raster.width) {
+                    if src_col < 0.0 || src_col >= f64::from(r.raster.width) || x < b.0 || x >= b.1 {
                         continue;
                     }
                     let (at, from) = (row * w as usize + col, src_row * r.raster.width as usize + src_col as usize);
@@ -339,10 +355,8 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
     // Coarser than the tiles' own cells: an overview of the whole at their detail, which the notice
     // an added layer gets says.
     let native = |r: &TileRead, g: &GeoTransform| {
-        (
-            g.pixel_width * f64::from(r.raster.width) / f64::from(r.full.0.max(1)),
-            -g.pixel_height * f64::from(r.raster.height) / f64::from(r.full.1.max(1)),
-        )
+        let (sx, sy) = r.raster.file_pixels();
+        (g.pixel_width / sx, -g.pixel_height / sy)
     };
     let (nw, nh) = reads.iter().zip(&grids).map(|(r, g)| native(r, g)).fold((f64::MAX, f64::MAX), |(w, h), (a, b)| (w.min(a), h.min(b)));
     if cw > nw * 1.0001 || ch > nh * 1.0001 {
@@ -573,6 +587,44 @@ mod tests {
         let why = read(&list, None).unwrap_err().to_string();
         assert!(why.contains("its data asset is not a GeoTIFF"), "{why}");
         assert!(read(&list, Some("visual")).is_ok(), "named, it is read");
+    }
+
+    #[test]
+    fn a_coarse_read_past_a_tiles_edge_leaves_the_next_tile_its_cells() {
+        // 130 cells read every fourth is 33 cells, the last reaching 2 cells past the tile.
+        let dir = Dir::new("seam");
+        dir.tile("a.tif", (-130.0, 80.0), 130, 1.0, Crs::LonLat);
+        dir.tile("b.tif", (0.0, 80.0), 130, 2.0, Crs::LonLat);
+        let r = read_within(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None, TILE_FLOOR).unwrap();
+        assert_eq!((r.width, r.transform.pixel_width), (65, 4.0));
+        assert_eq!((r.value(0, 31, 5), r.value(0, 32, 5)), (Some(1.0), Some(2.0)), "the cell centred at 0 is b's");
+        assert!(!r.lost.iter().any(|n| n.loss == Some(LossCode::DroppedOverlap)), "the tiles don't overlap: {:?}", r.lost);
+    }
+
+    #[test]
+    fn tiles_that_count_grey_in_opposite_directions_are_refused() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+        let dir = Dir::new("white-is-zero");
+        for (name, white) in [("a.tif", false), ("b.tif", true)] {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            if white {
+                let mut img = enc.new_image::<colortype::Gray8>(4, 4).unwrap();
+                img.encoder().write_tag(Tag::PhotometricInterpretation, 0u16).unwrap();
+                img.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0, 1.0, 0.0][..]).unwrap();
+                img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 0.0, 4.0, 0.0][..]).unwrap();
+                img.write_data(&[1u8; 16]).unwrap();
+            } else {
+                let mut img = enc.new_image::<colortype::Gray8>(4, 4).unwrap();
+                img.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0, 1.0, 0.0][..]).unwrap();
+                img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 0.0, 4.0, 0.0][..]).unwrap();
+                img.write_data(&[1u8; 16]).unwrap();
+            }
+            std::fs::write(dir.0.join("tiles").join(name), out.into_inner()).unwrap();
+        }
+        let why = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap_err().to_string();
+        assert!(why.contains("grey"), "{why}");
     }
 
     #[test]

@@ -65,7 +65,14 @@ mod desktop {
         let folder = ps(p, "folder").map(str::trim).filter(|f| !f.is_empty()).ok_or("give folder (where the files are saved)")?;
         let folder = PathBuf::from(folder);
         let asset = ps(p, "asset").map(str::to_string);
-        let list = ps(p, "list").map(str::trim).filter(|l| !l.is_empty()).map(list_name).transpose()?;
+        // Not text is refused, rather than read as no list asked for.
+        let list = match p.get("list").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => match v.as_str().map(str::trim) {
+                Some("") => None,
+                name => Some(list_name(name.unwrap_or_default())?),
+            },
+        };
         let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         let items = items.clone();
         Ok(Box::new(move || download(&items, asset.as_deref(), &folder, anonymous, list.as_deref())))
@@ -261,7 +268,9 @@ mod desktop {
     /// entry written here does. A user's own vector file of that name has features without them.
     fn is_a_list(v: &Value) -> bool {
         v.get("type").and_then(Value::as_str) == Some("FeatureCollection")
-            && v.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().all(|i| i.get("assets").is_some_and(Value::is_object)))
+            && v.get("features")
+                .and_then(Value::as_array)
+                .is_some_and(|f| !f.is_empty() && f.iter().all(|i| i.get("assets").is_some_and(Value::is_object)))
     }
 
     /// Whether a list saved at `path` replaces an earlier one, refusing anything else already there.
