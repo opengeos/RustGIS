@@ -12085,7 +12085,7 @@ fn the_graticule_takes_a_type_and_a_measured_grids_system() {
         (json!({"crs": "EPSG:4326"}), "crs: EPSG:4326 is geographic"),
         (json!({"crs": "EPSG:4978"}), "crs: EPSG:4978 is geocentric"),
         (json!({"type": "utm", "crs": "EPSG:2056"}), "crs is the measured grid's; the graticule is \"utm\""),
-        (json!({"crs": 2056}), "crs must be a coordinate system"),
+        (json!({"crs": 2056}), "[error.invalid-parameter] crs must be a coordinate system"),
     ] {
         let got = s.run("map.graticule", &p).unwrap_err();
         assert!(got.starts_with(e), "{p}: {got}");
