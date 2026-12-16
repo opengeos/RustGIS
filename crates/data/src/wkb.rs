@@ -132,6 +132,13 @@ pub fn has_zm(bytes: &[u8]) -> bool {
     ty & 0xC000_0000 != 0 || (ty & 0x0FFF_FFFF) / 1000 > 0
 }
 
+/// Whether [`decode`] keeps only some members of a geometry: a collection of points, lines and
+/// polygons keeps those of the first one's kind.
+pub(crate) fn drops_members(bytes: &[u8]) -> bool {
+    let read = || Reader { b: bytes, pos: 0 };
+    read().head().is_some_and(|h| h.ty == 7) && read().kinds(0).is_some_and(|kinds| kinds.count_ones() > 1)
+}
+
 /// Encoded width: 16 bytes per coordinate, 4 per count and 5 per geometry head.
 pub(crate) fn wkb_size(g: &Geometry) -> usize {
     let ring = |r: &[Coord]| 4 + 16 * r.len();
@@ -347,6 +354,26 @@ impl Reader<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The kinds of the next geometry's members, a bit each (points, lines, polygons), leaving out
+    /// the empty ones. Only a collection can have more than one. `None` when malformed.
+    fn kinds(&mut self, depth: usize) -> Option<u8> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let start = self.pos;
+        let h = self.head()?;
+        if h.ty != 7 {
+            self.pos = start;
+            let bit = 1 << (h.ty.checked_sub(1)? % 3);
+            return Some(if self.empty(depth)? { 0 } else { bit });
+        }
+        let mut kinds = 0;
+        for _ in 0..self.count(h, 5)? {
+            kinds |= self.kinds(depth + 1)?;
+        }
+        Some(kinds)
     }
 
     /// Passes over a coordinate sequence, giving how many coordinates it held.

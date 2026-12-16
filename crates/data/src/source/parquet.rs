@@ -550,7 +550,9 @@ impl ParquetSource {
         if zm && count != Some(0) {
             info.drop_zm(if all_zm { count } else { None });
         }
-        let untyped = types.is_empty() && !zm;
+        // Types without Z are looked at too, as some writers give them for rows that have it: but not
+        // of a file read by its address, of which nothing is fetched for it.
+        let (untyped, look) = (types.is_empty(), !zm && (types.is_empty() || remote.is_none()));
         let mut src = ParquetSource {
             path: None,
             info,
@@ -571,11 +573,11 @@ impl ParquetSource {
             #[cfg(not(target_arch = "wasm32"))]
             _workspace: None,
         };
-        if untyped {
+        if look {
             match src.peek_zm() {
                 Some(true) => src.info.drop_zm(None),
-                Some(false) => {}
-                None => src.info.notes.push(UNTOLD_ZM),
+                None if untyped => src.info.notes.push(UNTOLD_ZM),
+                Some(false) | None => {}
             }
         }
         if src.info.geometry_type == GeometryType::None {
@@ -1381,6 +1383,8 @@ impl ParquetSource {
         let md = self.reader.metadata();
         let native = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
         let mut out = Batch { complete: true, ..Batch::default() };
+        // Collections of which only the members of one kind are kept.
+        let mut part_kept = 0usize;
         use crate::columns::CellBytes;
         use crate::memory::allocation_block as block;
 
@@ -1482,6 +1486,7 @@ impl ParquetSource {
                                 out.skipped += 1;
                                 continue;
                             };
+                            part_kept += usize::from(geometry.inside && wkb::drops_members(bytes));
                             Some(geometry)
                         }
                         None => None,
@@ -1535,6 +1540,7 @@ impl ParquetSource {
                         decoder = decoder.saturating_sub(block(encoded.capacity()));
                     }
                     let decoded = wkb::decode(&encoded).and_then(|geom| self.reproject.place(geom, &req));
+                    let part = decoded.is_some() && wkb::drops_members(&encoded);
                     drop(encoded);
                     let Some(placed) = decoded else {
                         out.skipped += 1;
@@ -1543,6 +1549,7 @@ impl ParquetSource {
                     if !placed.inside {
                         continue;
                     }
+                    part_kept += usize::from(part);
                     Some(placed.geometry)
                 } else {
                     None
@@ -1565,6 +1572,13 @@ impl ParquetSource {
             }
         }
         sink.finish()?;
+        if part_kept > 0 {
+            let what = if part_kept == 1 { "1 feature is a collection" } else { &format!("{part_kept} features are collections") };
+            out.notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedGeometry,
+                format!("{what} of points, lines or polygons together, of which only the parts of the first one's type are kept"),
+            ));
+        }
         Ok(out)
     }
 }
