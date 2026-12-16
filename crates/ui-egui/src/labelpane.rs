@@ -1251,7 +1251,7 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
 
 fn repel_help() -> &'static str {
     tl!(
-        "Labels left out or put elsewhere for want of room are moved apart together, with those round them of classes that do the same, where that shows more of them; a line joins one moved far to its feature. It can be used with trying other places, stacking and callouts. Not for a label turned, curved or moved by hand, nor for a class that shows all labels or removes duplicates. Turning it off sets its settings back to the usual ones."
+        "Labels left out or put elsewhere for want of room are moved apart together, with those round them of classes that do the same, where that shows more of them; a line joins one moved far to its feature. It can be used with trying other places, stacking and callouts, but a label stacked or made smaller to fit stays where it is. Not for a label turned, curved or moved by hand, nor for a class that shows all labels or removes duplicates. Turning it off sets its settings back to the usual ones."
     )
 }
 
@@ -1299,7 +1299,8 @@ fn repel_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                     .selected_text(r.breaks.to_string())
                     .width(110.0)
                     .show_ui(ui, |ui| {
-                        for n in *REPEL_BREAKS.start() as u8..=*REPEL_BREAKS.end() as u8 {
+                        let (least, most) = (*REPEL_BREAKS.start() as u8, *REPEL_BREAKS.end() as u8);
+                        for n in least..=most {
                             if ui.selectable_label(n == r.breaks, n.to_string()).clicked() && n != r.breaks {
                                 run(app, "labels.placement", c.params(json!({"repel": {"breaks": n}})));
                             }
@@ -1316,16 +1317,14 @@ fn repel_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                 // As the clearance: scoped to its layer and class, written when let go (#2828).
                 let id = ("label_repel_segment", l.instance_id(), c.name);
                 ui.push_id(id, |ui| {
-                    let saved = f64::from(r.min_segment);
-                    let mut v = saved;
+                    let mut v = f64::from(r.min_segment);
                     let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(id).with("drag"), &mut v);
                     let number = egui::DragValue::new(&mut v).update_while_editing(false).range(REPEL_SEGMENT).speed(0.5);
-                    let shown = ui.add(number.max_decimals(1).suffix(Unit::SymbolPt.suffix())).labelled_by(input_label);
+                    // Shown with every decimal it has: leaving the box reads the number back as it shows it.
+                    let number = number.custom_formatter(|v, _| format!("{:?}", v as f32));
+                    let shown = ui.add(number.suffix(Unit::SymbolPt.suffix())).labelled_by(input_label);
                     let shown = Unit::SymbolPt.hint_with(shown, help);
-                    // Leaving the box reads the number back as it shows it, with fewer decimals than it
-                    // may have: that isn't a change.
-                    let as_shown = egui::emath::round_to_decimals(saved, 1) as f32;
-                    if drag.settled(ui, &shown, &mut v) && v.is_finite() && ![as_shown, r.min_segment].contains(&(v as f32)) {
+                    if drag.settled(ui, &shown, &mut v) && v.is_finite() && v as f32 != r.min_segment {
                         run(app, "labels.placement", c.params(json!({"repel": {"minSegment": v}})));
                     }
                 });
@@ -1770,7 +1769,7 @@ fn apply_color_drag(app: &mut RustGisApp, drag: ColorDrag) {
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
-    use rustgis_engine::map::Rgba;
+    use rustgis_engine::map::{LabelRepel, Rgba};
     use serde_json::json;
 
     use crate::{RightPane, RustGisApp};
@@ -2602,8 +2601,6 @@ mod tests {
         assert_eq!(within, None, "unticked: off");
     }
 
-    use rustgis_engine::map::LabelRepel;
-
     const REPEL: &str = "Move crowded labels apart";
 
     /// Types `text` into the number named `name`.
@@ -2682,16 +2679,23 @@ mod tests {
         h.run();
         want.min_segment = 30.0;
         assert_eq!(repel_of(&h, "Cities"), Some(want));
-        // Left as it was, a number writes nothing, one shown with fewer decimals than it has either.
-        h.state_mut().session.run("labels.placement", &json!({"layer": "Cities", "repel": {"minSegment": 4.26}})).unwrap();
-        h.run();
-        want.min_segment = 4.26;
+        // Left as it was, a number writes nothing, whatever its decimals.
+        for least in [5.333333, 4.26] {
+            h.state_mut().session.run("labels.placement", &json!({"layer": "Cities", "repel": {"minSegment": least}})).unwrap();
+            h.run();
+            want.min_segment = least as f32;
+            let steps = h.state().session.undo_depth();
+            h.get_by_role_and_label(Role::SpinButton, "Line from").focus();
+            h.run();
+            h.key_press(egui::Key::Tab);
+            h.run();
+            assert_eq!((repel_of(&h, "Cities"), h.state().session.undo_depth()), (Some(want), steps), "{least}");
+        }
+        // Typed rounded, it is changed.
         let steps = h.state().session.undo_depth();
-        h.get_by_role_and_label(Role::SpinButton, "Line from").focus();
-        h.run();
-        h.key_press(egui::Key::Tab);
-        h.run();
-        assert_eq!((repel_of(&h, "Cities"), h.state().session.undo_depth()), (Some(want), steps));
+        type_number(&mut h, "Line from", "4.3");
+        want.min_segment = 4.3;
+        assert_eq!((repel_of(&h, "Cities"), h.state().session.undo_depth()), (Some(want), steps + 1));
         h.get_by_role_and_label(Role::CheckBox, REPEL).click();
         h.run();
         assert_eq!(repel_of(&h, "Cities"), None, "unticked: off");
