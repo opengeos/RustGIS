@@ -1558,7 +1558,12 @@ fn a_scripts_error_says_where_it_stopped() {
     use crate::cmd::workflows::script_error_at;
     let stop = |s: &mut Session, script: &str, starts: &str| {
         let e = s.run("script.run", &json!({"script": script})).unwrap_err();
-        let detail = if rustgis_data::error::ErrorCode::from_message(&e).is_some() { e.split_once("] ").unwrap().1 } else { &e };
+        let detail = if rustgis_data::error::ErrorCode::from_message(&e).is_some() {
+            let body = e.split_once("] ").unwrap().1;
+            body.split_once("\n\n").map_or(body, |(_, context)| context)
+        } else {
+            &e
+        };
         assert!(detail.starts_with(starts), "{e}");
         script_error_at(script, &e)
     };
@@ -1601,7 +1606,15 @@ fn a_scripts_error_says_where_it_stopped() {
     let long = "map.zoomFull\n".repeat(crate::cmd::workflows::MAX_SCRIPT_LINES + 1);
     let e = s.run("script.run", &json!({"script": long})).unwrap_err();
     assert_eq!(script_error_at(&long, &e), None, "{e}");
-    for e in ["line 3: past the end", "line 0: none", "line : no number", "lines 1: no", "line 1x: no"] {
+    for e in [
+        "line 3: past the end",
+        "line 0: none",
+        "line : no number",
+        "lines 1: no",
+        "line 1x: no",
+        "primary\n\nline 1: unrelated",
+        "[error.invented] primary\n\nline 1: unrelated",
+    ] {
         assert_eq!(script_error_at("a {}\nb {}", e), None, "{e}");
     }
 }
