@@ -96,8 +96,8 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
         for (code, text) in notices {
             s.notify_loss(code, text);
         }
-        if let Some(notice) = vertical {
-            s.notify_text(notice, false);
+        if let Some((code, text)) = vertical {
+            s.notify_loss(code, text);
         }
     }
     named.say(s, &what);

@@ -3026,10 +3026,10 @@ fn held_natively(ds: &rustgis_data::Dataset) -> bool {
     !ds.windowed && ds.coord_crs() != rustgis_data::raster::Crs::LonLat
 }
 
-/// Whether a dataset is saved with a coordinate system block (`Dataset::crs_block`), which an
-/// older reader would save again without.
+/// Whether a dataset is saved with a coordinate system block (`Dataset::crs_block`), a window
+/// onto a source too, which an older reader would save again without.
 fn has_crs_block(ds: &rustgis_data::Dataset) -> bool {
-    !ds.windowed && ds.crs_block.is_some()
+    ds.crs_block.is_some()
 }
 
 /// Whether a layer's labels follow a guide line layer (#2262): an older reader would drop the

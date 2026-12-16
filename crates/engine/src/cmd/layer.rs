@@ -6648,6 +6648,8 @@ fn load_all(s: &mut Session, p: &Value) -> CmdResult {
     // Named as the layer is now: it may have been renamed while the read ran.
     ds.name = l.dataset.name.clone();
     ds.dbf_encoding = l.source.as_ref().and_then(|source| source.dbf_encoding.clone());
+    // The vertical system of its heights, which the source read doesn't give.
+    ds.crs_block = l.dataset.crs_block.clone();
     let n = ds.features.len();
     unread.say(s);
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
@@ -6715,8 +6717,8 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     for (code, text) in crate::style_read_notices([&layer], []) {
         s.notify_loss(code, text);
     }
-    if let Some(notice) = crate::vertical_unread_notice([(layer.name.as_str(), &layer.dataset)]) {
-        s.notify_text(notice, false);
+    if let Some((code, text)) = crate::vertical_unread_notice([(layer.name.as_str(), &layer.dataset)]) {
+        s.notify_loss(code, text);
     }
     layer.clear_read_counts();
     let id = s.map_mut().add_layer(layer);

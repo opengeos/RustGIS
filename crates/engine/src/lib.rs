@@ -5692,11 +5692,11 @@ fn take_cjk_scan_summary_for_session() -> Option<rustgis_render::fonts::CjkRootS
 }
 
 /// What a read says of the vertical coordinate systems in `read` (each dataset with its layer's or
-/// table's name) that this version can't use (`CrsBlock::unread`): taken as unknown and saved again
-/// unchanged, so nothing is lost: one plain notice with the count and the first names.
+/// table's name) that this version can't use (`CrsBlock::unread`): their heights taken as in an
+/// unknown one, an `assumed.vertical-crs` loss, one notice with the count and the first names.
 pub(crate) fn vertical_unread_notice<'a>(
     read: impl IntoIterator<Item = (&'a str, &'a rustgis_data::Dataset)>,
-) -> Option<notice_text::NoticeText> {
+) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
     use notice_text::NoticeText;
     let names: Vec<NoticeText> = read
         .into_iter()
@@ -5704,10 +5704,11 @@ pub(crate) fn vertical_unread_notice<'a>(
         .map(|(name, _)| format!("'{}'", project::short_name(name)).into())
         .collect();
     (!names.is_empty()).then(|| {
-        NoticeText::format(
-            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, taken as unknown and kept unchanged: {names}",
+        let text = NoticeText::format(
+            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, so their heights are taken as in an unknown one: {names}",
             [("n", names.len().to_string().into()), ("names", NoticeText::list_capped(names))],
-        )
+        );
+        (rustgis_data::loss::LossCode::AssumedVerticalCrs, text)
     })
 }
 

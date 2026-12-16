@@ -18,9 +18,10 @@ pub const MAX_PROJJSON_BYTES: usize = 64 << 10;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(from = "SavedCrsBlock", into = "SavedCrsBlock")]
-pub struct CrsBlock(Box<Inner>);
+pub struct CrsBlock(std::sync::Arc<Inner>);
 
-/// What a [`CrsBlock`] holds, boxed so a dataset without one pays a pointer.
+/// What a [`CrsBlock`] holds: shared, so a dataset without one pays a pointer and a copy of a
+/// layer (an Undo step) shares it.
 #[derive(Clone, Debug)]
 struct Inner {
     vertical: Vertical,
@@ -49,7 +50,7 @@ impl PartialEq for CrsBlock {
 
 impl CrsBlock {
     fn of(vertical: Vertical, unread: bool) -> Self {
-        Self(Box::new(Inner { vertical, unread }))
+        Self(std::sync::Arc::new(Inner { vertical, unread }))
     }
 
     /// Heights in a vertical system the file didn't give.
@@ -97,7 +98,9 @@ impl CrsBlock {
 
     /// Marks the unread vertical system said.
     pub fn clear_unread(&mut self) {
-        self.0.unread = false;
+        if self.0.unread {
+            std::sync::Arc::make_mut(&mut self.0).unread = false;
+        }
     }
 }
 
@@ -145,18 +148,24 @@ enum UnknownWord {
 }
 
 impl From<SavedCrsBlock> for CrsBlock {
-    /// A vertical system this version can't use (not a `VerticalCRS`, too long, unreadable) is
-    /// taken as unknown, kept to be saved again unchanged, and marked [`CrsBlock::unread`] for the
-    /// read to say.
+    /// A vertical system this version can't use (not a `VerticalCRS`, unreadable) is taken as
+    /// unknown, kept to be saved again unchanged, and marked [`CrsBlock::unread`] for the read to
+    /// say; one longer than [`MAX_PROJJSON_BYTES`] isn't kept, only that its system is unknown.
     fn from(saved: SavedCrsBlock) -> Self {
         match saved.vertical {
             SavedVertical::Unknown(UnknownWord::Unknown) => Self::unknown(),
             SavedVertical::System(map) => {
-                let usable = serde_json::to_string(&map)
-                    .ok()
-                    .filter(|text| text.len() <= MAX_PROJJSON_BYTES)
-                    .is_some_and(|text| check(&map, &text).is_ok());
-                if usable { Self::of(Vertical::System(map), false) } else { Self::of(Vertical::Unusable(SavedVertical::System(map)), true) }
+                let text = serde_json::to_string(&map).ok().filter(|text| text.len() <= MAX_PROJJSON_BYTES);
+                let Some(text) = text else {
+                    // Not kept past the limit, so no copy of the layer (an Undo step, a sync base)
+                    // carries it: heights in an unknown system, as the read says.
+                    return Self::of(Vertical::Unknown, true);
+                };
+                if check(&map, &text).is_ok() {
+                    Self::of(Vertical::System(map), false)
+                } else {
+                    Self::of(Vertical::Unusable(SavedVertical::System(map)), true)
+                }
             }
             word @ SavedVertical::Word(_) => Self::of(Vertical::Unusable(word), true),
         }
@@ -165,7 +174,7 @@ impl From<SavedCrsBlock> for CrsBlock {
 
 impl From<CrsBlock> for SavedCrsBlock {
     fn from(block: CrsBlock) -> Self {
-        let vertical = match block.0.vertical {
+        let vertical = match std::sync::Arc::unwrap_or_clone(block.0).vertical {
             Vertical::Unknown => SavedVertical::Unknown(UnknownWord::Unknown),
             Vertical::System(map) => SavedVertical::System(map),
             Vertical::Unusable(saved) => saved,
@@ -235,7 +244,6 @@ mod tests {
             r#"{}"#.to_string(),
             r#""none""#.to_string(),
             compound,
-            long,
         ];
         for text in junk {
             let saved = format!(r#"{{"vertical":{text}}}"#);
@@ -250,6 +258,14 @@ mod tests {
             assert!(!said.unread());
             assert_eq!(said, block, "the same block, said or not");
         }
+        // Past the limit, only that its system is unknown is kept.
+        let block: CrsBlock = serde_json::from_str(&format!(r#"{{"vertical":{long}}}"#)).unwrap();
+        assert!(block.is_unknown() && block.unread());
+        assert_eq!(serde_json::to_value(&block).unwrap(), serde_json::json!({"vertical": "unknown"}));
+        let within = format!(r#"{{"type":"VerticalCRS","name":"{}"}}"#, "x".repeat(MAX_PROJJSON_BYTES - 40));
+        let block: CrsBlock = serde_json::from_str(&format!(r#"{{"vertical":{within}}}"#)).unwrap();
+        assert!(block.unread());
+        assert_eq!(serde_json::to_value(&block).unwrap()["vertical"]["name"].as_str().map(str::len), Some(MAX_PROJJSON_BYTES - 40));
     }
 
     #[test]

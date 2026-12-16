@@ -1775,8 +1775,8 @@ impl Project {
             for (code, text) in crate::style_read_notices(layers.clone(), &self.styles) {
                 notices.push(ReadNotice::loss(code, text));
             }
-            if let Some(notice) = crate::vertical_unread_notice(layers.map(|l| (l.name.as_str(), &l.dataset))) {
-                notices.push(notice.into());
+            if let Some((code, text)) = crate::vertical_unread_notice(layers.map(|l| (l.name.as_str(), &l.dataset))) {
+                notices.push(ReadNotice::loss(code, text));
             }
             // Said once.
             let layers =
@@ -2450,13 +2450,17 @@ impl Project {
             p.read_notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, text)));
         }
         p.read_notices.extend(repair_notices);
-        // Tables' vertical systems this version can't use, as the whole project opens (the
-        // layers' are said with their maps, `take_read_notices`).
+        // Vertical systems this version can't use, in one notice for the layers (offline snapshots'
+        // too) and the tables as the whole project opens; an import says its maps' layers as it
+        // takes them (`take_read_notices`) and none of the tables, which it doesn't take.
         if map_limit.is_none() && !styles_only {
-            let tables = p.tables.iter().map(|t| (t.dataset.name.as_str(), &t.dataset));
-            if let Some(notice) = crate::vertical_unread_notice(tables) {
-                p.read_notices.push((ReadPart::Items, notice.into()));
+            let layers = p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)).flat_map(|m| &m.layers);
+            let read = layers.map(|l| (l.name.as_str(), &l.dataset)).chain(p.tables.iter().map(|t| (t.dataset.name.as_str(), &t.dataset)));
+            if let Some((code, text)) = crate::vertical_unread_notice(read) {
+                p.read_notices.push((ReadPart::Maps, ReadNotice::loss(code, text)));
             }
+            let layers = p.maps.iter_mut().chain(p.offline_areas.iter_mut().map(|a| &mut a.data)).flat_map(|m| m.layers.iter_mut());
+            layers.filter_map(|l| l.dataset.crs_block.as_mut()).for_each(rustgis_data::crs_block::CrsBlock::clear_unread);
         }
         p.tables.iter_mut().filter_map(|t| t.dataset.crs_block.as_mut()).for_each(rustgis_data::crs_block::CrsBlock::clear_unread);
         // What `gp.env` refuses, which only a hand-edited file holds, is left out, and said: a system

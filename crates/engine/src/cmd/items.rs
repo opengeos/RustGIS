@@ -605,8 +605,8 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             for (code, text) in crate::style_read_notices(&m.layers, []) {
                 s.notify_loss(code, text);
             }
-            if let Some(notice) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), &l.dataset))) {
-                s.notify_text(notice, false);
+            if let Some((code, text)) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), &l.dataset))) {
+                s.notify_loss(code, text);
             }
             m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
             let named = crate::received::hold(m.addresses_mut(), reach);

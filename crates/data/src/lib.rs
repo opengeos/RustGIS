@@ -816,8 +816,8 @@ pub struct Dataset {
     pub held_in: raster::Crs,
     /// The vertical coordinate system of its heights, or that it has heights in one the file
     /// didn't give ([`crs_block::CrsBlock`]): recorded, not applied. Its horizontal system is
-    /// [`Dataset::held_in`]. Saved as `crs_block` (not for a window onto a source, as `held_in`
-    /// isn't), which requires `crs-block`.
+    /// [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too (which a source
+    /// read again doesn't give back), and requires `crs-block`.
     #[serde(default)]
     pub crs_block: Option<crs_block::CrsBlock>,
     /// The system of the map it is shown on, when that map draws it straight into its own system
@@ -1135,8 +1135,9 @@ impl Serialize for Dataset {
             st.skip_field("held_in")?;
         }
         match &self.crs_block {
-            Some(block) if !self.windowed => st.serialize_field("crs_block", block)?,
-            _ => st.skip_field("crs_block")?,
+            // A window onto a source keeps it too: no reader gives it again.
+            Some(block) => st.serialize_field("crs_block", block)?,
+            None => st.skip_field("crs_block")?,
         }
         st.end()
     }

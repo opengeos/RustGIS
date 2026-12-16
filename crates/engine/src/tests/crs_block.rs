@@ -2,6 +2,7 @@
 //! heights, read, kept and saved again unchanged, requiring `crs-block`.
 
 use rustgis_data::crs_block::CrsBlock;
+use rustgis_data::loss::LossCode;
 use rustgis_data::raster::Crs;
 use serde_json::{Value, json};
 
@@ -41,6 +42,20 @@ fn the_fixture_opens_with_its_vertical_systems_and_saves_them_unchanged() {
     assert_eq!(again.tables[0].dataset.crs_block, p.tables[0].dataset.crs_block);
 }
 
+/// A layer read in place (a window onto its source) keeps its block and requires `crs-block`:
+/// reading the source again doesn't give it back, so the project holds the only copy.
+#[test]
+fn a_layer_read_in_place_keeps_its_block() {
+    let mut p = Project::from_json(FIXTURE).unwrap();
+    p.tables.clear();
+    p.maps[0].layers[0].dataset.windowed = true;
+    assert!(p.required_capabilities().contains(&"crs-block"));
+    let saved = serde_json::to_value(&p).unwrap();
+    let expected = fixture();
+    assert_eq!(saved["maps"][0]["layers"][0]["dataset"]["crs_block"], expected["maps"][0]["layers"][0]["dataset"]["crs_block"]);
+    assert!(saved["requires"].as_array().unwrap().contains(&json!("crs-block")));
+}
+
 /// Without a block, nothing is saved for it and nothing is required: projects are saved as before.
 #[test]
 fn no_block_saves_as_before() {
@@ -67,10 +82,12 @@ fn a_vertical_system_it_cant_use_is_said_once_and_kept() {
     text["tables"][0]["crs_block"] = json!({"vertical": dynamic});
     let mut p = Project::from_json(&text.to_string()).unwrap();
     assert!(p.maps[0].layers[0].dataset.crs_block.as_ref().unwrap().is_unknown());
-    let said: Vec<String> = p.take_read_notices(&ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
-    let about: Vec<&String> = said.iter().filter(|t| t.contains("vertical coordinate system")).collect();
-    assert_eq!(about.len(), 2, "{said:?}");
-    assert!(about.iter().any(|t| t.contains("'Benchmarks'")) && about.iter().any(|t| t.contains("'Soundings'")), "{said:?}");
+    let said: Vec<_> = p.take_read_notices(&ALL_PARTS).into_iter().map(|n| (n.loss, n.text.english())).collect();
+    let about: Vec<_> = said.iter().filter(|(code, _)| *code == Some(LossCode::AssumedVerticalCrs)).collect();
+    // One notice for the kind, with the count and both names.
+    assert_eq!(about.len(), 1, "{said:?}");
+    assert!(about[0].1.starts_with("2 layer(s) or table(s)"), "{said:?}");
+    assert!(about[0].1.contains("'Benchmarks'") && about[0].1.contains("'Soundings'"), "{said:?}");
     assert!(p.take_read_notices(&ALL_PARTS).is_empty(), "said once");
     let saved = serde_json::to_value(&p).unwrap();
     assert_eq!(saved["maps"][0]["layers"][0]["dataset"]["crs_block"], json!({"vertical": geographic}));
@@ -109,7 +126,7 @@ fn a_layer_file_keeps_the_block() {
         let mark = s.notice_mark();
         s.run("layer.addLayerFile", &json!({"path": path})).unwrap();
         let said: Vec<String> =
-            s.notices_since(mark).iter().filter(|n| n.text.contains("vertical coordinate system")).map(|n| n.text.clone()).collect();
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::AssumedVerticalCrs)).map(|n| n.text.clone()).collect();
         assert_eq!(said.len(), usize::from(!usable), "{said:?}");
         assert!(said.iter().all(|t| t.contains("'Benchmarks (2)'")), "{said:?}");
         // Saved again as the file has it.
