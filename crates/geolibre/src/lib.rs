@@ -1174,6 +1174,10 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                         // A list the manifest itself gives as the default (a colour's RGBA) goes
                         // through as before.
                         option_value(raw, p.data)
+                    } else if !matches!(p.data, Data::Number | Data::Bool) && items.iter().any(|i| i.is_array() || i.is_object()) {
+                        // Lists of lists or of objects (the matrix of `pairwise_comparison_weights`)
+                        // have no comma-separated form: the runner reads them as JSON text.
+                        option_value(raw, p.data)
                     } else {
                         return Err(format!(
                             "{}: '{}' takes its value as text, not a list: give one string, with several values separated by commas where the tool takes them",
