@@ -122,6 +122,10 @@ fn grid_properties(
 ) {
     let mut on = grid.is_some();
     if alone && ui.checkbox(&mut on, tl!("Show grid")).changed() {
+        // What is being typed goes to the grid before it goes, as Remove Grid does.
+        if let (false, Some(g)) = (on, grid) {
+            crate::layoutview::save_fields(app, vec![(li, id, Field::Grid(g.instance.id()))]);
+        }
         set(app, json!(on));
     }
     let Some(g) = grid else { return };

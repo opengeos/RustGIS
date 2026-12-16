@@ -69,7 +69,8 @@ pub struct Grid {
     /// border, unless set, and left out then, so layouts saved before keep their bytes.
     #[serde(default = "grid_halo", deserialize_with = "de_grid_halo", skip_serializing_if = "is_grid_halo")]
     pub halo: TextHalo,
-    /// Tells it from the frame's other grids while they change places (#4353).
+    /// Tells this grid from the frame's other grids in this session (#4353). Never saved: a loaded
+    /// grid gets a new one.
     #[serde(skip)]
     pub instance: Instance,
 }

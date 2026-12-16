@@ -6231,3 +6231,36 @@ fn the_box_being_typed_in_follows_its_grid_or_section_line() {
         }
     }
 }
+
+/// Unticking Show grid with a coordinate system half typed saves it first, so an undo gives the
+/// grid back with it (#4353).
+#[test]
+fn unticking_show_grid_saves_the_crs_being_typed_first() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let (mut app, li, frame) = frame_with_grid_and_sections();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 3000.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Coordinate system").focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Coordinate system").type_text("EPSG:2056");
+    h.run_steps(2);
+    h.get_by_label("Show grid").click();
+    h.run_steps(3);
+    assert_eq!(grid_crs(h.state(), li, frame), []);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(grid_crs(h.state(), li, frame), [Some("EPSG:2056".to_string())]);
+}
