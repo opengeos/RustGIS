@@ -443,7 +443,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
         let height = ui.spacing().interact_size.y;
         // The residuals' column takes its room from the coordinates, only while it shows.
         let degrees = if residuals.is_some() { 45.0 } else { 60.0 };
-        let widths = [44.0, 40.0, degrees, degrees];
+        let widths = [42.0, 38.0, degrees, degrees];
         let mut table = egui_extras::TableBuilder::new(ui)
             .id_salt("wf_gcps")
             .striped(true)
