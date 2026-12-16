@@ -955,10 +955,10 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
     - **maxIterations** (1 to 10,000): the most steps the labels are moved in.
     - **breaks** (1 to 3): the most lines a name may be broken into; 1 keeps every name on one line.
       As the labels are moved, a name takes two or three lines where that leaves it nearer its
-      feature or clear of others, and goes back to one line where there is room. It is broken at
+      feature or clear of others; it may go back to one line where there is room. It is broken at
       its spaces, where the longest line has the fewest characters. A name without spaces (or with
-      no-break ones), and one Wrap already put on several lines, stays as it is. **Line alignment**
-      lines the lines up.
+      no-break ones), and one Wrap already put on several lines, stays as it is, and none is broken
+      in the last 30 steps, which clear the overlaps left. **Line alignment** lines the lines up.
 
     Labels along a line, turned, curved or moved by hand aren't moved apart, nor are those of a
     class with Show all labels or Remove duplicates; a label made smaller or put on two lines to

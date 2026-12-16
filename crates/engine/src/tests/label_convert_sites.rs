@@ -698,10 +698,11 @@ fn each_class_keeps_its_own_labels_sizes() {
 #[test]
 fn a_name_repel_broke_keeps_its_lines() {
     let names = ["Santa Maria de Itabira", "Conceição do Mato Dentro", "São Gonçalo do Rio Abaixo", "Bom Jesus do Amparo"];
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
     let mut towns = Dataset::new("towns", GeometryType::Point, vec![Field::new("nome", FieldType::Text)]);
     for i in 0..12usize {
         let at = rustgis_geom::Coord::new((i % 4) as f64 * 0.03, (i / 4) as f64 * 0.012);
-        towns.push(Some(Geometry::Point(at)), vec![rustgis_data::Value::Text(names[i % 4].into())]);
+        towns.push(Some(Geometry::Point(at)), vec![Value::Text(names[i % 4].into())]);
     }
     let mut s = Session::new(Project::default());
     s.map_mut().add_dataset(towns);

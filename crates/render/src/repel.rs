@@ -4,7 +4,8 @@
 //! label, a point or an obstacle is pushed off it, as far as they overlap (a pair of labels share
 //! the push, the heavier moving less); one that overlaps nothing is pulled back towards where it
 //! started. The line back to a label's feature takes room too: where it crosses another label's
-//! text, the two are pushed apart, and two labels whose lines cross swap sides. A last few steps
+//! text, the two are pushed apart, and two labels whose lines cross swap sides. A name may break
+//! into lines where that puts it nearer its feature or clear of others. A last few steps
 //! without the pull clear what overlaps still. Nothing is drawn at random and nothing depends on
 //! the time taken: the steps are counted, the labels taken in a fixed order, so the same labels in
 //! the same view always end in the same places.
@@ -54,7 +55,7 @@ pub(crate) struct Spot {
 
 impl Shape {
     /// The offsets that put it at each of the eight places round `feature`, as far from it as it is
-    /// where it starts.
+    /// where it starts (none of rounding alone: its own place is one of them).
     fn around(&self, feature: [f32; 2]) -> impl Iterator<Item = [f32; 2]> + use<> {
         let e = self.edges;
         let off = gap(&e, feature);
@@ -62,7 +63,7 @@ impl Shape {
             let half = (e[k + 2] - e[k]) / 2.0;
             [0.0, -off - half, off + half].map(|d| feature[k] + d - e[k] - half)
         };
-        along(1).into_iter().flat_map(move |y| along(0).map(|x| [x, y])).skip(1)
+        along(1).into_iter().flat_map(move |y| along(0).map(|x| [x, y].map(|d| if d.abs() < 0.01 { 0.0 } else { d }))).skip(1)
     }
 }
 
@@ -137,10 +138,14 @@ const LINE_COST: f32 = 2.0;
 /// How far from its feature a label would rather be than overlap another by a point (points).
 const OVERLAP_COST: f32 = 4.0;
 /// The least another form must cost less than a label's own for it to be taken (points), so a
-/// change is never taken back for what is as good.
-const FORM_GAIN: f32 = 2.0;
+/// change is never taken back for what is as good: less than [`LINE_COST`], for a name to take one
+/// line again where that is as near.
+const FORM_GAIN: f32 = 1.5;
 /// How many times a label changes its form at the most: into lines and back.
 const FORMS_EACH: u8 = 2;
+/// The bound on the work of choosing forms, apart from the steps' own: once spent, the labels keep
+/// the forms they have and the steps go on.
+const MOST_FORM_PAIRS: u64 = MOST_PAIRS / 4;
 
 /// The side of the cells the pass looks for overlapping labels in (points), unless a view too
 /// large for [`MOST_CELLS`] a side asks for larger.
@@ -446,6 +451,10 @@ fn depth(a: &[f32; 4], b: &[f32; 4]) -> f32 {
 /// The changes of form of labels that break into lines (#4528): how many each has made.
 struct Breaks {
     made: Vec<u8>,
+    /// What is left of [`MOST_FORM_PAIRS`].
+    left: u64,
+    /// The view's width and height.
+    view: [f32; 2],
     near: Vec<usize>,
     hits: Vec<[f32; 4]>,
 }
@@ -454,8 +463,8 @@ impl Breaks {
     /// The changes of form to make now: for each of `active`, in order, the form that costs least
     /// where the label is, at its own place or round its feature, if that is better than the one it
     /// has (in `lined`) where it is: by how far its text is from its feature, what it overlaps there
-    /// (the others as `boxes` and `cells` have them, or where they go now) and its lines. None of
-    /// them where the bound on the work comes first.
+    /// (the others as `boxes` and `cells` have them, or where they go now), how far it is past the
+    /// view's edge and its lines. None of them where the bound on this work comes first.
     fn choose(
         &mut self,
         movers: &[Mover],
@@ -464,7 +473,6 @@ impl Breaks {
         fixed: &Fixed<'_>,
         step: u32,
         (at, lined): (&[[f32; 2]], &[u8]),
-        pairs_left: &mut u64,
     ) -> Vec<(usize, Spot)> {
         let mut out: Vec<(usize, Spot)> = Vec::new();
         // Where those that change now go.
@@ -477,31 +485,37 @@ impl Breaks {
             }
             let Some(has) = m.shapes.iter().find(|s| s.lines == lined[i]) else { continue };
             let room = |s: &Shape, by| moved(&grown(&s.text, m.repel.box_padding / 2.0), by);
-            let mut cost = |s: &Shape, by: [f32; 2]| -> Option<f32> {
+            // (No closer look at one that costs `most` before what it overlaps is counted.)
+            let mut cost = |s: &Shape, by: [f32; 2], most: f32| -> Option<f32> {
                 let b = room(s, by);
+                let more = f32::from(s.lines.max(1) - 1);
+                let past: f32 = (0..2).map(|k| (-b[k]).max(0.0) + (b[k + 2] - self.view[k]).max(0.0)).sum();
+                let least = gap(&moved(&s.edges, by), m.feature) + past * OVERLAP_COST + more * LINE_COST;
+                if least >= most {
+                    return Some(least);
+                }
                 self.hits.clear();
                 let looked = cells.near(&b, &mut self.near) + gone.len() as u64;
-                *pairs_left = pairs_left.saturating_sub(looked);
-                *pairs_left = pairs_left.saturating_sub(fixed(i, &b, m.repel.point_padding, *pairs_left, &mut self.hits));
-                if *pairs_left == 0 {
+                self.left = self.left.saturating_sub(looked);
+                self.left = self.left.saturating_sub(fixed(i, &b, m.repel.point_padding, self.left, &mut self.hits));
+                if self.left == 0 {
                     return None;
                 }
                 let others = self.near.iter().filter(|&&j| j != i && !gone.iter().any(|g| g.0 == j)).map(|&j| &boxes[j]);
                 let over: f32 = others.chain(gone.iter().map(|g| &g.1)).chain(&self.hits).map(|o| depth(&b, o)).sum();
                 let own = m.own.map_or(0.0, |own| depth(&moved(&s.text, by), &own));
-                let more = f32::from(s.lines.max(1) - 1);
-                Some(gap(&moved(&s.edges, by), m.feature) + (over + own) * OVERLAP_COST + more * LINE_COST)
+                Some(least + (over + own) * OVERLAP_COST)
             };
-            let Some(now) = cost(has, at[i]) else { return Vec::new() };
+            let Some(now) = cost(has, at[i], f32::INFINITY) else { return Vec::new() };
             let mut best = (now - FORM_GAIN, None);
             for s in m.shapes.iter().filter(|s| s.lines != has.lines) {
-                let round = s.around(m.feature).filter_map(|[x, y]| match m.repel.direction {
-                    RepelDirection::Both => Some([x, y]),
-                    RepelDirection::X => (y.abs() < 0.01).then_some([x, 0.0]),
-                    RepelDirection::Y => (x.abs() < 0.01).then_some([0.0, y]),
+                let round = s.around(m.feature).filter(|by| match m.repel.direction {
+                    RepelDirection::Both => true,
+                    RepelDirection::X => by[1] == 0.0,
+                    RepelDirection::Y => by[0] == 0.0,
                 });
                 for by in [at[i], [0.0; 2]].into_iter().chain(round) {
-                    let Some(c) = cost(s, by) else { return Vec::new() };
+                    let Some(c) = cost(s, by, best.0) else { return Vec::new() };
                     if c < best.0 {
                         best = (c, Some((Spot { by, lines: s.lines }, room(s, by))));
                     }
@@ -580,7 +594,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
     let mut lines: Vec<Option<Line>> = vec![None; n];
     let (mut path, mut met) = (Vec::new(), vec![usize::MAX; n]);
     let mut swaps = Swaps { left: SWAPS_EACH * n, cells: Cells::new(w, h) };
-    let mut breaks = Breaks { made: vec![0; n], near: Vec::new(), hits: Vec::new() };
+    let mut breaks = Breaks { made: vec![0; n], left: MOST_FORM_PAIRS, view: [w, h], near: Vec::new(), hits: Vec::new() };
     let mut swapped = false;
     // Where the steps without the pull start: the last [`SETTLE`] of the counted ones, or as soon
     // as the labels stop moving while some still overlap (pushed and pulled as hard, they would
@@ -723,7 +737,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
         swapped = (done || (step > 0 && step % SWAP_EVERY == 0)) && swaps.swap(&movers, &active, &lines, step, &mut at, &mut pairs_left);
         // Or else a label breaks into lines, or takes them back, where that is better.
         if !swapped && (done || step % FORM_EVERY == FORM_EVERY / 2) {
-            for (i, spot) in breaks.choose(&movers, &active, (&cells, &boxes), fixed, step, (&at, &lined), &mut pairs_left) {
+            for (i, spot) in breaks.choose(&movers, &active, (&cells, &boxes), fixed, step, (&at, &lined)) {
                 movers[i].take(spot.lines);
                 (at[i], lined[i]) = (spot.by, spot.lines);
                 padded[i] = grown(&movers[i].text, movers[i].repel.box_padding / 2.0);
@@ -875,8 +889,8 @@ mod tests {
         for direction in [RepelDirection::Both, RepelDirection::X, RepelDirection::Y] {
             let m = long(LabelRepel { direction, ..LabelRepel::default() });
             let spot = go(&m, &above);
-            let Some(Spot { by: [x, y], .. }) = spot else {
-                assert_eq!(direction, RepelDirection::X, "no room along x alone");
+            let Some(Spot { by: [x, y], lines: 2 }) = spot else {
+                assert_eq!((direction, spot), (RepelDirection::X, None), "no room along x alone");
                 continue;
             };
             assert!(y > 0.0 && (direction == RepelDirection::Both || x == 0.0), "{direction:?}: {spot:?}");
@@ -890,7 +904,7 @@ mod tests {
         for s in &m.shapes {
             let round: Vec<_> = s.around(m.feature).collect();
             assert_eq!(round.len(), 8);
-            assert!(round.iter().any(|by| by[0].abs() < 0.01 && by[1].abs() < 0.01), "its own among them: {round:?}");
+            assert!(round.contains(&[0.0; 2]), "its own among them: {round:?}");
             for by in round {
                 let e = moved(&s.edges, by);
                 let off = |k: usize| (m.feature[k] - m.feature[k].clamp(e[k], e[k + 2])).abs();
@@ -908,13 +922,13 @@ mod tests {
         let boxes = [grown(&m.text, 1.0), grown(&m.text, 1.0)];
         let mut cells = Cells::new(400.0, 300.0);
         cells.fill(&[0, 1], &boxes);
-        let go = |mut left: u64| {
-            let mut breaks = Breaks { made: vec![0; 2], near: Vec::new(), hits: Vec::new() };
-            let out = breaks.choose(&movers, &[0, 1], (&cells, &boxes), &none, 5, (&[[0.0; 2]; 2], &[0; 2]), &mut left);
+        let go = |left: u64| {
+            let mut breaks = Breaks { made: vec![0; 2], left, view: [400.0, 300.0], near: Vec::new(), hits: Vec::new() };
+            let out = breaks.choose(&movers, &[0, 1], (&cells, &boxes), &none, 5, (&[[0.0; 2]; 2], &[0; 2]));
             assert_eq!(breaks.made.iter().map(|n| usize::from(*n)).sum::<usize>(), out.len());
             out
         };
-        let out = go(MOST_PAIRS);
+        let out = go(MOST_FORM_PAIRS);
         assert!(!out.is_empty());
         let end = |i: usize| {
             let spot = out.iter().find(|o| o.0 == i).map_or(Spot { by: [0.0; 2], lines: 0 }, |o| o.1);
