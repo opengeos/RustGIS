@@ -588,7 +588,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
-            super::tiles::cog_tiles_to_rasters(&mut m);
+            super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
             for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
                 s.say_read(notice);
             }

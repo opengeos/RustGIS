@@ -898,7 +898,7 @@ pub(crate) fn cog_tile_is_raster(t: &TileLayer) -> bool {
 /// plain GeoTIFF is one kind of layer, however it was added; what a tile layer had that a raster
 /// layer hasn't is said once, see `Session::notice_landed_rasters`). A dated series, a data cube's
 /// files and AlphaEarth's embeddings stay tile layers.
-pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map) {
+pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut(String)) {
     use rustgis_map::raster::RasterLayer;
     let mut i = 0;
     while let Some(t) = m.tiles.get(i) {
@@ -907,6 +907,10 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map) {
             continue;
         }
         let t = m.tiles.remove(i);
+        // The later scan covers only the layers that stay tiles.
+        if let Some(text) = ignored_tms(&t) {
+            say(text);
+        }
         let (file, look) = cog::split(&t.url);
         // What a raster layer hasn't, said once the project is open (see
         // `Session::notice_landed_rasters`).
