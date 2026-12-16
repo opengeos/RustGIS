@@ -393,8 +393,8 @@ fn georef_points(rows: &[(bool, [String; 4])]) -> Result<Vec<Value>, (usize, usi
 
 /// The column and row, in the layer's pixels, of a place clicked on its image, or why there is none.
 fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), &'static str> {
-    let layer = app.session.map().layer_by_name(&app.workflow.layer);
-    let r = layer.and_then(|l| l.raster.as_ref()?.data.as_ref()).ok_or_else(|| tl!("The layer's pixels aren't read yet"))?;
+    let layer = app.session.map().layer_by_name(&app.workflow.layer).ok_or_else(|| tl!("Choose a raster layer"))?;
+    let r = layer.raster.as_ref().and_then(|r| r.data.as_ref()).ok_or_else(|| tl!("The layer's pixels aren't read yet"))?;
     r.pixel_position(c)
         .filter(|(col, row)| (0.0..=f64::from(r.width)).contains(col) && (0.0..=f64::from(r.height)).contains(row))
         .ok_or_else(|| tl!("Click inside the image of the layer"))
@@ -441,7 +441,9 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
         // Only the rows in view are laid out: the engine takes up to 1000 points, and a frame that laid out
         // all their widgets (a box, four cells and a button each) would cost over 20 times a table of none.
         let height = ui.spacing().interact_size.y;
-        let widths = [44.0, 40.0, 45.0, 45.0];
+        // The residuals' column takes its room from the coordinates, only while it shows.
+        let degrees = if residuals.is_some() { 45.0 } else { 60.0 };
+        let widths = [44.0, 40.0, degrees, degrees];
         let mut table = egui_extras::TableBuilder::new(ui)
             .id_salt("wf_gcps")
             .striped(true)
@@ -467,7 +469,9 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
                     header.col(|ui| head_ids.push(ui.label(egui::RichText::new(h.to_string()).small().weak()).id));
                 }
                 if residuals.is_some() {
-                    header.col(|ui| drop(ui.label(egui::RichText::new(tl!("Error")).small().weak())));
+                    header.col(|ui| {
+                        ui.label(egui::RichText::new(tl!("Error")).small().weak()).on_hover_text(tl!("Residual in pixels"));
+                    });
                 }
             })
             .body(|body| {
