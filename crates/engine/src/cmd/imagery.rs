@@ -479,11 +479,7 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Raster) -> CmdResult
     report_resampled_classes(s, r, &out, used.id());
     // Resampled from values rounded when the file was read, some or all of them.
     out.keep_rounded_mark(r);
-    if let Some((fw, fh)) = r.overview {
-        let note =
-            format!("{}: warped at reduced resolution, from its {} × {} overview of the {fw} × {fh} raster", r.name, r.width, r.height);
-        s.notify(note, false);
-    }
+    report_overview_loss(s, r, "warped");
     let mut info = json!({
         "transform": kind.id(), "crs": crs.label(), "pointsCrs": points_crs.label(), "resampling": used.id(),
         "width": out.width, "height": out.height, "bands": out.band_count(), "cellSize": out.transform.pixel_width,
@@ -544,12 +540,30 @@ fn project_raster(s: &mut Session, p: &Value) -> CmdResult {
         "cellSize": [grid.cell_x, grid.cell_y], "corner": [grid.min_x, grid.max_y],
     });
     if let Some((fw, fh)) = r.overview {
-        let note =
-            format!("{}: projected at reduced resolution, from its {} × {} overview of the {fw} × {fh} raster", r.name, r.width, r.height);
-        s.notify(note, false);
+        report_overview_loss(s, &r, "projected");
         info["projectedFromOverview"] = json!({"width": r.width, "height": r.height, "of": [fw, fh]});
     }
     add_output(s, out, path, false, info)
+}
+
+/// Report an output made from a held overview rather than the source raster's full-resolution cells.
+fn report_overview_loss(s: &mut Session, source: &Raster, action: &'static str) {
+    if let Some((full_width, full_height)) = source.overview {
+        s.notify_loss(
+            LossCode::ApproximatedOverview,
+            crate::notice_text::NoticeText::format(
+                "{name}: {action} at reduced resolution, from its {width} × {height} overview of the {full_width} × {full_height} raster",
+                [
+                    ("name", source.name.clone().into()),
+                    ("action", crate::notice_text::NoticeText::term(action)),
+                    ("width", source.width.to_string().into()),
+                    ("height", source.height.to_string().into()),
+                    ("full_width", full_width.to_string().into()),
+                    ("full_height", full_height.to_string().into()),
+                ],
+            ),
+        );
+    }
 }
 
 /// Report categorical labels removed by value-mixing resampling, with bounded band numbers.
@@ -565,14 +579,22 @@ fn report_resampled_classes(s: &mut Session, source: &Raster, out: &Raster, meth
         }
     }
     if count > 0 {
-        let more = if count > bands.len() { format!(", … ({} more)", count - bands.len()) } else { String::new() };
-        s.notify(
-            format!(
-                "{}: class names of {count} band(s) ({}{more}) not kept under {method}: resampling can mix their values",
-                source.name,
-                bands.join(", ")
+        let names = if count > bands.len() {
+            format!("{}, … ({} more)", bands.join(", "), count - bands.len())
+        } else {
+            bands.join(", ")
+        };
+        s.notify_loss(
+            LossCode::DroppedClassNames,
+            crate::notice_text::NoticeText::format(
+                "{name}: class names of {count} band(s) ({bands}) not kept under {method}: resampling can mix their values",
+                [
+                    ("name", source.name.clone().into()),
+                    ("count", count.to_string().into()),
+                    ("bands", names.into()),
+                    ("method", method.to_owned().into()),
+                ],
             ),
-            false,
         );
     }
 }

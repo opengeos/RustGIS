@@ -355,6 +355,14 @@ without this code.
 
 **What to do:** Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).
 
+### `dropped.class-names` { #dropped.class-names }
+
+A raster band's class names were dropped because a warp used a resampling method that can mix pixel values, so the names no longer describe the result.
+
+**Where you see it:** Georeference (`raster.georeference`) or Project Raster (`raster.project`) when a band with class names is resampled with a method that mixes its values. Nearest-neighbour sampling, mode resampling, and palette-safe resampling keep the names.
+
+**What to do:** Use nearest-neighbour resampling for categorical values, or mode for a projected raster; do not use bilinear, cubic or average resampling when class values must stay intact.
+
 ### `dropped.shapefile-companion` { #dropped.shapefile-companion }
 
 A Shapefile had several spellings of a companion file and was read with just one of them.
@@ -691,9 +699,9 @@ A multipatch was drawn flat instead of as its 3D faces: as its footprint, with i
 
 A raster's overview values were used instead of full-resolution samples.
 
-**Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
+**Where you see it:** Georeference (`raster.georeference`) or Project Raster (`raster.project`) when a raster opened from an overview is warped at that reduced resolution; reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
-**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter.
+**What to do:** For Georeference or Project Raster, load the full-resolution raster first when its detail matters; where memory allows, add the GeoTIFF with `"whole": true`. Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter.
 
 ### `approximated.feature-sample` { #approximated.feature-sample }
 

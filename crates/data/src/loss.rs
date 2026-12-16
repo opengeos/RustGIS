@@ -293,6 +293,12 @@ loss_codes! {
         "Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed (other breaks, another number of classes or another band), another colour ramp replaced the colours, or another Symbology type or a band combination replaced Classify.",
         "Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).",
     ),
+    DroppedClassNames => (
+        "dropped.class-names",
+        Dropped,
+        "A raster band's class names were dropped because a warp used a resampling method that can mix pixel values, so the names no longer describe the result.",
+        "Use nearest-neighbour resampling for categorical values, or mode for a projected raster; do not use bilinear, cubic or average resampling when class values must stay intact.",
+    ),
     DroppedReference => (
         "dropped.reference",
         Dropped,
@@ -501,7 +507,7 @@ loss_codes! {
         "approximated.overview",
         Approximated,
         "A raster's overview values were used instead of full-resolution samples.",
-        "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
+        "For Georeference (`raster.georeference`) or Project Raster (`raster.project`), load the full-resolution raster first when its detail matters; where memory allows, add the GeoTIFF with `\"whole\": true`. Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter."
     ),
     ApproximatedFeatureSample => (
         "approximated.feature-sample",

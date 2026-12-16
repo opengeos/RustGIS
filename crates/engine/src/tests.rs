@@ -21124,6 +21124,7 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
 /// with a notice, while nearest, mode and palette-safe sampling retain them.
 #[test]
 fn raster_resampling_class_names_follow_the_values_and_report_losses() {
+    use rustgis_data::loss::LossCode;
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
     let dir = std::env::temp_dir().join(format!("rustgis-resampled-classes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -21150,7 +21151,7 @@ fn raster_resampling_class_names_follow_the_values_and_report_losses() {
             json!({"layer":layer, "crs":4326, "extent":[10,40,12,42], "cellSize":2})
         }
     };
-    let lost = |n: &&crate::Notice| n.text.contains("class names of") && n.text.contains("not kept under");
+    let lost = |n: &&crate::Notice| n.loss() == Some(LossCode::DroppedClassNames);
     for (cmd, requested, method, keep) in [
         ("raster.georeference", None, "bilinear", false),
         ("raster.georeference", Some("nearest"), "nearest", true),
@@ -21183,7 +21184,11 @@ fn raster_resampling_class_names_follow_the_values_and_report_losses() {
             let notes: Vec<_> = s.notices_since(mark).iter().filter(lost).collect();
             assert_eq!(notes.len(), usize::from(!keep), "{cmd}/{method}: {:?}", s.notices_since(mark));
             if !keep {
-                assert!(notes[0].text.contains("1 band(s) (1)") && notes[0].text.contains(method), "{:?}", notes[0]);
+                assert!(notes[0].text.contains("class names of 1 band(s) (1)") && notes[0].text.contains(method), "{:?}", notes[0]);
+                assert!(matches!(
+                    &notes[0].localized,
+                    Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("class names of {count} band(s)")
+                ), "the loss keeps its translation template: {:?}", notes[0].localized);
             }
             if file {
                 let written = rustgis_data::raster::read_bytes("written.tif", &std::fs::read(path).unwrap()).unwrap();
@@ -21208,6 +21213,54 @@ fn raster_resampling_class_names_follow_the_values_and_report_losses() {
         let mark = s.notice_mark();
         s.run(cmd, &params(cmd, "Clean")).unwrap();
         assert!(!s.notices_since(mark).iter().any(|n| lost(&n)));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Warps sourced from an overview are coded approximations; the same commands stay quiet when the
+/// source layer contains full-resolution pixels. This covers both the in-memory and file outputs.
+#[test]
+fn raster_georeference_and_project_code_overview_based_outputs() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let dir = std::env::temp_dir().join(format!("rustgis-warp-overview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Project::default());
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 42.0, pixel_width: 1.0, pixel_height: -1.0 };
+    for (name, overview) in [("Overview", Some((4, 4))), ("Full", None)] {
+        let mut raster = Raster::new(name, 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        raster.overview = overview;
+        let bytes = geotiff::write(&raster, 0).unwrap();
+        crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(raster, format!("{name}.tif"), bytes)).unwrap();
+    }
+    let points = [[0, 0, 10, 42], [2, 0, 12, 42], [0, 2, 10, 40]];
+    for (layer, has_overview) in [("Overview", true), ("Full", false)] {
+        for (command, action) in [("raster.georeference", "warped"), ("raster.project", "projected")] {
+            for file in [false, true] {
+                let mut params = if command == "raster.georeference" {
+                    json!({"layer":layer, "transform":"affine", "points":points, "cellSize":0.5})
+                } else {
+                    json!({"layer":layer, "crs":4326, "extent":[10,40,12,42], "cellSize":2})
+                };
+                params["name"] = json!(format!("{layer}-{action}-{file}"));
+                let path = dir.join(format!("{layer}-{action}.tif"));
+                if file {
+                    params["path"] = json!(path);
+                }
+                let mark = s.notice_mark();
+                s.run(command, &params).unwrap();
+                let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::ApproximatedOverview)).collect();
+                assert_eq!(notices.len(), usize::from(has_overview), "{command}, {layer}, file={file}: {:?}", s.notices_since(mark));
+                if has_overview {
+                    assert!(notices[0].text.contains(&format!("{layer}: {action} at reduced resolution")), "{:?}", notices[0]);
+                    assert!(notices[0].text.contains("2 × 2 overview of the 4 × 4 raster"), "{:?}", notices[0]);
+                    assert!(matches!(
+                        &notices[0].localized,
+                        Some(crate::notice_text::NoticeText::Format { key, .. }) if key.contains("overview of the {full_width} × {full_height} raster")
+                    ), "the loss keeps its translation template: {:?}", notices[0].localized);
+                }
+            }
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
