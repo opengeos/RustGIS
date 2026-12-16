@@ -474,6 +474,37 @@ fn datasets_whose_layers_can_t_be_listed_are_said_in_one_notice() {
     );
     // In the answer too, for the layer picker, whose listing's notices nobody reads.
     assert_eq!(listed["unlistedSaid"], said[0]);
+    // Added whole, with no picker to say it, the add says they weren't added.
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(
+        notices.iter().any(|n| n.text.contains("2 of its datasets weren't added; the first, p30/a.gpkg") && n.loss().is_some()),
+        "{notices:?}"
+    );
+}
+
+/// The text a listing gives in its answer is the notice's, redacted as it is.
+#[test]
+fn what_couldn_t_be_listed_is_answered_as_its_notice_says_it() {
+    let dir = dir("package-unlisted-secret");
+    let path = dir.0.join("Broken.ppkx");
+    let towns = point("A", 1.0, 2.0);
+    std::fs::write(
+        &path,
+        package(&[
+            ("esriinfo/item.pkinfo", PKINFO),
+            ("p30/roads password=hunter2.gpkg", "not a GeoPackage"),
+            ("p30/towns.geojson", &towns),
+        ]),
+    )
+    .unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    let said = listed["unlistedSaid"].as_str().unwrap();
+    assert!(said.contains("couldn't be listed") && !said.contains("hunter2"), "{said}");
+    assert!(s.notices_since(mark).iter().any(|n| n.text == said), "{said}: {:?}", s.notices_since(mark));
 }
 
 #[test]
@@ -711,4 +742,14 @@ fn a_style_beside_a_dataset_in_a_package_is_said_to_be_left_out() {
     let notices = s.notices_since(mark);
     let said: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedPackageItem)).map(|n| n.text.as_str()).collect();
     assert_eq!(said, ["Towns.lpkx: 1 style left out; its data is added without them"], "{notices:?}");
+    // A link named like a geodatabase isn't a dataset: the style beside it isn't one's.
+    let p30 = dir.0.join("Packages/Towns/p30");
+    std::fs::create_dir(dir.0.join("elsewhere")).unwrap();
+    link_folder(&dir.0.join("elsewhere"), &p30.join("roads.gdb"));
+    std::fs::write(p30.join("roads.qml"), style).unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("Towns.lpkx: 1 style left out")), "{notices:?}");
 }

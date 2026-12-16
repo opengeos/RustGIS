@@ -652,8 +652,9 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
             let more = if unlisted.len() > MAX_NAMED { "; …" } else { "" };
             format!("{shown}: the layers of {} datasets couldn't be listed, so each is listed by its name: {named}{more}", unlisted.len())
         };
-        out["unlistedSaid"] = json!(text);
-        s.notify(text, false);
+        let text = Session::redacted(&text);
+        out["unlistedSaid"] = json!(text.as_str());
+        s.notify_redacted(text, false);
     }
     if !rasters.is_empty() {
         out["rasters"] = json!(rasters);
