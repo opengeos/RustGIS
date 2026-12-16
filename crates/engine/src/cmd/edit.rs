@@ -311,7 +311,9 @@ pub(crate) fn add_feature(s: &mut Session, p: &Json) -> CmdResult {
         Target::Layer(id) => id,
     };
     let g = geometry_param(p)?;
-    add_geometry(s, id, p, g)
+    let done = add_geometry(s, id, p, g)?;
+    say_dropped_heights(s, p.get("geometry"));
+    Ok(done)
 }
 
 /// [`add_feature`] with `g` in layer `id`'s own coordinates, written as it is: for a shape made
@@ -542,6 +544,17 @@ pub(crate) fn geometry_param(p: &Json) -> Result<Geometry, String> {
         }
     }
     Err("geometry must be a GeoJSON geometry".into())
+}
+
+/// What an edit says of the Z or M values (heights or measures) in `given`, a GeoJSON geometry it
+/// took: a layer keeps x and y only, so they were dropped (#726). Said once the edit is made.
+pub(crate) const DROPPED_HEIGHTS: &str =
+    "{n} vertex(es) of the geometry given had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only";
+
+/// Says, as [`DROPPED_HEIGHTS`], how many positions of `given` had a height or measure, if any.
+pub(crate) fn say_dropped_heights(s: &mut Session, given: Option<&Json>) {
+    let n = given.map_or(0, rustgis_data::io::geojson_zm_positions);
+    s.notify_counted(Some(LossCode::DroppedZm), DROPPED_HEIGHTS, u32::try_from(n).unwrap_or(u32::MAX));
 }
 
 /// Rejects empty or degenerate geometry, which would break extents, labels and rendering.
@@ -2833,6 +2846,52 @@ fn split_op(e: &str) -> (&str, Option<char>, Option<&str>) {
 mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
+
+    /// A geometry given with heights or measures, to each command that takes one, says once that
+    /// they were dropped, as `dropped.zm`, counting the vertices that had them; one of x and y
+    /// only, or an edit refused, says nothing (#726).
+    #[test]
+    fn given_heights_are_said_dropped() {
+        let mut s = Session::new(crate::Project::default());
+        s.run("layer.template", &json!({"template": "polygons", "name": "parcels"})).unwrap();
+        s.map_mut().editing.settings.enabled = true;
+        let dropped = |s: &Session, mark| -> Vec<String> {
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).map(|n| n.text.clone()).collect()
+        };
+        // Each command given `z` as a height or measure on some of its vertices: the square on two
+        // (its first and last), the reshape on two, the cut on one (a measure after a `null`
+        // height). A `null` there isn't one.
+        let runs = |z: Json| {
+            let square = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, z], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0, z]]]});
+            let bump = json!({"type": "LineString", "coordinates": [[0.5, 0.5], [0.5, -1.0, z], [0.7, -1.0, z], [0.7, 0.5]]});
+            let across = json!({"type": "LineString", "coordinates": [[0.4, -2.0], [0.4, 0.5, null, z], [0.4, 2.0]]});
+            [
+                ("edit.addFeature", json!({"layer": "parcels", "geometry": square}), 2),
+                ("edit.setGeometry", json!({"layer": "parcels", "row": 0, "geometry": square}), 2),
+                ("edit.reshape", json!({"line": bump}), 2),
+                ("edit.cutPolygon", json!({"line": across}), 1),
+            ]
+        };
+        for z in [Json::Null, json!(5.0)] {
+            for (cmd, p, n) in runs(z.clone()) {
+                s.map_mut().layers[0].selection = vec![0];
+                let mark = s.notice_mark();
+                s.run(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                let said = dropped(&s, mark);
+                if z.is_null() {
+                    assert!(said.is_empty(), "{cmd}: {said:?}");
+                } else {
+                    assert_eq!(said.len(), 1, "{cmd}: {said:?}");
+                    assert!(said[0].starts_with(&format!("{n} vertex(es) ")) && said[0].contains("heights or measures"), "{cmd}: {said:?}");
+                }
+            }
+        }
+        let raised = runs(json!(5.0))[1].1["geometry"].clone();
+        // Refused, the edit drops nothing, so says nothing.
+        let mark = s.notice_mark();
+        s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 99, "geometry": raised})).unwrap_err();
+        assert!(dropped(&s, mark).is_empty());
+    }
 
     #[test]
     fn named_field_and_table_lookup_errors_keep_their_codes() {

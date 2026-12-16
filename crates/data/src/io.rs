@@ -3659,23 +3659,25 @@ fn geojson_feature_workspace(feature: &Json) -> (usize, usize) {
 /// Whether a feature's geometry has a third value in any position (a height, which reading drops),
 /// a GeometryCollection's members included.
 pub(crate) fn geojson_has_z(f: &Json) -> bool {
-    /// Any position under `v` (nested arrays, ending in arrays of numbers) has a number beyond its
-    /// first two values: a height or measure (a `null` there isn't one).
-    fn positions(v: &Json) -> bool {
+    f.get("geometry").is_some_and(|g| geojson_zm_positions(g) > 0)
+}
+
+/// How many positions of a GeoJSON geometry object have a number beyond their first two values: a
+/// height or measure, which [`geometry_from_geojson`] drops (a `null` there isn't one). A
+/// GeometryCollection's members count; a stray `geometries` on another type doesn't.
+pub fn geojson_zm_positions(g: &Json) -> usize {
+    /// Such positions under `v` (nested arrays, ending in arrays of numbers).
+    fn positions(v: &Json) -> usize {
         match v.as_array() {
-            Some(a) if a.first().is_some_and(Json::is_number) => a.iter().skip(2).any(Json::is_number),
-            Some(a) => a.iter().any(positions),
-            None => false,
+            Some(a) if a.first().is_some_and(Json::is_number) => usize::from(a.iter().skip(2).any(Json::is_number)),
+            Some(a) => a.iter().map(positions).sum(),
+            None => 0,
         }
     }
-    /// A geometry object, or a collection's members, has such a position.
-    fn has_z(g: &Json) -> bool {
-        match g.get("type").and_then(Json::as_str) {
-            Some("GeometryCollection") => g.get("geometries").and_then(Json::as_array).is_some_and(|m| m.iter().any(has_z)),
-            _ => g.get("coordinates").is_some_and(positions),
-        }
+    match g.get("type").and_then(Json::as_str) {
+        Some("GeometryCollection") => g.get("geometries").and_then(Json::as_array).map_or(0, |m| m.iter().map(geojson_zm_positions).sum()),
+        _ => g.get("coordinates").map_or(0, positions),
     }
-    f.get("geometry").is_some_and(has_z)
 }
 
 /// A feature's geometry: `Ok(None)` for none, `Err` for one that can't be read.
