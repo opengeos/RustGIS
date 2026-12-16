@@ -39,6 +39,23 @@ fn a_class_that_repels_is_saved_and_requires_label_repel() {
     assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], requires, "kept in the saved style");
 }
 
+/// A file saved before names could break opens with them breaking, as the default has it, saying
+/// nothing, and requires that once saved again.
+#[test]
+fn a_file_without_breaks_opens_with_the_default() {
+    let mut s = world();
+    s.run("labels.placement", &json!({"layer": "Cities", "repel": {"boxPadding": 3, "breaks": 1}})).unwrap();
+    let mut saved = serde_json::to_value(&s.project).unwrap();
+    assert_eq!(saved["requires"], json!(["label-repel"]));
+    let layers = saved["maps"][0]["layers"].as_array_mut().unwrap();
+    let cities = layers.iter_mut().find(|l| l["name"] == "Cities").unwrap();
+    assert_eq!(cities["labels"]["repel"].as_object_mut().unwrap().remove("breaks"), Some(json!(1)));
+    let read = Session::new(Project::from_json(&saved.to_string()).unwrap());
+    assert_eq!(repel(&read, "Cities"), Some(LabelRepel { box_padding: 3.0, breaks: 3, ..LabelRepel::default() }));
+    assert!(read.notices.iter().all(|n| !n.text.contains("repel")), "no notice");
+    assert_eq!(serde_json::to_value(&read.project).unwrap()["requires"], json!(["label-repel", "label-repel-breaks"]));
+}
+
 /// Names kept on one line need no reader that breaks them.
 #[test]
 fn names_that_repel_on_one_line_dont_require_breaks() {

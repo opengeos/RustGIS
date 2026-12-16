@@ -48,6 +48,7 @@ impl Repel {
         };
         let mut r = was.unwrap_or_default();
         for (key, v) in o {
+            // (Text that isn't a number, or anything else, as it is: `set` says what is wrong with it.)
             match if v.is_string() { number(v) } else { None } {
                 Some(n) => r.set(key, &json!(n))?,
                 None => r.set(key, v)?,

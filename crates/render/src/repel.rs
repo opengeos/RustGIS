@@ -63,6 +63,7 @@ impl Shape {
             let half = (e[k + 2] - e[k]) / 2.0;
             [0.0, -off - half, off + half].map(|d| feature[k] + d - e[k] - half)
         };
+        // (The first of them has its middle on the feature.)
         along(1).into_iter().flat_map(move |y| along(0).map(|x| [x, y].map(|d| if d.abs() < 0.01 { 0.0 } else { d }))).skip(1)
     }
 }
@@ -735,8 +736,9 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
         // Labels whose lines cross swap sides, and clear what they then overlap (the steps without
         // the pull started over).
         swapped = (done || (step > 0 && step % SWAP_EVERY == 0)) && swaps.swap(&movers, &active, &lines, step, &mut at, &mut pairs_left);
-        // Or else a label breaks into lines, or takes them back, where that is better.
-        if !swapped && (done || step % FORM_EVERY == FORM_EVERY / 2) {
+        // Or else a label breaks into lines, or takes them back, where that is better (not once the
+        // steps' own bound is spent, the step under way unfinished).
+        if !swapped && pairs_left > 0 && (done || step % FORM_EVERY == FORM_EVERY / 2) {
             for (i, spot) in breaks.choose(&movers, &active, (&cells, &boxes), fixed, step, (&at, &lined)) {
                 movers[i].take(spot.lines);
                 (at[i], lined[i]) = (spot.by, spot.lines);
@@ -929,7 +931,7 @@ mod tests {
             out
         };
         let out = go(MOST_FORM_PAIRS);
-        assert!(!out.is_empty());
+        assert_eq!(out.len(), 1, "one that breaks leaves the other its place: {out:?}");
         let end = |i: usize| {
             let spot = out.iter().find(|o| o.0 == i).map_or(Spot { by: [0.0; 2], lines: 0 }, |o| o.1);
             moved(&grown(&m.shapes.iter().find(|s| s.lines == spot.lines).unwrap().text, 1.0), spot.by)
@@ -937,6 +939,28 @@ mod tests {
         assert!(!overlaps(&end(0), &end(1)), "{out:?}");
         assert!((1..40).all(|left| go(left).is_empty() || go(left) == out), "all of them or none");
         assert!(go(1).is_empty());
+        // So too once all the steps are done: two names side by side that overlap by 18 points, in a
+        // room with only 5 to spare at each end and one line above.
+        let beside = Mover {
+            text: moved(&m.text, [102.0, 0.0]),
+            edges: moved(&m.edges, [102.0, 0.0]),
+            feature: [302.0, 120.0],
+            shapes: m
+                .shapes
+                .iter()
+                .map(|s| Shape { text: moved(&s.text, [102.0, 0.0]), edges: moved(&s.edges, [102.0, 0.0]), ..*s })
+                .collect(),
+            ..m.clone()
+        };
+        let room = [[0.0, 0.0, 500.0, 84.0], [0.0, 116.0, 500.0, 300.0], [0.0, 0.0, 135.0, 300.0], [367.0, 0.0, 500.0, 300.0]];
+        let walls = |_: usize, b: &[f32; 4], _: f32, _: u64, out: &mut Vec<[f32; 4]>| {
+            out.extend(room.iter().filter(|o| overlaps(o, b)));
+            4
+        };
+        let (done, _) = super::repel(&[m.clone(), beside], &walls, &|_, _, _| 0, 500.0, 300.0);
+        let mut lines: Vec<_> = done.iter().flatten().map(|s| s.lines).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [0, 2], "{done:?}");
     }
 
     /// [`super::repel`] with no text already placed for the lines to keep off.

@@ -15881,11 +15881,11 @@ mod tests {
     }
 
     /// Names that may break into lines (#4528): the fourteen towns all show at every text size, few
-    /// of them broken, the longest crowded one on two lines at most sizes (which of them break at
-    /// one size depends on the fonts here); on one line each where `breaks` is 1.
+    /// of them broken, each into three lines at most (which of them break at one size depends on the
+    /// fonts here); on one line each where `breaks` is 1.
     #[test]
     fn repel_breaks_a_crowded_name_into_lines() {
-        let mut on_two = 0;
+        let mut some = false;
         for size in [10.0, 10.5, 11.0, 11.5, 12.0, 13.0] {
             let place = |breaks| {
                 let (mut m, view) = crowded_towns(Some(rustgis_map::LabelRepel { breaks, ..Default::default() }));
@@ -15895,11 +15895,12 @@ mod tests {
             let labels = place(3);
             assert_eq!(labels.len(), 14, "{size}");
             let broken: Vec<_> = labels.iter().map(|l| l.text.as_str()).filter(|t| t.contains('\n')).collect();
-            on_two += usize::from(broken.contains(&"Conceição do\nMato Dentro"));
+            assert!(broken.iter().all(|t| t.split('\n').count() <= 3), "{size}: {broken:?}");
+            some |= !broken.is_empty();
             assert!(broken.len() < 7, "{size}: the rest on one line: {broken:?}");
             assert!(place(1).iter().all(|l| !l.text.contains('\n')), "{size}");
         }
-        assert!(on_two >= 3, "{on_two} sizes of 6");
+        assert!(some, "a name broken at one of the sizes");
     }
 
     /// Over many crowds, names that may break are about as many as names on one line, or more, and
@@ -15929,6 +15930,16 @@ mod tests {
                         .collect();
                     let texts: Vec<String> = cands.iter().map(|c| c.label.text.clone()).collect();
                     let p = place_labels_with_previews(cands, Vec::new(), Vec::new(), 1000.0, 1000.0, false, false);
+                    // No line through a name, broken or not, nor one name over another.
+                    let boxes: Vec<_> = p.labels.iter().map(|l| label_extent(l).unwrap()).collect();
+                    for (i, l) in p.labels.iter().enumerate() {
+                        let line = l.collide.callout.map(|[x0, y0, x1, y1]| [l.x + x0, l.y + y0, l.x + x1, l.y + y1]);
+                        for (j, (a, b)) in boxes.iter().map(|b| (&boxes[i], b)).enumerate().filter(|(j, _)| *j != i) {
+                            let who = || format!("{n}, {seed}: {:?} and {:?}", l.text, p.labels[j].text);
+                            assert!(!(a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]), "{}", who());
+                            assert!(!line.is_some_and(|line| repel::runs_through(&line, b)), "a line: {}", who());
+                        }
+                    }
                     for (l, (key, place)) in p.labels.iter().zip(&p.keys) {
                         let text = &texts[key.1 as usize];
                         let lines = if l.text == *text { 0 } else { l.text.split('\n').count() };
