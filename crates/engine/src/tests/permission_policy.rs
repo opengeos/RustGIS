@@ -1548,8 +1548,6 @@ fn permission_policy_a_layout_approval_is_refused_for_a_replacement_of_the_same_
 /// series off, closing, and an element update each ask again once the layout is replaced or renamed.
 #[test]
 fn permission_policy_every_layout_state_binds_the_layout_and_its_name() {
-    #[cfg(not(target_arch = "wasm32"))]
-    let leave = true;
     for (command, params, rename) in [
         ("layout.series", json!({"layout":0,"off":true}), false),
         ("layout.close", json!({}), false),
@@ -1559,7 +1557,7 @@ fn permission_policy_every_layout_state_binds_the_layout_and_its_name() {
         let mut s = world();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            s.leave_downloads = leave;
+            s.leave_downloads = true;
         }
         s.run("layout.new", &json!({"name":"Poster","template":"blank"})).unwrap();
         s.run("layout.addElement", &json!({"kind":"text","text":"x"})).unwrap();
