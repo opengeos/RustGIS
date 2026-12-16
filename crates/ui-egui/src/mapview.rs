@@ -2986,8 +2986,24 @@ fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::L
     rows
 }
 
-fn text_drop(app: &mut RustGisApp, rect: Rect, at: Option<Pos2>, origin: Pos2, end: Option<Pos2>) -> Option<Coord> {
-    let (at, end) = at.zip(end)?;
+/// A text graphic and its geographic anchor, even when the view no longer shows it.
+fn anchored_text(l: &rustgis_engine::map::Layer, row: usize) -> Option<(&str, Coord)> {
+    let ds = &l.dataset;
+    let text = rustgis_engine::map::graphics::label(ds, row)?;
+    // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
+    let place = ds.features.geometry(row)?.label_point()?;
+    let to_lonlat = ds.shown_conversion().ok()?;
+    let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
+    place.is_finite().then_some((text, place))
+}
+
+/// The destination of a released text, reporting a hidden anchor or an unmappable destination.
+fn text_drop_destination(app: &mut RustGisApp, rect: Rect, anchor: Option<Coord>, origin: Pos2, end: Option<Pos2>) -> Option<Coord> {
+    let (anchor, end) = anchor.zip(end)?;
+    let Some(at) = lonlat_to_screen(app, rect, anchor) else {
+        app.session.notify(tl!("The place grabbed went off the map; the graphic stays where it was."), true);
+        return None;
+    };
     // The text lands at its translated anchor, which can be across the globe's edge from the pointer.
     let to = screen_to_lonlat(app, rect, at + (end - origin));
     if to.is_none() {
@@ -3007,11 +3023,8 @@ fn text_shown(
 ) -> Option<(Pos2, egui::text::LayoutJob)> {
     use rustgis_engine::map::graphics;
     let ds = &l.dataset;
-    let text = graphics::expand(graphics::label(ds, row)?, tokens);
-    // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
-    let place = ds.features.geometry(row)?.label_point()?;
-    let to_lonlat = ds.shown_conversion().ok()?;
-    let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
+    let (label, place) = anchored_text(l, row)?;
+    let text = graphics::expand(label, tokens);
     let at = lonlat_to_screen(app, rect, place)?;
     let job = label_job(
         &text,
@@ -3870,16 +3883,17 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     if let Some((_, DragKind::Text { layer, row, origin })) = app.map.drag {
         let end = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         let map = app.session.map();
-        let tokens = rustgis_engine::map::graphics::TokenValues::of(map, app.session.scale());
-        let shown = map.layer(layer).and_then(|l| text_shown(app, rect, &tokens, l, row));
         if resp.drag_stopped() {
             app.map.drag = None;
-            let to = text_drop(app, rect, shown.map(|(at, _)| at), origin, end);
+            let anchor = map.layer(layer).and_then(|l| anchored_text(l, row)).map(|(_, place)| place);
+            let to = text_drop_destination(app, rect, anchor, origin, end);
             if let Some(c) = to {
                 let _ = app.run("graphics.edit", json!({"layer": layer, "row": row, "points": [[c.x, c.y]]}));
             }
             return;
         }
+        let tokens = rustgis_engine::map::graphics::TokenValues::of(map, app.session.scale());
+        let shown = map.layer(layer).and_then(|l| text_shown(app, rect, &tokens, l, row));
         if let (Some((at, job)), Some(end)) = (shown, end) {
             let t = Tokens::get(ui.ctx());
             let painter =
@@ -9403,11 +9417,14 @@ mod tests {
         app.session.map_mut().projection = Projection::Globe;
         app.session.map_mut().camera.res = 40000.0;
         let mark = app.session.notice_mark();
-        assert!(text_drop(&mut app, rect, Some(at), origin, None).is_none());
-        assert!(text_drop(&mut app, rect, None, origin, Some(rect.min)).is_none());
+        let anchor = screen_to_lonlat(&app, rect, at).unwrap();
+        assert!(text_drop_destination(&mut app, rect, Some(anchor), origin, None).is_none());
+        assert!(app.session.notices_since(mark).is_empty());
+        assert!(text_drop_destination(&mut app, rect, None, origin, Some(rect.min)).is_none());
+        assert!(app.session.notices_since(mark).is_empty());
         // Grabbed right of centre, the pointer can leave the globe while the anchor is still on it.
         let edge = (1..400).map(|x| at + vec2(x as f32, 0.0)).find(|&p| screen_to_lonlat(&app, rect, p).is_none()).unwrap();
-        let moved = text_drop(&mut app, rect, Some(at), origin, Some(edge)).unwrap();
+        let moved = text_drop_destination(&mut app, rect, Some(anchor), origin, Some(edge)).unwrap();
         assert!(lonlat_to_screen(&app, rect, moved).unwrap().distance(edge - vec2(20.0, 0.0)) < 0.01);
         assert!(app.session.notices_since(mark).is_empty());
 
@@ -9416,8 +9433,9 @@ mod tests {
             if app.session.map().projection != Projection::Globe {
                 app.session.map_mut().camera.set_pitch(85.0);
             }
+            let anchor = screen_to_lonlat(&app, rect, at).unwrap();
             let mark = app.session.notice_mark();
-            assert!(text_drop(&mut app, rect, Some(at), origin, Some(rect.center_top())).is_none());
+            assert!(text_drop_destination(&mut app, rect, Some(anchor), origin, Some(rect.center_top())).is_none());
             let notices = app.session.notices_since(mark);
             assert_eq!(notices.len(), 1);
             let notice = notices.first().unwrap();
