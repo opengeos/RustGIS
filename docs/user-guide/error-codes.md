@@ -31,6 +31,12 @@ The target layer is not the feature or raster layer required by the command.
 
 **What to do:** Choose a layer of the type named in the message. If the command specifies a layer, change or remove that layer name or ID before trying again.
 
+### `error.layer-read-in-place` { #error.layer-read-in-place }
+
+This layer is being read directly from its source and is not ready for editing.
+
+**What to do:** Use Load All Features for the named layer, then retry the edit. In a task, put the load step before the edit.
+
 ### `error.no-active-layer` { #error.no-active-layer }
 
 The command needs a layer, but no existing layer is selected.
@@ -54,6 +60,24 @@ A database source requires a login or refused the supplied login.
 The operating system refused access to a file or folder.
 
 **What to do:** Check the file and folder permissions, or choose a location you can read or write.
+
+### `error.project-path-required` { #error.project-path-required }
+
+Choose where to save this project.
+
+**What to do:** Use Save As and choose a file location. For a command, supply a save path.
+
+### `error.editing-disabled` { #error.editing-disabled }
+
+Editing is turned off for the current map.
+
+**What to do:** Turn on editing in the Edit tab, then try again.
+
+### `error.database-not-connected` { #error.database-not-connected }
+
+No database is connected for this operation.
+
+**What to do:** If you meant to disconnect, no further action is needed. To use PostGIS data, use the desktop app: open Home › Add Data › Database and choose Load for editing.
 
 ### `error.storage-full` { #error.storage-full }
 

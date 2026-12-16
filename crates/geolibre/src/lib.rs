@@ -128,6 +128,10 @@ struct MetaParam {
     data: Data,
     /// The manifest's default for an optional parameter, when it gives one.
     default: Option<Value>,
+    /// Whether this parameter is a [`ParamKind::FieldNames`] list (accepts a JSON array joined by `,`).
+    field_names: bool,
+    /// Whether this option is free text ([`ParamKind::Text`]), which can hold JSON such as a matrix.
+    text: bool,
 }
 
 /// What a run needs to know about a tool beyond its [`ToolSpec`].
@@ -376,10 +380,10 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
             || schema.and_then(|s| s.get("cardinality")).and_then(Value::as_str).is_some_and(|c| c != "single");
         let optional = !p.get("required").and_then(Value::as_bool).unwrap_or(false);
         let default = defaults.and_then(|d| d.get(pname)).filter(|v| optional && !v.is_null()).cloned();
-        meta.push(MetaParam { name: pname.to_string(), role, data, default });
         // Outputs are written to a scratch folder and come back as layers: no field of their own
         // (the one [`OUTPUT`] field below names the layers).
         if role == Role::Output {
+            meta.push(MetaParam { name: pname.to_string(), role, data, default, field_names: false, text: false });
             continue;
         }
         let kind = match role {
@@ -412,6 +416,14 @@ fn spec_of(m: &Value) -> Option<(ToolSpec, Meta)> {
                 _ => field_kind(pname).unwrap_or(ParamKind::Text),
             },
         };
+        meta.push(MetaParam {
+            name: pname.to_string(),
+            role,
+            data,
+            default,
+            field_names: kind == ParamKind::FieldNames,
+            text: kind == ParamKind::Text,
+        });
         // Example file names in the defaults ("dem.tif") are not defaults for a layer.
         // `ParamSpec::default` is JSON *text* (a string default is stored quoted, `"\"mean\""`,
         // as for the built-in tools): `analysis::run` and the form parse it back, so the tool and
@@ -1160,7 +1172,30 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 job.outputs.push((file, free));
             }
             Role::Option => {
-                let Some(v) = value_of(&p.name).map(|v| option_value(v, p.data)) else { continue };
+                let Some(raw) = value_of(&p.name) else { continue };
+                let v = if let Value::Array(items) = raw {
+                    if p.default.as_ref().is_some_and(|d| is_default(raw, d, p.data)) {
+                        continue;
+                    }
+                    if p.field_names {
+                        Value::String(field_names_arg(spec.name, &p.name, items)?)
+                    } else if matches!(p.default, Some(Value::Array(_))) {
+                        // A list the manifest itself gives as the default (a colour's RGBA) goes
+                        // through as before.
+                        option_value(raw, p.data)
+                    } else if p.text && items.iter().any(|i| i.is_array() || i.is_object()) {
+                        // Lists of lists or of objects (the matrix of `pairwise_comparison_weights`)
+                        // have no comma-separated form: the runner reads them as JSON text.
+                        option_value(raw, p.data)
+                    } else {
+                        return Err(format!(
+                            "{}: '{}' takes its value as text, not a list: give one string, with several values separated by commas where the tool takes them",
+                            spec.name, p.name
+                        ));
+                    }
+                } else {
+                    option_value(raw, p.data)
+                };
                 // A value left at the manifest's default isn't passed: the runner then uses its
                 // own default, as when it runs alone. They can differ: `fill_depressions` lists
                 // a `flat_increment` of 0.0001 but, without one, picks a far smaller step that
@@ -1189,6 +1224,30 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         )));
     }
     Ok(job)
+}
+
+/// Joins a JSON array of field names for a [`ParamKind::FieldNames`] option with the runner's
+/// comma separator, refusing empty lists and non-string or blank entries (#4519).
+fn field_names_arg(tool: &str, name: &str, items: &[Value]) -> Result<String, String> {
+    let err = || format!("{tool}: '{name}' takes field names: a list of strings, or one string separated by commas");
+    if items.is_empty() {
+        return Err(err());
+    }
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(field) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(err());
+        };
+        // The runner splits the joined list at `,` (and inputs at `;`), so such a name would run
+        // as two fields; the UI refuses these for field names too.
+        if field.contains([',', ';']) {
+            return Err(format!(
+                "{tool}: '{name}' field '{field}' has a comma or semicolon, which the tool reads as a separator between field names"
+            ));
+        }
+        names.push(field);
+    }
+    Ok(names.join(","))
 }
 
 /// The layer name given in [`OUTPUT`], trimmed, or `None` for the tool's own name. Cut to
@@ -2036,12 +2095,18 @@ fn block_name(output: &str, bytes: &[u8], block: &std::ops::Range<usize>, taken:
 /// read says why).
 fn blocks_note(output: &str, tables: usize, read: &[String]) -> String {
     let names: Vec<String> = read.iter().map(|n| format!("'{n}'")).collect();
-    format!("{output}: the report holds {tables} tables of different widths, each read under its own header: {}", names.join(", "))
+    format!(
+        "{output}: the report holds {tables} tables of different widths, {} read under {}: {}",
+        read.len(),
+        if read.len() == 1 { "its own header" } else { "their own headers" },
+        names.join(", ")
+    )
 }
 
 /// [`load`], for a staged `.csv` output (or one table of it) first with its cells that aren't a
 /// finite number emptied in numeric columns ([`non_finite_cells_emptied`]), counted in `emptied`
-/// for the output's one notice ([`emptied_note`]). Any other output is read as it is.
+/// only when [`load`] reads the table, for the output's one notice ([`emptied_note`]). Any other
+/// output is read as it is.
 #[expect(clippy::too_many_arguments, reason = "load's arguments, and the count for the output's one notice")]
 fn load_csv_part(
     file_name: &str,
@@ -2054,16 +2119,20 @@ fn load_csv_part(
     emptied: &mut usize,
 ) -> Option<OutputLayer> {
     let csv = Path::new(file_name).extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"));
-    if csv {
+    let part_emptied = if csv {
         match non_finite_cells_emptied(bytes) {
-            Ok(n) => *emptied += n,
+            Ok(n) => n,
             Err(e) => {
                 messages.push(format!("{layer_name}: {e}"));
                 return None;
             }
         }
-    }
-    load(file_name, bytes, layer_name, job, dir, messages, losses)
+    } else {
+        0
+    };
+    let layer = load(file_name, bytes, layer_name, job, dir, messages, losses)?;
+    *emptied += part_emptied;
+    Some(layer)
 }
 
 /// The one notice for an output's cells read as empty ([`load_csv_part`]), all its tables

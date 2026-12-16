@@ -888,7 +888,17 @@ struct OpenPlace {
 
 impl OpenPlace {
     fn of(path: &std::path::Path) -> Result<Self, String> {
-        // An Esri package isn't a project RustGIS opens: said by name, with how to get at its data (#4159).
+        // An Esri package isn't a project RustGIS opens: said by name, with how to get at its data
+        // (#4159): on the desktop, Add Data opens it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(what) =
+            path.extension().and_then(|e| e.to_str()).and_then(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase()))
+        {
+            return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!(
+                "{}: {what}: it isn't a RustGIS project; add it with Add Data (layer.addData), which unpacks it and adds the data it holds",
+                path.display()
+            )));
+        }
         if let Some(refused) = rustgis_data::formats::package_refusal(path) {
             return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{}: {refused}", path.display())));
         }
@@ -1548,7 +1558,7 @@ fn set_tool(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     if matches!(t, Tool::EditVertices | Tool::CutPolygon | Tool::Reshape) && !s.map().editing.settings.enabled {
-        return Err("editing is turned off (Edit › Edit)".into());
+        return Err(rustgis_data::error::ErrorCode::EditingDisabled.message(crate::cmd::design::EDITING_DISABLED));
     }
     if t == Tool::RotatedBox {
         crate::box_edit::check_tool(s, s.layer_id(&Value::Null)?)?;
@@ -1761,7 +1771,10 @@ fn save_path(input: &impl super::InputSource, p: &Value) -> Result<PathBuf, Stri
     let s = &context;
     match super::ps(p, "path") {
         Some(x) => Ok(PathBuf::from(x)),
-        None => s.path.clone().ok_or_else(|| "this project hasn't been saved yet; use Save As (project.saveAs with a path)".into()),
+        None => s.path.clone().ok_or_else(|| {
+            rustgis_data::error::ErrorCode::ProjectPathRequired
+                .message("this project hasn't been saved yet; use Save As (project.saveAs with a path)")
+        }),
     }
 }
 /// Binds the full exported project and the same implicit destination used by Save.

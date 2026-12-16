@@ -2449,6 +2449,137 @@ fn mosaic_says_it_keeps_one_inputs_cells_where_they_overlap() {
     assert!(is_own_summary(own) && !is_own_summary(runner));
 }
 
+/// JSON arrays on `FieldNames` options (`*_fields`, `fields`) are joined with `,`; malformed
+/// arrays and arrays on non-`FieldNames` scalar options are refused naming the parameter, while
+/// multi-layer inputs keep joining with `;` (#4519).
+#[test]
+fn field_names_arrays_join_with_commas_and_other_option_arrays_are_refused() {
+    let f = Fixture::new();
+    let manifest = json!({
+        "id": "ols_regression", "display_name": "OLS Regression", "category": "Statistics", "summary": "",
+        "defaults": {"fields": "x1,id", "colour": [255, 255, 255, 255]},
+        "params": [
+            {"name": "input", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}},
+            {"name": "rasters", "io_role": "input", "data_kind": "raster", "required": false, "schema": {"kind": "input", "cardinality": "many"}},
+            {"name": "dependent_field", "data_kind": "string", "required": false, "schema": {"kind": "string"}},
+            {"name": "explanatory_fields", "data_kind": "string", "required": true, "schema": {"kind": "string"}},
+            {"name": "fields", "data_kind": "string", "required": false, "schema": {"kind": "string"}},
+            {"name": "distance", "data_kind": "number", "required": false, "schema": {"kind": "scalar"}},
+            {"name": "units", "data_kind": "string", "required": false,
+             "schema": {"kind": "enum", "options": [{"value": "meters"}, {"value": "km"}]}},
+            {"name": "standardize", "data_kind": "bool", "required": false, "schema": {"kind": "bool"}},
+            {"name": "colour", "data_kind": "string", "required": false, "schema": {"kind": "string"}},
+            {"name": "output", "io_role": "output", "data_kind": "vector", "required": false, "schema": {"kind": "output"}}
+        ]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    let prepare_job = |params: Value| {
+        let params = rustgis_analysis::resolve_params(&spec, &params)?;
+        prepare_with(&spec, &meta, &f, &params)
+    };
+
+    // FieldNames array joins with `,` and trims whitespace; single-string form stays unchanged.
+    for given in [json!(["x1", "id"]), json!([" x1 ", " id "]), json!("x1,id")] {
+        let j = prepare_job(json!({"input": "pts", "explanatory_fields": given})).unwrap();
+        assert_eq!(
+            j.argv("/work"),
+            ["--input=/work/in0-pts.geojson", "--explanatory_fields=x1,id", "--output=/work/output.geojson"],
+            "{given}"
+        );
+    }
+    // Single-element array produces the single name; an array matching a string default is omitted.
+    let j = prepare_job(json!({"input": "pts", "explanatory_fields": ["x1"], "fields": ["x1", "id"]})).unwrap();
+    assert_eq!(j.argv("/work"), ["--input=/work/in0-pts.geojson", "--explanatory_fields=x1", "--output=/work/output.geojson"]);
+
+    // Malformed arrays on a FieldNames param are refused with the parameter name and accepted form.
+    for bad in [json!(["x1", 3]), json!([{"a": 1}]), json!([["x1"]]), json!(["x1", "  "]), json!([""]), json!([])] {
+        let err = prepare_job(json!({"input": "pts", "explanatory_fields": bad})).unwrap_err();
+        assert!(err.contains("explanatory_fields") && err.contains("separated by commas"), "{bad}: {err}");
+    }
+    // A name holding the separator would run as two fields, so it is refused, naming the rule.
+    for bad in [json!(["a,b"]), json!(["x1", "a;b"])] {
+        let err = prepare_job(json!({"input": "pts", "explanatory_fields": bad})).unwrap_err();
+        assert!(err.contains("explanatory_fields") && err.contains("separator"), "{bad}: {err}");
+    }
+
+    // Arrays on non-FieldNames scalar options are refused with the parameter name.
+    // Call `prepare_with` directly, as a registered GeoLibre tool does: `resolve_params` treats an
+    // unregistered spec as built-in and checks Choice/Bool itself.
+    for (param, bad) in [
+        ("dependent_field", json!(["y1", "y2"])),
+        ("distance", json!([10, 20])),
+        ("units", json!(["meters"])),
+        ("standardize", json!([true])),
+    ] {
+        let err = prepare_with(&spec, &meta, &f, &json!({"input": "pts", "explanatory_fields": "x1", param: bad})).unwrap_err();
+        assert!(err.contains(param) && err.contains("not a list"), "{param}={bad}: {err}");
+    }
+    // An option whose manifest default is itself a list (a colour) still takes a list, as before.
+    let colour = prepare_with(&spec, &meta, &f, &json!({"input": "pts", "explanatory_fields": "x1", "colour": [0, 0, 0, 255]})).unwrap();
+    assert!(colour.argv("/work").iter().any(|a| a == "--colour=[0,0,0,255]"), "{:?}", colour.argv("/work"));
+
+    // Multi-input layers given as an array still stage and join with `;`, and scalar defaults work.
+    let multi = prepare_job(json!({
+        "input": "pts",
+        "rasters": ["dem", "embedded"],
+        "explanatory_fields": ["x1", "id"],
+        "distance": 10.5,
+        "standardize": true
+    }))
+    .unwrap();
+    assert_eq!(
+        multi.argv("/work"),
+        [
+            "--input=/work/in0-pts.geojson",
+            "--rasters=/work/in1-dem.tif;/work/in2-embedded.tif",
+            "--explanatory_fields=x1,id",
+            "--distance=10.5",
+            "--standardize=true",
+            "--output=/work/output.geojson",
+        ]
+    );
+}
+
+/// A text option can hold JSON that comma-separated text can't say, such as the matrix of
+/// `pairwise_comparison_weights`: a list of lists or of objects goes to the runner as JSON.
+#[test]
+fn option_arrays_of_lists_or_objects_go_through_as_json() {
+    let f = Fixture::new();
+    let manifest = json!({
+        "id": "pairwise_comparison_weights", "display_name": "Pairwise Comparison Weights", "category": "Statistics", "summary": "",
+        "defaults": {},
+        "params": [
+            {"name": "matrix", "data_kind": "string", "required": false, "schema": {"kind": "string"}},
+            {"name": "distance", "data_kind": "number", "required": false, "schema": {"kind": "scalar"}},
+            {"name": "standardize", "data_kind": "bool", "required": false, "schema": {"kind": "bool"}},
+            {"name": "method", "data_kind": "string", "required": false, "schema": {"kind": "enum", "options": [{"value": "eigen"}]}},
+            {"name": "class_field", "data_kind": "string", "required": false, "schema": {"kind": "string"}},
+            {"name": "output", "io_role": "output", "data_kind": "table", "required": false, "schema": {"kind": "output"}}
+        ]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    for (given, sent) in [
+        (json!([[1, 3], [0.333, 1]]), "--matrix=[[1,3],[0.333,1]]"),
+        (json!([{"prefix": "a"}]), r#"--matrix=[{"prefix":"a"}]"#),
+        (json!([1, [2]]), "--matrix=[1,[2]]"),
+        (json!("[[1,3],[0.333,1]]"), "--matrix=[[1,3],[0.333,1]]"),
+    ] {
+        let job = prepare_with(&spec, &meta, &f, &json!({"matrix": given})).unwrap();
+        assert!(job.argv("/work").iter().any(|a| a == sent), "{given}: {:?}", job.argv("/work"));
+    }
+    // A flat list has a text form, and a number, a yes/no, a choice or a field never takes a list.
+    for (param, bad) in [
+        ("matrix", json!([1, 3])),
+        ("distance", json!([[10]])),
+        ("standardize", json!([[true]])),
+        ("method", json!([["eigen"]])),
+        ("class_field", json!([["kind"]])),
+    ] {
+        let err = prepare_with(&spec, &meta, &f, &json!({param: bad})).unwrap_err();
+        assert!(err.contains(param) && err.contains("not a list"), "{param}={bad}: {err}");
+    }
+}
+
 /// Generalized Linear Regression's report holds a model block of 3 columns, then a term block of
 /// 6 (#4501). Read as one CSV, the terms lost their statistic, probability and VIF; each block is
 /// now its own table, under its own header, with every value, and nothing is said lost.
@@ -2492,7 +2623,7 @@ fn check_glr_report(job: &Job, report: &str) {
     }
     assert_eq!(
         r.messages,
-        ["glr report: the report holds 2 tables of different widths, each read under its own header: 'glr report', 'glr report term'"]
+        ["glr report: the report holds 2 tables of different widths, 2 read under their own headers: 'glr report', 'glr report term'"]
     );
     let Output::Layers(layers) = r.output else { panic!("expected tables") };
     let [OutputLayer::Table(model), OutputLayer::Table(terms)] = layers.as_slice() else { panic!("{layers:?}") };
@@ -2654,7 +2785,8 @@ fn the_passes_over_a_staged_csv_stop_for_cancel() {
 }
 
 /// A report whose tables each hold a non-finite number gives one notice for the output with the
-/// count of all of them; a table that can't be read is left out of the note, which says why.
+/// count of all of them; a table that can't be read is left out of the note and its emptied count,
+/// and says why.
 #[test]
 fn a_split_report_says_its_emptied_values_once_and_lists_only_tables_read() {
     let job = Job {
@@ -2672,8 +2804,10 @@ fn a_split_report_says_its_emptied_values_once_and_lists_only_tables_read() {
     let [loss] = r.losses.as_slice() else { panic!("{:?}", r.losses) };
     assert_eq!(loss.code, LossCode::DroppedValue);
     assert_eq!(loss.text, "Out: 3 values the tool wrote as NaN or infinite in a column of numbers, read as empty");
-    assert_eq!(r.messages, ["Out: the report holds 2 tables of different widths, each read under its own header: 'Out', 'Out term'"]);
-    // Cancelled while its second table is read, the first is kept and the note lists it alone.
+    assert_eq!(r.messages, ["Out: the report holds 2 tables of different widths, 2 read under their own headers: 'Out', 'Out term'"]);
+    // Cancelled while its second table is read, the first is kept and the note lists it alone;
+    // the DroppedValue notice counts only the first table's emptied value even when cancellation
+    // hits inside `load` after the second table's non-finite values were emptied.
     struct CancelAfter(std::sync::atomic::AtomicUsize);
     impl rustgis_data::progress::Probe for CancelAfter {
         fn cancelled(&self) -> bool {
@@ -2689,14 +2823,28 @@ fn a_split_report_says_its_emptied_values_once_and_lists_only_tables_read() {
             let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(CancelAfter(asked.into()))));
             let r = finish(&job, &mut [("out.csv".into(), report.as_bytes().to_vec())], &[], None);
             let Output::Layers(layers) = r.output else { panic!("expected tables") };
-            (layers.len(), r.messages)
+            (layers.len(), r.messages, r.losses)
         })
         .collect();
-    let one = said.iter().find(|(n, _)| *n == 1).unwrap_or_else(|| panic!("{said:?}"));
-    assert!(one.1.iter().any(|m| m.starts_with("Out term:") && m.contains("cancel")), "{:?}", one.1);
-    assert!(
-        one.1.contains(&"Out: the report holds 2 tables of different widths, each read under its own header: 'Out'".to_string()),
-        "{:?}",
-        one.1
-    );
+    let ones: Vec<_> = said.iter().filter(|(n, _, _)| *n == 1).collect();
+    // `non_finite_cells_emptied` checks Cancel twice (count pass, rewrite pass); more than two
+    // `n == 1` entries (with a full `n == 2` run after) means later entries cancelled inside `load`
+    // after the second table's emptying had already returned.
+    assert!(ones.len() > 2, "{said:?}");
+    assert!(said.iter().any(|(n, _, _)| *n == 2), "{said:?}");
+    for (n, _, losses) in &said {
+        if *n == 0 {
+            assert!(losses.is_empty(), "{losses:?}");
+        }
+    }
+    for (_, messages, losses) in ones {
+        assert!(messages.iter().any(|m| m.starts_with("Out term:") && m.contains("cancel")), "{messages:?}");
+        assert!(
+            messages.contains(&"Out: the report holds 2 tables of different widths, 1 read under its own header: 'Out'".to_string()),
+            "{messages:?}"
+        );
+        let [loss] = losses.as_slice() else { panic!("{losses:?}") };
+        assert_eq!(loss.code, LossCode::DroppedValue);
+        assert_eq!(loss.text, "Out: 1 value the tool wrote as NaN or infinite in a column of numbers, read as empty");
+    }
 }
