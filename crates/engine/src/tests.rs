@@ -12369,6 +12369,33 @@ fn out_raster(s: &Session, v: &Value) -> std::sync::Arc<rustgis_data::raster::Ra
     s.map().layer(id).unwrap().raster.as_ref().unwrap().data.clone().unwrap()
 }
 
+/// #4714: a warp made ahead is landed only while the layer still holds the raster it was made from: when the
+/// layer's pixels were replaced meanwhile (an Undo, a shift and scale), the landing warps the current ones, as the
+/// command does where it runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_warp_made_ahead_is_not_landed_over_pixels_that_changed_meanwhile() {
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    scan_layer(&mut s, "scan");
+    let map = |c: f64, r: f64| (500_000.0 + 10.0 * c + 2.0 * r, 4_000_000.0 - 10.0 * r + c);
+    let asked = |name: &str| json!({"layer": "scan", "transform": "affine", "pointsCrs": 32613, "crs": 32613, "points": points_of(map), "name": name});
+    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("ahead")).unwrap().run(&Control::new()).unwrap();
+    // The layer's pixels are replaced while the warp waits to land (an Undo, a shift and scale): every value
+    // is raised, the grid the same.
+    let before = crate::cmd::imagery::raster(&s, &json!({"layer": "scan"})).unwrap();
+    let mut raised = (*before).clone();
+    for band in &mut raised.bands {
+        band.data.iter_mut().for_each(|v| *v += 1000.0);
+    }
+    let id = s.map().layer_by_name("scan").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().data = Some(std::sync::Arc::new(raised));
+    let there = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    let here = s.run("raster.georeference", &asked("here")).unwrap();
+    let cells = |v: &Value| -> Vec<u32> { out_raster(&s, v).bands.iter().flat_map(|b| b.data.iter().map(|x| x.to_bits())).collect() };
+    assert!(cells(&there) == cells(&here), "the landing warped the pixels the layer had when it started");
+}
+
 /// Warping through a known sheared affine puts every pixel where the matrix says: a bilinear
 /// warp of a ramp reproduces the ramp at the pixel each output cell comes from, and the bright
 /// pixel lands within half a cell of its place.

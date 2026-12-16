@@ -573,6 +573,7 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
         }
         let r = raster(s, p)?;
         let (plan, ..) = warp_plan(s, p, &r)?;
+        let source = plan.source.clone();
         Ok(Some(super::reads::ahead("Georeference", warp_key(p), move || {
             // The conversions this thread makes are its own: taken here, said by the command as it lands.
             let _ = rustgis_data::raster::crs::take_used();
@@ -582,7 +583,7 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
                 warped.crs_used = rustgis_data::raster::crs::take_used();
                 warped.crs_converted = rustgis_data::raster::crs::take_approximated();
             }
-            done
+            (source, done)
         })))
     }
     #[cfg(target_arch = "wasm32")]
@@ -601,9 +602,11 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
     for note in notes {
         s.say_warning(note);
     }
-    let warped = match super::reads::take::<Result<Warped, String>>(s, &warp_key(p)) {
-        Some(done) => done?,
-        None => plan.run(path.is_none())?,
+    // Taken only if it was made from the raster the layer holds now: its pixels can be replaced while the
+    // warp runs (an Undo, a shift and scale), and what lands is what the command makes here.
+    let warped = match super::reads::take::<(Arc<Raster>, Result<Warped, String>)>(s, &warp_key(p)) {
+        Some((source, done)) if Arc::ptr_eq(&source, r) => done?,
+        _ => plan.run(path.is_none())?,
     };
     let Warped { out, used, mut info, crs_used, crs_converted } = warped;
     s.crs_used_elsewhere.extend(crs_used);
