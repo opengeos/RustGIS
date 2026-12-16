@@ -174,3 +174,32 @@ fn a_layer_past_what_memory_allows_merging_draws_apart_saying_so() {
         assert_eq!(merged_said(&notes, "more vertices than memory allows"), apart, "at most {at_most}: {notes:?}");
     }
 }
+
+/// A layer set to merge that would draw from its display copy alone takes the projected copy a
+/// merge is made from only where memory has room; one holding that copy anyway (its labels, no
+/// display copy to be had) merges whatever the room.
+#[test]
+fn a_merge_takes_the_full_copy_only_where_memory_has_room_or_it_is_held_anyway() {
+    use crate::merge_room_and_display as decide;
+    // (merges here, display wanted, fits, display copy made) -> (display only, room)
+    assert_eq!(decide(true, true, false, || true), (true, false), "no room: the display copy, drawn apart");
+    assert_eq!(decide(true, true, true, || panic!("not asked")), (false, true), "room: the projected copy, merged");
+    assert_eq!(decide(true, true, false, || false), (false, true), "no display copy to be had: held anyway, merged");
+    assert_eq!(decide(true, false, false, || panic!("not asked")), (false, true), "labels hold it anyway");
+    assert_eq!(decide(false, true, false, || true), (true, true), "not merging: as ever");
+}
+
+/// Drawn with no room planned, a layer whose projected copy is held anyway (too small for a
+/// display copy) merges and says nothing.
+#[test]
+fn a_layer_holding_its_full_copy_anyway_merges_without_room() {
+    let mut m = parcels("a", "a", true);
+    m.layers[0].labels.enabled = false;
+    approximations::take();
+    rustgis_map::merge::ROOM_AT_MOST.with(|a| a.set(Some(0)));
+    let r = render(&mut m, &view()).unwrap();
+    rustgis_map::merge::ROOM_AT_MOST.with(|a| a.set(None));
+    let notes = approximations::take();
+    assert!(!dark(at(&r, 0)), "merged: no outline between the two");
+    assert!(!merged_said(&notes, "memory"), "{notes:?}");
+}

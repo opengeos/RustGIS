@@ -948,6 +948,18 @@ thread_local! {
 }
 
 /// The built-in world outline in a custom projection's coordinates (kept per projection).
+/// Whether a layer draws from its display copy alone, and whether a merge of it has room: a layer
+/// merging here (`merges_here`: in memory, on the flat map) is merged from its projected copy at
+/// full detail. One that holds that copy anyway (for its labels, or with no display copy to be
+/// had, `prepare` false) has room for it; one that would draw from its display copy alone
+/// (`display_wanted`) takes the projected copy only where memory has room (`fits`, worked out
+/// only then), else keeps its display copy and draws apart.
+fn merge_room_and_display(merges_here: bool, display_wanted: bool, fits: bool, prepare: impl FnOnce() -> bool) -> (bool, bool) {
+    let room = !merges_here || !display_wanted || fits;
+    let display_only = display_wanted && !(merges_here && room) && prepare();
+    (display_only, room || !display_only)
+}
+
 fn world_in(wv: sample_data::View, flat: &rustgis_map::projection::Flat, key: &str) -> std::rc::Rc<Vec<Geometry>> {
     WORLD_IN.with(|cell| {
         let lonlat = world_lonlat_of(wv);
@@ -7291,17 +7303,20 @@ fn render_frame_attempt(
             // A layer held in memory in longitude/latitude whose labels are the only
             // thing wanting exact positions has each projected as its label is placed, not all at once.
             let keeps_points = globe.is_none() && !complete_source && !display.paused && layer.keeps_label_points();
-            let display_only = globe.is_none()
+            // A layer that would draw from its display copy alone, were it not merging.
+            let display_wanted = globe.is_none()
                 && ((!layer.labels.enabled && layer.labels.obstacle_weight == 0) || display.paused || keeps_points)
                 && layer.selection.is_empty()
                 && !layer.graphics
                 && layer.aggregation.is_none()
                 && layer.extrusion.is_none()
                 && (!complete_source || thin_complete)
-                && layer.diagram.is_none()
-                // A layer merging keeps its projected copy: the merge is made at full detail.
-                && !(layer.merges() && !complete_source)
-                && layer.prepare_display(&flat, thin_tol, complete_source);
+                && layer.diagram.is_none();
+            let merges_here = layer.merges() && layer.source.is_none() && globe.is_none();
+            let (display_only, merge_room) =
+                merge_room_and_display(merges_here, display_wanted, merges_here && display_wanted && layer.merge_fits_projected(), || {
+                    layer.prepare_display(&flat, thin_tol, complete_source)
+                });
             // Without a display copy the exact geometry is already what the labels read.
             let project_per_row = keeps_points && display_only;
             if globe.is_some() {
@@ -7455,7 +7470,10 @@ fn render_frame_attempt(
                 approximations::merged_read_in_place(&layer.name);
             }
             let unmerged = drawn;
-            let merged = (merging && !in_place)
+            if merging && !in_place && !merge_room {
+                approximations::merged_past_memory(&layer.name);
+            }
+            let merged = (merging && !in_place && merge_room)
                 .then(|| {
                     let kept: Vec<usize> = (0..unmerged.len())
                         .filter(|&r| rows.get(r) == Some(&true) && unmerged.get(r).is_some_and(Option::is_some))

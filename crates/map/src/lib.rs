@@ -1586,6 +1586,37 @@ impl Layer {
         }
     }
 
+    /// Whether its lines draw arrows or markers along them, which follow each line's direction:
+    /// merged, its lines are joined only head to tail ([`merge::lines`]).
+    pub fn draws_along_lines(&self) -> bool {
+        let along = |strokes: &[LineStroke]| strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some());
+        along(&self.line_strokes) || self.renderer.any_class_strokes(along)
+    }
+
+    /// Whether memory holds the projected copy of its features at full detail a merge is made
+    /// from ([`Layer::merged_shapes`]): kept already, or planned room for it (as many vertices as
+    /// [`merge::MIN_VERTICES`] where memory isn't known, as a merge has). A layer without room
+    /// draws its features apart, saying so, rather than holding the copy. Its vertices are counted
+    /// once a geometry revision.
+    pub fn merge_fits_projected(&self) -> bool {
+        if self.projected_vertices > 0 {
+            return true;
+        }
+        let mut kept = self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vertices = kept.vertices_at(self.geometry_rev, self.dataset.features.geometry_key(), || {
+            self.dataset
+                .features
+                .rows()
+                .filter_map(|f| match f.geometry()? {
+                    Geometry::Polygon(p) => Some(p.iter().flatten().map(Vec::len).sum::<usize>()),
+                    Geometry::Line(p) => Some(p.iter().map(Vec::len).sum::<usize>()),
+                    _ => None,
+                })
+                .fold(0usize, usize::saturating_add)
+        });
+        vertices <= merge::room(merge::BYTES_PER_THIN_VERTEX)
+    }
+
     /// Its features of `rows` merged class by class ([`merge::merge`]; `styler` gives each row's
     /// class, `geometry` its projected shape at full detail), kept for the next drawing of the same
     /// rows from the same shapes (`shapes`: their allocation and count) on the same map (`view`),
@@ -1618,10 +1649,12 @@ impl Layer {
             geometry: self.dataset.features.geometry_key(),
             values: self.dataset.features.allocation_key(),
             class_env,
+            directed: self.draws_along_lines(),
         };
+        let directed = key.directed;
         let mut kept = self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let classes = || merge::class_digest(rows, |r| styler.class_key(r));
-        let full = kept.get_or_make(key, &self.renderer, classes, || merge::merge(rows, geometry, |r| styler.class_key(r)))?;
+        let full = kept.get_or_make(key, &self.renderer, classes, || merge::merge(rows, geometry, |r| styler.class_key(r), directed))?;
         match level {
             Some(level) => kept.thinned(level),
             // The thinned copies stay: a tilted view's bands draw some levels thinned and some not.
