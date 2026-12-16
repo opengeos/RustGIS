@@ -1876,9 +1876,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && !declined_now
         && !settling
         && !hold
-        // A change the worker draws, made while the map still moves (just after a wheel zoom),
-        // waits for it to rest rather than drawing the map here.
-        && !(contents_off && moving && motion.is_none())
+        // A change the worker draws, made while the map still counts as moving but its camera
+        // holds (just after a wheel zoom), waits for it to rest rather than drawing the map here.
+        // A camera still changing draws here as before, so the scene on screen follows it.
+        && !(contents_off && moving && motion.is_none() && app.map.key.is_some_and(|k| k.cam == key.cam))
         && !draped
         && !tilt_draped
         && (motion.is_some()
