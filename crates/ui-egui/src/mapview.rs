@@ -9238,15 +9238,14 @@ mod tests {
                 app,
             );
         // Added once the harness has drawn its first frames, so each frame of the layer's is seen.
-        let start = rustgis_engine::map::source::generation();
         h.state_mut().run("layer.addData", serde_json::json!({"path": path, "name": "pts", "stream": true})).unwrap();
-        let mut drawn = 0;
         let mut last: Option<Key> = None;
+        // Whether the step drew the map.
         let mut step = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
             let before = h.state().map.last_render;
             h.step();
-            if h.state().map.last_render != before {
-                drawn += 1;
+            let drew = h.state().map.last_render != before;
+            if drew {
                 let k = h.state().map.key.unwrap();
                 // Drawn again with nothing changed but the layers' state the last frame took in.
                 if let Some(p) = last.filter(|p| !p.draft) {
@@ -9255,20 +9254,20 @@ mod tests {
                 }
                 last = Some(k);
             }
+            drew
         };
-        // Until the layer's read has landed (the source generation moved) and frames were drawn
-        // after it.
+        // Until the map was drawn without the layer's read and again with it, and frames went by
+        // after that in which it could be drawn a third time.
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut after = 0;
+        let (mut drawn, mut after) = (0, 0);
         while after < 20 {
-            assert!(std::time::Instant::now() < end, "no read landed");
+            assert!(std::time::Instant::now() < end, "the read was never drawn");
             std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: a read on its own thread
-            step(&mut h);
-            if rustgis_engine::map::source::generation() != start {
+            drawn += usize::from(step(&mut h));
+            if drawn > 1 {
                 after += 1;
             }
         }
-        assert!(drawn > 1, "the map was drawn, then drawn again with the read");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
