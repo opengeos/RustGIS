@@ -551,10 +551,13 @@ pub(crate) fn geometry_param(p: &Json) -> Result<Geometry, String> {
 pub(crate) const DROPPED_HEIGHTS: &str =
     "{n} vertex(es) of the geometry given had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only";
 
-/// Says, as [`DROPPED_HEIGHTS`], how many positions of `given` had a height or measure, if any.
+/// Says, as [`DROPPED_HEIGHTS`], how many positions of `given` had a height or measure, if any:
+/// a notice the edit's rollback takes back with it (a script failing on a later line).
 pub(crate) fn say_dropped_heights(s: &mut Session, given: Option<&Json>) {
     let n = given.map_or(0, rustgis_data::io::geojson_zm_positions);
-    s.notify_counted(Some(LossCode::DroppedZm), DROPPED_HEIGHTS, u32::try_from(n).unwrap_or(u32::MAX));
+    if n > 0 {
+        s.notify_loss(LossCode::DroppedZm, NoticeText::format(DROPPED_HEIGHTS, [("n", n.to_string().into())]));
+    }
 }
 
 /// Rejects empty or degenerate geometry, which would break extents, labels and rendering.
@@ -2887,10 +2890,21 @@ mod tests {
             }
         }
         let raised = runs(json!(5.0))[1].1["geometry"].clone();
-        // Refused, the edit drops nothing, so says nothing.
+        // Refused, the edit drops nothing, so says nothing; nor does one a script's later failure
+        // rolls back.
         let mark = s.notice_mark();
         s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 99, "geometry": raised})).unwrap_err();
         assert!(dropped(&s, mark).is_empty());
+        let rows = s.map().layers[0].dataset.features.len();
+        let script = format!(
+            "edit.addFeature {}\nedit.setGeometry {}",
+            json!({"layer": "parcels", "geometry": raised}),
+            json!({"layer": "parcels", "row": 99, "geometry": raised})
+        );
+        let mark = s.notice_mark();
+        s.run("script.run", &json!({"script": script})).unwrap_err();
+        assert_eq!(s.map().layers[0].dataset.features.len(), rows, "the script's edit is rolled back");
+        assert!(dropped(&s, mark).is_empty(), "{:?}", dropped(&s, mark));
     }
 
     #[test]
