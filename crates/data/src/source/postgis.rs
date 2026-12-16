@@ -58,9 +58,9 @@ const EXACT_COUNT_BELOW: f64 = 2_000_000.0;
 /// several geometry types loads each as its own layer.
 pub const MAX_EDITABLE: usize = 100_000;
 
-/// How long counting or measuring a table when it opens may take (one never analyzed has no
-/// estimate, and could be large): past it the count or extent is left unknown.
-const PROBE_TIMEOUT: &str = "10s";
+/// How long, in seconds, counting or measuring a table when it opens may take (one never analyzed
+/// has no estimate, and could be large): past it the count or extent is left unknown.
+const PROBE_TIMEOUT: u32 = 10;
 
 /// A geometry (or geography) column of a table or view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,12 +311,12 @@ impl Conn {
     }
 
     /// Runs `f` in a read-only transaction seeing one snapshot of the database (`REPEATABLE
-    /// READ`), its statements timing out after `timeout` when given. The transaction begins and
+    /// READ`), its statements timing out after `timeout` seconds when given. The transaction begins and
     /// takes its timeout in one message, one round trip to the server, and is rolled back when `f`
     /// fails.
     fn snapshot<T>(
         &self,
-        timeout: Option<&str>,
+        timeout: Option<u32>,
         mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
     ) -> Result<T> {
         let begin = begin_snapshot(timeout);
@@ -374,11 +374,11 @@ impl Conn {
 }
 
 /// The message beginning a [`Conn::snapshot`]: a read-only `REPEATABLE READ` transaction, and its
-/// statements' timeout when given.
-fn begin_snapshot(timeout: Option<&str>) -> String {
+/// statements' timeout in seconds when given (a number, so nothing else can reach the batch).
+fn begin_snapshot(timeout: Option<u32>) -> String {
     let begin = "START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
     match timeout {
-        Some(timeout) => format!("{begin}; SET LOCAL statement_timeout = '{timeout}'"),
+        Some(secs) => format!("{begin}; SET LOCAL statement_timeout = '{secs}s'"),
         None => begin.to_string(),
     }
 }
@@ -1287,14 +1287,14 @@ impl PostgisSource {
         let sql = format!("SELECT {} FROM {from} WHERE {filter} ORDER BY {} LIMIT {limit}", cols.join(", "), ident(key));
         let rel = format!("{}.{}", ident(&self.table.schema), ident(&self.table.name));
         let (matched, rows, writable) = self.conn.snapshot(None, |t| {
-            let n: i64 = t.query_one(format!("SELECT count(*) FROM {from} WHERE {filter}").as_str(), &[])?.try_get(0)?;
+            let n: i64 = t.query_typed_one(format!("SELECT count(*) FROM {from} WHERE {filter}").as_str(), &[])?.try_get(0)?;
             let writable: bool = t
-                .query_one(
+                .query_typed_one(
                     "SELECT has_table_privilege($1::text::regclass, 'INSERT') AND has_table_privilege($1::text::regclass, 'UPDATE')                      AND has_table_privilege($1::text::regclass, 'DELETE')",
-                    &[&rel],
+                    &[(&rel, Type::TEXT)],
                 )?
                 .try_get(0)?;
-            Ok((u64::try_from(n).unwrap_or(0), t.query(sql.as_str(), &[])?, writable))
+            Ok((u64::try_from(n).unwrap_or(0), t.query_typed(sql.as_str(), &[])?, writable))
         })?;
         let mut out = Editable {
             features: Vec::with_capacity(rows.len()),
@@ -3302,6 +3302,8 @@ mod tests {
             Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?))
         };
         let session = || conn.with(|c| row(c.query_typed_one(settings, &[])?)).unwrap_or_else(|e| panic!("{e}"));
+        // The session's own timeout, whatever the server's default.
+        conn.with(|c| c.batch_execute("SET statement_timeout = '0'")).unwrap_or_else(|e| panic!("{e}"));
         let outside = session();
         assert_ne!(outside, ("10s".to_string(), "repeatable read".to_string(), "on".to_string()));
         let inside = conn.snapshot(Some(PROBE_TIMEOUT), |c| row(c.query_typed_one(settings, &[])?)).unwrap_or_else(|e| panic!("{e}"));
