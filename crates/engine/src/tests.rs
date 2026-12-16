@@ -12538,7 +12538,9 @@ fn a_fit_made_ahead_lands_what_the_command_answers_here() {
         let here = s.run("raster.gcpFit", &asked).unwrap();
         let read = crate::cmd::reads::read_ahead(&mut s, "raster.gcpFit", &asked).unwrap();
         assert!(crate::cmd::reads::in_background("raster.gcpFit").is_some(), "{asked}: the fit is made on a thread of its own");
+        let made = crate::cmd::imagery::made::count();
         let there = crate::cmd::reads::read_land(&mut s, read.run(&Control::new()).unwrap()).unwrap();
+        assert_eq!(crate::cmd::imagery::made::count() - made, 1, "{asked}: the landing took the fit made ahead, it didn't make it again");
         assert_eq!(here, there);
     }
     // Cancelled: it stops.
@@ -12581,8 +12583,10 @@ fn a_warp_made_ahead_lands_what_the_command_makes_here() {
     let map = |c: f64, r: f64| (500_000.0 + 10.0 * c + 2.0 * r, 4_000_000.0 - 10.0 * r + c);
     let asked = |name: &str| json!({"layer": "scan", "transform": "affine", "pointsCrs": 32613, "crs": 32613, "points": points_of(map), "name": name});
     let here = s.run("raster.georeference", &asked("here")).unwrap();
+    let made = crate::cmd::imagery::made::count();
     let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("ahead")).unwrap().run(&Control::new()).unwrap();
     let there = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(crate::cmd::imagery::made::count() - made, 1, "the landing took the warp made ahead, it didn't make it again");
     let bits = |v: &Value| -> Vec<u32> { out_raster(&s, v).bands.iter().flat_map(|b| b.data.iter().map(|x| x.to_bits())).collect() };
     assert_eq!(bits(&here), bits(&there));
     let besides = |v: &Value| {

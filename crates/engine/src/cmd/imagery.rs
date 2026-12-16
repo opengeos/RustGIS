@@ -455,6 +455,21 @@ enum WarpOut {
     Raster(Box<Raster>),
 }
 
+/// How many warps and fits this thread has made, for the tests to tell a landing that took what was made
+/// ahead from one that made it again (the answer is the same).
+#[cfg(test)]
+pub(crate) mod made {
+    thread_local! {
+        static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    pub(super) fn note() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+    pub(crate) fn count() -> usize {
+        COUNT.with(std::cell::Cell::get)
+    }
+}
+
 /// A warp's result, made by [`WarpPlan::run`] on any thread and taken by the command in the session.
 struct Warped {
     out: WarpOut,
@@ -474,6 +489,8 @@ impl WarpPlan {
     /// The fit of the points is one step too, with no look inside it: it is bounded by the 1000
     /// points a fit takes (a spline's is cubic in them), and Cancel is looked at from the warp on.
     fn run(self, encode: bool) -> Result<Warped, String> {
+        #[cfg(test)]
+        made::note();
         // The fit grows with the points (a spline's is cubic): made here, off the window.
         let fit = georef::fit(self.kind, &self.points)?;
         let mut out = warp::warp(&self.source, &fit, &self.options)?;
@@ -1473,6 +1490,8 @@ pub(super) fn gcp_fit_ahead(_: &mut Session, p: &Value) -> Result<Option<super::
 
 /// The fit of `pts` under `kind`, or of every transform when `kind` is none.
 fn fit_answer(pts: &[Gcp], kind: Option<Kind>, leave_one_out: bool) -> CmdResult {
+    #[cfg(test)]
+    made::note();
     let Some(kind) = kind else {
         return compare_answer(pts);
     };

@@ -1052,6 +1052,45 @@ fn rows(text: &str) -> Vec<(bool, [String; 4])> {
         .collect()
 }
 
+/// #4714: with the read made on a thread, as the desktop app does (the harness reads here and now otherwise),
+/// Check Fit and Apply land as the thread finishes: the pane shows the fit, and the new layer is added once.
+#[test]
+fn georeference_lands_from_a_thread_of_its_own() {
+    let mut h = harness();
+    let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+    h.state_mut().run("layer.addDataBytes", json!({"fileName":"grid.asc", "data":grid})).unwrap();
+    search_layer_command(&mut h, "raster.georeference");
+    // The layer is added; from here the reads are made on a thread, as the desktop app makes them.
+    h.state_mut().reads_off_frame = true;
+    h.state_mut().workflow.georef =
+        [("0", "0", "10", "50"), ("2", "0", "10.02", "50"), ("0", "2", "10", "49.98"), ("2", "2", "10.021", "49.979")]
+            .map(|(c, r, x, y)| (true, [c, r, x, y].map(String::from)))
+            .to_vec();
+    h.state_mut().workflow.transform = "Affine".into();
+    h.step();
+    // Steps until `done`, with a deadline: the thread lands in a later frame, however long the runner takes.
+    let wait = |h: &mut egui_kittest::Harness<'_, RustGisApp>, done: &dyn Fn(&RustGisApp) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done(h.state()) {
+            assert!(std::time::Instant::now() < deadline, "nothing landed: {:?} {:?}", h.state().workflow.result, h.state().workflow.error);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.step();
+        }
+    };
+    h.get_by_label("Check Fit").click();
+    h.step();
+    wait(&mut h, &|app| app.workflow.result.is_some() || app.workflow.error.is_some());
+    assert!(h.state().workflow.error.is_none(), "{:?}", h.state().workflow.error);
+    assert_eq!(h.state().workflow.result.as_ref().unwrap()["transform"], "affine");
+    let layers = h.state().session.map().layers.len();
+    h.get_by_label("Apply Control Points").click();
+    h.step();
+    wait(&mut h, &|app| app.session.map().layers.len() > layers);
+    assert!(h.state().workflow.error.is_none(), "{:?}", h.state().workflow.error);
+    assert_eq!(h.state().session.map().layers.len(), layers + 1, "one layer is added");
+    assert!(h.state().session.map().layer_by_name("grid georeferenced").is_some());
+}
+
 /// #4714: a table of the 1000 points the engine takes lays out the rows in view, not every row: a frame that
 /// laid out every box (four cells, a switch and a button a row) cost over 20 times a table of none.
 #[test]

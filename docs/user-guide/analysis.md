@@ -2467,7 +2467,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   in use or out, a point out is left out of every fit), and each row is the column and row in the
   raster and the longitude and latitude, in WGS 84 whatever the map uses, where it belongs. A point
   is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
-  (another value is refused), and at most 1000 points are taken, with or without `transform`. The
+  (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
   any other warps it into a new layer "<layer> georeferenced" and keeps the source, so each Apply
   starts from the points' own pixels). **Check Fit** shows the RMSE and each point's residual and
