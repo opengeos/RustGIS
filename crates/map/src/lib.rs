@@ -1847,6 +1847,11 @@ impl Layer {
         // Taken before the copy is made: a grid that arrives meanwhile makes the next one anew.
         let grids = rustgis_data::raster::crs::grid_generation();
         if let Some(copy) = shared_projection::find(&shapes, crs, key, grids) {
+            // The conversion is still asked for, not run: that is what records a direct pair or an
+            // approximation for this session's notices and grid downloads, as a fill of its own would.
+            if crs != Crs::LonLat {
+                let _ = flat.held(crs);
+            }
             if let Some(count) = copy.unplaced {
                 self.flat_unplaced = Unplaced::new(self, count);
             }
