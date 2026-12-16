@@ -692,6 +692,9 @@ fn animation_work(s: &Session, p: &Value) -> Result<super::exports::Work, String
         return Err(format!("the animation would have {count} frames at {w:.0} × {h:.0}; lower the fps, the durations or the size"));
     }
     let (mut map, view_size) = (s.map().detached(), s.view_size);
+    // What the layers read in place had still to say stays with the session; what the frames' reads
+    // note goes back to it as the export lands.
+    map.layers.iter_mut().filter_map(|l| l.source.as_mut()).for_each(rustgis_map::source::SourceLayer::leave_unsaid);
     let cameras = animation_cameras(&mut map, fps)?;
     // The least of the view's width and height a frame holds ([`super::share::view_held`]), said
     // once.
@@ -720,7 +723,15 @@ fn animation_work(s: &Session, p: &Value) -> Result<super::exports::Work, String
             rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
             Ok(json!({"path": path, "bytes": bytes.len()}))
         })();
-        super::exports::drawn_with_notes(std::slice::from_ref(&map), Vec::new(), shadows, written, path)
+        let mut wrote = super::exports::drawn_with_notes(std::slice::from_ref(&map), Vec::new(), shadows, written, path)?;
+        map.layers.retain(|l| l.source.is_some());
+        if let Some(then) = wrote.then.take() {
+            wrote.then = Some(Box::new(move |s: &mut Session, answer: &mut Value| {
+                s.take_noted(map.layers.iter_mut());
+                then(s, answer)
+            }));
+        }
+        Ok(wrote)
     }))
 }
 

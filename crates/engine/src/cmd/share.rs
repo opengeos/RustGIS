@@ -323,6 +323,7 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
 /// what they all said of their cast shadows once. The time export draws so.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
     png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none())

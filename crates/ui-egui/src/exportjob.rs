@@ -430,8 +430,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// View › Animation › Export draws its frames on a thread of its own, with the status bar's
-    /// progress and Cancel (#4600): a second export is refused before its file is picked, the view
+    /// View › Animation › Export draws its frames on a thread of its own (#4600): a second export is refused before its file is picked, the view
     /// stays where it is, and a cancelled one leaves the file there before as it was.
     #[test]
     fn export_animation_draws_on_a_thread() {

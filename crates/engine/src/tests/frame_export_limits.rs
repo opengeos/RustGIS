@@ -170,8 +170,8 @@ fn a_turned_views_geotiff_is_measured_as_rounded_to_whole_pixels() {
 }
 
 /// The app draws an animation on a thread of its own (#4600): its progress counts the frames, the
-/// frames are the map's as the export started, whatever the view does meanwhile, and Cancel between
-/// frames leaves the file there before as it was, with no temporary file and the view untouched. A
+/// frames are the map's as the export started, though the view moves before they are drawn, and
+/// Cancel between frames leaves the file there before as it was, with no temporary file and the view untouched. A
 /// centre the projection can't place is refused as it starts, before a frame is drawn.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -190,7 +190,7 @@ fn an_animation_drawn_on_another_thread_counts_its_frames_and_stops_on_cancel() 
     s.run("animation.export", &params(&here)).unwrap();
     std::fs::write(&there, b"the file there before").unwrap();
     let camera = s.map().camera;
-    // Cancelled as it looks before its third frame: each frame looks before, after and as it counts.
+    // Cancelled at a look between its first frame and its last.
     let run = export_start(&mut s, "animation.export", &params(&there)).unwrap();
     let (started, control) = (run.started(), Control::cancelled_at_look(7));
     let drawing = control.clone();
@@ -202,7 +202,7 @@ fn an_animation_drawn_on_another_thread_counts_its_frames_and_stops_on_cancel() 
     let files = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
     assert_eq!(files().len(), 2, "no temporary file is left: {:?}", files());
     assert_eq!(s.map().camera, camera);
-    // Run to its end, the view moved while it draws.
+    // Run to its end, the view moved and the keyframes removed after it started.
     let run = export_start(&mut s, "animation.export", &params(&there)).unwrap();
     let (started, control) = (run.started(), Control::stoppable());
     s.run("map.goToXY", &json!({"lon": -60.0, "lat": -15.0, "scale": 9_000_000})).unwrap();
@@ -334,5 +334,56 @@ fn an_animation_frame_the_projection_cant_place_is_refused() {
     // Keyframes it places throughout are drawn as before.
     s.map_mut().animation.truncate(2);
     s.run("animation.export", &json!({"path": zip, "fps": 4, "width": 160, "height": 100})).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What the frames' reads of a layer read in place couldn't give is said once as the export ends,
+/// though they are drawn from a copy of the map, run here or on another thread; a layer whose
+/// values all read says nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_animation_says_what_its_frames_reads_lost() {
+    use crate::cmd::exports::{export_land, export_start};
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let dir = folder("reads");
+    for (name, bad) in [("permits", true), ("clean", false)] {
+        let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("issued", FieldType::Date)]);
+        for (i, day) in ["2026-03-05", "1999-12-31"].into_iter().enumerate() {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 1.0))), vec![V::parse(day, FieldType::Date)]);
+        }
+        let shp = dir.join(format!("{name}.shp"));
+        rustgis_data::io::write_path(&ds, &shp).unwrap();
+        if bad {
+            let dbf = shp.with_extension("dbf");
+            let mut table = std::fs::read(&dbf).unwrap();
+            let at = table.windows(8).position(|w| w == b"19991231").unwrap();
+            table[at..at + 8].copy_from_slice(b"20260230");
+            std::fs::write(&dbf, table).unwrap();
+        }
+        for thread in [false, true] {
+            let mut s = Session::new(Project::default());
+            s.view_size = (640.0, 400.0);
+            s.run("layer.addData", &json!({"path": shp, "stream": true})).unwrap();
+            s.run("map.goToXY", &json!({"lon": 0.5, "lat": 1.0, "scale": 2_000_000})).unwrap();
+            s.run("animation.add", &Value::Null).unwrap();
+            s.run("animation.add", &json!({"seconds": 1})).unwrap();
+            let p = json!({"path": dir.join(format!("{name}.zip")), "fps": 2, "width": 160, "height": 100});
+            let mark = s.notice_mark();
+            if thread {
+                let run = export_start(&mut s, "animation.export", &p).unwrap();
+                let started = run.started();
+                let wrote = std::thread::spawn(move || run.run(&rustgis_analysis::control::Control::new())).join().unwrap();
+                // A command run meanwhile keeps none of it from being said.
+                s.run("map.goToXY", &json!({"lon": 60.0, "lat": 40.0, "scale": 2_000_000})).unwrap();
+                export_land(&mut s, started, wrote).unwrap();
+            } else {
+                s.run("animation.export", &p).unwrap();
+            }
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("date")).collect();
+            let lost = "permits: some values in its date fields aren't dates and show as empty (Load All Features counts them all); so far, 1 value isn't a date and was read as empty, in 'issued'";
+            assert_eq!(said, if bad { vec![lost.to_string()] } else { Vec::new() }, "{name}, on a thread: {thread}");
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
