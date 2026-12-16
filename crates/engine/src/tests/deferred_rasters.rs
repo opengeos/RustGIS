@@ -358,6 +358,9 @@ fn a_raster_file_gone_since_the_project_was_saved_is_said_once() {
     let said = failures(&s);
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("dem: couldn't be read: "), "{}", said[0]);
+    // Left out of the map, so `--strict` stops on it (#4782).
+    let coded = s.notices.iter().filter(|n| n.text.starts_with("dem: couldn't be read: ")).map(|n| n.loss()).collect::<Vec<_>>();
+    assert_eq!(coded, [Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)]);
 }
 
 /// A script whose first line opens a project and whose next reads its raster: no frame lands the
