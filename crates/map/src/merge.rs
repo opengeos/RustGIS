@@ -58,9 +58,9 @@ pub struct Key {
     /// Its features' values ([`rustgis_data::Features::allocation_key`]), which any edit changes:
     /// a value a class is read from.
     pub values: Weak<rustgis_data::Table>,
-    /// The drawing scale (its bits) and series page (feature and number) a class expression
+    /// The drawing scale (its bits) and series page (feature, number and name) a class expression
     /// reads, when the renderer classes by one.
-    pub class_env: Option<(Option<u64>, Option<(u64, usize)>)>,
+    pub class_env: Option<(Option<u64>, Option<(u64, usize, String)>)>,
 }
 
 impl PartialEq for Key {
@@ -103,6 +103,11 @@ impl Kept {
         self.renderer = Some(renderer.clone());
         self.classes = Some(now);
         self.shapes.clone()
+    }
+
+    /// Whether a merge is kept.
+    pub fn holds(&self) -> bool {
+        self.shapes.is_some()
     }
 
     /// Lets the merge go (memory being released): the next drawing makes it again.
@@ -150,9 +155,10 @@ const THREADS_FROM_VERTICES: usize = 50_000;
 /// The features of `rows` (`geometry` gives each row's drawn shape) merged class by class
 /// (`class`; `None` is a class too, the renderer's only symbol or its other values): one
 /// [`Shape`] per class with a polygon or a line among its rows, in the order of each class's first
-/// row, and one for each polygon with a place the map can't draw. Points aren't merged: a class
-/// of points alone gives none. `None` when its polygons and lines have more vertices than
-/// memory allows merging ([`BYTES_PER_VERTEX`] each, [`rustgis_data::memory::planned`]).
+/// row, and one for each polygon with a place the map can't draw or part with no area. Points
+/// aren't merged: a class of points alone gives none. `None` when its polygons and lines, or the
+/// merge made of them, have more vertices than memory allows merging ([`BYTES_PER_VERTEX`] each,
+/// [`rustgis_data::memory::planned`]).
 ///
 /// Classes are merged on as many threads as there are classes, as RustGIS's thread setting
 /// allows; each class's polygons are one union, with no Cancel check inside it: SMV25's 76,487
@@ -175,14 +181,7 @@ pub fn merge<'a>(
             list.push(row);
         }
     }
-    let vertices: usize = rows
-        .iter()
-        .filter_map(|&r| match geometry(r)? {
-            Geometry::Polygon(p) => Some(p.iter().flatten().map(Vec::len).sum::<usize>()),
-            Geometry::Line(p) => Some(p.iter().map(Vec::len).sum::<usize>()),
-            _ => None,
-        })
-        .fold(0usize, usize::saturating_add);
+    let vertices = rows.iter().filter_map(|&r| geometry(r)).map(vertex_count).fold(0usize, usize::saturating_add);
     let limit =
         AT_MOST.with(std::cell::Cell::get).unwrap_or_else(|| rustgis_data::memory::planned(MIN_VERTICES, usize::MAX, BYTES_PER_VERTEX));
     if vertices > limit {
@@ -208,37 +207,59 @@ pub fn merge<'a>(
     });
     let mut done = done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     done.sort_by_key(|(i, _)| *i);
-    Some(done.into_iter().flat_map(|(_, shapes)| shapes).collect())
+    let shapes: Vec<Shape> = done.into_iter().flat_map(|(_, shapes)| shapes).collect();
+    // A union can make more than it was given (a grid of crossing strips: a hole per cell); what
+    // comes out is held, so it is checked against the same limit and let go past it.
+    let made = shapes.iter().map(|s| vertex_count(&s.geometry)).fold(0usize, usize::saturating_add);
+    (made <= limit).then_some(shapes)
 }
 
-/// The shapes of one class's `rows` ([`merge`]): its polygons, and its lines, each merged in place
-/// of its own first row (a layer can hold both), a polygon with a place the map can't draw on its
-/// own at its row; its points aren't merged.
+/// The vertices of a polygon or line `g` (0 for others): what a merge of it holds.
+fn vertex_count(g: &Geometry) -> usize {
+    match g {
+        Geometry::Polygon(p) => p.iter().flatten().map(Vec::len).sum(),
+        Geometry::Line(p) => p.iter().map(Vec::len).sum(),
+        _ => 0,
+    }
+}
+
+/// The shapes of one class's `rows` ([`merge`]), one a row: its polygons, and its lines, each
+/// merged in place of its own first row (a layer can hold both); a polygon with a place the map
+/// can't draw, or a part with no area, as it is at its row (a part joining the union's shape where
+/// that is placed at its row); the polygons as they are when their union comes out empty. Its
+/// points aren't merged.
 fn merge_class<'a>(rows: &[usize], geometry: &impl Fn(usize) -> Option<&'a Geometry>, thinned: f64) -> Vec<Shape> {
-    // A polygon the union would leave out drawn as unmerged instead: one with a place that isn't
-    // finite, or with no area (rings collapsed to a line, still outlined unmerged).
-    let finite = |g: &Geometry| match g {
-        Geometry::Polygon(p) => {
-            let twice_area = |r: &Vec<Coord>| r.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>();
-            p.iter().flatten().flatten().all(|c| c.x.is_finite() && c.y.is_finite())
-                && p.iter().any(|rings| rings.first().is_some_and(|outer| twice_area(outer) != 0.0))
-        }
-        _ => true,
-    };
+    // A polygon the union would leave out is drawn as unmerged instead: one with a place that
+    // isn't finite whole, and any part with no area (rings collapsed to a line, still outlined
+    // unmerged) on its own, while the row's other parts merge.
+    let twice_area = |r: &Vec<Coord>| r.windows(2).map(|w| w[0].x * w[1].y - w[1].x * w[0].y).sum::<f64>();
+    let finite = |p: &Vec<Vec<Vec<Coord>>>| p.iter().flatten().flatten().all(|c| c.x.is_finite() && c.y.is_finite());
     let mut shapes = Vec::new();
-    let mut whole = Vec::new();
+    let mut whole: Vec<(usize, std::borrow::Cow<'a, Geometry>)> = Vec::new();
+    let own = |r: usize, g: Geometry| Shape { row: r, extent: g.extent(), geometry: g };
     for &r in rows {
-        match geometry(r) {
-            Some(g @ Geometry::Polygon(_)) if !finite(g) => shapes.push(Shape { row: r, geometry: g.clone(), extent: g.extent() }),
-            Some(g @ Geometry::Polygon(_)) => whole.push((r, g)),
-            _ => {}
+        let Some(g @ Geometry::Polygon(p)) = geometry(r) else { continue };
+        if !finite(p) {
+            shapes.push(own(r, g.clone()));
+            continue;
+        }
+        let (flat, area): (Vec<_>, Vec<_>) = p.iter().partition(|rings| rings.first().is_none_or(|outer| twice_area(outer) == 0.0));
+        if flat.is_empty() {
+            whole.push((r, std::borrow::Cow::Borrowed(g)));
+            continue;
+        }
+        shapes.push(own(r, Geometry::Polygon(flat.into_iter().cloned().collect())));
+        if !area.is_empty() {
+            whole.push((r, std::borrow::Cow::Owned(Geometry::Polygon(area.into_iter().cloned().collect()))));
         }
     }
     let first_line = rows.iter().copied().find(|&r| matches!(geometry(r), Some(Geometry::Line(_))));
-    let merged = [
-        (whole.first().map(|(r, _)| *r), polygons(whole.iter().map(|(_, g)| *g), thinned)),
-        (first_line, lines(rows.iter().filter_map(|&r| geometry(r)))),
-    ];
+    let union = polygons(whole.iter().map(|(_, g)| g.as_ref()), thinned);
+    if union.is_none() {
+        // Nothing came of the union (all snapped away on its grid): each stays as it is.
+        shapes.extend(whole.iter().map(|(r, g)| own(*r, g.clone().into_owned())));
+    }
+    let merged = [(whole.first().map(|(r, _)| *r), union), (first_line, lines(rows.iter().filter_map(|&r| geometry(r))))];
     for (row, merged) in merged {
         if let (Some(row), Some(geometry)) = (row, merged) {
             let extent = geometry.extent();
@@ -246,7 +267,21 @@ fn merge_class<'a>(rows: &[usize], geometry: &impl Fn(usize) -> Option<&'a Geome
         }
     }
     shapes.sort_by_key(|s| s.row);
-    shapes
+    // One shape a row, as a row draws one: a row's part with no area, beside the union placed at
+    // the same row, becomes a part of it rather than being drawn over.
+    let mut one: Vec<Shape> = Vec::with_capacity(shapes.len());
+    for s in shapes {
+        match (one.last_mut(), s.geometry) {
+            (Some(last), Geometry::Polygon(more)) if last.row == s.row && matches!(last.geometry, Geometry::Polygon(_)) => {
+                if let Geometry::Polygon(parts) = &mut last.geometry {
+                    parts.extend(more);
+                }
+                last.extent = last.geometry.extent();
+            }
+            (_, geometry) => one.push(Shape { geometry, ..s }),
+        }
+    }
+    one
 }
 
 /// The polygons among `geoms` as one, their shared edges gone (`None`: none, or all empty). One
@@ -255,8 +290,8 @@ fn merge_class<'a>(rows: &[usize], geometry: &impl Fn(usize) -> Option<&'a Geome
 /// Shapes thinned each on its own (`thinned`: the tolerance they were thinned within, projection
 /// units; 0 for shapes as they are) keep different vertices of an edge they share, which leaves
 /// slivers between them: a hole no wider on average than twice that tolerance (its area at most
-/// `thinned` times its perimeter) is such a sliver, not a hole of the features, and is left out,
-/// as it would be drawn as an outline along the shared edge.
+/// `thinned` times its perimeter), where no hole of the features lies, is such a sliver and is
+/// left out, as it would be drawn as an outline along the shared edge.
 pub fn polygons<'a>(geoms: impl Iterator<Item = &'a Geometry>, thinned: f64) -> Option<Geometry> {
     let ring = |r: &Vec<Coord>| geo::LineString::from(r.iter().map(|c| geo::Coord { x: c.x, y: c.y }).collect::<Vec<_>>());
     let polys: Vec<geo::Polygon<f64>> = geoms
@@ -277,10 +312,21 @@ pub fn polygons<'a>(geoms: impl Iterator<Item = &'a Geometry>, thinned: f64) -> 
     // neighbours meet, each drawn as a ring with its outline.
     let union = rustgis_data::overlay::union_all_fine(polys.iter());
     let back = |l: &geo::LineString<f64>| l.0.iter().map(|c| Coord::new(c.x, c.y)).collect::<Vec<_>>();
-    let sliver = |l: &geo::LineString<f64>| {
+    let thin = |l: &geo::LineString<f64>| {
         use geo::{Area, Euclidean, Length};
         thinned > 0.0 && geo::Polygon::new(l.clone(), Vec::new()).unsigned_area() <= thinned * Euclidean.length(l)
     };
+    // A small hole of a feature itself (a courtyard) is kept: a thin hole is a sliver only when no
+    // hole of the features given lies where it does (their boxes mostly the same).
+    let boxes = |l: &geo::LineString<f64>| geo::BoundingRect::bounding_rect(l);
+    let own_holes: Vec<geo::Rect<f64>> = polys.iter().flat_map(|p| p.interiors()).filter(|h| thin(h)).filter_map(boxes).collect();
+    let alike = |a: &geo::Rect<f64>, b: &geo::Rect<f64>| {
+        let w = a.max().x.min(b.max().x) - a.min().x.max(b.min().x);
+        let h = a.max().y.min(b.max().y) - a.min().y.max(b.min().y);
+        let both = w.max(0.0) * h.max(0.0);
+        both > 0.0 && 2.0 * both >= a.width() * a.height() + b.width() * b.height() - both
+    };
+    let sliver = |l: &geo::LineString<f64>| thin(l) && boxes(l).is_none_or(|b| !own_holes.iter().any(|h| alike(h, &b)));
     let parts: Vec<Vec<Vec<Coord>>> = union
         .0
         .iter()
@@ -545,17 +591,26 @@ mod tests {
             Coord::new(-30.0, 100.0),
             Coord::new(-30.0, 90.0),
         ];
+        // A small one too, no wider than a sliver, but a hole of the feature.
+        let yard = vec![
+            Coord::new(-40.0, 50.0),
+            Coord::new(-36.0, 50.0),
+            Coord::new(-36.0, 54.0),
+            Coord::new(-40.0, 54.0),
+            Coord::new(-40.0, 50.0),
+        ];
         let mut east = vec![Coord::new(50.0, 0.0), Coord::new(50.0, 200.0)];
         east.extend(edge.iter().rev().copied());
         east.push(Coord::new(50.0, 0.0));
         for tol in [0.1, 0.3, 0.6, 1.0] {
-            let g = [Geometry::Polygon(vec![vec![west.clone(), courtyard.clone()]]), Geometry::Polygon(vec![vec![east.clone()]])];
+            let g =
+                [Geometry::Polygon(vec![vec![west.clone(), courtyard.clone(), yard.clone()]]), Geometry::Polygon(vec![vec![east.clone()]])];
             let thin: Vec<Geometry> = g.iter().map(|g| crate::lod::thin(g, tol)).collect();
             let Some(Geometry::Polygon(parts)) = polygons(thin.iter(), tol) else { panic!("no merge") };
-            assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [2], "tol {tol}: one shape with its courtyard");
+            assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [3], "tol {tol}: one shape with its courtyards");
             // Unfiltered, the slivers are there: what the filter is for.
             let Some(Geometry::Polygon(raw)) = polygons(thin.iter(), 0.0) else { panic!("no merge") };
-            assert!(raw.iter().map(Vec::len).sum::<usize>() >= 2, "tol {tol}");
+            assert!(raw.iter().map(Vec::len).sum::<usize>() >= 3, "tol {tol}");
         }
     }
 
@@ -578,5 +633,49 @@ mod tests {
         let g = [square(0.0, 0.0), flat, square(1.0, 0.0)];
         let shapes = merge(&[0, 1, 2], |r| g.get(r), |_| None, 0.0).unwrap();
         assert_eq!(shapes.iter().map(|s| s.row).collect::<Vec<_>>(), [0, 1], "{shapes:?}");
+    }
+
+    #[test]
+    fn a_part_with_no_area_stays_its_own_and_the_rest_of_its_row_merges() {
+        let c = |a: f64, b: f64| Coord::new(a, b);
+        let Geometry::Polygon(mut both) = square(1.0, 0.0) else { panic!("a square is a polygon") };
+        both.push(vec![vec![c(5.0, 0.0), c(6.0, 0.0), c(7.0, 0.0), c(5.0, 0.0)]]);
+        let g = [square(0.0, 0.0), Geometry::Polygon(both.clone())];
+        // First among its class, its part with no area joins the union at its row: one shape a row.
+        let first = [Geometry::Polygon(both.clone()), square(0.0, 0.0)];
+        let shapes = merge(&[0, 1], |r| first.get(r), |_| None, 0.0).unwrap();
+        assert_eq!(shapes.iter().map(|s| s.row).collect::<Vec<_>>(), [0], "{shapes:?}");
+        let Some(Geometry::Polygon(parts)) = shapes.first().map(|s| &s.geometry) else { panic!() };
+        assert_eq!(parts.len(), 2, "the union and the flat part");
+        let shapes = merge(&[0, 1], |r| g.get(r), |_| None, 0.0).unwrap();
+        assert_eq!(shapes.iter().map(|s| s.row).collect::<Vec<_>>(), [0, 1], "{shapes:?}");
+        let Some(Geometry::Polygon(flat)) = shapes.get(1).map(|s| &s.geometry) else { panic!() };
+        assert_eq!(flat.len(), 1, "only the flat part on its own");
+        let Some(Geometry::Polygon(merged)) = shapes.first().map(|s| &s.geometry) else { panic!() };
+        assert_eq!(merged.len(), 1, "the two squares as one");
+    }
+
+    #[test]
+    fn a_merge_that_comes_out_larger_than_memory_allows_is_let_go() {
+        // Six strips each way: a hole in every cell they cross around, more than they were.
+        let strip = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            let c = Coord::new;
+            Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, y1), c(x0, y1), c(x0, y0)]]])
+        };
+        let g: Vec<Geometry> = (0..6)
+            .flat_map(|i| {
+                let a = f64::from(i) * 3.0;
+                [strip(a, -1.0, a + 1.0, 17.0), strip(-1.0, a, 17.0, a + 1.0)]
+            })
+            .collect();
+        let rows: Vec<usize> = (0..g.len()).collect();
+        AT_MOST.with(|a| a.set(Some(100)));
+        let refused = merge(&rows, |r| g.get(r), |_| None, 0.0);
+        AT_MOST.with(|a| a.set(Some(1000)));
+        let made = merge(&rows, |r| g.get(r), |_| None, 0.0);
+        AT_MOST.with(|a| a.set(None));
+        assert!(refused.is_none(), "60 vertices in, more out");
+        let Some(Geometry::Polygon(p)) = made.as_ref().and_then(|s| s.first()).map(|s| &s.geometry) else { panic!("{made:?}") };
+        assert_eq!(p.first().map(Vec::len), Some(26), "outline and 25 holes");
     }
 }

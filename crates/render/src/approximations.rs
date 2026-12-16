@@ -943,7 +943,7 @@ pub(crate) fn merged_on_the_globe(name: &str) {
 /// ([`rustgis_map::Layer::merged_apart`]).
 pub(crate) fn merged_kept_not_drawn(name: &str, why: &str) {
     note_loss(
-        format!("{name}\0merged kept"),
+        format!("{name}\0merged kept\0{why}"),
         LossCode::ApproximatedMergedFeatures,
         format!("{name}: it draws its features apart, not merged, while {why}"),
     );

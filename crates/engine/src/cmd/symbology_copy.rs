@@ -402,6 +402,10 @@ fn put_features(l: &mut Layer, look: &FeatureLook) -> super::items::LabelsPut {
     l.stroke_levels = look.stroke_levels;
     l.fill_outline_level = look.fill_outline_level;
     l.merged = look.merged;
+    if !l.merged {
+        // Its kept merge goes now, as when the setting is turned off.
+        l.release_merged();
+    }
     l.marker_rotation.clone_from(&look.marker_rotation);
     l.diagram.clone_from(&look.diagram);
     l.symbol_by.clone_from(&look.symbol_by);

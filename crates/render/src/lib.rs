@@ -6105,7 +6105,9 @@ fn render_frame_attempt(
         }
     }
     let _sprites_used_guard = SpritesUsedGuard;
-    let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode);
+    // A globe drape draws merged layers apart: no layer's picture is kept from it or put into it,
+    // so a flat map's merged picture and a drape's apart one are never mistaken for each other.
+    let layer_pics_mode = cached.as_ref().is_some_and(|p| p.layer_pics_mode) && !DRAPING_GLOBE.with(std::cell::Cell::get);
     let mut active_layer_pic: Option<LayerPicMark> = None;
     let mut captured_layer_pics: Vec<frame_cache::LayerPic> = Vec::new();
     let mut layer_pic_bytes: usize = 0;
@@ -7436,7 +7438,7 @@ fn render_frame_attempt(
             // with the layer while the rows, their shapes and the map stay. Fills, strokes and levels
             // draw from `drawn` and `drawn_extents`; labels, diagrams, the selection and label
             // obstacles (each its own feature's, as its own label is let past it) from the features
-            // themselves (`unmerged`). On the flat map: the globe, its drape too, draws the features. A
+            // themselves (`unmerged`). On the flat map only: the globe and its drape draw them apart. A
             // layer read in place draws apart, as its batches and views change every frame, and so
             // does one larger than memory allows merging; all three said.
             if let Some(why) = layer.merged_apart() {
@@ -7460,7 +7462,12 @@ fn render_frame_attempt(
                     let view = format!("{key}\0{:?}\0{display_only}", rustgis_map::lod::level(thin_tol));
                     // The tolerance the shapes merged were thinned within: none for the projected
                     // shapes themselves.
-                    let thinned = if !display_only && layer.thinned_cache(thin_tol).same(layer.projected_cache()) { 0.0 } else { thin_tol };
+                    let thinned = if !display_only && layer.thinned_cache(thin_tol).same(layer.projected_cache()) {
+                        0.0
+                    } else {
+                        // The tolerance of the level kept, as the view key holds the level only.
+                        rustgis_map::lod::level(thin_tol).map_or(thin_tol, rustgis_map::lod::tolerance)
+                    };
                     let made = layer.merged_shapes(
                         &kept,
                         |r| unmerged.get(r).copied().flatten(),
@@ -10875,7 +10882,15 @@ fn render_globe_drape_drawn(map: &mut Map, view: &View, boxes: &[Extent], max_si
     let max_side = f64::from(max_side.clamp(64, 8192));
     let projection = std::mem::replace(&mut map.projection, rustgis_map::Projection::WebMercator);
     // Drawn for the globe, flat: merged features draw apart, as the globe draws them.
-    let draping = DRAPING_GLOBE.with(|d| d.replace(true));
+    // The flag is put back on the way out, a panic too: the flat map drawn on this thread after
+    // merges again.
+    struct Draping(bool);
+    impl Drop for Draping {
+        fn drop(&mut self) {
+            DRAPING_GLOBE.with(|d| d.set(self.0));
+        }
+    }
+    let _draping = Draping(DRAPING_GLOBE.with(|d| d.replace(true)));
     // Edits' and labels' places shown as these patches draw them, through longitude/latitude.
     map.note_shown_system();
     let (display, lock) = (map.label_display, map.label_lock.take());
@@ -10905,7 +10920,6 @@ fn render_globe_drape_drawn(map: &mut Map, view: &View, boxes: &[Extent], max_si
         }
     }
     map.projection = projection;
-    DRAPING_GLOBE.with(|d| d.set(draping));
     map.note_shown_system();
     map.label_display = display;
     map.label_lock = lock;

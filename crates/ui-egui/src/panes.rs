@@ -5316,6 +5316,8 @@ fn merge_features_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map
 fn merged_but_apart(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t: &Tokens) {
     let text = if l.merged_apart().is_some() {
         tl!("Not merged while features are styled one by one (by expression, by field or proportional) or extruded")
+    } else if l.merged_apart_on(globe).is_some() && l.source.is_some() && globe {
+        tl!("Not merged while read in place from its file and on the globe: Load All Features and the flat map merge them")
     } else if l.merged_apart_on(globe).is_some() && l.source.is_some() {
         tl!("Not merged while read in place from its file: Load All Features merges them")
     } else if l.merged_apart_on(globe).is_some() {

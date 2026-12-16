@@ -1607,7 +1607,7 @@ impl Layer {
             .renderer
             .expression()
             .is_some()
-            .then(|| (env.map_scale.map(f64::to_bits), env.page.as_ref().map(|p| (p.feature_id, p.number))));
+            .then(|| (env.map_scale.map(f64::to_bits), env.page.as_ref().map(|p| (p.feature_id, p.number, p.name.clone()))));
         let key = merge::Key {
             shapes: shapes.0,
             count: shapes.1,
@@ -2252,6 +2252,16 @@ impl Layer {
     /// frame's snapshot too), for a system short of memory: the next drawing merges again.
     pub fn release_merged(&mut self) {
         self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    /// Whether a merge of its features is kept ([`Layer::release_merged`] lets it go).
+    pub fn holds_merged(&self) -> bool {
+        self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).holds()
+    }
+
+    /// Whether `other` (an undo step's copy of a layer) shares this layer's merged features.
+    pub fn shares_merged_with(&self, other: &Layer) -> bool {
+        std::sync::Arc::ptr_eq(&self.merged_shapes, &other.merged_shapes)
     }
 
     /// Takes the projected geometry cache `other` (a copy of this layer, such as one drawn off

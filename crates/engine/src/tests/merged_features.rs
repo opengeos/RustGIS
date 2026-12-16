@@ -2,6 +2,7 @@
 //! how it is saved, and what requires `features-merged`.
 
 use super::*;
+use crate::render;
 
 fn merged(s: &Session, name: &str) -> Option<bool> {
     s.map().layer_by_name(name).map(|l| l.merged)
@@ -89,4 +90,35 @@ fn on_the_globe_the_answer_says_apart() {
     let answer = s.run("layer.mergeFeatures", &json!({"layer": "Countries", "on": true})).unwrap();
     assert_eq!((&answer["on"], &answer["drawn"]), (&json!(true), &json!(false)));
     assert!(answer["why"].as_str().unwrap().contains("globe"), "{answer}");
+}
+
+/// Release Memory lets a merge go where an Undo or Redo step holds it and no layer shown shares
+/// it: hidden, released, undone, drawn, redone and released again, the step undone to holds none.
+#[test]
+fn release_memory_lets_go_of_a_merge_undo_steps_hold() {
+    let mut s = world();
+    s.run("layer.mergeFeatures", &json!({"layer": "Countries", "on": true})).unwrap();
+    let draw = |s: &mut Session| {
+        let mut map = s.map().clone();
+        let view = render::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
+        render::render_placed(&mut map, &view).unwrap();
+    };
+    let held = |s: &Session| s.map().layer_by_name("Countries").unwrap().holds_merged();
+    draw(&mut s);
+    assert!(held(&s), "drawn, the merge is kept");
+    s.run("layer.visibility", &json!({"layer": "Countries", "visible": false})).unwrap();
+    s.release_memory();
+    s.run("edit.undo", &json!({})).unwrap();
+    draw(&mut s);
+    assert!(held(&s), "shown again and drawn");
+    s.run("edit.redo", &json!({})).unwrap();
+    s.release_memory();
+    let in_steps = s
+        .undo
+        .iter()
+        .chain(&s.redo)
+        .flat_map(|step| step.0.maps.iter().flat_map(|m| &m.layers))
+        .filter(|l| l.name == "Countries" && l.holds_merged())
+        .count();
+    assert_eq!(in_steps, 0, "no step keeps a merge");
 }
