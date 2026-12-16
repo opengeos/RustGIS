@@ -1502,7 +1502,11 @@ fn walk_files(
             Judged::Passed if matches!(ext, "qml" | "sld") => styles.push(stem.to_string()),
             Judged::Passed => {}
             Judged::Unrecognised => *left.entry(LeftOut::Unrecognised).or_default() += 1,
-            Judged::Text => *left.entry(LeftOut::Text).or_default() += 1,
+            // It may be a table, which takes the style beside it when added by itself.
+            Judged::Text => {
+                *left.entry(LeftOut::Text).or_default() += 1;
+                datasets.insert(stem.to_string());
+            }
         }
     }
     // A style beside a dataset isn't applied to it: counted. One beside nothing is passed over.

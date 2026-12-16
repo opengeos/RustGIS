@@ -753,3 +753,48 @@ fn a_style_beside_a_dataset_in_a_package_is_said_to_be_left_out() {
     let notices = s.notices_since(mark);
     assert!(notices.iter().any(|n| n.text.contains("Towns.lpkx: 1 style left out")), "{notices:?}");
 }
+
+/// Datasets whose errors are too long to say together are still counted, with the first few whole.
+#[test]
+fn datasets_under_a_long_path_that_can_t_be_listed_are_still_counted() {
+    let dir = dir("package-unlisted-long");
+    let path = dir.0.join("Broken.ppkx");
+    let towns = point("A", 1.0, 2.0);
+    let deep = ["a", "b", "c", "d"].map(|part| part.repeat(190)).join("/");
+    let names: Vec<String> = (0..12).map(|i| format!("p30/{deep}/broken{i:02}.gpkg")).collect();
+    let mut files = vec![("esriinfo/item.pkinfo", PKINFO), ("p30/towns.geojson", towns.as_str())];
+    files.extend(names.iter().map(|name| (name.as_str(), "not a GeoPackage")));
+    std::fs::write(&path, package(&files)).unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    let listed = s.run("info.fileLayers", &json!({"path": path.display().to_string()})).unwrap();
+    let said = listed["unlistedSaid"].as_str().unwrap();
+    assert!(said.contains("the layers of 12 datasets couldn't be listed"), "{said}");
+    assert!(said.contains("broken00.gpkg (") && said.contains("broken01.gpkg (") && said.ends_with("; …"), "{said}");
+    assert!(s.notices_since(mark).iter().any(|n| n.text == said), "{said}");
+}
+
+/// A text file may be a table: added by itself it takes the style beside it, so a package's is
+/// said to be left out as the text file is.
+#[test]
+fn a_style_beside_a_text_file_in_a_package_is_said_to_be_left_out() {
+    let dir = dir("package-text-style");
+    let path = dir.0.join("Stations.lpkx");
+    let table = "id,name,x,y\n1,A,10,20\n2,B,11,21\n";
+    let style = r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#;
+    let towns = point("A", 1.0, 2.0);
+    let files =
+        [("esriinfo/item.pkinfo", PKINFO), ("p30/towns.geojson", towns.as_str()), ("p30/stations.txt", table), ("p30/stations.qml", style)];
+    std::fs::write(&path, package(&files)).unwrap();
+    let mut s = session(&dir);
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    // By itself, from the folder the package was unpacked to, its style is applied.
+    let file = dir.0.join("Packages/Stations/p30/stations.txt");
+    let added = s.run("layer.addData", &json!({"path": file.display().to_string()})).unwrap();
+    assert!(added["qgisStyle"]["file"].as_str().is_some_and(|f| f.ends_with("stations.qml")), "{added}");
+    let opacity = s.map().layers.iter().find(|l| l.name == "stations").map_or(1.0, |l| l.opacity());
+    assert!((opacity - 0.4).abs() < 1e-6, "{opacity}: {added}");
+    assert!(said.iter().any(|text| text == "Stations.lpkx: 1 style left out; its data is added without them"), "{said:?}");
+}
