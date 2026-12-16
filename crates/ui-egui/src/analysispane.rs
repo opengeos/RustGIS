@@ -400,12 +400,14 @@ fn georef_table(ui: &mut Ui, rows: &mut Vec<(bool, [String; 4])>) {
         for w in widths {
             table = table.column(egui_extras::Column::exact(w));
         }
+        // The heading of each coordinate is the name of the cells under it, for a screen reader.
+        let mut head_ids = Vec::new();
         table
             .column(egui_extras::Column::exact(24.0))
             .header(height, |mut header| {
                 header.col(|_| {});
                 for h in &heads {
-                    header.col(|ui| drop(ui.label(egui::RichText::new(h.to_string()).small().weak())));
+                    header.col(|ui| head_ids.push(ui.label(egui::RichText::new(h.to_string()).small().weak()).id));
                 }
             })
             .body(|body| {
@@ -419,8 +421,11 @@ fn georef_table(ui: &mut Ui, rows: &mut Vec<(bool, [String; 4])>) {
                         used.on_hover_text(tl!("Use this point"));
                     });
                     // The column and row are whole numbers, narrow; the coordinates take the room.
-                    for cell in cells.iter_mut() {
-                        row.col(|ui| drop(ui.add_sized([ui.available_width(), height], egui::TextEdit::singleline(cell))));
+                    for (cell, head) in cells.iter_mut().zip(&head_ids) {
+                        row.col(|ui| {
+                            let edit = ui.add_sized([ui.available_width(), height], egui::TextEdit::singleline(cell));
+                            edit.labelled_by(*head);
+                        });
                     }
                     row.col(|ui| {
                         if ui.small_button("×").on_hover_text(tl!("Remove Point")).clicked() {
