@@ -46673,7 +46673,7 @@ fn a_window_opens_database_layers_off_the_frame() {
     assert!(third.error.is_some() && !third.login);
     assert!(t.notices.iter().any(|n| n.text.contains("2 layer(s)") && n.text.contains("Production GIS")));
     // The database no saved connection reads says what it couldn't open.
-    assert!(t.notices.iter().any(|n| n.text.contains("1 layer(s) reading a database couldn't be opened")), "{:?}", t.notices);
+    assert!(t.notices.iter().any(|n| n.text.contains("1 layer could not be read")), "{:?}", t.notices);
     assert_eq!(t.run("connection.list", &Value::Null).unwrap()["connections"][0]["waiting"], 2);
 }
 
@@ -46913,9 +46913,10 @@ fn a_refusal_landing_keeps_the_login_given_since() {
     assert_eq!(*server.passwords.lock().unwrap(), ["first"]);
     assert!(t.map().layers.iter().take(2).all(|l| l.source.as_ref().is_some_and(|src| src.login && !src.is_open())));
     assert!(
-        t.notices
-            .iter()
-            .any(|n| n.text.starts_with("2 layer(s) reading the database of the connection 'Production GIS' were refused the login")),
+        t.notices.iter().any(|n| n.error
+            && n.text.starts_with("[error.source-access-denied]")
+            && n.text.contains("2 layers")
+            && n.text.contains("Production GIS")),
         "{:?}",
         t.notices
     );
@@ -47022,14 +47023,18 @@ fn a_refusal_landing_after_a_newer_login_says_the_other_failures() {
     let layers: Vec<_> = t.map().layers.iter().take(2).map(|l| l.source.as_ref().unwrap()).collect();
     assert!(!layers[0].login && layers[0].error.is_some() && layers[1].login, "{:?}", layers.iter().map(|l| &l.error).collect::<Vec<_>>());
     assert!(
-        t.notices
-            .iter()
-            .any(|n| n.text.starts_with("1 layer(s) reading the database of the connection 'Production GIS' were refused the login")),
+        t.notices.iter().any(|n| n.error
+            && n.text.starts_with("[error.source-access-denied]")
+            && n.text.contains("1 layer")
+            && n.text.contains("Production GIS")),
         "{:?}",
         t.notices
     );
     assert!(
-        t.notices.iter().any(|n| n.error && n.text.starts_with("1 other layer(s) of the database still can't be read: ")),
+        t.notices.iter().any(|n| n.error
+            && rustgis_data::error::ErrorCode::from_message(&n.text).is_none()
+            && n.text.contains("1 layer could not be read")
+            && n.text.contains("Production GIS")),
         "{:?}",
         t.notices
     );
@@ -47070,7 +47075,7 @@ fn a_database_open_stopped_by_a_rolled_back_replacement_waits_for_a_login() {
         "{:?}",
         t.notices
     );
-    assert!(t.notices.iter().any(|n| n.text.contains("1 layer(s) reading a database couldn't be opened")), "{:?}", t.notices);
+    assert!(t.notices.iter().any(|n| n.text.contains("1 layer could not be read")), "{:?}", t.notices);
 }
 
 /// A database layer whose address has no key to group and log in by (a keyword DSN saved
@@ -47107,12 +47112,56 @@ fn a_database_without_a_saved_connection_says_its_refusals_and_failures() {
     server.let_go();
     land_databases(&mut t);
     assert!(t.map().layers[1].source.as_ref().is_some_and(|src| src.login));
-    assert!(t.notices.iter().any(|n| n.text.starts_with("1 layer(s) reading a database were refused the login")), "{:?}", t.notices);
     assert!(
-        t.notices.iter().any(|n| n.error && n.text.starts_with("1 other layer(s) reading a database couldn't be opened: ")),
+        t.notices
+            .iter()
+            .any(|n| n.error && n.text.starts_with("[error.source-access-denied]") && n.text.contains("1 layer could not be read")),
         "{:?}",
         t.notices
     );
+    assert!(
+        t.notices.iter().any(|n| n.error
+            && rustgis_data::error::ErrorCode::from_message(&n.text).is_none()
+            && n.text.contains("1 layer could not be read")),
+        "{:?}",
+        t.notices
+    );
+    assert_eq!(server.accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    for layer in t.map().layers.iter().take(2) {
+        let src = layer.source.as_ref().unwrap();
+        let code = rustgis_data::error::ErrorCode::from_message(src.error.as_ref().unwrap());
+        assert_eq!(code, src.login.then_some(rustgis_data::error::ErrorCode::SourceAccessDenied));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn synchronous_database_open_reports_unretried_failures_once() {
+    if isolate_process_test("tests::synchronous_database_open_reports_unretried_failures_once") {
+        return;
+    }
+    use rustgis_data::error::ErrorCode;
+    let server = HeldPostgres::starting(0, true);
+    let mut s = Session::new(Project::default());
+    s.in_place_wait = true;
+    s.run("project.openText", &json!({"text":database_project(&server.dsn(), 2, 0)})).unwrap();
+    let errors: Vec<_> = s.notices.iter().filter(|n| n.error).collect();
+    assert_eq!(errors.len(), 2, "{:?}", s.notices);
+    assert_eq!(errors.iter().filter(|n| ErrorCode::from_message(&n.text) == Some(ErrorCode::SourceAccessDenied)).count(), 1);
+    assert_eq!(errors.iter().filter(|n| ErrorCode::from_message(&n.text).is_none()).count(), 1);
+    for layer in s.map().layers.iter().take(2) {
+        assert!(errors.iter().any(|n| n.text.contains(&layer.name)), "{:?}", s.notices);
+    }
+    assert_eq!(server.accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let count = s.notices.len();
+    crate::cmd::connections::resolve_project(&mut s);
+    s.notice_landed_pixels();
+    assert_eq!(s.notices.len(), count);
+    assert_eq!(server.accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    s.map_mut().layers[0].source.as_mut().unwrap().require_reconnect();
+    crate::cmd::connections::resolve_project(&mut s);
+    assert_eq!(s.notices.len(), count, "waiting for authorized reconnect is not a new opening failure");
+    assert_eq!(server.accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// Every copy of a layer duplicated while it opened takes what landed; each open is said once.
@@ -48000,4 +48049,40 @@ fn composite_array_visibility_preserves_list_and_default_targets() {
         assert!(!s.map().layer(countries).unwrap().visible);
         assert_eq!(s.active_layer, Some(countries));
     }
+}
+
+#[test]
+fn landed_local_source_notices_group_codes_and_clear_after_recovery() {
+    use rustgis_data::error::ErrorCode;
+    let mut t = world();
+    for (i, layer) in t.map_mut().layers.iter_mut().take(3).enumerate() {
+        let mut source: rustgis_map::source::SourceLayer =
+            serde_json::from_value(json!({"path":format!("/missing/source-{i}.geojson")})).unwrap();
+        let code = if i < 2 { ErrorCode::FileNotFound } else { ErrorCode::PermissionDenied };
+        source.error = Some(code.message(format!("original detail {i}")));
+        layer.source = Some(source);
+    }
+    t.notices.clear();
+    t.notice_landed_pixels();
+    let failures: Vec<_> = t.notices.iter().filter(|n| n.error).collect();
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    let missing = failures.iter().find(|n| ErrorCode::from_message(&n.text) == Some(ErrorCode::FileNotFound)).unwrap();
+    assert!(missing.text.contains("2 linked layers"), "{}", missing.text);
+    assert!(
+        missing.text.starts_with("[error.file-not-found] 2 linked layers could not be read. The source file could not be found.\n\n"),
+        "{}",
+        missing.text
+    );
+    assert!(missing.text.contains("/missing/source-0.geojson") && missing.text.contains("original detail 1"));
+    assert_eq!(missing.text.matches("[error.file-not-found]").count(), 1);
+    let denied = failures.iter().find(|n| ErrorCode::from_message(&n.text) == Some(ErrorCode::PermissionDenied)).unwrap();
+    assert!(denied.text.contains("1 linked layer") && denied.text.contains("original detail 2"));
+    t.notices.clear();
+    t.notice_landed_pixels();
+    assert!(!t.notices.iter().any(|n| n.error));
+    for layer in t.map_mut().layers.iter_mut().take(3) {
+        layer.source.as_mut().unwrap().clear_error();
+    }
+    t.notice_landed_pixels();
+    assert!(!t.notices.iter().any(|n| n.error));
 }
