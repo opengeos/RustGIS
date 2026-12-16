@@ -625,11 +625,11 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
-A map frame shaped by a layer's polygons was cut to a thinned outline of them, as a block diagram cut to polygons is: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides.
+A map frame shaped by a layer's polygons was cut to a thinned outline of them: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides; or an inward buffer closed holes of the polygons no wider than 0.3 mm on the page, which it would have widened.
 
 **Where you see it:** adding a map frame shaped by a layer's polygons, or changing its shape or map (`layout.addFrame`, `layout.update`), and drawing or exporting its layout. The notice names the frame, the layer and what was left out.
 
-**What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons.
+**What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for a closed hole, draw the frame at a larger scale.
 
 ### `changed.grid-type-step` { #changed.grid-type-step }
 

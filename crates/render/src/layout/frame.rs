@@ -1,5 +1,7 @@
 //! Map frames: their picture, outline and georeferenced viewports.
 
+use std::sync::{Arc, Mutex, Weak};
+
 use super::*;
 
 /// A map frame's map, `w` × `h` points at `ppp` pixels a point, labels and attribution included:
@@ -75,18 +77,169 @@ impl Drawn<'_> {
 
 /// The rings of the polygons a frame `shape`d by a layer of `map` takes (#3457), as the frame drawn
 /// for `view` shows them, in its unit square: [`crate::terrain::Outline::of`]'s, a block diagram's
-/// cut, outer rings one way round and holes the other, so a hole is cut and polygons that overlap
-/// are drawn as one; grown or shrunk by the shape's buffer, millimetres on a frame `size` mm wide
-/// and high on the page; each cut to the box. `None` for any other shape; an error says why the
-/// frame is drawn as its rectangle instead.
-// shortcut: the outline is thinned as a block's (corners closer than 1/2000 of its longer side
-// left out), not at the frame's scale, and in Web Mercator, so it stops at 85.05° north and
-// south; a globe's frame isn't shaped yet. A buffer is worked out again at each draw.
+/// cut, or ones thinned for the frame where those are too coarse for it ([`fine_enough`]); outer
+/// rings one way round and holes the other, so a hole is cut and polygons that overlap are drawn as
+/// one; grown or shrunk by the shape's buffer, millimetres on a frame `size` mm wide and high on the
+/// page; each cut to the box. `None` for any other shape; an error says why the frame is drawn as
+/// its rectangle instead.
+///
+/// What the shape leaves of the polygons is said, for the frame being drawn.
+// shortcut: the outline is in Web Mercator, so it stops at 85.05° north and south; a globe's
+// frame isn't shaped yet. A buffer is worked out again at each draw.
 pub(super) fn layer_rings(map: &Map, view: &View, shape: &FrameShape, size: (f64, f64)) -> Option<Result<Vec<Vec<(f64, f64)>>, String>> {
     let FrameShape::Layer { layer, filter, buffer } = shape else { return None };
-    Some(placed_rings(map, view, layer, filter.as_deref(), *buffer, size))
+    Some(placed_rings(map, view, layer, filter.as_deref(), *buffer, size).map(|(rings, lost)| {
+        // Said at each draw and export.
+        if let Some(lost) = lost {
+            crate::approximations::frame_shape_thinned(&lost);
+        }
+        rings
+    }))
 }
 
+/// How far apart on the page (mm) two corners in a row of the block's outline may be taken for a
+/// frame. Neighbours' shared border, thinned from each side on its own, strays from the line by no
+/// more than that on either side, so the gaps it leaves stay under what a buffer closes
+/// ([`BUFFER_CLOSES_MM`]), with room for a tilted frame's nearer ground.
+const OUTLINE_SPACING_MM: f64 = 0.1;
+
+/// How far apart they are taken when the outline is made for the frame ([`on_frame`]).
+const FRAME_SPACING_MM: f64 = 0.05;
+
+/// The edge of a world projection's map, which draws a polygon across it in pieces at its two
+/// sides; placed whole, the ring would join them across the map, so it can't shape a frame.
+fn map_edge(map: &Map) -> Option<rustgis_map::projection::Edge> {
+    match &map.flat() {
+        rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
+        rustgis_map::projection::Flat::Mercator => None,
+    }
+}
+
+/// Whether a ring in Web Mercator crosses the `edge` of its map ([`map_edge`]).
+fn cut_by_edge(ring: &[Coord], edge: Option<&rustgis_map::projection::Edge>) -> bool {
+    edge.is_some_and(|edge| crosses_edge(&ring.iter().map(|c| rustgis_geom::merc_to_lonlat(*c)).collect::<Vec<_>>(), edge))
+}
+
+/// Where `map` seen by `view` shows a place in Web Mercator, in the frame's unit square.
+fn placed(map: &Map, view: &View, c: Coord) -> Option<(f64, f64)> {
+    let (w, h) = (view.width.max(1e-9), view.height.max(1e-9));
+    let at = map.to_map(rustgis_geom::merc_to_lonlat(c)).and_then(|c| view.camera.try_to_screen(c, w, h))?;
+    Some((at.0 / w, at.1 / h))
+}
+
+/// Whether the block's `outline` will do for a frame `w` × `h` mm: it holds every ring (it leaves
+/// the smallest out past 65 535 sides, which may be the frame's own), and its spacing, taken where
+/// the frame shows its middle and corners, is at most [`OUTLINE_SPACING_MM`] there. So it is for
+/// polygons that fit an ordinary page; for ones reaching far past the frame, or a large page, not.
+fn fine_enough(map: &Map, view: &View, outline: &crate::terrain::Outline, (w, h): (f64, f64)) -> bool {
+    if outline.dropped() > 0 {
+        return false;
+    }
+    let spacing = outline.spacing().0;
+    let on_page = |(u, v): (f64, f64)| {
+        let at = view.camera.to_map(u * view.width, v * view.height, view.width, view.height);
+        let here = rustgis_geom::lonlat_to_merc(map.to_lonlat(at)?);
+        let from = placed(map, view, here)?;
+        let far = [(spacing, 0.0), (0.0, spacing)].map(|(x, y)| {
+            placed(map, view, Coord::new(here.x + x, here.y + y))
+                .map_or(f64::INFINITY, |to| ((to.0 - from.0) * w).hypot((to.1 - from.1) * h))
+        });
+        Some(far[0].max(far[1]))
+    };
+    [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().filter_map(on_page).all(|mm| mm <= OUTLINE_SPACING_MM)
+}
+
+/// What an outline made for a frame depends on: the layer's name and queries, the map's projection,
+/// the view's camera and size, and the frame's size and buffer.
+type FramedBy = (String, Option<String>, Option<String>, rustgis_map::Projection, rustgis_map::Camera, [f64; 5]);
+
+/// The outlines made last for frames ([`on_frame`]), with the rows each was made of, so a page drawn
+/// again reads the layer again only after an edit, or with the frame's map moved or the frame resized
+/// (or at each draw, with more than [`FRAMED_MOST`] such frames drawn in turn). `None` for one that
+/// can't be made, so it isn't tried again.
+static FRAMED: Mutex<Vec<(Weak<rustgis_data::Table>, FramedBy, Option<Arc<crate::terrain::Outline>>)>> = Mutex::new(Vec::new());
+
+/// How many of them are kept, of at most 65 535 sides each.
+const FRAMED_MOST: usize = 4;
+
+/// The outline of `layer`'s polygons made for a frame `w` × `h` mm ([`crate::terrain::Outline::on_page`]):
+/// in its millimetres, y up from its top, for polygons whose block's outline isn't
+/// [`fine_enough`], cut round the frame and the reach of `buffer`. `None` when it can't be made (a
+/// polygon anywhere in the layer can't be placed, or crosses the map's edge; none lies on the frame),
+/// or the draw is no longer wanted: the block's outline is then used.
+///
+/// One pass over the layer's rows and the picked polygons' corners.
+fn on_frame(
+    map: &Map,
+    view: &View,
+    layer: &str,
+    filter: Option<&str>,
+    buffer: f64,
+    (w, h): (f64, f64),
+) -> Option<Arc<crate::terrain::Outline>> {
+    let l = crate::terrain::walls_layer(map, layer)?;
+    let rows = l.dataset.features.allocation_key();
+    let sizes = [view.width, view.height, w, h, buffer];
+    let by = (l.name.clone(), l.definition_query.clone(), filter.map(str::to_string), map.projection.clone(), view.camera, sizes);
+    if let Some(o) = FRAMED.lock().ok().and_then(|kept| kept.iter().find(|k| k.0.ptr_eq(&rows) && k.1 == by).map(|k| k.2.clone())) {
+        return o;
+    }
+    let shown = Extent::new(0.0, -h, w, 0.0).padded(0.0, buffer.abs());
+    // Past what [`buffered`] cuts to.
+    let around = crate::terrain::Around { shown, cut: shown.padded(0.0, 2.0) };
+    let edge = map_edge(map);
+    let place = |ring: Vec<Coord>| {
+        if cut_by_edge(&ring, edge.as_ref()) {
+            return None;
+        }
+        ring.into_iter().map(|c| placed(map, view, c).map(|(x, y)| Coord::new(x * w, -y * h))).collect()
+    };
+    let o = crate::terrain::Outline::on_page(map, (layer, filter), around, FRAME_SPACING_MM, place, stopped).map(Arc::new);
+    // Stopped, it may lack the rows after.
+    if stopped() {
+        return None;
+    }
+    if let Ok(mut kept) = FRAMED.lock() {
+        kept.retain(|k| k.0.strong_count() > 0);
+        if kept.len() >= FRAMED_MOST {
+            kept.remove(0);
+        }
+        kept.push((rows, by, o.clone()));
+    }
+    o
+}
+
+/// Whether the draw on this thread is no longer wanted, or the export it is for was cancelled.
+fn stopped() -> bool {
+    crate::cancel::requested() || rustgis_data::progress::check().is_err()
+}
+
+/// What thinning leaves out of the shape of the map frame `e`, or why its polygons can't shape it,
+/// as far as their outline says before the frame is drawn: what only its drawing can tell (polygons
+/// outside it, or thinned at its own scale) is said then. Nothing for any other shape.
+pub fn frame_shape_lost(map: &Map, e: &rustgis_map::layout::Element) -> Option<Result<String, String>> {
+    let ElementKind::MapFrame { center, scale, bearing, pitch, shape: FrameShape::Layer { layer, filter, .. }, .. } = &e.kind else {
+        return None;
+    };
+    if map.projection.is_globe() {
+        return Some(Err(GLOBE_UNSHAPED.into()));
+    }
+    let Some(outline) = crate::terrain::Outline::of(map, layer, filter.as_deref()) else {
+        return Some(Err(unshaped_reason(map, layer, filter.as_deref())));
+    };
+    let view = shape_view(e, rustgis_map::layout::frame_camera(map, *center, *scale, *bearing, *pitch));
+    fine_enough(map, &view, &outline, (e.w, e.h)).then(|| outline.simplified(layer, "map frame"))?.map(Ok)
+}
+
+/// The view the map frame `e` draws with `camera`, as far as its shape goes.
+fn shape_view(e: &rustgis_map::layout::Element, camera: rustgis_map::Camera) -> View {
+    View { width: e.w * PT_PER_MM, height: e.h * PT_PER_MM, pixels_per_point: 1.0, camera, sky: false }
+}
+
+/// Why a frame on a globe is drawn as its rectangle.
+const GLOBE_UNSHAPED: &str = "a frame on a globe isn't shaped by polygons yet";
+
+/// The rings of a frame shaped by `layer` ([`layer_rings`]), with what they leave out of it.
 fn placed_rings(
     map: &Map,
     view: &View,
@@ -94,46 +247,60 @@ fn placed_rings(
     filter: Option<&str>,
     buffer: f64,
     size: (f64, f64),
-) -> Result<Vec<Vec<(f64, f64)>>, String> {
+) -> Result<(Vec<Vec<(f64, f64)>>, Option<String>), String> {
     if map.projection.is_globe() {
-        return Err("a frame on a globe isn't shaped by polygons yet".into());
+        return Err(GLOBE_UNSHAPED.into());
     }
     let outline = crate::terrain::Outline::of(map, layer, filter).ok_or_else(|| unshaped_reason(map, layer, filter))?;
-    let (w, h) = (view.width.max(1e-9), view.height.max(1e-9));
-    let mut placed = Vec::new();
-    // A world projection's map draws a polygon across its edge in pieces at its two sides; placed
-    // whole, the ring would join them across the map, so it is refused.
-    let edge = match &map.flat() {
-        rustgis_map::projection::Flat::Custom(p) => p.edge().copied(),
-        rustgis_map::projection::Flat::Mercator => None,
-    };
+    let mut rings = Vec::new();
+    let edge = map_edge(map);
     for ring in outline.rings() {
-        let lonlat: Vec<Coord> = ring.map(rustgis_geom::merc_to_lonlat).collect();
-        if let Some(edge) = edge
-            && crosses_edge(&lonlat, &edge)
-        {
+        let ring: Vec<Coord> = ring.collect();
+        if cut_by_edge(&ring, edge.as_ref()) {
             return Err(format!("a polygon of '{layer}' crosses the edge of the frame's map, which draws it in two pieces"));
         }
-        let ring = lonlat
+        let ring = ring
             .iter()
-            .map(|c| {
-                let at = map.to_map(*c).and_then(|c| view.camera.try_to_screen(c, w, h));
-                at.map(|(x, y)| (x / w, y / h))
-            })
+            .map(|c| placed(map, view, *c))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| format!("the frame's map can't place all of '{layer}''s polygons"))?;
-        placed.push(ring);
+        rings.push(ring);
     }
+    // Polygons reaching far past the frame are read again for it, as it shows them.
+    let mut lost = Vec::new();
+    let own = (!fine_enough(map, view, &outline, size)).then(|| on_frame(map, view, layer, filter, buffer, size)).flatten();
+    let outline = match &own {
+        Some(own) => {
+            let (w, h) = (size.0.max(1e-9), size.1.max(1e-9));
+            rings = own.rings().map(|r| r.map(|c| (c.x / w, -c.y / h)).collect()).collect();
+            lost.extend(own.simplified_by(layer, "map frame", &format!("{:.2} mm on the page", own.spacing().0)));
+            own
+        }
+        None => {
+            lost.extend(outline.simplified(layer, "map frame"));
+            &*outline
+        }
+    };
     // Only an inward buffer takes off the frame polygons that were on it.
-    let shrunk_off = buffer < 0.0 && in_box(&placed).1.abs() > 1e-9;
+    let shrunk_off = buffer < 0.0 && in_box(&rings).1.abs() > 1e-9;
     if buffer != 0.0 {
-        placed = buffered(&placed, buffer, size).map_err(|corners| {
+        let whole = buffered(&rings, buffer, size).map_err(|corners| {
             format!(
                 "a buffer of {buffer} mm round the {corners} corners of the polygons of '{layer}' is too much to work out: use a smaller buffer, or a filter that takes fewer polygons"
             )
         })?;
+        // Once the buffer is worked out, so one refused costs no more.
+        let closed = if buffer < 0.0 { closed_holes(outline, &rings, buffer, size) } else { 0 };
+        rings = whole;
+        if closed > 0 {
+            lost.push(format!(
+                "{closed} hole(s) of '{layer}' no wider than {} mm on the page were closed, where the inward buffer of {} mm would have widened them",
+                2.0 * BUFFER_CLOSES_MM,
+                -buffer
+            ));
+        }
     }
-    let (rings, held) = in_box(&placed);
+    let (rings, held) = in_box(&rings);
     if held.abs() <= 1e-9 {
         // Wholly outside the frame, or round it with the frame in a hole, they would leave it blank.
         return Err(if shrunk_off {
@@ -142,11 +309,43 @@ fn placed_rings(
             format!("the polygons of '{layer}' it takes lie wholly outside the frame")
         });
     }
-    // What thinning the polygons left out of the shape, said at each draw and export.
-    if let Some(lost) = outline.simplified(layer, "map frame") {
-        crate::approximations::frame_shape_thinned(&lost);
-    }
-    Ok(rings)
+    Ok((rings, (!lost.is_empty()).then(|| lost.join("; "))))
+}
+
+/// How many of `outline`'s holes, its rings placed as `rings` in a frame `w` × `h` mm, an inward
+/// `buffer` closes ([`BUFFER_CLOSES_MM`]) where an exact one would have widened them into it. A hole
+/// is a ring of its own, so it is told apart from the gaps thinning leaves between neighbours; one
+/// another polygon fills is no hole of the shape.
+fn closed_holes(outline: &crate::terrain::Outline, rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64)) -> usize {
+    let reach = Extent::new(0.0, 0.0, w, h).padded(0.0, buffer.abs());
+    let closes = |ring: &[(f64, f64)]| {
+        let mut around = Extent::EMPTY;
+        ring.iter().for_each(|&(x, y)| around.expand(Coord::new(x * w, y * h)));
+        if !around.intersects(&reach) {
+            return false;
+        }
+        if around.width().min(around.height()) < 2.0 * BUFFER_CLOSES_MM {
+            return true;
+        }
+        // A wider one can still be a thin ring askew. Its area over its length is no more than how
+        // deep it is, so most are known to stay open by that alone.
+        let next = ring.iter().cycle().skip(1);
+        let (area, length) = ring.iter().zip(next).fold((0.0, 0.0), |(area, length), (a, b)| {
+            (area + (a.0 * b.1 - b.0 * a.1) * w * h / 2.0, length + ((b.0 - a.0) * w).hypot((b.1 - a.1) * h))
+        });
+        if area.abs() >= BUFFER_CLOSES_MM * length {
+            return false;
+        }
+        // One so folded over itself that it is too much to work out is taken as closing.
+        let hole = [ring.iter().map(|&(x, y)| (x * w, y * h)).collect()];
+        crowded(&hole, BUFFER_CLOSES_MM, BUFFER_MEETING)
+            || rustgis_data::overlay::offset_rings(&hole, -BUFFER_CLOSES_MM, BUFFER_ARC_MM).is_empty()
+    };
+    let open = |ground: Vec<Coord>| {
+        rustgis_data::Geometry::Polygon(vec![vec![ground]]).label_point().is_some_and(|inside| !outline.contains(inside))
+    };
+    let holes = rings.iter().zip(outline.rings()).enumerate().filter(|(r, _)| outline.kind(*r as u32).1);
+    holes.filter_map(|(_, (ring, ground))| closes(ring).then_some(ground)).filter_map(|ground| open(ground.collect()).then_some(())).count()
 }
 
 /// `rings` in a frame's unit square cut to its box, so neither its border nor a recorded map
@@ -170,9 +369,9 @@ const BUFFER_ARC_MM: f64 = 0.02;
 
 /// With a buffer, gaps between polygons, and holes, up to twice this wide (mm on the page; twice an
 /// outward buffer narrower than this) are closed: neighbours' shared border, thinned from each side
-/// on its own, leaves hairline gaps that an inward buffer would open into a strip of page. Wider
-/// gaps, left where the outline's spacing is more than this on the page (polygons reaching far past
-/// the frame), still open.
+/// on its own, leaves hairline gaps that an inward buffer would open into a strip of page (no wider
+/// than this closes: [`OUTLINE_SPACING_MM`]). A hole of the layer's own it closes under an inward
+/// buffer is said ([`closed_holes`]).
 const BUFFER_CLOSES_MM: f64 = 0.15;
 
 /// With a buffer, corners that stray less than this (mm on the page) from the line the others draw
@@ -229,7 +428,7 @@ pub(super) fn buffered(rings: &[Vec<(f64, f64)>], buffer: f64, (w, h): (f64, f64
         if corners as f64 * reach > BUFFER_MOST {
             return Err(corners);
         }
-        if crate::cancel::requested() || rustgis_data::progress::check().is_err() {
+        if stopped() {
             return Ok(rings.to_vec());
         }
         grown = rustgis_data::overlay::offset_rings(&grown, rest, BUFFER_ARC_MM);
@@ -804,10 +1003,19 @@ pub fn frame_viewports(layout: &Layout, maps: &[Map], dpi: f64) -> Georeferenced
     for (i, (e, placed)) in frames.iter().enumerate() {
         let ElementKind::MapFrame { map, center, scale, bearing, pitch, shape, .. } = &e.kind else { continue };
         // A viewport is a rectangle: one for a shaped frame over another would give its places
-        // where the page shows the other's map, around the shape. (It still cuts the other.)
+        // where the page shows the other's map, around the shape. (It still cuts the other.) One
+        // its layer's polygons can't shape is drawn as its rectangle (#3457).
+        let shaped = || match shape {
+            FrameShape::Rectangle => false,
+            FrameShape::Layer { layer, filter, buffer } => map_index(maps, map).and_then(|i| maps.get(i)).is_some_and(|m| {
+                let view = shape_view(e, rustgis_map::layout::frame_camera(m, *center, *scale, *bearing, *pitch));
+                placed_rings(m, &view, layer, filter.as_deref(), *buffer, (e.w, e.h)).is_ok()
+            }),
+            _ => true,
+        };
         let over =
             |[x, y, w, h]: [f64; 4]| x < placed[0] + placed[2] && placed[0] < x + w && y < placed[1] + placed[3] && placed[1] < y + h;
-        if *shape != rustgis_map::layout::FrameShape::Rectangle && frames[..i].iter().any(|(_, r)| over(*r)) {
+        if frames[..i].iter().any(|(_, r)| over(*r)) && shaped() {
             out.left_out.push((
                 e.id,
                 e.name.clone(),
