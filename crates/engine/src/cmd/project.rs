@@ -437,7 +437,8 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     };
     #[cfg(not(target_arch = "wasm32"))]
     let (in_steps, mut unread_rasters) = {
-        let mut unread = crate::project::Tally::default();
+        // Counted with the rasters the project's read couldn't read, for one notice (said below).
+        let mut unread = std::mem::take(&mut p.unread_rasters);
         // A task's, a notebook's, a script's or a plugin's next step, or an agent's next call (the
         // Assistant's, an MCP client's), may read its rasters, and no frame lands them before it:
         // read here, waited for, as before #4383. Only the user's own open shows first.

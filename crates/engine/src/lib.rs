@@ -3700,7 +3700,12 @@ impl Session {
             }
         }
         for message in source_errors.notices(true) {
-            self.notify_text(message, true);
+            // The layers stay without their data, so `--strict` stops on it like the other kinds.
+            self.publish_text(
+                message,
+                rustgis_data::diagnostics::Severity::Error,
+                Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer),
+            );
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut preview_notices = Vec::new();

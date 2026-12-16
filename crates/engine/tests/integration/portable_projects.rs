@@ -217,7 +217,7 @@ fn project_open_reports_missing_or_unreadable_layer_files() {
     for (prefix, names) in expected {
         let matching: Vec<_> = notices.iter().filter(|n| n.text.starts_with(prefix)).collect();
         assert_eq!(matching.len(), 1, "{prefix}: {notices:?}");
-        assert_eq!(matching[0].loss(), None);
+        assert_eq!(matching[0].loss(), Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer));
         assert!(!broken.notices_since(mark).iter().any(|n| n.text.starts_with(prefix)));
         for name in names {
             assert!(matching[0].text.contains(name), "{name}: {matching:?}");

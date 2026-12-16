@@ -592,6 +592,10 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
+    /// Raster layers a read couldn't read, said with the read's notices ([`Project::take_read_notices`])
+    /// unless the open takes them first to count them with its own reads; never saved.
+    #[serde(skip)]
+    pub(crate) unread_rasters: Tally,
     /// The layouts a read couldn't take halos in as given, each with how many of its elements
     /// ([`halos_unread_notice`]), consumed likewise.
     #[serde(skip)]
@@ -1576,6 +1580,7 @@ impl Project {
             removed_shared_keys: Vec::new(),
             read_notices: Vec::new(),
             styles_unread: 0,
+            unread_rasters: Tally::default(),
             halos_unread: Vec::new(),
             turns_dropped: Vec::new(),
             format: FORMAT,
@@ -1759,6 +1764,10 @@ impl Project {
     pub(crate) fn take_read_notices(&mut self, parts: &[ReadPart]) -> Vec<ReadNotice> {
         let mut notices: Vec<ReadNotice> =
             std::mem::take(&mut self.read_notices).into_iter().filter(|(part, _)| parts.contains(part)).map(|(_, n)| n).collect();
+        let unread_rasters = std::mem::take(&mut self.unread_rasters);
+        if parts.contains(&ReadPart::Maps) {
+            notices.extend(unread_rasters.raster_read_warning());
+        }
         if parts.contains(&ReadPart::AreaExpressions)
             && let Some(message) = crate::cmd::design::display_area_messages(self.maps.iter().flat_map(|map| map.layers.iter()))
         {
@@ -2167,8 +2176,8 @@ impl Project {
             }
             read_in_place(m);
         }
+        self.unread_rasters.absorb(unread_rasters);
         let failed_reads = [
-            unread_rasters.raster_read_warning(),
             unread_vectors.read_warning("1 vector layer could not be read: {layers}", "{n} vector layers could not be read: {layers}"),
             unread_tiles
                 .read_warning("1 tile layer's file could not be opened: {layers}", "{n} tile layers' files could not be opened: {layers}"),
@@ -3065,10 +3074,6 @@ impl ReadNotice {
         ReadNotice { text, loss: Some(code), severity: rustgis_data::diagnostics::Severity::Warning }
     }
 
-    fn warning(text: NoticeText) -> Self {
-        ReadNotice { text, loss: None, severity: rustgis_data::diagnostics::Severity::Warning }
-    }
-
     pub(crate) fn english(&self) -> String {
         self.text.english()
     }
@@ -3125,7 +3130,7 @@ fn layout_names(
 
 /// A count of one kind of repair and where it was made: the first few names (of maps, layers or
 /// items) and how many there were in all.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Tally {
     count: usize,
     names: Vec<String>,
@@ -3146,17 +3151,29 @@ impl Tally {
         }
     }
 
-    /// Reports synchronous raster failures that have no background read to announce them.
+    /// Adds what `other` counted, keeping the first few names of both.
+    pub(crate) fn absorb(&mut self, other: Tally) {
+        self.count = self.count.saturating_add(other.count);
+        self.places = self.places.saturating_add(other.places);
+        self.names.extend(other.names.into_iter().take(3usize.saturating_sub(self.names.len())));
+        self.kinds.extend(other.kinds);
+    }
+
+    /// Reports synchronous raster failures that have no background read to announce them, as
+    /// [`LossCode::DroppedUnreadableLayer`]: the layer stays, without its data.
     pub(crate) fn raster_read_warning(&self) -> Option<ReadNotice> {
         self.read_warning("1 raster layer could not be read: {layers}", "{n} raster layers could not be read: {layers}")
     }
 
     fn read_warning(&self, one: &'static str, many: &'static str) -> Option<ReadNotice> {
         (self.count > 0).then(|| {
-            ReadNotice::warning(NoticeText::format(
-                if self.count == 1 { one } else { many },
-                [("n", self.count.to_string().into()), ("layers", self.places())],
-            ))
+            ReadNotice::loss(
+                LossCode::DroppedUnreadableLayer,
+                NoticeText::format(
+                    if self.count == 1 { one } else { many },
+                    [("n", self.count.to_string().into()), ("layers", self.places())],
+                ),
+            )
         })
     }
 
@@ -3562,6 +3579,7 @@ impl Durable for Project {
             removed_shared_keys: _,
             read_notices: _,
             styles_unread: _,
+            unread_rasters: _,
             halos_unread: _,
             turns_dropped: _,
             format: _,
