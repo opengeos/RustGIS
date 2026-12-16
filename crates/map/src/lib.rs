@@ -1587,19 +1587,20 @@ impl Layer {
     }
 
     /// Its features of `rows` merged class by class ([`merge::merge`]; `styler` gives each row's
-    /// class, `geometry` its drawn shape), kept for the next drawing of the same rows from the same
-    /// shapes (`shapes`: the drawn shapes' allocation and count) on the same map (`view`), with the
-    /// same values, renderer and, for a class expression, drawing scale and page (`env`): a
-    /// drawing that keeps the merge classes no row. `thinned`: the tolerance the shapes were
-    /// thinned within ([`merge::polygons`]; part of `view`). `None` when it is larger than memory
-    /// allows merging (refused, kept refused while the same).
+    /// class, `geometry` its projected shape at full detail), kept for the next drawing of the same
+    /// rows from the same shapes (`shapes`: their allocation and count) on the same map (`view`),
+    /// with the same values, renderer and, for a class expression, drawing scale and page (`env`):
+    /// a drawing that keeps the merge classes no row. Drawn thinned (`level`), the merge is thinned
+    /// once for that level ([`merge::Kept::thinned`]), not merged again. `None` when it is larger
+    /// than memory allows merging (refused, kept refused while the same).
+    #[expect(clippy::too_many_arguments, reason = "the merge's key is made of these; a struct would only rename them")]
     pub fn merged_shapes<'g>(
         &self,
         rows: &[usize],
         geometry: impl Fn(usize) -> Option<&'g Geometry> + Sync,
         shapes: (usize, usize),
         view: String,
-        thinned: f64,
+        level: Option<i32>,
         env: &rustgis_data::query::Env,
         styler: &symbol_by::Styler<'_>,
     ) -> Option<std::sync::Arc<Vec<merge::Shape>>> {
@@ -1620,7 +1621,12 @@ impl Layer {
         };
         let mut kept = self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let classes = || merge::class_digest(rows, |r| styler.class_key(r));
-        kept.get_or_make(key, &self.renderer, classes, || merge::merge(rows, geometry, |r| styler.class_key(r), thinned))
+        let full = kept.get_or_make(key, &self.renderer, classes, || merge::merge(rows, geometry, |r| styler.class_key(r)))?;
+        match level {
+            Some(level) => kept.thinned(level),
+            // The thinned copies stay: a tilted view's bands draw some levels thinned and some not.
+            None => Some(full),
+        }
     }
 
     /// Per-row styling with the drawing scale and series page available to expressions.

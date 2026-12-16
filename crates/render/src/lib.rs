@@ -7299,6 +7299,8 @@ fn render_frame_attempt(
                 && layer.extrusion.is_none()
                 && (!complete_source || thin_complete)
                 && layer.diagram.is_none()
+                // A layer merging keeps its projected copy: the merge is made at full detail.
+                && !(layer.merges() && !complete_source)
                 && layer.prepare_display(&flat, thin_tol, complete_source);
             // Without a display copy the exact geometry is already what the labels read.
             let project_per_row = keeps_points && display_only;
@@ -7458,23 +7460,17 @@ fn render_frame_attempt(
                     let kept: Vec<usize> = (0..unmerged.len())
                         .filter(|&r| rows.get(r) == Some(&true) && unmerged.get(r).is_some_and(Option::is_some))
                         .collect();
-                    let first = unmerged.iter().flatten().next().map_or(0, |g| std::ptr::from_ref::<Geometry>(g) as usize);
-                    let view = format!("{key}\0{:?}\0{display_only}", rustgis_map::lod::level(thin_tol));
-                    // The tolerance the shapes merged were thinned within: none for the projected
-                    // shapes themselves.
-                    let thinned = if !display_only && layer.thinned_cache(thin_tol).same(layer.projected_cache()) {
-                        0.0
-                    } else {
-                        // The tolerance of the level kept, as the view key holds the level only.
-                        rustgis_map::lod::level(thin_tol).map_or(thin_tol, rustgis_map::lod::tolerance)
-                    };
+                    // Merged from the projected shapes at full detail (`geoms`), then thinned for the
+                    // level drawn when the drawing is thinned: thinned each on its own, neighbours
+                    // would no longer share their edges.
+                    let at = |g: &[Option<&Geometry>]| g.iter().flatten().next().map_or(0, |g| std::ptr::from_ref::<Geometry>(g) as usize);
+                    let level = (at(&unmerged) != at(&geoms)).then(|| rustgis_map::lod::level(thin_tol)).flatten();
                     let made = layer.merged_shapes(
                         &kept,
-                        |r| unmerged.get(r).copied().flatten(),
-                        (first, unmerged.len()),
-                        view,
-                        // Thinned each on its own: the slivers between neighbours left out within it.
-                        thinned,
+                        |r| geoms.get(r).copied().flatten(),
+                        (at(&geoms), geoms.len()),
+                        key.to_string(),
+                        level,
                         &class_env,
                         &styler,
                     );

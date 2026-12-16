@@ -314,11 +314,12 @@ stays. Selection, identify, labels and editing keep the features themselves; the
 what is drawn, on the map and in exports and print layouts. A merge is made once for the features
 shown and kept while they, the map and the symbology stay the same, so panning doesn't make it
 again, nor does changing a class's colour or width (with View Clipping set, the features drawn
-change as the view moves, so it is made again). Zooming far enough to change the detail drawn makes
-it again, on the drawing's own pass, classes side by side on as many threads as RustGIS's thread
-setting allows: a class of some 76,000 buildings takes about half a second, so the map stops for
-that moment. A layer with more vertices than memory allows merging draws its features apart; filter
-or clip it to fewer features to merge them.
+change as the view moves, so it is made again). Zooming far enough to change the detail drawn thins
+the merge kept rather than making it again. It is made on the drawing's own pass, at full detail,
+classes side by side on as many threads as RustGIS's thread setting allows: a class of some 76,000
+buildings takes about half a second, so the map stops for that moment. A layer with more vertices
+than memory allows merging draws its features apart; filter or clip it to fewer features to merge
+them.
 
 Features styled one by one don't merge: while symbols by expression, sizes by a field or
 Proportional Symbols apply, or the layer is extruded, the setting is kept but the features are drawn
