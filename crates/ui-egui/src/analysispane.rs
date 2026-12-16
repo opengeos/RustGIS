@@ -335,7 +335,8 @@ fn heading(ui: &mut Ui, text: &str) {
 }
 
 /// The Georeference pane's transformations: the label shown and what it stands for ("shift" is no
-/// `transform`, "" is the one `raster.gcpFit` picks itself).
+/// `transform`, "" is the one `raster.gcpFit` picks itself). Each label is written again in [`georef_label`]
+/// (a literal each, for the catalogue search): a test fails when the two differ.
 const GEOREF_CHOICES: [(&str, &str); 8] = [
     ("Automatic", ""),
     ("Shift and scale only", "shift"),
@@ -558,19 +559,20 @@ fn model_ran(app: &mut RustGisApp, landed: crate::Landed) {
     landed_in(app, "models", landed);
 }
 
-/// Check Fit and Compare All: the fit grows with the points, so on the desktop it is made on a thread of
-/// its own, with Cancel, and shown as it lands ([`georef_ran`]); the browser makes it here.
-fn fit_points(app: &mut RustGisApp, p: Value) {
+/// Starts what a button of the Georeference pane asks (Check Fit and Compare All: `raster.gcpFit`; Apply:
+/// `raster.georeference`): the fit and the warp grow with the points and the raster, so on the desktop they are
+/// made on a thread of its own, with Cancel, and shown as they land ([`georef_ran`]); the browser makes them here.
+fn start_georef(app: &mut RustGisApp, command: &'static str, p: Value) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         (app.workflow.result, app.workflow.error) = (None, None);
         // A request refused before it starts never lands: its error is shown here.
-        if let Err(e) = crate::readjob::run_workflow_georef(app, "raster.gcpFit", p, app.workflow.georef_request) {
+        if let Err(e) = crate::readjob::run_workflow_georef(app, command, p, app.workflow.georef_request) {
             app.workflow.error = Some(e);
         }
     }
     #[cfg(target_arch = "wasm32")]
-    run(app, "raster.gcpFit", p);
+    run(app, command, p);
 }
 
 /// A fit or a warp from the Georeference pane numbered `request` landed, or never ran: shown in its
@@ -1574,27 +1576,14 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             } else {
                                 json!({"points": pts, "transform": transform})
                             };
-                            fit_points(app, p);
+                            start_georef(app, "raster.gcpFit", p);
                         } else if let Some(t) = transform {
                             // A new layer, the source kept: the points are in the source's pixels, so each
                             // Apply must start from it, not from an earlier warp.
                             // Data, not text of the interface: named as the engine names what it adds ("… projected").
                             let name = format!("{} georeferenced", app.workflow.layer);
                             let p = json!({"layer": app.workflow.layer, "points": pts, "transform": t, "name": name});
-                            // The warp is the work that grows with the raster: on a thread of its own, with
-                            // Cancel, as it lands the result is shown ([`georef_ran`]).
-                            #[cfg(not(target_arch = "wasm32"))]
-                            {
-                                (app.workflow.result, app.workflow.error) = (None, None);
-                                // A request refused before it starts never lands: its error is shown here.
-                                if let Err(e) =
-                                    crate::readjob::run_workflow_georef(app, "raster.georeference", p, app.workflow.georef_request)
-                                {
-                                    app.workflow.error = Some(e);
-                                }
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            run(app, "raster.georeference", p);
+                            start_georef(app, "raster.georeference", p);
                         } else {
                             run(app, "raster.georeference", json!({"layer": app.workflow.layer, "points": pts}));
                         }
@@ -3454,6 +3443,15 @@ mod tests {
         georef_ran(&mut app, 2, crate::Landed::Ran(Ok(json!({"transform": "affine"}))));
         assert!(app.workflow.error.is_none());
         assert_eq!(app.workflow.result.as_ref().unwrap()["transform"], "affine");
+    }
+
+    /// #4714: the Georeference choices are written twice (the table and `georef_label`'s literals for the catalogue
+    /// search): each shows as itself.
+    #[test]
+    fn every_georeference_choice_shows_as_its_own_label() {
+        for (label, _) in GEOREF_CHOICES {
+            assert_eq!(georef_label(label), label);
+        }
     }
 
     /// A run asked now in project `opened`, running `script`.
