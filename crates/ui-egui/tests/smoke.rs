@@ -1073,7 +1073,7 @@ fn georeference_lands_from_a_thread_of_its_own() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !done(h.state()) {
             assert!(std::time::Instant::now() < deadline, "nothing landed: {:?} {:?}", h.state().workflow.result, h.state().workflow.error);
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for the worker's landing, bounded by the deadline above
             h.step();
         }
     };
