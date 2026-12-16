@@ -116,7 +116,7 @@ fn grid_properties(
     app: &mut RustGisApp,
     ui: &mut Ui,
     grid: Option<&Grid>,
-    (li, id, layout): (usize, u32, u64),
+    (li, id, layout_id): (usize, u32, u64),
     alone: bool,
     set: &dyn Fn(&mut RustGisApp, Value),
 ) {
@@ -146,7 +146,7 @@ fn grid_properties(
             .labelled_by(input_label.id);
         ui.end_row();
         if measured {
-            crs_row(app, ui, g, (li, id, layout), set);
+            crs_row(app, ui, g, (li, id, layout_id), set);
         }
         // The step between the lines up (longitudes, eastings), then the one across, which an MGRS
         // grid hasn't: 0 there takes the first's.
@@ -358,7 +358,7 @@ fn grid_properties(
 
 /// A measured grid's coordinate system, typed (EPSG:25832, WKT or a PROJ string) and set when the
 /// field is left; empty is the map's when projected, else the UTM zone at the frame's centre.
-fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, (li, id, layout): (usize, u32, u64), set: &dyn Fn(&mut RustGisApp, Value)) {
+fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, (li, id, layout_id): (usize, u32, u64), set: &dyn Fn(&mut RustGisApp, Value)) {
     let input_label = ui.label(tl!("Coordinate system"));
     let key = (li, id, Field::Grid(g.instance.id()));
     let current = g.crs.clone().unwrap_or_default();
@@ -377,7 +377,7 @@ fn crs_row(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, (li, id, layout): (usize
         )
     };
     // The box's own id, so the keys stay in this grid's when an earlier one goes.
-    let boxed = egui::TextEdit::singleline(&mut buf).id(egui::Id::unique(("grid_crs", layout, id, g.instance.id())));
+    let boxed = egui::TextEdit::singleline(&mut buf).id(egui::Id::unique(("grid_crs", layout_id, id, g.instance.id())));
     let r = ui.add(boxed.hint_text(hint).desired_width(150.0)).labelled_by(input_label.id).on_hover_text(help);
     if r.lost_focus() {
         if let Some(crs) = send(app, &key, &current, buf.trim().to_string()) {

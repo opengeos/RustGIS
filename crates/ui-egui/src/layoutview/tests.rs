@@ -4462,7 +4462,8 @@ fn a_capture_keeps_the_text_being_typed() {
 
 /// The draft field of the name box of the frame's section line called `name`.
 ///
-/// A name no line has (one removed before the field is built) gets no line's instance.
+/// A name no line has (one removed before the field is built) gets 0, which no line ever has:
+/// instances count from 1.
 fn section_field(app: &RustGisApp, li: usize, frame: u32, name: &str) -> super::format::Field {
     let kind = &app.session.project.layouts[li].element(frame).unwrap().kind;
     let instance = match kind {

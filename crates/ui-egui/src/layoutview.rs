@@ -336,16 +336,16 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
     }
     // Text typed for a grid or a section line goes with it (#4353), not to the one in its place,
     // and not to it again if an undo brings it back.
-    let held = |(l, id, field): &format::DraftKey| {
+    let still_there = |(l, id, field): &format::DraftKey| {
         let kind = || layouts.get(*l).and_then(|x| x.element(*id)).map(|e| &e.kind);
         match field {
             format::Field::Grid(g) => kind().is_some_and(|k| format::grid_at(k, *g).is_some()),
-            format::Field::Section(s, name) => kind().is_some_and(|k| format::section_held(k, *s, name).is_some()),
+            format::Field::Section(s, name) => kind().is_some_and(|k| format::section_of(k, *s, name).is_some()),
             _ => true,
         }
     };
-    app.layout.typing.retain(|key, _| held(key));
-    app.layout.sent.retain(|key, _| held(key));
+    app.layout.typing.retain(|key, _| still_there(key));
+    app.layout.sent.retain(|key, _| still_there(key));
 }
 
 /// How much map a pan's preview draws past each side of the frame, in frame widths and heights.
@@ -1019,7 +1019,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             (Field::Own(format::SHAPE_FILTER), ElementKind::MapFrame { shape: FrameShape::Layer { filter, .. }, .. }) => {
                 Some(filter.clone().unwrap_or_default())
             }
-            (Field::Section(instance, name), kind) => format::section_held(kind, *instance, name).map(|line| line.name.clone()),
+            (Field::Section(instance, name), kind) => format::section_of(kind, *instance, name).map(|line| line.name.clone()),
             _ => None,
         });
         // A field with no value here (a chart's automatic title) stays being typed.

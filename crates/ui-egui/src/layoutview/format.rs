@@ -99,7 +99,7 @@ pub(super) fn grid_at(kind: &ElementKind, instance: u64) -> Option<(usize, &rust
 }
 
 /// A frame's section line with that instance, while it has that name.
-pub(super) fn section_held<'a>(kind: &'a ElementKind, instance: u64, name: &str) -> Option<&'a rustgis_engine::map::layout::Section> {
+pub(super) fn section_of<'a>(kind: &'a ElementKind, instance: u64, name: &str) -> Option<&'a rustgis_engine::map::layout::Section> {
     let ElementKind::MapFrame { sections, .. } = kind else { return None };
     sections.iter().find(|s| s.instance.id() == instance && s.name == name)
 }
