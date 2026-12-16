@@ -2552,25 +2552,46 @@ fn fit_view(ui: &mut Ui, r: &Value) {
         return;
     }
     ui.label(small(crate::i18n::fmt("{id}: RMSE {rmse}", &[("id", r["transform"].as_str().unwrap_or("")), ("rmse", &pair(&r["rmse"]))])));
-    egui::Grid::new("wf_fit_one").striped(true).spacing(vec2(8.0, 2.0)).show(ui, |ui| {
-        for h in [tl!("Point"), tl!("Residual"), tl!("Left out")] {
-            ui.label(small(h.to_string()).strong());
-        }
-        ui.end_row();
-        for (i, res) in r["residuals"].as_array().into_iter().flatten().enumerate() {
-            ui.label(small((i + 1).to_string()));
-            if res.is_null() {
-                ui.label(small("–".into()));
-                ui.label(small("–".into()));
-            } else {
-                // Each residual is an (x, y) offset: its length is what is shown.
-                let len = |v: &Value| v.as_array().map_or(0.0, |a| a.iter().filter_map(Value::as_f64).map(|x| x * x).sum::<f64>().sqrt());
-                cell(ui, &json!({"pixels": len(&res["pixels"]), "map": len(&res["map"])}));
-                if res["leaveOneOut"].is_null() { drop(ui.label(small("–".into()))) } else { cell(ui, &res["leaveOneOut"]) }
+    // Only the rows in view are laid out: a fit of the 1000 points the engine takes has a row each.
+    let height = ui.spacing().interact_size.y;
+    let residuals = r["residuals"].as_array().map_or(&[][..], Vec::as_slice);
+    egui_extras::TableBuilder::new(ui)
+        .id_salt("wf_fit_one")
+        .striped(true)
+        .vscroll(true)
+        .max_scroll_height(200.0)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(egui_extras::Column::exact(40.0))
+        .column(egui_extras::Column::auto())
+        .column(egui_extras::Column::remainder())
+        .header(height, |mut header| {
+            for h in [tl!("Point"), tl!("Residual"), tl!("Left out")] {
+                header.col(|ui| drop(ui.label(small(h.to_string()).strong())));
             }
-            ui.end_row();
-        }
-    });
+        })
+        .body(|body| {
+            body.rows(height, residuals.len(), |mut row| {
+                let i = row.index();
+                let res = &residuals[i];
+                row.col(|ui| drop(ui.label(small((i + 1).to_string()))));
+                if res.is_null() {
+                    row.col(|ui| drop(ui.label(small("–".into()))));
+                    row.col(|ui| drop(ui.label(small("–".into()))));
+                } else {
+                    // Each residual is an (x, y) offset: its length is what is shown.
+                    let len =
+                        |v: &Value| v.as_array().map_or(0.0, |a| a.iter().filter_map(Value::as_f64).map(|x| x * x).sum::<f64>().sqrt());
+                    row.col(|ui| cell(ui, &json!({"pixels": len(&res["pixels"]), "map": len(&res["map"])})));
+                    row.col(|ui| {
+                        if res["leaveOneOut"].is_null() {
+                            drop(ui.label(small("–".into())));
+                        } else {
+                            cell(ui, &res["leaveOneOut"]);
+                        }
+                    });
+                }
+            });
+        });
     // Why a "Left out" cell is empty, as the engine says it.
     if let Some(note) = r["leaveOneOutNote"].as_str() {
         ui.label(small(note.to_string()).weak());

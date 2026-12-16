@@ -1091,6 +1091,27 @@ fn georeference_lands_from_a_thread_of_its_own() {
     assert!(h.state().session.map().layer_by_name("grid georeferenced").is_some());
 }
 
+/// #4714: the residuals of a fit of the 1000 points the engine takes are laid out as the rows in view are, not a
+/// row of three labels each for every point on every frame the result is shown.
+#[test]
+fn a_fit_of_a_thousand_points_lays_out_only_the_residual_rows_in_view() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness();
+    let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+    h.state_mut().run("layer.addDataBytes", json!({"fileName":"grid.asc", "data":grid})).unwrap();
+    search_layer_command(&mut h, "raster.georeference");
+    h.step();
+    let before = h.query_all_by_role(Role::Label).count();
+    let residual = json!({"pixels": [0.1, 0.2], "map": [0.0001, 0.0002], "leaveOneOut": null});
+    h.state_mut().workflow.result =
+        Some(json!({"transform": "affine", "rmse": {"pixels": 0.2, "map": 0.0002}, "residuals": vec![residual; 1000]}));
+    h.step();
+    h.step();
+    let labels = h.query_all_by_role(Role::Label).count() - before;
+    assert!(labels < 3 * 40, "{labels} labels for 1000 residuals: only the rows in view are laid out");
+}
+
 /// #4714: a table of the 1000 points the engine takes lays out the rows in view, not every row: a frame that
 /// laid out every box (four cells, a switch and a button a row) cost over 20 times a table of none.
 #[test]
