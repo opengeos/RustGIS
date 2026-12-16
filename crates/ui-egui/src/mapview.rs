@@ -1463,8 +1463,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // Exact globe, tilted and tiled flat frames are composed off the UI thread. A drape or
     // cached flat picture keeps navigation and layer changes responsive while they finish.
     let tiled_flat = !globe_view && cam.bearing == 0.0 && cam.pitch == 0.0 && !app.session.map().tiles.is_empty();
-    // A flat, north-up map's exact frame after a pan, zoom or same-view content restyle is drawn
-    // off the UI thread too (#1750): its last frame stays on screen until the new one arrives, and
+    // A flat, north-up map's exact frame after a pan, zoom or same-view content restyle, and after
+    // a change to what is drawn or to the view's size (below), is drawn off the UI thread too (#1750): its last frame stays on screen until the new one arrives, and
     // moving again stops it. The browser has one thread: there the worker draws it at once, as
     // before.
     // Opening a linked raster also uses the worker, so a wave of newly available tiles can be
@@ -1513,8 +1513,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     if keep_frame {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((KEEP_FRAME_S - waited).max(0.0) + 0.01));
     }
-    // Labels belong to the rendered contents. When visibility or data change, old labels
-    // must disappear with their layers while a preview stands in for the exact frame.
+    // Labels belong to the rendered contents. A change to what is drawn keeps the frame on screen
+    // (labels and all) until the exact frame arrives and replaces them; only a change drawn at once
+    // clears them here.
     if app.map.key.is_none_or(|k| k.rev != key.rev) && !(keep_frame || flat_settle || contents_off) {
         app.map.labels.clear();
         app.map.label_lonlat.clear();
@@ -1667,8 +1668,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 && !(keep_frame && app.map.tilt_settle.busy())
             {
                 // A kept frame waits for the exact one; if that couldn't be drawn, a preview.
-                // A small preview shows a visibility change immediately. The exact frame is
-                // already on its way. Even a failed preview is attempted only once per key.
+                // Where the worker can't draw a change (a streamed layer's read still on its way),
+                // a small preview shows it at once while the exact frame follows. Even a failed
+                // preview is attempted only once per key.
                 app.map.preview_attempt = Some(key);
                 let preview_ppp = f64::from(ppp.min(0.75)).min((524_288.0 / (w * h)).sqrt());
                 let view = View { width: w, height: h, pixels_per_point: preview_ppp, camera: cam, sky: true };
@@ -1874,6 +1876,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && !declined_now
         && !settling
         && !hold
+        // A change the worker draws, made while the map still moves (just after a wheel zoom),
+        // waits for it to rest rather than drawing the map here.
+        && !(contents_off && moving && motion.is_none())
         && !draped
         && !tilt_draped
         && (motion.is_some()
@@ -9215,7 +9220,7 @@ mod tests {
     #[test]
     fn a_change_to_what_is_drawn_settles_off_frame() {
         let ctx = egui::Context::default();
-        // A second a frame: the view's size holds and the map rests between them.
+        // A second between frames: the view's size holds and the map rests between them.
         let time = std::cell::Cell::new(10.0);
         // The map's picture when a frame drew one.
         let frame = |app: &mut RustGisApp, size: f32| {
@@ -9264,6 +9269,21 @@ mod tests {
             let drawn = frame(&mut here, size).expect("the frame drawn here");
             assert!(landed == drawn, "{command}: the worker's frame differs from the one drawn here");
         }
+        // A change made while the map still moves (just after a wheel zoom) waits for it to rest,
+        // rather than drawing the map on the UI thread, then settles on the worker.
+        off.map.last_interaction = time.get() + 0.95;
+        for app in [&mut off, &mut here] {
+            app.run("select.rows", json!({"layer": "Cities", "rows": [3]})).expect("select while moving");
+        }
+        let shown = off.map.key.expect("a frame");
+        assert_eq!(frame(&mut off, 360.0), None, "drawn on the UI thread while the map moves");
+        assert_eq!(off.map.key, Some(shown));
+        assert_eq!(frame(&mut off, 360.0), None, "drawn on the UI thread once the map rests");
+        assert!(off.map.tilt_settle.busy(), "not drawn on the worker once the map rests");
+        off.map.tilt_settle.wait_for_result().expect("select while moving");
+        let landed = frame(&mut off, 360.0).expect("the worker's frame");
+        let drawn = frame(&mut here, 360.0).expect("the frame drawn here");
+        assert!(landed == drawn, "the worker's frame of a change made while moving differs");
         // A change to the view's size alone settles off the UI thread too, once the size holds.
         let shown = off.map.key.expect("a frame");
         for _ in 0..2 {
