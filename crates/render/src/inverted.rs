@@ -34,13 +34,19 @@ pub(crate) struct Seen<'a> {
     pub(crate) extents: &'a [Extent],
 }
 
+/// How many rows the scans go through between two looks at whether the frame was stopped.
+const CANCEL_EVERY: usize = 4096;
+
 /// The classes' fills outside the polygons `drawn` (those of `rows`, with their `extents`), each
 /// row in the class `class` gives it: a layer without classes (`classes` false) is filled even
 /// where none of its polygons is in `view`, as QGIS fills it; a class of a layer with classes only
 /// where one of its polygons is in `view`, asked of the features `seen`. The fill reaches `frame`,
 /// past the view; only the polygons reaching into `reach` (between the view and the frame) are cut
-/// out of it, the rest lie under the fill out of sight. `Err` with the vertices it would copy (each ring counted as
-/// [`VERTICES_PER_RING`] more) when they are more than `room`.
+/// out of it, the rest lie under the fill out of sight. `Err` with the vertices it would copy for
+/// the classes drawn (each ring counted as [`VERTICES_PER_RING`] more) when they are more than
+/// `room`. Goes through every row twice, once for the classes in view and once for their
+/// polygons, looking every [`CANCEL_EVERY`] rows whether the frame was stopped ([`crate::cancel`]):
+/// then it draws nothing.
 pub(crate) fn invert(
     drawn: &[Option<&Geometry>],
     extents: &[Extent],
@@ -57,6 +63,23 @@ pub(crate) fn invert(
         host: usize,
         rows: Vec<usize>,
     }
+    let stopped = |r: usize| r.is_multiple_of(CANCEL_EVERY) && crate::cancel::requested();
+    let none = || Ok(Inverted { shapes: Vec::new(), hosts: Vec::new() });
+    // The classes with one of their features in view, before any is counted: a class out of view
+    // takes none of the room.
+    let mut shown = std::collections::BTreeSet::<Option<usize>>::new();
+    if classes {
+        for r in 0..seen.drawn.len() {
+            if stopped(r) {
+                return none();
+            }
+            let Some(Some(g @ Geometry::Polygon(_))) = seen.drawn.get(r) else { continue };
+            let e = seen.extents.get(r).copied().unwrap_or_else(|| g.extent());
+            if rows.get(r) == Some(&true) && e.intersects(&view) {
+                shown.insert(class(r));
+            }
+        }
+    }
     let polygons = |r: usize| match drawn.get(r) {
         Some(Some(Geometry::Polygon(parts))) if rows.get(r) == Some(&true) => Some(parts),
         _ => None,
@@ -67,11 +90,17 @@ pub(crate) fn invert(
     let mut by_class = std::collections::BTreeMap::<Option<usize>, Class>::new();
     let mut vertices = 0usize;
     for r in 0..drawn.len() {
+        if stopped(r) {
+            return none();
+        }
         let Some(parts) = polygons(r) else { continue };
-        let c = by_class.entry(class(r)).or_insert(Class { host: r, rows: Vec::new() });
-        let e = extent(r);
+        let key = class(r);
+        if classes && !shown.contains(&key) {
+            continue;
+        }
+        let c = by_class.entry(key).or_insert(Class { host: r, rows: Vec::new() });
         // A polygon all outside `reach` changes nothing seen.
-        if e.intersects(&reach) {
+        if extent(r).intersects(&reach) {
             c.rows.push(r);
             vertices = parts.iter().flatten().fold(vertices, |n, ring| n.saturating_add(ring.len() + VERTICES_PER_RING));
         }
@@ -87,18 +116,7 @@ pub(crate) fn invert(
         Coord::new(frame.min_x, frame.min_y),
     ];
     let (mut shapes, mut hosts) = (Vec::new(), Vec::new());
-    // The classes with one of their features in view.
-    let mut shown = std::collections::BTreeSet::<Option<usize>>::new();
-    if classes {
-        for r in 0..seen.drawn.len() {
-            let Some(Some(g @ Geometry::Polygon(_))) = seen.drawn.get(r) else { continue };
-            let e = seen.extents.get(r).copied().unwrap_or_else(|| g.extent());
-            if rows.get(r) == Some(&true) && e.intersects(&view) {
-                shown.insert(class(r));
-            }
-        }
-    }
-    for (_, c) in by_class.into_iter().filter(|(k, _)| !classes || shown.contains(k)) {
+    for c in by_class.into_values() {
         let mut rings = vec![ring.clone()];
         rings.extend(c.rows.iter().filter_map(|&r| polygons(r)).flatten().flatten().cloned());
         shapes.push(Geometry::Polygon(vec![rings]));
@@ -210,5 +228,16 @@ mod tests {
         let seen = Seen { drawn: &drawn, extents: &extents };
         let inv = invert(&drawn, &extents, seen, &[false, true], Some, true, frame, reach, view, usize::MAX).unwrap();
         assert!(inv.shapes.is_empty(), "{:?}", inv.hosts);
+    }
+
+    #[test]
+    fn a_class_out_of_view_takes_none_of_the_room() {
+        // Class 0 in view (one ring), class 1 near it but not in view (two rings).
+        let g = [square(0.0, 0.0, 1.0), square(3.0, 0.0, 1.0), square(3.0, 2.0, 1.0)];
+        let drawn: Vec<Option<&Geometry>> = g.iter().map(Some).collect();
+        let class = |r: usize| Some(usize::from(r > 0));
+        let (view, reach) = (Extent::new(-0.5, -0.5, 2.0, 2.0), Extent::new(-5.0, -5.0, 9.0, 9.0));
+        let inv = invert(&drawn, &[], seen(&drawn), &[true; 3], class, true, reach, reach, view, 8).unwrap();
+        assert_eq!(inv.hosts, [0], "class 1 isn't drawn, nor counted");
     }
 }

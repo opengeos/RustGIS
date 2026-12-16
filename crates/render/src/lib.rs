@@ -7554,8 +7554,10 @@ fn render_frame_attempt(
                     // symbol reference scale too. The fill and the strokes are clipped to the
                     // picture, so the room costs nothing drawn.
                     let frame = ctx.cull.padded(1.0, 0.0);
-                    // The polygons cut out of it: those reaching near the view, their outlines'
-                    // reach in sight. Those further out lie under the fill, out of sight, uncopied.
+                    // The polygons cut out of it: those reaching a tenth of the culled view past it
+                    // (`ctx.cull`, itself `CULL_MARGIN` past the view), so further than the layer's
+                    // own polygons are drawn: no outline drawn without the fill is lost. Those
+                    // further out lie under the fill, out of sight, uncopied.
                     let reach = ctx.cull.padded(0.1, 0.0);
                     let classes = !matches!(layer.renderer, rustgis_map::Renderer::Single(_));
                     let room = rustgis_map::merge::room(inverted::BYTES_PER_VERTEX);
