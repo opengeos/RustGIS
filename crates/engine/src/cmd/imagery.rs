@@ -436,12 +436,15 @@ fn crs_param_read(p: &Value, key: &str) -> Result<(Option<Crs>, Option<rustgis_d
     match p.get(key) {
         None | Some(Value::Null) => Ok((None, None)),
         Some(Value::String(t)) => {
-            let crs = Crs::parse(t)?;
+            let crs = Crs::parse_coded(t)?;
             let warning = rustgis_data::raster::wkt::typed_crs_note(t, crs).map(|note| note.prefixed("crs"));
             Ok((Some(crs), warning))
         }
         Some(v) => {
-            let code = v.as_u64().filter(|c| *c <= u64::from(u32::MAX)).ok_or_else(bad)?;
+            let code = v
+                .as_u64()
+                .filter(|c| *c <= u64::from(u32::MAX))
+                .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message(bad()))?;
             Crs::from_epsg(code as u32).map(|c| (Some(c), None)).ok_or_else(|| format!("unknown coordinate system EPSG:{code}"))
         }
     }
@@ -528,7 +531,7 @@ const EXTENT: &str = "extent is a polygon layer's name, [west, south, east, nort
 fn project_raster(s: &mut Session, p: &Value) -> CmdResult {
     super::exports::no_layer_file(s, p)?;
     let r = raster(s, p)?;
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let method = match p.get("resampling") {
         None | Some(Value::Null) => warp::Method::Sample(warp::Resampling::Nearest),
         Some(v) => v.as_str().and_then(warp::Method::parse).ok_or("resampling is nearest, bilinear, cubic, average or mode")?,
@@ -1194,7 +1197,7 @@ fn grid_spec_noting(s: &Session, p: &Value, crs: Crs, notes: &mut Notes) -> Resu
                 );
             }
             let t = raster_named(s, template)?;
-            t.require_coordinates()?;
+            t.require_coordinates_coded()?;
             if let Some((fw, fh)) = t.overview {
                 notes.push((
                     format!("{template}: the grid is its {} × {} overview's, of the {fw} × {fh} raster", t.width, t.height).into(),
@@ -1742,7 +1745,7 @@ fn supervised(s: &mut Session, p: &Value) -> CmdResult {
 pub(crate) fn supervised_work(s: &Session, p: &Value) -> Result<super::workflows::Work, String> {
     let r = input(s, p)?;
     // Training polygons on the map mean nothing on a scan laid there to look at.
-    r.held().require_coordinates()?;
+    r.held().require_coordinates_coded()?;
     let bands = bands_param(p, r.held())?;
     // With none, every pixel would be equally near every class.
     if bands.is_empty() {
@@ -2045,7 +2048,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
     match ps(p, "operation").ok_or("operation is required")? {
         "clip" if p.get("polygon").is_some_and(|v| !v.is_null()) => {
             // Before the mask, which places the polygons on the raster's coordinates.
-            r.held().require_coordinates()?;
+            r.held().require_coordinates_coded()?;
             // A name over the limit is refused before any feature is transformed.
             let out = name(p, format!("{}_clip", r.held().name))?;
             let pl = clip_polygon(p).ok_or("polygon is a polygon layer's name")?;
@@ -2146,7 +2149,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
         }
         "clip" => {
             // Before the extent is placed on the raster's coordinates.
-            r.held().require_coordinates()?;
+            r.held().require_coordinates_coded()?;
             let e = match p.get("extent").and_then(Value::as_array) {
                 Some(a) => {
                     let n: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
@@ -2200,7 +2203,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
         "resample" => {
             // Never coarser than the raster itself; trailing columns and rows short of a full
             // block are left out.
-            r.held().require_coordinates()?;
+            r.held().require_coordinates_coded()?;
             let factor = resample_factor(p)?;
             let out = name(p, format!("{}_resampled", r.held().name))?;
             // A file too large to read whole at its full size: made from the file a block at a
@@ -3061,8 +3064,8 @@ fn other_way_round((a, at): (&Raster, usize), (b, bt): (&Raster, usize)) -> Stri
 
 /// Whether `r` can join a mosaic on `first`'s grid: one coordinate system, cell size and band count.
 fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
-    first.require_coordinates()?;
-    r.require_coordinates()?;
+    first.require_coordinates_coded()?;
+    r.require_coordinates_coded()?;
     let (pw, ph) = (first.transform.pixel_width, first.transform.pixel_height);
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
     if r.crs != first.crs {
@@ -3113,7 +3116,7 @@ fn clip_window(
     corner: Option<Coord>,
     name: String,
 ) -> Result<Raster, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let (w, h) = (cols.end.saturating_sub(cols.start), rows.end.saturating_sub(rows.start));
     let n = r.bands.len();
     let has_alpha = matches!(r.color, ColorHint::Rgb { alpha: true } if n >= 4) || matches!(r.color, ColorHint::GrayAlpha if n >= 2);
@@ -3270,7 +3273,7 @@ fn pixel_window(r: &Raster, e: &Extent) -> Result<(std::ops::Range<u32>, std::op
 fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
     let r = raster(s, p)?;
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let ring: Vec<Coord> = p
         .get("polygon")
         .and_then(Value::as_array)
@@ -3373,7 +3376,7 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     let dem = super::given_layer_name(s.map(), p, "layer")?.map(|n| raster_named(s, n)).transpose()?;
     // A scan's heights would be read at the made-up place it is laid.
     if let Some(d) = &dem {
-        d.require_coordinates()?;
+        d.require_coordinates_coded()?;
     }
     let z = |c: Coord| dem.as_ref().and_then(|d| rasterops::elevation_at(d, 0, c));
     // Ground lengths and areas on the map's body: the Earth measures on the WGS 84 ellipsoid, as the
@@ -3541,7 +3544,10 @@ fn set_grid(p: &Value, w: &mut Workspace) -> Result<Option<rustgis_data::loss::N
                 Some(crs)
             }
         }
-        Some(_) => return Err("crs is a projected coordinate system (such as \"EPSG:32616\"), \"EPSG:4326\" for degrees, or null".into()),
+        Some(_) => {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter
+                .message("crs is a projected coordinate system (such as \"EPSG:32616\"), \"EPSG:4326\" for degrees, or null"));
+        }
     };
     let projected = crs.filter(|c| *c != Crs::LonLat);
     let size = match p.get("cellSize") {
@@ -3648,7 +3654,7 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
     let w = workspace_of(s, p)?.clone();
     let imgs: Vec<Arc<Raster>> = w.images.iter().map(|i| raster_named(s, i)).collect::<Result<_, _>>()?;
     for r in &imgs {
-        r.require_coordinates()?;
+        r.require_coordinates_coded()?;
     }
     let (crs, crs_note) = mosaic_crs(&w, &imgs)?;
     // The images' footprints and the finest image's pixel, in the system.
@@ -3891,7 +3897,7 @@ fn mesh(s: &mut Session, p: &Value) -> CmdResult {
     }
     let r = raster(s, p)?;
     // The mesh is laid out in metres on the ground, which a scan has none of.
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     let step = uint(p, "step").unwrap_or(((r.width.max(r.height) / 300).max(1)) as u64).clamp(1, 1000) as i64;
     let (nc, nr) = ((r.width as i64 - 1) / step + 1, (r.height as i64 - 1) / step + 1);
     if nc * nr > 1_000_000 {

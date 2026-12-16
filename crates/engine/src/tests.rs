@@ -12145,6 +12145,36 @@ fn the_graticule_takes_a_type_and_a_measured_grids_system() {
 }
 
 #[test]
+fn crs_parameter_batch_preserves_state_and_accepts_retry() {
+    use rustgis_data::error::ErrorCode;
+    use rustgis_data::raster::Crs;
+    let mut s = Session::new(Project::default());
+    for (command, extra) in [("project.coordinateSystem", json!({})), ("map.graticule", json!({"type": "measured"}))] {
+        for (value, code) in [(json!("EPSG:abc"), ErrorCode::InvalidCrs), (json!(false), ErrorCode::InvalidParameter)] {
+            let mut p = extra.clone();
+            p["crs"] = value;
+            let before = s.project.coordinate_system;
+            let grid = s.map().graticule_crs.clone();
+            let e = s.run(command, &p).unwrap_err();
+            assert_eq!(ErrorCode::from_message(&e), Some(code), "{command}: {e}");
+            assert_eq!(s.project.coordinate_system, before);
+            assert_eq!(s.map().graticule_crs, grid);
+        }
+        let mut p = extra;
+        p["crs"] = json!("EPSG:3857");
+        s.run(command, &p).unwrap();
+    }
+    assert_eq!(s.project.coordinate_system, Some(Crs::WebMercator));
+    let e = s
+        .run("layer.addDataText", &json!({"fileName": "coords.csv", "text": "x,y\n1,2", "x": "x", "y": "y", "crs": "EPSG:abc"}))
+        .unwrap_err();
+    assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::InvalidCrs), "{e}");
+    assert!(s.map().layer_by_name("coords").is_none());
+    s.run("layer.addDataText", &json!({"fileName": "coords.csv", "text": "x,y\n1,2", "x": "x", "y": "y", "crs": "EPSG:4326"})).unwrap();
+    assert!(s.map().layer_by_name("coords").is_some());
+}
+
+#[test]
 fn raster_workflow_outputs_use_the_visible_layer_name() {
     let mut s = world();
     s.run("layer.addDataBytes", &json!({"fileName": "exportImage.tif", "data": dem_b64()})).unwrap();

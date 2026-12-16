@@ -399,7 +399,7 @@ fn search_request(map: &rustgis_map::Map, p: &Value) -> Result<(Results, Option<
     if let Some(i) = pick {
         r.hits.get(i).ok_or_else(|| match (r.hits.is_empty(), r.grid_error, &r.position_error) {
             (true, Some(e), _) => format!("nothing matches '{query}': as a grid reference, {e}"),
-            (true, None, Some(e)) => format!("nothing matches '{query}': as a position, {e}"),
+            (true, None, Some(e)) => rustgis_data::error::ErrorCode::with_context(e, format!("nothing matches '{query}': as a position")),
             (true, None, None) => format!("nothing matches '{query}'"),
             (false, ..) => format!("no hit {i}"),
         })?;
