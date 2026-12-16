@@ -7395,7 +7395,8 @@ pub fn in_its_units(p: &Json, crs: Crs, note: Option<Note>, extent: &Extent, pts
     Some(note.map_text(|note| format!("{note} ({} as given, in its units{outside})", given.join(", "))))
 }
 
-/// `e` with `note` after it, when there is one: what was left out can be why a run failed.
+/// Adds a note after the error: a separate technical paragraph for a coded memory refusal,
+/// parentheses otherwise. What was left out can explain why the run failed.
 fn with_note(e: String, note: Option<&str>) -> String {
     match note {
         Some(n) if rustgis_data::error::ErrorCode::from_message(&e) == Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded) => {

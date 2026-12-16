@@ -266,8 +266,9 @@ pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
                 cell *= (load(n) / max as f64).sqrt().max(1.01);
             }
             if too_many(cells(cell)) {
-                return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded
-                    .message("The warped image exceeds this operation's memory limit. Use a larger cell size."));
+                return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
+                    "The warped image exceeds this operation's memory limit. Set cellSize to a larger value, or clip the source first.",
+                ));
             }
             cell
         }

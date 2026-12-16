@@ -3695,10 +3695,15 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         None => e,
     };
     let (cols, rows) = ((e.width() / cell).ceil().max(1.0) as usize, (e.height() / cell).ceil().max(1.0) as usize);
-    if cols.saturating_mul(rows) > rasterops::max_pixels() / 2 {
-        let made_in = crs_note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
-        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded
-            .message(format!("the mosaic would be {cols} × {rows} cells; set a larger cell size in the workspace options{made_in}")));
+    let allowed = rasterops::max_pixels() / 2;
+    if cols.saturating_mul(rows) > allowed {
+        let mut message = rasterops::grid_budget_error(cols, rows, allowed);
+        message.push_str("\nSet a larger cell size in the workspace options.");
+        if let Some(note) = crs_note {
+            message.push_str("\n\n");
+            message.push_str(&note);
+        }
+        return Err(message);
     }
     let nb = imgs.iter().map(|r| r.band_count()).min().unwrap_or(1).min(if w.kind == "reality" { 1 } else { 4 });
     // The images with bands left out, the first five named.

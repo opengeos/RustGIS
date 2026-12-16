@@ -2685,6 +2685,51 @@ fn rasterize_template_budget_refusal_keeps_code_and_layer_context() {
     assert_eq!(grid_of(&s, "Burned").bands[0].data.as_slice(), &[5.0; 4]);
 }
 
+#[test]
+fn workspace_budget_refusal_keeps_quantities_and_separates_crs_context() {
+    use rustgis_data::error::ErrorCode;
+    use rustgis_data::raster::{ColorHint, GeoTransform, Raster};
+    let mut s = Session::new(Project::default());
+    for (name, offset) in [("West", 0.0), ("East", 1000.0)] {
+        let r = Raster::new(
+            name,
+            2,
+            2,
+            vec![vec![1.0; 4]],
+            GeoTransform { origin_x: 500_000.0 + offset, origin_y: 5_000_002.0 + offset, pixel_width: 0.001, pixel_height: -0.001 },
+            UTM,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        s.map_mut().add_raster(name, rustgis_map::RasterLayer::from_path(r, format!("{name}.tif")));
+    }
+    s.run("imagery.workspace", &json!({"kind":"ortho", "name":"Survey", "images":["West","East"]})).unwrap();
+    let depth = s.undo_depth();
+    let before = s.map().layers.len();
+    let e = s.run("imagery.mosaic", &json!({"name":"Survey"})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::MemoryBudgetExceeded), "{e}");
+    let (primary, context) = e.split_once("\n\n").unwrap();
+    assert!(primary.contains("Requested grid:") && primary.contains("workspace options"), "{e}");
+    let allowed = primary
+        .lines()
+        .find_map(|line| line.strip_prefix("Allowed cell count: "))
+        .unwrap()
+        .trim_end_matches(" cells")
+        .replace(',', "")
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(allowed, rustgis_analysis::rasterops::max_pixels() / 2);
+    assert!(!primary.contains("EPSG:"), "{e}");
+    assert!(context.contains("EPSG:32632"), "{e}");
+    assert_eq!(s.map().layers.len(), before);
+    assert_eq!(s.undo_depth(), depth);
+    s.run("imagery.workspaceOptions", &json!({"name":"Survey","crs":"EPSG:32632","cellSize":500})).unwrap();
+    s.run("imagery.mosaic", &json!({"name":"Survey"})).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1);
+}
+
 /// Rasterize's default grid in another system takes in the polygons as they are burned, by the
 /// direct operation: a 5 cm square held in Gauss-Krüger zone 3 (DHDN), burned onto 1 cm cells in
 /// ETRS89 / UTM 32N, lands 0.44 m from where the route through WGS 84 puts it, so a grid sized

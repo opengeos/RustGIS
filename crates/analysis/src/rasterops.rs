@@ -7,8 +7,8 @@ use std::ops::Range;
 use rustgis_data::raster::{BandStats, ColorHint, Crs, GeoTransform, Raster, Transformer};
 use rustgis_geom::{Coord, Extent};
 
-/// Grid refusal shared by interpolation, density and rasterization; limits stay unchanged.
-pub(crate) fn grid_budget_error(width: usize, height: usize, allowed: usize) -> String {
+/// Grid refusal shared by interpolation, density, rasterization and workspace mosaics.
+pub fn grid_budget_error(width: usize, height: usize, allowed: usize) -> String {
     fn grouped(value: usize) -> String {
         let digits = value.to_string();
         let mut text = String::with_capacity(digits.len() + digits.len() / 3);
