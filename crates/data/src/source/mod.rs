@@ -1651,6 +1651,11 @@ pub fn visit_extent(
         })
     };
     match read {
+        // A read that thinned what it matched (past the feature limit) gave its visitor only part
+        // of the area: refused, as the whole read refuses it ([`finish_extent`]).
+        Some(Ok(batch)) if !batch.complete => {
+            Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)))
+        }
         Some(Ok(batch)) => {
             let mut report = batch_report(src.as_ref(), batch);
             if let Some(places) = places {

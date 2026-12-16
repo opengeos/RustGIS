@@ -7522,3 +7522,40 @@ fn an_area_read_in_pieces_matches_the_area_read_whole() {
         }
     }
 }
+
+/// An area read in pieces that thinned what it matched (past the feature limit) is refused, as
+/// the area read whole refuses it, rather than giving its visitor part of the area.
+#[test]
+fn an_area_read_in_pieces_refuses_a_thinned_read() {
+    struct Thinned(SourceInfo);
+    impl FeatureSource for Thinned {
+        fn info(&self) -> &SourceInfo {
+            &self.0
+        }
+
+        fn read(&self, _: &Request) -> Result<Batch> {
+            Err(DataError::Format("whole read reached".into()))
+        }
+
+        fn visit_complete_extent(&self, _: &Request, _: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Option<Result<Batch>> {
+            let piece = vec![Feature::new(1, Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![])];
+            Some(visit(piece).map(|()| Batch { complete: false, ..Batch::default() }))
+        }
+    }
+    let info = SourceInfo {
+        name: "thinned".into(),
+        format: "Test",
+        geometry_type: GeometryType::Point,
+        fields: vec![],
+        extent: Extent::new(0.0, 0.0, 2.0, 2.0),
+        count: None,
+        crs: "EPSG:4326".into(),
+        indexed: true,
+        notes: Default::default(),
+        zm_dropped: false,
+    };
+    let src: Arc<dyn FeatureSource> = Arc::new(Thinned(info));
+    let req = Request { extent: Some(Extent::new(0.0, 0.0, 2.0, 2.0)), ..Request::all() };
+    let error = visit_extent(&src, &req, 1, &mut |_| Ok(())).unwrap_err().to_string();
+    assert!(error.contains("feature read limit"), "{error}");
+}
