@@ -1,0 +1,5 @@
+# Reproducible raw/intermediate GitHub API payloads; normalized reports are retained.
+issues/_api-records.json
+issues/_api-pages.json
+issues/_pr-status.json
+issues/_4734-*.json

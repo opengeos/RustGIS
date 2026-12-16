@@ -1,0 +1,582 @@
+{
+  "checked_at_utc": "2026-12-15T20:46:45.966297+00:00",
+  "repository": "opengeos/RustGIS",
+  "issues": [
+    {
+      "number": 4193,
+      "title": "[Bug]: GeoLibre's Assign Projection Vector labels the coordinates RustGIS staged (a UTM zone), not the layer's own, so its output lands in the wrong place",
+      "state": "closed",
+      "updated_at": "2026-12-13T23:08:42Z",
+      "closed_at": "2026-12-11T02:52:56Z",
+      "author": "elpidioassinaturas",
+      "assignees": [],
+      "labels": [
+        "bug"
+      ],
+      "comment_count_api": 0,
+      "comments": [],
+      "timeline_events": [
+        {
+          "event": "closed",
+          "created_at": "2026-12-11T02:52:56Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-11T08:43:22Z",
+          "actor": "robmarkcole",
+          "commit_id": "de4534e33ad9421078f9dddd2923a9e77746ebeb",
+          "source_number": null
+        },
+        {
+          "event": "labeled",
+          "created_at": "2026-12-13T23:08:42Z",
+          "actor": "giswqs",
+          "commit_id": null,
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4193"
+    },
+    {
+      "number": 4195,
+      "title": "[Bug]: GeoLibre tools stage data up to 40° wide in one UTM zone, so areas far from its meridian come out 3–4% too large and outputs shift a few metres",
+      "state": "open",
+      "updated_at": "2026-12-13T23:07:41Z",
+      "closed_at": null,
+      "author": "elpidioassinaturas",
+      "assignees": [],
+      "labels": [
+        "bug"
+      ],
+      "comment_count_api": 3,
+      "comments": [
+        {
+          "created_at": "2026-12-10T21:22:53Z",
+          "author": "elpidioassinaturas",
+          "body": "Another effect of the runner converting its output from the staged UTM zone back to longitude/latitude, this time with narrow data in the middle of a zone. The issue says a feature there \"comes back within 1e-9°\". That bound is about 0.1 mm on the ground, and a shift that small is enough to break exact coincidence with the input: a point that GeoLibre passes through unchanged no longer touches the line it was on.\n\n**What moves.** A vector output staged in a UTM zone comes back moved towards the equator. Near the central meridian the shift depends on latitude, and it grows away from the meridian. I compared a point passed through `geolibre:add_field`, which doesn't touch geometry, with where it started:\n\n| Input point (lon, lat) | Shift on the ground | Direction |\n|---|---|---|\n| −75.0, 41.99 (on the central meridian of zone 18N) | 1.009e-4 m | south |\n| −74.17, 41.99 | 1.009e-4 m | south |\n| −72.5, 41.99 | 1.349e-4 m | south-east |\n| −75.0, 60.0 | 1.434e-4 m | south |\n| −75.0, 0.5 | 1.2e-6 m | south |\n| −15.0, −30.0 | 7.1e-5 m | north |\n\nIt is the same from any input system, since all of them are staged in the same UTM zone. I got 1.009e-4 m on the ground for EPSG:32115 (NAD83 / New York East), 26918, 32618, 4326 and 3857 (1.36e-4 map units in 3857), and 3.3e-4 ft for 2263 and 6539. RustGIS's own conversion isn't the cause: exporting the input point to EPSG:32618 with `share.exportLayer` matches pyproj exactly. The runner is: run by hand on a GeoJSON in EPSG:32618, `geolibre add_field` writes the point in longitude/latitude 1.009e-4 m south of where pyproj puts the same UTM coordinates.\n\n**What it breaks.** Select By Location tests exact intersection, so the moved copy is \"somewhere else\". With `line.geojson`:\n\n```json\n{\"type\":\"FeatureCollection\",\"features\":[\n{\"type\":\"Feature\",\"properties\":{\"id\":1},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[-74.18,41.98],[-74.17,41.99],[-74.16,41.995]]}}]}\n```\n\nand `point.geojson`, the line's middle vertex:\n\n```json\n{\"type\":\"FeatureCollection\",\"features\":[\n{\"type\":\"Feature\",\"properties\":{\"id\":1},\"geometry\":{\"type\":\"Point\",\"coordinates\":[-74.17,41.99]}}]}\n```\n\n```\nrustgis-cli run --no-plugins --data line.geojson --data point.geojson \\\n  --cmd 'gp.run={\"tool\":\"geolibre:add_field\",\"params\":{\"input\":\"point\",\"field\":\"x\",\"field_type\":\"integer\",\"output\":\"copy\"}}' \\\n  --cmd 'gp.run={\"tool\":\"geolibre:snap_points_to_network\",\"params\":{\"points\":\"point\",\"network\":\"line\",\"max_snap_distance\":50,\"output\":\"snapped\"}}' \\\n  --cmd 'gp.run={\"tool\":\"selectByLocation\",\"params\":{\"input\":\"line\",\"select\":\"point\"}}' \\\n  --cmd 'gp.run={\"tool\":\"selectByLocation\",\"params\":{\"input\":\"line\",\"select\":\"copy\"}}' \\\n  --cmd 'gp.run={\"tool\":\"selectByLocation\",\"params\":{\"input\":\"line\",\"select\":\"snapped\"}}' \\\n  --cmd 'gp.run={\"tool\":\"selectByLocation\",\"params\":{\"input\":\"line\",\"select\":\"copy\",\"distance\":0.001,\"units\":\"Meters\"}}' \\\n  --cmd 'share.exportLayer={\"layer\":\"copy\",\"path\":\"copy_out.geojson\"}'\n\nrustgis-cli: Selected 1 features in line\nrustgis-cli: Selected 0 features in line\nrustgis-cli: Selected 0 features in line\nrustgis-cli: Selected 1 features in line\n\ncopy_out.geojson: [-74.17000000001134, 41.989999999091715]\n```\n\n(The JSON result after each line and the export lines are left out.) The four selections use, in order: the original point; GeoLibre's copy of it; Snap Points To Network's output, snapped onto that same line; and the copy again, within 1 mm. The same happens on `main` (`ac8ffd03c`) and 0.10.0, with the runner 1.8.3.\n\nSo:\n- A point snapped onto a network by `geolibre:snap_points_to_network` is no longer on it. In this run its output has `SNAPPED` 1 and `SNAP_DIST` 0. Its `SNAP_X`/`SNAP_Y` (568749.643890637, 4648999.086397731, in the staged UTM zone) are exactly where pyproj puts the vertex. Yet the geometry beside them is 0.1 mm south, and Select By Location finds no line under it.\n- Lines that a GeoLibre tool returns along an input network don't always select the lines they run along. I hit this while redoing the Learn ArcGIS lesson \"Trace a stream network\" (https://learn.arcgis.com/en/projects/trace-a-stream-network/). On the lesson's network of 886 stream lines, I traced upstream from a point with `geolibre:network_routes_from_od` (one-way field, from the point to every node of `geolibre:generate_network_nodes`). The routes ran along all 24 upstream lines (23 whole, and part of the one the start point is on), 6,339.81 m in all, matching networkx to the centimetre. Select By Location of the streams with the routes picked 17 of those 24. With a distance of 1 mm it picked all 24.\n\nOnly the issue's last direction would fix this too: stage outputs in the working system and convert them back in RustGIS, or have the runner write its output without reprojecting it. A warning or a narrower zone wouldn't, since this happens on the central meridian. Snapping a returned vertex back onto the input vertex within a micrometre or so would hide it, but not fix the cause.\n"
+        },
+        {
+          "created_at": "2026-12-13T10:20:30Z",
+          "author": "elpidioassinaturas",
+          "body": "I'd like to work on this."
+        },
+        {
+          "created_at": "2026-12-13T21:48:02Z",
+          "author": "elpidioassinaturas",
+          "body": "A related case at the other end of `working_crs`: data wider than 40° goes to GeoLibre in longitude/latitude even when the layer is already in a projected system that suits it. Distance tools then measure in degrees, and a distance given in the layer's metres is read as degrees.\n\n200 points in EPSG:5070 (CONUS Albers), about 4,000 km wide (−121° to −73°):\n\n```python\nimport numpy as np, geopandas as gpd\nfrom shapely.geometry import Point\nrng = np.random.default_rng(42); n = 200\nX = rng.uniform(-2.0e6, 2.0e6, n); Y = rng.uniform(0.5e6, 3.0e6, n)\nx1 = rng.uniform(0, 10, n); yv = 2 + 1.5 * x1 + 0.3 * np.sin(X / 5e5) + rng.normal(0, 0.2, n)\ngpd.GeoDataFrame({\"yv\": yv, \"x1\": x1}, geometry=[Point(a, b) for a, b in zip(X, Y)], crs=\"EPSG:5070\").to_file(\"C:/tmp/repro/pontos.gpkg\", layer=\"pontos\")\n```\n\n| `gp.run` | `input` as layer `pts` | `input` as the file path |\n|---|---|---|\n| `geolibre:calculate_distance_band`, `neighbors` 5 | min 1.3245, avg 2.9848, max 5.3467 (degrees) | min 144912.40, avg 293808.30, max 506361.12 (metres, equal to NumPy on the points) |\n| `geolibre:geographically_weighted_regression`, fixed bisquare, `bandwidth` 600000 | effective params 2.00, adjusted R² 0.9956: a 600,000° kernel, so the global regression | effective params 50.85, adjusted R² 0.9978 |\n\n```\nrustgis-cli run --no-plugins --cmd 'layer.addData={\"path\":\"C:/tmp/repro/pontos.gpkg\",\"name\":\"pts\"}' \\\n  --cmd 'gp.run={\"tool\":\"geolibre:calculate_distance_band\",\"params\":{\"input\":\"pts\",\"neighbors\":5,\"distance_method\":\"euclidean\"}}'\nrustgis-cli run --no-plugins \\\n  --cmd 'gp.run={\"tool\":\"geolibre:calculate_distance_band\",\"params\":{\"input\":\"C:/tmp/repro/pontos.gpkg\",\"neighbors\":5,\"distance_method\":\"euclidean\"}}'\n```\n\n- 0.10.0 says nothing about the system used.\n- A main build (94bfa1b60) adds \"the map's vector layers are kept in WGS 84 longitude/latitude … a tool that measures on the plane measures them in degrees\", but the numbers are the same.\n- The run gives results that look plausible. In the GWR case, it falls back to the global model without saying so.\n\nOn main at 9c93b9bd6, `working_crs` (`crates/geolibre/src/lib.rs`) never looks at the inputs' own systems. It takes only the first raster input's system and the union of the vector extents in longitude/latitude, and returns `Crs::LonLat` when `e.width() > 40.0`.\n\n**Proposal for `working_crs`:** when every vector input is in the same projected system, and no raster input sets one, stage them in that system. Leave them unchanged rather than taking UTM or longitude/latitude. The user picked that system for these data. It is also what the path route already does, and that route gives the right numbers. Keep UTM and longitude/latitude for inputs in geographic coordinates or in mixed systems. A test: the layer and the path give the same distance band for the points above.\n"
+        }
+      ],
+      "timeline_events": [
+        {
+          "event": "commented",
+          "created_at": "2026-12-10T21:22:53Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-12T04:33:30Z",
+          "actor": "Khansuhai",
+          "commit_id": "11c69eba512ca9e42787f5f0126198c260d50c33",
+          "source_number": null
+        },
+        {
+          "event": "commented",
+          "created_at": "2026-12-13T10:20:30Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "commented",
+          "created_at": "2026-12-13T21:48:02Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "labeled",
+          "created_at": "2026-12-13T23:07:41Z",
+          "actor": "giswqs",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-14T19:01:23Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": "e1975e8698d049a9899a54252c6c219fe10e7ad0",
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-14T19:11:10Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": "c5bffe377e3590b1c806b8750360f04a97948b25",
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-14T19:46:43Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": "d3effd8d658223f834bd54191077df61a665b1ba",
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-14T23:44:09Z",
+          "actor": "Mavrick-F",
+          "commit_id": "608e463fa1daa7677d5b3d2a17c0ee92e2e5dbe6",
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4195"
+    },
+    {
+      "number": 4645,
+      "title": "GeoLibre: stage map layers in their own projected system when they all share one",
+      "state": "open",
+      "updated_at": "2026-12-14T19:14:44Z",
+      "closed_at": null,
+      "author": "elpidioassinaturas",
+      "assignees": [],
+      "labels": [
+        "enhancement"
+      ],
+      "comment_count_api": 0,
+      "comments": [],
+      "timeline_events": [
+        {
+          "event": "labeled",
+          "created_at": "2026-12-14T19:09:56Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-14T19:46:43Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": "d3effd8d658223f834bd54191077df61a665b1ba",
+          "source_number": null
+        },
+        {
+          "event": "referenced",
+          "created_at": "2026-12-14T23:44:09Z",
+          "actor": "Mavrick-F",
+          "commit_id": "608e463fa1daa7677d5b3d2a17c0ee92e2e5dbe6",
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4645"
+    },
+    {
+      "number": 4678,
+      "title": "[Feature]: Tracking: a faster, lighter RustGIS",
+      "state": "open",
+      "updated_at": "2026-12-15T01:33:21Z",
+      "closed_at": null,
+      "author": "Mavrick-F",
+      "assignees": [],
+      "labels": [],
+      "comment_count_api": 0,
+      "comments": [],
+      "timeline_events": [],
+      "url": "https://github.com/opengeos/RustGIS/issues/4678"
+    },
+    {
+      "number": 4734,
+      "title": "Report the \"class names not kept\" and \"reduced resolution\" warp notes with a LossCode",
+      "state": "open",
+      "updated_at": "2026-12-15T17:48:23Z",
+      "closed_at": null,
+      "author": "jgregoriorincon",
+      "assignees": [],
+      "labels": [],
+      "comment_count_api": 0,
+      "comments": [],
+      "timeline_events": [],
+      "url": "https://github.com/opengeos/RustGIS/issues/4734"
+    },
+    {
+      "number": 4735,
+      "title": "Make the warp of raster.georeference with a path off the window thread",
+      "state": "open",
+      "updated_at": "2026-12-15T18:21:29Z",
+      "closed_at": null,
+      "author": "jgregoriorincon",
+      "assignees": [],
+      "labels": [],
+      "comment_count_api": 0,
+      "comments": [],
+      "timeline_events": [
+        {
+          "event": "referenced",
+          "created_at": "2026-12-15T19:16:28Z",
+          "actor": "jgregoriorincon",
+          "commit_id": "5edb080ca430085b68d60316b8f5727f9006db28",
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4735"
+    },
+    {
+      "number": 4737,
+      "title": "Turning labels on with an unreadable callout line says nothing",
+      "state": "open",
+      "updated_at": "2026-12-15T18:26:21Z",
+      "closed_at": null,
+      "author": "jgregoriorincon",
+      "assignees": [],
+      "labels": [
+        "bug"
+      ],
+      "comment_count_api": 1,
+      "comments": [
+        {
+          "created_at": "2026-12-15T18:26:21Z",
+          "author": "jgregoriorincon",
+          "body": "I'm taking this one."
+        }
+      ],
+      "timeline_events": [
+        {
+          "event": "labeled",
+          "created_at": "2026-12-15T18:26:17Z",
+          "actor": "jgregoriorincon",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "commented",
+          "created_at": "2026-12-15T18:26:21Z",
+          "actor": "jgregoriorincon",
+          "commit_id": null,
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4737"
+    },
+    {
+      "number": 4706,
+      "title": "A style file with a malformed label setting loads with no notice",
+      "state": "open",
+      "updated_at": "2026-12-15T16:46:54Z",
+      "closed_at": null,
+      "author": "jgregoriorincon",
+      "assignees": [],
+      "labels": [],
+      "comment_count_api": 1,
+      "comments": [
+        {
+          "created_at": "2026-12-15T16:46:54Z",
+          "author": "dwarburg",
+          "body": "I'm working on this."
+        }
+      ],
+      "timeline_events": [
+        {
+          "event": "commented",
+          "created_at": "2026-12-15T16:46:54Z",
+          "actor": "dwarburg",
+          "commit_id": null,
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4706"
+    },
+    {
+      "number": 4714,
+      "title": "[Feature]: Choose the transform and see the fit error in Imagery › Georeference",
+      "state": "open",
+      "updated_at": "2026-12-15T15:28:00Z",
+      "closed_at": null,
+      "author": "jgregoriorincon",
+      "assignees": [],
+      "labels": [
+        "enhancement"
+      ],
+      "comment_count_api": 1,
+      "comments": [
+        {
+          "created_at": "2026-12-15T10:46:07Z",
+          "author": "jgregoriorincon",
+          "body": "I'll take this."
+        }
+      ],
+      "timeline_events": [
+        {
+          "event": "commented",
+          "created_at": "2026-12-15T10:46:07Z",
+          "actor": "jgregoriorincon",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "labeled",
+          "created_at": "2026-12-15T10:46:07Z",
+          "actor": "jgregoriorincon",
+          "commit_id": null,
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4714"
+    },
+    {
+      "number": 4693,
+      "title": "stac.download: accept upper-case HTTP schemes, and count a repeated item once",
+      "state": "open",
+      "updated_at": "2026-12-15T07:37:14Z",
+      "closed_at": null,
+      "author": "ianhorn",
+      "assignees": [],
+      "labels": [],
+      "comment_count_api": 1,
+      "comments": [
+        {
+          "created_at": "2026-12-15T07:37:14Z",
+          "author": "quanguet0409",
+          "body": "i'll take that"
+        }
+      ],
+      "timeline_events": [
+        {
+          "event": "commented",
+          "created_at": "2026-12-15T07:37:14Z",
+          "actor": "quanguet0409",
+          "commit_id": null,
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4693"
+    },
+    {
+      "number": 4688,
+      "title": "Packages: a text file named with other case is not found by \"layer\"",
+      "state": "open",
+      "updated_at": "2026-12-15T07:35:48Z",
+      "closed_at": null,
+      "author": "elpidioassinaturas",
+      "assignees": [],
+      "labels": [
+        "bug"
+      ],
+      "comment_count_api": 1,
+      "comments": [
+        {
+          "created_at": "2026-12-15T07:35:48Z",
+          "author": "quanguet0409",
+          "body": "i'll take that"
+        }
+      ],
+      "timeline_events": [
+        {
+          "event": "labeled",
+          "created_at": "2026-12-15T03:42:20Z",
+          "actor": "elpidioassinaturas",
+          "commit_id": null,
+          "source_number": null
+        },
+        {
+          "event": "commented",
+          "created_at": "2026-12-15T07:35:48Z",
+          "actor": "quanguet0409",
+          "commit_id": null,
+          "source_number": null
+        }
+      ],
+      "url": "https://github.com/opengeos/RustGIS/issues/4688"
+    }
+  ],
+  "pull_requests": [
+    {
+      "number": 4263,
+      "title": "fix(geolibre): refuse Assign Projection Vector on a map layer, for Define Projection",
+      "state": "closed",
+      "created_at": "2026-12-11T00:20:55Z",
+      "updated_at": "2026-12-11T02:52:57Z",
+      "closed_at": "2026-12-11T02:52:55Z",
+      "merged_at": "2026-12-11T02:52:55Z",
+      "merge_commit_sha": "de4534e33ad9421078f9dddd2923a9e77746ebeb",
+      "author": "elpidioassinaturas",
+      "head_sha": "de56a3f8ddebb311d6e80b7a8d0ee4919f36a6ae",
+      "base_sha": "d857c931b13deeac37d24c946a58bf817762724f",
+      "changed_files_count": 3,
+      "changed_files": [
+        "crates/geolibre/src/lib.rs",
+        "crates/geolibre/src/tests.rs",
+        "docs/user-guide/analysis.md"
+      ],
+      "url": "https://github.com/opengeos/RustGIS/pull/4263"
+    },
+    {
+      "number": 4296,
+      "title": "fix(geolibre): say which system a run's vector inputs were staged in, and how much it measures too large far from the zone's meridian",
+      "state": "closed",
+      "created_at": "2026-12-11T12:37:19Z",
+      "updated_at": "2026-12-12T03:18:53Z",
+      "closed_at": "2026-12-12T03:18:52Z",
+      "merged_at": "2026-12-12T03:18:51Z",
+      "merge_commit_sha": "11c69eba512ca9e42787f5f0126198c260d50c33",
+      "author": "elpidioassinaturas",
+      "head_sha": "5570a3c5bd01c155d3a7c24781d17d2f75ea6dec",
+      "base_sha": "654baefb64efa9f13eeba2a6fee9778cf488b2eb",
+      "changed_files_count": 5,
+      "changed_files": [
+        "crates/data/src/loss.rs",
+        "crates/geolibre/src/lib.rs",
+        "crates/geolibre/src/tests.rs",
+        "docs/user-guide/analysis.md",
+        "docs/user-guide/loss-codes.md"
+      ],
+      "url": "https://github.com/opengeos/RustGIS/pull/4296"
+    },
+    {
+      "number": 4641,
+      "title": "feat(labels): keep a callout's line when converting labels to an annotation (#4558)",
+      "state": "closed",
+      "created_at": "2026-12-14T18:18:39Z",
+      "updated_at": "2026-12-15T10:14:46Z",
+      "closed_at": "2026-12-15T10:14:44Z",
+      "merged_at": "2026-12-15T10:14:44Z",
+      "merge_commit_sha": "8ebc4315fe49b094cf572362238ab4b776b7fabe",
+      "author": "jgregoriorincon",
+      "head_sha": "2a779688be84451aef27a3b5c43708f7dfbfeaa6",
+      "base_sha": "83f03f32431598026e904127e20300e0dfba55c1",
+      "changed_files_count": 26,
+      "changed_files": [
+        "crates/data/src/loss.rs",
+        "crates/engine/src/cmd/edit.rs",
+        "crates/engine/src/cmd/items.rs",
+        "crates/engine/src/cmd/labels.rs",
+        "crates/engine/src/cmd/repair.rs",
+        "crates/engine/src/cmd/service_group.rs",
+        "crates/engine/src/cmd/symbology_copy.rs",
+        "crates/engine/src/project.rs",
+        "crates/engine/src/project_capabilities.rs",
+        "crates/engine/src/project_label_losses.rs",
+        "crates/engine/src/tests.rs",
+        "crates/engine/src/tests/capabilities_inline_items.rs",
+        "crates/engine/src/tests/label_convert_callout.rs",
+        "crates/engine/src/tests/style_apply_notices.rs",
+        "crates/engine/src/undo_memory.rs",
+        "crates/map/src/lib.rs",
+        "crates/map/src/qgis/labels.rs",
+        "crates/map/src/symbology.rs",
+        "crates/render/src/lib.rs",
+        "crates/render/src/stream_tests.rs",
+        "crates/tiles/src/symbols.rs",
+        "docs/maintaining.md",
+        "docs/user-guide/cartography.md",
+        "docs/user-guide/loss-codes.md",
+        "schema/fixtures/label_callout_from.rgis",
+        "schema/project.schema.json"
+      ],
+      "url": "https://github.com/opengeos/RustGIS/pull/4641"
+    },
+    {
+      "number": 4644,
+      "title": "Refuse GeoLibre runs staged too far from their UTM zone's meridian",
+      "state": "closed",
+      "created_at": "2026-12-14T18:50:25Z",
+      "updated_at": "2026-12-14T23:31:56Z",
+      "closed_at": "2026-12-14T23:31:54Z",
+      "merged_at": "2026-12-14T23:31:54Z",
+      "merge_commit_sha": "608e463fa1daa7677d5b3d2a17c0ee92e2e5dbe6",
+      "author": "elpidioassinaturas",
+      "head_sha": "d3effd8d658223f834bd54191077df61a665b1ba",
+      "base_sha": "be4f3b9b08a12ef73a54fbf550c055035bb8ad2d",
+      "changed_files_count": 4,
+      "changed_files": [
+        "crates/geolibre/src/lib.rs",
+        "crates/geolibre/src/tests.rs",
+        "docs/user-guide/analysis.md",
+        "docs/user-guide/loss-codes.md"
+      ],
+      "url": "https://github.com/opengeos/RustGIS/pull/4644"
+    },
+    {
+      "number": 4676,
+      "title": "perf(engine): keep a layer's whole read for the tools that follow",
+      "state": "closed",
+      "created_at": "2026-12-15T01:05:34Z",
+      "updated_at": "2026-12-15T20:01:40Z",
+      "closed_at": "2026-12-15T20:01:38Z",
+      "merged_at": "2026-12-15T20:01:38Z",
+      "merge_commit_sha": "2b489c4b6b7bb5fa41a5d8ec32c17c57534c5cc7",
+      "author": "Mavrick-F",
+      "head_sha": "ba6bed2a8a7e8a80d3c6e2ca36ae601fb42f48ba",
+      "base_sha": "65f6d4b1a5e200184ea630deb5322bb1beadffea",
+      "changed_files_count": 10,
+      "changed_files": [
+        "crates/data/src/memory.rs",
+        "crates/data/src/provenance.rs",
+        "crates/engine/src/cmd/gp.rs",
+        "crates/engine/src/cmd/kept_read.rs",
+        "crates/engine/src/cmd/mod.rs",
+        "crates/engine/src/cmd/workflows.rs",
+        "crates/engine/src/lib.rs",
+        "crates/engine/src/undo_memory.rs",
+        "crates/map/src/lib.rs",
+        "crates/map/src/source.rs"
+      ],
+      "url": "https://github.com/opengeos/RustGIS/pull/4676"
+    },
+    {
+      "number": 4708,
+      "title": "fix(stac): accept upper-case HTTP schemes and count repeated items once (#4693)",
+      "state": "open",
+      "created_at": "2026-12-15T08:03:51Z",
+      "updated_at": "2026-12-15T10:20:57Z",
+      "closed_at": null,
+      "merged_at": null,
+      "merge_commit_sha": null,
+      "author": "quanguet0409",
+      "head_sha": "63ff5774e87772a366ba792428952e7250f5caec",
+      "base_sha": "689006e597563dd3c764ed0d1631851e6c4e512d",
+      "changed_files_count": 12,
+      "changed_files": [
+        "crates/engine/command-surface.txt",
+        "crates/engine/src/cmd/exports.rs",
+        "crates/engine/src/cmd/mod.rs",
+        "crates/engine/src/cmd/stac.rs",
+        "crates/engine/src/cmd/stac_download.rs",
+        "crates/engine/src/tests.rs",
+        "crates/engine/src/tests/browser_exports.rs",
+        "crates/engine/src/tests/cancellation.rs",
+        "crates/engine/src/tests/open_guard.rs",
+        "crates/ui-egui/src/lib.rs",
+        "crates/ui-egui/src/stacui.rs",
+        "docs/user-guide/web-data.md"
+      ],
+      "url": "https://github.com/opengeos/RustGIS/pull/4708"
+    },
+    {
+      "number": 4732,
+      "title": "feat(ui): choose the transformation and check the fit when georeferencing",
+      "state": "open",
+      "created_at": "2026-12-15T15:27:58Z",
+      "updated_at": "2026-12-15T19:21:13Z",
+      "closed_at": null,
+      "merged_at": null,
+      "merge_commit_sha": "379d700cbb145ba4a2b045fcfa4c31c68cc02bab",
+      "author": "jgregoriorincon",
+      "head_sha": "bf72331623583d9a51d2bb76e751196dcf37d2b9",
+      "base_sha": "5fb8aa206ad8d23ea95e07ae3288acec670e4f7d",
+      "changed_files_count": 6,
+      "changed_files": [
+        "crates/engine/src/cmd/imagery.rs",
+        "crates/engine/src/tests.rs",
+        "crates/engine/src/tests/cancellation.rs",
+        "crates/ui-egui/src/analysispane.rs",
+        "crates/ui-egui/src/readjob.rs",
+        "crates/ui-egui/tests/smoke.rs"
+      ],
+      "url": "https://github.com/opengeos/RustGIS/pull/4732"
+    }
+  ]
+}
