@@ -606,13 +606,7 @@ pub(crate) fn system_of(map: &Map, name: &str) -> Result<System, String> {
         }
         return Ok(system);
     }
-    let refusal = format!("'{name}' is neither \"map\", a coordinate system (EPSG:2056), nor a layer's name");
-    if let Err(e) = rustgis_data::raster::Crs::parse_coded(name)
-        && let Some(code) = rustgis_data::error::ErrorCode::from_message(&e)
-    {
-        return Err(code.message(refusal));
-    }
-    Err(refusal)
+    Err(format!("'{name}' is neither \"map\", a coordinate system (EPSG:2056), nor a layer's name"))
 }
 
 fn incompatible_body(map: &Map, system: &str, detail: String) -> String {

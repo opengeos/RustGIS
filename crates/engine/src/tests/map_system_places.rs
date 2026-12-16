@@ -86,7 +86,13 @@ fn a_position_with_its_system_reads_as_the_menu_copies_it() {
 fn places_in_a_system_are_refused_with_a_reason() {
     let mut s = world();
     let err = |s: &mut Session, p: Value| s.run("map.goToXY", &p).expect_err(&p.to_string());
-    assert!(err(&mut s, json!({"x": 1, "y": 2, "crs": "nowhere"})).contains("neither"));
+    for name in ["nowhere", "Citys", "EPSG:abc"] {
+        let before = s.map().camera.center;
+        let error = err(&mut s, json!({"x": 1, "y": 2, "crs": name}));
+        assert!(error.contains("neither") && error.contains(name), "{error}");
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), None, "{error}");
+        assert_eq!(s.map().camera.center, before);
+    }
     assert!(err(&mut s, json!({"x": "a", "y": 2, "crs": "EPSG:2056"})).contains("number"));
     assert!(err(&mut s, json!({"position": "2600000 1200000 EPSG:2056", "crs": "EPSG:2056"})).contains("position"));
     assert!(err(&mut s, json!({"x": 1, "y": 2, "crs": 5})).contains("crs"));
