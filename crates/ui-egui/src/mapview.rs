@@ -1658,7 +1658,9 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 let view = View { width: w, height: h, pixels_per_point: preview_ppp, camera: cam, sky: true };
                 if let Some(r) = rustgis_engine::render::render(app.session.map_mut(), &view) {
                     app.map.gpu_frame = None;
-                    show_frame(app, ui.ctx(), r, &view, (w, h), Key { draft: true, ..key }, time, false);
+                    // With the reads the preview took in as it drew (`Layer::sync_source`).
+                    let shown = shown_layers(&app.session);
+                    show_frame(app, ui.ctx(), r, &view, (w, h), Key { draft: true, shown, ..key }, time, false);
                 }
             }
         }
@@ -9282,6 +9284,12 @@ mod tests {
             if drawn_after_read {
                 after += 1;
             }
+        }
+        // A worker's frame still on its way is drawn and checked too, however long it takes.
+        while h.state().map.tilt_settle.busy() {
+            assert!(std::time::Instant::now() < end, "pitch {pitch}: the worker's frame never came back");
+            h.state_mut().map.tilt_settle.wait_for_result().expect("worker frame");
+            step(&mut h);
         }
     }
 
