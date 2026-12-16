@@ -1019,7 +1019,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             (Field::Own(format::SHAPE_FILTER), ElementKind::MapFrame { shape: FrameShape::Layer { filter, .. }, .. }) => {
                 Some(filter.clone().unwrap_or_default())
             }
-            (Field::Section(s, name), kind) => format::section_held(kind, *s, name).map(|s| s.name.clone()),
+            (Field::Section(instance, name), kind) => format::section_held(kind, *instance, name).map(|line| line.name.clone()),
             _ => None,
         });
         // A field with no value here (a chart's automatic title) stays being typed.
