@@ -2666,6 +2666,52 @@ mod tests {
         assert_eq!((held.app.session.project.active_map, held.app.session.active_layout), (1, None));
     }
 
+    #[test]
+    fn coded_phone_toasts_keep_the_original_diagnostic_reachable() {
+        use egui_kittest::kittest::Queryable;
+        for size in [Vec2::new(360.0, 760.0), Vec2::new(800.0, 360.0)] {
+            let mut app = RustGisApp::with_sample();
+            app.chrome = Some(chrome);
+            let original = format!(
+                "[error.memory-budget-exceeded] The output grid is too large.\n\nline 2: original input and workspace details\n{}",
+                "Retained diagnostic context\n".repeat(18)
+            );
+            let copied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let captured = copied.clone();
+            app.session.notify(original.clone(), true);
+            let mut h = egui_kittest::Harness::builder().with_size(size).with_max_steps(12).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                    ui.ctx().output(|output| {
+                        for command in &output.commands {
+                            if let egui::OutputCommand::CopyText(text) = command {
+                                captured.borrow_mut().push(text.clone());
+                            }
+                        }
+                    });
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("The output grid is too large.");
+            assert!(h.query_by_label_contains("original input and workspace details").is_none());
+            h.get_by_label("Technical details").click();
+            h.run();
+            h.get_by_label(original.as_str());
+            let copy = h.get_by_label("Copy diagnostics").rect();
+            let map = h.state().map.view_rect.unwrap().0;
+            assert!(map.contains_rect(copy), "copy control {copy:?} must stay over the map {map:?}");
+            h.get_by_label("Copy diagnostics").click();
+            h.run();
+            assert!(copied.borrow().iter().any(|text| text == &original), "copy keeps the complete original diagnostic");
+            // An expanded toast remains available after the ordinary six-second expiry.
+            h.run_steps(30);
+            h.get_by_label(original.as_str());
+            assert!(h.query_by_label("Open Messages").is_none());
+        }
+    }
+
     /// Toasts stand above the map's foot, as many of them as fit there, never over the sheet.
     #[test]
     fn toasts_stand_over_the_map_and_off_the_sheet() {

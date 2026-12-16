@@ -359,6 +359,8 @@ fn with_answers(map: &rustgis_engine::map::Map, info: &Value, found: Vec<Value>)
 pub struct Toast {
     pub text: String,
     pub code: Option<rustgis_engine::data::error::ErrorCode>,
+    /// Original diagnostic for shells without Messages.
+    pub details: Option<String>,
     pub error: bool,
     /// When it came, or was last hovered (it stays while the pointer is on it).
     pub at: f64,
