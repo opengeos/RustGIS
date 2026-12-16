@@ -442,7 +442,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
         // all their widgets (a box, four cells and a button each) would cost over 20 times a table of none.
         let height = ui.spacing().interact_size.y;
         // The residuals' column takes its room from the coordinates, only while it shows.
-        let degrees = if residuals.is_some() { 45.0 } else { 60.0 };
+        let degrees = if residuals.is_some() { 40.0 } else { 60.0 };
         let widths = [42.0, 38.0, degrees, degrees];
         let mut table = egui_extras::TableBuilder::new(ui)
             .id_salt("wf_gcps")
@@ -462,7 +462,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
         // The heading of each coordinate is the name of the cells under it, for a screen reader.
         let mut head_ids = Vec::new();
         table
-            .column(egui_extras::Column::exact(18.0))
+            .column(egui_extras::Column::exact(22.0))
             .header(height, |mut header| {
                 header.col(|_| {});
                 for h in &heads {
