@@ -2552,6 +2552,8 @@ fn option_arrays_of_lists_or_objects_go_through_as_json() {
             {"name": "matrix", "data_kind": "string", "required": false, "schema": {"kind": "string"}},
             {"name": "distance", "data_kind": "number", "required": false, "schema": {"kind": "scalar"}},
             {"name": "standardize", "data_kind": "bool", "required": false, "schema": {"kind": "bool"}},
+            {"name": "method", "data_kind": "string", "required": false, "schema": {"kind": "enum", "options": [{"value": "eigen"}]}},
+            {"name": "class_field", "data_kind": "string", "required": false, "schema": {"kind": "string"}},
             {"name": "output", "io_role": "output", "data_kind": "table", "required": false, "schema": {"kind": "output"}}
         ]
     });
@@ -2559,13 +2561,20 @@ fn option_arrays_of_lists_or_objects_go_through_as_json() {
     for (given, sent) in [
         (json!([[1, 3], [0.333, 1]]), "--matrix=[[1,3],[0.333,1]]"),
         (json!([{"prefix": "a"}]), r#"--matrix=[{"prefix":"a"}]"#),
+        (json!([1, [2]]), "--matrix=[1,[2]]"),
         (json!("[[1,3],[0.333,1]]"), "--matrix=[[1,3],[0.333,1]]"),
     ] {
         let job = prepare_with(&spec, &meta, &f, &json!({"matrix": given})).unwrap();
         assert!(job.argv("/work").iter().any(|a| a == sent), "{given}: {:?}", job.argv("/work"));
     }
-    // A flat list has a text form, and a number or a yes/no never takes a list.
-    for (param, bad) in [("matrix", json!([1, 3])), ("distance", json!([[10]])), ("standardize", json!([[true]]))] {
+    // A flat list has a text form, and a number, a yes/no, a choice or a field never takes a list.
+    for (param, bad) in [
+        ("matrix", json!([1, 3])),
+        ("distance", json!([[10]])),
+        ("standardize", json!([[true]])),
+        ("method", json!([["eigen"]])),
+        ("class_field", json!([["kind"]])),
+    ] {
         let err = prepare_with(&spec, &meta, &f, &json!({param: bad})).unwrap_err();
         assert!(err.contains(param) && err.contains("not a list"), "{param}={bad}: {err}");
     }
