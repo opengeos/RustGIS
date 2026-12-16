@@ -167,6 +167,7 @@ impl SourceFailures {
     pub(crate) fn notices(self, linked: bool) -> impl Iterator<Item = NoticeText> {
         self.notices_for(linked, false)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notices_after_login_change(self) -> impl Iterator<Item = NoticeText> {
         self.notices_for(false, true)
     }
