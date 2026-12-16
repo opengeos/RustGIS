@@ -1832,12 +1832,16 @@ impl PostgisSource {
                     (f.id, f)
                 })
                 .collect();
-            // Rows whose stored shape has heights or measures, which a column of no fixed
-            // dimensions can hold: an edited shape written there would lose them.
-            let raised: std::collections::HashSet<i64> = if dims > 2 || ids.is_empty() {
+            // The rows whose shape the update writes: it differs from the stored one.
+            let reshaped = |f: &Feature| f.geometry.as_ref().is_some_and(|g| current.get(&f.id).and_then(|w| w.geometry.as_ref()) != Some(g));
+            // Those whose stored shape has heights or measures, which a column of no fixed
+            // dimensions can hold: an edited shape written there would lose them. Rows whose shape
+            // isn't written aren't read again.
+            let moved: Vec<i64> = edits.updates.iter().map(|(f, _)| f).filter(|f| reshaped(f)).map(|f| f.id.cast_signed()).collect();
+            let raised: std::collections::HashSet<i64> = if dims > 2 || moved.is_empty() {
                 std::collections::HashSet::new()
             } else {
-                t.query(format!("SELECT {k}::int8 FROM {from} WHERE {k} = ANY($1::int8[]) AND ST_NDims({column}::geometry) > 2").as_str(), &[&ids])?
+                t.query(format!("SELECT {k}::int8 FROM {from} WHERE {k} = ANY($1::int8[]) AND ST_NDims({column}::geometry) > 2").as_str(), &[&moved])?
                     .iter()
                     .filter_map(|r| r.try_get(0).ok())
                     .collect()
@@ -1856,7 +1860,7 @@ impl PostgisSource {
                     sets.push(format!("{} = CAST(${}::text AS {})", ident(&tg.name), params.len(), tg.ty));
                 }
                 if let Some(g) = &f.geometry
-                    && was.and_then(|w| w.geometry.as_ref()) != Some(g)
+                    && reshaped(f)
                 {
                     if dims > 2 || raised.contains(&f.id.cast_signed()) {
                         return Ok(Err(self.heights_refused(&what(0, true, f))));
