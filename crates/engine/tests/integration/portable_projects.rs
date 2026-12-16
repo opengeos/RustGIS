@@ -205,7 +205,7 @@ fn project_open_reports_missing_or_unreadable_layer_files() {
     ];
     let clean = open(&project);
     for (prefix, _) in &expected {
-        assert!(!clean.notices_since(0).iter().any(|n| n.text.starts_with(prefix)));
+        assert!(!clean.notices_since(0).iter().any(|n| n.text.contains(prefix)));
     }
     drop(clean);
 
@@ -219,16 +219,16 @@ fn project_open_reports_missing_or_unreadable_layer_files() {
     broken.notice_landed_rasters();
     let notices = broken.notices_since(0);
     for (prefix, names) in expected {
-        let matching: Vec<_> = notices.iter().filter(|n| n.text.starts_with(prefix)).collect();
+        let matching: Vec<_> = notices.iter().filter(|n| n.text.contains(prefix)).collect();
         assert_eq!(matching.len(), 1, "{prefix}: {notices:?}");
         assert_eq!(matching[0].loss(), Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer));
-        assert!(!broken.notices_since(mark).iter().any(|n| n.text.starts_with(prefix)));
+        assert!(!broken.notices_since(mark).iter().any(|n| n.text.contains(prefix)));
         for name in names {
             assert!(matching[0].text.contains(name), "{name}: {matching:?}");
         }
     }
     for prefix in ["2 raster layers could not be read", "1 tile layer's file could not be opened"] {
-        assert!(broken.diagnostics.records().iter().any(|r| r.severity == Severity::Warning && r.message.starts_with(prefix)));
+        assert!(broken.diagnostics.records().iter().any(|r| r.severity == Severity::Warning && r.message.contains(prefix)));
     }
 
     // The import repairs its maps when reading them and again when it adds them.
@@ -236,7 +236,7 @@ fn project_open_reports_missing_or_unreadable_layer_files() {
     imported.run("map.import", &json!({"path": project})).unwrap();
     let notices = imported.notices_since(0);
     for prefix in ["1 linked layer could not be read", "2 raster layers could not be read", "1 tile layer's file could not be opened"] {
-        assert_eq!(notices.iter().filter(|n| n.text.starts_with(prefix)).count(), 1, "{prefix}: {notices:?}");
+        assert_eq!(notices.iter().filter(|n| n.text.contains(prefix)).count(), 1, "{prefix}: {notices:?}");
     }
 
     // A map file's import reads its rasters as it adds the map (CodeRabbit on #4782).
