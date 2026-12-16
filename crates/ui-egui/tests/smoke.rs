@@ -1130,7 +1130,14 @@ fn georeference_points_are_typed_in_a_table() {
     }
     assert_eq!(h.state().workflow.georef.len(), 2);
     assert!(h.state().workflow.georef.iter().all(|r| r.0), "a new point is in use");
-    assert_eq!(h.query_all_by_label("Use this point").count(), 2, "each point's box is named for a screen reader");
+    for n in 1..=2 {
+        assert_eq!(
+            h.query_all_by_label(&format!("Use point {n}")).count(),
+            1,
+            "point {n}'s box is named for a screen reader, with its number"
+        );
+        assert_eq!(h.query_all_by_label(&format!("Remove point {n}")).count(), 1, "point {n}'s button is named, with its number");
+    }
     // Each cell is named by the heading over it: none of the table's text boxes lacks a name.
     let unnamed = h.unnamed_widgets();
     assert!(unnamed.is_empty(), "each coordinate cell is named for a screen reader: {unnamed:?}");
@@ -1155,7 +1162,7 @@ fn georeference_points_are_typed_in_a_table() {
     h.step();
     assert!(h.state().workflow.error.is_none(), "{:?}", h.state().workflow.error);
     // The first point is taken away: the one left is used.
-    h.query_all_by_label("×").next().unwrap().click();
+    h.get_by_label("Remove point 1").click();
     h.step();
     h.step();
     assert_eq!(h.state().workflow.georef.len(), 1);

@@ -400,7 +400,7 @@ fn georef_table(ui: &mut Ui, rows: &mut Vec<(bool, [String; 4])>) {
             .vscroll(true)
             .max_scroll_height(200.0)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(egui_extras::Column::exact(24.0));
+            .column(egui_extras::Column::exact(44.0));
         for w in widths {
             table = table.column(egui_extras::Column::exact(w));
         }
@@ -419,10 +419,12 @@ fn georef_table(ui: &mut Ui, rows: &mut Vec<(bool, [String; 4])>) {
                     let i = row.index();
                     let Some((on, cells)) = rows.get_mut(i) else { return };
                     row.col(|ui| {
-                        let used = ui.checkbox(on, "");
-                        // The box has no text beside it: its name is for the screen reader and the hover.
-                        used.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, tl!("Use this point")));
-                        used.on_hover_text(tl!("Use this point"));
+                        // The point's number is beside its box, as the errors name it ("Point 3: ...").
+                        let n = (i + 1).to_string();
+                        let used = ui.checkbox(on, &n);
+                        let name = crate::i18n::fmt("Use point {n}", &[("n", &n)]);
+                        used.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, name.clone()));
+                        used.on_hover_text(name);
                     });
                     // The column and row are whole numbers, narrow; the coordinates take the room.
                     for (cell, head) in cells.iter_mut().zip(&head_ids) {
@@ -432,7 +434,10 @@ fn georef_table(ui: &mut Ui, rows: &mut Vec<(bool, [String; 4])>) {
                         });
                     }
                     row.col(|ui| {
-                        if ui.small_button("×").on_hover_text(tl!("Remove Point")).clicked() {
+                        let button = ui.small_button("×");
+                        let name = crate::i18n::fmt("Remove point {n}", &[("n", &(i + 1).to_string())]);
+                        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.clone()));
+                        if button.on_hover_text(name).clicked() {
                             remove = Some(i);
                         }
                     });
