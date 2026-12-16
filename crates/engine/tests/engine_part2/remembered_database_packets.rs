@@ -362,7 +362,7 @@ fn remembered_database_exact_address_and_explicit_precedence_packets() {
     let (_, key) = rustgis_engine::connections::database_key(&server.address).unwrap();
     rustgis_data::source::duckdb::remember_password(&key, "explicit-sentinel");
     explicit.run("project.openText", &json!({"text":project(&server.address)})).unwrap();
-    assert_eq!(server.take(), b"explicit-sentinel\0");
+    // Refused, the login is asked once for both layers of the database.
     assert_eq!(server.take(), b"explicit-sentinel\0");
     server.empty();
     // An explicit login without a password must not replace the address's own password with the

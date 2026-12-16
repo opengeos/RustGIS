@@ -1934,6 +1934,13 @@ impl Project {
             }
         }
         done.renamed.add_kind(unique_names(self.ramps.iter_mut().map(|r| r.name_mut())), "color ramp(s)");
+        // Saved database layers opened here open side by side, each database's together, before
+        // each layer below takes what landed: one after another, each waits for its server's
+        // replies in turn.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !defer_databases {
+            open_databases_in_place(&mut self.maps);
+        }
         for m in &mut self.maps {
             // Groups from project files must stay shallow, bounded and unambiguous. Children
             // refer to existing ordinary layers; no layer belongs to two groups.
@@ -2645,6 +2652,26 @@ impl Project {
 /// wait is over, and one that couldn't start (an address the project keeps that can't be read)
 /// stays as it is, said once: a repair of the project (a layer file added, maps imported) doesn't
 /// start either over.
+/// Opens the saved database layers of `maps` side by side, each database's together
+/// ([`rustgis_map::source::open_databases_in_place`]), for a project opened in place: those a
+/// window would open off the frame ([`crate::connections::defers_database`]), not open, opening or
+/// failed. Returns once each has landed, for its layer to take as it is repaired.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_databases_in_place(maps: &mut [Map]) {
+    use crate::connections::{database_key, defers_database, layer_database};
+    let mut databases = std::collections::BTreeMap::<(&'static str, String), Vec<rustgis_map::source::LocalOpen>>::new();
+    for src in maps.iter_mut().flat_map(|m| m.layers.iter_mut()).filter_map(|l| l.source.as_mut()) {
+        if !defers_database(src) {
+            continue;
+        }
+        let Some(key) = layer_database(src).and_then(|(_, db)| database_key(&crate::sources::redact(db))) else { continue };
+        if let Some(open) = src.defer_database_open() {
+            databases.entry(key).or_default().push(open);
+        }
+    }
+    rustgis_map::source::open_databases_in_place(databases.into_values().collect());
+}
+
 pub(crate) fn read_in_place(m: &mut Map) {
     let mut named: Vec<(String, &mut rustgis_map::raster::RasterLayer)> = m
         .layers
