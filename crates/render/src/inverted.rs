@@ -38,7 +38,8 @@ pub(crate) struct Seen<'a> {
 /// row in the class `class` gives it: a layer without classes (`classes` false) is filled even
 /// where none of its polygons is in `view`, as QGIS fills it; a class of a layer with classes only
 /// where one of its polygons is in `view`, asked of the features `seen`. The fill reaches `frame`,
-/// past the view. `Err` with the vertices it would copy (each ring counted as
+/// past the view; only the polygons reaching into `reach` (between the view and the frame) are cut
+/// out of it, the rest lie under the fill out of sight. `Err` with the vertices it would copy (each ring counted as
 /// [`VERTICES_PER_RING`] more) when they are more than `room`.
 pub(crate) fn invert(
     drawn: &[Option<&Geometry>],
@@ -48,6 +49,7 @@ pub(crate) fn invert(
     class: impl Fn(usize) -> Option<usize>,
     classes: bool,
     frame: Extent,
+    reach: Extent,
     view: Extent,
     room: usize,
 ) -> Result<Inverted, usize> {
@@ -68,8 +70,8 @@ pub(crate) fn invert(
         let Some(parts) = polygons(r) else { continue };
         let c = by_class.entry(class(r)).or_insert(Class { host: r, rows: Vec::new() });
         let e = extent(r);
-        // A polygon all outside the frame changes nothing drawn inside it.
-        if e.intersects(&frame) {
+        // A polygon all outside `reach` changes nothing seen.
+        if e.intersects(&reach) {
             c.rows.push(r);
             vertices = parts.iter().flatten().fold(vertices, |n, ring| n.saturating_add(ring.len() + VERTICES_PER_RING));
         }
@@ -138,7 +140,7 @@ mod tests {
         let drawn: Vec<Option<&Geometry>> = g.iter().map(Some).collect();
         let class = |r: usize| Some([1, 0, 1, 2][r]);
         let (view, frame) = (Extent::new(-1.0, -1.0, 6.0, 2.0), Extent::new(-2.0, -2.0, 7.0, 3.0));
-        let inv = invert(&drawn, &[], seen(&drawn), &[true; 4], class, true, frame, view, usize::MAX).unwrap();
+        let inv = invert(&drawn, &[], seen(&drawn), &[true; 4], class, true, frame, frame, view, usize::MAX).unwrap();
         assert_eq!(inv.hosts, [1, 0], "class 0 first, then class 1; class 2 isn't in view");
         assert_eq!(rings(&inv.shapes[0]), 2, "the frame and one ring");
         assert_eq!(rings(&inv.shapes[1]), 3, "the frame and two rings");
@@ -148,9 +150,9 @@ mod tests {
     fn a_layer_without_classes_is_filled_with_none_of_its_polygons_in_view() {
         let g = [square(100.0, 100.0, 1.0)];
         let (view, frame) = (Extent::new(0.0, 0.0, 1.0, 1.0), Extent::new(-1.0, -1.0, 2.0, 2.0));
-        let inv = invert(&[Some(&g[0])], &[], seen(&[Some(&g[0])]), &[true], |_| None, false, frame, view, usize::MAX).unwrap();
+        let inv = invert(&[Some(&g[0])], &[], seen(&[Some(&g[0])]), &[true], |_| None, false, frame, frame, view, usize::MAX).unwrap();
         assert_eq!((inv.hosts.as_slice(), rings(&inv.shapes[0])), ([0].as_slice(), 1), "the frame alone");
-        let inv = invert(&[Some(&g[0])], &[], seen(&[Some(&g[0])]), &[true], |_| Some(0), true, frame, view, usize::MAX).unwrap();
+        let inv = invert(&[Some(&g[0])], &[], seen(&[Some(&g[0])]), &[true], |_| Some(0), true, frame, frame, view, usize::MAX).unwrap();
         assert!(inv.shapes.is_empty(), "a class with none in view isn't drawn");
     }
 
@@ -160,10 +162,10 @@ mod tests {
         let drawn: Vec<Option<&Geometry>> = g.iter().map(Some).collect();
         let e = Extent::new(-1.0, -1.0, 4.0, 2.0);
         // Two rings of five vertices, each counted three more.
-        assert_eq!(invert(&drawn, &[], seen(&drawn), &[true; 2], |_| None, false, e, e, 15).err(), Some(16));
-        assert!(invert(&drawn, &[], seen(&drawn), &[true; 2], |_| None, false, e, e, 16).is_ok());
+        assert_eq!(invert(&drawn, &[], seen(&drawn), &[true; 2], |_| None, false, e, e, e, 15).err(), Some(16));
+        assert!(invert(&drawn, &[], seen(&drawn), &[true; 2], |_| None, false, e, e, e, 16).is_ok());
         // A row not drawn (filtered out, say) is left out.
-        let inv = invert(&drawn, &[], seen(&drawn), &[true, false], |_| None, false, e, e, 8).unwrap();
+        let inv = invert(&drawn, &[], seen(&drawn), &[true, false], |_| None, false, e, e, e, 8).unwrap();
         assert_eq!(rings(&inv.shapes[0]), 2);
     }
 
@@ -177,12 +179,14 @@ mod tests {
         let (view, frame) = (Extent::new(0.0, 0.0, 2.0, 2.0), Extent::new(-20.0, -20.0, 22.0, 22.0));
         let features = [Some(&apart[0]), Some(&apart[1])];
         let inv =
-            invert(&drawn, &[], Seen { drawn: &features, extents: &[] }, &[true; 2], |_| Some(0), true, frame, view, usize::MAX).unwrap();
+            invert(&drawn, &[], Seen { drawn: &features, extents: &[] }, &[true; 2], |_| Some(0), true, frame, frame, view, usize::MAX)
+                .unwrap();
         assert!(inv.shapes.is_empty(), "neither feature is in view");
         let near = [square(0.5, 0.5, 1.0), square(10.0, 0.0, 1.0)];
         let features = [Some(&near[0]), Some(&near[1])];
         let inv =
-            invert(&drawn, &[], Seen { drawn: &features, extents: &[] }, &[true; 2], |_| Some(0), true, frame, view, usize::MAX).unwrap();
+            invert(&drawn, &[], Seen { drawn: &features, extents: &[] }, &[true; 2], |_| Some(0), true, frame, frame, view, usize::MAX)
+                .unwrap();
         assert_eq!(inv.hosts, [0], "one of them is");
     }
 
@@ -191,5 +195,20 @@ mod tests {
             Geometry::Polygon(p) => p.iter().flatten().cloned().collect(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_polygons_near_the_view_are_cut_out_and_a_filtered_one_isnt_seen() {
+        let g = [square(0.0, 0.0, 1.0), square(5.0, 0.0, 1.0)];
+        let drawn: Vec<Option<&Geometry>> = g.iter().map(Some).collect();
+        let (view, reach, frame) =
+            (Extent::new(0.0, 0.0, 2.0, 2.0), Extent::new(-1.0, -1.0, 3.0, 3.0), Extent::new(-9.0, -9.0, 11.0, 11.0));
+        let inv = invert(&drawn, &[], seen(&drawn), &[true; 2], |_| None, false, frame, reach, view, usize::MAX).unwrap();
+        assert_eq!(rings(&inv.shapes[0]), 2, "the frame and the near square; the far one lies under the fill");
+        // In view by its extent, but filtered out: its class isn't seen.
+        let extents = [g[0].extent(), g[1].extent()];
+        let seen = Seen { drawn: &drawn, extents: &extents };
+        let inv = invert(&drawn, &extents, seen, &[false, true], Some, true, frame, reach, view, usize::MAX).unwrap();
+        assert!(inv.shapes.is_empty(), "{:?}", inv.hosts);
     }
 }

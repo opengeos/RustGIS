@@ -7554,13 +7554,17 @@ fn render_frame_attempt(
                     // symbol reference scale too. The fill and the strokes are clipped to the
                     // picture, so the room costs nothing drawn.
                     let frame = ctx.cull.padded(1.0, 0.0);
+                    // The polygons cut out of it: those reaching near the view, their outlines'
+                    // reach in sight. Those further out lie under the fill, out of sight, uncopied.
+                    let reach = ctx.cull.padded(0.1, 0.0);
                     let classes = !matches!(layer.renderer, rustgis_map::Renderer::Single(_));
                     let room = rustgis_map::merge::room(inverted::BYTES_PER_VERTEX);
                     // Whether a class is in view is asked of its features, not of the shapes merged
                     // from them: two polygons on either side of the view merge into one whose box
                     // spans it.
                     let seen = inverted::Seen { drawn: &unmerged, extents };
-                    let made = inverted::invert(drawn, drawn_extents, seen, &rows, |r| styler.class_key(r), classes, frame, view_box, room);
+                    let made =
+                        inverted::invert(drawn, drawn_extents, seen, &rows, |r| styler.class_key(r), classes, frame, reach, view_box, room);
                     if made.is_err() {
                         approximations::inverted_past_memory(&layer.name);
                         // A frame kept from it would go on drawing the polygons filled, unsaid.

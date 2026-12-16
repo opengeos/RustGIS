@@ -175,3 +175,37 @@ fn a_tilted_view_fills_every_band_with_the_classes_the_whole_view_shows() {
     let top = px(&r, 0, -95);
     assert!(!blank(top), "the far band filled: {top:?}");
 }
+
+/// Steeply tilted, the far bands reach the horizon: filled wherever a polygon covering the whole
+/// map draws, to the top corners too.
+#[test]
+fn a_steep_tilt_is_filled_wherever_the_map_is_drawn() {
+    let mut cam = Camera::new(Coord::new(0.0, 0.0), 10.0);
+    cam.pitch = 80.0;
+    let v = View { camera: cam, ..view() };
+    // One parcel grown over the whole map, drawn as it is: where the map is drawn at all.
+    let mut whole = parcels("a", "b", false);
+    let mut features = whole.layers[0].dataset.features.to_vec();
+    let s = 1.0e6;
+    features[0].geometry = Some(Geometry::Polygon(vec![vec![vec![
+        Coord::new(-s, -s),
+        Coord::new(s, -s),
+        Coord::new(s, s),
+        Coord::new(-s, s),
+        Coord::new(-s, -s),
+    ]]]));
+    whole.layers[0].dataset.features = features.into();
+    whole.layers[0].clear_cache();
+    let drawn = render(&mut whole, &v).unwrap();
+    let r = render(&mut inverted("a", "b", false), &v).unwrap();
+    let mut checked = 0;
+    for y in (-99..100).step_by(6) {
+        for x in [-99, -50, 0, 50, 99] {
+            if !blank(px(&drawn, x, y)) {
+                checked += 1;
+                assert!(!blank(px(&r, x, y)), "({x}, {y}) filled: {:?}", px(&r, x, y));
+            }
+        }
+    }
+    assert!(checked > 20, "{checked}");
+}
