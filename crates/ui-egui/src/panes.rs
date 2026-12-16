@@ -5294,7 +5294,6 @@ fn pending_symbology(app: &RustGisApp, ctx: &egui::Context) -> Option<PendingSym
     current.then_some(pending)
 }
 
-/// Shows the active layer's renderer controls, including No Fill for polygon layers.
 /// The Symbology pane's Merge features box (`layer.mergeFeatures`) for a polygon or line layer `l`.
 fn merge_features_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer, g: GeometryType) {
     let mut on = l.merged;
@@ -5314,18 +5313,20 @@ fn merge_features_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map
 
 /// Under the Merge features box: a layer set to merge whose features are styled one by one, so
 /// drawn apart.
-fn merged_but_apart(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
-    if l.merged && !l.merges() {
-        ui.label(
-            egui::RichText::new(tl!(
-                "Not merged while features are styled one by one (by expression, by field or proportional) or extruded"
-            ))
-            .size(11.0)
-            .color(t.text_dim),
-        );
-    }
+fn merged_but_apart(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t: &Tokens) {
+    let text = if l.merged_apart().is_some() {
+        tl!("Not merged while features are styled one by one (by expression, by field or proportional) or extruded")
+    } else if l.merged_apart_on(globe).is_some() && l.source.is_some() {
+        tl!("Not merged while read in place from its file: Load All Features merges them")
+    } else if l.merged_apart_on(globe).is_some() {
+        tl!("Not merged on the globe: the flat map merges them")
+    } else {
+        return;
+    };
+    ui.label(egui::RichText::new(text).size(11.0).color(t.text_dim));
 }
 
+/// Shows the active layer's renderer controls, including No Fill for polygon layers.
 fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if app.ui.symbology_pending.as_ref().is_some_and(|pending| !pending.is_current(&app.session)) {
         app.ui.symbology_pending = None;
@@ -5485,12 +5486,12 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 merge_features_box(app, ui, &l, g);
             }
         });
-        merged_but_apart(ui, &l, t);
+        merged_but_apart(ui, &l, app.session.map().projection.is_globe(), t);
         ui.add_space(6.0);
     }
     if g == GeometryType::Polyline && !l.graphics {
         merge_features_box(app, ui, &l, g);
-        merged_but_apart(ui, &l, t);
+        merged_but_apart(ui, &l, app.session.map().projection.is_globe(), t);
         ui.add_space(6.0);
     }
     if let Some(pending) = pending_symbology(app, ui.ctx()) {

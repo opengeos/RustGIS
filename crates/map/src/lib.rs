@@ -1554,26 +1554,73 @@ impl Layer {
             && matches!(self.geometry_type(), rustgis_data::GeometryType::Polygon | rustgis_data::GeometryType::Polyline)
     }
 
+    /// Why a polygon or line layer set to merge its features draws them apart on a map, on the
+    /// globe when `globe`: [`Layer::merged_apart`], or read in place from its file, or the globe.
+    /// What `layer.mergeFeatures` answers and the Symbology pane shows.
+    pub fn merged_apart_on(&self, globe: bool) -> Option<&'static str> {
+        self.merged_apart().or_else(|| {
+            let set = self.merged && self.merges();
+            if set && self.source.is_some() {
+                Some("it is read in place from its file, a batch and a view at a time: load all its features to merge them")
+            } else if set && globe {
+                Some("the globe draws each feature on its own: the flat map merges them")
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Why a polygon or line layer set to merge its features ([`Layer::merged`]) draws them apart
+    /// ([`Layer::merges`] false): the setting is kept, not drawn. `None` when it merges them, isn't
+    /// set to, or isn't such a layer.
+    pub fn merged_apart(&self) -> Option<&'static str> {
+        let kind = matches!(self.geometry_type(), rustgis_data::GeometryType::Polygon | rustgis_data::GeometryType::Polyline);
+        if !self.merged || self.graphics || !kind || self.merges() {
+            None
+        } else if matches!(self.renderer, Renderer::Proportional { .. }) {
+            Some("Proportional Symbols size each feature")
+        } else if self.extrusion.is_some() {
+            Some("an extruded layer stands each feature up on its own")
+        } else {
+            Some("symbols by expression or sizes by field style each feature")
+        }
+    }
+
     /// Its features of `rows` merged class by class ([`merge::merge`]; `styler` gives each row's
     /// class, `geometry` its drawn shape), kept for the next drawing of the same rows from the same
-    /// shapes (`shapes`: the drawn shapes' allocation and count) on the same map (`view`).
+    /// shapes (`shapes`: the drawn shapes' allocation and count) on the same map (`view`), with the
+    /// same values, renderer and, for a class expression, drawing scale and page (`env`): a
+    /// drawing that keeps the merge classes no row. `thinned`: the tolerance the shapes were
+    /// thinned within ([`merge::polygons`]; part of `view`). `None` when it is larger than memory
+    /// allows merging (refused, kept refused while the same).
     pub fn merged_shapes<'g>(
         &self,
         rows: &[usize],
-        geometry: impl Fn(usize) -> Option<&'g Geometry>,
+        geometry: impl Fn(usize) -> Option<&'g Geometry> + Sync,
         shapes: (usize, usize),
         view: String,
+        thinned: f64,
+        env: &rustgis_data::query::Env,
         styler: &symbol_by::Styler<'_>,
-    ) -> std::sync::Arc<Vec<merge::Shape>> {
+    ) -> Option<std::sync::Arc<Vec<merge::Shape>>> {
+        let class_env = self
+            .renderer
+            .expression()
+            .is_some()
+            .then(|| (env.map_scale.map(f64::to_bits), env.page.as_ref().map(|p| (p.feature_id, p.number))));
         let key = merge::Key {
             shapes: shapes.0,
             count: shapes.1,
             view,
-            rows: merge::digest(rows, |r| styler.class_key(r)),
+            rows: merge::digest(rows),
             revs: (self.geometry_rev, self.projected_rev),
+            geometry: self.dataset.features.geometry_key(),
+            values: self.dataset.features.allocation_key(),
+            class_env,
         };
         let mut kept = self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.get_or_make(key, || merge::merge(rows, geometry, |r| styler.class_key(r)))
+        let classes = || merge::class_digest(rows, |r| styler.class_key(r));
+        kept.get_or_make(key, &self.renderer, classes, || merge::merge(rows, geometry, |r| styler.class_key(r), thinned))
     }
 
     /// Per-row styling with the drawing scale and series page available to expressions.
@@ -2196,6 +2243,15 @@ impl Layer {
         self.projected_for.clear();
         self.projected_crs = None;
         self.lonlat = LonLatCopy::default();
+        // This copy's own from now on: copies of a layer (a frame's chunks) clear theirs without
+        // taking the merge from the layer they were copied from.
+        self.merged_shapes = Default::default();
+    }
+
+    /// Lets its merged features go ([`Layer::merged`]) for it and every copy sharing them (a
+    /// frame's snapshot too), for a system short of memory: the next drawing merges again.
+    pub fn release_merged(&mut self) {
+        self.merged_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     /// Takes the projected geometry cache `other` (a copy of this layer, such as one drawn off

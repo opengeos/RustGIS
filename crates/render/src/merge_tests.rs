@@ -108,6 +108,69 @@ fn a_layer_styled_feature_by_feature_draws_its_features_unmerged() {
     let mut m = parcels("a", "a", true);
     m.layers[0].symbol_by.fill = Some("'#96bee6'".into());
     assert!(!m.layers[0].merges());
+    approximations::take();
     let r = render(&mut m, &view()).unwrap();
     assert!(dark(at(&r, 0)), "{:?}", at(&r, 0));
+    // The setting kept, not drawn: said.
+    let notes = approximations::take();
+    assert!(merged_said(&notes, "symbols by expression"), "{notes:?}");
+}
+
+fn merged_said(notes: &[rustgis_data::loss::Note], what: &str) -> bool {
+    notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedMergedFeatures) && n.text.contains(what))
+}
+
+/// On the globe, and on its drape drawn flat while it moves, the features draw apart, said; the
+/// flat map merges them and says nothing (`neighbours_of_one_class_merge_without_the_outline_between_them`).
+#[test]
+fn the_globe_draws_merged_features_apart_saying_so() {
+    let mut m = parcels("a", "a", true);
+    m.projection = rustgis_map::Projection::Globe;
+    approximations::take();
+    render(&mut m, &view()).unwrap();
+    let notes = approximations::take();
+    assert!(merged_said(&notes, "on the globe"), "{notes:?}");
+    let patches = render_globe_drape(&mut m, &view(), &[Extent::new(-0.01, -0.01, 0.01, 0.01)], 256);
+    assert!(!patches.is_empty());
+    let notes = approximations::take();
+    assert!(merged_said(&notes, "on the globe"), "the drape: {notes:?}");
+    // The drape draws each square outlined: dark where they meet, in the patch's middle column.
+    let p = &patches[0].pixmap;
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let mid = p.pixels()[(h / 2) * w + w / 2];
+    assert!(dark(mid), "{mid:?}");
+}
+
+/// Extruded, or sized by Proportional Symbols: drawn apart, the setting kept, each reason said.
+#[test]
+fn a_layer_extruded_or_proportional_draws_apart_saying_why() {
+    let mut m = parcels("a", "a", true);
+    m.layers[0].extrusion = Some(rustgis_map::effects::Extrusion { height: 50.0, ..Default::default() });
+    approximations::take();
+    render(&mut m, &view()).unwrap();
+    let notes = approximations::take();
+    assert!(merged_said(&notes, "extruded"), "{notes:?}");
+    let mut m = parcels("a", "a", true);
+    let base = m.layers[0].symbol(0);
+    m.layers[0].renderer =
+        rustgis_map::Renderer::Proportional { field: "k".into(), base, min_size: 4.0, max_size: 20.0, min: 0.0, max: 1.0 };
+    render(&mut m, &view()).unwrap();
+    let notes = approximations::take();
+    assert!(merged_said(&notes, "Proportional Symbols"), "{notes:?}");
+}
+
+/// More vertices than memory allows merging: drawn apart, outlined between the two, and said; under
+/// the limit, merged and nothing said.
+#[test]
+fn a_layer_past_what_memory_allows_merging_draws_apart_saying_so() {
+    for (at_most, apart) in [(9, true), (10, false)] {
+        rustgis_map::merge::AT_MOST.with(|a| a.set(Some(at_most)));
+        let mut m = parcels("a", "a", true);
+        approximations::take();
+        let r = render(&mut m, &view()).unwrap();
+        rustgis_map::merge::AT_MOST.with(|a| a.set(None));
+        let notes = approximations::take();
+        assert_eq!(dark(at(&r, 0)), apart, "at most {at_most}: {:?}", at(&r, 0));
+        assert_eq!(merged_said(&notes, "more vertices than memory allows"), apart, "at most {at_most}: {notes:?}");
+    }
 }

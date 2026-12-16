@@ -464,25 +464,28 @@ pub fn commands() -> Vec<C> {
         C::new("layer.mergeFeatures", "Merge Features", "Style › Drawing", |s, p| {
             let on = b(p, "on").ok_or("give on (true or false)")?;
             let id = s.layer_id(p)?;
+            let globe = s.map().projection.is_globe();
             let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
             if !matches!(l.geometry_type(), GeometryType::Polygon | GeometryType::Polyline) || l.graphics || l.is_raster() {
                 return Err("this works on line and polygon layers".into());
             }
+            let same = l.merged == on;
             l.merged = on;
+            // Off: its kept merge goes now, not with the layer's next memory release.
+            if !on {
+                l.release_merged();
+            }
             // Where it is kept but not drawn: features of one class that look different.
-            let why = if !on || l.merges() {
-                None
-            } else if matches!(l.renderer, rustgis_map::Renderer::Proportional { .. }) {
-                Some("Proportional Symbols size each feature")
-            } else if l.extrusion.is_some() {
-                Some("an extruded layer stands each feature up on its own")
-            } else {
-                Some("symbols by expression or sizes by field style each feature")
-            };
-            Ok(json!({"on": l.merged, "drawn": l.merges(), "why": why}))
+            let why = l.merged_apart_on(globe);
+            let answer = json!({"on": l.merged, "drawn": l.merged && why.is_none(), "why": why});
+            // Set as it was already: nothing changed, so no step to undo.
+            if same {
+                s.request_only = true;
+            }
+            Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "on": bool (merge the features of each class before drawing them: a polygon layer's into one shape without the outlines between neighbours, a line layer's lines joined end to end where two meet, so dashes and markers run on; selection, identify, labels and editing keep the features themselves; kept but not drawn while symbols by expression, sizes by field or Proportional Symbols style each feature or the layer is extruded, which the answer's drawn and why say; a layer read in place from its file draws its features apart, said)}"#),
+        .params(r#"{"layer"?, "on": bool (merge the features of each class before drawing them: a polygon layer's into one shape without the outlines between neighbours, a line layer's lines joined end to end where two meet, so dashes and markers run on; selection, identify, labels and editing keep the features themselves; kept but not drawn while symbols by expression, sizes by field or Proportional Symbols style each feature, the layer is extruded or read in place from its file, or the map is the globe, which the answer's drawn and why say, and the drawing's notice)}"#),
         C::new("layer.marker", "Marker", "Style › Drawing", |s, p| {
             let shape = ps(p, "shape").map(|n| Marker::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(n)).ok_or("unknown marker shape")).transpose()?;
             let asked = f(p, "size");

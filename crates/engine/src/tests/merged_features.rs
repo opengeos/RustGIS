@@ -24,7 +24,10 @@ fn a_polygon_layer_merges_its_features() {
     assert!(read.maps[0].layers.iter().find(|l| l.name == "Countries").unwrap().merged);
     // Styled feature by feature it is kept, not drawn, and the answer says why.
     s.run("layer.symbolBy", &json!({"layer": "Countries", "fill": "'#336699'"})).unwrap();
+    // On again changes nothing: no step to undo.
+    let depth = s.undo_depth();
     let answer = s.run("layer.mergeFeatures", &json!({"layer": "Countries", "on": true})).unwrap();
+    assert_eq!(s.undo_depth(), depth, "a setting set as it was is no step");
     assert_eq!(answer["drawn"], json!(false));
     assert!(answer["why"].as_str().unwrap().contains("symbols by expression"), "{answer}");
     // Refused, changing nothing.
@@ -76,4 +79,14 @@ fn merging_is_required_by_name() {
     assert_eq!(required("layer.mergeFeatures", json!({"layer": "Countries", "on": false})), None);
     let script = json!({"script": "layer.mergeFeatures {\"layer\": \"Countries\", \"on\": true}"});
     assert_eq!(required("script.run", script), Some(json!(["features-merged"])));
+}
+
+/// On the globe the features draw apart: the answer says so, as the drawing's notice does.
+#[test]
+fn on_the_globe_the_answer_says_apart() {
+    let mut s = world();
+    s.map_mut().projection = rustgis_map::Projection::Globe;
+    let answer = s.run("layer.mergeFeatures", &json!({"layer": "Countries", "on": true})).unwrap();
+    assert_eq!((&answer["on"], &answer["drawn"]), (&json!(true), &json!(false)));
+    assert!(answer["why"].as_str().unwrap().contains("globe"), "{answer}");
 }

@@ -939,6 +939,28 @@ pub(crate) fn merged_on_the_globe(name: &str) {
     );
 }
 
+/// Layer `name` is set to draw its features merged and draws them apart, the setting kept: `why`
+/// ([`rustgis_map::Layer::merged_apart`]).
+pub(crate) fn merged_kept_not_drawn(name: &str, why: &str) {
+    note_loss(
+        format!("{name}\0merged kept"),
+        LossCode::ApproximatedMergedFeatures,
+        format!("{name}: it draws its features apart, not merged, while {why}"),
+    );
+}
+
+/// Layer `name`, set to draw its features merged, draws them apart: its lines and polygons have
+/// more vertices than memory allows merging ([`rustgis_map::merge::merge`]).
+pub(crate) fn merged_past_memory(name: &str) {
+    note_loss(
+        format!("{name}\0merged past memory"),
+        LossCode::ApproximatedMergedFeatures,
+        format!(
+            "{name}: it draws its features apart, not merged: they have more vertices than memory allows merging; filter or clip the layer to fewer features to merge them"
+        ),
+    );
+}
+
 /// Layer `name`, read in place from its source, is set to draw its features merged and draws them
 /// apart: its batches and the features of each view change from frame to frame.
 pub(crate) fn merged_read_in_place(name: &str) {

@@ -2300,11 +2300,12 @@ impl Session {
 
     /// Drops what is kept only to draw again sooner, for a system short of memory (a phone says
     /// so): the tile and drawing caches ([`render::release_memory`]), and the drawing copies of
-    /// the layers switched off. Each is made or fetched again when next wanted; layers, results
-    /// and Undo history are kept.
+    /// the layers switched off, their merged features too, also where a snapshot shares them.
+    /// Each is made or fetched again when next wanted; layers, results and Undo history are kept.
     pub fn release_memory(&mut self) {
         crate::render::release_memory();
         for layer in self.project.maps.iter_mut().flat_map(|map| &mut map.layers).filter(|layer| !layer.visible) {
+            layer.release_merged();
             layer.clear_cache();
         }
     }
