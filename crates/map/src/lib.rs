@@ -1844,7 +1844,9 @@ impl Layer {
         // Another layer with this geometry drawn in this projection (a tool's output that added
         // fields to it): its copy, not a second one. Rows drawn as they are keep none to share.
         let shapes = self.dataset.features.geometry_key();
-        if let Some(copy) = shared_projection::find(&shapes, crs, key) {
+        // Taken before the copy is made: a grid that arrives meanwhile makes the next one anew.
+        let grids = rustgis_data::raster::crs::grid_generation();
+        if let Some(copy) = shared_projection::find(&shapes, crs, key, grids) {
             if let Some(count) = copy.unplaced {
                 self.flat_unplaced = Unplaced::new(self, count);
             }
@@ -1897,7 +1899,7 @@ impl Layer {
         if !self.projected_own {
             let copy =
                 shared_projection::Shared { geoms: self.projected.clone(), extents: self.projected_extents.clone(), vertices, unplaced };
-            shared_projection::keep(shapes, crs, key, &copy);
+            shared_projection::keep(shapes, crs, key, grids, &copy);
         }
         self.after_fill(key, crs);
     }

@@ -31,6 +31,11 @@ struct Kept {
     crs: Crs,
     /// The projection, by the key layers keep their copies by ([`crate::Layer::is_cached`]).
     key: String,
+    /// The datum grids there were when it was made ([`grid_generation`]): one that arrives since
+    /// can move its places, so it is made again.
+    ///
+    /// [`grid_generation`]: rustgis_data::raster::crs::grid_generation
+    grids: u64,
     geoms: Weak<Vec<Option<Geometry>>>,
     extents: Weak<Vec<Extent>>,
     vertices: usize,
@@ -50,26 +55,43 @@ fn kept() -> std::sync::MutexGuard<'static, Vec<Kept>> {
     KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The copy of geometry `shapes`, held in `crs`, in the projection `key` names, while a layer
-/// holds one.
-pub(crate) fn find(shapes: &Weak<()>, crs: Crs, key: &str) -> Option<Shared> {
+/// The copy of geometry `shapes`, held in `crs`, in the projection `key` names, made with the
+/// datum grids of generation `grids`, while a layer holds one.
+pub(crate) fn find(shapes: &Weak<()>, crs: Crs, key: &str, grids: u64) -> Option<Shared> {
     let mut kept = kept();
     kept.retain(Kept::live);
-    let k = kept.iter().find(|k| k.shapes.ptr_eq(shapes) && k.crs == crs && k.key == key)?;
+    let k = kept.iter().find(|k| k.shapes.ptr_eq(shapes) && k.crs == crs && k.key == key && k.grids == grids)?;
     Some(Shared { geoms: k.geoms.upgrade()?, extents: k.extents.upgrade()?, vertices: k.vertices, unplaced: k.unplaced.clone() })
 }
 
-/// Lets a layer drawn later with the same geometry take `copy` ([`find`]).
-pub(crate) fn keep(shapes: Weak<()>, crs: Crs, key: &str, copy: &Shared) {
+/// Lets a layer drawn later with the same geometry take `copy`, made with the datum grids of
+/// generation `grids` ([`find`]).
+pub(crate) fn keep(shapes: Weak<()>, crs: Crs, key: &str, grids: u64, copy: &Shared) {
     let mut kept = kept();
     kept.retain(|k| k.live() && !(k.shapes.ptr_eq(&shapes) && k.crs == crs && k.key == key));
     kept.push(Kept {
         shapes,
         crs,
         key: key.to_string(),
+        grids,
         geoms: Arc::downgrade(&copy.geoms),
         extents: Arc::downgrade(&copy.extents),
         vertices: copy.vertices,
         unplaced: copy.unplaced.clone(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy made before a datum grid arrived isn't taken after it: the grid can move its places.
+    #[test]
+    fn a_copy_from_before_a_grid_arrived_is_made_again() {
+        let shapes = Arc::new(());
+        let copy = Shared { geoms: Arc::new(vec![None]), extents: Arc::new(vec![Extent::EMPTY]), vertices: 0, unplaced: None };
+        keep(Arc::downgrade(&shapes), Crs::LonLat, "grid-test", 7, &copy);
+        assert!(find(&Arc::downgrade(&shapes), Crs::LonLat, "grid-test", 7).is_some(), "the same grids share it");
+        assert!(find(&Arc::downgrade(&shapes), Crs::LonLat, "grid-test", 8).is_none(), "a grid arrived since");
+    }
 }
