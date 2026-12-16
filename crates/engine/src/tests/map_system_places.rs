@@ -100,9 +100,15 @@ fn places_in_a_system_are_refused_with_a_reason() {
         assert!(detail.contains("no place"));
         assert_eq!(s.map().camera.center, before);
     }
-    let error = s.run("map.search", &json!({"query": "1000000000 mE 1000000000 mN EPSG:2056", "go": true})).unwrap_err();
-    assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::CoordinateConversionFailed));
-    assert!(error.contains("as a position"));
+    for query in ["1000000000 mE 1000000000 mN EPSG:2056", "1000000000 mE\n\n1000000000 mN EPSG:2056"] {
+        let error = s.run("map.search", &json!({"query": query, "go": true})).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&error), Some(rustgis_data::error::ErrorCode::CoordinateConversionFailed));
+        let (primary, detail) = error.split_once("\n\n").unwrap();
+        assert!(primary.contains("cannot be converted from EPSG:2056"), "{error}");
+        assert!(detail.contains(query) && detail.contains("as a position"), "{error}");
+        let wrapped = rustgis_data::error::ErrorCode::with_context(&error, "search step");
+        assert_eq!(wrapped.split_once("\n\n").unwrap().0, primary);
+    }
     // The globe has no flat system of its own.
     s.run("map.projection", &json!({"type": "globe"})).unwrap();
     assert!(err(&mut s, json!({"x": 1, "y": 2, "crs": "map"})).contains("globe"));
@@ -111,7 +117,7 @@ fn places_in_a_system_are_refused_with_a_reason() {
     assert_eq!(v["hits"], json!([]), "{v}");
     assert!(v["positionError"].as_str().is_some_and(|e| e.contains("counts in m, not ft")), "{v}");
     let e = s.run("map.search", &json!({"query": "2600000 ftE 1200000 ftN EPSG:2056", "go": true})).unwrap_err();
-    assert!(e.contains("as a position") && e.contains("not ft"), "{e}");
+    assert!(e.starts_with("nothing matches '2600000 ftE 1200000 ftN EPSG:2056': as a position, ") && e.contains("not ft"), "{e}");
     assert!(s.run("map.search", &json!({"query": "2600000 mE 1200000 mN EPSG:2056"})).unwrap().get("positionError").is_none());
 }
 
@@ -427,6 +433,7 @@ fn projecting_an_unreferenced_scan_reports_missing_georeferencing() {
     assert!(s.map().layer_by_name("unplaced projected").is_none());
     assert!(!out_raster(&s, &added).georeferenced);
     for params in [
+        json!({"tool": "contour", "params": {"input": "unplaced", "interval": 1}}),
         json!({"tool": "zonalStats", "params": {"raster": "unplaced", "polygons": "Countries"}}),
         json!({"tool": "idwInterpolation", "params": {"input": "Cities", "field": "pop_max", "extent": "unplaced"}}),
     ] {
