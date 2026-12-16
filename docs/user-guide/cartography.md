@@ -964,7 +964,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
     class with Show all labels or Remove duplicates; a label made smaller or put on two lines to
     fit stays as it was placed. At most 300 labels are moved together in a view. A notice counts
     the labels that can't be moved for how they are drawn, and others the crowded labels past the
-    300, past the work one drawing allows, or whose feature is out of sight in a tilted view
+    300, past the work one drawing allows, or whose feature is out of sight in a tilted view.
+    Breaking names into lines has a bound of its own: once it is spent, the names keep the lines
+    they have, and a notice counts the crowded ones left out that could still break
     ([`approximated.label-repel`](loss-codes.md#approximated.label-repel)).
 
 - **Move Label** (Labeling tab › Label Placement): drag a label to where it should be, as with

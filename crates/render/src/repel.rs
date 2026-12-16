@@ -542,8 +542,10 @@ impl Breaks {
 /// How the steps of [`repel`] ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
-    /// They ran: the labels stopped moving, or their classes' steps were all taken.
-    Ran,
+    /// They ran: the labels stopped moving, or their classes' steps were all taken. For each
+    /// label, whether the bound on choosing its form ([`MOST_FORM_PAIRS`]) was spent while it could
+    /// still change; none where it wasn't spent.
+    Ran(Vec<bool>),
     /// Their bound on work ([`MOST_PAIRS`]) was spent: the steps stopped where they were, or a
     /// look before or after them that couldn't finish kept none moved. For each label, whether
     /// the bound may have kept it from being moved apart: all but those left out where they
@@ -844,7 +846,13 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
         out.push(Some(Spot { by: at[i], lines: lined[i] }));
     }
     // (The steps stop as soon as their bound is spent, the step under way left unapplied.)
-    let ended = if pairs_left == 0 { Ended::Bound(dropped.iter().map(|d| !d).collect()) } else { Ended::Ran };
+    let ended = if pairs_left == 0 {
+        Ended::Bound(dropped.iter().map(|d| !d).collect())
+    } else if breaks.left == 0 {
+        Ended::Ran((0..n).map(|i| !dropped[i] && !movers[i].shapes.is_empty() && breaks.made[i] < FORMS_EACH).collect())
+    } else {
+        Ended::Ran(Vec::new())
+    };
     (out, ended)
 }
 
@@ -1090,7 +1098,7 @@ mod tests {
         let movers =
             [Mover { repel: few, ..mover([100.0, 100.0, 160.0, 112.0]) }, Mover { repel: few, ..mover([110.0, 104.0, 170.0, 116.0]) }];
         let (out, ended) = repel(&movers, &none, 400.0, 300.0);
-        assert_eq!(ended, Ended::Ran);
+        assert_eq!(ended, Ended::Ran(Vec::new()));
         let [Some(a), Some(b)] = out[..] else { panic!("{out:?}") };
         assert!(!overlaps(&moved(&movers[0].text, a), &moved(&movers[1].text, b)));
     }
@@ -1284,7 +1292,7 @@ mod tests {
         };
         let movers = [lined([92.0, 100.0, 132.0, 110.0], [70.0, 150.0]), lined([68.0, 100.0, 108.0, 110.0], [130.0, 150.0])];
         let (out, ended) = repel(&movers, &fixed, 400.0, 300.0);
-        assert_eq!(ended, Ended::Ran);
+        assert_eq!(ended, Ended::Ran(Vec::new()));
         let [Some(a), Some(b)] = out[..] else { panic!("{out:?}") };
         let (la, lb) = (movers[0].line(a).unwrap(), movers[1].line(b).unwrap());
         assert!(!lines_cross(&la, &lb), "{la:?} {lb:?}");
@@ -1347,7 +1355,7 @@ mod tests {
         assert!((0..3).all(|k| lines_cross(&first[k], &first[(k + 1) % 3])), "{first:?}");
         let run = || repel(&movers, &|_, _, _, _, _| 0, 400.0, 300.0);
         let (out, ended) = run();
-        assert_eq!(ended, Ended::Ran);
+        assert_eq!(ended, Ended::Ran(Vec::new()));
         let by: Vec<[f32; 2]> = out.iter().map(|by| by.expect("shown")).collect();
         let lines: Vec<Option<Line>> = movers.iter().zip(&by).map(|(m, by)| m.line(*by)).collect();
         for (i, a) in lines.iter().enumerate() {
