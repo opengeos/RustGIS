@@ -15,7 +15,7 @@ use rustgis_map::raster::{
 use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
 
-use super::{b, f, ps, uint};
+use super::{b, f, kept, ps, uint};
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
@@ -562,15 +562,6 @@ fn automatic_class_count(p: &Value) -> Result<usize, String> {
     }
 }
 
-/// Refuses `k` when it is given (and not null) and isn't `took`, what the command takes of it: a
-/// value past its range, held to it, or one that isn't a number. `range` says what it takes.
-fn kept(p: &Value, k: &str, took: Option<f64>, range: &str) -> Result<(), String> {
-    match p.get(k).filter(|v| !v.is_null()) {
-        Some(v) if f(p, k).is_none() || f(p, k) != took => Err(format!("{k} {v}: {range}")),
-        _ => Ok(()),
-    }
-}
-
 /// The stretch `code` names ([`Stretch::from_code`]), with the percentages or deviations given
 /// as they are: one it would hold to its range (Percent Clip 0 to 49 % at each end, Standard
 /// Deviation 0.1 to 10), or that isn't a number, is refused (#4221). Those another stretch doesn't
@@ -865,7 +856,13 @@ pub(crate) fn take_read_notices(
             .into(),
         );
     }
-    notices.extend(lost.into_iter().map(|note| ReadNotice { loss: note.loss, text: note.prefixed(name).text.into() }));
+    notices.extend(lost.into_iter().map(|note| {
+        let note = note.prefixed(name);
+        match note.loss {
+            Some(code) => ReadNotice::loss(code, note.text.into()),
+            None => ReadNotice::from(note.text),
+        }
+    }));
     if let Some(r) = pixels.as_deref() {
         if let Some(held) = layer.reads_in_place().then(|| crate::in_place_overview(r, layer.tiled)).flatten() {
             notices.push(format!("{name}: {held}").into());
@@ -2275,10 +2272,12 @@ pub(crate) fn add_named_bytes_read(
         }
         return add_grads_pack(s, p, &name, bytes, zoom, drawn);
     }
-    // `"scaled"` is for a raster's bands: said ignored for anything else.
+    // `"scaled"` is for a raster's bands: said ignored for anything else. A GeoPackage's feature
+    // and raster tables aren't known by name, so `add_source_read` decides after the read.
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
     let member = super::layer::zip_member_layer(p, &name).is_some();
-    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member) {
+    let gpkg = raster::is_gpkg_name(&name);
+    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member || gpkg) {
         super::layer::scaled_ignored(s, p, super::layer::scaled_ignored_because(&name));
     }
     if photo {

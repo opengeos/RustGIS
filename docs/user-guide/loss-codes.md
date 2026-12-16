@@ -238,6 +238,11 @@ Opening a project or importing a map, layer, group or style also reports line st
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
+For a label expression dropped while opening a project, or importing a map, layer or style file, shorten it to
+10,000 characters or fewer, or cut its list to at most four entries. One way is to split it across label classes
+whose clauses take different features; hide the Default class or give it a clause too, since it otherwise takes
+every feature.
+
 ### `dropped.glyph` { #dropped.glyph }
 
 Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.
@@ -324,6 +329,14 @@ An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pa
 An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), in folders nested too deep to look through, in folders or files that couldn't be read, in text files, which may be tables (each is read as one when added by itself), or in files no reader of RustGIS opens, so it was left out.
 
 **What to do:** Add what RustGIS reads of that data by itself: by its path in the package with Add Data's "layer", or from the folder the package was unpacked to, in the packages folder. Data in a format no reader of RustGIS opens stays in that folder: convert it with a program that reads it.
+
+### `dropped.unreadable-layer` { #dropped.unreadable-layer }
+
+A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.
+
+**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read as they are read with it, or whose tile layers' files are missing, one notice per kind naming the layers, and a layer linked to a local file whose read fails. A raster read after the project shows (in the background or in place) that fails says so with a notice of its own, without this code, and a tile archive that is there but damaged isn't checked as the project opens. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
+
+**What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source.
 
 ### `dropped.package-item` { #dropped.package-item }
 
@@ -554,7 +567,9 @@ A value a file held that RustGIS can't use, such as a size out of range, a repea
 
 **Where you see it:** opening a project or importing a layout file whose elements, page, grid
 labels or map frames needed a repair; setting line strokes, or reading saved line strokes
-whose widths, offsets, dash patterns or marker settings needed to be brought into range.
+whose widths, offsets, dash patterns or marker settings needed to be brought into range; opening
+a project or importing a map whose terrain exaggeration is outside 0 to 20, which is drawn at the
+nearest limit.
 
 **What to do:** Check what the notice names, and correct it in the file or set it again.
 
@@ -632,11 +647,11 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
-A map frame shaped by a layer's polygons was cut to a thinned outline of them, as a block diagram cut to polygons is: rings narrower than the outline's spacing were left out, or corners close together were merged to stay under 65535 sides.
+A map frame shaped by a layer's polygons was cut to a thinned outline of them. The notice says what that lost: rings narrower than the outline's spacing; corners merged to stay under 65535 sides; detail finer than the whole layer's outline, where a polygon that can't be placed on the frame's map, or crosses its edge, keeps the frame from having its own; or holes no wider than 0.3 mm on the page, which an inward buffer closed instead of widening.
 
-**Where you see it:** adding a map frame shaped by a layer's polygons, or changing its shape or map (`layout.addFrame`, `layout.update`), and drawing or exporting its layout. The notice names the frame, the layer and what was left out.
+**Where you see it:** drawing or exporting the layout (`layout.export`) of a map frame shaped by a layer's polygons. Adding the frame, or changing its shape or map (`layout.addFrame`, `layout.update`), says only which rings the layer's outline left out or merged: detail lost to that outline, and holes a buffer closed, are said once the layout is drawn. The notice names the frame, the layer and what was left out.
 
-**What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons.
+**What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for detail lost to the whole layer's outline, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.
 
 ### `changed.grid-type-step` { #changed.grid-type-step }
 
@@ -886,15 +901,19 @@ such pages are.
 
 ### `approximated.label-repel` { #approximated.label-repel }
 
-Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows.
+Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows. Or crowded names were left out before every way to break them into lines was tried, as that took more work than one drawing allows.
 
-**Where you see it:** a drawing or export of a map whose label class has `repel` set. One notice
+**Where you see it:** a drawing or export of a map whose label class has `repel` set (Labeling pane ›
+Position › **Move crowded labels apart**). One notice
 names each layer whose labels along a line, turned, curved, moved by hand, all shown or with
 duplicates removed weren't moved apart; another counts the crowded labels past the first 300 of a
 drawing; a third counts the crowded labels left when moving them apart took more work than one
 drawing allows (a pile of many labels on one spot); a fourth counts the crowded labels whose
 feature is out of sight in a tilted view, which it has no point to move from. Those labels are
-placed as without `repel`: each takes the first free place its class offers, or is left out.
+placed as without `repel`: each takes the first free place its class offers, or is left out. A
+fifth counts the crowded names left out of the map that could still break into lines (`breaks`
+above 1) when that search had taken all the work one drawing allows, as it often does from about 90
+crowded names on; the names then keep the lines they have and go on being moved apart.
 
 **What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.
 

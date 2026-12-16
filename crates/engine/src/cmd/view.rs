@@ -6,7 +6,7 @@ use rustgis_map::view::{ColorVision, Weather};
 use serde_json::{Value, json};
 
 use super::layer::with;
-use super::{b, f, need_layer, ps};
+use super::{b, f, kept, need_layer, ps};
 use crate::{CmdResult, CommandSpec as C, Session};
 
 pub fn commands() -> Vec<C> {
@@ -156,14 +156,20 @@ fn effects(s: &mut Session, p: &Value) -> CmdResult {
             *slot = v;
         }
     }
-    for (k, slot, lo) in [
-        ("brightness", &mut fx.brightness, -100.0),
-        ("contrast", &mut fx.contrast, -100.0),
-        ("saturation", &mut fx.saturation, -100.0),
-        ("sepia", &mut fx.sepia, 0.0),
-    ] {
-        if let Some(v) = f(p, k) {
-            *slot = v.clamp(lo, 100.0);
+    let (br, co, sa, se) = (
+        f(p, "brightness").map(|v| v.clamp(-100.0, 100.0)),
+        f(p, "contrast").map(|v| v.clamp(-100.0, 100.0)),
+        f(p, "saturation").map(|v| v.clamp(-100.0, 100.0)),
+        f(p, "sepia").map(|v| v.clamp(0.0, 100.0)),
+    );
+    // A value past its range, or not a number, is refused before any is set (#4578).
+    kept(p, "brightness", br, "brightness takes -100 to 100")?;
+    kept(p, "contrast", co, "contrast takes -100 to 100")?;
+    kept(p, "saturation", sa, "saturation takes -100 to 100")?;
+    kept(p, "sepia", se, "sepia takes 0 to 100")?;
+    for (slot, val) in [(&mut fx.brightness, br), (&mut fx.contrast, co), (&mut fx.saturation, sa), (&mut fx.sepia, se)] {
+        if let Some(v) = val {
+            *slot = v;
         }
     }
     let out = serde_json::to_value(&fx).map_err(|e| e.to_string())?;
@@ -610,6 +616,21 @@ fn terrain_water(s: &Session, w: &serde_json::Map<String, Value>) -> Result<rust
     Ok(rustgis_map::view::TerrainWater { layer: l.name.clone(), level, glint, shore })
 }
 
+/// The notice for an exaggeration brought into the range the terrain takes, as `map.terrain` and an
+/// opening project say it (#4527, #4561): what was given, the range and what is drawn.
+pub(crate) fn exaggeration_clamped(asked: f64, drawn: f64) -> crate::notice_text::NoticeText {
+    use rustgis_map::view::MAX_EXAGGERATION;
+    let key = if asked > MAX_EXAGGERATION {
+        "Terrain: exaggeration {asked} is above the most the terrain takes (0 to {max}): drawn at {drawn}"
+    } else {
+        "Terrain: exaggeration {asked} is below the least the terrain takes (0 to {max}): drawn at {drawn}"
+    };
+    crate::notice_text::NoticeText::format(
+        key,
+        [("asked", asked.to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("drawn", drawn.to_string().into())],
+    )
+}
+
 /// Sets the map's terrain: the relief a tilted view drapes the map over, from a DEM raster layer
 /// or elevation tiles, or turns it off. Parameters are checked before anything changes.
 ///
@@ -963,18 +984,7 @@ fn terrain(s: &mut Session, p: &Value) -> CmdResult {
     let t_bed = t.block.as_ref().and_then(|b| b.water.as_ref()).and_then(|w| w.bed.clone());
     m.view.terrain = Some(t);
     if let Some((asked, drawn)) = clamped_exaggeration {
-        let key = if asked > MAX_EXAGGERATION {
-            "Terrain: exaggeration {asked} is above the most the terrain takes (0 to {max}): drawn at {drawn}"
-        } else {
-            "Terrain: exaggeration {asked} is below the least the terrain takes (0 to {max}): drawn at {drawn}"
-        };
-        s.notify_text(
-            crate::notice_text::NoticeText::format(
-                key,
-                [("asked", asked.to_string().into()), ("max", MAX_EXAGGERATION.to_string().into()), ("drawn", drawn.to_string().into())],
-            ),
-            false,
-        );
+        s.notify_text(exaggeration_clamped(asked, drawn), false);
     }
     // A polygon block's outline simplified past a third of the finest mesh cell, or short of its
     // smallest rings, to stay under 65 535 sides: said, with how far.

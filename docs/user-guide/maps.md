@@ -124,7 +124,8 @@ tilt the map. Its arrow opens a menu for the exaggeration and a block diagram (b
 one, its box (the DEM's extent, or the current map view; over elevation tiles, only the view), its
 depth and the walls' colour. `map.terrain` sets it: `{"layer": "DEM"}`, or `{}` for the active raster layer when
 no terrain is on, or `{"tiles": "https://…/{z}/{x}/{y}.png", "encoding": "terrarium"}`, with `"exaggeration"`
-(0 to 20, default 1) to stretch the heights; `{"exaggeration": 2}` alone changes only that, and
+(0 to 20, default 1) to stretch the heights (a value outside it is drawn at the nearest limit, and said; a project
+saved with one, or a map imported with one, opens the same way, with a `changed.repaired` loss notice); `{"exaggeration": 2}` alone changes only that, and
 `{"off": true}` flattens the map again. Terrain is saved with the project and shows in exported
 maps; a flat (untilted) view, the globe and other projections stay flat, extruded layers are
 not lifted onto the relief yet, and identify and selection still pick on the flat ground. Over elevation tiles, a
@@ -335,8 +336,8 @@ side with a picture of the classes, hatches and contacts the map shows on it, un
 ground texture's pixel size; and **Base**, flat at the block's base. The texture holds no light:
 the 3D viewer lights the model, so a hillshade layer shown on the map is the one light baked in.
 Units are metres east (x), up (y) and south (z) of the box's south-west corner, scaled as at the
-box's centre, with heights above sea level times the exaggeration; the file's `extras` give the
-corner's longitude and latitude. The view's sky, fog and shadows aren't in the model, nor the
+box's centre, with heights above sea level times the exaggeration drawn; the file's `extras` give the
+corner's longitude and latitude and that exaggeration. The view's sky, fog and shadows aren't in the model, nor the
 water's section on the walls (said). In the desktop app it
 runs in the background, with the export and **Cancel** in the status bar (elevation tiles are
 waited for, up to a minute); from a script or the command line it runs to its end before it
@@ -569,7 +570,7 @@ The gallery also offers these tile layers.
   template (query parameters included), its zoom range and its credit, and Zoom To Layer its
   `bounds` (a layer's own `bounds`, when it has them, take precedence). The document's `minzoom` and `maxzoom` replace the layer's zoom range
   (`minZoom`, `maxZoom`); the layer's own stay only where the document names none. A layer's
-  `tms` and `subdomains` don't apply: the document's templates are used as they are.
+  `tms` and `subdomains` don't apply to the document's templates.
 - **Vector tiles** (Mapbox Vector Tiles, `.pbf`) from a template or a TileJSON address, drawn in
   a built-in style that knows the OpenMapTiles, Protomaps and Shortbread schemas.
 - **PMTiles archives** (`.pmtiles`) of raster or vector tiles: a web address, read a tile at a
@@ -680,6 +681,18 @@ minimum (a city's basemap from zoom 12 up, say), and its tiles at its maximum ar
 when zoomed in past it (`map.setTiles={"name":"OSM","minZoom":12,"maxZoom":16}`). Zoom levels
 are whole numbers from 0 to 24. A TileJSON, a MapLibre style, an archive or a GeoTIFF gives its
 own range, and a range given for one when it is added is ignored, with a notice that says so.
+For TileJSON and MapLibre sources, the map reports zoom levels it rounds or limits to 0–30.
+If the resulting minimum exceeds the maximum, it reports both levels and draws no tiles from
+that source.
+
+TileJSON and MapLibre sources use `scheme` to set the direction of tile rows. In `tms`, rows
+count from the south. In `xyz` (the default), they count from the north. A style source's
+explicit scheme takes precedence over its TileJSON's. An invalid scheme falls back to `xyz`
+with a notice. An explicit `{-y}` always counts from
+the south. Use `"tms": true` in `map.addTiles` for a direct template. RustGIS reports when
+it ignores that option on adding a layer, opening a project or importing a map. A GeoLibre
+layer's TMS setting does not override a TileJSON. Without a scheme, the default is XYZ.
+
 A blend mode (Multiply, Screen, Overlay, Darken, Lighten, Difference) combines a tile layer with
 what is drawn beneath it (tile layers, the basemap, and map layers when it's placed over them): stack imagery over a hillshade and set it to Multiply to
 let the terrain show through. Overlays stay over the basemaps; choosing a built-in basemap

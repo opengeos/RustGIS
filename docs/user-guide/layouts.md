@@ -400,11 +400,16 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   overlap are joined first, so the border runs round them as one; detail finer than 0.1 mm on the
   page is left out, and gaps and holes up to 0.3 mm wide (twice the buffer, for an outward
   one under 0.15 mm) are closed, so the hairline gaps thinning
-  leaves between neighbours don't open when they are narrowed (wider ones, which polygons reaching
-  far past the frame can leave, do). Outside it
+  leaves between neighbours don't open when they are narrowed. A hole of the polygons' own that
+  an inward buffer closes so, where it would have widened it, is said. Outside it
   the page and the elements under the frame show through, and the frame's border runs along it.
-  The outline is thinned as a block diagram's cut is: rings narrower than its spacing are left
-  out, which is said when the shape is set, and it stops at 85.05° north and south. The frame's box
+  The outline is thinned: as a block diagram's cut is, or, where that would be coarser than 0.1 mm
+  on the page (polygons that reach far past the frame, or a large page) or leave polygons out, to
+  about 0.05 mm on the page for the part the frame shows. Where a polygon of the layer can't be
+  placed on the frame's map, or crosses that map's edge, the frame keeps the coarser one, and says
+  so. Rings narrower than that spacing are left
+  out, which is said ([`approximated.frame-shape`](loss-codes.md#approximated.frame-shape)),
+  and the outline stops at 85.05° north and south. The frame's box
   stays a rectangle for moving and aligning. A frame whose map has no polygon layer of that name
   (or more than one), whose layer is read in place, whose filter doesn't read or picks no
   polygon, whose polygons lie wholly outside it or can't all be placed, whose inward buffer leaves
@@ -673,7 +678,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     page of a map series lists its own classes and a frame zoomed in on part of a layer lists
     that part's. A frame shaped as a circle, an ellipse, a polygon or a layer's shapes, one on
     the globe that shows the edge of the Earth, or one across the antimeridian or past the edge
-    of the world counts every feature at its scale. A raster drawn
+    of the world counts every feature at its scale, one without a shape too. Otherwise a feature
+    without a shape, or with an empty one, isn't counted, whether the frame shows all of the layer
+    or part of it. A raster drawn
     by classes is listed when its extent meets the frame, with the classes it holds anywhere.
     Graduated Colors and
     Proportional Symbols list their classes as they are (they are taken from the kept features

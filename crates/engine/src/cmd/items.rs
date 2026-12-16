@@ -589,7 +589,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
-            super::tiles::cog_tiles_to_rasters(&mut m);
+            super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
             for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
                 s.say_read(notice);
             }
@@ -687,6 +687,11 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
     }
+    // Both a single map file and a project's maps pass here. Leave the maps already open alone.
+    let added = s.project.maps.iter().skip(first_map).flat_map(|m| &m.tiles);
+    for notice in added.filter_map(super::tiles::ignored_tms).collect::<Vec<_>>() {
+        s.notify(notice, false);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
         // The command's own authority: nothing is replaced. With none, a still that never
@@ -701,6 +706,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());
+    super::project::clamp_opened_terrain_exaggeration(s, first_map..s.project.maps.len());
     super::raster::say_relief_out_of_range(s, first_map..s.project.maps.len(), |_| true);
     super::connections::note_waiting(s);
     if let Some(n) = names.last()

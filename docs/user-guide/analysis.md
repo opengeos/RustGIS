@@ -1796,7 +1796,7 @@ The suite is an optional download, so RustGIS itself stays small: the **GeoLibre
 single `geolibre` program (about 20 MB to download). In the Tools pane, click
 **Install Whitebox and GeoLibre tools** under *Whitebox and GeoLibre tools*: RustGIS downloads the runner for your
 platform from the geolibre-rust release it was built and tested with
-([1.8.3](https://github.com/opengeos/geolibre-rust/releases/tag/v1.8.3), the same runner the browser
+([1.10.1](https://github.com/opengeos/geolibre-rust/releases/tag/v1.10.1), the same runner the browser
 uses), checks it against its published SHA-256 checksum (which catches a corrupted download; the
 release itself is trusted as when you download it by hand), checks that it starts and reports a
 version RustGIS works with, and only then installs it in its data folder
@@ -2573,6 +2573,10 @@ commands described here aren't on the tab or part of the extension, and run whet
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
   EVI, CIgreen and GEMI) and the **Pixel Editor** (set the pixels inside a polygon). `raster.index`
   takes `"index"`: `"ndvi"`, `"ndwi"`, `"savi"`, `"nbr"`, `"ndbi"`, `"evi"`, `"ci"` or `"gemi"`.
+  The Indices box takes the band numbers in the order blue, green, red, NIR, SWIR (up to five): each
+  goes to its own place as typed and a band left out is the command's own (1 to 5). A word that
+  isn't a band number is refused when the index reads that band, and is left aside with a notice
+  when it doesn't; it never moves the bands after it.
   CIgreen (`"ci"`, Gitelson et al.) is near infrared over green, less one: it isn't bounded to
   -1…1, and a cell where green is 0 or below has no value. GEMI (`"gemi"`, Pinty and Verstraete
   1992) reads near infrared and red as **reflectance from 0 to 1**, so apply the scale and offset
