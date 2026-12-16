@@ -49,6 +49,16 @@ struct CycleScratch {
     state: Vec<u8>,
 }
 
+// Neighbouring node keys can be less than a micrometre apart. Prefer the nearer
+// vertex inside the snap tolerance, breaking an exact tie in digitizing order.
+fn endpoint(at: Coord, points: &[Coord], a: usize, b: usize) -> Option<usize> {
+    if a == b {
+        return Some(a);
+    }
+    let (da, db) = (distance(at, points[a]), distance(at, points[b]));
+    (da.min(db) < 1e-6).then_some(if da <= db { a } else { b })
+}
+
 impl Trace {
     fn build(graph: &Graph, starts: &[(u64, Placed)], barriers: &[(u64, Placed)], p: &Json) -> Result<Self, String> {
         check()?;
@@ -97,10 +107,10 @@ impl Trace {
                 if pace.stop(4096) {
                     return Err(Cancelled.into());
                 }
-                let next = if end == split.len() || distance(at, seg.to) < 1e-6 {
+                let next = if end == split.len() {
                     seg.b
-                } else if distance(at, trace.points[left]) < 1e-6 {
-                    left
+                } else if let Some(n) = endpoint(at, &trace.points, left, seg.b) {
+                    n
                 } else {
                     trace.points.push(at);
                     trace.nodes.push(Node::default());
@@ -111,10 +121,8 @@ impl Trace {
                         return Err(Cancelled.into());
                     }
                     let index = id.ok_or("Trace Network: missing start")?;
-                    trace.starts[index] = if left == next || distance(start.at, trace.points[left]) < 1e-6 {
-                        Origin::Vertex(left)
-                    } else if distance(start.at, trace.points[next]) < 1e-6 {
-                        Origin::Vertex(next)
+                    trace.starts[index] = if let Some(n) = endpoint(start.at, &trace.points, left, next) {
+                        Origin::Vertex(n)
                     } else {
                         Origin::Inside { edge: trace.edges.len(), at: start.at, fraction: (start.fraction - from) / (to - from) }
                     };
@@ -382,11 +390,13 @@ fn cut_fraction(a: Coord, b: Coord, meters: f64) -> f64 {
     (lo + hi) * 0.5
 }
 
-// Bound both the row list and the graph before allocating either, even on a cache miss.
-pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, budget: usize) -> Result<(), String> {
+// Bound both the row list and the graph before allocating either. Check original
+// endpoints here because another row may supply the graph's rounded node.
+pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, snaps: usize, budget: usize) -> Result<bool, String> {
     let mut pace = Pace::default();
     let mut size = 0usize;
-    let projected = !ds.lonlat_conversion()?.is_identity();
+    let to = ds.lonlat_conversion()?;
+    let mut ambiguous = false;
     for row in selected_rows(sel, ds.features.len()) {
         if pace.stop(4096) {
             return Err(Cancelled.into());
@@ -400,24 +410,37 @@ pub(super) fn check_size(ds: &Dataset, sel: &[usize], points: usize, budget: usi
                 }
                 count = count.saturating_add(part.len().saturating_sub(1));
                 // Reprojection copies a row at a time, including parts with no edges.
-                if projected {
+                if !to.is_identity() {
                     scratch = scratch.saturating_add(1).saturating_add(part.len());
                     if scratch > budget {
                         return Err("Trace Network: too many parts or vertices to reproject. Split the line into smaller features".into());
                     }
                 }
+                let mut previous = None;
+                for &c in part {
+                    if pace.stop(4096) {
+                        return Err(Cancelled.into());
+                    }
+                    let current = to.point(c).filter(|p| p.is_finite() && p.y.abs() <= 90.);
+                    if let (Some(a), Some(b)) = (previous, current)
+                        && a != b
+                        && crate::network::collapsed(a, b)
+                    {
+                        ambiguous = true;
+                    }
+                    previous = current;
+                }
             }
         }
         size = size.saturating_add(count.max(1));
-        if points.saturating_add(size) > budget || (!crate::control::uncapped() && points.saturating_mul(size) > 50_000_000) {
+        if points.saturating_add(size) > budget || (!crate::control::uncapped() && snaps.saturating_mul(size) > 50_000_000) {
             return Err("Trace Network: too many segments or points. Select a smaller network or fewer points".into());
         }
     }
-    Ok(())
+    Ok(ambiguous)
 }
 
-/// Checks Cancel between spans. Recording original coordinates for one projected
-/// row runs to completion before the next check.
+/// The sort and deduplication of selected point rows finish between Cancel checks.
 pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     const TOOL: &str = "Trace Network";
     check()?;
@@ -439,10 +462,35 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
         points = points.saturating_add(if sel.is_empty() { ds.features.len() } else { sel.len() });
     }
     let ds = input(inp, p, "network")?;
-    check_size(ds, selection_of(inp, p, "network"), points, rustgis_data::memory::planned(4096, 20_000_000, 1024))?;
+    let separate = p["perStart"] == true;
+    let selection = s(p, "result") == "selection";
+    let index_rows = separate && !selection && !ds.lonlat_conversion()?.is_identity();
+    // A segment has at most two endpoints. Allow 256 extra bytes per segment
+    // for the row index, bit keys and references into the original geometry.
+    let budget = rustgis_data::memory::planned(4096, 20_000_000, if index_rows { 1280 } else { 1024 });
+    if points > budget {
+        return Err("Trace Network: too many points. Select fewer points".into());
+    }
+    let starts_ds = input(inp, p, "starts")?;
+    let snaps = if !no_barriers && std::ptr::eq(starts_ds, input(inp, p, "barriers")?) {
+        let a = selection_of(inp, p, "starts");
+        let b = selection_of(inp, p, "barriers");
+        if a.is_empty() || b.is_empty() {
+            starts_ds.features.len()
+        } else {
+            let mut union = point_rows(inp, p, "starts", starts_ds);
+            union.extend(selected_rows(b, starts_ds.features.len()));
+            union.sort_unstable();
+            union.dedup();
+            check()?;
+            union.len()
+        }
+    } else {
+        points
+    };
+    let mut ambiguous = check_size(ds, selection_of(inp, p, "network"), points, snaps, budget)?;
     let mut net = network(inp, &args, TOOL)?;
     let mut collapsed = 0;
-    let mut ambiguous = false;
     for i in 0..net.graph.segments() {
         if pace.stop(4096) {
             return Err(Cancelled.into());
@@ -483,8 +531,6 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             .filter(|v| v.is_finite() && *v > 0.)
             .ok_or("Trace Network: limit must be a positive distance")?
     };
-    let selection = s(p, "result") == "selection";
-    let separate = p["perStart"] == true;
     if selection && separate {
         return Err("Trace Network: Separate Starts requires features".into());
     }
@@ -500,8 +546,10 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     out.held_in = net.ds.coord_crs();
     out.crs = net.ds.crs;
     let convert = Crs::LonLat.to(if selection { Crs::LonLat } else { out.held_in })?;
-    let mut held = rustgis_data::HeldPlaces::default();
-    let mut held_row = None;
+    let to_lonlat = ds.lonlat_conversion()?;
+    let mut indexed = HashMap::new();
+    let mut slots = budget.saturating_mul(2);
+    let key = |c: Coord| (c.x.to_bits(), c.y.to_bits());
     const UNREPRESENTABLE: &str =
         "Trace Network: cannot represent the reached line in the network coordinate system. Use selection instead";
     let include_barriers = p["includeBarriers"] != false;
@@ -510,9 +558,11 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
     let mut cycles = 0usize;
     let start_name = &input(inp, p, "starts")?.name;
     let mut empty = 0usize;
+    let mut excluded = 0usize;
     let mut examples = Vec::new();
     let max_parts = rustgis_data::memory::planned(4096, 20_000_000, 256);
     let groups = starts.chunks(if separate { 1 } else { starts.len().max(1) });
+    let reuse_rows = groups.len() > 1;
     let visits = net.graph.nodes() + net.graph.segments() + 2 * points;
     // Non-stoppable runs must not scan an entire network once per start without a bound.
     if !crate::control::uncapped() && groups.len().saturating_mul(visits) > 50_000_000 {
@@ -528,6 +578,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
         let reach = trace.walk(origins, limit, s(p, "direction"))?;
         cycles += trace.cycles(&reach, &mut scratch)?;
         let mut rows = HashSet::new();
+        let mut filtered = false;
         let mut parts = Vec::new();
         let mut length = 0.;
         for span in reach {
@@ -535,7 +586,7 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
                 return Err(Cancelled.into());
             }
             let edge = &trace.edges[span.edge];
-            if (!include_barriers && trace.blocked_rows.contains(&edge.row)) || (selection && rows.contains(&edge.row)) {
+            if selection && rows.contains(&edge.row) {
                 continue;
             }
             // A positive fraction can round back to the vertex at a distance limit.
@@ -546,27 +597,56 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             if crate::network::collapsed(from, to) {
                 continue;
             }
+            if !include_barriers && trace.blocked_rows.contains(&edge.row) {
+                filtered = true;
+                continue;
+            }
             rows.insert(edge.row);
             if selection {
                 continue;
             }
             if (from.x - to.x).abs() > 180. {
-                return Err("Trace Network: a reached line would cross the map at the antimeridian. Use selection instead".into());
+                return Err("Trace Network: a reached line would span the map at the antimeridian. No feature was created. Use selection only to identify original lines, which may still span the map".into());
             }
             let part = if convert.is_identity() {
                 [from, to]
             } else {
-                // Spans are in segment order. Keep the original endpoints for just
-                // this row, including Web Mercator northings beyond the map edge.
-                if held_row != Some(edge.row) {
-                    held = rustgis_data::HeldPlaces::default();
-                    if let Some(line) = ds.features.geometry(edge.row) {
-                        out.hold_places(line, None, &mut held);
-                    }
-                    held_row = Some(edge.row);
+                // A single walk emits spans in row order. Only separate walks can
+                // revisit a row. As in HeldPlaces, the first exact reading wins.
+                if !reuse_rows && !indexed.contains_key(&edge.row) {
+                    indexed.clear();
+                    slots = budget.saturating_mul(2);
                 }
+                let held = match indexed.entry(edge.row) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let mut by_place = HashMap::new();
+                        if let Some(Geometry::Line(parts)) = ds.features.geometry(edge.row) {
+                            for part in parts {
+                                if pace.stop(4096) {
+                                    return Err(Cancelled.into());
+                                }
+                                for at in part {
+                                    if pace.stop(4096) {
+                                        return Err(Cancelled.into());
+                                    }
+                                    if at.is_finite()
+                                        && let Some(read) = to_lonlat.point(*at)
+                                        && let std::collections::hash_map::Entry::Vacant(slot) = by_place.entry(key(read))
+                                    {
+                                        slots = slots
+                                            .checked_sub(1)
+                                            .ok_or("Trace Network: too many projected vertices. Combine starts or use selection")?;
+                                        slot.insert(at);
+                                    }
+                                }
+                            }
+                        }
+                        entry.insert(by_place)
+                    }
+                };
                 let own = |c: Coord| {
-                    if let Some(at) = held.get(c) {
+                    if let Some(&&at) = held.get(&key(c)) {
                         return Ok(at);
                     }
                     if out.held_in == Crs::WebMercator && c.y.abs() > rustgis_geom::MAX_LAT {
@@ -577,8 +657,8 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
                 let part = [own(from)?, own(to)?];
                 // A cut can round to the projection of the original vertex, even
                 // when that projection differs slightly from the stored vertex.
-                if (held.get(from).is_none() && convert.point(to) == Some(part[0]))
-                    || (held.get(to).is_none() && convert.point(from) == Some(part[1]))
+                if (!held.contains_key(&key(from)) && convert.point(to) == Some(part[0]))
+                    || (!held.contains_key(&key(to)) && convert.point(from) == Some(part[1]))
                 {
                     return Err(UNREPRESENTABLE.into());
                 }
@@ -595,13 +675,16 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             parts.push(part.to_vec());
         }
         if rows.is_empty() {
-            if separate && let [(id, _)] = group {
+            if filtered {
+                excluded += 1;
+            } else {
                 empty += 1;
-                if examples.len() < 4 {
+                if separate
+                    && examples.len() < 4
+                    && let [(id, _)] = group
+                {
                     examples.push(id.cast_signed().to_string());
                 }
-            } else {
-                net.notes.push(format!("{TOOL}: 1 trace(s) reached no lines"));
             }
             continue;
         }
@@ -616,7 +699,12 @@ pub(in crate::tools) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, St
             out.push(Some(Geometry::Line(parts)), vec![id, Value::Float(length / net.unit_m), Value::Int(rows.len() as i64)]);
         }
     }
-    if empty > 0 {
+    if excluded > 0 {
+        net.notes.push(format!("{TOOL}: {excluded} trace(s) reached only lines excluded by includeBarriers=false"));
+    }
+    if empty > 0 && !separate {
+        net.notes.push(format!("{TOOL}: {empty} trace(s) reached no lines"));
+    } else if empty > 0 {
         if empty > examples.len() {
             examples.push("…".into());
         }

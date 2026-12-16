@@ -1524,11 +1524,14 @@ Use `upstream` to reverse the walk or `connected` to travel both ways regardless
 Select features to restrict the inputs. Starts and optional `barriers`
 snap to the nearest segment within `snapDistance` metres (default 1000). A barrier stops the walk
 at the point itself. Set `includeBarriers` to false to omit the line the barrier snapped to from
-the result. A barrier at a shared vertex stops all onward travel there.
+the result. If that excludes every reached line, the tool reports the exclusion without
+a loss. A barrier at a shared vertex stops all onward travel there.
 
-Use `"result":"selection"` for a reach that crosses the antimeridian. Trace Network refuses
-to draw a line that would span the map or to clip a reach to the edge of the network's
-coordinate system. Selection uses the geographic reach and keeps the original rows.
+Trace Network refuses to create a line with a longitude jump over 180° or clip a reach
+to the edge of the network's coordinate system. Use `"result":"selection"` to identify
+whole original lines by their geographic reach. Selection leaves the original drawing
+unchanged, so a line across the antimeridian may still span the map. It creates no new
+geometry to trace again.
 If consecutive vertices describe the same place with different
 longitudes (180° and −180° on the same latitude, or two longitudes at a pole), Trace Network
 stops before producing a layer or changing the selection. Use one longitude for that vertex
@@ -1561,7 +1564,8 @@ The CLI stops after the command under `--strict` unless you allow that loss, for
 network, as the Network Analysis workflow's route does: lines join where their vertices meet, each
 line's length is measured on the WGS 84 ellipsoid, and a **Cost Field** multiplies it (a line with
 no number there costs its length, and one costing 0 or less is closed; each is counted in a
-notice). Every line can be travelled both ways. The network's selection is honoured, and the graph
+notice). If multiplying by a positive cost overflows, the tool closes the line and reports
+`dropped.feature`. Every line can be travelled both ways. The network's selection is honoured, and the graph
 is reused while the lines don't change, shared with routes: a network held in a projected system
 is converted to longitude/latitude only to build it, not on every run.
 
