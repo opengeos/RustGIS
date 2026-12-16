@@ -2483,7 +2483,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   images are in another geographic system (NAD83, say), the run says so. A geographic `crs` other
   than EPSG:4326 is refused.
 - **Georeference** places a raster from control points (column, row, longitude, latitude) or
-  stretches it over the map view (**Fit To Map View**, `"extent": "view"`). Those only shift and
+  stretches it over the map view (**Fit To Map View**, `"extent": "view"`). **Pick Point** adds a
+  control point from two clicks, on the image and then where it belongs on the map, and stays on
+  for the next one; hide or fade the image if it covers the place. After **Check Fit** the table
+  shows each point's residual in pixels. Those only shift and
   scale a north-up grid, as RustGIS's geotransform has no rotation. Fitted to the view, the raster
   is placed in the map's own system on a flat map of the Earth (Web Mercator's EPSG:3857, the map's
   EPSG or ESRI code, or a preset's definition), so it fills the view as drawn; on the globe and

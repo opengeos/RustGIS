@@ -1194,6 +1194,65 @@ fn georeference_points_are_typed_in_a_table() {
     assert_eq!(h.state().workflow.georef[0].1[0], "2");
 }
 
+/// #4800: a control point is picked on the image and then on the map, and Check Fit's residuals
+/// show beside the points until the table changes.
+#[test]
+fn georeference_points_are_picked_on_the_image_and_the_map() {
+    use rustgis_engine::geom::Coord;
+    let mut h = harness();
+    // Cells of one degree from (0, 0): longitude is the column, latitude 2 minus the row.
+    let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+    h.state_mut().run("layer.addDataBytes", json!({"fileName":"grid.asc", "data":grid})).unwrap();
+    search_layer_command(&mut h, "raster.georeference");
+    h.step();
+    let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, lon: f64, lat: f64| {
+        h.state_mut().workflow.pick.as_mut().unwrap().points.push(Coord::new(lon, lat));
+        h.step();
+        h.step();
+    };
+    let pending = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().workflow.pick.as_ref().unwrap().points.len();
+    h.get_by_label("Pick Point").click();
+    h.step();
+    h.step();
+    // Off the image, the first click is refused and the pick waits for another.
+    click(&mut h, 5.0, 5.0);
+    assert!(h.state().workflow.error.is_some());
+    assert_eq!(pending(&h), 0);
+    // On it, then anywhere on the map: a row.
+    click(&mut h, 0.5, 1.75);
+    assert!(h.state().workflow.error.is_none());
+    assert!(h.state().workflow.georef.is_empty());
+    click(&mut h, 10.0, 50.0);
+    assert_eq!(h.state().workflow.georef, vec![(true, ["0", "0", "10.000000", "50.000000"].map(String::from))]);
+    assert_eq!(pending(&h), 0, "picking goes on");
+    // Another layer drops the image point that was waiting.
+    click(&mut h, 0.5, 1.75);
+    h.state_mut().run("layer.addDataBytes", json!({"fileName":"other.asc", "data":grid})).unwrap();
+    h.state_mut().workflow.layer = "other".into();
+    h.step();
+    h.step();
+    assert_eq!(pending(&h), 0);
+    // Turned off, nothing is left waiting.
+    click(&mut h, 0.5, 1.75);
+    h.get_by_label("Pick Point").click();
+    h.step();
+    h.step();
+    assert!(h.state().workflow.pick.is_none());
+    assert_eq!(h.state().workflow.georef.len(), 1);
+    // The residuals of Check Fit are a column of the table while it holds the points that were fitted.
+    h.state_mut().workflow.georef = rows("0 0 10 50\n2 0 10.02 50\n0 2 10 49.98\n2 2 10.02 49.98\n");
+    h.state_mut().workflow.transform = "Affine".into();
+    h.step();
+    h.get_by_label("Check Fit").click();
+    h.step();
+    h.step();
+    assert_eq!(h.query_all_by_label("Error").count(), 1, "the table has the residuals' column");
+    h.state_mut().workflow.georef[0].1[0] = "1".into();
+    h.step();
+    h.step();
+    assert_eq!(h.query_all_by_label("Error").count(), 0);
+}
+
 /// #4714: Compare All says why a transformation's "Left out" cell is empty, as a single fit does.
 #[test]
 fn compare_all_says_why_a_left_out_cell_is_empty() {
