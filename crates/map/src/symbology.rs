@@ -3992,8 +3992,8 @@ pub fn broken(text: &str, lines: usize) -> Option<String> {
     if most >= shortest(lines - 1) {
         return None;
     }
-    let out: Vec<&str> = fill(most)?.iter().rev().filter_map(|&(a, b)| text.get(words[a].0[0]..words[b].0[1])).collect();
-    Some(out.join("\n"))
+    let out: Option<Vec<&str>> = fill(most)?.iter().rev().map(|&(a, b)| text.get(words[a].0[0]..words[b].0[1])).collect();
+    Some(out?.join("\n"))
 }
 
 /// `text` broken into lines as `wrap_char` and `wrap_length` say: at each wrap character (left

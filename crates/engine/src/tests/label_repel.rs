@@ -40,20 +40,19 @@ fn a_class_that_repels_is_saved_and_requires_label_repel() {
 }
 
 /// A file saved before names could break opens with them breaking, as the default has it, saying
-/// nothing, and requires that once saved again.
+/// nothing, and requires that once saved again. (The file isn't among the schema's fixtures, which
+/// each name all they require as opened.)
 #[test]
 fn a_file_without_breaks_opens_with_the_default() {
-    let mut s = world();
-    s.run("labels.placement", &json!({"layer": "Cities", "repel": {"boxPadding": 3, "breaks": 1}})).unwrap();
-    let mut saved = serde_json::to_value(&s.project).unwrap();
+    let file = include_str!("../../testdata/label_repel_without_breaks.rgis");
+    let saved: serde_json::Value = serde_json::from_str(file).unwrap();
     assert_eq!(saved["requires"], json!(["label-repel"]));
-    let layers = saved["maps"][0]["layers"].as_array_mut().unwrap();
-    let cities = layers.iter_mut().find(|l| l["name"] == "Cities").unwrap();
-    assert_eq!(cities["labels"]["repel"].as_object_mut().unwrap().remove("breaks"), Some(json!(1)));
-    let read = Session::new(Project::from_json(&saved.to_string()).unwrap());
-    assert_eq!(repel(&read, "Cities"), Some(LabelRepel { box_padding: 3.0, breaks: 3, ..LabelRepel::default() }));
-    assert!(read.notices.iter().all(|n| !n.text.contains("repel")), "no notice");
-    assert_eq!(serde_json::to_value(&read.project).unwrap()["requires"], json!(["label-repel", "label-repel-breaks"]));
+    assert!(!file.contains("breaks"));
+    let mut read = Project::from_json(file).unwrap();
+    let expected = LabelRepel { box_padding: 3.0, direction: RepelDirection::Y, max_overlaps: None, breaks: 3, ..LabelRepel::default() };
+    assert_eq!(read.maps[0].layers[0].labels.default.repel, Some(expected));
+    assert!(read.take_read_notices(&crate::project::ALL_PARTS).is_empty(), "no notice");
+    assert_eq!(serde_json::to_value(&read).unwrap()["requires"], json!(["label-repel", "label-repel-breaks"]));
 }
 
 /// Names kept on one line need no reader that breaks them.

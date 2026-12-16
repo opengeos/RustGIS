@@ -55,16 +55,26 @@ pub(crate) struct Spot {
 
 impl Shape {
     /// The offsets that put it at each of the eight places round `feature`, as far from it as it is
-    /// where it starts (none of rounding alone: its own place is one of them).
-    fn around(&self, feature: [f32; 2]) -> impl Iterator<Item = [f32; 2]> + use<> {
+    /// where it starts; along one axis alone, those it has at the height, or the side, it starts at.
+    /// None is nearer it. (None of rounding alone: its own place is one of them.)
+    fn around(&self, feature: [f32; 2], direction: RepelDirection) -> impl Iterator<Item = [f32; 2]> + use<> {
         let e = self.edges;
         let off = gap(&e, feature);
         let along = move |k: usize| {
             let half = (e[k + 2] - e[k]) / 2.0;
             [0.0, -off - half, off + half].map(|d| feature[k] + d - e[k] - half)
         };
-        // (The first of them has its middle on the feature.)
-        along(1).into_iter().flat_map(move |y| along(0).map(|x| [x, y].map(|d| if d.abs() < 0.01 { 0.0 } else { d }))).skip(1)
+        let ((xs, nx), (ys, ny)) = match direction {
+            RepelDirection::Both => ((along(0), 3), (along(1), 3)),
+            RepelDirection::X => ((along(0), 3), ([0.0; 3], 1)),
+            RepelDirection::Y => (([0.0; 3], 1), (along(1), 3)),
+        };
+        ys.into_iter()
+            .take(ny)
+            .flat_map(move |y| xs.into_iter().take(nx).map(move |x| [x, y].map(|d: f32| if d.abs() < 0.01 { 0.0 } else { d })))
+            // (The first of both axes' has its middle on the feature.)
+            .skip(usize::from(direction == RepelDirection::Both))
+            .filter(move |&by| gap(&moved(&e, by), feature) > off - 0.01)
     }
 }
 
@@ -510,12 +520,7 @@ impl Breaks {
             let Some(now) = cost(has, at[i], f32::INFINITY) else { return Vec::new() };
             let mut best = (now - FORM_GAIN, None);
             for s in m.shapes.iter().filter(|s| s.lines != has.lines) {
-                let round = s.around(m.feature).filter(|by| match m.repel.direction {
-                    RepelDirection::Both => true,
-                    RepelDirection::X => by[1] == 0.0,
-                    RepelDirection::Y => by[0] == 0.0,
-                });
-                for by in [at[i], [0.0; 2]].into_iter().chain(round) {
+                for by in [at[i], [0.0; 2]].into_iter().chain(s.around(m.feature, m.repel.direction)) {
                     let Some(c) = cost(s, by, best.0) else { return Vec::new() };
                     if c < best.0 {
                         best = (c, Some((Spot { by, lines: s.lines }, room(s, by))));
@@ -899,12 +904,40 @@ mod tests {
         }
     }
 
+    /// A name set at a corner of its feature finds the place on the feature's other side along its
+    /// one axis too, and stays where it is when nothing is in its way.
+    #[test]
+    fn a_corner_name_breaks_along_its_axis() {
+        let shape = |lines: u8, w: f32, h: f32| {
+            let b = [206.0, 142.0 - h, 206.0 + w, 142.0];
+            Shape { lines, text: b, edges: b }
+        };
+        let shapes = vec![shape(0, 120.0, 12.0), shape(2, 62.0, 24.0)];
+        for direction in [RepelDirection::X, RepelDirection::Y] {
+            let repel = LabelRepel { direction, ..LabelRepel::default() };
+            let m = Mover { shapes: shapes.clone(), feature: [200.0, 150.0], repel, ..mover(shapes[0].text) };
+            let go = |fixed: &Fixed<'_>| super::repel(std::slice::from_ref(&m), fixed, &|_, _, _| 0, 400.0, 300.0).0[0];
+            assert_eq!(go(&none), Some(Spot { by: [0.0; 2], lines: 0 }), "{direction:?}");
+            // Two posts 120 points apart: one line doesn't fit between them with the room it keeps.
+            let spot = go(&|_, b, pad, _, out| {
+                out.extend(
+                    [[0.0, 0.0, 110.0, 300.0], [230.0, 0.0, 400.0, 300.0]].map(|p| grown(&p, pad)).into_iter().filter(|p| overlaps(p, b)),
+                );
+                2
+            });
+            match direction {
+                RepelDirection::X => assert!(spot.is_some_and(|s| s.lines == 2 && s.by[0] < -30.0 && s.by[1] == 0.0), "{spot:?}"),
+                _ => assert_eq!(spot, None, "no room along y alone"),
+            }
+        }
+    }
+
     /// The places round a feature are as far from it as the label's own.
     #[test]
     fn the_places_round_a_feature_keep_its_distance() {
         let m = long(LabelRepel::default());
         for s in &m.shapes {
-            let round: Vec<_> = s.around(m.feature).collect();
+            let round: Vec<_> = s.around(m.feature, RepelDirection::Both).collect();
             assert_eq!(round.len(), 8);
             assert!(round.contains(&[0.0; 2]), "its own among them: {round:?}");
             for by in round {
