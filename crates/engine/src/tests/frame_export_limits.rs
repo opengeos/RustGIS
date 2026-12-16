@@ -142,6 +142,90 @@ fn a_turned_views_geotiff_says_what_its_north_up_box_leaves_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The box a turned view's GeoTIFF is drawn over is rounded out to whole pixels, so what it leaves
+/// out is measured on the box as written, at the DPI it is drawn at: 400 × 247 at 45° needs
+/// 457.7 points of a box of 457.5, which is written 458 wide at 96 DPI and 457.9 at 100.
+#[test]
+fn a_turned_views_geotiff_is_measured_as_rounded_to_whole_pixels() {
+    let mut s = world();
+    s.view_size = (720.0, 360.0);
+    s.run("map.goToXY", &json!({"lon": 0.0, "lat": 0.0, "scale": 100_000_000})).unwrap();
+    s.map_mut().camera.set_bearing(45.0);
+    let dir = folder("rounded");
+    let mut run = |res: f64, dpi: u32| {
+        s.map_mut().camera.res = res;
+        let path = dir.join("map.tif");
+        let mark = s.notice_mark();
+        let r = s.run("share.exportMap", &json!({"path": path, "width": 400, "height": 247, "dpi": dpi})).unwrap();
+        let said = said(&s, mark, LossCode::DroppedViewExtent);
+        (r["width"].as_u64(), said.into_iter().map(|t| t.replace(&path.display().to_string(), "map.tif")).collect::<Vec<_>>())
+    };
+    assert_eq!(run(95_900.0, 96), (Some(458), Vec::new()));
+    assert_eq!(run(95_900.0, 100), (Some(477), Vec::new()));
+    // A view of 457.97 points fits the 458 written at 96 DPI, not the 457.92 at 100.
+    assert_eq!(run(95_950.0, 96), (Some(458), Vec::new()));
+    let cut = "map.tif: the map can't zoom out far enough to fit the view into 400 × 247 points, so its north-up picture shows only the middle of the view, 99% of its width and 99% of its height";
+    assert_eq!(run(95_950.0, 100), (Some(477), vec![cut.to_string()]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The app draws an animation on a thread of its own (#4600): its progress counts the frames, the
+/// frames are the map's as the export started, whatever the view does meanwhile, and Cancel between
+/// frames leaves the file there before as it was, with no temporary file and the view untouched. A
+/// centre the projection can't place is refused as it starts, before a frame is drawn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_animation_drawn_on_another_thread_counts_its_frames_and_stops_on_cancel() {
+    use crate::cmd::exports::{export_land, export_start};
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    s.view_size = (640.0, 400.0);
+    s.run("map.goToXY", &json!({"lon": 10.0, "lat": 45.0, "scale": 20_000_000})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("map.goToXY", &json!({"lon": 2.0, "lat": 48.0, "scale": 4_000_000})).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
+    let dir = folder("thread");
+    let (here, there) = (dir.join("here.zip"), dir.join("there.zip"));
+    let params = |path: &std::path::Path| json!({"path": path, "fps": 4, "width": 96, "height": 64});
+    s.run("animation.export", &params(&here)).unwrap();
+    std::fs::write(&there, b"the file there before").unwrap();
+    let camera = s.map().camera;
+    // Cancelled as it looks before its third frame: each frame looks before, after and as it counts.
+    let run = export_start(&mut s, "animation.export", &params(&there)).unwrap();
+    let (started, control) = (run.started(), Control::cancelled_at_look(7));
+    let drawing = control.clone();
+    let wrote = std::thread::spawn(move || run.run(&drawing)).join().unwrap();
+    let e = export_land(&mut s, started, wrote).unwrap_err();
+    let (done, total) = control.progress().unwrap();
+    assert!(e.contains("cancelled") && (1..5).contains(&done) && total == 5, "{e}: {done} of {total}");
+    assert_eq!(std::fs::read(&there).unwrap(), b"the file there before");
+    let files = || std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    assert_eq!(files().len(), 2, "no temporary file is left: {:?}", files());
+    assert_eq!(s.map().camera, camera);
+    // Run to its end, the view moved while it draws.
+    let run = export_start(&mut s, "animation.export", &params(&there)).unwrap();
+    let (started, control) = (run.started(), Control::stoppable());
+    s.run("map.goToXY", &json!({"lon": -60.0, "lat": -15.0, "scale": 9_000_000})).unwrap();
+    s.run("animation.remove", &json!({"all": true})).unwrap();
+    let moved = s.map().camera;
+    let drawing = control.clone();
+    let wrote = std::thread::spawn(move || run.run(&drawing)).join().unwrap();
+    assert_eq!(control.progress(), Some((5, 5)));
+    let mark = s.notice_mark();
+    let r = export_land(&mut s, started, wrote).unwrap();
+    assert_eq!(r["bytes"], json!(std::fs::metadata(&there).unwrap().len()));
+    assert!(s.notices_since(mark).iter().any(|n| n.text == format!("Exported {}", there.display()) && !n.error));
+    assert!(std::fs::read(&there).unwrap() == std::fs::read(&here).unwrap(), "the frames are those of the export run directly");
+    assert_eq!(s.map().camera, moved);
+    // Refused as it starts.
+    s.run("map.projection", &json!({"type": "EPSG:26717"})).unwrap();
+    let key = |lon: f64| Keyframe { center: Coord::new(lon, 40.0), scale: 5_000_000.0, seconds: 1.0, bearing: None, pitch: None };
+    s.map_mut().animation = vec![key(-81.0), key(100.0)];
+    let e = export_start(&mut s, "animation.export", &params(&there)).err().unwrap();
+    assert!(e.contains("between keyframes 1 and 2 of 2"), "{e}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// What the frames leave out of the view is said of a file written: an export whose file can't be
 /// written says only that.
 #[test]
