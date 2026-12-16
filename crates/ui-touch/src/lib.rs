@@ -863,12 +863,7 @@ fn follow_capture(app: &mut RustGisApp, ctx: &egui::Context) {
     let saved = capture_completed(app, &write, answer);
     if current && state.shown == Some(write.instance) {
         if saved {
-            state.values.clear();
-            state.vertices.clear();
-            state.photos.clear();
-            state.entering = None;
-            // A replaced field's late text belongs to the saved feature, not the next one.
-            state.replaced = None;
+            state.saved();
         } else {
             // Selection may have moved while saving: retain this draft on its own layer.
             state.layer = Some(write.instance);
@@ -1003,6 +998,17 @@ impl Form {
     fn has_field(&self, app: &RustGisApp, opened: &Entering) -> bool {
         let here = capture_layer(app, self).filter(|t| t.instance == opened.instance && self.shown == Some(t.instance));
         here.and_then(|t| app.session.map().layer(t.id)).is_some_and(|l| l.dataset.field_index(&opened.field).is_some())
+    }
+
+    /// The form after a feature was saved, however the save was answered: nothing of the saved
+    /// feature stays for the next one. The field still open and the one it replaced are let go,
+    /// as their late text belongs to the saved feature, not the next one.
+    fn saved(&mut self) {
+        self.values.clear();
+        self.vertices.clear();
+        self.photos.clear();
+        self.entering = None;
+        self.replaced = None;
     }
 }
 
@@ -1567,8 +1573,7 @@ fn capture_body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, crowded: bool, sc
             edit_sheet(app, ui, t, &target, &mut state, picked, cross, width);
         } else if target.kind == GeometryType::Point {
             if action(ui, t, tl!("Add Point Here"), width, true, true) && fresh && add_point(app, target.id, &state) {
-                state.values.clear();
-                state.photos.clear();
+                state.saved();
             }
         } else {
             let placed = state.vertices.len();
@@ -1602,9 +1607,7 @@ fn capture_body(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, crowded: bool, sc
                     && let Some(shape) = geometry(target.kind, &state.vertices)
                     && add_feature(app, target.id, &state, shape)
                 {
-                    state.values.clear();
-                    state.vertices.clear();
-                    state.photos.clear();
+                    state.saved();
                 }
             });
         }
@@ -3513,6 +3516,24 @@ mod tests {
         let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("What was typed for note wasn't kept: Capture no longer adds to its layer"), "{said:?}");
+    }
+
+    /// A feature saved at once leaves the form as one saved later does: the late text of the
+    /// field still open is not put in the next feature.
+    #[test]
+    fn late_text_after_a_feature_saved_at_once_is_not_kept_for_the_next() {
+        let mut app = RustGisApp::with_sample();
+        let cities = target(&mut app, GeometryType::Point);
+        run(&mut app, "edit.addField", json!({"layer": cities.id, "name": "note", "type": "text"}));
+        let open = Entering { id: entry_id(cities.instance, 0, 0), instance: cities.instance, field: "note".into() };
+        let mut state =
+            Form { shown: Some(cities.instance), entering: Some(open.clone()), replaced: Some(open.clone()), ..Form::default() };
+        state.values.insert("note".into(), "Typed".into());
+        state.saved();
+        assert!(state.values.is_empty() && state.vertices.is_empty() && state.photos.is_empty());
+        assert!(state.entering.is_none() && state.replaced.is_none());
+        state.take_typed(&mut app, vec![Typed::Text { id: open.id, text: "Late".into() }]);
+        assert!(state.values.is_empty(), "{:?}", state.values);
     }
 
     /// The system's text field sends its last text after the next field was opened in its place:
