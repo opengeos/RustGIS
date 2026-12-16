@@ -671,8 +671,8 @@ impl std::fmt::Debug for Instance {
 }
 
 impl Instance {
-    /// The number telling it from the others of its frame (a layout's, from every other live one).
-    /// A copied frame keeps its grids' and section lines' numbers.
+    /// The number that tells a layout, a grid or a section line apart. A copy of a frame keeps its
+    /// grids' and lines' numbers, so theirs are compared only within one frame.
     pub fn id(self) -> u64 {
         self.0
     }

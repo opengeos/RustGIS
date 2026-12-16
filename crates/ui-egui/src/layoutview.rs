@@ -1005,7 +1005,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             Field::Grid(g) => app.session.project.layouts.get(*l).and_then(|x| x.element(*id)).and_then(|e| format::grid_at(&e.kind, *g)),
             _ => None,
         };
-        let place = grid.map_or(0, |(n, _)| n);
+        let place = grid.map(|(n, _)| n);
         let grid_crs = grid.map(|(_, g)| g.crs.clone().unwrap_or_default());
         let current = app.session.project.layouts.get(*l).and_then(|x| x.element(*id)).and_then(|e| match (field, &e.kind) {
             (Field::Own("name"), _) => Some(e.name.clone()),

@@ -105,15 +105,15 @@ pub(super) fn section_held<'a>(kind: &'a ElementKind, instance: u64, name: &str)
 }
 
 /// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
-/// `place` is a grid's among its frame's, as it is now.
-pub(super) fn field_change(field: &Field, current: &str, text: String, place: usize) -> Value {
+/// `place` is a grid's among its frame's, as it is now; `None` for any other field.
+pub(super) fn field_change(field: &Field, current: &str, text: String, place: Option<usize>) -> Value {
     match field {
         // A section line is told by its name.
         Field::Section(..) => json!({"section": {"name": current, "newName": text}}),
         // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
         Field::Grid(_) => match place {
-            0 => json!({"grid": {"crs": text.trim()}}),
-            n => json!({"grid": {"crs": text.trim(), "index": n}}),
+            Some(n @ 1..) => json!({"grid": {"crs": text.trim(), "index": n}}),
+            _ => json!({"grid": {"crs": text.trim()}}),
         },
         // An emptied unit label gives the unit's abbreviation back.
         Field::Own("unitLabel") if text.is_empty() => json!({"unitLabel": Value::Null}),
