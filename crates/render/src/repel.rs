@@ -1250,6 +1250,10 @@ mod tests {
         let mut short = movers.clone();
         short[1].repel.max_iterations = 40;
         assert!(run(1, &short, 0, 1_000).0 && !run(1, &short, 39, 1_000).0 && run(1, &movers, 39, 1_000).0);
+        // Whichever of the two comes first in the list.
+        let mut short = movers.clone();
+        short[0].repel.max_iterations = 40;
+        assert!(run(1, &short, 0, 1_000).0 && !run(1, &short, 39, 1_000).0);
     }
 
     /// Three labels each set across from its feature, every two lines crossing, don't trade places

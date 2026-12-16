@@ -16058,27 +16058,32 @@ mod tests {
     /// with a crowd: it keeps clear of other points only (#4528).
     #[test]
     fn repel_leaves_a_label_set_on_its_point_there() {
-        let cand = |text: &str, x: f32, y: f32, anchor: [f32; 2], i: u64, repel: bool| {
-            let mut l = label(text, x, None, 0.0);
-            l.y = y;
-            l.collide.callout_anchor = Some(anchor);
-            let repel = repel.then(rustgis_map::LabelRepel::default);
-            Candidate { repel, marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
-        };
-        // On its point, first placed; two more piled just beside it, one left out one at a time.
-        let cands = |repel| {
-            [
-                cand("Centred", 100.0, 100.0, [15.0, 4.0], 0, repel),
-                cand("Piled", 165.0, 100.0, [0.0, 30.0], 1, repel),
-                cand("Piled", 165.0, 100.0, [0.0, 30.0], 2, repel),
-            ]
-        };
-        let usual = place_labels_with_previews(cands(false), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
-        assert_eq!(usual.labels.len(), 2, "one of the pile left out");
-        let moved = place_labels_with_previews(cands(true), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
-        assert_eq!(moved.labels.len(), 3);
-        let centred = moved.labels.iter().find(|l| l.text == "Centred").unwrap();
-        assert_eq!((centred.x, centred.y), (100.0, 100.0), "not pushed off its point");
+        // (At several sizes: how wide a name is depends on the fonts here.)
+        for size in [10.0, 11.0, 12.0, 13.0, 14.0, 15.0] {
+            let cand = |text: &str, x: f32, anchor: [f32; 2], i: u64, repel: Option<rustgis_map::LabelRepel>| {
+                let mut l = label(text, x, None, 0.0);
+                (l.y, l.size) = (100.0, size);
+                l.collide.callout_anchor = Some(anchor);
+                Candidate { repel, marks_point: true, ..(l, -(i as f64), (1, i, 0, 0)).into() }
+            };
+            // On its point, first placed; two more piled beside it, clear of it, one left out one at a
+            // time. They part up and down, each towards its own feature, so neither pushes it.
+            let cands = |repel: Option<rustgis_map::LabelRepel>| {
+                let y = repel.map(|r| rustgis_map::LabelRepel { direction: rustgis_map::RepelDirection::Y, ..r });
+                [
+                    cand("Centred", 100.0, [15.0, 4.0], 0, repel),
+                    cand("Piled", 180.0, [0.0, -40.0], 1, y),
+                    cand("Piled", 180.0, [0.0, 40.0], 2, y),
+                ]
+            };
+            let usual = place_labels_with_previews(cands(None), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+            assert_eq!(usual.labels.len(), 2, "{size}: one of the pile left out");
+            let repel = Some(rustgis_map::LabelRepel::default());
+            let moved = place_labels_with_previews(cands(repel), Vec::new(), Vec::new(), 400.0, 300.0, false, false);
+            assert_eq!(moved.labels.len(), 3, "{size}");
+            let centred = moved.labels.iter().find(|l| l.text == "Centred").unwrap();
+            assert_eq!((centred.x, centred.y), (100.0, 100.0), "{size}: not pushed off its point");
+        }
     }
 
     /// A label the placement made smaller or put on two lines to fit stays as it was placed: repel
