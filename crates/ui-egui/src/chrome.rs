@@ -2578,7 +2578,7 @@ fn toast_new_notices(app: &mut RustGisApp, now: f64) {
         app.map.toasts_made += 1;
         let (text, code) = notice_display(n);
         let details = code.map(|_| n.text.clone());
-        app.map.toasts.push(Toast { text, code, details, error: n.error, at: now, id: app.map.toasts_made });
+        app.map.toasts.push(Toast { text, code, details, details_open: false, error: n.error, at: now, id: app.map.toasts_made });
     }
     app.map.notices_seen = app.session.notice_mark();
 }
@@ -2602,7 +2602,7 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     let over_map = app.chrome.and(app.map.view_rect).map(|(map, _)| map.max.y);
     let mut y = over_map.unwrap_or(screen.max.y).max(screen.min.y + 84.0) - 40.0;
     let has_messages = app.chrome.is_none();
-    let width = 340.0_f32.min((screen.width() - 40.0).max(1.0));
+    let width = 340.0_f32.min((screen.width() - 56.0).max(1.0));
     let mut open_messages = false;
     for (i, toast) in app.map.toasts.iter_mut().rev().take(3).enumerate() {
         // Keyed by the notice, not the slot, so a selection stays with its text as toasts come and go.
@@ -2616,7 +2616,7 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
         let mut details_open = false;
         let shown = egui::Area::new(id)
             .pivot(egui::Align2::LEFT_BOTTOM)
-            .fixed_pos(pos2(screen.max.x - width - 32.0, y))
+            .fixed_pos(pos2(screen.max.x - width - 40.0, y))
             .constrain_to(egui::Rect::from_min_max(screen.min, pos2(screen.max.x, y)))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
@@ -2648,18 +2648,24 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
                                 if has_messages && toast.code.is_some() && ui.small_button(tl!("Open Messages")).clicked() {
                                     open_messages = true;
                                 }
-                                if !has_messages && let Some(details) = &toast.details {
-                                    let shown = egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
-                                        if ui.small_button(tl!("Copy diagnostics")).clicked() {
-                                            ui.ctx().copy_text(details.clone());
+                                if let Some(details) = &toast.details {
+                                    ui.scope(|ui| {
+                                        if !has_messages {
+                                            ui.spacing_mut().interact_size.y = 48.0;
                                         }
-                                        ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
+                                        let shown = egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
+                                            if ui.button(tl!("Copy diagnostics")).clicked() {
+                                                ui.ctx().copy_text(details.clone());
+                                            }
+                                            ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
+                                        });
+                                        details_open = shown.body_returned.is_some();
                                     });
-                                    details_open = shown.body_returned.is_some();
                                 }
                             });
                     });
             });
+        toast.details_open = details_open;
         if details_open || shown.response.contains_pointer() {
             toast.at = now;
         }

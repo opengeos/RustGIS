@@ -359,8 +359,10 @@ fn with_answers(map: &rustgis_engine::map::Map, info: &Value, found: Vec<Value>)
 pub struct Toast {
     pub text: String,
     pub code: Option<rustgis_engine::data::error::ErrorCode>,
-    /// Original diagnostic for shells without Messages.
+    /// Original diagnostic for the selectable disclosure.
     pub details: Option<String>,
+    /// Open details survive a pause in UI frames.
+    pub details_open: bool,
     pub error: bool,
     /// When it came, or was last hovered (it stays while the pointer is on it).
     pub at: f64,
@@ -371,7 +373,7 @@ pub struct Toast {
 impl Toast {
     /// Whether it still shows at `now`: errors stay longer.
     pub(crate) fn live(&self, now: f64) -> bool {
-        now - self.at < if self.error { 6.0 } else { 3.0 }
+        self.details_open || now - self.at < if self.error { 6.0 } else { 3.0 }
     }
 }
 

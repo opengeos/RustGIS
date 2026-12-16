@@ -2667,18 +2667,21 @@ mod tests {
     }
 
     #[test]
-    fn coded_phone_toasts_keep_the_original_diagnostic_reachable() {
+    fn coded_toasts_keep_the_original_diagnostic_reachable() {
         use egui_kittest::kittest::Queryable;
-        for size in [Vec2::new(360.0, 760.0), Vec2::new(800.0, 360.0)] {
+        for (size, touch_shell) in [(Vec2::new(360.0, 760.0), true), (Vec2::new(800.0, 360.0), true), (Vec2::new(1280.0, 720.0), false)] {
             let mut app = RustGisApp::with_sample();
-            app.chrome = Some(chrome);
+            app.chrome = touch_shell.then_some(chrome);
             let original = format!(
                 "[error.memory-budget-exceeded] The output grid is too large.\n\nline 2: original input and workspace details\n{}",
-                "Retained diagnostic context\n".repeat(18)
+                "Retained diagnostic context\n".repeat(100) + "Unique diagnostic tail beyond the history limit"
             );
             let copied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let captured = copied.clone();
+            assert!(original.len() > rustgis_data::diagnostics::MAX_MESSAGE_BYTES);
             app.session.notify(original.clone(), true);
+            app.session.notify("A later informational notice", false);
+            assert!(app.session.diagnostics.records().iter().all(|r| !r.message.contains("Unique diagnostic tail")));
             let mut h = egui_kittest::Harness::builder().with_size(size).with_max_steps(12).build_ui_state(
                 move |ui, app: &mut RustGisApp| {
                     app.logic(ui.ctx());
@@ -2696,20 +2699,61 @@ mod tests {
             h.run();
             h.get_by_label("The output grid is too large.");
             assert!(h.query_by_label_contains("original input and workspace details").is_none());
+            if touch_shell {
+                assert!(h.get_by_label("Technical details").rect().height() >= TARGET);
+            }
             h.get_by_label("Technical details").click();
             h.run();
             h.get_by_label(original.as_str());
             let copy = h.get_by_label("Copy diagnostics").rect();
+            if touch_shell {
+                assert!(copy.height() >= TARGET);
+            }
             let map = h.state().map.view_rect.unwrap().0;
-            assert!(map.contains_rect(copy), "copy control {copy:?} must stay over the map {map:?}");
+            if touch_shell {
+                assert!(map.contains_rect(copy), "copy control {copy:?} must stay over the map {map:?}");
+            } else {
+                assert!(h.ctx.content_rect().contains_rect(copy));
+            }
             h.get_by_label("Copy diagnostics").click();
             h.run();
             assert!(copied.borrow().iter().any(|text| text == &original), "copy keeps the complete original diagnostic");
             // An expanded toast remains available after the ordinary six-second expiry.
+            h.remove_cursor();
             h.run_steps(30);
             h.get_by_label(original.as_str());
-            assert!(h.query_by_label("Open Messages").is_none());
+            assert_eq!(h.query_by_label("Open Messages").is_some(), !touch_shell);
         }
+    }
+
+    #[test]
+    fn expanded_toast_survives_a_rendering_pause_until_collapsed() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.chrome = Some(chrome);
+        app.session.notify("[error.memory-budget-exceeded] The output grid is too large.\n\nOriginal diagnostic", true);
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(360.0, 760.0)).with_max_steps(12).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.get_by_label("Copy diagnostics");
+        h.remove_cursor();
+        let resumed = h.ctx.input(|i| i.time) + 10.0;
+        h.input_mut().time = Some(resumed);
+        h.run();
+        h.get_by_label("Copy diagnostics");
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.remove_cursor();
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run();
+        assert!(h.query_by_label("Technical details").is_none());
     }
 
     /// Toasts stand above the map's foot, as many of them as fit there, never over the sheet.
