@@ -320,14 +320,21 @@ impl Conn {
         mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
     ) -> Result<T> {
         let begin = begin_snapshot(timeout);
-        self.with(|c| {
-            let mut open = Snapshot { client: c, open: true };
-            open.client.batch_execute(&begin)?;
-            let r = f(open.client)?;
-            open.client.batch_execute("COMMIT")?;
-            open.open = false;
-            Ok(r)
-        })
+        let mut lease = self.lease()?;
+        for attempt in 0..2 {
+            let r = Snapshot { slot: &mut lease.client, open: true }.run(&begin, &mut f);
+            // As in `with`: a client that dropped (or was let go) runs `f` once more on a new one,
+            // which is safe for a read-only snapshot.
+            let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
+            match r {
+                Some(Ok(v)) => return Ok(v),
+                Some(Err(e)) if attempt == 1 || !closed => return Err(redacted(&self.config, err(e))),
+                _ => {}
+            }
+            drop(lease);
+            lease = self.lease()?;
+        }
+        Err(DataError::Format("not connected".into()))
     }
 
     /// Runs `f` in a read-only transaction seeing one snapshot of the database (`REPEATABLE
@@ -383,18 +390,42 @@ fn begin_snapshot(timeout: Option<u32>) -> String {
     }
 }
 
-/// A client in a [`Conn::snapshot`]'s transaction, rolled back as it goes unless it was committed,
-/// so the client goes back to the pool outside a transaction.
+/// A leased client in a [`Conn::snapshot`]'s transaction, rolled back as it goes unless it was
+/// committed, so the client goes back to the pool outside a transaction.
 struct Snapshot<'a> {
-    client: &'a mut postgres::Client,
+    slot: &'a mut Option<PgClient>,
     open: bool,
+}
+
+impl Snapshot<'_> {
+    /// Begins the transaction, runs `f` in it and commits; `None` without a client.
+    fn run<T>(
+        mut self,
+        begin: &str,
+        f: &mut impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
+    ) -> Option<std::result::Result<T, postgres::Error>> {
+        let c = &mut self.slot.as_mut()?.client;
+        let r = (|| {
+            c.batch_execute(begin)?;
+            let v = f(c)?;
+            c.batch_execute("COMMIT")?;
+            Ok(v)
+        })();
+        self.open = r.is_err();
+        Some(r)
+    }
 }
 
 impl Drop for Snapshot<'_> {
     fn drop(&mut self) {
-        if self.open && !self.client.is_closed() {
-            // Best effort: a client that can't take it is closed, and isn't given back.
-            let _ = self.client.batch_execute("ROLLBACK");
+        if !self.open {
+            return;
+        }
+        // A client that can't take the rollback is let go rather than given back, so no client
+        // goes back to the pool inside a transaction.
+        let ended = self.slot.as_mut().is_some_and(|c| !c.client.is_closed() && c.client.batch_execute("ROLLBACK").is_ok());
+        if !ended {
+            *self.slot = None;
         }
     }
 }
@@ -1581,9 +1612,9 @@ fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
 }
 
 /// A parameter of a read's statement with its type, so the statement runs as sent, without first
-/// being prepared: one round trip to the server rather than two. A statement run so selects only
-/// built-in types (a geometry as WKB): the client would look up another type with a query of its
-/// own while the rows still come, which waits on them.
+/// being prepared: one round trip to the server rather than two. Every column such a statement
+/// selects must be cast to a built-in type (a geometry read as WKB): for any other type the client
+/// would run a query of its own to look the type up while the rows still come, and wait on them.
 type Typed = (Param, Type);
 
 fn typed(params: &[Typed]) -> Vec<(&(dyn ToSql + Sync), Type)> {
