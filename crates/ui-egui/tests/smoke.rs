@@ -1249,15 +1249,19 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.step();
     assert_eq!(pending(&h), 0);
     // So does another map, even with a layer of the same name.
+    click(&mut h, 0.5, 1.75);
+    assert_eq!(pending(&h), 1);
     h.state_mut().run("map.new", json!({"name": "Other Map"})).unwrap();
     h.state_mut().run("layer.addDataBytes", json!({"fileName":"other.asc", "data":grid})).unwrap();
     h.step();
     h.step();
     assert_eq!(h.state().workflow.layer, "other");
     assert_eq!(pending(&h), 0);
+    // A click on the new map then starts over on its image, rather than finishing the old one.
+    click(&mut h, 0.5, 1.75);
     assert_eq!(h.state().workflow.georef.len(), 1);
     // Turned off, nothing is left waiting.
-    click(&mut h, 0.5, 1.75);
+    assert_eq!(pending(&h), 1);
     h.get_by_label("Pick on Map").click();
     h.step();
     h.step();

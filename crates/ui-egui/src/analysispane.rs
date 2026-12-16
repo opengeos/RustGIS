@@ -408,7 +408,7 @@ fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f
     // A layer read reduced holds bigger pixels than its file's.
     let ((sx, sy), (ox, oy)) = (r.file_pixels(), r.file_origin());
     r.pixel_position(c)
-        .filter(|(col, row)| (0.0..=f64::from(r.width)).contains(col) && (0.0..=f64::from(r.height)).contains(row))
+        .filter(|(col, row)| (0.0..f64::from(r.width)).contains(col) && (0.0..f64::from(r.height)).contains(row))
         .map(|(col, row)| (col * sx + ox, row * sy + oy))
         .ok_or_else(|| tl!("Click inside the image of the layer").to_string())
 }
