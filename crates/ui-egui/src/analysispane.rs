@@ -2526,7 +2526,7 @@ fn fit_view(ui: &mut Ui, r: &Value) {
         }
         return;
     }
-    ui.label(small(crate::i18n::fmt("{id}: RMSE {error}", &[("id", r["transform"].as_str().unwrap_or("")), ("error", &pair(&r["rmse"]))])));
+    ui.label(small(crate::i18n::fmt("{id}: RMSE {rmse}", &[("id", r["transform"].as_str().unwrap_or("")), ("rmse", &pair(&r["rmse"]))])));
     egui::Grid::new("wf_fit_one").striped(true).spacing(vec2(8.0, 2.0)).show(ui, |ui| {
         for h in [tl!("Point"), tl!("Residual"), tl!("Left out")] {
             ui.label(small(h.to_string()).strong());
