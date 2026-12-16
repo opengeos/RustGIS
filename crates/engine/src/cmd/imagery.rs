@@ -798,7 +798,8 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
             } else {
                 "Float32"
             };
-            let burned = warp::rasterize_in(&grid, held, &shapes, nodata as f32).map_err(|e| format!("{ln}: {e}"))?;
+            let burned = warp::rasterize_in(&grid, held, &shapes, nodata as f32)
+                .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &ln))?;
             if burned.cells == 0 {
                 return Err(format!(
                     "no cell centre of the grid falls inside {ln}'s polygons: give a smaller cellSize, or a grid over them"

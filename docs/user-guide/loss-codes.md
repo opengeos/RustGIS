@@ -116,9 +116,9 @@ A raster band's scale or offset was not applied, so its values are as stored rat
 
 Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.
 
-**Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`).
+**Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`). IDW Interpolation, Ordinary Kriging and the Geostatistical Wizard give it too: a grid in degrees leaves out a row that would be centred past a pole, and a grid in Web Mercator stops at its limit of 85.05°. The notice says where the grid starts or stops instead.
 
-**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster.
+**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For an interpolation, give a cell size that divides the latitudes asked for, or, near a pole, a `crs` that holds it, such as a polar stereographic one.
 
 ### `dropped.outside-input` { #dropped.outside-input }
 
@@ -304,6 +304,24 @@ The PDF renderer could not draw some content, a mask or an annotation, so it was
 A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.
 
 **What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
+
+### `dropped.package-document` { #dropped.package-document }
+
+An ArcGIS package's project, map, layer or layout file (.aprx, .mapx, .lyrx, .pagx, .mxd, .lyr) was left out: RustGIS opens the data the package holds, not how ArcGIS draws it, so its symbols, labels and layout are not used.
+
+**What to do:** Style the added layers in RustGIS, or export the map from ArcGIS as a PDF or a picture to see it as drawn there.
+
+### `dropped.package-data` { #dropped.package-data }
+
+An ArcGIS package held data outside the folders RustGIS opens (its commondata folder and its newest version folder), in folders nested too deep to look through, in folders or files that couldn't be read, in text files, which may be tables (each is read as one when added by itself), or in files no reader of RustGIS opens, so it was left out.
+
+**What to do:** Add what RustGIS reads of that data by itself: by its path in the package with Add Data's "layer", or from the folder the package was unpacked to, in the packages folder. Data in a format no reader of RustGIS opens stays in that folder: convert it with a program that reads it.
+
+### `dropped.package-item` { #dropped.package-item }
+
+An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt) or a style (.stylx, .style) that RustGIS does not use, so it was left out.
+
+**What to do:** Use the toolbox or the style in ArcGIS; the package's data is added without them.
 
 ### `dropped.anchored` { #dropped.anchored }
 
@@ -599,11 +617,11 @@ A map frame's graticule or measured grid was drawn at a wider step than asked, b
 
 ### `changed.frame-shape` { #changed.frame-shape }
 
-A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.
+A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, an inward buffer leaves nothing of them in the frame, a buffer is too much to work out round so many corners, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.
 
-**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, or that the frame's map can't place). The notice names the frame and the reason.
+**Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, a buffer that leaves nothing in it or is too much to work out, or that the frame's map can't place). The notice names the frame and the reason.
 
-**What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, or move or untilt the frame's map over them.
+**What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 

@@ -2648,6 +2648,43 @@ fn a_spectral_zone_reads_every_part() {
     assert_eq!(read["pixels"], 200, "{read}");
 }
 
+#[test]
+fn rasterize_template_budget_refusal_keeps_code_and_layer_context() {
+    use rustgis_data::error::ErrorCode;
+    use rustgis_data::raster::{ColorHint, GeoTransform, Raster};
+    let mut s = Session::new(Project::default());
+    let ring =
+        [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (0.0, 0.0)].map(|(x, y)| Coord::new(500_000.0 + x, 5_000_000.0 + y)).to_vec();
+    add_in(&mut s, "Polygons", GeometryType::Polygon, vec![Geometry::Polygon(vec![vec![ring]])], UTM);
+    let template = Raster::new(
+        "grid",
+        2,
+        2,
+        vec![vec![1.0; 4]],
+        GeoTransform { origin_x: 500_000.0, origin_y: 5_000_002.0, pixel_width: 1.0, pixel_height: -1.0 },
+        UTM,
+        None,
+        ColorHint::Gray,
+        "Float32",
+    )
+    .unwrap();
+    // Only template metadata is consumed: stand in for a grid loaded before the budget fell.
+    let mut large_header = template.clone();
+    large_header.width = u32::MAX;
+    large_header.height = u32::MAX;
+    s.map_mut().add_raster("Large grid", rustgis_map::RasterLayer::from_path(large_header, "large.tif"));
+    let before = s.map().layers.len();
+    let depth = s.undo_depth();
+    let e = s.run("raster.rasterize", &json!({"layer":"Polygons", "grid":"Large grid", "value":5, "nodata":0})).unwrap_err();
+    assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::MemoryBudgetExceeded), "{e}");
+    assert!(e.contains("Polygons") && e.contains("larger cell size"), "{e}");
+    assert_eq!(s.map().layers.len(), before);
+    assert_eq!(s.undo_depth(), depth);
+    s.map_mut().add_raster("Small grid", rustgis_map::RasterLayer::from_path(template, "small.tif"));
+    s.run("raster.rasterize", &json!({"layer":"Polygons", "grid":"Small grid", "value":5, "nodata":0, "name":"Burned"})).unwrap();
+    assert_eq!(grid_of(&s, "Burned").bands[0].data.as_slice(), &[5.0; 4]);
+}
+
 /// Rasterize's default grid in another system takes in the polygons as they are burned, by the
 /// direct operation: a 5 cm square held in Gauss-Krüger zone 3 (DHDN), burned onto 1 cm cells in
 /// ETRS89 / UTM 32N, lands 0.44 m from where the route through WGS 84 puts it, so a grid sized

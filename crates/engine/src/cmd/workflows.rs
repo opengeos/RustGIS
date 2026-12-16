@@ -1655,6 +1655,7 @@ pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> su
     let extensions = s.extensions().clone();
     let (view_size, active_layer, opened, p) = (s.view_size, s.active_layer, s.opened, p.clone());
     let point_scale = s.point_scale();
+    let packages = s.packages_folder.clone();
     let selection_intent = s.selection_intent;
     let (selection_sequence, similar_selected) = (s.selection_sequence.clone(), s.similar_selected);
     // Reserve before the worker starts: its inner reads belong to this admission, even when
@@ -1671,6 +1672,8 @@ pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> su
         copy.view_size = view_size;
         // A zoom to one point on the copy goes where it goes here (Settings › Zoom › Point Scale).
         let _ = copy.set_point_scale(point_scale);
+        // A package a script opens unpacks where it does here.
+        copy.set_packages_folder(packages);
         copy.active_layer = active_layer;
         copy.opened = opened;
         copy.selection_intent = selection_intent;
@@ -3134,7 +3137,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             None => {
                 let mut e = Extent::EMPTY;
                 pts.iter().for_each(|(c, _)| e.expand(*c));
-                e.padded(0.05, rustgis_analysis::min_pad(crs))
+                rustgis_analysis::padded_around(&e, crs)
             }
         };
         let cell = given_cell.unwrap_or((e.width().max(e.height()) / 300.0).max(1e-5));
@@ -3161,7 +3164,17 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         };
         // In degrees, points degrees can't hold are refused (#4136), saying what else was left out.
         rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name).map_err(&left_out)?;
-        let m = made(rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?, None)?;
+        // The environment's extent cut at Web Mercator's limit is said with the surface's own
+        // notes, such as rows left out past a pole, as it is added (#4592); one wholly past it is
+        // refused before the surface is made.
+        let cut = env_extent
+            .map(|e| rustgis_analysis::mercator_cut("the environment's extent", e.min_y, e.max_y, crs))
+            .transpose()
+            .map_err(left_out)?
+            .flatten();
+        let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
+        r.lost.extend(cut.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
+        let m = made(r, None)?;
         if no_point == 0 && no_value == 0 && beyond_note.is_none() && crs_note.is_none() && cell_note.is_none() {
             return Ok(m);
         }
