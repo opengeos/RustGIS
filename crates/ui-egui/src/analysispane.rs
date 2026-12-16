@@ -1559,6 +1559,8 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
                 match georef_points(&app.workflow.georef) {
                     Err((point, field)) => {
+                        // Refused as a start is: the answer before this attempt is not kept under its error.
+                        app.workflow.result = None;
                         let field = [tl!("Column"), tl!("Row"), tl!("Lon"), tl!("Lat")][field].to_string();
                         app.workflow.error =
                             Some(crate::i18n::fmt("Point {n}: {field} isn't a number", &[("n", &point.to_string()), ("field", &field)]));

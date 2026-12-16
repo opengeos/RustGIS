@@ -1159,7 +1159,11 @@ fn georeference_points_are_typed_in_a_table() {
         );
         assert_eq!(h.query_all_by_label(&format!("Remove point {n}")).count(), 1, "point {n}'s button is named, with its number");
     }
-    // Each cell is named by the heading over it: none of the table's text boxes lacks a name.
+    // Each cell is named by the heading over it: two rows, two cells under each.
+    for head in ["Column", "Row", "Lon", "Lat"] {
+        assert_eq!(h.query_all_by_role_and_label(Role::TextInput, head).count(), 2, "the cells under {head} are named by it");
+    }
+    // None of the table's text boxes lacks a name.
     let unnamed = h.unnamed_widgets();
     assert!(unnamed.is_empty(), "each coordinate cell is named for a screen reader: {unnamed:?}");
     // The table's cells are the text boxes between its "Column" heading and "Add Point": wherever the other
@@ -1285,6 +1289,7 @@ fn georeference_pane_sends_the_chosen_transform_and_checks_the_fit() {
     click(&mut h, "Affine", "Check Fit");
     let error = h.state().workflow.error.clone().unwrap_or_default();
     assert!(error.contains("Point 1") && error.contains("Lat"), "{error}");
+    assert!(h.state().workflow.result.is_none(), "a refused attempt doesn't keep the answer before it under its error");
     // A point left out isn't used: with two in use, Automatic is a similarity, not an affine.
     h.state_mut().workflow.georef = rows(&ten);
     for r in h.state_mut().workflow.georef.iter_mut().skip(2) {
