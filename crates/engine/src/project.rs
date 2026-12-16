@@ -2012,21 +2012,33 @@ impl Project {
             m.apply_time();
             // Tile layers with an address that can't be fetched (a hand edit) are dropped.
             let mut kept_tiles = 0usize;
-            m.tiles.retain_mut(|t| match t.repair_counted() {
-                Ok(repairs) => {
-                    let converted = opened && crate::cmd::tiles::cog_tile_is_raster(t);
-                    if converted || kept_tiles < rustgis_map::tiles::MAX_TILE_LAYERS {
-                        done.tile(repairs, &t.name);
-                    }
-                    if !converted {
-                        kept_tiles += 1;
-                    }
-                    true
-                }
-                Err(e) => {
-                    log::warn!("{}: {e}", m.name);
-                    done.tiles_removed.add(1, &t.name);
+            m.tiles.retain_mut(|t| {
+                // Keep unresolved relative files without checking them against the process folder.
+                let unbound = if let Some(f) = t.local_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
+                    let error = rustgis_map::paths::unknown_folder(f);
+                    let is_new = t.error.as_ref() != Some(&error);
+                    t.error = Some(error);
+                    is_new
+                } else {
                     false
+                };
+                match t.repair_counted() {
+                    Ok(repairs) => {
+                        let converted = opened && crate::cmd::tiles::cog_tile_is_raster(t);
+                        if converted || kept_tiles < rustgis_map::tiles::MAX_TILE_LAYERS {
+                            done.tile(repairs, &t.name);
+                            unread_tiles.add(usize::from(unbound), &t.name);
+                        }
+                        if !converted {
+                            kept_tiles += 1;
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        log::warn!("{}: {e}", m.name);
+                        done.tiles_removed.add(1, &t.name);
+                        false
+                    }
                 }
             });
             // GeoTIFFs read in place are raster layers (a project from before saved tile layers),
@@ -2053,21 +2065,13 @@ impl Project {
             }
             done.tiles_over_limit.add(m.tiles.len().saturating_sub(rustgis_map::tiles::MAX_TILE_LAYERS), &m.name);
             m.tiles.truncate(rustgis_map::tiles::MAX_TILE_LAYERS);
+            #[cfg(not(target_arch = "wasm32"))]
             for t in &mut m.tiles {
-                if t.error.is_some() {
-                    continue;
-                }
-                if let Some(f) = t.local_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
-                    t.error = Some(rustgis_map::paths::unknown_folder(f));
-                }
-                #[cfg(not(target_arch = "wasm32"))]
                 if t.error.is_none()
                     && let Some(f) = t.archive_file()
                     && !Path::new(f.strip_prefix("file://").unwrap_or(f)).is_file()
                 {
                     t.error = Some(format!("{f}: the file isn't there"));
-                }
-                if t.error.is_some() {
                     unread_tiles.add(1, &t.name);
                 }
             }
