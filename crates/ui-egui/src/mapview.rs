@@ -2986,6 +2986,16 @@ fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::L
     rows
 }
 
+fn text_drop(app: &mut RustGisApp, rect: Rect, at: Option<Pos2>, origin: Pos2, end: Option<Pos2>) -> Option<Coord> {
+    let (at, end) = at.zip(end)?;
+    // The text lands at its translated anchor, which can be across the globe's edge from the pointer.
+    let to = screen_to_lonlat(app, rect, at + (end - origin));
+    if to.is_none() {
+        app.session.notify(tl!("No place there to move the graphic to; it stays where it was."), true);
+    }
+    to
+}
+
 /// A text graphic as the map shows it: the screen point its block is centred on, and its text
 /// (the dynamic values filled in) laid out as [`draw_label`] lays it out, style and all.
 fn text_shown(
@@ -3864,7 +3874,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         let shown = map.layer(layer).and_then(|l| text_shown(app, rect, &tokens, l, row));
         if resp.drag_stopped() {
             app.map.drag = None;
-            let to = shown.zip(end).and_then(|((at, ..), end)| screen_to_lonlat(app, rect, at + (end - origin)));
+            let to = text_drop(app, rect, shown.map(|(at, _)| at), origin, end);
             if let Some(c) = to {
                 let _ = app.run("graphics.edit", json!({"layer": layer, "row": row, "points": [[c.x, c.y]]}));
             }
@@ -9382,6 +9392,38 @@ mod tests {
         }
         assert_eq!(mv.fps(1.7), Some(10), "only the new burst counts");
         assert_eq!(mv.fps(2.3), None, "idle (no frame in 500 ms)");
+    }
+
+    #[test]
+    fn text_drop_warns_only_when_the_anchor_has_no_place() {
+        let mut app = RustGisApp::with_sample();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let at = rect.center();
+        let origin = at + vec2(20.0, 0.0);
+        app.session.map_mut().projection = Projection::Globe;
+        app.session.map_mut().camera.res = 40000.0;
+        let mark = app.session.notice_mark();
+        assert!(text_drop(&mut app, rect, Some(at), origin, None).is_none());
+        assert!(text_drop(&mut app, rect, None, origin, Some(rect.min)).is_none());
+        // Grabbed right of centre, the pointer can leave the globe while the anchor is still on it.
+        let edge = (1..400).map(|x| at + vec2(x as f32, 0.0)).find(|&p| screen_to_lonlat(&app, rect, p).is_none()).unwrap();
+        let moved = text_drop(&mut app, rect, Some(at), origin, Some(edge)).unwrap();
+        assert!(lonlat_to_screen(&app, rect, moved).unwrap().distance(edge - vec2(20.0, 0.0)) < 0.01);
+        assert!(app.session.notices_since(mark).is_empty());
+
+        for projection in [Projection::Globe, Projection::WebMercator] {
+            app.session.map_mut().projection = projection;
+            if app.session.map().projection != Projection::Globe {
+                app.session.map_mut().camera.set_pitch(85.0);
+            }
+            let mark = app.session.notice_mark();
+            assert!(text_drop(&mut app, rect, Some(at), origin, Some(rect.center_top())).is_none());
+            let notices = app.session.notices_since(mark);
+            assert_eq!(notices.len(), 1);
+            let notice = notices.first().unwrap();
+            assert!(notice.error);
+            assert_eq!(notice.text, "No place there to move the graphic to; it stays where it was.");
+        }
     }
 
     /// A text graphic's style is measured as it is drawn (#535): letter-spaced, it is hit across
