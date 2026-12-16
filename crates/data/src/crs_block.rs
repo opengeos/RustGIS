@@ -10,15 +10,41 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The longest vertical system definition kept, as PROJJSON text (64 KiB): a vertical system
-/// takes a few hundred bytes, so a longer one is a hand edit or damage.
+/// The longest vertical system definition used, as PROJJSON text (64 KiB): a vertical system
+/// takes a few hundred bytes, so a longer one is a hand edit or damage, kept but not read.
 pub const MAX_PROJJSON_BYTES: usize = 64 << 10;
 
-/// What a dataset records of its heights' vertical coordinate system: its PROJJSON, or that the file didn't give one.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(from = "SavedCrsBlock", into = "SavedCrsBlock")]
+/// What a dataset records of its heights' vertical coordinate system: its PROJJSON, or that the
+/// file didn't give one. Saved as [`SavedCrsBlock`] reads it, from a borrow, so a save copies
+/// nothing.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(from = "SavedCrsBlock")]
 pub struct CrsBlock(std::sync::Arc<Inner>);
+
+impl Serialize for CrsBlock {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("SavedCrsBlock", 1)?;
+        match &self.0.vertical {
+            Vertical::Unknown => st.serialize_field("vertical", &UnknownWord::Unknown)?,
+            Vertical::System(map) => st.serialize_field("vertical", map)?,
+            Vertical::Unusable(saved) => st.serialize_field("vertical", saved)?,
+        }
+        st.end()
+    }
+}
+
+/// Described as it is saved ([`SavedCrsBlock`]).
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for CrsBlock {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "CrsBlock".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        SavedCrsBlock::json_schema(generator)
+    }
+}
 
 /// What a [`CrsBlock`] holds: shared, so a dataset without one pays a pointer and a copy of a
 /// layer (an Undo step) shares it.
@@ -120,9 +146,9 @@ fn check(map: &serde_json::Map<String, serde_json::Value>, text: &str) -> Result
     Ok(())
 }
 
-/// How a [`CrsBlock`] is saved: `{"vertical": "unknown"}`, or `{"vertical": {…}}` with a PROJJSON
-/// `VerticalCRS`.
-#[derive(Serialize, Deserialize)]
+/// What a dataset records of its heights' vertical coordinate system: its PROJJSON, or that the
+/// file didn't give one.
+#[derive(Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 struct SavedCrsBlock {
     vertical: SavedVertical,
@@ -148,20 +174,15 @@ enum UnknownWord {
 }
 
 impl From<SavedCrsBlock> for CrsBlock {
-    /// A vertical system this version can't use (not a `VerticalCRS`, unreadable) is taken as
-    /// unknown, kept to be saved again unchanged, and marked [`CrsBlock::unread`] for the read to
-    /// say; one longer than [`MAX_PROJJSON_BYTES`] isn't kept, only that its system is unknown.
+    /// A vertical system this version can't use (not a `VerticalCRS`, unreadable, longer than
+    /// [`MAX_PROJJSON_BYTES`]) is taken as unknown, kept to be saved again unchanged (shared by the
+    /// layer's copies), and marked [`CrsBlock::unread`] for the read to say.
     fn from(saved: SavedCrsBlock) -> Self {
         match saved.vertical {
             SavedVertical::Unknown(UnknownWord::Unknown) => Self::unknown(),
             SavedVertical::System(map) => {
                 let text = serde_json::to_string(&map).ok().filter(|text| text.len() <= MAX_PROJJSON_BYTES);
-                let Some(text) = text else {
-                    // Not kept past the limit, so no copy of the layer (an Undo step, a sync base)
-                    // carries it: heights in an unknown system, as the read says.
-                    return Self::of(Vertical::Unknown, true);
-                };
-                if check(&map, &text).is_ok() {
+                if text.is_some_and(|text| check(&map, &text).is_ok()) {
                     Self::of(Vertical::System(map), false)
                 } else {
                     Self::of(Vertical::Unusable(SavedVertical::System(map)), true)
@@ -169,17 +190,6 @@ impl From<SavedCrsBlock> for CrsBlock {
             }
             word @ SavedVertical::Word(_) => Self::of(Vertical::Unusable(word), true),
         }
-    }
-}
-
-impl From<CrsBlock> for SavedCrsBlock {
-    fn from(block: CrsBlock) -> Self {
-        let vertical = match std::sync::Arc::unwrap_or_clone(block.0).vertical {
-            Vertical::Unknown => SavedVertical::Unknown(UnknownWord::Unknown),
-            Vertical::System(map) => SavedVertical::System(map),
-            Vertical::Unusable(saved) => saved,
-        };
-        SavedCrsBlock { vertical }
     }
 }
 
@@ -244,6 +254,7 @@ mod tests {
             r#"{}"#.to_string(),
             r#""none""#.to_string(),
             compound,
+            long,
         ];
         for text in junk {
             let saved = format!(r#"{{"vertical":{text}}}"#);
@@ -258,10 +269,7 @@ mod tests {
             assert!(!said.unread());
             assert_eq!(said, block, "the same block, said or not");
         }
-        // Past the limit, only that its system is unknown is kept.
-        let block: CrsBlock = serde_json::from_str(&format!(r#"{{"vertical":{long}}}"#)).unwrap();
-        assert!(block.is_unknown() && block.unread());
-        assert_eq!(serde_json::to_value(&block).unwrap(), serde_json::json!({"vertical": "unknown"}));
+        // Within the limit, read and found unusable alike.
         let within = format!(r#"{{"type":"VerticalCRS","name":"{}"}}"#, "x".repeat(MAX_PROJJSON_BYTES - 40));
         let block: CrsBlock = serde_json::from_str(&format!(r#"{{"vertical":{within}}}"#)).unwrap();
         assert!(block.unread());

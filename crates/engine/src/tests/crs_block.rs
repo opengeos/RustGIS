@@ -110,8 +110,8 @@ fn a_block_of_the_wrong_shape_refuses_the_project() {
 /// use is said as the layer is added.
 #[test]
 fn a_layer_file_keeps_the_block() {
-    let dir = std::env::temp_dir().join(format!("rustgis-crs-block-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Dir::new();
+    let dir = dir.0.as_path();
     for usable in [true, false] {
         let mut text = fixture();
         if !usable {
@@ -134,7 +134,23 @@ fn a_layer_file_keeps_the_block() {
         assert_eq!(Some(&block("Benchmarks (2)")), found(&file, "crs_block"), "{file}");
         assert_eq!(block("Benchmarks (2)"), block("Benchmarks"));
     }
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A directory of the test's own, removed when dropped, a failed assertion too.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new() -> Dir {
+        let path = std::env::temp_dir().join(format!("rustgis-crs-block-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Dir(path)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The first value under `key`, at any depth.

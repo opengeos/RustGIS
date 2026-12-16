@@ -808,10 +808,9 @@ Its horizontal system is `held_in`, so the two can't disagree. The block is reco
 converting the layer into another system leaves it as it is. Projects, map files and layer files
 with one require `crs-block`, a window onto a streamed source too, since reading the source again
 doesn't give it back. A vertical system this version can't use, or a word other than `unknown`, is
-taken as unknown, said once as the file is read (`assumed.vertical-crs`), and saved again unchanged;
-past 64 KiB only "unknown" is kept. Nothing writes the block yet: the reader came first, and heights
-(#726) and `held_in` (#2032) move into it later. A coordinate epoch is left for a capability of its
-own.
+taken as unknown, said once as the file is read (`assumed.vertical-crs`), and saved again unchanged.
+Nothing writes the block yet: the reader came first, and heights (#726) and `held_in` (#2032) move
+into it later. A coordinate epoch is left for a capability of its own.
 
 A coordinate system read from WKT is saved with its PROJ definition, which older readers read,
 and its WKT beside it (`wkt`), which this release reads first. Projects, map files and layer

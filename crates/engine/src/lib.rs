@@ -5705,7 +5705,7 @@ pub(crate) fn vertical_unread_notice<'a>(
         .collect();
     (!names.is_empty()).then(|| {
         let text = NoticeText::format(
-            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, so their heights are taken as in an unknown one: {names}",
+            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, so their heights are taken as in an unknown one (the definition is kept and saved again unchanged): {names}",
             [("n", names.len().to_string().into()), ("names", NoticeText::list_capped(names))],
         );
         (rustgis_data::loss::LossCode::AssumedVerticalCrs, text)

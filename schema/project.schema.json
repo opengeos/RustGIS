@@ -174,7 +174,7 @@
       ]
     },
     "CrsBlock": {
-      "description": "What a dataset records of its heights' vertical coordinate system: its PROJJSON, or that the file didn't give one.",
+      "description": "What a dataset records of its heights' vertical coordinate system: its PROJJSON, or that the\nfile didn't give one.",
       "properties": {
         "vertical": {
           "$ref": "#/$defs/SavedVertical"

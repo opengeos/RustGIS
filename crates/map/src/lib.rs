@@ -1442,6 +1442,7 @@ impl Layer {
             };
         }
         ds.source = self.dataset.source.clone();
+        ds.crs_block = self.dataset.crs_block.clone();
         Ok((ds, report))
     }
 
@@ -1485,6 +1486,7 @@ impl Layer {
         // (A source declaring no geometry type takes its first geometry's when exported, as a
         // whole read does.)
         ds.source = self.dataset.source.clone();
+        ds.crs_block = self.dataset.crs_block.clone();
         Ok(Some((src, ds)))
     }
 
