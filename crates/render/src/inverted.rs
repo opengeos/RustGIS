@@ -45,8 +45,8 @@ const CANCEL_EVERY: usize = 4096;
 /// out of it, the rest lie under the fill out of sight. `Err` with the vertices it would copy for
 /// the classes drawn (each ring counted as [`VERTICES_PER_RING`] more) when they are more than
 /// `room`. Goes through every row twice, once for the classes in view and once for their
-/// polygons, looking every [`CANCEL_EVERY`] rows whether the frame was stopped ([`crate::cancel`]):
-/// then it draws nothing.
+/// polygons, then copies the polygons kept, looking every [`CANCEL_EVERY`] rows in each whether
+/// the frame was stopped ([`crate::cancel`]): then it draws nothing.
 pub(crate) fn invert(
     drawn: &[Option<&Geometry>],
     extents: &[Extent],
@@ -116,9 +116,16 @@ pub(crate) fn invert(
         Coord::new(frame.min_x, frame.min_y),
     ];
     let (mut shapes, mut hosts) = (Vec::new(), Vec::new());
+    let mut copied = 0usize;
     for c in by_class.into_values() {
         let mut rings = vec![ring.clone()];
-        rings.extend(c.rows.iter().filter_map(|&r| polygons(r)).flatten().flatten().cloned());
+        for &r in &c.rows {
+            copied += 1;
+            if stopped(copied) {
+                return none();
+            }
+            rings.extend(polygons(r).into_iter().flatten().flatten().cloned());
+        }
         shapes.push(Geometry::Polygon(vec![rings]));
         hosts.push(c.host);
     }
