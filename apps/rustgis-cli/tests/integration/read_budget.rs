@@ -92,6 +92,9 @@ fn an_indexed_geopackage_clip_names_rows_without_a_location_at_the_cap() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "refused");
     assert!(err.contains("rows without a location") && !err.contains("use a smaller clip area"), "{err}");
+    // At 1 MiB the read budget is the cap they reach, so its setting is named, not the feature limit.
+    assert!(err.contains("exceeds the read budget") && err.contains("change the read budget in"), "{err}");
+    assert!(!err.contains("feature read limit"), "{err}");
 }
 
 #[test]

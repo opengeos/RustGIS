@@ -594,9 +594,12 @@ impl GpkgSource {
         let key_limit = super::MAX_LIMIT.min(budget / (4 * size_of::<i64>()));
         // Rows without a location aren't in the index: past the cap they are what fills it, so the
         // refusal says so instead of asking for a smaller area, which wouldn't help.
-        let unlocated_too_many = |limit: usize| {
+        // Which cap they reach: the read budget's (which a larger budget lifts) or the feature limit.
+        let unlocated_too_many = |by_budget: bool| {
+            let cap =
+                if by_budget { super::AREA_OVER_BUDGET.to_string() } else { format!("reach the {} feature read limit", super::MAX_LIMIT) };
             DataError::Format(format!(
-                "GeoPackage: the area's features and the rows without a location, which Clip keeps whatever its area, reach the {limit} feature read limit; filter the layer first"
+                "GeoPackage: with the rows without a location, which Clip keeps whatever its area, {cap}; filter the layer first"
             ))
         };
         let mut pick = |sql: &str, args: &[f64], unlocated: bool| -> Result<()> {
@@ -608,7 +611,7 @@ impl GpkgSource {
                 }
                 if picked.len() == key_limit {
                     return Err(match (unlocated, key_limit < super::MAX_LIMIT) {
-                        (true, _) => unlocated_too_many(key_limit),
+                        (true, by_budget) => unlocated_too_many(by_budget),
                         (false, true) => area_too_large(),
                         (false, false) => too_many(super::MAX_LIMIT),
                     });
