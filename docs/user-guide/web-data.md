@@ -147,8 +147,9 @@ rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"tiles","list":"mos
 
 - The tiles must be files on this computer, in one coordinate system, with the same bands,
   colours, no-data value and cell type; each
-  item gives its `data` asset or else its first GeoTIFF, or the asset named by `asset`. A tile that
-  can't be read, or an item with no usable file, is named in a notice and the rest are shown.
+  item gives its `data` asset (or, with no `data` asset, its first GeoTIFF), or the asset named by
+  `asset`. A tile that can't be read, or an item with no usable file, is named in a notice and the
+  rest are shown. Where tiles overlap with different values, a notice says how many.
 - When the tiles hold more cells than a screen needs, the layer is an **overview**: a notice says
   its size and the full size, and zooming in doesn't read the tiles again at full detail.
   Statistics and tools see the overview.

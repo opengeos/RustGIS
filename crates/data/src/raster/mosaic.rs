@@ -100,6 +100,12 @@ fn tiles(text: &[u8], name: &str, folder: &Path, asset: Option<&str>) -> Result<
                 .or_else(|| assets.values().filter_map(href_of).find(|h| is_tiff(h))),
             (None, _) => None,
         };
+        // Another GeoTIFF of an item whose data isn't one is often its preview: not read unasked.
+        let data = assets.and_then(|a| a.get("data")).and_then(href_of);
+        if asset.is_none() && data.is_some_and(|h| !is_tiff(&h)) {
+            left.push(LeftOut { name: id, why: "its data asset is not a GeoTIFF: give asset to read another".into() });
+            continue;
+        }
         let Some(href) = href else {
             let why = match asset {
                 Some(key) => format!("it has no {key} asset"),
@@ -249,6 +255,8 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
     let fill = nodata.map_or(f32::NAN, |v| v as f32);
     let mut out: Vec<Vec<f32>> = (0..bands).map(|_| super::filled(w as usize, h as usize, fill)).collect::<Result<_>>()?;
     let rows_per_look = (PIECE / (w as usize).max(1)).max(1);
+    // Values of later tiles that differ from the one already in their cell, and so aren't shown.
+    let mut covered = 0u64;
     crate::progress::begin(reads.len().saturating_mul(h as usize));
     for (r, g) in reads.iter().zip(&grids) {
         // The rows and columns of the whole this tile covers.
@@ -275,8 +283,13 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
                     for (o, b) in out.iter_mut().zip(&r.raster.bands) {
                         let (Some(d), Some(v)) = (o.get_mut(at), b.data.get(from)) else { continue };
                         // Earlier tiles keep their cells; later ones only fill the gaps.
-                        if (*d == fill || d.is_nan()) && r.raster.is_valid(*v) {
+                        if !r.raster.is_valid(*v) {
+                            continue;
+                        }
+                        if *d == fill || d.is_nan() {
                             *d = *v;
+                        } else if *d != *v {
+                            covered += 1;
                         }
                     }
                 }
@@ -310,6 +323,12 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, left: Vec<LeftOut>) -> Re
         }
     }
     raster.copyright = (!credits.is_empty()).then(|| credits.join("; "));
+    if covered > 0 {
+        raster.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedOverlap,
+            format!("{covered} values where its tiles overlap differ between them: the first tile listed is shown"),
+        ));
+    }
     for (note, names) in said {
         let mut who = names.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
         if names.len() > NAMED {
@@ -407,7 +426,9 @@ mod tests {
         assert_eq!((r.width, r.height, r.band_count()), (16, 8, 1));
         assert_eq!((r.transform.origin_x, r.transform.origin_y, r.transform.pixel_width), (0.0, 8.0, 1.0));
         assert_eq!(r.overview, None, "every tile at its own detail");
-        assert!(r.lost.iter().next().is_none(), "{:?}", r.lost);
+        // c's values under a and b differ from theirs and aren't shown, which is said.
+        let said: Vec<_> = r.lost.iter().collect();
+        assert!(said.len() == 1 && said[0].loss == Some(LossCode::DroppedOverlap) && said[0].text.starts_with("64 values"), "{:?}", r.lost);
         assert_eq!((r.value(0, 0, 0), r.value(0, 7, 0), r.value(0, 8, 0), r.value(0, 15, 7)), (Some(1.0), Some(1.0), Some(2.0), Some(2.0)));
         assert_eq!(r.source.as_deref(), Some(list.to_str().unwrap()));
     }
@@ -532,6 +553,26 @@ mod tests {
         let r = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap();
         assert_eq!(r.copyright.as_deref(), Some("(c) Survey"));
         assert!(!r.crs_assumed && r.lost.iter().next().is_none(), "clean tiles: {:?}", r.lost);
+    }
+
+    #[test]
+    fn tiles_that_agree_where_they_overlap_say_nothing() {
+        let dir = Dir::new("agree");
+        dir.tile("a.tif", (0.0, 4.0), 4, 1.0, Crs::LonLat);
+        dir.tile("b.tif", (2.0, 4.0), 4, 1.0, Crs::LonLat);
+        let r = read(&dir.list(&[("a", data("tiles/a.tif")), ("b", data("tiles/b.tif"))]), None).unwrap();
+        assert!(r.lost.iter().next().is_none(), "{:?}", r.lost);
+    }
+
+    #[test]
+    fn a_data_asset_that_is_not_a_geotiff_is_not_swapped_for_another() {
+        let dir = Dir::new("data-not-tiff");
+        dir.tile("preview.tif", (0.0, 4.0), 4, 1.0, Crs::LonLat);
+        let assets = json!({"data": {"href": "tiles/full.jp2"}, "visual": {"href": "tiles/preview.tif"}});
+        let list = dir.list(&[("a", assets)]);
+        let why = read(&list, None).unwrap_err().to_string();
+        assert!(why.contains("its data asset is not a GeoTIFF"), "{why}");
+        assert!(read(&list, Some("visual")).is_ok(), "named, it is read");
     }
 
     #[test]
