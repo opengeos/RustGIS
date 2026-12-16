@@ -1377,7 +1377,7 @@ fn is_tif(path: &str) -> bool {
 
 /// Control points from `[column, row, x, y, on?]` entries.
 fn gcps(p: &Value) -> Result<Vec<Gcp>, String> {
-    const SHAPE: &str = "each control point is [column, row, x, y] or [column, row, x, y, on]";
+    const SHAPE: &str = "each control point is [column, row, x, y] or [column, row, x, y, on], on being true, false, 1 or 0";
     let a = p.get("points").and_then(Value::as_array).ok_or("points is required: [[column, row, x, y], …]")?;
     if a.len() > georef::MAX_POINTS {
         return Err(format!("a fit takes at most {} control points", georef::MAX_POINTS));

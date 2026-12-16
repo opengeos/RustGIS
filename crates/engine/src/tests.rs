@@ -12633,7 +12633,12 @@ fn a_warp_made_ahead_lands_what_the_command_makes_here() {
     assert!(wrote && there["path"] == written["path"], "{there}");
     let shifted = json!({"layer": "scan", "points": [[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]});
     let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &shifted).unwrap().run(&Control::new()).unwrap();
-    assert!(crate::cmd::reads::read_land(&mut s, read).is_ok());
+    let landed = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    // The layer it places is the one the command places on a layer of its own.
+    scan_layer(&mut s, "twin");
+    let here = s.run("raster.georeference", &json!({"layer": "twin", "points": shifted["points"]})).unwrap();
+    assert_eq!(landed["extent"], here["extent"]);
+    assert_eq!(s.map().layer_by_name("scan").unwrap().extent(), s.map().layer_by_name("twin").unwrap().extent());
 }
 
 /// A 30° rotation, nearest sampling, replacing the layer's raster: the cells of the bright pixel
