@@ -5,6 +5,7 @@
 //! [`Session::run`]. Programmatic calls never open dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod attention;
 pub mod box_edit;
 pub mod circle_edit;
 pub mod cmd;
@@ -751,6 +752,12 @@ impl Notice {
     /// The cause when this notice describes a classified data loss.
     pub fn loss(&self) -> Option<rustgis_data::loss::LossCode> {
         self.loss
+    }
+
+    /// This read failure has its own cue in the Needs attention badge. Keep the notice for History
+    /// and command clients, while the desktop and browser skip its transient notification.
+    pub fn is_source_attention(&self) -> bool {
+        matches!(self.localized, Some(notice_text::NoticeText::SourceAttention(_)))
     }
 
     /// Deferred interface text, or `None` for an ordinary notice whose text is already final.
@@ -3712,7 +3719,7 @@ impl Session {
         for message in source_errors.notices(true) {
             // The layers stay without their data, so `--strict` stops on it like the other kinds.
             self.publish_text(
-                message,
+                notice_text::NoticeText::SourceAttention(Box::new(message)),
                 rustgis_data::diagnostics::Severity::Error,
                 Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer),
             );
@@ -3829,10 +3836,10 @@ impl Session {
         let how = if whole_failed { "" } else { " in place" };
         match &failed[..] {
             [] => {}
-            [(one, e)] => self.notify(format!("{}: couldn't be read{how}: {e}", clip(one, 80)), true),
+            [(one, e)] => self.notify_source_attention(format!("{}: couldn't be read{how}: {e}", clip(one, 80)).into()),
             many => {
                 let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
-                self.notify(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)), true);
+                self.notify_source_attention(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)).into());
             }
         }
         match &held[..] {
@@ -3850,6 +3857,10 @@ impl Session {
                 )
             }
         }
+    }
+
+    fn notify_source_attention(&mut self, text: notice_text::NoticeText) {
+        self.notify_text(notice_text::NoticeText::SourceAttention(Box::new(text)), true);
     }
 
     /// Says once a session that native HTTPS trusts the bundled Mozilla roots, as a Linux or BSD
