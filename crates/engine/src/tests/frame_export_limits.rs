@@ -171,8 +171,8 @@ fn a_turned_views_geotiff_is_measured_as_rounded_to_whole_pixels() {
 
 /// The app draws an animation on a thread of its own (#4600): its progress counts the frames, the
 /// frames are the map's as the export started, though the view moves before they are drawn, and
-/// Cancel between frames leaves the file there before as it was, with no temporary file and the view untouched. A
-/// centre the projection can't place is refused as it starts, before a frame is drawn.
+/// Cancel between frames leaves the file there before as it was, with no temporary file and the view
+/// untouched. A centre the projection can't place is refused as it starts, before a frame is drawn.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_animation_drawn_on_another_thread_counts_its_frames_and_stops_on_cancel() {
