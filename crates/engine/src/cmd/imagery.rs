@@ -603,10 +603,12 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         s.say_warning(note);
     }
     // Taken only if it was made from the raster the layer holds now: its pixels can be replaced while the
-    // warp runs (an Undo, a shift and scale), and what lands is what the command makes here.
+    // warp runs (an Undo, a shift and scale). That is said, not warped again here: the work that grows
+    // with the raster stays off the window, and the request is made again as it stands.
     let warped = match super::reads::take::<(Arc<Raster>, Result<Warped, String>)>(s, &warp_key(p)) {
         Some((source, done)) if Arc::ptr_eq(&source, r) => done?,
-        _ => plan.run(path.is_none())?,
+        Some(_) => return Err(format!("{layer}: the layer changed while the warp ran; apply the control points again")),
+        None => plan.run(path.is_none())?,
     };
     let Warped { out, used, mut info, crs_used, crs_converted } = warped;
     s.crs_used_elsewhere.extend(crs_used);

@@ -12370,8 +12370,7 @@ fn out_raster(s: &Session, v: &Value) -> std::sync::Arc<rustgis_data::raster::Ra
 }
 
 /// #4714: a warp made ahead is landed only while the layer still holds the raster it was made from: when the
-/// layer's pixels were replaced meanwhile (an Undo, a shift and scale), the landing warps the current ones, as the
-/// command does where it runs.
+/// layer's pixels were replaced meanwhile (an Undo, a shift and scale), the landing says so and adds nothing.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_warp_made_ahead_is_not_landed_over_pixels_that_changed_meanwhile() {
@@ -12390,10 +12389,12 @@ fn a_warp_made_ahead_is_not_landed_over_pixels_that_changed_meanwhile() {
     }
     let id = s.map().layer_by_name("scan").unwrap().id;
     s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().data = Some(std::sync::Arc::new(raised));
-    let there = crate::cmd::reads::read_land(&mut s, read).unwrap();
-    let here = s.run("raster.georeference", &asked("here")).unwrap();
-    let cells = |v: &Value| -> Vec<u32> { out_raster(&s, v).bands.iter().flat_map(|b| b.data.iter().map(|x| x.to_bits())).collect() };
-    assert!(cells(&there) == cells(&here), "the landing warped the pixels the layer had when it started");
+    // Said, not warped again where it lands, and no layer is added from the old pixels.
+    let said = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    assert!(said.contains("the layer changed while the warp ran"), "{said}");
+    assert!(s.map().layer_by_name("ahead").is_none(), "nothing was added from the pixels the layer had when it started");
+    // Asked again, it warps the pixels the layer has now.
+    assert!(s.run("raster.georeference", &asked("again")).is_ok() && s.map().layer_by_name("again").is_some());
 }
 
 /// Warping through a known sheared affine puts every pixel where the matrix says: a bilinear
