@@ -1052,6 +1052,26 @@ fn rows(text: &str) -> Vec<(bool, [String; 4])> {
         .collect()
 }
 
+/// #4714: a table of the 1000 points the engine takes lays out the rows in view, not every row: a frame that
+/// laid out every box (four cells, a switch and a button a row) cost over 20 times a table of none.
+#[test]
+fn a_thousand_control_points_lay_out_only_the_rows_in_view() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness();
+    let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+    h.state_mut().run("layer.addDataBytes", json!({"fileName":"grid.asc", "data":grid})).unwrap();
+    search_layer_command(&mut h, "raster.georeference");
+    h.step();
+    let before = h.query_all_by_role(Role::TextInput).count();
+    h.state_mut().workflow.georef = (0..1000).map(|i| (true, [i.to_string(), "1".into(), "10.5".into(), "50.25".into()])).collect();
+    h.step();
+    h.step();
+    let boxes = h.query_all_by_role(Role::TextInput).count() - before;
+    assert!((4..=4 * 12).contains(&boxes), "{boxes} cell boxes for 1000 points: only the rows in view are laid out");
+    assert_eq!(h.state().workflow.georef.len(), 1000);
+}
+
 /// #4714: control points are entered in a table: a row is added, its cells typed, and it is taken away.
 #[test]
 fn georeference_points_are_typed_in_a_table() {

@@ -386,29 +386,49 @@ fn georef_table(ui: &mut Ui, rows: &mut Vec<(bool, [String; 4])>) {
     if rows.is_empty() {
         ui.label(egui::RichText::new(tl!("No control points yet.")).small().weak());
     } else {
-        egui::ScrollArea::vertical().id_salt("wf_gcps_scroll").max_height(200.0).show(ui, |ui| {
-            egui::Grid::new("wf_gcps").num_columns(6).spacing([4.0, 2.0]).show(ui, |ui| {
-                ui.label("");
+        // Only the rows in view are laid out: the engine takes up to 1000 points, and a frame that laid out
+        // all their widgets (a box, four cells and a button each) would cost over 20 times a table of none.
+        let height = ui.spacing().interact_size.y;
+        let widths = [38.0, 38.0, 62.0, 62.0];
+        let mut table = egui_extras::TableBuilder::new(ui)
+            .id_salt("wf_gcps")
+            .striped(true)
+            .vscroll(true)
+            .max_scroll_height(200.0)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(egui_extras::Column::exact(24.0));
+        for w in widths {
+            table = table.column(egui_extras::Column::exact(w));
+        }
+        table
+            .column(egui_extras::Column::exact(24.0))
+            .header(height, |mut header| {
+                header.col(|_| {});
                 for h in &heads {
-                    ui.label(egui::RichText::new(h.to_string()).small().weak());
+                    header.col(|ui| drop(ui.label(egui::RichText::new(h.to_string()).small().weak())));
                 }
-                ui.end_row();
-                for (i, (on, cells)) in rows.iter_mut().enumerate() {
-                    let used = ui.checkbox(on, "");
-                    // The box has no text beside it: its name is for the screen reader and the hover.
-                    used.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, tl!("Use this point")));
-                    used.on_hover_text(tl!("Use this point"));
+            })
+            .body(|body| {
+                body.rows(height, rows.len(), |mut row| {
+                    let i = row.index();
+                    let Some((on, cells)) = rows.get_mut(i) else { return };
+                    row.col(|ui| {
+                        let used = ui.checkbox(on, "");
+                        // The box has no text beside it: its name is for the screen reader and the hover.
+                        used.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, tl!("Use this point")));
+                        used.on_hover_text(tl!("Use this point"));
+                    });
                     // The column and row are whole numbers, narrow; the coordinates take the room.
-                    for (cell, width) in cells.iter_mut().zip([38.0, 38.0, 62.0, 62.0]) {
-                        ui.add_sized([width, ui.spacing().interact_size.y], egui::TextEdit::singleline(cell));
+                    for cell in cells.iter_mut() {
+                        row.col(|ui| drop(ui.add_sized([ui.available_width(), height], egui::TextEdit::singleline(cell))));
                     }
-                    if ui.small_button("×").on_hover_text(tl!("Remove Point")).clicked() {
-                        remove = Some(i);
-                    }
-                    ui.end_row();
-                }
+                    row.col(|ui| {
+                        if ui.small_button("×").on_hover_text(tl!("Remove Point")).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
             });
-        });
     }
     if let Some(i) = remove {
         rows.remove(i);
