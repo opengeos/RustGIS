@@ -33,10 +33,11 @@ fn coded_syntax_failures_have_readable_causes_and_keep_plain_api_text() {
 fn grammar_failures_keep_plain_detail_and_specific_primary() {
     let data = ds();
     for (input, detail, summary) in [
-        ("area(", "expected a value, found the end", "The expression needs a value here."),
-        ("pop >", "expected a value, found the end", "The expression needs a value here."),
+        ("area(", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop >", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop > )", "expected a value, found ')'", "The expression needs a value here."),
         ("(pop > 1", "missing ')'", "The expression is missing a closing parenthesis."),
-        ("(pop 1)", "missing ')'", "Close the parentheses before this value or symbol."),
+        ("(pop 1)", "missing ')'", "A closing parenthesis ')' is needed before the unexpected value or symbol."),
         ("pop IN (1 2)", "expected ',' or ')', found 2", "Separate values with a comma or close the parentheses."),
         ("pop IN 1", "expected '(' after IN, found 1", "Start the IN list with an opening parenthesis."),
         ("pop IS 1", "expected NULL after IS", "Write NULL after IS or IS NOT."),
@@ -44,7 +45,7 @@ fn grammar_failures_keep_plain_detail_and_specific_primary() {
         ("pop NOT = 1", "expected LIKE, IN or BETWEEN after NOT", "Write LIKE, IN or BETWEEN after NOT."),
         ("CASE WHEN 1 END", "expected THEN, found 'END'", "The CASE expression is missing THEN."),
         ("CASE 1 END", "expected WHEN, found 'END'", "The CASE expression is missing WHEN."),
-        ("CASE WHEN 1 THEN 2", "expected END, found the end", "The CASE expression is missing END."),
+        ("CASE WHEN 1 THEN 2", "expected END, found the end of the expression", "The CASE expression is missing END."),
         ("1 2", "unexpected 2", "The expression has an unexpected extra value, word or symbol."),
     ] {
         assert_eq!(parse(input, &data).unwrap_err(), detail);
@@ -268,7 +269,7 @@ fn errors_name_what_is_wrong() {
     assert_eq!(err("round()"), "round takes 1 to 2 arguments");
     assert_eq!(err("pi(1)"), "pi takes 0 arguments");
     assert_eq!(err("abs(1, 2)"), "abs takes 1 argument");
-    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end");
+    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end of the expression");
     assert!(parse(&format!("max({})", vec!["1"; 40].join(",")), &d).is_err());
     assert!(parse("1 < 2 < 3", &d).is_err());
 }

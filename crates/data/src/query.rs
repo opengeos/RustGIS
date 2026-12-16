@@ -1533,7 +1533,7 @@ impl Parser<'_> {
                     let summary = if next.is_none() {
                         "The expression is missing a closing parenthesis."
                     } else {
-                        "Close the parentheses before this value or symbol."
+                        "A closing parenthesis ')' is needed before the unexpected value or symbol."
                     };
                     return Err(ParseFailure::Syntax { detail: "missing ')'".into(), summary });
                 }
@@ -1571,7 +1571,11 @@ impl Parser<'_> {
             }
             other => Err(ParseFailure::Syntax {
                 detail: format!("expected a value, found {}", show(other.as_ref())),
-                summary: "The expression needs a value here.",
+                summary: if other.is_none() {
+                    "A value is missing at the end of the expression."
+                } else {
+                    "The expression needs a value here."
+                },
             }),
         }
     }
@@ -1699,7 +1703,7 @@ impl Parser<'_> {
 
 fn show(t: Option<&Tok>) -> String {
     match t {
-        None => "the end".into(),
+        None => "the end of the expression".into(),
         Some(Tok::Ident(s)) => format!("'{s}'"),
         Some(Tok::QuotedIdent(s)) => format!("\"{s}\""),
         Some(Tok::Str(s)) => format!("'{s}'"),
