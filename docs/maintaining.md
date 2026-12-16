@@ -273,9 +273,10 @@ A label class with an overrun (`labels.placement` with an `overrun`) requires `l
 layer, a saved style or a saved `labels.placement` step: an older reader would place the labels with
 the usual overrun and save the layer again without the setting, or run the step without it.
 
-A label class that repels its crowded labels (its `repel` settings) requires `label-repel`, in a
-layer or a saved style: an older reader would place the labels one at a time and save the layer
-again without the setting.
+A label class that repels its crowded labels (`labels.placement` with `repel` on) requires
+`label-repel`, in a layer, a saved style or a saved `labels.placement` step: an older reader would
+place the labels one at a time and save the layer again without the setting, or run the step
+without it.
 
 A label class starting its callout lines at fields (`callout_from`, set by Convert To Annotation for
 the labels the map draws a line from) requires `label-callout-from`, in a layer or a saved style: an older
@@ -703,6 +704,13 @@ require it too (a string shape needs nothing there), and so does a saved `layout
 `shape`, which an older reader doesn't take at all. A saved `layout.import` or
 `report.existingTemplate` carrying such a frame requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
+
+Projects with a map frame whose polygons have a buffer round them (`buffer` beside the shape's
+`layer`) also require `layout-frame-shape-buffer`, so a reader that knows the shape but not its
+buffer refuses them instead of drawing the polygons' own outline and saving the frame without it
+(#3457). A saved `layout.addFrame` or `layout.update` requires it when its `shape` gives a `buffer`
+other than 0, and a saved `layout.import` or `report.existingTemplate` when the layout text it
+carries inline holds such a frame; a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
