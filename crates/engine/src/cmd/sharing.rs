@@ -1052,13 +1052,14 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
     let by = lost.filter(|_| l.labels.default.visible && !no_field).map(|lost| {
         format!("{}'s style labels with the Default class's field and text symbol ({}); {lost}.", l.name, l.labels.default.field)
     });
-    if let Some(text) = text {
-        s.notify(text, false);
-    }
-    match by {
-        Some(text) if ranked => s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into()),
-        Some(text) => s.notify(text, false),
-        None => {}
+    // A priority lost has its code, in the notice that says it: with no labels in the style, the first.
+    let no_labels = !l.labels.default.visible || no_field;
+    for (text, says_it) in [(text, no_labels), (by, true)] {
+        match text {
+            Some(text) if ranked && says_it => s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into()),
+            Some(text) => s.notify(text, false),
+            None => {}
+        }
     }
 }
 

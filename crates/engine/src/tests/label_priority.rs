@@ -160,6 +160,17 @@ fn a_web_style_says_the_priority_is_left_out() {
         let notes = said(&s, mark);
         assert_eq!(notes.iter().any(|n| n.ends_with("its label priority isn't in it.")), visible, "{notes:?}");
     }
+    // With Default hidden or without a field the style has no labels: coded only where a class
+    // that is shown loses its priority with them.
+    for (shown, hidden) in [(true, true), (true, false), (false, true)] {
+        let labels = &mut s.map_mut().layer_mut(id).unwrap().labels;
+        (labels.classes[0].visible, labels.default.visible) = (shown, !hidden);
+        labels.default.field = if hidden { "name".into() } else { String::new() };
+        let mark = s.notice_mark();
+        s.run("share.webStyle", &p).unwrap();
+        assert!(said(&s, mark).iter().any(|n| n.contains("style has no labels")), "{:?}", said(&s, mark));
+        assert_eq!(coded(&s, mark, LossCode::ApproximatedStyle).len(), usize::from(shown), "{:?}", said(&s, mark));
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
