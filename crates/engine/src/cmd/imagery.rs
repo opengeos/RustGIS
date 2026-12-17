@@ -353,7 +353,7 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         let (rows, lats): (Vec<f64>, Vec<f64>) = pts.iter().map(|p| (p[1], p[3])).unzip();
         let (ax, bx) = fit(&cols, &lons).ok_or("the control points need different columns")?;
         let (ay, by) = fit(&rows, &lats).ok_or("the control points need different rows")?;
-        if ax <= 0.0 || ay >= 0.0 {
+        if !(ax > 0.0 && ay < 0.0) {
             return Err("the points must keep north up (longitude rising with columns, latitude falling with rows)".into());
         }
         GeoTransform { origin_x: bx, origin_y: by, pixel_width: ax, pixel_height: ay }

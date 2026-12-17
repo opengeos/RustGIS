@@ -498,7 +498,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
                 }
                 if residuals.is_some() {
                     header.col(|ui| {
-                        ui.label(egui::RichText::new(tl!("Error")).small().weak()).on_hover_text(tl!("Residual in pixels"));
+                        ui.label(egui::RichText::new(tl!("Error")).small().weak()).on_hover_text(tl!("Residual in the file's pixels"));
                     });
                 }
             })
