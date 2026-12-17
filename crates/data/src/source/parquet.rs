@@ -3539,9 +3539,9 @@ pub fn values_note(ds: &crate::Dataset, target: &str) -> Option<crate::loss::Not
 /// Returns the writer, the values each field couldn't hold, and the notes on date-times, which
 /// name no file: the caller says the path.
 ///
-/// A large row group's columns are encoded on up to [`crate::threads::max`] threads, and one
-/// group's encoded columns are held until the group is written. Cancel is looked at between
-/// columns: one column's encoding is a step without a check.
+/// A large row group's columns are encoded on up to [`crate::threads::max`] threads, and the
+/// group's encoded columns are then held until it is written; on one thread, one at a time.
+/// Cancel is looked at between columns: one column's encoding is a step without a check.
 pub(crate) fn write_features<W: std::io::Write + Send>(
     geometry_type: GeometryType,
     fields: &[Field],
@@ -3648,22 +3648,37 @@ fn write_features_on<W: std::io::Write + Send>(
                 }
                 extent = extent.union(&g.extent());
             }
-            // The group's columns are encoded apart, on several threads for a large group, and
-            // spliced into the file in schema order: the same bytes whichever thread encoded them.
+            // A large group's columns are encoded apart on several threads and spliced into the file
+            // in schema order: the same bytes whichever thread encoded them. On one thread each is
+            // written before the next is encoded, so only one is held, and an output with a limit
+            // (a browser download) stops at the column that passes it.
             let parts = group.parts();
-            let encoded = on_threads(parts.len(), encode_threads(rows, parts.len(), threads), &|k| match parts.get(k) {
-                Some(part) => group.encode(*part, rows),
-                None => Err(DataError::Format("GeoParquet: a column part out of range".into())),
-            })?;
+            let at_once = encode_threads(rows, parts.len(), threads);
             let mut rg = w.next_row_group().map_err(err)?;
-            for (part, done) in parts.iter().zip(encoded) {
+            let mut append = |part: &Part, done: Encoded| -> Result<()> {
                 if let Part::Field(i) = part
                     && let Some(c) = unfit_counts.get_mut(*i)
                 {
                     *c = c.saturating_add(done.unfit);
                 }
                 for (bytes, close) in done.columns {
+                    crate::progress::check()?;
                     rg.append_column(&bytes, close).map_err(err)?;
+                }
+                Ok(())
+            };
+            if at_once <= 1 {
+                for part in &parts {
+                    crate::progress::check()?;
+                    append(part, group.encode(*part, rows)?)?;
+                }
+            } else {
+                let encoded = on_threads(parts.len(), at_once, &|k| match parts.get(k) {
+                    Some(part) => group.encode(*part, rows),
+                    None => Err(DataError::Format("GeoParquet: a column part out of range".into())),
+                })?;
+                for (part, done) in parts.iter().zip(encoded) {
+                    append(part, done)?;
                 }
             }
             rg.close().map_err(err)?;
@@ -3766,6 +3781,7 @@ impl GroupWriter<'_> {
                     rows.iter().map(|f| f.geometry.as_ref().map(|g| g.extent()).filter(|e| !e.is_empty())).collect();
                 let columns = (0..4)
                     .map(|corner| {
+                        crate::progress::check()?;
                         let (vals, defs) = levels(boxes.iter().map(|b| {
                             b.map(|e| match corner {
                                 0 => e.min_x,
@@ -3876,7 +3892,8 @@ fn encode_threads(rows: &[Feature], parts: usize, threads: usize) -> usize {
     if cfg!(target_arch = "wasm32") || threads <= 1 || rows.len().saturating_mul(parts) < PARALLEL_CELLS {
         return 1;
     }
-    let mut text = vec![0usize; parts];
+    // Each field's text in the group.
+    let mut text = vec![0usize; rows.iter().map(|r| r.attrs.len()).max().unwrap_or(0)];
     for row in rows {
         for (bytes, value) in text.iter_mut().zip(&row.attrs) {
             if let Value::Text(s) = value {
@@ -3895,14 +3912,6 @@ fn encode_threads(rows: &[Feature], parts: usize, threads: usize) -> usize {
 /// all finish. A thread the OS refuses leaves its share to the others; one that panics passes its
 /// panic on. The first failure in item order is returned.
 fn on_threads<T: Send>(n: usize, threads: usize, work: &(dyn Fn(usize) -> Result<T> + Sync)) -> Result<Vec<T>> {
-    if threads <= 1 || n <= 1 {
-        return (0..n)
-            .map(|k| {
-                crate::progress::check()?;
-                work(k)
-            })
-            .collect();
-    }
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     let next = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
@@ -3936,7 +3945,7 @@ fn on_threads<T: Send>(n: usize, threads: usize, work: &(dyn Fn(usize) -> Result
     });
     // A Cancel that came after the last item was taken, which no thread may have seen.
     crate::progress::check()?;
-    done.sort_by_key(|(k, _)| *k);
+    done.sort_unstable_by_key(|(k, _)| *k);
     let out: Vec<T> = done.into_iter().map(|(_, r)| r).collect::<Result<_>>()?;
     if out.len() == n { Ok(out) } else { Err(DataError::Format("GeoParquet: a column part was never encoded".into())) }
 }
