@@ -2673,10 +2673,11 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
                             });
                     });
             });
-        toast.details_open = details_open;
-        if details_open || shown.response.contains_pointer() {
+        // Closing starts a fresh lifetime, independently of hovering and animation.
+        if toast.details_open || details_open || shown.response.contains_pointer() {
             toast.at = now;
         }
+        toast.details_open = details_open;
         y = shown.response.rect.min.y - 8.0;
     }
     // A fourth expansion releases the oldest owner, including its retained original text.
@@ -3017,7 +3018,9 @@ mod tests {
         use std::time::Duration;
         let mut app = RustGisApp::with_sample();
         app.session.notify("[error.invalid-expression] Missing a closing parenthesis.\n\nOriginal expression: (1", true);
+        // A collapse frame longer than the disclosure animation still starts a fresh lifetime.
         let mut h = egui_kittest::Harness::builder()
+            .with_step_dt(0.25)
             .with_size(vec2(1000.0, 700.0))
             .build_ui_state(|ui, app: &mut RustGisApp| super::notices(app, ui.ctx()), app);
         h.run();
@@ -3033,9 +3036,24 @@ mod tests {
         h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
         h.run_steps(5);
         assert_eq!(delay(&h), Duration::MAX, "only the expanded toast remains");
-        h.get_by_label("Technical details").click();
+        h.get_by_label("Technical details").focus();
+        h.run();
+        h.remove_cursor();
         h.run_steps(5);
+        assert!(h.ctx.input(|i| i.pointer.hover_pos()).is_none());
+        let idle = h.ctx.input(|i| i.time) + 10.0;
+        h.input_mut().time = Some(idle);
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert_eq!(h.state().map.toasts.len(), 1, "keyboard collapse retains the toast");
+        let toast = &h.state().map.toasts[0];
+        assert!(!toast.details_open, "Space really collapsed the focused disclosure");
+        assert!(toast.at >= idle, "leaving the expanded state starts a fresh timed lifetime");
+        assert!(h.ctx.input(|i| i.pointer.hover_pos()).is_none());
         assert!(delay(&h) <= Duration::from_millis(250), "collapse restarts expiry polling");
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 1.0);
+        h.run_steps(5);
+        assert_eq!(h.state().map.toasts.len(), 1, "keyboard-collapsed error survives well past 250 ms");
         h.remove_cursor();
         h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
         h.run_steps(5);
