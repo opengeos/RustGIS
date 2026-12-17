@@ -1329,7 +1329,7 @@ fn write_path_as(
     let target = path.to_string_lossy();
     let notes = || {
         let mut notes: Vec<_> = unplaced_export_note(&target, &ds.name, unplaced, crs).into_iter().collect();
-        // Desktop `.shp` exports count dBase value losses during the streaming write pass.
+        // A desktop `.shp` export counts its dBase value losses as it writes the rows.
         let counted_in_writer = !cfg!(target_arch = "wasm32") && ext == "shp";
         if leaving_out && !counted_in_writer {
             // The file is in place: Cancel can't take it back, nor its notices.
@@ -1471,6 +1471,16 @@ fn save_shapefile(
                 "{}: permissions changed during Shapefile export. Try the export again",
                 part.destination().display()
             )));
+        }
+    }
+    // A part written owner-only ([`open_staged_with`]) gets the mode of the one it replaces. Mounts
+    // that can't chmod need no call when it already has it.
+    #[cfg(unix)]
+    for (_, part) in &staged {
+        if let (Some(tmp), Some(mode)) = (&part.tmp, &part.destination_permissions)
+            && std::fs::metadata(tmp)?.permissions() != *mode
+        {
+            std::fs::set_permissions(tmp, mode.clone())?;
         }
     }
     let staged: Vec<_> = staged.iter_mut().filter_map(|(_, part)| part.tmp.take().map(|tmp| (tmp, part.path.clone()))).collect();
@@ -2106,9 +2116,10 @@ fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(Stag
     open_staged_with(path, buffer, false)
 }
 
-/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`]) makes a
-/// file replacing another owner-only (0600) while it is written, as a long write leaves time for
-/// the destination's mode to be narrowed meanwhile, and `commit` gives it the mode it has then.
+/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`] or
+/// [`save_shapefile`], which give it the destination's mode) makes a file replacing another
+/// owner-only (0600) while it is written, as a long write leaves time for the destination's mode
+/// to be narrowed meanwhile.
 fn open_staged_with(
     path: std::path::PathBuf,
     buffer: usize,
@@ -10080,7 +10091,8 @@ fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) 
                 text.len() <= usize::from(was.len) && text.parse::<f64>().ok() == v.as_f64()
             }) || ty == b'F' && dbf_float_exponent(v, field.ty, d, usize::from(was.len)).is_some()
         }),
-        (FieldType::Boolean, b'L') | (FieldType::Date, b'D') => true,
+        // A width these kinds don't have isn't kept: the header gives their own.
+        (FieldType::Boolean, b'L') | (FieldType::Date, b'D') => return (new, None),
         (FieldType::Text | FieldType::DateTime, b'C') => values().all(|v| encoded_len(v) <= usize::from(was.len)),
         // Another kind of field now: say how its physical column changes too.
         _ => return (new, Some(format!("'{}' {kept} to {new}", dbf_notice_name(&field.name)))),
@@ -10926,16 +10938,47 @@ mod tests {
         let before = files();
         let mut visits = 0;
         let features = [crate::Feature::new(1, Some(Geometry::Point(Coord::new(3.0, 4.0))), vec![Value::Text("new".into())])];
-        let result = write_shapefile_chunks(&ds, ds.geometry_type, &path, Crs::LonLat, Some(1), &mut |_, write| {
+        let result = write_shapefile_chunks(&ds, ds.geometry_type, &path, Crs::LonLat, Some(1), false, &mut |_, write| {
             visits += 1;
             if visits == 2 {
+                let staged: Vec<_> = files().into_iter().map(|(_, p)| p).filter(|p| !before.iter().any(|(_, b)| b == p)).collect();
+                assert_eq!(staged.len(), 3);
+                for part in staged {
+                    assert_eq!(std::fs::metadata(&part)?.permissions().mode() & 0o777, 0o600, "{part:?} is readable by others");
+                }
                 std::fs::set_permissions(&dbf, std::fs::Permissions::from_mode(0o600))?;
             }
             write(features.to_vec())
         });
         assert!(matches!(result, Err(e) if e.to_string().contains("permissions changed")));
-        assert_eq!(std::fs::metadata(&dbf).unwrap().permissions().mode() & 0o777, 0o600);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dbf), 0o600);
         assert_eq!(files(), before);
+
+        // One that goes through leaves each part the mode it had.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_path(&ds, &path).unwrap();
+        assert_eq!((mode(&path), mode(&dbf)), (0o640, 0o600));
+    }
+
+    /// A logical or date column whose width isn't its kind's (a planted `L(2)`) is written at its
+    /// kind's, in the header and the records alike.
+    #[test]
+    fn a_column_of_another_width_than_its_kinds_is_written_at_its_kinds() {
+        let fields = vec![Field::new("YES", FieldType::Boolean), Field::new("DAY", FieldType::Date), Field::new("NAME", FieldType::Text)];
+        let mut ds = Dataset::new("a", GeometryType::Point, fields);
+        let day = Value::parse_stored("2026-12-17", FieldType::Date);
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Bool(true), day, Value::Text("abc".into())]);
+        let column = |name: &str, ty, len| crate::dbf::Column { name: name.as_bytes().to_vec(), ty, len, decimals: 0 };
+        let style = DbfStyle {
+            encoding: crate::dbf::DbfEncoding::Utf8,
+            ldid: 0,
+            columns: vec![column("YES", b'L', 2), column("DAY", b'D', 10), column("NAME", b'C', 3)],
+        };
+        let (parts, _, _) = shapefile_parts_styled(&ds, Crs::LonLat, Some(&style)).unwrap();
+        let dbf = &parts.iter().find(|(ext, _)| *ext == "dbf").unwrap().1;
+        let raw = crate::dbf::raw_table(dbf).expect("records as long as the header says");
+        assert_eq!(raw.records, [[&b"t"[..], b"20261217", b"abc"]]);
     }
 
     /// Placing a Shapefile's parts: old parts whose copies can't be removed once the new ones land

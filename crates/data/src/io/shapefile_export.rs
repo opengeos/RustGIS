@@ -13,7 +13,7 @@ use super::shapefile_encode::{
 };
 use super::{
     PathWritten, SHAPEFILE_HEADER, SHX_RECORD, Spec, TextLosses, check_shapes_written, column_spec, dbf_decimals, dbf_loss_notes,
-    dbf_names, open_staged, save_shapefile, shape_loss_notes, shapefile_keeps, shapefile_prj, stage_at, sync_staged,
+    dbf_names, open_staged_with, save_shapefile, shape_loss_notes, shapefile_keeps, shapefile_prj, stage_at, sync_staged,
 };
 use crate::raster::Crs;
 use crate::source::chunk_memory::geometry_bytes;
@@ -199,9 +199,12 @@ impl Parts<'_> {
         let mut start = 0;
         while start < n {
             let (mut end, mut bytes) = (start, 0usize);
-            while end < n && bytes < BATCH_BYTES {
-                bytes = bytes.saturating_add(rows(end).map_or(0, |row| self.plan.bytes(row)));
-                end += 1;
+            while end < n {
+                let more = bytes.saturating_add(rows(end).map_or(0, |row| self.plan.bytes(row)));
+                if end > start && more > BATCH_BYTES {
+                    break;
+                }
+                (end, bytes) = (end + 1, more);
             }
             let threads = if bytes < PARALLEL_BYTES { 1 } else { self.pieces.len() };
             on_threads(threads, threads, &|k| {
@@ -223,6 +226,11 @@ impl Parts<'_> {
                 self.bounds.add_box(piece.bounds);
                 self.shp.write_all(&piece.shp)?;
                 self.dbf.write_all(&piece.dbf)?;
+                // The room a larger row took isn't kept for the rest of the layer.
+                for buffer in [&mut piece.shp, &mut piece.dbf] {
+                    buffer.clear();
+                    buffer.shrink_to(BATCH_BYTES);
+                }
             }
             done(end - start)?;
             start = end;
@@ -297,9 +305,10 @@ fn write_parts(
     let plan = Plan { fields, gt, multi_points: sized.multipoints, measured: target.changing.then(|| Measured::new(fields)), layout };
     let mut counted = new_piece(fields);
     let written = save_shapefile(target.path, target.crs, fields, target.leaving_out, target.compare, |files| {
-        let (shp, shp_out) = open_staged(files.path("shp"), 64 << 10)?;
-        let (shx, shx_out) = open_staged(files.path("shx"), 64 << 10)?;
-        let (dbf, dbf_out) = open_staged(files.path("dbf"), 64 << 10)?;
+        // Owner-only while written, as encoding the rows takes a while.
+        let (shp, shp_out) = open_staged_with(files.path("shp"), 64 << 10, true)?;
+        let (shx, shx_out) = open_staged_with(files.path("shx"), 64 << 10, true)?;
+        let (dbf, dbf_out) = open_staged_with(files.path("dbf"), 64 << 10, true)?;
         let mut parts = Parts {
             plan: &plan,
             shp: shp_out,
@@ -364,24 +373,27 @@ fn each_chunk(feed: &mut FeedOwned<'_>, writing: bool, ahead: bool, work: &mut (
 }
 
 /// Measure the dBase columns and point kind, then write records directly to staged sidecars.
-/// `rows` is how many the source says it has.
+/// `rows` is how many the source says it has. With `reprojects`, `feed` places the rows on every
+/// thread itself, so they aren't also encoded meanwhile.
 pub(crate) fn write_chunks(
     ds: &Dataset,
     gt: GeometryType,
     path: &Path,
     crs: Crs,
     rows: Option<u64>,
+    reprojects: bool,
     feed: &mut FeedOwned<'_>,
 ) -> Result<PathWritten> {
     let layer = (ds.fields.as_slice(), gt);
     let threads = crate::threads::max();
-    let ahead = threads > 1 && rows.is_none_or(|n| n >= AHEAD_ROWS as u64);
+    let may_read_ahead = threads > 1 && !reprojects;
+    let ahead = may_read_ahead && rows.is_none_or(|n| n >= AHEAD_ROWS as u64);
     let mut sized = Sizing::new(&ds.fields);
     // Measuring keeps up with the read on one thread.
     each_chunk(feed, false, ahead, &mut |chunk| sized.count_all(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), layer, 1))?;
-    let ahead = threads > 1 && sized.rows >= AHEAD_ROWS;
+    let ahead = may_read_ahead && sized.rows >= AHEAD_ROWS;
     let target = Target { path, crs, leaving_out: true, compare: true, changing: true };
-    let encoders = if ahead { threads - 1 } else { 1 };
+    let encoders = if ahead { threads - 1 } else { threads };
     let (mut written, counted) = write_parts(layer, &target, &sized, encoders, |parts| {
         each_chunk(feed, true, ahead, &mut |chunk| parts.write(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), &|_| Ok(())))
     })?;
@@ -399,13 +411,13 @@ pub(crate) fn write_dataset(ds: &Dataset, path: &Path, crs: Crs, leaving_out: bo
     let layer = (ds.fields.as_slice(), ds.geometry_type);
     let (n, threads) = (ds.features.len(), crate::threads::max());
     let rows: Rows<'_> = &|i| ds.features.row(i);
+    // The bar starts again before the columns are measured, rather than staying at the end of a
+    // reprojection's.
+    crate::progress::begin(n);
     let mut sized = Sizing::new(&ds.fields);
     sized.count_all(n, rows, layer, threads)?;
     let target = Target { path, crs, leaving_out, compare, changing: false };
-    let (mut written, counted) = write_parts(layer, &target, &sized, threads, |parts| {
-        crate::progress::begin(n);
-        parts.write(n, rows, &crate::progress::step)
-    })?;
+    let (mut written, counted) = write_parts(layer, &target, &sized, threads, |parts| parts.write(n, rows, &crate::progress::step))?;
     if leaving_out {
         written.notes.splice(..0, dbf_loss_notes(&ds.fields, &counted.losses.dbf, &path.to_string_lossy()));
     }
@@ -555,6 +567,38 @@ mod tests {
             let whole = TextLosses::of(ds.features.rows(), &ds.fields, gt, "shp", None);
             assert_eq!((&losses[0].0, &losses[0].1), (&super::super::shapefile_values_notes(&ds, "a"), &whole));
             assert!(losses.iter().all(|l| *l == losses[0]), "{gt:?}");
+
+            // The same by the two ways an export comes here: a chunk at a time, read ahead or not
+            // (rows being placed), and from memory.
+            let path = dir.path().join("a.shp");
+            let written_as_expected = |how: &str| {
+                for (ext, expected) in ["shp", "shx", "dbf"].iter().zip(&expected) {
+                    assert!(std::fs::read(path.with_extension(ext)).unwrap() == *expected, "{gt:?} .{ext} {how}");
+                }
+            };
+            let all: Vec<_> = ds.features.clone().into_vec();
+            let target = path.to_string_lossy();
+            for reprojects in [false, true] {
+                let written = write_chunks(&ds, gt, &path, Crs::LonLat, Some(5000), reprojects, &mut |_, add| {
+                    all.chunks(700).try_for_each(|chunk| add(chunk.to_vec()))
+                })
+                .unwrap();
+                written_as_expected("a chunk at a time");
+                let mut notes = super::super::shapefile_values_notes(&ds, &target);
+                notes.extend(super::super::shapefile_geometry_notes(&ds, &target, Crs::LonLat));
+                notes.extend(whole.notes(&ds.fields, &target));
+                assert_eq!((written.notes, written.left_out), (notes, losses[0].2), "{gt:?}");
+            }
+            let written = write_dataset(&ds, &path, Crs::LonLat, true, false).unwrap();
+            written_as_expected("from memory");
+            assert_eq!(written.left_out, losses[0].2);
+
+            // A read that fails while the rows before it are written gives its own error.
+            let failed = write_chunks(&ds, gt, &path, Crs::LonLat, Some(5000), false, &mut |writing, add| {
+                all.chunks(700).take(if writing { 2 } else { 8 }).try_for_each(|chunk| add(chunk.to_vec()))?;
+                if writing { Err(DataError::Format("the source failed".into())) } else { Ok(()) }
+            });
+            assert!(failed.is_err_and(|e| e.to_string().contains("the source failed")), "{gt:?}");
         }
     }
 }

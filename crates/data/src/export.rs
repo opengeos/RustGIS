@@ -442,7 +442,8 @@ fn write_chunks_as(
     let left_out = match ext {
         #[cfg(not(target_arch = "wasm32"))]
         "shp" => {
-            let written = crate::io::write_shapefile_chunks(layer, geometry_type, path, crs, src.info().count, &mut feed_owned)?;
+            let written =
+                crate::io::write_shapefile_chunks(layer, geometry_type, path, crs, src.info().count, t.is_some(), &mut feed_owned)?;
             format_notes = written.notes.into();
             declaration_changes = written.declaration_changes;
             written.left_out
