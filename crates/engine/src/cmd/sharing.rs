@@ -1040,8 +1040,10 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
             format!("{}'s style labels every feature with its Default class; its label classes' SQL clauses aren't in it.", l.name)
         })
     };
-    // Its expressions and its priority (#4826) have no MapLibre equivalent written for them.
-    let lost = match (l.labels.default.by.is_empty(), l.labels.default.priority.is_none()) {
+    // Its expressions and its priority (#4826) have no MapLibre equivalent written for them. The
+    // priority of another class it draws is lost too.
+    let ranked = l.labels.in_order().any(|c| c.visible && c.priority.is_some());
+    let lost = match (l.labels.default.by.is_empty(), !ranked) {
         (true, true) => None,
         (false, true) => Some("its label expressions aren't in it"),
         (true, false) => Some("its label priority isn't in it"),

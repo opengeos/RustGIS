@@ -3460,8 +3460,12 @@ impl From<LabelingFile> for Labeling {
     /// names are kept as the commands keep them ([`label_class_name`]; Default's is "Default"
     /// when it has none), and at most [`MAX_LABEL_CLASSES`] classes, each named, by a name no
     /// class before it nor Default has (ASCII case aside). The others are dropped, since commands
-    /// and annotation classes (`"CLASS" = 'name'`) tell classes apart by name.
+    /// and annotation classes (`"CLASS" = 'name'`) tell classes apart by name. An order left
+    /// without a priority that read (#4826) goes with it: it ranks nothing.
     fn from(mut f: LabelingFile) -> Self {
+        for c in std::iter::once(&mut f.default).chain(&mut f.classes) {
+            c.priority_reversed &= c.priority.is_some();
+        }
         f.default.name = label_class_name(&f.default.name);
         if f.default.name.is_empty() {
             f.default.name = DEFAULT_LABEL_CLASS.into();
@@ -3589,13 +3593,14 @@ pub struct LabelClass {
     /// equal weights keep the layer above and the class listed first ahead.
     #[serde(default = "default_label_weight", deserialize_with = "de_label_weight", skip_serializing_if = "is_default_label_weight")]
     pub weight: u8,
-    /// What ranks the class's own labels where they compete (#4826), as a number of people does
-    /// towns: an expression, a field's quoted name for one alone. The higher number wins; a
-    /// feature it gives no number comes after those it does. It only orders them, after the weight,
-    /// the layer and the class, and leaves none out.
+    /// What ranks the class's own labels where they compete (#4826), such as a town's population:
+    /// an expression, or one field's name in quotes. The higher number wins, and a feature without
+    /// a number comes last. It orders the labels after the weight, the layer and the class, and
+    /// leaves none out.
     #[serde(default, deserialize_with = "crate::label_by::de_text", skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
-    /// The lower [`priority`](LabelClass::priority) wins instead, as for a road's class.
+    /// The lower [`priority`](LabelClass::priority) wins instead, as for a road's class. False
+    /// without a priority.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
     pub priority_reversed: bool,
     /// The room (points, within [`LABEL_CLEARANCE`], [`DEFAULT_LABEL_CLEARANCE`] by default) its

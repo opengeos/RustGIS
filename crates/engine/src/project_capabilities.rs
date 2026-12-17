@@ -3100,7 +3100,7 @@ fn repels_labels(layer: &Layer) -> bool {
 /// Whether a label class ranks its own labels (#4826): an older reader would drop the setting, and
 /// place and save them in the rows' order.
 fn ranks_labels(class: &rustgis_map::LabelClass) -> bool {
-    class.priority.is_some() || class.priority_reversed
+    class.priority.is_some()
 }
 
 /// Whether a layer's label classes have an overrun (#4442).

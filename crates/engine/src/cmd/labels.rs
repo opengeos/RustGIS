@@ -764,8 +764,6 @@ pub fn commands() -> Vec<C> {
                 if let Some(w) = weight {
                     c.weight = w;
                 }
-                // (An order a file left without a priority isn't the one set now's.)
-                c.priority_reversed &= c.priority.is_some();
                 if let Some(by) = priority {
                     c.priority = by;
                     // (Off, it leaves no order for the next one to take.)

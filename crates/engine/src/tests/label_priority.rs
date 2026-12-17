@@ -127,6 +127,19 @@ fn a_web_style_says_the_priority_is_left_out() {
         let notes = said(&s, mark);
         assert!(notes.iter().any(|n| n.ends_with(lost)), "{lost}: {notes:?}");
     }
+    // A named class's alone is said too, unless the class is hidden.
+    s.run("labels.by", &json!({"layer": "Cities", "size": null})).unwrap();
+    place(&mut s, json!({"priorityField": null})).unwrap();
+    s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big"})).unwrap();
+    place(&mut s, json!({"class": "Big", "priorityField": "pop_max"})).unwrap();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    for visible in [true, false] {
+        s.map_mut().layer_mut(id).unwrap().labels.classes[0].visible = visible;
+        let mark = s.notice_mark();
+        s.run("share.webStyle", &p).unwrap();
+        let notes = said(&s, mark);
+        assert_eq!(notes.iter().any(|n| n.ends_with("its label priority isn't in it.")), visible, "{notes:?}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -191,12 +204,13 @@ fn a_damaged_priority_is_said_on_opening() {
     ] {
         let mut read = Project::from_json(&clean.replace(kept, damaged)).unwrap();
         let cities = read.maps[0].layers.iter().find(|l| l.name == "Cities").unwrap();
-        assert_eq!(cities.labels.default.priority, None, "{says}");
+        assert_eq!((cities.labels.default.priority.as_deref(), cities.labels.default.priority_reversed), (None, false), "{says}");
         let notices = read.take_read_notices(&crate::project::ALL_PARTS);
         let found: Vec<_> = notices.iter().filter(|n| n.text.english().contains(says)).collect();
         assert_eq!(found.len(), 1, "{says}: {notices:?}");
         assert!(found[0].loss.is_some(), "{says}: coded");
-        // An order left without its priority isn't taken by the next one.
+        // Saved again, it requires nothing, and the next priority isn't reversed.
+        assert!(serde_json::to_value(&read).unwrap().get("requires").is_none(), "{says}");
         let mut s = Session::new(read);
         place(&mut s, json!({"priorityField": "pop_max"})).unwrap();
         assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), false), "{says}");

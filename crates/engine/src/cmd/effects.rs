@@ -39,7 +39,8 @@ pub(crate) const WEIGHT_ROWS_READ: usize = 1_000_000;
 /// costs more a row than reading a field.
 pub(crate) const WEIGHT_EXPRESSION_ROWS: usize = 100_000;
 
-/// What [`weighs_nothing`] finds of a heat map's weight, or a label class's priority; a weight is named quoted, for a message.
+/// What [`weighs_nothing`] finds of a heat map's weight, or of a label class's priority; either is
+/// named quoted, for a message.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Weighing {
     /// A row gives a number, or the weight isn't judged (a numeric field, an empty or new layer,
