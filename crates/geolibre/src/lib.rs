@@ -16,7 +16,8 @@
 //! copy), vector layers as GeoJSON. Vector data goes in a metric coordinate system (the first
 //! raster input's, or the UTM zone of the data), so distances and areas are in metres. Vector
 //! outputs come back as new layers: in longitude/latitude, as GeoJSON, where the data went in a
-//! WGS 84 system RustGIS stages in, else in the input's own system, as GeoParquet ([`output_ext`]).
+//! WGS 84 system RustGIS stages in, else in the input's own system, as GeoParquet; Reproject
+//! Vector's is always GeoJSON ([`output_ext`]).
 //!
 //! Like Add Data, a tool reads any file named in its parameters (a layer name that isn't a
 //! layer is taken as a path, and LiDAR inputs are paths), with the user's permissions. The
@@ -33,7 +34,7 @@ mod native;
 pub mod runner;
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -567,18 +568,28 @@ fn path_crs(path: &str) -> Option<Crs> {
 }
 
 /// Whether the text `"crs"` is anywhere in the GeoJSON at `path`, which may have its `crs` after its
-/// features: so it is also for an attribute of that name. `None` when it can't be read.
+/// features: so it is also for an attribute of that name. `None` when it can't be read, or is
+/// cancelled, which is checked between blocks.
 fn names_a_crs(path: &Path) -> Option<bool> {
     const KEY: &[u8] = br#""crs""#;
+    let mut file = std::io::BufReader::with_capacity(1 << 20, rustgis_data::provenance::open(path).ok()?);
+    // How much of the key the bytes so far end with, also across two blocks.
     let mut matched = 0;
-    for byte in std::io::BufReader::new(rustgis_data::provenance::open(path).ok()?).bytes() {
-        let byte = byte.ok()?;
-        matched = if KEY.get(matched) == Some(&byte) { matched + 1 } else { usize::from(byte == b'"') };
-        if matched == KEY.len() {
-            return Some(true);
+    loop {
+        rustgis_data::progress::check().ok()?;
+        let block = file.fill_buf().ok()?;
+        if block.is_empty() {
+            return Some(false);
         }
+        for &byte in block {
+            matched = if KEY.get(matched) == Some(&byte) { matched + 1 } else { usize::from(byte == b'"') };
+            if matched == KEY.len() {
+                return Some(true);
+            }
+        }
+        let read = block.len();
+        file.consume(read);
     }
-    Some(false)
 }
 
 /// Whether the file at `path` is, by its name, vector or raster data, or LiDAR.
@@ -593,6 +604,10 @@ fn holds_places(path: &str) -> bool {
 /// error is of a file it can't open or read in place, or that doesn't say its system, or whose
 /// first place longitude/latitude can't give.
 fn first_place(path: &str) -> rustgis_data::Result<Option<Extent>> {
+    // Nor is a pipe opened, as in [`path_crs`].
+    if !Path::new(path).is_file() {
+        return Err(rustgis_data::DataError::Unsupported("a path that isn't a file".into()));
+    }
     let source = rustgis_data::source::open_path(Path::new(path), None)?;
     let mut first = None;
     // Stopped by its own error at the first one.

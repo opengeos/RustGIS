@@ -3003,6 +3003,25 @@ fn a_vector_output_is_geoparquet_where_the_runners_geojson_moves_it() {
     assert_eq!(ext("buffer_vector", "vector", &f, &path), (geojson, Some(Crs::LonLat)));
     std::fs::write(&path, br#"{"type":"FeatureCollection","features":[],"crs":{}}"#).unwrap();
     assert_eq!(ext("buffer_vector", "vector", &f, &path), (parquet, None));
+    // Also split between two of the blocks it is read in, and not in a longer name.
+    for at in (1 << 20) - 6..=(1 << 20) {
+        let text = |key: &str| format!("{{{}{key}:{{}}}}", " ".repeat(at));
+        std::fs::write(&path, text("\"crs\"")).unwrap();
+        assert_eq!(names_a_crs(Path::new(&path)), Some(true), "{at}");
+        std::fs::write(&path, text("\"crs2\"")).unwrap();
+        assert_eq!(names_a_crs(Path::new(&path)), Some(false), "{at}");
+    }
+    // Cancel stops it.
+    struct Cancelled;
+    impl rustgis_data::progress::Probe for Cancelled {
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+        fn cancelled(&self) -> bool {
+            true
+        }
+    }
+    let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(Cancelled)));
+    assert_eq!(names_a_crs(Path::new(&path)), None);
 }
 
 /// The job of a run whose inputs are all in `own`, with a vector output in GeoParquet.
@@ -3200,6 +3219,14 @@ fn reproject_vector_on_a_file_of_another_datum_is_a_loss() {
     rustgis_data::io::write_path_in(&square(29193, 1e30, 1e30), Path::new(&path), Crs::from_epsg(29193).unwrap()).unwrap();
     let notes = job_of(&path).unwrap().notes;
     assert!(matches!(notes.as_slice(), [n] if n.loss == Some(LossCode::ApproximatedDatum)), "{notes:?}");
+    // A pipe isn't waited for.
+    #[cfg(unix)]
+    {
+        let path = dir.file("pipe.gpkg");
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let notes = job_of(&path).unwrap().notes;
+        assert!(matches!(notes.as_slice(), [n] if n.loss == Some(LossCode::ApproximatedDatum)), "{notes:?}");
+    }
     // One that doesn't say its system can't be compared.
     let path = dir.file("unsaid.shp");
     rustgis_data::io::write_path_in(&square(29193, 6e5, 7.8e6), Path::new(&path), Crs::from_epsg(29193).unwrap()).unwrap();
