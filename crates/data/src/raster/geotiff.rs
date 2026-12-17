@@ -3116,7 +3116,14 @@ fn put_cells<T: Sync, const N: usize>(
     let per_row = img.w as usize * usize::from(img.spp);
     super::cogwrite::write_strips(img, out, |rows, buf| {
         let s = data.get(rows.start * per_row..rows.end * per_row).ok_or_else(|| err("the samples don't fill the image"))?;
-        buf.extend(s.iter().flat_map(&cell));
+        buf.reserve(s.len().saturating_mul(N));
+        if N == 1 {
+            buf.extend(s.iter().map(|v| cell(v).first().copied().unwrap_or(0)));
+        } else {
+            for v in s {
+                buf.extend_from_slice(&cell(v));
+            }
+        }
         Ok(())
     })
 }
@@ -3276,13 +3283,24 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
         // only where no-data can mark it (as the multiband samples above); otherwise as floats.
         // A whole number from 0 to 255 is the one value a byte holds that converts back to itself.
         let byte = |v: &f32| if r.is_valid(*v) { f32::from(*v as u8) == *v } else { r.nodata.is_some() };
-        let all_bytes =
-            || super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(byte)).iter().all(|&fits| fits);
+        let all_bytes = || {
+            if r.nodata.is_none() {
+                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(|&v| f32::from(v as u8) == v))
+                    .iter()
+                    .all(|&fits| fits)
+            } else {
+                super::on_runs(&b.data, super::threads_for(b.data.len()), |_, run| run.iter().all(byte)).iter().all(|&fits| fits)
+            }
+        };
         if r.data_type == "UInt8" && fits_bytes(r, band) && all_bytes() {
             crate::progress::check()?;
-            let nodata = r.nodata.map_or(0, |d| d as u8);
-            let cell = |v: &f32| [if r.is_valid(*v) { *v as u8 } else { nodata }];
-            put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, cell, out)?;
+            if let Some(nd) = r.nodata {
+                let nodata = nd as u8;
+                let cell = |v: &f32| [if r.is_valid(*v) { *v as u8 } else { nodata }];
+                put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, cell, out)?;
+            } else {
+                put_cells(image(&[band], Sample::UInt8, Vec::new())?, &b.data, |v| [*v as u8], out)?;
+            }
         } else {
             put(image(&[band], Sample::Float32, Vec::new())?, &b.data, f32::to_le_bytes, out)?;
         }

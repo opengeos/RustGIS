@@ -16,14 +16,13 @@
 //! levels, where building each level from the one before would take about 1⅓ but hold a second
 //! copy.
 //!
-//! Tiles are compressed with Deflate at its fastest level, after a predictor that makes neighbouring
-//! samples alike: the floating-point one for floats, differences along the row for whole numbers.
-//! Most of the time spent writing is compressing. Against Deflate's default level without a
-//! predictor, this compresses an elevation model's tiles about four times as fast and a fifth
-//! smaller, and an aerial photograph's three times as fast and a seventh smaller. Classes (a
-//! palette's indexes, a few whole numbers) keep the default level and no predictor: their codes
-//! don't change smoothly, so differences make them no smaller, and their long runs compress quickly
-//! at any level, to half the size of the fastest.
+//! Tiles are compressed with Deflate after a predictor that makes neighbouring samples alike: the
+//! floating-point one for floats, differences along the row for whole numbers. After it, the
+//! samples are mostly a few small values and runs, which a code table and runs compress about as
+//! well as a full match search, several times as fast ([`super::deflate`]). Classes (a palette's
+//! indexes, a few whole numbers) take no predictor and `miniz_oxide`'s default level: their codes
+//! don't change smoothly, so differences make them no smaller, and their repeats across rows and
+//! in patterns need the match search, which at any level runs quickly on their long runs.
 //!
 //! On the desktop the tiles are made on several threads ([`crate::threads::max`]) while one thread
 //! writes them in their order, so the file is the same as one thread writes, byte for byte; in the
@@ -51,11 +50,6 @@ use crate::{DataError, Result};
 pub const TILE: u32 = 512;
 /// The most images (full and overviews) written; 2³¹ pixels across needs far fewer.
 const MAX_LEVELS: usize = 32;
-/// Deflate effort for values that change smoothly: the fastest, which the predictor makes up for in
-/// size (see the module's notes).
-const DEFLATE_FAST: u8 = 1;
-/// Deflate effort for classes, which take no predictor: the default.
-const DEFLATE_CLASSES: u8 = 6;
 
 fn err(e: impl std::fmt::Display) -> DataError {
     DataError::Format(format!("COG: {e}"))
@@ -1010,68 +1004,115 @@ fn predict(raw: &mut [u8], plan: &Plan, row: &mut Vec<u8>) {
 }
 
 /// Applies `predictor` to rows of `line` bytes each, `spp` samples of type `sample` to a pixel, one
-/// row at a time; `row` is scratch space for the floating-point predictor's reordering.
+/// row at a time; `row` is scratch space for differencing and the floating-point predictor's
+/// reordering.
 fn predict_rows(raw: &mut [u8], line: usize, spp: usize, sample: Sample, predictor: u16, row: &mut Vec<u8>) {
     let size = sample.bytes();
     // An image with no columns has no rows to predict (and `chunks_exact_mut` takes no zero).
-    if line == 0 {
+    if line == 0 || predictor == 1 {
         return;
     }
-    for line in raw.chunks_exact_mut(line) {
-        match (predictor, sample) {
-            (2, Sample::UInt8) => differ(line, spp),
-            (2, Sample::UInt16 | Sample::Int16) => {
+    match (predictor, sample) {
+        (2, Sample::UInt8) => {
+            if row.len() < line {
+                row.resize(line, 0);
+            }
+            let tmp = row.get_mut(..line).unwrap_or_default();
+            let tail = line.saturating_sub(spp);
+            for l in raw.chunks_exact_mut(line) {
+                tmp.copy_from_slice(l);
+                if let (Some(dst), Some(cur), Some(prev)) = (l.get_mut(spp..), tmp.get(spp..), tmp.get(..tail)) {
+                    for (d, (&c, &p)) in dst.iter_mut().zip(cur.iter().zip(prev)) {
+                        *d = c.wrapping_sub(p);
+                    }
+                }
+            }
+        }
+        (2, Sample::UInt16 | Sample::Int16) => {
+            for l in raw.chunks_exact_mut(line) {
                 // Each 16-bit sample less the one a pixel before it, wrapping; last first, so each
                 // takes away a value not yet changed.
-                for i in (spp..line.len() / 2).rev() {
+                for i in (spp..l.len() / 2).rev() {
                     let word =
-                        |l: &[u8], j: usize| l.get(2 * j..2 * j + 2).map_or(0, |b| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])));
-                    let v = word(line, i).wrapping_sub(word(line, i - spp));
-                    if let Some(b) = line.get_mut(2 * i..2 * i + 2) {
+                        |s: &[u8], j: usize| s.get(2 * j..2 * j + 2).map_or(0, |b| u16::from_le_bytes(b.try_into().unwrap_or([0; 2])));
+                    let v = word(l, i).wrapping_sub(word(l, i - spp));
+                    if let Some(b) = l.get_mut(2 * i..2 * i + 2) {
                         b.copy_from_slice(&v.to_le_bytes());
                     }
                 }
             }
-            (2, Sample::Int32) => {
+        }
+        (2, Sample::Int32) => {
+            for l in raw.chunks_exact_mut(line) {
                 // Each 32-bit sample less the one a pixel before it, wrapping; last first.
-                for i in (spp..line.len() / 4).rev() {
+                for i in (spp..l.len() / 4).rev() {
                     let word =
-                        |l: &[u8], j: usize| l.get(4 * j..4 * j + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
-                    let v = word(line, i).wrapping_sub(word(line, i - spp));
-                    if let Some(b) = line.get_mut(4 * i..4 * i + 4) {
+                        |s: &[u8], j: usize| s.get(4 * j..4 * j + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
+                    let v = word(l, i).wrapping_sub(word(l, i - spp));
+                    if let Some(b) = l.get_mut(4 * i..4 * i + 4) {
                         b.copy_from_slice(&v.to_le_bytes());
                     }
                 }
             }
-            (3, _) => {
-                // The row's bytes regrouped by significance, the most significant byte of every
-                // sample first, then differenced (TIFF Technical Note 3).
-                let n = line.len() / size;
-                row.clear();
-                row.resize(line.len(), 0);
-                for (i, sample) in line.chunks_exact(size).enumerate() {
+        }
+        (3, Sample::Float32) => {
+            // The row's bytes regrouped by significance into 4 planes (MSB first), then differenced
+            // directly back into `l` (TIFF Technical Note 3).
+            let n = line / 4;
+            if row.len() < line {
+                row.resize(line, 0);
+            }
+            let tmp = row.get_mut(..line).unwrap_or_default();
+            let tail = line.saturating_sub(spp);
+            for l in raw.chunks_exact_mut(line) {
+                let (p0, rest) = tmp.split_at_mut(n);
+                let (p1, rest) = rest.split_at_mut(n);
+                let (p2, p3) = rest.split_at_mut(n);
+                for ((((&s, o0), o1), o2), o3) in l.as_chunks::<4>().0.iter().zip(p0).zip(p1).zip(p2).zip(p3) {
+                    *o0 = s[3];
+                    *o1 = s[2];
+                    *o2 = s[1];
+                    *o3 = s[0];
+                }
+                if let (Some(hd), Some(hs)) = (l.get_mut(..spp), tmp.get(..spp)) {
+                    hd.copy_from_slice(hs);
+                }
+                if let (Some(dst), Some(cur), Some(prev)) = (l.get_mut(spp..), tmp.get(spp..), tmp.get(..tail)) {
+                    for (d, (&c, &p)) in dst.iter_mut().zip(cur.iter().zip(prev)) {
+                        *d = c.wrapping_sub(p);
+                    }
+                }
+            }
+        }
+        (3, _) => {
+            // General floating-point predictor (Float64): regroup by significance, then difference
+            // directly back into `l` (TIFF Technical Note 3).
+            let n = line / size;
+            if row.len() < line {
+                row.resize(line, 0);
+            }
+            let tmp = row.get_mut(..line).unwrap_or_default();
+            let tail = line.saturating_sub(spp);
+            for l in raw.chunks_exact_mut(line) {
+                for (i, sample) in l.chunks_exact(size).enumerate() {
                     // Samples are little-endian: the last byte is the most significant.
                     for (k, b) in sample.iter().rev().enumerate() {
-                        if let Some(o) = row.get_mut(k * n + i) {
+                        if let Some(o) = tmp.get_mut(k * n + i) {
                             *o = *b;
                         }
                     }
                 }
-                line.copy_from_slice(row);
-                differ(line, spp);
+                if let (Some(hd), Some(hs)) = (l.get_mut(..spp), tmp.get(..spp)) {
+                    hd.copy_from_slice(hs);
+                }
+                if let (Some(dst), Some(cur), Some(prev)) = (l.get_mut(spp..), tmp.get(spp..), tmp.get(..tail)) {
+                    for (d, (&c, &p)) in dst.iter_mut().zip(cur.iter().zip(prev)) {
+                        *d = c.wrapping_sub(p);
+                    }
+                }
             }
-            _ => {}
         }
-    }
-}
-
-/// Each byte of `line` less the one `stride` bytes before it, wrapping.
-fn differ(line: &mut [u8], stride: usize) {
-    for i in (stride..line.len()).rev() {
-        let prev = line.get(i - stride).copied().unwrap_or(0);
-        if let Some(b) = line.get_mut(i) {
-            *b = b.wrapping_sub(prev);
-        }
+        _ => {}
     }
 }
 
@@ -1366,19 +1407,19 @@ fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, flavour: Flavour, out
         .flat_map(|(i, lv)| (0..lv.down).flat_map(move |ty| (0..lv.across).map(move |tx| (i, tx, ty))))
         .collect();
     let mut places: Vec<Vec<(u64, u64)>> = vec![Vec::new(); levels.len()];
-    let effort = if plan.categorical { DEFLATE_CLASSES } else { DEFLATE_FAST };
+    let layout = super::deflate::Layout { line: TILE as usize * spp * bps, predictor: predictor(plan), sample_bytes: bps };
     let tile_bytes = (TILE as usize * TILE as usize).saturating_mul(spp * bps);
     in_order(
         order.len(),
         tile_bytes,
         err,
-        Vec::new,
-        |row, k| {
+        || (Vec::new(), super::deflate::Scratch::default()),
+        |(row, def), k| {
             let (i, tx, ty) = order.get(k).copied().ok_or_else(|| err("a tile past the image"))?;
             let lv = levels.get(i).ok_or_else(|| err("a tile past the image"))?;
             let mut raw = tile_samples(r, plan, lv, tx, ty);
             predict(&mut raw, plan, row);
-            Ok(miniz_oxide::deflate::compress_to_vec_zlib(&raw, effort))
+            Ok(super::deflate::compress_zlib(&raw, layout, def))
         },
         |k, zipped| {
             if !big && pos + zipped.len() as u64 > u64::from(u32::MAX) {
@@ -1535,20 +1576,20 @@ pub(super) fn write_strips<W: Write + Seek>(
     out.write_all(&head.bytes)?;
     let mut pos = head.bytes.len() as u64;
 
-    let effort = if img.classes { DEFLATE_CLASSES } else { DEFLATE_FAST };
+    let layout = super::deflate::Layout { line, predictor, sample_bytes: img.sample.bytes() };
     let mut places = vec![Vec::with_capacity(strips)];
     let (h, per_strip) = (img.h as usize, per_strip as usize);
     in_order(
         strips,
         line.saturating_mul(per_strip),
         strip_err,
-        || (Vec::new(), Vec::new()),
-        |(raw, row), k| {
+        || (Vec::new(), Vec::new(), super::deflate::Scratch::default()),
+        |(raw, row, def), k| {
             let y = k * per_strip;
             raw.clear();
             rows(y..(y + per_strip).min(h), raw)?;
             predict_rows(raw, line, spp, img.sample, predictor, row);
-            Ok(miniz_oxide::deflate::compress_to_vec_zlib(raw, effort))
+            Ok(super::deflate::compress_zlib(raw, layout, def))
         },
         |_, zipped| {
             if !big && pos + zipped.len() as u64 > u64::from(u32::MAX) {
@@ -2155,8 +2196,10 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         let size = if bytes { 1 } else { 4 };
         let line = t * spp * size;
         let (sample, predictor) = (self.plan.sample, predictor(&self.plan));
-        let make = |scratch: &mut Vec<u8>, tx: usize| -> Result<Vec<u8>> {
-            let mut raw = Vec::with_capacity(t * t * spp * size);
+        let layout = super::deflate::Layout { line, predictor, sample_bytes: size };
+        let make = |(raw, scratch, def): &mut (Vec<u8>, Vec<u8>, super::deflate::Scratch), tx: usize| -> Result<Vec<u8>> {
+            raw.clear();
+            raw.reserve(t * t * spp * size);
             for y in 0..t {
                 for x in 0..t {
                     let col = tx * t + x;
@@ -2171,23 +2214,30 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                     }
                 }
             }
-            predict_rows(&mut raw, line, spp, sample, predictor, scratch);
-            Ok(miniz_oxide::deflate::compress_to_vec_zlib(&raw, DEFLATE_FAST))
+            predict_rows(raw, line, spp, sample, predictor, scratch);
+            Ok(super::deflate::compress_zlib(raw, layout, def))
         };
         let (big, out, pos, places) = (self.big, &mut *self.out, &mut self.pos, &mut self.places);
         // The run's progress counts the caller's pieces, not these tiles.
         crate::progress::without_counting(|| {
-            in_order(across, t * t * spp * size, err, Vec::new, make, |_, zipped| {
-                if !big && *pos + zipped.len() as u64 > u64::from(u32::MAX) {
-                    return Err(err("the file is too large for classic TIFF"));
-                }
-                out.write_all(&zipped)?;
-                if let Some(p) = places.get_mut(i) {
-                    p.push((*pos, zipped.len() as u64));
-                }
-                *pos += zipped.len() as u64;
-                Ok(())
-            })
+            in_order(
+                across,
+                t * t * spp * size,
+                err,
+                || (Vec::new(), Vec::new(), super::deflate::Scratch::default()),
+                make,
+                |_, zipped| {
+                    if !big && *pos + zipped.len() as u64 > u64::from(u32::MAX) {
+                        return Err(err("the file is too large for classic TIFF"));
+                    }
+                    out.write_all(&zipped)?;
+                    if let Some(p) = places.get_mut(i) {
+                        p.push((*pos, zipped.len() as u64));
+                    }
+                    *pos += zipped.len() as u64;
+                    Ok(())
+                },
+            )
         })?;
         // The next level's rows: each the average of two of these (the last alone when they are
         // odd), two pixels across at a time, each band by itself.
@@ -3558,6 +3608,54 @@ mod tests {
                 let (x, y) = ((i % w as usize) as i64, (i / w as usize) as i64);
                 let expected = r.is_valid(v).then_some(v);
                 assert_eq!(back.value(0, x, y), expected, "{dt:?} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn deflate_wide_float_plane_split_and_classes_round_trip() {
+        // Wide enough (`line = 1200 * 4 = 4800 >= 4096`) to exercise Float32 predictor-3 plane
+        // splitting and multiple strips at 512 KiB per strip.
+        let (w, h) = (1200u32, 160u32);
+        let n = (w * h) as usize;
+        let floats: Vec<f32> = (0..n)
+            .map(|i| {
+                let (x, y) = ((i % w as usize) as f32, (i / w as usize) as f32);
+                if i % 1009 == 0 {
+                    -9999.0
+                } else {
+                    1500.0 + 300.0 * (x / 97.0).sin() * (y / 83.0).cos() + ((i.wrapping_mul(2_654_435_761) >> 24) as f32) * 0.01
+                }
+            })
+            .collect();
+        let hillshade: Vec<f32> = (0..n).map(|i| (1 + ((i / 3 + (i / w as usize) * 5) % 255)) as f32).collect();
+        let classes_f32: Vec<f32> = (0..n).map(|i| ((i % w as usize / 40 + i / w as usize / 20) % 6 + 1) as f32).collect();
+        let constant: Vec<f32> = vec![128.0; n];
+
+        let cases = [
+            utm(w, h, vec![floats], ColorHint::Gray, "Float32", Some(-9999.0)),
+            utm(w, h, vec![hillshade], ColorHint::Gray, "UInt8", Some(0.0)),
+            utm(w, h, vec![classes_f32], ColorHint::Gray, "Float32", None),
+            utm(w, h, vec![constant], ColorHint::Gray, "UInt8", None),
+        ];
+
+        for (ci, r) in cases.iter().enumerate() {
+            let a = geotiff::write_all(r).unwrap();
+            let b = geotiff::write_all(r).unwrap();
+            assert_eq!(a, b, "untiled case {ci} must be deterministic");
+            let back = geotiff::read(Cursor::new(a), "back").unwrap();
+            assert_eq!((back.width, back.height, back.data_type.as_str(), back.nodata), (w, h, r.data_type.as_str(), r.nodata));
+            assert_eq!(back.bands[0].data.len(), n);
+            for (j, (&want, &got)) in r.bands[0].data.iter().zip(&back.bands[0].data).enumerate() {
+                assert!(got == want || (got.is_nan() && want.is_nan()), "untiled case {ci} cell {j}: got {got} want {want}");
+            }
+
+            let cog_a = write(r, 0).unwrap();
+            let cog_b = write(r, 0).unwrap();
+            assert_eq!(cog_a, cog_b, "COG case {ci} must be deterministic");
+            let cog_back = geotiff::read(Cursor::new(cog_a), "cog").unwrap();
+            for (j, (&want, &got)) in r.bands[0].data.iter().zip(&cog_back.bands[0].data).enumerate() {
+                assert!(got == want || (got.is_nan() && want.is_nan()), "COG case {ci} cell {j}: got {got} want {want}");
             }
         }
     }
