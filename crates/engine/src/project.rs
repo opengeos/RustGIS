@@ -2646,10 +2646,19 @@ impl Project {
 /// Opens the saved database layers of `maps` side by side, each database's together
 /// ([`rustgis_map::source::open_databases_in_place`]), for a project opened in place: those a
 /// window would open off the frame ([`crate::connections::defers_database`]), not open, opening or
-/// failed. Returns once each has landed, for its layer to take as it is repaired.
+/// failed. Returns once each has landed, for its layer to take as it is repaired. A database one
+/// of whose layers holds a password in its address is left to the repair, one layer after another:
+/// each of them may bring another password, so one refusal doesn't answer for the rest.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_databases_in_place(maps: &mut [Map]) {
     use crate::connections::{database_key, defers_database, layer_database};
+    let own_passwords: std::collections::BTreeSet<(&'static str, String)> = maps
+        .iter()
+        .flat_map(|m| &m.layers)
+        .filter_map(|l| layer_database(l.source.as_ref()?))
+        .filter(|(_, db)| rustgis_data::source::duckdb::Database::parse_secret(db).1.is_some())
+        .filter_map(|(_, db)| database_key(&crate::sources::redact(db)))
+        .collect();
     let mut databases = std::collections::BTreeMap::<(&'static str, String), Vec<rustgis_map::source::LocalOpen>>::new();
     for l in maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         // As the repair below: a layer with a path it can't place (a project-relative one, read
@@ -2663,6 +2672,9 @@ fn open_databases_in_place(maps: &mut [Map]) {
             continue;
         }
         let Some(key) = layer_database(src).and_then(|(_, db)| database_key(&crate::sources::redact(db))) else { continue };
+        if own_passwords.contains(&key) {
+            continue;
+        }
         if let Some(open) = src.defer_database_open() {
             databases.entry(key).or_default().push(open);
         }

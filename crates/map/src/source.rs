@@ -1182,7 +1182,7 @@ fn side_by_side<T: Send>(
 /// Runs one database's opens on up to `share` threads, this one among them: its login checked
 /// first, alone (the first open's connection, kept open for the others to share), or, for opens
 /// with no login to check, the whole first open. A refusal lands on every open; another failure
-/// to connect lands on the first, and the others try in turn.
+/// to connect lands on the first, and the others open side by side.
 #[cfg(not(target_arch = "wasm32"))]
 fn run_together(mut opens: Vec<LocalOpen>, share: usize, capture: &rustgis_data::diagnostics::Capture) {
     let Some(first) = opens.first_mut() else { return };
@@ -1193,7 +1193,7 @@ fn run_together(mut opens: Vec<LocalOpen>, share: usize, capture: &rustgis_data:
             None
         }
         Some(Err(e @ rustgis_data::DataError::Login(_))) => Some(OpenFailure::typed(e)),
-        // The first open's own failure to connect: it lands that, and the others try in turn.
+        // The first open's own failure to connect: it lands that, and the others open side by side.
         Some(Err(e)) => {
             opens.remove(0).skip(Err(OpenFailure::typed(e)), false);
             wake();
@@ -1217,6 +1217,7 @@ fn run_together(mut opens: Vec<LocalOpen>, share: usize, capture: &rustgis_data:
         for open in opens {
             open.skip(Err(said.clone()), true);
         }
+        wake();
         return;
     }
     side_by_side(opens, share, capture, |open, _| {
@@ -3760,8 +3761,9 @@ mod tests {
 
         let mut connected = layers();
         let check = || -> super::LoginCheck {
-            let connection = connection.clone();
-            Box::new(move || Ok(Box::new(connection) as Box<dyn std::any::Any + Send>))
+            // Held only once the check runs, so the opens see what `run_together` keeps.
+            let connection = Arc::downgrade(&connection);
+            Box::new(move || Ok(Box::new(connection.upgrade()) as Box<dyn std::any::Any + Send>))
         };
         let given = opens(&mut connected, &check);
         // Only the first open's check runs: the others' are never needed.
