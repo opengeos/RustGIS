@@ -7559,3 +7559,54 @@ fn an_area_read_in_pieces_refuses_a_thinned_read() {
     let error = visit_extent(&src, &req, 1, &mut |_| Ok(())).unwrap_err().to_string();
     assert!(error.contains("feature read limit"), "{error}");
 }
+
+/// A Point layer with no attribute fields has zero heap bytes per feature; the piece threshold
+/// still counts its row slots in both GeoPackage and GeoParquet, and progress stays below 100%
+/// while every piece (including the last) is being visited.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_area_read_in_pieces_emits_fieldless_points_and_holds_progress_through_last_piece() {
+    use std::sync::atomic::Ordering;
+
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+    for i in 0..1_500i64 {
+        let (x, y) = ((i % 50) as f64, (i / 50) as f64);
+        ds.push_next(Some(Geometry::Point(Coord::new(x, y))), vec![]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pts.gpkg");
+    gpkg::write(&ds, &path).unwrap();
+    let rows: Vec<Feature> = ds.features.rows().map(|r| r.to_feature()).collect();
+    let (bytes, _, _) =
+        parquet::write_features(ds.geometry_type, &ds.fields, Crs::LonLat, Vec::new(), &mut |add| rows.chunks(300).try_for_each(&mut *add))
+            .unwrap();
+    let sources: [Arc<dyn FeatureSource>; 2] =
+        [Arc::from(open_path(&path, None).unwrap()), Arc::from(open_bytes("pts.parquet", bytes, None).unwrap())];
+    let req = Request { extent: Some(Extent::new(-1.0, -1.0, 51.0, 31.0)), ..Request::all() };
+    for src in sources {
+        let name = src.info().name.clone();
+        let probe = Arc::new(crate::progress::tests::Counted::default());
+        let _guard = crate::progress::install(Some(probe.clone()));
+        let mut pieces = 0usize;
+        let mut kept = 0usize;
+        let mut seen_during_visit = Vec::new();
+        visit_extent(&src, &req, 1, &mut |piece| {
+            pieces += 1;
+            kept += piece.features.len();
+            let done = probe.done.load(Ordering::Relaxed);
+            let total = probe.total.load(Ordering::Relaxed);
+            seen_during_visit.push((done, total));
+            assert!(total > 0 && done < total, "{name} piece {pieces}: progress reached {done}/{total} before visit finished");
+            Ok(())
+        })
+        .unwrap();
+        assert!(pieces >= 3, "{name}: expected >= 3 pieces for fieldless points, got {pieces}");
+        assert_eq!(kept, 1_500, "{name}");
+        assert_eq!(
+            probe.done.load(Ordering::Relaxed),
+            probe.total.load(Ordering::Relaxed),
+            "{name}: progress must reach 100% after final visit"
+        );
+        assert!(seen_during_visit.last().is_some_and(|&(d, t)| d < t), "{name}: {seen_during_visit:?}");
+    }
+}

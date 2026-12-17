@@ -1410,15 +1410,16 @@ impl Layer {
     /// [`Layer::load_extent_counted`]'s area, its source opened and the area asked for but not
     /// read: for a caller that reads it a piece at a time ([`Layer::visit_extent_pieces`]), with
     /// the dataset of no features the read would give, named and typed as the layer is. `None`
-    /// where `load_extent_counted` would be, and for a source that declares no geometry type,
-    /// whose read takes its first feature's, which a piece can't know.
+    /// where `load_extent_counted` would be, for a remote source (which keeps its existing whole
+    /// area read path), and for a source that declares no geometry type, whose read takes its
+    /// first feature's, which a piece can't know.
     pub fn extent_pieces(
         &self,
         request: impl FnOnce(rustgis_data::raster::Crs, Extent) -> Result<Option<rustgis_data::source::Request>, String>,
     ) -> Result<Option<(ExtentPieces, Dataset)>, String> {
         let Some(copy) = self.open_source()? else { return Ok(None) };
         let Some((src, bounds)) = copy.extent_source() else { return Ok(None) };
-        if src.info().geometry_type == GeometryType::None {
+        if src.info().geometry_type == GeometryType::None || src.remote().is_some() {
             return Ok(None);
         }
         let src = src.clone();
@@ -8209,5 +8210,45 @@ mod tests {
         ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
         ds.push(Some(ring(&[(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)])), vec![]);
         assert_eq!(Layer::new(0, ds).ambiguous_areas(), one);
+    }
+
+    /// A remote source with complete-extent bounds stays on the existing whole-area path rather
+    /// than entering piecewise Clip preparation.
+    #[test]
+    fn extent_pieces_declines_remote_sources() {
+        use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo, remote};
+        struct RemoteExtent(SourceInfo, std::sync::Arc<remote::Remote>);
+        impl FeatureSource for RemoteExtent {
+            fn info(&self) -> &SourceInfo {
+                &self.0
+            }
+            fn read(&self, _: &Request) -> rustgis_data::Result<Batch> {
+                Ok(Batch::default())
+            }
+            fn complete_extent_bounds(&self) -> Option<Extent> {
+                Some(self.0.extent)
+            }
+            fn remote(&self) -> Option<std::sync::Arc<remote::Remote>> {
+                Some(self.1.clone())
+            }
+        }
+        let url = "https://example.invalid/extent-pieces-remote-test.parquet";
+        let info = SourceInfo {
+            name: "remote".into(),
+            format: "GeoParquet",
+            geometry_type: GeometryType::Point,
+            fields: vec![],
+            extent: Extent::new(0.0, 0.0, 10.0, 10.0),
+            count: Some(10),
+            crs: "EPSG:4326".into(),
+            indexed: true,
+            notes: Default::default(),
+            zm_dropped: false,
+        };
+        let src: Box<dyn FeatureSource> = Box::new(RemoteExtent(info, remote::file(url)));
+        let layer = Layer::new_streamed(1, source::SourceLayer::from_path(url, None, src));
+        let pieces = layer.extent_pieces(|_, bounds| Ok(Some(Request { extent: Some(bounds), ..Request::all() }))).unwrap();
+        remote::forget_file(url);
+        assert!(pieces.is_none(), "remote sources must not enter piecewise preparation");
     }
 }

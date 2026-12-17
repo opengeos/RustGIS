@@ -1111,9 +1111,12 @@ impl ParquetSource {
             starts.push(first_row);
             first_row = first_row.saturating_add(u64::try_from(md.row_group(g).num_rows()).unwrap_or(0));
         }
+        let piecewise = pieces.is_some() && complete_extent;
         if checked {
-            crate::progress::begin(usize::try_from(matched).unwrap_or(0));
+            let total = usize::try_from(matched).unwrap_or(0);
+            crate::progress::begin(if piecewise { total.saturating_mul(2) } else { total });
         }
+        let mut pending_progress = 0usize;
         // What the features kept hold, across every group: the per-group budget bounds one
         // group's decode, this the rows the sample keeps until the read returns. Charged as rows
         // are kept, and counted again over what the sample still holds when it has thinned (a
@@ -1145,14 +1148,19 @@ impl ParquetSource {
                 crate::progress::check()?;
             }
             // A piece ends between row groups, its features in the order they were read, at its
-            // bytes or half what the read may hold, whichever is less.
+            // bytes or half what the read may hold, whichever is less. Row slots count too, so a
+            // Point layer with no attributes still emits pieces.
+            let held_bytes = held.get().saturating_add(sample.items.capacity().saturating_mul(std::mem::size_of::<Feature>()) as u64);
             if let Some((bytes, visit)) = pieces.as_mut()
                 && complete_extent
                 && !sample.items.is_empty()
-                && held.get() >= (*bytes as u64).min(held_limit / 2)
+                && held_bytes >= (*bytes as u64).min(held_limit / 2)
             {
                 visit(std::mem::take(&mut sample.items))?;
                 held.set(0);
+                if checked && pending_progress > 0 {
+                    crate::progress::step(std::mem::take(&mut pending_progress))?;
+                }
             }
             if !take.iter().any(|&t| t) {
                 continue;
@@ -1221,6 +1229,9 @@ impl ParquetSource {
                 for (k, (r, _)) in take.iter().enumerate().filter(|(_, t)| **t).enumerate() {
                     if checked {
                         crate::progress::step(1)?;
+                        if piecewise {
+                            pending_progress = pending_progress.saturating_add(1);
+                        }
                     }
                     let area = complete_extent && !keep_unlocated;
                     let geometry = match geoms.get(k).and_then(|b| b.as_deref()) {
@@ -1380,6 +1391,9 @@ impl ParquetSource {
             Some((_, visit)) if complete_extent => {
                 if !sample.items.is_empty() {
                     visit(sample.items)?;
+                }
+                if checked && pending_progress > 0 {
+                    crate::progress::step(std::mem::take(&mut pending_progress))?;
                 }
                 Vec::new()
             }

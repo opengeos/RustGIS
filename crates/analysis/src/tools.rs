@@ -3323,6 +3323,65 @@ impl MaskCache {
     }
 }
 
+/// Tracks the retained output size of piecewise Clip against its run-level read budget.
+/// Triggers exact [`rustgis_data::Features::held_bytes`] checks from incremental bytes added, so
+/// growing attributes cannot slip past a row-count threshold, while amortizing full scans.
+struct ClipOutputBudget<'a> {
+    name: &'a str,
+    limit: u64,
+    measured: usize,
+    added: usize,
+}
+
+impl<'a> ClipOutputBudget<'a> {
+    fn new(name: &'a str, limit: u64) -> Self {
+        Self { name, limit, measured: 0, added: 0 }
+    }
+
+    fn row_bytes(g: &Geometry, attrs: &[Value]) -> usize {
+        size_of::<u64>()
+            .saturating_add(size_of::<Option<Geometry>>())
+            .saturating_add(attrs.len().saturating_mul(size_of::<Value>()))
+            .saturating_add(rustgis_data::source::chunk_memory::geometry_bytes(g))
+            .saturating_add(attrs.iter().fold(0usize, |n, v| {
+                n.saturating_add(match v {
+                    Value::Text(s) => s.capacity(),
+                    _ => 0,
+                })
+            }))
+    }
+
+    fn refused(&self) -> String {
+        format!(
+            "Clip: the features kept of '{}' hold more than the {} MiB read budget; use a smaller clip area or filter '{}' first, or change the read budget in {}",
+            self.name,
+            self.limit >> 20,
+            self.name,
+            rustgis_data::source::budget_setting()
+        )
+    }
+
+    fn check_before_push(&mut self, out: &Dataset, g: &Geometry, attrs: &[Value]) -> Result<(), String> {
+        let row = Self::row_bytes(g, attrs);
+        self.added = self.added.saturating_add(row);
+        let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        let slack = (limit / 32).max(4096);
+        let remaining = limit.saturating_sub(self.measured);
+        let step = (self.measured / 4).min(remaining).max(slack);
+        if self.added < step {
+            return Ok(());
+        }
+        let held = out.features.held_bytes();
+        self.measured = held;
+        self.added = row;
+        if held.saturating_add(row) as u64 > self.limit { Err(self.refused()) } else { Ok(()) }
+    }
+
+    fn check_final(&self, out: &Dataset) -> Result<(), String> {
+        if out.features.held_bytes() as u64 > self.limit { Err(self.refused()) } else { Ok(()) }
+    }
+}
+
 /// [`clip`] on `threads` threads (by the number of items in each step, and the memory each
 /// takes, when `None`): the masks are made ready ([`keeps_its_edges`], or a union), and each input
 /// feature clipped, on their own
@@ -3338,6 +3397,16 @@ impl MaskCache {
 /// the masks' edges, made when a polygon or line feature first needs a mask's (holding each of its edges'
 /// boxes meanwhile, twice its coordinates, on one thread).
 fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Option<usize>) -> Result<ToolResult, String> {
+    clip_on_with_budget(inp, p, threads, cache_bytes, rustgis_data::source::read_budget::bytes)
+}
+
+fn clip_on_with_budget(
+    inp: &dyn Inputs,
+    p: &Json,
+    threads: Option<usize>,
+    cache_bytes: Option<usize>,
+    read_budget: fn() -> u64,
+) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let clip_ds = input(inp, p, "clip")?;
     if clip_ds.geometry_type != GeometryType::Polygon {
@@ -3435,7 +3504,12 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     // The features of `ds` at `input_rows` clipped, and added to the output in their order: the
     // whole input, or one piece of it at a time ([`Inputs::pieces`]), which comes to the same
     // output. Progress is counted here only when `counted`.
-    let mut clip_rows = |ds: &Dataset, input_rows: &[usize], counted: bool, out: &mut Dataset| -> Result<(), String> {
+    let mut clip_rows = |ds: &Dataset,
+                         input_rows: &[usize],
+                         counted: bool,
+                         out: &mut Dataset,
+                         mut budget: Option<&mut ClipOutputBudget<'_>>|
+     -> Result<(), String> {
         without += input_rows.iter().filter(|&&r| ds.features.row(r).is_some_and(|f| f.geometry().is_none_or(nothing))).count();
         broken += broken_lines(ds, input_rows);
         let largest_polygon = input_rows
@@ -3588,7 +3662,11 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
                 let (Some(f), Some((c, sliver, overlaid))) = (ds.features.row(r), c) else { continue };
                 slivers += usize::from(sliver);
                 rounded += usize::from(overlaid);
-                out.push(Some(c), f.values().cloned().collect());
+                let attrs: Vec<Value> = f.values().cloned().collect();
+                if let Some(budget) = budget.as_deref_mut() {
+                    budget.check_before_push(out, &c, &attrs)?;
+                }
+                out.push(Some(c), attrs);
             }
         }
         Ok(())
@@ -3597,34 +3675,20 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     // piece and the output, not the whole input. The reader counts the progress then, each
     // piece's clipping looking at Cancel without counting.
     // What it keeps is refused past the read budget, which the area read whole couldn't have
-    // passed: measured each time the output has grown by a quarter, and at the end, so measuring
-    // it costs no more than holding it.
+    // passed: taken before the reader reserves its own room, tracked by incremental bytes added
+    // so growing attributes trigger exact checks without scanning the whole output on every piece.
     let pieces = p.get("input").filter(|v| !v.is_number()).map(|_| s(p, "input"));
-    let budget = std::cell::LazyCell::new(rustgis_data::source::read_budget::bytes);
-    let within = |out: &Dataset, name: &str| match out.features.held_bytes() as u64 {
-        kept if kept > *budget => Err(format!(
-            "Clip: the features kept of '{name}' hold more than the {} MiB read budget; use a smaller clip area or filter '{name}' first, or change the read budget in {}",
-            *budget >> 20,
-            rustgis_data::source::budget_setting()
-        )),
-        _ => Ok(()),
-    };
-    let mut measured = 0usize;
     let piecewise = pieces.and_then(|name| {
+        let mut budget = ClipOutputBudget::new(name, read_budget());
         let read = inp.pieces(name, &mut |piece| {
             let all: Vec<usize> = (0..piece.features.len()).collect();
-            crate::control::uncounted(|| clip_rows(piece, &all, false, &mut out))?;
-            if out.features.len() <= measured.saturating_add(measured / 4) {
-                return Ok(());
-            }
-            measured = out.features.len();
-            within(&out, name)
+            crate::control::uncounted(|| clip_rows(piece, &all, false, &mut out, Some(&mut budget)))
         });
-        read.map(|read| read.and_then(|()| within(&out, name)))
+        read.map(|read| read.and_then(|()| budget.check_final(&out)))
     });
     match piecewise {
         Some(done) => done?,
-        None => clip_rows(ds, &rows(inp, p, "input", ds), true, &mut out)?,
+        None => clip_rows(ds, &rows(inp, p, "input", ds), true, &mut out, None)?,
     }
     let n = out.features.len();
     keep_source_crs(&mut out, ds, clip_ds);
@@ -21928,6 +21992,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Piecewise Clip checks retained byte growth rather than row count, so larger attributes on
+    /// fewer than 25% additional rows still stop before retaining further pieces, and takes its
+    /// output budget before the reader acquires its own live reservation.
+    #[test]
+    fn piecewise_clip_checks_byte_growth_and_snapshots_budget_before_visit() {
+        use std::cell::{Cell, RefCell};
+        struct PieceInputs {
+            schema: Dataset,
+            mask: Dataset,
+            pieces: Vec<Dataset>,
+            visited: Cell<usize>,
+            on_visit: Box<dyn Fn()>,
+        }
+        impl Inputs for PieceInputs {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                match layer {
+                    "input" => Some(&self.schema),
+                    "mask" => Some(&self.mask),
+                    _ => None,
+                }
+            }
+            fn selection(&self, _: &str) -> &[usize] {
+                &[]
+            }
+            fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+                if layer != "input" {
+                    return None;
+                }
+                (self.on_visit)();
+                for piece in &self.pieces {
+                    self.visited.set(self.visited.get() + 1);
+                    if let Err(e) = visit(piece) {
+                        return Some(Err(e));
+                    }
+                }
+                Some(Ok(()))
+            }
+        }
+        let mut mask = Dataset::new("mask", GeometryType::Polygon, vec![]);
+        mask.push(Some(sq(-1.0, -1.0, 20.0)), vec![]);
+        let fields = vec![Field::new("text", FieldType::Text)];
+        let schema = Dataset::new("input", GeometryType::Point, fields.clone());
+        let p = serde_json::json!({"input": "input", "clip": "mask"});
+
+        // Piece 1: 1,000 tiny rows. Piece 2: 200 rows (<25% row growth) each with 16 KiB text
+        // (~3.2 MiB, well over a 1 MiB budget). Piece 3 must never be visited.
+        let mut p1 = Dataset::new("input", GeometryType::Point, fields.clone());
+        for i in 0..1_000 {
+            p1.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.001, 0.5))), vec![Value::Text(String::new())]);
+        }
+        let mut p2 = Dataset::new("input", GeometryType::Point, fields.clone());
+        for i in 0..200 {
+            p2.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.001, 1.5))), vec![Value::Text("x".repeat(16_384))]);
+        }
+        let mut p3 = Dataset::new("input", GeometryType::Point, fields.clone());
+        p3.push(Some(Geometry::Point(Coord::new(0.5, 2.5))), vec![Value::Text("tail".into())]);
+        let inp = PieceInputs {
+            schema: schema.clone(),
+            mask: mask.clone(),
+            pieces: vec![p1, p2, p3],
+            visited: Cell::new(0),
+            on_visit: Box::new(|| {}),
+        };
+        let err = clip_on_with_budget(&inp, &p, Some(1), None, || 1 << 20).unwrap_err();
+        assert!(err.contains("read budget"), "{err}");
+        assert_eq!(inp.visited.get(), 2, "must refuse in piece 2 without visiting piece 3");
+
+        // Reader reservation drops the reported budget while pieces() runs; Clip must keep the
+        // budget evaluated before pieces() began so ~1 MiB of output fits a 2 MiB run budget.
+        thread_local! {
+            static BUDGET: RefCell<u64> = const { RefCell::new(2 << 20) };
+        }
+        BUDGET.with(|b| *b.borrow_mut() = 2 << 20);
+        let mut big = Dataset::new("input", GeometryType::Point, fields);
+        for i in 0..64 {
+            big.push(Some(Geometry::Point(Coord::new(f64::from(i) * 0.01, 0.5))), vec![Value::Text("x".repeat(16_384))]);
+        }
+        let inp = PieceInputs {
+            schema,
+            mask,
+            pieces: vec![big],
+            visited: Cell::new(0),
+            on_visit: Box::new(|| BUDGET.with(|b| *b.borrow_mut() = 256 << 10)),
+        };
+        let ok = clip_on_with_budget(&inp, &p, Some(1), None, || BUDGET.with(|b| *b.borrow())).unwrap();
+        assert_eq!(layer(ok).features.len(), 64);
     }
 
     /// Spatial Join (every match mode, one to one with merge rules, one to many, and only the
