@@ -1262,7 +1262,13 @@ fn label_priority(l: &Layer, p: &Value) -> Result<(Option<Option<String>>, Optio
             super::edit::kept_field(ds, &f.name, "a label priority")?;
         }
     }
+    // Read in place, a layer's values aren't judged: a field of another type than a number is said.
+    let not_number = |i: usize| ds.fields.get(i).is_some_and(|f| !f.ty.is_numeric());
     let note = match super::effects::weighs_nothing(text, &e, ds) {
+        Weighing::Weighs if ds.windowed && rustgis_data::query::given_field(&e, &not_number).is_some() => Some(NoticeText::format(
+            "{layer}: label priority {priority} isn't checked for numbers, as the layer is read in place, so it may rank none; give a numeric field or an expression of one",
+            [("layer", l.name.clone().into()), ("priority", text.to_owned().into())],
+        )),
         Weighing::Weighs => None,
         Weighing::Nothing(named) => {
             return Err(format!(

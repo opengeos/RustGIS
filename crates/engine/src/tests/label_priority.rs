@@ -106,6 +106,21 @@ fn a_priority_field_is_taken_by_its_name() {
     assert_eq!(priority(&s, "Cities"), (None, false));
 }
 
+/// A layer read in place isn't read whole to see that its text holds numbers: a priority by a text
+/// field is kept and said; by a numeric one, only kept.
+#[test]
+fn a_text_priority_on_a_layer_read_in_place_is_kept_and_said_unchecked() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().dataset.windowed = true;
+    for (by, unchecked) in [("name", true), ("pop_max", false)] {
+        let mark = s.notice_mark();
+        place(&mut s, json!({"priorityField": by})).unwrap();
+        assert!(priority(&s, "Cities").0.is_some());
+        assert_eq!(said(&s, mark).iter().any(|n| n.contains("it may rank none")), unchecked, "{by}: {:?}", said(&s, mark));
+    }
+}
+
 /// A priority by a field converted to dates would rank none: the conversion is refused.
 #[test]
 fn a_priority_field_is_not_converted_to_dates() {

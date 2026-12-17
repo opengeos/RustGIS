@@ -4869,6 +4869,19 @@ impl Labeling {
         })
     }
 
+    /// The notes for label settings `ds` can't give, kept until the fields return: callout lines
+    /// ([`Labeling::callout_lines_note`]) and priorities (#4826).
+    pub fn unread_notes(&self, ds: &Dataset) -> impl Iterator<Item = rustgis_data::loss::Note> + use<> {
+        let n = self.priorities_unread(ds);
+        let priorities = (n > 0).then(|| {
+            rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedLabelPriority,
+                format!("{n} label class(es) have a priority that doesn't read on the fields the layer gives now, so their labels are placed as without one until the fields return"),
+            )
+        });
+        self.callout_lines_note(ds).into_iter().chain(priorities)
+    }
+
     /// Takes the callout line setting off every class `unread` says of, returning their names: it is
     /// saved data, so each one is said, whether or not the class draws lines at the moment.
     pub fn drop_callout_lines(&mut self, unread: impl Fn(&[String; 2]) -> bool) -> Vec<String> {
