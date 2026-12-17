@@ -1254,6 +1254,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.step();
     h.step();
     assert_eq!(pending(&h), 0);
+    assert!(h.state().workflow.error.as_deref().is_some_and(|e| e.contains("dropped")));
     // So does another map, even with a layer of the same name.
     click(&mut h, 0.5, 1.75);
     assert_eq!(pending(&h), 1);
@@ -1314,9 +1315,11 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.state_mut().workflow.georef = rows("0 0 10 50\n4 4 10.02 49.98\n");
     h.state_mut().workflow.transform = String::new();
     h.step();
+    let mark = h.state().session.notice_mark();
     h.get_by_label("Apply Control Points").click();
     h.step();
     h.step();
+    assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("new pixel grid")));
     let placed = raster(&mut h).data.clone().unwrap();
     assert_eq!(h.state().workflow.georef[1].1[..2], ["2", "2"].map(String::from));
     h.get_by_label("Apply Control Points").click();

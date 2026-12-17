@@ -431,6 +431,9 @@ fn georef_pick(app: &mut RustGisApp) {
         .georef_image
         .as_ref()
         .is_some_and(|((map, layer, on), ..)| (*map, layer) != (target.0, &target.1) || !on.ptr_eq(&target.2));
+    if other_layer {
+        app.workflow.error = Some(tl!("The layer or map changed, so the image point was dropped; pick it again").to_string());
+    }
     if !other_layer && app.workflow.georef_image.is_none() {
         let found = image_position(app, first);
         app.workflow.error = found.as_ref().err().cloned();
@@ -686,8 +689,8 @@ fn place_layer(app: &mut RustGisApp, p: Value) {
         let r = app.session.map().layer_by_name(&app.workflow.layer)?.raster.as_ref()?.data.as_ref()?;
         Some((r.file_pixels(), r.file_origin()))
     };
-    // The applied raster is a fresh grid read at every pixel (the engine's `rebuild`): the old held
-    // pixels are its file's, so the rows move by the grid from before the run.
+    // The applied raster is a fresh step-1 grid of the held pixels (the engine's `rebuild`), so each
+    // row moves from the file's pixels to the old held grid's.
     let was = grid(app);
     run(app, "raster.georeference", p);
     let Some(((sx, sy), (ox, oy))) = was.filter(|was| grid(app).is_some_and(|now| now != *was)) else { return };
@@ -699,6 +702,9 @@ fn place_layer(app: &mut RustGisApp, p: Value) {
     for (_, [col, row, ..]) in &mut app.workflow.georef {
         move_cell(col, ox, sx);
         move_cell(row, oy, sy);
+    }
+    if !app.workflow.georef.is_empty() {
+        app.session.notify(tl!("The control points moved to the raster's new pixel grid"), false);
     }
 }
 
