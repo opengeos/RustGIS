@@ -446,7 +446,10 @@ mod tests {
         assert_eq!(c.starts, 4);
         assert_eq!(
             c.of(&ctx, "n >", "u", &ds, false),
-            Shown::Invalid("expected a value, found the end of the expression".into()),
+            Shown::Invalid(
+                rustgis_engine::data::error::ErrorCode::InvalidExpression
+                    .message("A value is missing at the end of the expression.\n\nexpected a value, found the end of the expression",)
+            ),
             "no count for a clause that doesn't read"
         );
         assert_eq!(c.starts, 4);
