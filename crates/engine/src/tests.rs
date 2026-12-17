@@ -4416,6 +4416,89 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
     }
 }
 
+/// Shaded Relief's Z factor adjusted to the scale (#4000) is set (with ArcGIS Pro's defaults),
+/// kept when left out, changed by `zPower` and `zPixelFactor`, refused by name for another text,
+/// a value outside its range or a power or factor without `"adjusted"`, saved only when set (with
+/// its capability), and off again with null or `"none"`.
+#[test]
+fn shaded_relief_keeps_its_z_factor_adjusted_to_the_scale() {
+    let mut s = with_raster();
+    let adjust = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { z_adjust, .. }) => *z_adjust,
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 2})).unwrap();
+    assert_eq!(adjust(&s), None);
+    assert!(!saved(&mut s).contains("z_adjust") && !saved(&mut s).contains("shaded-relief-z-scaling"), "none saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted"})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT));
+    assert!(saved(&mut s).contains("shaded-relief-z-scaling"), "required by name once set");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT), "left out, kept");
+    // Undone like any symbology change: back to the one before, then to none.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 1.0})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT), "the power undone");
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(adjust(&s), None, "the adjustment undone");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted"})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 0.8, "zPixelFactor": 0.05})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.05 }), "kept adjusted, new numbers");
+    for bad in [
+        json!({"zScaling": "stretched"}),
+        json!({"zScaling": 1}),
+        json!({"zPower": -1}),
+        json!({"zPower": 2.5}),
+        json!({"zPixelFactor": 1001}),
+        json!({"zPixelFactor": "big"}),
+    ] {
+        let mut params = json!({"type": "shadedRelief"});
+        params.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let e = s.run("raster.symbology", &params).unwrap_err();
+        assert!(e.contains("\"z"), "{bad}: {e}");
+        assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.05 }), "{bad}: refused, nothing changed");
+    }
+    // A null number is its default, not the layer's own, so a preset lights every layer alike.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted", "zPower": null, "zPixelFactor": null})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust::DEFAULT));
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPower": 0.8, "zPixelFactor": 0.05})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zPixelFactor": null})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.8, factor: 0.024 }), "only the null one goes to its default");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": null})).unwrap();
+    assert_eq!(adjust(&s), None);
+    assert!(!saved(&mut s).contains("shaded-relief-z-scaling"));
+    // Without "adjusted", a power or factor is refused rather than dropped.
+    for params in [json!({"zPower": 0.7}), json!({"zScaling": "none", "zPixelFactor": 0.02})] {
+        let mut p = json!({"type": "shadedRelief"});
+        p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        let e = s.run("raster.symbology", &p).unwrap_err();
+        assert!(e.contains("\"zScaling\": \"adjusted\""), "{params}: {e}");
+        assert_eq!(adjust(&s), None);
+    }
+}
+
+/// A saved relief preset keeps a Z factor adjusted to the scale (#4000), with its power and factor,
+/// and applying it brings it back; a preset without it turns it off.
+#[test]
+fn a_relief_preset_keeps_the_z_factor_adjusted_to_the_scale() {
+    let mut s = with_raster();
+    let adjust = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { z_adjust, .. }) => *z_adjust,
+        other => panic!("{other:?}"),
+    };
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": "adjusted", "zPower": 0.7, "zPixelFactor": 0.03})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Scaled"})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zScaling": null})).unwrap();
+    assert_eq!(adjust(&s), None);
+    s.run("raster.reliefPreset", &json!({"preset": "Scaled"})).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 0.7, factor: 0.03 }));
+    // A built-in preset says nothing of it: the layer's goes back to none.
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(adjust(&s), None);
+}
+
 /// Shaded Relief's light adapted to the landforms (#3149) is set, kept when left out, refused by
 /// name outside 0 to 45 (never brought into it), saved only when set, and back when the project is
 /// opened again; null or 0 is one light again, which saves nothing new. The relief is then drawn
@@ -4490,6 +4573,51 @@ fn shaded_relief_keeps_its_adapted_light() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
     assert_eq!(adapt(&Session::new(fixture.clone())), 30.0);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-adapt"]));
+}
+
+/// The fixture of a Shaded Relief with a Z factor adjusted to the scale (#4000) reads back as
+/// saved, requiring its capability by name; one with a power or factor outside what the command
+/// takes is set to the nearest as the project opens, and said with the loss code, while the one
+/// inside the range says nothing.
+#[test]
+fn a_z_scaling_in_a_file_reads_back_and_one_out_of_range_is_set_within_it_and_said() {
+    use rustgis_map::RasterRenderer;
+    let adjust = |s: &Session| match s.map().layers[0].raster.as_ref().map(|r| &r.style.renderer) {
+        Some(RasterRenderer::ShadedRelief { z_adjust, .. }) => *z_adjust,
+        other => panic!("{other:?}"),
+    };
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_z_scaling.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-z-scaling"]));
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, fixture).unwrap();
+    assert_eq!(adjust(&quiet), Some(rustgis_map::raster::ZAdjust::DEFAULT));
+    assert!(quiet.notices.iter().all(|n| !n.text.contains("Z scaling")), "{:?}", quiet.notices);
+    let odd = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_z_scaling_out_of_range.rgis")).unwrap();
+    let mut s = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut s, odd).unwrap();
+    assert_eq!(adjust(&s), Some(rustgis_map::raster::ZAdjust { power: 2.0, factor: 0.0 }), "past the range to its end, below 0 to 0");
+    let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("Z scaling")).collect();
+    assert_eq!(said.len(), 1, "{:?}", s.notices);
+    assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::ChangedRepaired));
+}
+
+/// The Z scaling given to a renderer that isn't a Shaded Relief is passed over, and said; `null` and
+/// `"none"` ask nothing of it.
+#[test]
+fn a_z_scaling_given_to_another_renderer_is_said_ignored() {
+    let mut s = with_raster();
+    let said = |s: &mut Session, p: Value| {
+        let mark = s.notice_mark();
+        s.run("raster.symbology", &p).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.text.contains("Z factor only")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        said(&mut s, json!({"type": "stretch", "zScaling": "adjusted", "zPower": 0.7})),
+        ["zScaling, zPower ignored: they scale a Shaded Relief's Z factor only"]
+    );
+    assert!(said(&mut s, json!({"type": "stretch", "zScaling": null})).is_empty());
+    assert!(said(&mut s, json!({"type": "stretch", "zScaling": "none"})).is_empty());
+    assert!(said(&mut s, json!({"type": "shadedRelief", "zScaling": "adjusted"})).is_empty());
 }
 
 /// A Shaded Relief's light adapted to the landforms outside 0 to 45° in a file (written by hand)
@@ -17857,9 +17985,51 @@ fn stac_download_saves_each_items_asset() {
     let long = "n".repeat(170);
     let (base, _) = serve_stac_items(&[&long]);
     let mark = s.notice_mark();
-    s.run("stac.download", &json!({"items": [{"url": format!("{base}/{long}.json")}], "folder": dir})).unwrap();
+    let r = s.run("stac.download", &json!({"items": [{"url": format!("{base}/{long}.json")}], "folder": dir})).unwrap();
+    assert_eq!(r["downloaded"].as_u64(), Some(1), "{r}");
     let notices = s.notices_since(mark);
     assert!(notices.iter().any(|n| n.loss() == Some(LossCode::ChangedCut)), "{notices:?}");
+    // An upper-case HTTP scheme is accepted (both item URL and absolute asset href), and a
+    // repeated item in one call saves one file.
+    let (base, _) = serve_stac_items(&["upper"]);
+    let upper = base.replacen("http://", "HTTP://", 1);
+    let r = s
+        .run(
+            "stac.download",
+            &json!({"items": [{"url": format!("{upper}/upper.json")}, {"url": format!("{upper}/upper.json")}], "folder": dir}),
+        )
+        .unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["files"].as_array().map(Vec::len)), (Some(1), Some(1)), "{r}");
+    let (asset_base, _) = serve_files(vec![("/abs.tif".into(), b"abs".to_vec())]);
+    let abs_item = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "abs-upper",
+        "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+        "assets": {"data": {"href": format!("{}/abs.tif", asset_base.replacen("http://", "HTTP://", 1)), "type": "image/tiff", "roles": ["data"]}},
+    });
+    let (item_base, _) = serve_files(vec![("/abs.json".into(), abs_item.to_string().into_bytes())]);
+    let r_abs = s.run("stac.download", &json!({"items": [{"url": format!("{item_base}/abs.json")}], "folder": dir})).unwrap();
+    assert_eq!(r_abs["downloaded"].as_u64(), Some(1), "{r_abs}");
+    // Non-string `asset` (top-level or per-item) is refused instead of falling back silently.
+    let bad_top = s.run("stac.download", &json!({"items": [url("a")], "asset": 5, "folder": dir})).unwrap_err();
+    assert!(bad_top.contains("asset must be a key name"), "{bad_top}");
+    let bad_item =
+        s.run("stac.download", &json!({"items": [{"url": format!("{item_base}/abs.json"), "asset": ["red"]}], "folder": dir})).unwrap_err();
+    assert!(bad_item.contains("asset must be a key name"), "{bad_item}");
+    // A non-regular entry at the target path (e.g. a directory or dangling symlink) is refused
+    // and left untouched.
+    let path = std::path::PathBuf::from(r["files"][0].as_str().unwrap());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let why = s.run("stac.download", &json!({"items": [{"url": format!("{upper}/upper.json")}], "folder": dir})).unwrap_err();
+    assert!(why.contains("not a regular file") && path.is_dir(), "{why}");
+    std::fs::remove_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("missing-target.tif"), &path).unwrap();
+        let why = s.run("stac.download", &json!({"items": [{"url": format!("{upper}/upper.json")}], "folder": dir})).unwrap_err();
+        assert!(why.contains("not a regular file") && path.symlink_metadata().is_ok(), "{why}");
+        std::fs::remove_file(&path).unwrap();
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -26213,6 +26383,44 @@ fn las_bytes(points: &[(f64, f64, f64, u8)]) -> Vec<u8> {
         b.extend_from_slice(&r);
     }
     b
+}
+
+#[test]
+fn lidar_grid_budget_reaches_public_commands_without_outputs() {
+    use rustgis_data::error::ErrorCode;
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell, raster::Crs};
+
+    let mut s = Session::new(Project::default());
+    let mut points = Dataset::new(
+        "Cloud",
+        GeometryType::Point,
+        vec![Field::new("z", FieldType::Double), Field::new("classification", FieldType::Integer)],
+    );
+    points.held_in = Crs::Epsg(32618);
+    points.crs = Some(points.held_in);
+    for offset in [0., 6000.] {
+        points.push(Some(Geometry::Point(Coord::new(500000. + offset, 4500000. + offset))), vec![Cell::Float(8.), Cell::Int(2)]);
+    }
+    s.map_mut().add_dataset(points);
+    let before = s.project.saved_text(None).unwrap().0;
+    let undo = s.undo_depth();
+    for command in ["gp.run", "lidar.grid"] {
+        let params = json!({"input":"Cloud", "cellSize":1, "radius":1});
+        let params = if command == "gp.run" { json!({"tool":"lidarGrid", "params":params}) } else { params };
+        let error = s.run(command, &params).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::MemoryBudgetExceeded), "{command}: {error}");
+        assert!(error.contains("6,001 × 6,001 cells") && error.contains("Allowed cell count:"), "{error}");
+        assert_eq!(s.undo_depth(), undo);
+        assert_eq!(s.map().layers.len(), 1);
+        assert_eq!(s.project.saved_text(None).unwrap().0, before);
+    }
+    // The suggested larger cells allow a tiny grid, with the same points and no reference raster.
+    let result = s.run("gp.run", &json!({"tool":"lidarGrid", "params":{"input":"Cloud", "cellSize":6000, "radius":1}})).unwrap();
+    assert_eq!(result["layers"].as_array().unwrap().len(), 2);
+    assert_eq!(s.map().layers.len(), 3);
+    assert_eq!(s.undo_depth(), undo + 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
 }
 
 /// LiDAR point clouds: read in place (a project keeps the file's path, not its points), coloured
