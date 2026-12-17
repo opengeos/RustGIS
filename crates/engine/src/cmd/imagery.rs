@@ -3378,9 +3378,11 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
     // A layer read in place from a file holds a small overview: the heights a distance, a height
     // and a volume read are the file's under the points, or the run says it read the overview
     // (#4740).
+    // A call its points refuse reads nothing and says nothing: its own checks below give the error.
     let read = match (&held, kind) {
-        (Some(_), "distance" | "volume") => Some(super::workspace::ground(s, p, &[&pts], "raster.measure")?),
-        (Some(_), "height") => Some(super::workspace::ground(s, p, &[pts.get(..2).unwrap_or(&pts)], "raster.measure")?),
+        (Some(_), "distance") if pts.len() >= 2 => Some(super::workspace::ground(s, p, &[&pts], "raster.measure")?),
+        (Some(_), "volume") if pts.len() >= 3 => Some(super::workspace::ground(s, p, &[&pts], "raster.measure")?),
+        (Some(_), "height") if pts.len() >= 2 => Some(super::workspace::ground(s, p, &[&pts[..2]], "raster.measure")?),
         _ => None,
     };
     let dem: Option<&Raster> = match &read {
@@ -3473,9 +3475,16 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
             }
             let base = f(p, "base");
             let rings = vec![pts.clone()];
-            let (cx, cy) = d.cell_size_ground_m();
-            // A geographic raster's cells are degrees, measured on the Earth: on the map's body.
-            let (cx, cy) = if d.crs.is_geographic() { (body.length(cx), body.length(cy)) } else { (cx, cy) };
+            // A geographic raster's cells are degrees, measured on the Earth: on the map's body, at
+            // the latitude of the raster the layer holds, not of the part of its file read, so a
+            // part measures its cells as the whole does.
+            let (cx, cy) = match &held {
+                Some(whole) if d.crs.is_geographic() => {
+                    let (cx, cy) = d.cell_size_m_on(&whole.extent());
+                    (body.length(cx), body.length(cy))
+                }
+                _ => d.cell_size_ground_m(),
+            };
             let (mut above, mut below, mut n, mut lowest) = (0.0, 0.0, 0usize, f64::INFINITY);
             let mut cells = Vec::new();
             let mut e = Extent::EMPTY;
