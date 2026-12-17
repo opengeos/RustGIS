@@ -103,6 +103,7 @@ mod plugin_summaries;
 mod frame_export_limits;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod inverted_polygons;
 mod keyframe_turn;
 mod label_convert_callout;
 mod label_convert_sites;
@@ -12560,6 +12561,30 @@ fn shift_and_scale_leaves_out_the_points_switched_off() {
         let with_transform = s.run("raster.georeference", &json!({"layer": "again", "points": points, "transform": "affine"})).unwrap_err();
         assert_eq!(error, with_transform);
     }
+}
+
+/// #4800: shift and scale reads the points in the file's pixels, as a transform does, also on a raster
+/// read at a step.
+#[test]
+fn shift_and_scale_takes_the_files_pixels_on_a_raster_read_at_a_step() {
+    let mut s = world();
+    scan_layer(&mut s, "whole");
+    let id = s.map().layer_by_name("whole").unwrap().id;
+    s.run("raster.georeference", &json!({"layer": "whole", "points": [[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]})).unwrap();
+    let wanted = s.map().layer(id).unwrap().extent();
+    scan_layer(&mut s, "reduced");
+    let id = s.map().layer_by_name("reduced").unwrap().id;
+    let raster = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+    let held = (*raster.data.take().unwrap()).clone();
+    raster.data = Some(std::sync::Arc::new(held.read_at_step(2, (200, 160))));
+    let points = json!({"layer": "reduced", "points": [[0, 0, 10.0, 50.0], [200, 160, 10.1, 49.92]]});
+    s.run("raster.georeference", &points).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
+    // It keeps the file's grid, so the same points place it the same again.
+    let placed = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    assert_eq!((placed.file_pixels(), placed.overview), ((2.0, 2.0), Some((200, 160))));
+    s.run("raster.georeference", &points).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
 }
 
 /// #4714: a typed coordinate system's note is said once for a warp made ahead, as for one made here: the
@@ -39979,7 +40004,10 @@ fn exports_run_on_another_thread() {
     let at = |name: &str| dir.join(name).display().to_string();
     s.run("layer.addDataText", &json!({"fileName": "ranks.csv", "text": "name,score\na,1\nb,3\nc,3\n"})).unwrap();
     s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
     for (command, file, p) in [
+        ("animation.export", "animation.zip", json!({"fps": 2, "width": 64, "height": 64})),
         ("data.convert", "converted.geojson", json!({"layer": "Cities", "format": "geojson"})),
         ("data.convert", "converted.wkt.csv", json!({"layer": "Cities", "format": "wkt"})),
         ("share.exportMap", "map.png", json!({"width": 64, "height": 48})),
@@ -47146,7 +47174,12 @@ fn an_animation_says_when_its_frames_cant_fit_the_view() {
     let said = |s: &mut Session, w: u32, h: u32| {
         let mark = s.notice_mark();
         s.run("animation.export", &json!({"path": dir.join(format!("a-{w}.zip")), "fps": 1, "width": w, "height": h})).unwrap();
-        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("zoom")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
+        let said = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.text.contains("can't zoom out"))
+            .map(|n| (n.text.clone(), n.loss()))
+            .collect::<Vec<_>>();
         // Each is the loss of the view's extent, which --strict, scripts and agents see.
         assert!(said.iter().all(|(_, code)| *code == Some(rustgis_data::loss::LossCode::DroppedViewExtent)), "{said:?}");
         said.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
@@ -47916,6 +47949,17 @@ fn database_retry_does_not_hide_another_maps_same_layer_id() {
     assert_eq!(s.notices.len(), count);
     assert_eq!(a.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(b.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The app tried both by itself: their Needs attention rows say it, with no toast. A login's
+    // own failure answers the user, so it keeps its toast.
+    let read_failures = |s: &Session, name: &str| -> Vec<bool> {
+        s.notices.iter().filter(|n| n.error && n.text.contains(name)).map(|n| n.is_source_attention()).collect()
+    };
+    assert_eq!(read_failures(&s, "Retried A"), [true]);
+    assert_eq!(read_failures(&s, "Unretried B"), [true]);
+    s.map_mut().layers[0].source.as_mut().unwrap().require_reconnect();
+    s.notices.clear();
+    let _ = s.run("connection.login", &json!({"id":"Database A","password":"test password"}));
+    assert_eq!(read_failures(&s, "Retried A"), [false], "{:?}", s.notices);
 }
 
 /// Every copy of a layer duplicated while it opened takes what landed; each open is said once.

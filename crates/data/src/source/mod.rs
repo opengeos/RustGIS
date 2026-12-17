@@ -1122,7 +1122,14 @@ impl AreaQuery {
 
 /// Reads an ordinary vector dataset within a box in the file's coordinates. The range driver
 /// retries the reader as bytes land, on the fetcher's callback thread or the browser event loop.
-pub fn read_url_extent(url: &str, extent: Extent, filter: Option<String>, done: Box<dyn FnOnce(Result<(Dataset, ReadReport)>) + Send>) {
+/// `columns` are a GeoParquet's nested columns read as fields too ([`FeatureSource::read_columns`]).
+pub fn read_url_extent(
+    url: &str,
+    extent: Extent,
+    filter: Option<String>,
+    columns: Vec<String>,
+    done: Box<dyn FnOnce(Result<(Dataset, ReadReport)>) + Send>,
+) {
     let file = remote::file(url);
     let input = file.clone();
     let progress = crate::progress::current();
@@ -1130,7 +1137,8 @@ pub fn read_url_extent(url: &str, extent: Extent, filter: Option<String>, done: 
         file,
         std::sync::Arc::new(move || {
             read_area_with_progress(progress.clone(), || {
-                let src = open_file_for(input.clone(), true)?;
+                let mut src = open_file_for(input.clone(), true)?;
+                read_columns_of(src.as_mut(), &columns)?;
                 read_area(src.as_ref(), extent, filter.as_deref(), true)
             })
         }),
@@ -1138,16 +1146,38 @@ pub fn read_url_extent(url: &str, extent: Extent, filter: Option<String>, done: 
     );
 }
 
-/// Reads the same area after a server or file that cannot be read by range was downloaded.
-pub fn read_downloaded_extent(url: &str, bytes: Vec<u8>, extent: Extent, filter: Option<&str>) -> Result<(Dataset, ReadReport)> {
+/// Why `"columns"` is refused for a source that has no nested columns to read (#3889).
+pub const ONLY_GEOPARQUET_COLUMNS: &str = "\"columns\" reads nested columns of a GeoParquet file only";
+
+/// `src` reading the nested `columns` as fields too; refused for a source that has none to read.
+fn read_columns_of(src: &mut dyn FeatureSource, columns: &[String]) -> Result<()> {
+    if columns.is_empty() || src.read_columns(columns) {
+        return Ok(());
+    }
+    Err(DataError::Format(ONLY_GEOPARQUET_COLUMNS.into()))
+}
+
+/// Reads the same area after a server or file that cannot be read by range was downloaded, with
+/// the nested `columns` of a GeoParquet.
+pub fn read_downloaded_extent(
+    url: &str,
+    bytes: Vec<u8>,
+    extent: Extent,
+    filter: Option<&str>,
+    columns: &[String],
+) -> Result<(Dataset, ReadReport)> {
     read_area_with_progress(crate::progress::current(), || {
         let name = url_name(url);
         let path = crate::login_address::inner(crate::s3_address::inner(url)).split(['?', '#']).next().unwrap_or(url);
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".fgb") {
-            read_area(&fgb::FgbSource::open_area_bytes(bytes, &name)?, extent, filter, false)
+            let mut src = fgb::FgbSource::open_area_bytes(bytes, &name)?;
+            read_columns_of(&mut src, columns)?;
+            read_area(&src, extent, filter, false)
         } else if lower.ends_with(".parquet") || lower.ends_with(".geoparquet") {
-            read_area(&parquet::ParquetSource::open_bytes(bytes, &name)?, extent, filter, false)
+            let mut src = parquet::ParquetSource::open_bytes(bytes, &name)?;
+            read_columns_of(&mut src, columns)?;
+            read_area(&src, extent, filter, false)
         } else {
             Err(DataError::Unsupported(crate::diagnostics::message_with_address(
                 url,
@@ -2201,6 +2231,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                     notes.extend(passed_over("its WKT1 definition"));
                 }
                 notes.extend(note.map(|n| n.prefixed(what)));
+                notes.extend(named.and_then(crate::raster::wkt::vertical_note).map(|n| n.prefixed(what)));
                 return Some(Ok(Reproject::from_crs(crs, notes)));
             }
             // Another body's system that can't be read: not returned here, as the definition path
@@ -2215,6 +2246,8 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
                 if let Some(note) = named.and_then(|d| crate::raster::wkt::unapplied_note(d, crs)) {
                     notes.push(note.prefixed(what));
                 }
+                // Nor is a vertical system the definition gives after its own kept.
+                notes.extend(named.and_then(crate::raster::wkt::vertical_note).map(|n| n.prefixed(what)));
                 return Some(Ok(Reproject::from_crs(crs, notes)));
             }
         }
@@ -2230,7 +2263,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
     if let Some(mut definition) = definition {
         // The definition read is the WKT2 whenever there is one.
         let from_wkt2 = wkt2.is_some();
-        let mut read = crate::raster::wkt::read_wkt(definition);
+        let mut read = crate::raster::wkt::read_wkt_noted(definition);
         // A WKT2 this build can't read gives way to the WKT1 definition, which should define the
         // same system. Said, as the two may differ.
         if let Err(e) = &read
@@ -2245,11 +2278,11 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
             }
             notes.push(format!("{what}: its WKT2 definition can't be read ({e}), so its WKT1 definition is used"));
             definition = wkt1;
-            read = crate::raster::wkt::read_wkt(wkt1);
+            read = crate::raster::wkt::read_wkt_noted(wkt1);
         }
         let crs = match read {
-            Ok((crs, note)) => {
-                notes.extend(note.map(|n| n.prefixed(what)));
+            Ok((crs, said)) => {
+                notes.extend(said.into_iter().map(|n| n.prefixed(what)));
                 // An IAU code names another body's system, so an Earth definition read in its
                 // place is said.
                 if !crs.is_planetary()
