@@ -921,8 +921,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   its value. A line's repeated labels share its value, so those of a higher line come before a lower
   line's first (`labels.placement={"layer": "Cities", "priorityField": "pop_max"}`, with
   `"priorityReversed": true` for the lowest first; the command also takes an expression, as
-  `"pop_max / area"`, and `null` is none). Delete Field removes a priority that read the field, with
-  a notice, and Convert To Annotation keeps none.
+  `"pop_max / area"`, and `null` is none). Delete Field removes a priority that read the field, and
+  a style or symbology put on a layer that can't rank by its priority leaves it out, each with a
+  notice; Convert To Annotation keeps none.
 - **Obstacle weight** (Labeling pane › Position, under Priority field, for a layer with points,
   lines or polygons): how much labels keep off a layer's points, lines and polygons (0 to 10, 0 to start
   with: no obstacle). A label whose class's **Weight** isn't above it isn't placed over one of

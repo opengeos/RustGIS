@@ -135,7 +135,7 @@ fn the_priority_comes_before_the_area_and_after_a_moved_label() {
 /// class has; without a priority every line's first label comes before any repeat.
 #[test]
 fn a_lines_repeats_share_its_rank() {
-    let place = |ranks: [f64; 2]| {
+    let place = |ranks: [Rank; 2]| {
         // The river's repeat lands where the brook's only label does.
         let offers = [("River", 100.0, 1, 0), ("River", 400.0, 1, 1), ("Brook", 404.0, 2, 0)].map(|(text, x, fid, i)| {
             let mut c: Candidate = (tests::label(text, x, None, 0.0), 1e12 - i as f64, (1, fid, 0, i)).into();
@@ -146,9 +146,9 @@ fn a_lines_repeats_share_its_rank() {
         x.sort();
         x
     };
-    assert_eq!(place([LabelRank::NONE; 2]), ["Brook", "River"]);
-    assert_eq!(place([2.0, 1.0]), ["River", "River"]);
-    assert_eq!(place([1.0, 2.0]), ["Brook", "River"]);
+    assert_eq!(place([Rank::NONE; 2]), ["Brook", "River"]);
+    assert_eq!(place([2.0.into(), 1.0.into()]), ["River", "River"]);
+    assert_eq!(place([1.0.into(), 2.0.into()]), ["Brook", "River"]);
 }
 
 /// A layer drawn in chunks reads the field its priority names, and a layer whose labels are off

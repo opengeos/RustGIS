@@ -426,7 +426,7 @@ use rustgis_data::query::Env;
 use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::globe::{V3, densify};
-use rustgis_map::label_by::LabelRank;
+use rustgis_map::label_by::{LabelRank, Rank};
 use rustgis_map::layout::TextAlign;
 use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Rgba, Symbol};
 pub use text::{covers_quietly, halo_reach};
@@ -3105,8 +3105,8 @@ struct Candidate {
     /// the class listed first, has the greater. Above 0 for a layer's label.
     tier: f64,
     /// Its class's priority for its feature (#4826): compared only within its tier.
-    /// [`LabelRank::NONE`] without one.
-    rank: f64,
+    /// [`Rank::NONE`] without one.
+    rank: Rank,
     priority: f64,
     key: rustgis_map::LabelKey,
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
@@ -3363,7 +3363,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             label,
             weight,
             tier: 0.0,
-            rank: LabelRank::NONE,
+            rank: Rank::NONE,
             priority,
             key,
             alternatives: Vec::new(),
@@ -9672,7 +9672,7 @@ fn render_frame_attempt(
                         // and share its rank: a line that ranks higher has them all first.
                         let weight = if moved.is_some() { PLACED_FIRST } else { class.weight };
                         let tier = (n_layers - li) as f64 * 1e12 - ci as f64 * 1e9;
-                        let rank = label_ranks.get(ci).and_then(Option::as_ref).map_or(LabelRank::NONE, |r| r.of(ds_ptr, row));
+                        let rank = label_ranks.get(ci).and_then(Option::as_ref).map_or(Rank::NONE, |r| r.of(ds_ptr, row));
                         let pri = tier + area;
                         let last = places.len().saturating_sub(1);
                         for (n, (i, mut lx, mut ly, mut angle, mut glyphs)) in places.into_iter().enumerate() {
@@ -15007,7 +15007,7 @@ mod tests {
             label: label("Taken", 100.0, None, 0.0),
             weight: 5,
             tier: 0.0,
-            rank: LabelRank::NONE,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -15062,7 +15062,7 @@ mod tests {
             label: base.clone(),
             weight: 5,
             tier: 0.0,
-            rank: LabelRank::NONE,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -15112,7 +15112,7 @@ mod tests {
             label: base,
             weight: 5,
             tier: 0.0,
-            rank: LabelRank::NONE,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -15148,7 +15148,7 @@ mod tests {
             label: PlacedLabel { x, y, ..label("Paris", 0.0, None, 0.0) },
             weight: 5,
             tier: 0.0,
-            rank: LabelRank::NONE,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -15214,7 +15214,7 @@ mod tests {
                         label: l,
                         weight: 5,
                         tier: 0.0,
-                        rank: LabelRank::NONE,
+                        rank: Rank::NONE,
                         priority: -f64::from(i),
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,

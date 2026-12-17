@@ -153,17 +153,35 @@ impl LabelRank {
         Some(LabelRank { by, reversed: class.priority_reversed, env })
     }
 
-    /// The row's rank: the greater is placed first. [`LabelRank::NONE`] where the priority gives no
+    /// The row's rank: the greater is placed first. [`Rank::NONE`] where the priority gives no
     /// number, reversed or not.
-    pub fn of(&self, ds: &Dataset, row: usize) -> f64 {
-        let v = query::value(&self.by, ds, row, &self.env).as_f64().filter(|v| v.is_finite());
-        let signed = v.map(|v| if self.reversed { -v } else { v });
+    pub fn of(&self, ds: &Dataset, row: usize) -> Rank {
+        let v = query::value(&self.by, ds, row, &self.env);
+        let Some(number) = v.as_f64().filter(|v| v.is_finite()) else { return Rank::NONE };
+        let Rank(number, whole) = if let Value::Int(whole) = v { Rank(number, whole) } else { number.into() };
         // (`+ 0.0`: 0 and -0 are one rank.)
-        signed.map_or(Self::NONE, |v| v + 0.0)
+        if self.reversed { Rank(-number + 0.0, !whole) } else { Rank(number, whole) }
     }
+}
 
+/// A label's rank in its class: the number its priority gives, and that number whole, which tells
+/// apart integers past 2^53 that are one `f64`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rank(f64, i64);
+
+impl Rank {
     /// The rank of a label without one: below any number's.
-    pub const NONE: f64 = f64::NEG_INFINITY;
+    pub const NONE: Rank = Rank(f64::NEG_INFINITY, 0);
+
+    pub fn total_cmp(&self, other: &Rank) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
+    }
+}
+
+impl From<f64> for Rank {
+    fn from(v: f64) -> Rank {
+        Rank(v + 0.0, v as i64)
+    }
 }
 
 #[cfg(test)]
@@ -269,10 +287,17 @@ mod tests {
         assert_eq!(order(&class), [4, 0, 1, 2, 3, 5]);
         class.priority_reversed = true;
         assert_eq!(order(&class), [1, 0, 4, 2, 3, 5]);
-        class.priority = Some("0".into());
-        let reversed = rank(&class).unwrap().of(&ds, 0);
-        class.priority_reversed = false;
-        assert_eq!(reversed.to_bits(), rank(&class).unwrap().of(&ds, 0).to_bits());
+        // 0 and -0 are one rank; whole numbers past 2^53 are two.
+        for reversed in [true, false] {
+            class.priority_reversed = reversed;
+            let mut of = |priority: &str| {
+                class.priority = Some(priority.into());
+                rank(&class).unwrap().of(&ds, 0)
+            };
+            assert!(of("0").total_cmp(&of("0 * -1.5")).is_eq());
+            let (more, less) = (of("9007199254740993"), of("9007199254740992"));
+            assert_eq!(more.total_cmp(&less).is_lt(), reversed, "{more:?} {less:?}");
+        }
     }
 
     /// The bound counts characters, as the parser's does: 4,000 CJK characters (12,000 bytes)

@@ -12,7 +12,7 @@ fn curved(line: &[(f32, f32)]) -> Candidate {
         label: PlacedLabel { x, y, ..label("road", x, None, 0.0) },
         weight: 5,
         tier: 0.0,
-        rank: LabelRank::NONE,
+        rank: Rank::NONE,
         priority: 1.0,
         row: 0,
         remove_duplicates: None,

@@ -1052,8 +1052,13 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
     let by = lost.filter(|_| l.labels.default.visible && !no_field).map(|lost| {
         format!("{}'s style labels with the Default class's field and text symbol ({}); {lost}.", l.name, l.labels.default.field)
     });
-    for text in text.into_iter().chain(by) {
+    if let Some(text) = text {
         s.notify(text, false);
+    }
+    match by {
+        Some(text) if ranked => s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into()),
+        Some(text) => s.notify(text, false),
+        None => {}
     }
 }
 

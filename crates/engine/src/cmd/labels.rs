@@ -1240,14 +1240,20 @@ fn label_priority(l: &Layer, p: &Value) -> Result<(Option<Option<String>>, Optio
     let text = match p.get("priorityField") {
         None => return Ok((None, None)),
         Some(Value::Null) => return Ok((Some(None), None)),
-        Some(v) => v.as_str().ok_or("priorityField is a field's name or an expression, or null for none")?.trim(),
+        Some(v) => v.as_str().ok_or("priorityField is a field's name or an expression, or null for none")?,
     };
-    if text.is_empty() {
+    if text.trim().is_empty() {
         return Ok((Some(None), None));
     }
     let ds = &l.dataset;
-    // A field by its name as it is, though an expression would need it in quotes.
-    let named = ds.field_index(text).and_then(|i| ds.fields.get(i)).map(|f| format!("\"{}\"", f.name.replace('"', "\"\"")));
+    // A field by its name as it is, spaces at its ends too (`pop ` beside `pop`), though an
+    // expression would need it in quotes.
+    let (given, text) = (text, text.trim());
+    let named = ds
+        .field_index(given)
+        .or_else(|| ds.field_index(text))
+        .and_then(|i| ds.fields.get(i))
+        .map(|f| format!("\"{}\"", f.name.replace('"', "\"\"")));
     let by = named.unwrap_or_else(|| text.to_owned());
     let e = rustgis_data::query::parse_with_diagnostics(&by, ds)
         .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, "priorityField"))?;

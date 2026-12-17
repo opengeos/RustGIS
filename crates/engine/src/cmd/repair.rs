@@ -581,9 +581,20 @@ fn compatible(
                     ));
                 }
                 Ok(_) => {
-                    let names =
-                        l.dataset.fields.iter().enumerate().filter(|(i, _)| query::reads_field(&before, *i)).map(|(_, f)| f.name.as_str());
-                    let moved: Vec<String> = names.filter_map(|n| moved_to(&l.dataset, &candidate, n)).collect();
+                    let names: Vec<&str> = (l.dataset.fields.iter().enumerate())
+                        .filter(|(i, _)| query::reads_field(&before, *i))
+                        .map(|(_, f)| f.name.as_str())
+                        .collect();
+                    // (A field named like a literal, `null`, would otherwise read as the literal.)
+                    let gone: Vec<&str> = names.iter().copied().filter(|n| candidate.field_index(n).is_none()).collect();
+                    if !gone.is_empty() {
+                        return Err(format!(
+                            "{path} has no field {}, which {}'s configured expression `{expression}` reads: choose a file that has its fields",
+                            gone.join(", "),
+                            l.name
+                        ));
+                    }
+                    let moved: Vec<String> = names.into_iter().filter_map(|n| moved_to(&l.dataset, &candidate, n)).collect();
                     if !moved.is_empty() {
                         return Err(format!(
                             "{path}: {}'s configured expression `{expression}` would read another field than it does now ({}): choose a file that keeps those fields",
@@ -890,6 +901,15 @@ mod tests {
         fields[1] = Field::new("people", FieldType::Text);
         let refused = super::compatible(&layer, GeometryType::Point, &fields, "text.fgb").unwrap_err();
         assert!(refused.contains("field people must remain numeric") && refused.contains("label priorities"), "{refused}");
+        // A field named as a literal, in any class: without it the expression would read the literal.
+        let fields = [Field::new("name", FieldType::Text), Field::new("null", FieldType::Integer)];
+        layer.dataset = Dataset::new("towns", GeometryType::Point, fields.to_vec());
+        layer.labels.default.priority = None;
+        let by = Some("case when null > 1 then 100 else 0 end".into());
+        layer.labels.classes = vec![rustgis_map::LabelClass { name: "Big".into(), priority: by, ..layer.labels.default.clone() }];
+        assert!(super::compatible(&layer, GeometryType::Point, &fields, "kept.fgb").is_ok());
+        let refused = super::compatible(&layer, GeometryType::Point, &fields[..1], "lost.fgb").unwrap_err();
+        assert!(refused.contains("has no field null"), "{refused}");
     }
 
     #[test]

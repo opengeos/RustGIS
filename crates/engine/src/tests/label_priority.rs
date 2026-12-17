@@ -2,6 +2,7 @@
 //! what requires `label-priority` and what removes it.
 
 use super::*;
+use rustgis_data::loss::LossCode;
 
 /// The Default class's priority, and whether its lower value wins.
 fn priority(s: &Session, layer: &str) -> (Option<String>, bool) {
@@ -13,6 +14,10 @@ fn place(s: &mut Session, params: serde_json::Value) -> Result<(), String> {
     let mut p = json!({"layer": "Cities"});
     p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
     s.run("labels.placement", &p).map(|_| ())
+}
+
+fn coded(s: &Session, mark: u64, code: LossCode) -> Vec<String> {
+    s.notices_since(mark).iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect()
 }
 
 fn said(s: &Session, mark: u64) -> Vec<String> {
@@ -80,9 +85,19 @@ fn a_priority_field_is_taken_by_its_name() {
         assert_eq!(rustgis_data::query::parse_fields(&by, ds), Ok(rustgis_data::query::Expr::Field(i)), "{name}");
     }
     place(&mut s, json!({"priorityField": null})).unwrap();
+    // By the whole name first: `people ` isn't `people`.
     let fields = &mut s.map_mut().layer_mut(id).unwrap().dataset.fields;
     fields[i].name = "people".into();
     let twin = fields.iter().position(|f| f.name == "name").unwrap();
+    let other = fields.iter().position(|f| f.ty.is_numeric() && f.name != "people").unwrap();
+    let was = std::mem::replace(&mut fields[other].name, "people ".into());
+    for (name, kept) in [("people ", "\"people \""), ("people", "\"people\""), (" people", "\"people\"")] {
+        place(&mut s, json!({"priorityField": name})).unwrap();
+        assert_eq!(priority(&s, "Cities").0.as_deref(), Some(kept));
+    }
+    place(&mut s, json!({"priorityField": null})).unwrap();
+    let fields = &mut s.map_mut().layer_mut(id).unwrap().dataset.fields;
+    fields[other].name = was;
     fields[twin].name = "PEOPLE".into();
     for by in ["people", "people / 2"] {
         let e = place(&mut s, json!({"priorityField": by})).unwrap_err();
@@ -102,8 +117,12 @@ fn a_priority_field_is_not_converted_to_dates() {
     let p = json!({"layer": "Cities", "field": "code", "type": "date"});
     let e = s.run("edit.convertField", &p).unwrap_err();
     assert!(e.contains("wouldn't rank its labels by 'code' as dates"), "{e}");
-    place(&mut s, json!({"priorityField": null})).unwrap();
-    s.run("edit.convertField", &p).unwrap();
+    // So is one that gives the field's value through another function; one that gives a number isn't.
+    for (by, refused) in [("coalesce(code, code)", true), ("case when 1 = 1 then code end", true), ("length(code)", false)] {
+        s.map_mut().layer_mut(l).unwrap().labels.default.priority = Some(by.into());
+        let r = s.run("edit.convertField", &p);
+        assert_eq!(r.is_err(), refused, "{by}: {r:?}");
+    }
 }
 
 /// A web style says it leaves the priority out, by what the layer has.
@@ -126,6 +145,7 @@ fn a_web_style_says_the_priority_is_left_out() {
         s.run("share.webStyle", &p).unwrap();
         let notes = said(&s, mark);
         assert!(notes.iter().any(|n| n.ends_with(lost)), "{lost}: {notes:?}");
+        assert_eq!(coded(&s, mark, LossCode::ApproximatedStyle).len(), 1, "{notes:?}");
     }
     // A named class's alone is said too, unless the class is hidden.
     s.run("labels.by", &json!({"layer": "Cities", "size": null})).unwrap();
@@ -227,11 +247,28 @@ fn deleting_the_priority_field_removes_the_priority() {
     let mark = s.notice_mark();
     s.run("edit.deleteField", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
     assert_eq!(priority(&s, "Cities"), (None, false));
-    let notes = said(&s, mark);
     let gone = "Cities: its label class Default's priority expression read the deleted field pop_max, so it is removed";
-    assert!(notes.iter().any(|n| n == gone), "{notes:?}");
+    assert_eq!(coded(&s, mark, LossCode::DroppedLabelPriority), [gone], "{:?}", said(&s, mark));
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), true), "undo brings it back");
+}
+
+/// A style put on a layer its priority can't rank leaves the priority out, with a code; on one it
+/// can, it stays.
+#[test]
+fn a_style_leaves_out_a_priority_the_layer_cannot_rank_by() {
+    let mut s = world();
+    place(&mut s, json!({"priorityField": "pop_max", "priorityReversed": true})).unwrap();
+    s.run("style.new", &json!({"layer": "Cities", "name": "ranked"})).unwrap();
+    for (by, kept) in [("\"pop_max\"", true), ("\"elsewhere\"", false), ("\"name\"", false)] {
+        s.project.styles[0].labels.default.priority = Some(by.into());
+        let mark = s.notice_mark();
+        s.run("style.apply", &json!({"layer": "Cities", "name": "ranked"})).unwrap();
+        assert_eq!(priority(&s, "Cities"), (kept.then(|| by.to_string()), kept));
+        let notes = coded(&s, mark, LossCode::DroppedLabelPriority);
+        assert_eq!(notes.len(), usize::from(!kept), "{by}: {notes:?}");
+        assert!(notes.iter().all(|n| n.starts_with("1 label class(es) in style ranked")), "{notes:?}");
+    }
 }
 
 /// The annotations Convert To Annotation makes have none of the fields, so no priority.
