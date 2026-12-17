@@ -678,7 +678,8 @@ try {
   }
   server.closeAllConnections();
   server.close();
-  if (!args.includes("--keep")) rmSync(work, { recursive: true, force: true });
+  // Chrome's helper processes can outlive it and still write here: the delete is tried again.
+  if (!args.includes("--keep")) rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   else step(`kept ${work}`);
 }
 

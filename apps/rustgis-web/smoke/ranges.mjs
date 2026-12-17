@@ -98,5 +98,6 @@ try {
   }
   server.closeAllConnections();
   await new Promise(ok => server.close(ok));
-  rmSync(work, {recursive: true, force: true});
+  // Chrome's helper processes can outlive it and still write here: the delete is tried again.
+  rmSync(work, {recursive: true, force: true, maxRetries: 10, retryDelay: 100});
 }
