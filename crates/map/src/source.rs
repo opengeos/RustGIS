@@ -3678,34 +3678,43 @@ mod tests {
         );
     }
 
-    /// A database's login is checked alone, once: a refusal lands on each of its layers without
-    /// opening any; a connection is kept, for the opens to share, until all of them, the first
-    /// among them, have run side by side. Opened in place, they also stop with the waiting run.
-    #[cfg(not(target_arch = "wasm32"))]
     /// The threads that open a project read's databases use the read's own passwords: a saved
-    /// connection's login in the session's cache isn't theirs to send.
+    /// connection's login in the session's cache isn't theirs to send, and one typed for an address is.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn database_open_workers_use_the_project_reads_passwords() {
         use rustgis_data::source::duckdb;
-        let saved = "host=worker-scope-saved dbname=a";
+        use std::sync::{Condvar, Mutex};
+        let (saved, typed) = ("host=worker-scope-saved dbname=a", "host=worker-scope-typed dbname=a");
         duckdb::set_connection_password(saved, "worker-scope", Some("saved"));
+        duckdb::remember_password(typed, "typed");
         let capture = rustgis_data::diagnostics::Capture::current();
-        // Both items wait for each other, so one of them runs on the worker thread.
-        let both = std::sync::Barrier::new(2);
-        let seen = std::sync::Mutex::new(Vec::new());
+        // Each item waits a while for the other, so one of them runs on the worker thread; with
+        // one thread to run on, the wait ends and the test fails below rather than hanging.
+        let (arrived, met) = (Mutex::new(0usize), Condvar::new());
+        let seen = Mutex::new(Vec::new());
         duckdb::with_isolated_passwords(|| {
             super::side_by_side(vec![0, 1], 2, &capture, |_, _| {
-                both.wait();
-                seen.lock().unwrap().push((std::thread::current().id(), duckdb::has_password(saved)));
+                let mut n = arrived.lock().unwrap();
+                *n += 1;
+                met.notify_all();
+                // test-wait: the other item's arrival has no signal but this one; bounded so a single thread fails instead of hanging
+                let _ = met.wait_timeout_while(n, std::time::Duration::from_secs(10), |n| *n < 2).unwrap();
+                seen.lock().unwrap().push((std::thread::current().id(), duckdb::has_password(saved), duckdb::has_password(typed)));
             });
         });
         duckdb::forget_connection_password("worker-scope");
         let seen = seen.into_inner().unwrap();
         assert_eq!(seen.len(), 2);
         assert_ne!(seen[0].0, seen[1].0, "one item ran on a worker");
-        assert!(seen.iter().all(|(_, has)| !has), "{seen:?}");
+        // The saved login isn't the workers' to send; the password typed for an address is.
+        assert!(seen.iter().all(|&(_, saved, typed)| !saved && typed), "{seen:?}");
     }
 
+    /// A database's login is checked alone, once: a refusal lands on each of its layers without
+    /// opening any; a connection is kept, for the opens to share, until all of them, the first
+    /// among them, have run side by side. Opened in place, they also stop with the waiting run.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_database_checks_its_login_alone_then_opens_its_layers_together() {
         use rustgis_data::DataError;
