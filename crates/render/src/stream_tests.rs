@@ -999,6 +999,8 @@ fn chunked_label_compaction_keeps_late_priorities_stable_ties_and_nan_order() {
             )
                 .into()
         })
+        // The last to come rank highest among the few that rank at all (#4826).
+        .map(|c: Candidate| Candidate { rank: if c.key.1 % 1000 == 999 { (c.key.1 as f64).into() } else { Rank::NONE }, ..c })
         .collect();
     let expected = place_labels(candidates.clone(), vec![], 320.0, 240.0, false);
     let mut compacted = Vec::new();
@@ -3002,7 +3004,7 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
     m.layers[0].line_strokes = vec![mark(12.0), mark(4.0)];
     m.layers[0].stroke_levels = true;
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };
-    let said = |size: usize| {
+    let said_of = |m: &Map, size: usize| {
         let mut actual = m.clone();
         actual.layers[0] = streamed(&m.layers[0], size);
         crate::approximations::take();
@@ -3011,6 +3013,7 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
             .iter()
             .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLevels) && n.contains("a batch of features at a time"))
     };
+    let said = |size| said_of(&m, size);
     assert!(!said(100), "one batch");
     assert!(said(2), "three batches");
     // Room for one waiting in each batch of two: one past it in each, three said together.
@@ -3023,6 +3026,20 @@ fn levels_drawn_a_batch_at_a_time_are_said() {
     r.unwrap();
     let notes = crate::approximations::take();
     assert!(notes.iter().any(|n| n.contains("3 of its features are drawn a feature at a time")), "{notes:?}");
+    // A mixed layer's points in the batches after its polygon's draw at once, over its levels: said
+    // too (#4566). In the batches before it they end up under them, as in one batch.
+    let c = |x: f64, y: f64| Coord::new(x * 0.001, y * 0.001);
+    let polygon = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(5.0, 0.0), c(5.0, 1.0), c(0.0, 1.0), c(0.0, 0.0)]]]);
+    for (at, expected) in [(0, true), (5, false)] {
+        let mut ds = Dataset::new("mixed", GeometryType::Point, vec![]);
+        for i in 0..6 {
+            ds.push(Some(if i == at { polygon.clone() } else { Geometry::Point(c(i as f64, 0.0)) }), vec![]);
+        }
+        let mut mixed = Map::new("test");
+        mixed.add_dataset(ds);
+        (mixed.layers[0].stroke_levels, mixed.layers[0].fill_outline_level) = (true, Some(2));
+        assert_eq!(said_of(&mixed, 2), expected, "polygon at {at}");
+    }
 }
 
 /// Points of a layer read in place, drawn apart by Displacement with symbol levels on: their
@@ -3118,5 +3135,31 @@ fn a_layer_read_in_place_draws_its_features_apart_saying_so() {
                 .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedMergedFeatures) && n.text.contains("read in place")),
             "{kind}: {notes:?}"
         );
+    }
+}
+
+/// A layer read in place, set to be filled outside its polygons, draws them as they are and says
+/// so (#882 piece 8d): streamed a chunk at a time (each chunk drawn from a copy without its
+/// source), or read a view at a time. Loaded, it says nothing.
+#[test]
+fn a_layer_read_in_place_draws_its_polygons_filled_saying_so() {
+    for kind in ["streamed", "windowed", "loaded"] {
+        let mut m = super::merge_tests::parcels("a", "a", false);
+        m.layers[0].inverted = true;
+        let layer = match kind {
+            "streamed" => streamed(&m.layers[0], 1),
+            "windowed" => windowed(&m.layers[0]),
+            _ => m.layers[0].clone(),
+        };
+        m.layers[0] = layer;
+        let v = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 10.0), sky: false };
+        settle(&mut m, &v);
+        approximations::take();
+        render(&mut m, &v).unwrap();
+        let notes = approximations::take();
+        let said = notes
+            .iter()
+            .any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedPolygonsInverted) && n.text.contains("read in place"));
+        assert_eq!(said, kind != "loaded", "{kind}: {notes:?}");
     }
 }

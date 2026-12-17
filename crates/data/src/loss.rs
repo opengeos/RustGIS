@@ -158,8 +158,8 @@ loss_codes! {
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
-        "A calculation gave no result for some rows, so the field was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, or the result may be too large to hold.",
-        "Check the rows the notice names (or its expression, for a calculated field)."
+        "A calculation gave no result for some rows, or for some points of an elevation profile, so the field or the elevation was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a profile's point may be off its raster or on no-data.",
+        "Check the rows the notice names (or its expression, for a calculated field). For an elevation profile, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data)."
     ),
     DroppedZm => (
         "dropped.zm",
@@ -178,6 +178,12 @@ loss_codes! {
         Dropped,
         "A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.",
         "On reading, give the coordinate system in a form RustGIS reads (\"crs\" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name."
+    ),
+    DroppedVerticalCrs => (
+        "dropped.vertical-crs",
+        Dropped,
+        "A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.",
+        "Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one."
     ),
     ChangedStaleSidecar => (
         "changed.stale-sidecar",
@@ -340,6 +346,12 @@ loss_codes! {
         Dropped,
         "A callout's line back to its feature was left out: Convert To Annotation could not give the feature's point in longitude and latitude, a saved callout line setting of a label class did not read when a project was opened, the fields its lines start at were deleted or are missing from the layer a style was put on, or a layer no longer gives them as numbers (a service refreshed, a source replaced, a project opened or a layer file added). The label is drawn without that line.",
         "Convert the layer again in a coordinate system that can give longitude and latitude, or draw the line yourself; for a saved setting, convert the layer's labels again.",
+    ),
+    DroppedLabelPriority => (
+        "dropped.label-priority",
+        Dropped,
+        "A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but doesn't read on the layer's fields when a project is opened or labels are turned on. The class's labels are placed as without one.",
+        "Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.",
     ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",
@@ -521,6 +533,12 @@ loss_codes! {
         "Symbol levels were drawn less strictly than set: part of a layer was drawn a feature, a point or a batch of features at a time instead of level by level, or a style's levels were read in part (levels past 255 drawn together, a symbol's polygon outlines at different levels drawn as its last one, at its level, the ones under it left out, outlines at different levels among a renderer's classes drawn at one, a lone marker drawn at level 0, a saved fill or outline level that isn't a whole number from 0 to 255 read as the nearest one, or as none: a fill at its place in the stack, an outline with its feature's top fill), so where features overlap, one feature's lower marks, strokes or fills may cover another's upper ones.",
         "Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines."
     ),
+    ApproximatedPolygonsInverted => (
+        "approximated.polygons-inverted",
+        Approximated,
+        "A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying.",
+        "Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features.",
+    ),
     ApproximatedMergedFeatures => (
         "approximated.merged-features",
         Approximated,
@@ -560,8 +578,8 @@ loss_codes! {
     ApproximatedSightLine => (
         "approximated.sight-line",
         Approximated,
-        "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed.",
-        "For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, use an elevation raster whose coordinate system and extent cover the whole line."
+        "A line of sight read the ground at points more than a cell apart, because it reads at most 10,000 points along a line, so a ridge narrower than their spacing can be missed; or it found no ground under part of the line, off the elevation raster or on no-data, and counted it as hidden.",
+        "For a target on the ground (`targetHeight` 0), check it with a viewshed from the same observer (`analysis.viewshed`), which reads the ground a cell at a time along each ray; a viewshed sees only the ground, so it can't check a raised target. Splitting the line does not help: each part puts its observer on the ground where it starts. Where part of the line has no place in the raster's coordinate system, or is off the raster or on no-data, use an elevation raster whose coordinate system, extent and data cover the whole line."
     ),
     ApproximatedLineOverlap => (
         "approximated.line-overlap",
@@ -644,7 +662,7 @@ loss_codes! {
     ApproximatedStyle => (
         "approximated.style",
         Approximated,
-        "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.",
+        "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, or labels whose priority the style leaves out.",
         "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
     ),
     ApproximatedServiceStyle => (

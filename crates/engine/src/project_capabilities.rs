@@ -222,6 +222,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.repel.is_some()), "label-repel-breaks"),
         // And a callout line starting at fields (#4558).
         (labels().any(|c| c.callout_from.is_some()), "label-callout-from"),
+        // And a priority (#4826).
+        (labels().any(ranks_labels), "label-priority"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -578,6 +580,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::HEAT_MAP, command_draws_heat_map),
     (super::POINT_CLUSTERS, command_draws_clusters),
     (super::FEATURES_MERGED, command_merges_features),
+    (super::POLYGONS_INVERTED, command_inverts_polygons),
     (super::POINT_DISPLACEMENT, command_displaces),
     (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
@@ -587,6 +590,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-overrun", command_overruns_labels),
     ("label-repel", command_repels_labels),
     ("label-repel-breaks", command_repels_labels),
+    ("label-priority", command_ranks_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
@@ -996,6 +1000,19 @@ fn command_repels_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("repel").is_some_and(|r| r.is_object() || r.as_bool() == Some(true)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_repels_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that ranks a class's labels by a field or an expression, or turns the
+/// order round (#4826): an older reader runs it without the key, and places them in the rows' order.
+fn command_ranks_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => {
+            params.get("priorityField").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())
+                || params.get("priorityReversed").and_then(Value::as_bool) == Some(true)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_ranks_labels)),
         _ => false,
     }
 }
@@ -3080,6 +3097,12 @@ fn repels_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.repel.is_some())
 }
 
+/// Whether a label class ranks its own labels (#4826): an older reader would drop the setting, and
+/// place and save them in the rows' order.
+fn ranks_labels(class: &rustgis_map::LabelClass) -> bool {
+    class.priority.is_some()
+}
+
 /// Whether a layer's label classes have an overrun (#4442).
 fn overruns_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.overrun.is_some())
@@ -3115,6 +3138,16 @@ fn shares_embedded_files(map: &Map) -> bool {
 
 fn has_dbf_encoding(layer: &Layer) -> bool {
     layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
+}
+
+/// A `layer.invertPolygons` that fills outside a layer's polygons (#882 piece 8d), in a model or
+/// script too.
+fn command_inverts_polygons(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.invertPolygons" => params.get("on").and_then(Value::as_bool) != Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_inverts_polygons)),
+        _ => false,
+    }
 }
 
 /// A `layer.mergeFeatures` that merges a layer's features (#882 piece 8d), in a model or script too.
@@ -3235,6 +3268,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (heat_map(layer), super::HEAT_MAP),
         (clusters(layer), super::POINT_CLUSTERS),
         (layer.merged, super::FEATURES_MERGED),
+        (layer.inverted, super::POLYGONS_INVERTED),
         (displaced(layer), super::POINT_DISPLACEMENT),
         (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
@@ -3266,6 +3300,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (repels_labels(layer), "label-repel"),
         (repels_labels(layer), "label-repel-breaks"),
         (callouts_from_fields(layer), "label-callout-from"),
+        (layer.labels.in_order().any(ranks_labels), "label-priority"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_crs_block(&layer.dataset), super::CRS_BLOCK),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
@@ -3312,6 +3347,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut overrunning = false;
     let mut repelling = false;
     let mut callouts_from = false;
+    let mut ranked = false;
     let mut dbf_encoding = false;
     let mut crs_block = false;
     let mut lidar_crs = false;
@@ -3328,6 +3364,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut heat = false;
     let mut clustered = false;
     let mut merged = false;
+    let mut inverted = false;
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
@@ -3350,6 +3387,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         overrunning |= map.layers.iter().any(overruns_labels);
         repelling |= map.layers.iter().any(repels_labels);
         callouts_from |= map.layers.iter().any(callouts_from_fields);
+        ranked |= map.layers.iter().any(|l| l.labels.in_order().any(ranks_labels));
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
@@ -3398,6 +3436,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         heat |= map.layers.iter().any(heat_map);
         clustered |= map.layers.iter().any(clusters);
         merged |= map.layers.iter().any(|l| l.merged);
+        inverted |= map.layers.iter().any(|l| l.inverted);
         displacing |= map.layers.iter().any(displaced);
         centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -3448,6 +3487,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (heat, super::HEAT_MAP),
         (clustered, super::POINT_CLUSTERS),
         (merged, super::FEATURES_MERGED),
+        (inverted, super::POLYGONS_INVERTED),
         (displacing, super::POINT_DISPLACEMENT),
         (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
@@ -3474,6 +3514,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (repelling, "label-repel"),
         (repelling, "label-repel-breaks"),
         (callouts_from, "label-callout-from"),
+        (ranked, "label-priority"),
         (crisp, "tile-resampling"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -5168,6 +5209,8 @@ mod tests {
             (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
             (&[crate::project::FEATURES_MERGED], "layer.mergeFeatures", json!({"layer": "Countries", "on": true})),
             (&[], "layer.mergeFeatures", json!({"layer": "Countries", "on": false})),
+            (&[crate::project::POLYGONS_INVERTED], "layer.invertPolygons", json!({"layer": "Countries", "on": true})),
+            (&[], "layer.invertPolygons", json!({"layer": "Countries", "on": false})),
             (&[crate::project::POINT_DISPLACEMENT], "layer.aggregation", json!({"shape": "displacement"})),
             (
                 &[crate::project::POINT_DISPLACEMENT, crate::project::DISPLACEMENT_CENTRE_OUTLINE],
@@ -5185,6 +5228,10 @@ mod tests {
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 2}})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 1}})),
             (&[], "labels.placement", json!({"repel": false})),
+            (&["label-priority"], "labels.placement", json!({"priorityField": "pop_max"})),
+            (&["label-priority"], "labels.placement", json!({"priorityReversed": true})),
+            (&[], "labels.placement", json!({"priorityField": null, "priorityReversed": false})),
+            (&[], "labels.placement", json!({"priorityField": " "})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["raster-scaled"], "map.setTiles", json!({"index": 0, "scaled": true})),
             (&["raster-scaled"], "layer.addUrl", json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})),

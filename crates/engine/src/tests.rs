@@ -103,11 +103,13 @@ mod plugin_summaries;
 mod frame_export_limits;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
+mod inverted_polygons;
 mod keyframe_turn;
 mod label_convert_callout;
 mod label_convert_sites;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
+mod label_priority;
 mod label_repel;
 mod label_shrink;
 mod label_stack;
@@ -12562,6 +12564,30 @@ fn shift_and_scale_leaves_out_the_points_switched_off() {
     }
 }
 
+/// #4800: shift and scale reads the points in the file's pixels, as a transform does, also on a raster
+/// read at a step.
+#[test]
+fn shift_and_scale_takes_the_files_pixels_on_a_raster_read_at_a_step() {
+    let mut s = world();
+    scan_layer(&mut s, "whole");
+    let id = s.map().layer_by_name("whole").unwrap().id;
+    s.run("raster.georeference", &json!({"layer": "whole", "points": [[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]})).unwrap();
+    let wanted = s.map().layer(id).unwrap().extent();
+    scan_layer(&mut s, "reduced");
+    let id = s.map().layer_by_name("reduced").unwrap().id;
+    let raster = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+    let held = (*raster.data.take().unwrap()).clone();
+    raster.data = Some(std::sync::Arc::new(held.read_at_step(2, (200, 160))));
+    let points = json!({"layer": "reduced", "points": [[0, 0, 10.0, 50.0], [200, 160, 10.1, 49.92]]});
+    s.run("raster.georeference", &points).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
+    // It keeps the file's grid, so the same points place it the same again.
+    let placed = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    assert_eq!((placed.file_pixels(), placed.overview), ((2.0, 2.0), Some((200, 160))));
+    s.run("raster.georeference", &points).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
+}
+
 /// #4714: a typed coordinate system's note is said once for a warp made ahead, as for one made here: the
 /// request is checked as it starts and again as it lands, and only the landing says it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -20274,8 +20300,11 @@ fn minimal_f32_tiff(w: u32, h: u32, pixels: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Adds a 4 × 4 single-tile GeoPackage raster table (`tiles` when `coverage` is `None`, or
+/// `2d-gridded-coverage` with `(datatype, scale, offset, data_null)`) to `conn`.
 #[cfg(not(target_arch = "wasm32"))]
-fn add_relevo_coverage_table(conn: &rusqlite::Connection) {
+fn add_gpkg_raster_table(conn: &rusqlite::Connection, table: &str, coverage: Option<(&str, f64, f64, Option<f64>)>, tile_blob: &[u8]) {
+    let data_type = if coverage.is_some() { "2d-gridded-coverage" } else { "tiles" };
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS gpkg_spatial_ref_sys (
             srs_name TEXT NOT NULL,
@@ -20317,37 +20346,60 @@ fn add_relevo_coverage_table(conn: &rusqlite::Connection) {
             pixel_x_size DOUBLE NOT NULL,
             pixel_y_size DOUBLE NOT NULL,
             PRIMARY KEY (table_name, zoom_level)
-         );
-         CREATE TABLE IF NOT EXISTS gpkg_2d_gridded_coverage_ancillary (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tile_matrix_set_name TEXT NOT NULL UNIQUE,
-            datatype TEXT NOT NULL DEFAULT 'float',
-            scale REAL NOT NULL DEFAULT 1.0,
-            offset REAL NOT NULL DEFAULT 0.0,
-            precision REAL DEFAULT 1.0,
-            data_null REAL,
-            grid_cell_encoding TEXT DEFAULT 'grid-value-is-center'
-         );
-         INSERT INTO gpkg_contents (table_name, data_type, identifier, min_x, min_y, max_x, max_y, srs_id)
-            VALUES ('relevo', '2d-gridded-coverage', 'relevo', 0.0, 0.0, 40.0, 40.0, 3857);
-         INSERT INTO gpkg_tile_matrix_set VALUES ('relevo', 3857, 0.0, 0.0, 40.0, 40.0);
-         INSERT INTO gpkg_tile_matrix VALUES ('relevo', 0, 1, 1, 4, 4, 10.0, 10.0);
-         INSERT INTO gpkg_2d_gridded_coverage_ancillary (tile_matrix_set_name, datatype, scale, offset, precision, data_null, grid_cell_encoding)
-            VALUES ('relevo', 'float', 1.0, 0.0, 1.0, -9999.0, 'grid-value-is-center');
-         CREATE TABLE relevo (
+         );",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO gpkg_contents (table_name, data_type, identifier, min_x, min_y, max_x, max_y, srs_id)
+         VALUES (?1, ?2, ?1, 0.0, 0.0, 40.0, 40.0, 3857)",
+        rusqlite::params![table, data_type],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO gpkg_tile_matrix_set VALUES (?1, 3857, 0.0, 0.0, 40.0, 40.0)", [table]).unwrap();
+    conn.execute("INSERT INTO gpkg_tile_matrix VALUES (?1, 0, 1, 1, 4, 4, 10.0, 10.0)", [table]).unwrap();
+    if let Some((datatype, scale, offset, data_null)) = coverage {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gpkg_2d_gridded_coverage_ancillary (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tile_matrix_set_name TEXT NOT NULL UNIQUE,
+                datatype TEXT NOT NULL DEFAULT 'float',
+                scale REAL NOT NULL DEFAULT 1.0,
+                offset REAL NOT NULL DEFAULT 0.0,
+                precision REAL DEFAULT 1.0,
+                data_null REAL,
+                grid_cell_encoding TEXT DEFAULT 'grid-value-is-center'
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gpkg_2d_gridded_coverage_ancillary
+                (tile_matrix_set_name, datatype, scale, offset, precision, data_null, grid_cell_encoding)
+             VALUES (?1, ?2, ?3, ?4, 1.0, ?5, 'grid-value-is-center')",
+            rusqlite::params![table, datatype, scale, offset, data_null],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(&format!(
+        "CREATE TABLE \"{table}\" (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             zoom_level INTEGER NOT NULL,
             tile_column INTEGER NOT NULL,
             tile_row INTEGER NOT NULL,
             tile_data BLOB NOT NULL
-         );",
-    )
+         );"
+    ))
     .unwrap();
+    conn.execute(&format!("INSERT INTO \"{table}\" (zoom_level, tile_column, tile_row, tile_data) VALUES (0, 0, 0, ?1)"), [tile_blob])
+        .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn add_relevo_coverage_table(conn: &rusqlite::Connection) {
     let mut pixels = vec![250.5f32; 16];
     pixels[0] = 512.25;
     pixels[1] = -9999.0;
     let blob = minimal_f32_tiff(4, 4, &pixels);
-    conn.execute("INSERT INTO relevo (zoom_level, tile_column, tile_row, tile_data) VALUES (0, 0, 0, ?1)", [blob]).unwrap();
+    add_gpkg_raster_table(conn, "relevo", Some(("float", 1.0, 0.0, Some(-9999.0))), &blob);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -20492,6 +20544,222 @@ fn geopackage_raster_fixture_reopens() {
     rl.reload().unwrap();
     let r = rl.data.as_ref().unwrap();
     assert_eq!((r.width, r.height, r.value(0, 0, 0), r.value(0, 1, 0)), (4, 4, Some(512.25), None));
+}
+
+/// Adds a 4 × 4 uint16 2D gridded coverage table (`r_scaled`, scale 0.5, offset 100) to `conn`.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_scaled_uint16_coverage_table(conn: &rusqlite::Connection) {
+    let pixels: Vec<u16> = (0u16..16).collect();
+    let img = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(4, 4, pixels).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma16(img).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    add_gpkg_raster_table(conn, "r_scaled", Some(("integer", 0.5, 100.0, None)), png.get_ref());
+}
+
+/// Adds a 4 × 4 RGBA PNG tile pyramid (`tiles`) table to `conn`.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_tiles_pyramid_table(conn: &rusqlite::Connection, table: &str) {
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 80, 160, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    add_gpkg_raster_table(conn, table, None, png.get_ref());
+}
+
+/// A GeoPackage's `"scaled"` notice is decided after reading its tables (#4582): when it gives a
+/// `2d-gridded-coverage` layer, `"scaled": false` says a coverage's scale and offset are always
+/// applied and `"scaled": true` says nothing; when it gives a `tiles` image pyramid (no scale or
+/// offset), `"scaled"` says nothing; when it gives only feature layers, `"scaled"` says the data
+/// has no raster bands. Both `layer.addData` and `layer.addDataBytes` agree.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn geopackage_scaled_notice_depends_on_raster_or_vector_layers() {
+    use crate::cmd::layer::{SCALED_GPKG, SCALED_NO_BANDS};
+    use base64::Engine;
+
+    let guard = scaled_dir("gpkg-scaled");
+    let dir = guard.0.clone();
+
+    let raster_gpkg = dir.join("r_scaled.gpkg");
+    {
+        let conn = rusqlite::Connection::open(&raster_gpkg).unwrap();
+        add_scaled_uint16_coverage_table(&conn);
+    }
+    let tiles_gpkg = dir.join("imagery.gpkg");
+    {
+        let conn = rusqlite::Connection::open(&tiles_gpkg).unwrap();
+        add_tiles_pyramid_table(&conn, "imagery");
+    }
+    let vector_gpkg = dir.join("cities.gpkg");
+    let mut writer = world();
+    writer.run("share.exportLayer", &json!({"layer": "Cities", "path": vector_gpkg, "tableName": "cities"})).unwrap();
+
+    let mixed_gpkg = dir.join("mixed.gpkg");
+    writer.run("share.exportLayer", &json!({"layer": "Cities", "path": mixed_gpkg, "tableName": "cities"})).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&mixed_gpkg).unwrap();
+        add_scaled_uint16_coverage_table(&conn);
+    }
+    let tiles_and_vector_gpkg = dir.join("tiles_vector.gpkg");
+    writer.run("share.exportLayer", &json!({"layer": "Cities", "path": tiles_and_vector_gpkg, "tableName": "cities"})).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&tiles_and_vector_gpkg).unwrap();
+        add_tiles_pyramid_table(&conn, "imagery");
+    }
+    let tiles_and_coverage_gpkg = dir.join("tiles_coverage.gpkg");
+    {
+        let conn = rusqlite::Connection::open(&tiles_and_coverage_gpkg).unwrap();
+        add_tiles_pyramid_table(&conn, "imagery");
+        add_scaled_uint16_coverage_table(&conn);
+    }
+
+    let scaled_notices = |s: &Session, mark| -> Vec<crate::Notice> {
+        s.notices_since(mark).iter().filter(|n| n.text.contains("scaled was ignored")).cloned().collect()
+    };
+
+    // 1. Raster-only GeoPackage via layer.addData.
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let out = s.run("layer.addData", &json!({"path": raster_gpkg, "scaled": false, "qgisStyle": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG && said[0].loss().is_none() && said[0].localized.is_some(), "{said:?}");
+    let id = out["layer"].as_u64().unwrap() as u32;
+    let r = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!((r.value(0, 0, 0), r.value(0, 1, 0), r.value(0, 2, 0)), (Some(100.0), Some(100.5), Some(101.0)));
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": raster_gpkg, "scaled": true, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": raster_gpkg, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": raster_gpkg, "layer": "r_scaled", "scaled": false, "qgisStyle": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG && said[0].loss().is_none() && said[0].localized.is_some(), "{said:?}");
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": raster_gpkg, "layer": "r_scaled", "scaled": true, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    // 2. Vector-only GeoPackage via layer.addData.
+    for val in [false, true] {
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": vector_gpkg, "scaled": val, "qgisStyle": false})).unwrap();
+        let said = scaled_notices(&s, mark);
+        assert!(said.len() == 1 && said[0].text == SCALED_NO_BANDS && said[0].loss().is_none() && said[0].localized.is_some(), "{said:?}");
+    }
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": vector_gpkg, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    // 3. Mixed GeoPackage: whole file and single-table picks.
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": mixed_gpkg, "scaled": false, "qgisStyle": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG, "{said:?}");
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": mixed_gpkg, "scaled": true, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    for val in [false, true] {
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": mixed_gpkg, "layer": "cities", "scaled": val, "qgisStyle": false})).unwrap();
+        let said = scaled_notices(&s, mark);
+        assert!(said.len() == 1 && said[0].text == SCALED_NO_BANDS, "{said:?}");
+    }
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": mixed_gpkg, "layer": "r_scaled", "scaled": false, "qgisStyle": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG, "{said:?}");
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": mixed_gpkg, "layer": "r_scaled", "scaled": true, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    // 4. Twin route: layer.addDataBytes (same path as uploads and URL downloads).
+    let raster_b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&raster_gpkg).unwrap());
+    let vector_b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&vector_gpkg).unwrap());
+
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName": "r_scaled.gpkg", "data": raster_b64, "scaled": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG && said[0].loss().is_none() && said[0].localized.is_some(), "{said:?}");
+
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName": "r_scaled.gpkg", "data": raster_b64, "scaled": true})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName": "r_scaled.gpkg", "data": raster_b64, "layer": "r_scaled", "scaled": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG, "{said:?}");
+
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName": "r_scaled.gpkg", "data": raster_b64, "layer": "r_scaled", "scaled": true})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    for val in [false, true] {
+        let mark = s.notice_mark();
+        s.run("layer.addDataBytes", &json!({"fileName": "cities.gpkg", "data": vector_b64, "scaled": val})).unwrap();
+        let said = scaled_notices(&s, mark);
+        assert!(said.len() == 1 && said[0].text == SCALED_NO_BANDS, "{said:?}");
+    }
+
+    // 5. Image tile pyramid (`tiles`): has no scale or offset, so `"scaled"` gives no notice.
+    let mark = s.notice_mark();
+    let out = s.run("layer.addData", &json!({"path": tiles_gpkg, "scaled": false, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+    let id = out["layer"].as_u64().unwrap() as u32;
+    let r = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!((r.band_count(), r.value(0, 0, 0), r.value(1, 0, 0)), (4, Some(20.0), Some(80.0)));
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_gpkg, "scaled": true, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_gpkg, "layer": "imagery", "scaled": false, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let tiles_b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&tiles_gpkg).unwrap());
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName": "imagery.gpkg", "data": tiles_b64, "scaled": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName": "imagery.gpkg", "data": tiles_b64, "layer": "imagery", "scaled": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    // 6. Mixed tile pyramid + vector or coverage: notice follows the raster table kind(s) added.
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_and_vector_gpkg, "scaled": false, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_and_vector_gpkg, "layer": "cities", "scaled": false, "qgisStyle": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_NO_BANDS, "{said:?}");
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_and_vector_gpkg, "layer": "imagery", "scaled": false, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_and_coverage_gpkg, "scaled": false, "qgisStyle": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG, "{said:?}");
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_and_coverage_gpkg, "layer": "imagery", "scaled": false, "qgisStyle": false})).unwrap();
+    assert!(scaled_notices(&s, mark).is_empty());
+
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": tiles_and_coverage_gpkg, "layer": "r_scaled", "scaled": false, "qgisStyle": false})).unwrap();
+    let said = scaled_notices(&s, mark);
+    assert!(said.len() == 1 && said[0].text == SCALED_GPKG, "{said:?}");
 }
 
 fn area_review_fixture() -> (Session, u32) {
@@ -39737,7 +40005,10 @@ fn exports_run_on_another_thread() {
     let at = |name: &str| dir.join(name).display().to_string();
     s.run("layer.addDataText", &json!({"fileName": "ranks.csv", "text": "name,score\na,1\nb,3\nc,3\n"})).unwrap();
     s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
     for (command, file, p) in [
+        ("animation.export", "animation.zip", json!({"fps": 2, "width": 64, "height": 64})),
         ("data.convert", "converted.geojson", json!({"layer": "Cities", "format": "geojson"})),
         ("data.convert", "converted.wkt.csv", json!({"layer": "Cities", "format": "wkt"})),
         ("share.exportMap", "map.png", json!({"width": 64, "height": 48})),
@@ -46343,6 +46614,99 @@ fn stroke_levels_reach_point_and_polygon_layers() {
     assert!(!s.project.required_capabilities().contains(&crate::project::FILL_LEVELS));
 }
 
+/// `outlineLevel` reaches a layer with polygons among its points, as `layer.fillLayers` does
+/// (#4566); a layer of points alone has no outlines to give a level.
+#[test]
+fn an_outline_level_reaches_the_polygons_of_a_mixed_layer() {
+    let mut s = Session::new(Project::default());
+    let point = |x: f64| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [x, x]}});
+    let ring = json!([[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]);
+    let polygon = json!({"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": ring}});
+    let mut add = |name: &str, features: Value| {
+        let text = json!({"type": "FeatureCollection", "features": features}).to_string();
+        s.run("layer.addDataText", &json!({"name": name, "fileName": "cells.geojson", "text": text})).unwrap();
+    };
+    add("mixed", json!([point(0.2), point(0.8), polygon]));
+    add("points", json!([point(0.2), point(0.8)]));
+    assert_eq!(s.map().layer_by_name("mixed").unwrap().geometry_type(), rustgis_data::GeometryType::Point);
+    let answer = s.run("layer.strokeLevels", &json!({"layer": "mixed", "on": true, "outlineLevel": 2})).unwrap();
+    assert_eq!(answer, json!({"on": true, "outlineLevel": 2}));
+    let answer = s.run("layer.strokeLevels", &json!({"layer": "mixed", "outlineLevel": null})).unwrap();
+    assert_eq!(answer, json!({"on": true, "outlineLevel": null}));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.map().layer_by_name("mixed").unwrap().fill_outline_level, Some(2));
+    let refused = s.run("layer.strokeLevels", &json!({"layer": "points", "outlineLevel": 2})).unwrap_err();
+    assert_eq!(refused.to_string(), "outlineLevel works on layers containing polygons");
+    // A level kept from when the layer had polygons is cleared without them.
+    let id = s.map().layer_by_name("points").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().fill_outline_level = Some(2);
+    s.run("layer.strokeLevels", &json!({"layer": "points", "outlineLevel": null})).unwrap();
+    assert_eq!(s.map().layer_by_name("points").unwrap().fill_outline_level, None);
+}
+
+/// Read in place, a layer takes an outline level whatever the view has loaded, as its source may
+/// hold polygons elsewhere; with none loaded that is said. One set before is cleared.
+#[test]
+fn a_layer_read_in_place_takes_an_outline_level_and_says_when_no_polygon_is_loaded() {
+    let dir = std::env::temp_dir().join(format!("rustgis-4566-{}-{}", std::process::id(), line!()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let feature = |kind: &str, at: Value| json!({"type": "Feature", "properties": {}, "geometry": {"type": kind, "coordinates": at}});
+    let points: Vec<Value> = (0..3).map(|x| feature("Point", json!([x, 0]))).collect();
+    // Two squares far from the points, the second over the first one's right edge, at 51.3°.
+    let square = |w: f64, e: f64| feature("Polygon", json!([[[w, 40], [e, 40], [e, 41], [w, 41], [w, 40]]]));
+    let mixed = [points.clone(), vec![square(50.0, 51.3), square(50.7, 52.6)]].concat();
+    let mut s = Session::new(Project::default());
+    s.run("map.basemap", &json!({"name": "blank"})).unwrap();
+    for (name, features) in [("points", points), ("mixed", mixed)] {
+        let path = dir.join(format!("{name}.geojson"));
+        std::fs::write(&path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": name})).unwrap();
+        assert!(s.map().layer_by_name(name).unwrap().is_streamed());
+    }
+    let grey = rustgis_map::Symbol {
+        fill: rustgis_map::Rgba::rgb(128, 128, 128),
+        stroke: rustgis_map::Rgba::rgb(0, 0, 0),
+        stroke_width: 4.0,
+        size: 4.0,
+        marker: rustgis_map::Marker::Circle,
+    };
+    let id = s.map().layer_by_name("mixed").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(grey);
+    // Whether setting `level` on `layer` is taken and said.
+    let set = |s: &mut Session, layer: &str, level: Value| {
+        let mark = s.notice_mark();
+        let answer = s.run("layer.strokeLevels", &json!({"layer": layer, "on": true, "outlineLevel": level})).unwrap();
+        assert_eq!(answer, json!({"on": true, "outlineLevel": level}));
+        s.notices_since(mark).iter().any(|n| n.text.contains("no polygons among the features loaded for this view"))
+    };
+    let polygons = |s: &Session| s.map().layer_by_name("mixed").unwrap().has_geometry(rustgis_data::GeometryType::Polygon);
+    // In a view of the points alone.
+    s.map_mut().sync_sources(&rustgis_geom::Extent::new(-1.0, -1.0, 4.0, 1.0), 1000.0, true);
+    assert!(!polygons(&s));
+    for layer in ["points", "mixed"] {
+        assert!(set(&mut s, layer, json!(1)), "{layer}");
+        assert!(!set(&mut s, layer, Value::Null), "{layer}, cleared");
+    }
+    // The first square's right edge, in the middle of a view of them, shows over the second's fill
+    // with the level set in the view of the points.
+    let edge = |s: &mut Session| {
+        let path = dir.join("map.png");
+        s.run("map.zoomToExtent", &json!({"extent": [49.3, 40, 53.3, 41]})).unwrap();
+        s.run("share.exportMap", &json!({"path": path.display().to_string(), "width": 200, "height": 200, "dpi": 96})).unwrap();
+        let p = crate::render::decode_png(&std::fs::read(&path).unwrap()).unwrap();
+        let p = p.pixel(p.width() / 2, p.height() / 2).unwrap();
+        [p.red(), p.green(), p.blue()]
+    };
+    assert_eq!(edge(&mut s), [128; 3], "no level");
+    assert!(set(&mut s, "mixed", json!(1)));
+    assert_eq!(edge(&mut s), [0; 3]);
+    // With the polygons loaded there is nothing to say.
+    s.map_mut().sync_sources(&rustgis_geom::Extent::new(49.0, 39.0, 54.0, 42.0), 1000.0, true);
+    assert!(polygons(&s));
+    assert!(!set(&mut s, "mixed", json!(2)));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Line Of Sight reads the ground at each cell a long line crosses, as the viewshed's rays do
 /// (#4248): on the issue's 20 km line over 10 m cells, a one-cell wall halfway hides the far end
 /// from both, and nothing is said. A line as many cells long as Line Of Sight reads points, or
@@ -46379,8 +46743,9 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
         s.run("analysis.viewshed", &json!({"layer": "wall", "lon": eye.get(0), "lat": eye.get(1), "height": 60, "name": "vs"})).unwrap();
     let vs = s.map().layer(vs["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert_eq!(vs.bands.first().unwrap().data.get(10 * 2001 + 2000), Some(&0.0));
-    // 10,000 cells: the cap, a point a cell and no more, so the notice; 9,999 cells: none.
-    let (eye, far) = add(&mut s, "long", (10_001, 3), None);
+    // 10,000 cells: the cap, a point a cell and no more, so the notice; 9,999 cells: none. Rows
+    // enough for the line, which bows some 230 m from the middle one over its 100 km.
+    let (eye, far) = add(&mut s, "long", (10_001, 61), None);
     let mark = s.notice_mark();
     let los = s.run("analysis.lineOfSight", &json!({"layer": "long", "from": eye, "to": far, "observerHeight": 1000})).unwrap();
     assert_eq!(los["visible"], true);
@@ -46392,7 +46757,7 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
             Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
         )]
     );
-    let ends = add(&mut s, "fits", (10_000, 3), None);
+    let ends = add(&mut s, "fits", (10_000, 61), None);
     let mark = s.notice_mark();
     s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": ends.1, "observerHeight": 1000})).unwrap();
     assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
@@ -46415,7 +46780,8 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
         )]
     );
     // A target 90° east of UTM 31N's meridian on the equator has no place in its system (#1925):
-    // what is read there, and how, is said.
+    // what is read there, and how, is said, with the points that have no ground: those on the way,
+    // which have a place but off the raster, and those without one.
     let mark = s.notice_mark();
     let los = s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": [93.0, 0.0], "observerHeight": 1000})).unwrap();
     assert_eq!(los["visible"], false);
@@ -46423,8 +46789,100 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
     assert_eq!(
         said,
         [(
-            "fits: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at 400 points along the line, which can be more than a cell apart".to_string(),
+            "fits: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at 400 points along the line, which can be more than a cell apart, and 399 of them have no ground, any off the raster or on no-data among them".to_string(),
             Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
+        )]
+    );
+}
+
+/// Line Of Sight and the profiles say how many of their points have no elevation, off the raster
+/// or on no-data inside it, once a command, and nothing on a line with ground all along it, as one
+/// past 180° on a world Web Mercator raster is (#4593).
+#[test]
+fn lines_say_how_many_of_their_points_have_no_elevation() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let mut s = world();
+    let add = |s: &mut Session, name: &str, crs: Crs, (x, w, cell): (f64, u32, f64), z: &dyn Fn(u32) -> f32| {
+        let data = (0..w * 3).map(|i| z(i % w)).collect();
+        let gt = GeoTransform { origin_x: x, origin_y: cell * 1.5, pixel_width: cell, pixel_height: -cell };
+        let r = Raster::new(name, w, 3, vec![data], gt, crs, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let bytes = geotiff::write(&r, 0).unwrap();
+        crate::cmd::raster::add_raster(s, name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    };
+    let half = std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+    add(&mut s, "merc", Crs::WebMercator, (-half, 2000, half / 1000.0), &|_| 0.0);
+    // 100 cells of 0.01° from 10° E, with no data in the ten from 10.5° on.
+    add(&mut s, "dem", Crs::LonLat, (10.0, 100, 0.01), &|c| if (50..60).contains(&c) { -9999.0 } else { 100.0 });
+    let said = |s: &Session, mark: u64| s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect::<Vec<_>>();
+
+    for to in [180.01, -179.99] {
+        let mark = s.notice_mark();
+        let los = s
+            .run(
+                "analysis.lineOfSight",
+                &json!({"layer": "merc", "from": [179.99, 0], "to": [to, 0], "observerHeight": 1.7, "targetHeight": 2}),
+            )
+            .unwrap();
+        assert_eq!(los["visible"], true, "to {to}");
+        assert!(los["profile"].as_array().unwrap().iter().all(|r| r["elevation"].is_number()), "to {to}: {los}");
+        let p = s.run("profile.create", &json!({"layer": "merc", "points": [[179.99, 0], [to, 0]], "samples": 100})).unwrap();
+        assert!(p["samples"].as_array().unwrap().iter().all(|r| r["elevation"].is_number()), "to {to}: {p}");
+        assert_eq!(said(&s, mark), [], "to {to}");
+    }
+    let given = s.run("profile.create", &json!({"layer": "merc", "points": [[179.99, 0], [180.01, 0]], "samples": 3})).unwrap();
+    let lon = given["samples"][2]["lon"].as_f64().unwrap();
+    assert!((lon - 180.01).abs() < 1e-9, "the longitude given: {lon}");
+
+    // Half of the line is past the raster's west edge at 10° E: 51 points from 9.75° to 10.25°, 25
+    // of them short of 10°.
+    let mark = s.notice_mark();
+    s.run("profile.create", &json!({"layer": "dem", "points": [[9.75, 0], [10.25, 0]], "samples": 51})).unwrap();
+    assert_eq!(
+        said(&s, mark),
+        [(
+            Some(LossCode::DroppedCalculationResult),
+            "Create Profile: 25 of 51 points along the line are off the elevation raster dem or on no-data, so they have no elevation, and the minimum, maximum, gain and loss leave them out".to_string()
+        )]
+    );
+    // Over the gap inside it, 10 of the 100 cells whose centres the points are on.
+    let mark = s.notice_mark();
+    s.run("profile.create", &json!({"layer": "dem", "points": [[10.005, 0], [10.995, 0]], "samples": 100})).unwrap();
+    let gap = said(&s, mark);
+    assert!(gap.len() == 1 && gap[0].1.starts_with("Create Profile: 10 of 100 points"), "{gap:?}");
+    // Several lines: one notice, of them all.
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    for (from, to) in [(9.75, 10.25), (10.005, 10.995)] {
+        let line = json!({"type": "LineString", "coordinates": [[from, 0.0], [to, 0.0]]});
+        s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line})).unwrap();
+    }
+    s.run("select.all", &json!({"layer": "Trails"})).unwrap();
+    let mark = s.notice_mark();
+    let out = s.run("profile.alongSelected", &json!({"layer": "dem", "lines": "Trails", "samples": 100})).unwrap();
+    let none: usize =
+        out.as_array().unwrap().iter().flat_map(|p| p["samples"].as_array().unwrap()).filter(|x| x["elevation"].is_null()).count();
+    let all = said(&s, mark);
+    let counted = format!("Profile Along Selected Lines: {none} of 200 points along the lines are off");
+    assert!(none > 10 && all.len() == 1 && all[0].1.starts_with(&counted), "{none}: {all:?}");
+
+    // On to 120° E, 10,920 cells: its points are more than a cell apart too, said in the same notice.
+    // 18 of them, 109.195°/9,999 apart, are short of 11° E.
+    let mark = s.notice_mark();
+    s.run("analysis.lineOfSight", &json!({"layer": "dem", "from": [10.805, 0], "to": [120, 0], "observerHeight": 60})).unwrap();
+    let both = said(&s, mark);
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert!(both[0].1.starts_with("dem: 9982 of the 10000 points Line Of Sight reads along the line are off"), "{both:?}");
+    assert!(both[0].1.contains("hides what is behind it; the line is 10920 cells long, but"), "{both:?}");
+    // From 10.805° to 11.195°, half of it past the raster's east edge at 11° E.
+    let mark = s.notice_mark();
+    let los =
+        s.run("analysis.lineOfSight", &json!({"layer": "dem", "from": [10.805, 0], "to": [11.195, 0], "observerHeight": 60})).unwrap();
+    assert_eq!(los["visible"], false);
+    assert_eq!(
+        said(&s, mark),
+        [(
+            Some(LossCode::ApproximatedSightLine),
+            "dem: 200 of the 400 points Line Of Sight reads along the line are off the elevation raster or on no-data, so they have no ground: they count as hidden, and nothing there hides what is behind it".to_string()
         )]
     );
 }
@@ -46810,7 +47268,12 @@ fn an_animation_says_when_its_frames_cant_fit_the_view() {
     let said = |s: &mut Session, w: u32, h: u32| {
         let mark = s.notice_mark();
         s.run("animation.export", &json!({"path": dir.join(format!("a-{w}.zip")), "fps": 1, "width": w, "height": h})).unwrap();
-        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("zoom")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>();
+        let said = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.text.contains("can't zoom out"))
+            .map(|n| (n.text.clone(), n.loss()))
+            .collect::<Vec<_>>();
         // Each is the loss of the view's extent, which --strict, scripts and agents see.
         assert!(said.iter().all(|(_, code)| *code == Some(rustgis_data::loss::LossCode::DroppedViewExtent)), "{said:?}");
         said.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
@@ -47580,6 +48043,17 @@ fn database_retry_does_not_hide_another_maps_same_layer_id() {
     assert_eq!(s.notices.len(), count);
     assert_eq!(a.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(b.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The app tried both by itself: their Needs attention rows say it, with no toast. A login's
+    // own failure answers the user, so it keeps its toast.
+    let read_failures = |s: &Session, name: &str| -> Vec<bool> {
+        s.notices.iter().filter(|n| n.error && n.text.contains(name)).map(|n| n.is_source_attention()).collect()
+    };
+    assert_eq!(read_failures(&s, "Retried A"), [true]);
+    assert_eq!(read_failures(&s, "Unretried B"), [true]);
+    s.map_mut().layers[0].source.as_mut().unwrap().require_reconnect();
+    s.notices.clear();
+    let _ = s.run("connection.login", &json!({"id":"Database A","password":"test password"}));
+    assert_eq!(read_failures(&s, "Retried A"), [false], "{:?}", s.notices);
 }
 
 /// Every copy of a layer duplicated while it opened takes what landed; each open is said once.

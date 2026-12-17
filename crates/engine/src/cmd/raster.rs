@@ -2272,10 +2272,12 @@ pub(crate) fn add_named_bytes_read(
         }
         return add_grads_pack(s, p, &name, bytes, zoom, drawn);
     }
-    // `"scaled"` is for a raster's bands: said ignored for anything else.
+    // `"scaled"` is for a raster's bands: said ignored for anything else. A GeoPackage's feature
+    // and raster tables aren't known by name, so `add_source_read` decides after the read.
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
     let member = super::layer::zip_member_layer(p, &name).is_some();
-    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member) {
+    let gpkg = raster::is_gpkg_name(&name);
+    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member || gpkg) {
         super::layer::scaled_ignored(s, p, super::layer::scaled_ignored_because(&name));
     }
     if photo {
@@ -4837,6 +4839,9 @@ mod tests {
             let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
             assert!(rl.data.is_none() && !rl.is_reading() && rl.overview_progress().is_none());
             assert!(rl.error.as_deref().unwrap().contains(expected));
+            // It still draws: no Needs attention row, so the notice isn't left to one.
+            assert_eq!(s.run("project.needsAttention", &Value::Null).unwrap(), json!([]));
+            assert!(s.notices.iter().any(|n| n.error && n.text.contains(expected) && !n.is_source_attention()));
             let result = s.run("identify", &json!({"lon":c.x,"lat":c.y,"mode":"topmost","defer":true})).unwrap();
             assert_eq!(result["pixelState"], "failed");
             assert!(result["pixelError"].as_str().unwrap().contains(expected));

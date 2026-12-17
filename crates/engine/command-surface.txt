@@ -211,7 +211,7 @@ labels.fonts search?
 labels.lock on?
 labels.move layer? class? feature? row? to
 labels.pause on?
-labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? obstacleWeight? clearance? removeDuplicates? callout? repel? guide?
+labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? priorityField? priorityReversed? obstacleWeight? clearance? removeDuplicates? callout? repel? guide?
 labels.resetMoved layer? class? all?
 labels.scaleRange layer? class? min? max? clear?
 labels.style layer? class? size? color? halo? haloColor? haloWidth? spacing? stretch? bold? italic? font? background? wrapChar? wrapLength? lineAlign?
@@ -253,6 +253,7 @@ layer.glow layer? spread? blur? color? opacity? off?
 layer.group layer? group before?
 layer.groupClasses layer? values label?
 layer.indent layer?
+layer.invertPolygons layer? on
 layer.invertRamp layer?
 layer.lightShadow layer? lighting? shadows?
 layer.lineStrokes layer? strokes value? index? other?
@@ -458,6 +459,7 @@ project.importGeolibre path? url? text? data? dir?
 project.importQgis path? text? data? dir?
 project.log since? until? command? failed? limit?
 project.logCommands on?
+project.needsAttention
 project.new name?
 project.newTemplate path name?
 project.open path
