@@ -3686,12 +3686,15 @@ mod tests {
     fn database_open_workers_use_the_project_reads_passwords() {
         use rustgis_data::source::duckdb;
         use std::sync::{Condvar, Mutex};
+        if rustgis_data::threads::for_items(2) < 2 {
+            eprintln!("skipped: one thread, so no worker to check");
+            return;
+        }
         let (saved, typed) = ("host=worker-scope-saved dbname=a", "host=worker-scope-typed dbname=a");
         duckdb::set_connection_password(saved, "worker-scope", Some("saved"));
         duckdb::remember_password(typed, "typed");
         let capture = rustgis_data::diagnostics::Capture::current();
-        // Each item waits a while for the other, so one of them runs on the worker thread; with
-        // one thread to run on, the wait ends and the test fails below rather than hanging.
+        // Each item waits a while for the other, so one of them runs on the worker thread.
         let (arrived, met) = (Mutex::new(0usize), Condvar::new());
         let seen = Mutex::new(Vec::new());
         duckdb::with_isolated_passwords(|| {
@@ -3699,7 +3702,7 @@ mod tests {
                 let mut n = arrived.lock().unwrap();
                 *n += 1;
                 met.notify_all();
-                // test-wait: the other item's arrival has no signal but this one; bounded so a single thread fails instead of hanging
+                // test-wait: the other item's arrival has no signal but this one; bounded so a worker that didn't start fails the test instead of hanging it
                 let _ = met.wait_timeout_while(n, std::time::Duration::from_secs(10), |n| *n < 2).unwrap();
                 seen.lock().unwrap().push((std::thread::current().id(), duckdb::has_password(saved), duckdb::has_password(typed)));
             });

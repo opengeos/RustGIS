@@ -2646,20 +2646,24 @@ impl Project {
 /// Opens the saved database layers of `maps` side by side, each database's together
 /// ([`rustgis_map::source::open_databases_in_place`]), for a project opened in place: those a
 /// window would open off the frame ([`crate::connections::defers_database`]), not open, opening or
-/// failed. Returns once each has landed, for its layer to take as it is repaired. A database one
-/// of whose layers holds a password in its address is left to the repair, one layer after another:
-/// each of them may bring another password, so one refusal doesn't answer for the rest.
+/// failed. Returns once each has landed, for its layer to take as it is repaired.
+///
+/// One refusal answers for every layer opened together, so they are those that log in with the same
+/// password: grouped by the exact address, as passwords are kept, not by its label. An address that
+/// holds a password in one of its layers is left to the repair, one layer after another, as each of
+/// them may bring another.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_databases_in_place(maps: &mut [Map]) {
-    use crate::connections::{database_key, defers_database, layer_database};
-    let own_passwords: std::collections::BTreeSet<(&'static str, String)> = maps
+    use crate::connections::{defers_database, layer_database};
+    use rustgis_data::source::duckdb::Database;
+    let own_passwords: std::collections::BTreeSet<String> = maps
         .iter()
         .flat_map(|m| &m.layers)
         .filter_map(|l| layer_database(l.source.as_ref()?))
-        .filter(|(_, db)| rustgis_data::source::duckdb::Database::parse_secret(db).1.is_some())
-        .filter_map(|(_, db)| database_key(&crate::sources::redact(db)))
+        .map(|(_, db)| Database::parse_secret(db))
+        .filter_map(|(db, password)| password.map(|_| db.label()))
         .collect();
-    let mut databases = std::collections::BTreeMap::<(&'static str, String), Vec<rustgis_map::source::LocalOpen>>::new();
+    let mut databases = std::collections::BTreeMap::<String, Vec<rustgis_map::source::LocalOpen>>::new();
     for l in maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         // As the repair below: a layer with a path it can't place (a project-relative one, read
         // without its folder) is refused there before its source opens, so it isn't opened here.
@@ -2671,7 +2675,7 @@ fn open_databases_in_place(maps: &mut [Map]) {
         if !defers_database(src) || src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed) {
             continue;
         }
-        let Some(key) = layer_database(src).and_then(|(_, db)| database_key(&crate::sources::redact(db))) else { continue };
+        let Some(key) = layer_database(src).map(|(_, db)| Database::parse_secret(db).0.label()) else { continue };
         if own_passwords.contains(&key) {
             continue;
         }

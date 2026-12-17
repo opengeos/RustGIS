@@ -1044,6 +1044,27 @@ fn remembered_database_layers_with_their_own_passwords_each_log_in() {
     server.empty();
 }
 
+/// Addresses that differ only in an option their label leaves out keep passwords of their own: the
+/// refusal of the one without a password doesn't answer for the one whose password was typed.
+#[test]
+fn remembered_database_addresses_of_one_label_each_log_in() {
+    use rustgis_data::source::duckdb;
+    if isolated("remembered_database_addresses_of_one_label_each_log_in") {
+        return;
+    }
+    let server = Server::new();
+    let typed = format!("{} passfile=/none", server.address);
+    let mut p = world().project;
+    for (layer, address) in p.map_mut().layers.iter_mut().zip([&server.address, &typed]) {
+        layer.source = Some(serde_json::from_value(json!({"postgis":{"database":address,"table":"roads","family":"Lines"}})).unwrap());
+    }
+    let mut s = app(Arc::new(MemorySecrets::new()), "{}");
+    duckdb::remember_password(&rustgis_engine::connections::database_key(&typed).unwrap().1, "typed-sentinel");
+    s.run("project.openText", &json!({"text":serde_json::to_string(&p).unwrap()})).unwrap();
+    assert_eq!(server.take(), b"typed-sentinel\0");
+    server.empty();
+}
+
 /// A project of several databases, read in place: whichever thread opens each, the server is sent the
 /// password typed for one address and never the saved connection's held in the session for the others.
 #[test]
