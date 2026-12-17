@@ -25,6 +25,9 @@ pub struct AttentionSpec {
     /// What to do for a layer whose data comes from a database or service rather than a file,
     /// when the cause has no error code of its own.
     pub connection_action: &'static str,
+    /// What to do for a layer whose data was kept in the project or given without a path (a file
+    /// opened in the browser), when the cause has no error code of its own.
+    pub kept_action: &'static str,
 }
 
 impl AttentionKind {
@@ -37,6 +40,7 @@ impl AttentionKind {
                 meaning: "RustGIS couldn't read the file or table this layer's data comes from, so the layer stays in the project without its data.",
                 action: "Use Repair Data Source… to point the layer at a readable copy of the data, or restore the file and open the project again.",
                 connection_action: "Check that its database or service can be reached, then open the project again. If it needs a login, use Log In… on its connection in Data Sources.",
+                kept_action: "Add the layer's data to the map again from its original file.",
             },
         }
     }
@@ -123,16 +127,28 @@ impl SourceAttention<'_> {
             (None, message) if message.starts_with("GeoTIFF: ") => Some("The file couldn't be read as a GeoTIFF: {file}"),
             _ => None,
         };
-        let cause = match (template, file) {
-            (Some(template), Some(file)) => NoticeText::format(template, [("file", file.to_string().into())]),
+        // Without a file to name, the code's own words, not the system's.
+        let system = error_code.filter(|code| code.says_system_message()).map(|code| code.spec().meaning);
+        let cause = match (template, file, system) {
+            (Some(template), Some(file), _) => NoticeText::format(template, [("file", file.to_string().into())]),
+            (_, _, Some(meaning)) => NoticeText::term(meaning),
             _ if !summary.is_empty() => NoticeText::format("{cause}", [("cause", summary.to_string().into())]),
             _ => NoticeText::term("This layer’s data source could not be read."),
         };
         // The cause's code is more specific than the kind, so its advice and guide entry come first.
         let (action, guide) = match error_code {
             Some(code) => (code.spec().action, code.doc_url()),
-            None if self.layer.linked_file().is_none() => (self.kind().spec().connection_action, self.kind().doc_url()),
-            None => (self.kind().spec().action, self.kind().doc_url()),
+            None => {
+                let spec = self.kind().spec();
+                let action = if self.layer.linked_file().is_some() {
+                    spec.action
+                } else if reads_elsewhere(self.layer) {
+                    spec.connection_action
+                } else {
+                    spec.kept_action
+                };
+                (action, self.kind().doc_url())
+            }
         };
         SourceDiagnostic {
             cause: cause.redacted(),
@@ -191,6 +207,23 @@ pub fn sources(project: &Project) -> impl Iterator<Item = SourceAttention<'_>> {
 
 pub fn has_source_error(layer: &Layer) -> bool {
     source_failure(layer).is_some()
+}
+
+/// Whether a layer without a linked file reads its data from a database, a service or a web
+/// address, rather than from a copy kept in the project.
+fn reads_elsewhere(layer: &Layer) -> bool {
+    if let Some(raster) = &layer.raster {
+        return raster.embedded.is_none() && (raster.path.is_some() || raster.time_zarr.is_some());
+    }
+    layer.source.as_ref().is_some_and(|source| {
+        source.embedded.is_none()
+            && (source.path.is_some()
+                || source.postgis.is_some()
+                || source.mysql.is_some()
+                || source.sqlserver.is_some()
+                || source.gdal.is_some()
+                || source.duckdb.is_some())
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -302,6 +335,44 @@ mod tests {
         assert_eq!(rows[0]["actions"], json!([{"cmd": "layer.select", "params": {"layer": 1}}]));
     }
 
+    /// Data kept in the project has neither a file to repair nor a connection to check.
+    #[test]
+    fn data_kept_in_the_project_is_added_again() {
+        let mut session = Session::new(serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap());
+        let raster = session.map_mut().layers[0].raster.as_mut().unwrap();
+        assert!(raster.embedded.is_some());
+        raster.error = Some("the grid's header is damaged".into());
+        let rows = session.run("project.needsAttention", &Value::Null).unwrap();
+        assert_eq!(rows[0]["action"], super::AttentionKind::SourceUnreadable.spec().kept_action);
+        assert_eq!(rows[0]["actions"], json!([{"cmd": "layer.select", "params": {"layer": 1}}]));
+    }
+
+    /// A saved raster that names no source at all still gets its row: the open's notice about it
+    /// makes no toast.
+    #[test]
+    fn a_raster_without_any_source_has_a_row() {
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap();
+        project["maps"][0]["layers"][0]["raster"]["embedded"] = Value::Null;
+        let mut session = Session::new(Project::default());
+        session.run("project.openText", &json!({"text": project.to_string()})).unwrap();
+        let rows = session.run("project.needsAttention", &Value::Null).unwrap();
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+        assert_eq!(rows[0]["action"], super::AttentionKind::SourceUnreadable.spec().kept_action);
+        assert!(session.notices.iter().any(|n| n.is_source_attention() && n.text.contains("1 raster layer could not be read")));
+    }
+
+    /// Without a file to name, a system error is said in the code's words, not the system's.
+    #[test]
+    fn a_system_error_without_a_path_is_said_in_plain_words() {
+        let mut session = Session::new(serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap());
+        let raster = session.map_mut().layers[0].raster.as_mut().unwrap();
+        raster.file_name = None;
+        let code = rustgis_data::error::ErrorCode::PermissionDenied;
+        raster.error = Some(code.message("i/o: Permission denied (os error 13)"));
+        let rows = session.run("project.needsAttention", &Value::Null).unwrap();
+        assert_eq!(rows[0]["cause"], code.spec().meaning);
+    }
+
     #[test]
     fn needs_attention_uses_the_raster_reader_cause_and_keeps_its_detail() {
         let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap();
@@ -346,12 +417,9 @@ mod tests {
             assert!(entry.contains(spec.meaning), "docs/user-guide/index.md: `{}` should say its meaning\n{}", spec.id, spec.meaning);
             let action = format!("**What to do:** {}", spec.action);
             assert!(entry.contains(&action), "docs/user-guide/index.md: `{}` should say\n{action}", spec.id);
-            assert!(
-                entry.contains(spec.connection_action),
-                "docs/user-guide/index.md: `{}` should say\n{}",
-                spec.id,
-                spec.connection_action
-            );
+            for action in [spec.connection_action, spec.kept_action] {
+                assert!(entry.contains(action), "docs/user-guide/index.md: `{}` should say\n{action}", spec.id);
+            }
             assert!(kind.doc_url().ends_with(&format!("/user-guide/#{}", spec.id)));
         }
         for line in section.lines().filter(|line| line.starts_with("##### ")) {

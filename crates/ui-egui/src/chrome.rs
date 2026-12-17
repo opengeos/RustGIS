@@ -506,7 +506,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                         sep(ui, &t);
                     }
                     if ui.small_button(tl!("Messages")).on_hover_text(tl!("Review messages and failed network requests")).clicked() {
-                        app.ui.messages_tab = crate::diagnosticlog::Tab::History;
+                        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
                     }
                     let count = app.ui.resolved_attention.observe(&app.session);
@@ -520,7 +520,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                             .on_hover_text(tl!("Review what needs attention in this project"))
                             .clicked()
                     {
-                        app.ui.messages_tab = crate::diagnosticlog::Tab::NeedsAttention;
+                        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
                     }
                     // What the readouts leave room for: this group without the notice, which is cut to fit.
@@ -542,7 +542,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                         )
                         .on_hover_text(notice_hover(n))
                         .clicked() {
-                        app.ui.messages_tab = crate::diagnosticlog::Tab::History;
+                        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
                     }
                 });
@@ -2706,7 +2706,7 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     if open_messages {
         app.ui.backstage = false;
         // The toast's message is in History, not Needs attention.
-        app.ui.messages_tab = crate::diagnosticlog::Tab::History;
+        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
         app.ui.open_right(crate::RightPane::DiagnosticLog);
     }
 }
@@ -3132,6 +3132,12 @@ mod tests {
         assert!(h.state().session.diagnostics.records().iter().any(|record| record.message.contains("missing-attention-test.geojson")));
         assert_eq!(h.state().ui.right, None);
 
+        // First opened, the pane shows the rows there are.
+        h.state_mut().run("ui.pane.diagnosticLog", json!({})).unwrap();
+        h.run();
+        assert!(h.state().ui.messages_tab == Some(crate::diagnosticlog::Tab::NeedsAttention));
+        h.state_mut().run("ui.pane.diagnosticLog", json!({"close": true})).unwrap();
+        h.run();
         h.get_by_label("1 needs attention").click();
         h.run();
         assert_eq!(h.state().ui.right, Some(crate::RightPane::DiagnosticLog));

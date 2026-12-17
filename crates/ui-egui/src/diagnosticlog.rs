@@ -12,9 +12,8 @@ use serde_json::json;
 
 use crate::{RustGisApp, theme::Tokens};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
-    #[default]
     NeedsAttention,
     History,
 }
@@ -85,14 +84,17 @@ pub(crate) fn badge_label(count: usize) -> String {
 
 pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let count = attention::sources(&app.session.project).count();
+    // First opened with nothing to attend to, the pane shows what it has: History.
+    let tab = app.ui.messages_tab.get_or_insert(if count > 0 { Tab::NeedsAttention } else { Tab::History });
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut app.ui.messages_tab, Tab::NeedsAttention, tab_label(count));
-            ui.selectable_value(&mut app.ui.messages_tab, Tab::History, tl!("History"));
+            ui.selectable_value(tab, Tab::NeedsAttention, tab_label(count));
+            ui.selectable_value(tab, Tab::History, tl!("History"));
         });
     });
+    let tab = *tab;
     ui.separator();
-    match app.ui.messages_tab {
+    match tab {
         Tab::NeedsAttention => needs_attention(app, ui, t, count),
         Tab::History => history(app, ui, t),
     }

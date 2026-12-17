@@ -169,7 +169,7 @@ fn open_deferred(s: &mut Session, still: rustgis_data::source::remote::Still) {
     s.opening_databases = opening;
     for o in idle {
         if let Some(w) = o.login {
-            super::reopened(s, &w.connection, w.saved, w.session, &o.key, super::Reopened::default());
+            super::reopened(s, &w.connection, w.saved, w.session, &o.key, super::Reopened::default(), true);
         }
     }
 }
@@ -257,7 +257,7 @@ pub(crate) fn notice_landed(s: &mut Session) {
         match o.login {
             Some(w) => {
                 let refused = result.refused;
-                super::reopened(s, &w.connection, w.saved, w.session, &o.key, result);
+                super::reopened(s, &w.connection, w.saved, w.session, &o.key, result, true);
                 if refused {
                     super::note_waiting_for(s, Some(&o.key));
                 }

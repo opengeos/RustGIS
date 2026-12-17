@@ -150,17 +150,18 @@ fn surfaces() -> Vec<Surface> {
     }
     all.push(
         Surface::new("Messages, History tab", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
-            a.ui.right == Some(RightPane::DiagnosticLog) && a.ui.messages_tab == crate::diagnosticlog::Tab::History
+            a.ui.right == Some(RightPane::DiagnosticLog) && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::History)
         })
-        .then(|app, _| app.ui.messages_tab = crate::diagnosticlog::Tab::History),
+        .then(|app, _| app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History)),
     );
     all.push(
         Surface::new("Messages, Needs attention tab with a missing source", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
             a.ui.right == Some(RightPane::DiagnosticLog)
-                && a.ui.messages_tab == crate::diagnosticlog::Tab::NeedsAttention
+                && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::NeedsAttention)
                 && rustgis_engine::attention::sources(&a.session.project).count() == 1
         })
         .then(|app, _| {
+            app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
             let Some(layer) = app.session.map_mut().layers.first_mut() else { return };
             let mut source = rustgis_engine::map::source::SourceLayer::default();
             source.path = Some("missing.geojson".into());

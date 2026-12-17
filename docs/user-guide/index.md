@@ -165,6 +165,8 @@ restore the file and open the project again.
 For a layer from a database or service: Check that its database or service can be reached, then
 open the project again. If it needs a login, use Log In… on its connection in Data Sources.
 
+For data kept in the project: Add the layer's data to the map again from its original file.
+
 In the browser, which can't reach a file by its path, add the file again with **Add Data**.
 
 #### History
