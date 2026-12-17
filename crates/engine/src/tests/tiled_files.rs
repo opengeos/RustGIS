@@ -1582,6 +1582,160 @@ fn line_of_sight_and_profiles_read_the_file_along_their_line() {
     assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
 }
 
+/// `raster.measure` on a layer read in place reads the file under its points, as Line Of Sight does
+/// (#4740): a distance, a height and a volume give what the same raster held whole gives, with
+/// nothing said. On the app's window thread, which doesn't wait for a file, each reads the overview
+/// and says so, with its size and the raster's.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn measuring_a_layer_read_in_place_reads_the_file_or_says_it_read_the_overview() {
+    let d = dir("4740");
+    // The ground at 100 m and a wall 150 m high down columns 513 and 514 of 10 m cells, which the
+    // layer's overview averages with the ground beside it.
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| if matches!(i % W, 513 | 514) { 150.0 } else { 100.0 }).collect();
+    let gt = GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::from_epsg(32631).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let ll = |x: f64, y: f64| {
+        let c = r.transformer().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        json!([c.x, c.y])
+    };
+    let at = |col: u32| ll(500_005.0 + 10.0 * f64::from(col), 5_444_875.0);
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let measures = [
+        json!({"layer": "dem", "kind": "distance", "points": [at(400), at(600)]}),
+        json!({"layer": "dem", "kind": "height", "points": [at(400), at(513)]}),
+        json!({"layer": "dem", "kind": "volume", "base": 100, "points": [
+            ll(505_100.0, 5_445_000.0), ll(505_200.0, 5_445_000.0), ll(505_200.0, 5_444_900.0), ll(505_100.0, 5_444_900.0)]}),
+    ];
+    let open = || {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        s
+    };
+    // The same ground held whole.
+    let whole: Vec<_> = {
+        let _held = HeldWhole::at(100_000_000);
+        let mut s = open();
+        assert!(!raster(&s, "dem").tiled);
+        measures.iter().map(|m| s.run("raster.measure", m).unwrap()).collect()
+    };
+    assert_eq!(whole[1]["metres"], 50.0, "the wall is 50 m above the ground: {}", whole[1]);
+    let _held = HeldWhole::at(1000);
+    let mut s = open();
+    assert!(raster(&s, "dem").tiled);
+    let held = raster(&s, "dem").data.clone().unwrap();
+    assert_eq!(held.overview, Some((W, H)));
+    let losses = |s: &Session, mark: u64| {
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    // Read from the file: what the whole raster gives, and nothing said.
+    let mark = s.notice_mark();
+    for (m, want) in measures.iter().zip(&whole) {
+        let got = s.run("raster.measure", m).unwrap();
+        assert_eq!(&got, want, "{}", m["kind"]);
+    }
+    assert!(losses(&s, mark).is_empty(), "{:?}", losses(&s, mark));
+    // On the window's thread: the overview, said once for each, with its size and the raster's.
+    s.statistics_need_read_ahead(true);
+    let mark = s.notice_mark();
+    let height = s.run("raster.measure", &measures[1]).unwrap();
+    assert!(height["metres"].as_f64().unwrap() < 50.0, "the overview averages the wall down: {height}");
+    s.run("raster.measure", &measures[0]).unwrap();
+    s.run("raster.measure", &measures[2]).unwrap();
+    let said = losses(&s, mark);
+    let size = format!("{} × {} overview the layer holds, not its {W} × {H} raster", held.width, held.height);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said.iter().all(|t| t.starts_with("raster.measure: dem read at the ") && t.contains(&size)), "{said:?}");
+}
+
+/// A volume on a geographic layer read in place measures its cells at the latitude of the whole
+/// raster, as the same raster held whole does, not at the middle of the part read (#4740): a raster
+/// from 0° to 60° read for a polygon near 59° gives the volume of the raster held whole. A call that
+/// is refused for its points reads nothing and says nothing of an overview.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geographic_volume_read_in_place_measures_its_cells_as_the_whole_raster_does() {
+    let d = dir("4740-geographic");
+    const W: u32 = 1025;
+    const H: u32 = 1025;
+    let z = (0..W * H).map(|i| if matches!(i % W, 513 | 514) { 150.0 } else { 100.0 }).collect();
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 60.0, pixel_width: 10.0 / f64::from(W), pixel_height: -60.0 / f64::from(H) };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let volume = json!({"layer": "dem", "kind": "volume", "base": 100, "points": [[4.97, 58.5], [5.07, 58.5], [5.07, 59.5], [4.97, 59.5]]});
+    let volume_auto_base = json!({"layer": "dem", "kind": "volume", "points": [[4.97, 58.5], [5.07, 58.5], [5.07, 59.5], [4.97, 59.5]]});
+    let open = || {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        s
+    };
+    let (whole, whole_auto) = {
+        let _held = HeldWhole::at(100_000_000);
+        let mut s = open();
+        assert!(!raster(&s, "dem").tiled);
+        (s.run("raster.measure", &volume).unwrap(), s.run("raster.measure", &volume_auto_base).unwrap())
+    };
+    assert!(whole["cubicMetresAbove"].as_f64().unwrap() > 0.0, "{whole}");
+    let _held = HeldWhole::at(1000);
+    let mut s = open();
+    assert!(raster(&s, "dem").tiled);
+    let overview_count = |s: &Session, mark: u64| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count()
+    };
+    let mark = s.notice_mark();
+    let got = s.run("raster.measure", &volume).unwrap();
+    let got_auto = s.run("raster.measure", &volume_auto_base).unwrap();
+    assert_eq!(got["cubicMetresAbove"], whole["cubicMetresAbove"], "read in place: {got}, held whole: {whole}");
+    assert_eq!(got_auto, whole_auto, "two-pass default base read in place: {got_auto}, held whole: {whole_auto}");
+    assert_eq!(overview_count(&s, mark), 0, "in-place geographic volume read says nothing of an overview");
+    // Refused for its points: nothing is read, so nothing is said of an overview.
+    s.statistics_need_read_ahead(true);
+    let mark_refused = s.notice_mark();
+    for bad in [
+        json!({"layer": "dem", "kind": "volume", "points": [[5.0, 59.0], [5.1, 59.0]]}),
+        json!({"layer": "dem", "kind": "distance", "points": [[5.0, 59.0]]}),
+        json!({"layer": "dem", "kind": "height", "points": [[5.0, 59.0]]}),
+    ] {
+        assert!(s.run("raster.measure", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(overview_count(&s, mark_refused), 0, "a refused call says nothing of an overview");
+}
+
+/// Cancelling a `raster.measure` volume stops during its cell scan and records no measurement
+/// (#4740).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn volume_measurement_stops_when_cancelled() {
+    let d = dir("4740-cancel");
+    const W: u32 = 64;
+    const H: u32 = 64;
+    let z = vec![120.0_f32; (W * H) as usize];
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 10.0 / f64::from(W), pixel_height: -10.0 / f64::from(H) };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(100_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(!raster(&s, "dem").tiled);
+    let before = s.run("raster.measurements", &Value::Null).unwrap().as_array().unwrap().len();
+    let volume = json!({"layer": "dem", "kind": "volume", "points": [[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0]]});
+    let control = rustgis_analysis::control::Control::cancelled_once_started();
+    let err = rustgis_analysis::run_under("raster.measure", &control, || s.run("raster.measure", &volume)).unwrap_err();
+    assert!(err.to_lowercase().contains("cancel"), "expected cancellation error, got: {err}");
+    assert!(control.looked() > 0, "volume scan must look at Cancel");
+    let after = s.run("raster.measurements", &Value::Null).unwrap().as_array().unwrap().len();
+    assert_eq!(after, before, "cancelled volume measurement must not record a result");
+}
+
 /// A raster read in place that goes all the way round from 0° to 360°: a line in western
 /// longitudes, or across 180°, has the part of its file under it read, where its columns are; one
 /// across 0°, the grid's own edge, reads the overview the layer holds, and says so (#4597).
@@ -1696,6 +1850,112 @@ fn lines_round_past_a_whole_turns_edge_read_the_layers_raster() {
     assert!(said.len() == 1 && said[0].contains("as its file isn't there now"), "{said:?}");
 }
 
+/// A line past 180° on a world Web Mercator raster read in place reads the part of its file a turn
+/// round, where the raster has the place; one across 180°, or on from it, reads the overview the
+/// layer holds, whose columns go on there, and says so (#4593). Up to 180° itself the file is read,
+/// as before.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lines_past_180_on_a_web_mercator_raster_read_the_place_a_turn_round() {
+    let d = dir("4593");
+    const N: u32 = 1025;
+    // Its edges to the centimetre, as files often give them: 3 mm short of 180°.
+    let half = 20_037_508.34;
+    let cell = 2.0 * half / f64::from(N);
+    // The height is the column.
+    let z = (0..N * N).map(|i| (i % N) as f32).collect();
+    let gt = GeoTransform { origin_x: -half, origin_y: half, pixel_width: cell, pixel_height: -cell };
+    let r = Raster::new("merc", N, N, vec![z], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("merc.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(raster(&s, "merc").tiled);
+    // The column a longitude is at, counted from its centre, and at 180° the last one's, as the
+    // raster read whole gives it.
+    let column = |lon: f64| ((rustgis_geom::fold_lon(lon) + 180.0) / 360.0 * f64::from(N) - 0.5).clamp(0.0, f64::from(N - 1));
+    for (from, to, across) in
+        [(190.0, 195.0, false), (-170.0, -165.0, false), (170.0, 180.0, false), (180.0, 185.0, true), (179.0, 181.0, true)]
+    {
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "merc", "points": [[from, 0.0], [to, 0.0]], "samples": 51})).unwrap();
+        let z: Vec<Option<f64>> = p["samples"].as_array().unwrap().iter().map(|x| x["elevation"].as_f64()).collect();
+        assert!(z.iter().all(Option::is_some), "{from}° to {to}°: ground at every point: {z:?}");
+        // At its ends and, but for one across 180°, halfway: to half a cell of the overview, two
+        // columns wide, where that is read.
+        let off = if across { 1.0 } else { 0.01 };
+        for (at, lon) in [(0, from), (25, f64::midpoint(from, to)), (50, to)] {
+            if lon != 180.0 || at != 25 {
+                let (read, at) = (z[at].unwrap(), column(if lon == 180.0 { 179.999_999 } else { lon }));
+                assert!((read - at).abs() <= off, "{from}° to {to}°, at {lon}°: {read}, column {at}");
+            }
+        }
+        let los = s.run("analysis.lineOfSight", &json!({"layer": "merc", "from": [from, 0.0], "to": [to, 0.0]})).unwrap();
+        assert!(los["profile"].as_array().unwrap().iter().all(|r| r["elevation"].is_number()), "{from}° to {to}°: {los}");
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect();
+        assert_eq!(said.len(), if across { 2 } else { 0 }, "{from}° to {to}°: {said:?}");
+        // The observer stands on the ground the profile starts on.
+        assert_eq!(los["profile"][0]["elevation"].as_f64().map(f64::round), z[0].map(f64::round), "{from}° to {to}°");
+        let overview = Some(rustgis_data::loss::LossCode::ApproximatedOverview);
+        assert!(said.iter().all(|(code, n)| *code == overview && n.contains("the line crosses 180°")), "{said:?}");
+    }
+}
+
+/// A grid of more than a turn, -180° to 190°, read in place: a line from 185° to 195° reads the
+/// grid's own columns as far as they go, as the whole raster is read, not a part of the file a turn
+/// west holding it all (#4593).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_line_partly_on_a_grid_of_more_than_a_turn_reads_its_own_columns() {
+    let d = dir("4593-wide");
+    const N: u32 = 1480;
+    // Quarter-degree cells: 1 past 180°, 0 elsewhere.
+    let z: Vec<f32> = (0..N * N).map(|i| if i % N >= 1440 { 1.0 } else { 0.0 }).collect();
+    let cell = std::f64::consts::PI * rustgis_geom::MERCATOR_R / 720.0;
+    let gt = GeoTransform { origin_x: -720.0 * cell, origin_y: 720.0 * cell, pixel_width: cell, pixel_height: -cell };
+    let r = Raster::new("wide", N, N, vec![z], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("wide.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(raster(&s, "wide").tiled);
+    let p = s.run("profile.create", &json!({"layer": "wide", "points": [[185.0, 0.0], [195.0, 0.0]], "samples": 11})).unwrap();
+    let z: Vec<Option<f64>> = p["samples"].as_array().unwrap().iter().map(|x| x["elevation"].as_f64()).collect();
+    // 186° to 189° on its own columns; 191° to 195° only a turn west.
+    assert!(z[1..5].iter().all(|z| *z == Some(1.0)) && z[6..].iter().all(|z| *z == Some(0.0)), "{z:?}");
+}
+
+/// A world grid in longitude/latitude whose last column repeats its first (cells centred on -180°
+/// and on 180°), read in place: a line from 180° to 185° reads the part of its file a turn west, not
+/// the overview the layer holds, four times coarser here, though its first point is on that last
+/// column too (#4593).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_line_from_180_on_a_grid_that_repeats_its_first_column_reads_its_file() {
+    let d = dir("4593-node");
+    const W: u32 = 5761;
+    const H: u32 = 1601;
+    // Cells of 1/16°, each with its column's number for a height, the last with the first's.
+    let z: Vec<f32> = (0..W * H).map(|i| (i % W % (W - 1)) as f32).collect();
+    let gt = GeoTransform { origin_x: -180.03125, origin_y: 50.03125, pixel_width: 0.0625, pixel_height: -0.0625 };
+    let r = Raster::new("node", W, H, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("node.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(raster(&s, "node").tiled);
+    assert_eq!(raster(&s, "node").data.as_ref().map(|h| (h.width, h.overview)), Some((1441, Some((W, H)))));
+    let mark = s.notice_mark();
+    let p = s.run("profile.create", &json!({"layer": "node", "points": [[180.0, 0.0], [185.0, 0.0]], "samples": 11})).unwrap();
+    let z: Vec<f64> = p["samples"].as_array().unwrap().iter().map(|x| x["elevation"].as_f64().unwrap()).collect();
+    assert!(z.iter().enumerate().all(|(i, z)| (z - 8.0 * i as f64).abs() < 1e-3), "{z:?}");
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.is_empty(), "{said:?}");
+}
+
 /// A part of a file read at a coarser level than the file's still holds both cells either side of
 /// every point a line reads between cell centres (#4597): on a ramp whose height is its column, a
 /// profile read from the 257 level of a 1025 file, coarser than the 513 overview the layer holds,
@@ -1732,4 +1992,37 @@ fn a_line_read_from_a_coarser_level_reads_between_cells_at_its_parts_edge() {
         assert!(bent.is_empty(), "from column {start}: (point, bend) {bent:?} in {z:?}");
     }
     crate::cmd::gp::PART_SAMPLES.with(|c| c.set(None));
+}
+
+#[cfg(unix)]
+#[test]
+fn streamed_output_permission_failure_keeps_code_and_allows_retry() {
+    use rustgis_data::error::ErrorCode;
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("output-permission-code");
+    let path = checkerboard(&d);
+    let (_held, _blocks) = (HeldWhole::at(1_000_000), BlocksPast::at(300_000));
+    let mut s = Session::new(Project::default());
+    s.path = Some(d.join("Survey.rgis"));
+    s.run("layer.addData", &json!({"path":path})).unwrap();
+    let folder = d.join("Survey.rgis.data");
+    std::fs::create_dir(&folder).unwrap();
+    let params = json!({"layer":"checks", "operation":"resample", "factor":2,"name":"output"});
+    let before = serde_json::to_value(&s.project).unwrap();
+    let undo = s.history_position();
+    let permissions = std::fs::metadata(&folder).unwrap().permissions();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = s.run("raster.process", &params);
+    std::fs::set_permissions(&folder, permissions).unwrap();
+    let error = failed.unwrap_err();
+    assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::PermissionDenied), "{error}");
+    assert!(error.split_once("\n\n").unwrap().0.contains("permission"), "{error}");
+    assert_eq!(error.matches(folder.join("output.tif").to_str().unwrap()).count(), 1, "{error}");
+    assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+    assert_eq!(s.history_position(), undo);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    s.run("raster.process", &params).unwrap();
+    assert!(folder.join("output.tif").is_file());
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.map().layer_by_name("output").is_none());
 }

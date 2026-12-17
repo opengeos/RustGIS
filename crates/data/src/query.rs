@@ -921,7 +921,7 @@ fn lex_first_detailed(s: &str, tolerant: bool, most: usize) -> Result<Lexed, Par
 /// `2.99999999999999999`); its fraction digits round as any do. One that merely has no exact
 /// binary form (`0.1`) or many fraction digits (`0.12345678901234567891`) is read as the nearest
 /// decimal, as every number written in decimal is.
-fn number_token(t: &str) -> Result<Tok, String> {
+fn number_token(t: &str) -> Result<Tok, ParseFailure> {
     if t.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(i) = t.parse::<i64>() {
             return Ok(Tok::Int(i));
@@ -929,16 +929,21 @@ fn number_token(t: &str) -> Result<Tok, String> {
         // Past `i64::MAX`, a whole number is a decimal when one holds it exactly (2^63 does), and
         // refused when it would be rounded.
         if Value::Text(t.to_string()).rounds_as_double() {
-            return Err(format!("the whole number {t} has more digits than a number holds exactly, so it would be rounded"));
+            return Err(format!("the whole number {t} has more digits than a number holds exactly, so it would be rounded").into());
         }
-        return t.parse().map(Tok::Num).map_err(|_| format!("bad number '{t}'"));
+        return t.parse().map(Tok::Num).map_err(|_| ParseFailure::Other(format!("bad number '{t}'")));
     }
-    let n: f64 = t.parse().map_err(|_| format!("bad number '{t}'"))?;
+    let n: f64 = t.parse().map_err(|_| ParseFailure::Syntax {
+        detail: format!("bad number '{t}'"),
+        summary: "A number in the expression is not written correctly. Use digits with at most one decimal point.",
+    })?;
     // Refused when the decimal read has other whole-number digits than written: a decimal can't
     // hold them, or the fraction rounds up into them (`2.99999999999999999` reads as 3). Its
     // fraction digits read as the nearest decimal, as any fraction does.
     if n.is_finite() && whole_digits_round(t) {
-        return Err(format!("the number {t} has more whole-number digits than a decimal number holds exactly, so it would be rounded"));
+        return Err(
+            format!("the number {t} has more whole-number digits than a decimal number holds exactly, so it would be rounded").into()
+        );
     }
     Ok(Tok::Num(n))
 }
@@ -1434,19 +1439,10 @@ impl Parser<'_> {
             _ => false,
         }
     }
-    /// The date field `e` can give a value of: the field itself, or one passed through `if`,
-    /// `coalesce`, `nullif` or `CASE`. Other functions give numbers or text.
+    /// The date field `e` can give a value of ([`given_field`]).
     fn date_field(&self, e: &Expr) -> Option<&crate::Field> {
-        match e {
-            Expr::Field(i) => self.ds.fields.get(*i).filter(|f| f.ty.is_temporal()),
-            Expr::Call(Func::If, args) => args.iter().skip(1).find_map(|a| self.date_field(a)),
-            Expr::Call(Func::Coalesce, args) => args.iter().find_map(|a| self.date_field(a)),
-            Expr::Call(Func::NullIf, args) => args.first().and_then(|a| self.date_field(a)),
-            Expr::Case { arms, otherwise, .. } => {
-                arms.iter().map(|(_, then)| then).chain(otherwise.as_deref()).find_map(|a| self.date_field(a))
-            }
-            _ => None,
-        }
+        let is_date = |i: usize| self.ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
+        given_field(e, &is_date).and_then(|i| self.ds.fields.get(i))
     }
     fn sum(&mut self) -> Result<Expr, ParseFailure> {
         self.chain(&[Arith::Add, Arith::Sub], Self::product)
@@ -1735,7 +1731,7 @@ pub fn parse(text: &str, ds: &Dataset) -> Result<Expr, String> {
 }
 
 /// Parse at an adopted diagnostic boundary, coding known syntax failures while leaving
-/// numeric, resource and geometry refusals in their own words. The plain APIs stay unchanged.
+/// numeric exactness, resource and geometry refusals in their own words. The plain APIs stay unchanged.
 pub fn parse_with_diagnostics(text: &str, ds: &Dataset) -> Result<Expr, String> {
     parse_expression(text, ds, true).map_err(ParseFailure::diagnostic)
 }
@@ -1761,6 +1757,20 @@ pub fn reads_field(e: &Expr, field: usize) -> bool {
                 || arms.iter().any(|(w, t)| reads_field(w, field) || reads_field(t, field))
                 || otherwise.as_deref().is_some_and(|e| reads_field(e, field))
         }
+    }
+}
+
+/// The first field `wanted` that `e` can give the value of as it is: the field itself, or one passed
+/// through `if`, `coalesce`, `nullif` or `CASE`. Other functions give numbers or text.
+pub fn given_field(e: &Expr, wanted: &dyn Fn(usize) -> bool) -> Option<usize> {
+    let of = |e: &Expr| given_field(e, wanted);
+    match e {
+        Expr::Field(i) => Some(*i).filter(|i| wanted(*i)),
+        Expr::Call(Func::If, args) => args.iter().skip(1).find_map(of),
+        Expr::Call(Func::Coalesce, args) => args.iter().find_map(of),
+        Expr::Call(Func::NullIf, args) => args.first().and_then(of),
+        Expr::Case { arms, otherwise, .. } => arms.iter().map(|(_, then)| then).chain(otherwise.as_deref()).find_map(of),
+        _ => None,
     }
 }
 

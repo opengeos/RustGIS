@@ -110,7 +110,7 @@ pub fn commands() -> Vec<C> {
         C::new("analysis.interpolate", "Geostatistical Wizard", "Analyze › Workflows", interpolate).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Interpolate (IDW)", interpolate_work)
             .params(
-            r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 2, "neighbors"?: 12, "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
+            r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 0.5 to 10 (default 2: a value outside is set to the nearer end, with a notice), "neighbors"?: whole number 1 to 32 (default 12: above 32 is capped at 32, with a notice), "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
         ),
         C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
@@ -342,9 +342,10 @@ fn ground_key(input: &Input, along: &Along, command: &str) -> String {
     format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer, input.file, along.round)
 }
 
-/// Whether the lines go across 180°, or lie across a geographic raster's own edge or within half a
-/// cell of it, where the raster held reads on round its columns and a part of the file, which stops
-/// at its edges, can't ([`super::imagery::turns_onto`]).
+/// Whether the lines go across 180°, or lie across the own edge of a raster in degrees or in Web
+/// Mercator, or within half a cell of it on one in degrees that goes all the way round, where the
+/// raster held reads on round its columns and a part of the file, which stops at its edges, can't
+/// ([`super::imagery::turns_onto`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn goes_round(input: &Input, along: &Along) -> bool {
     along.round || super::imagery::turns_onto(&input.held, &along.extent).is_none()
@@ -760,16 +761,20 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
             // Check again at installation because a companion can appear after staging.
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let revision = pam::Revision::of(&dest)
-                    .map_err(|e| format!("{path}: could not check for an .aux.xml sidecar ({e}). Choose another output name and retry"))?;
+                let revision = pam::Revision::of(&dest).map_err(|e| {
+                    let error = super::exports::io_error(&e, &path);
+                    format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry")
+                })?;
                 if revision != pam::Revision::embedded_only() {
                     return Err(format!(
                         "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
                     ));
                 }
             }
-            file.commit()
-                .map_err(|e| if said.is_empty() { format!("{path}: {e}") } else { format!("{path}: {e} ({})", said.join("; ")) })?;
+            file.commit().map_err(|e| {
+                let error = super::exports::io_error(&e, &path);
+                if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) }
+            })?;
             #[cfg(not(target_arch = "wasm32"))]
             let layer = installed(layer, &dest);
             layer
@@ -2978,26 +2983,37 @@ fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     // Part of a line with no place in the raster's system (a transverse Mercator one 90° from its
     // meridian on the equator) has no ground there, so it counts as hidden, and the points along
     // it can't be measured on the grid: said too.
-    let said = rasterops::cells_on_path(&dem, &pts).map_or_else(|| Some(format!(
-        "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
+    let on_grid = rasterops::cells_on_path(&dem, &pts);
+    // Points off the raster or on no-data count as hidden, and that is said (#4593): in one notice
+    // with what is said of the points' spacing.
+    let none = prof.iter().filter(|p| p.2.is_none()).count();
+    let no_ground = (none > 0 && on_grid.is_some()).then(|| {
+        format!(
+            "{none} of the {} points Line Of Sight reads along the line are off the elevation raster or on no-data, so they have no ground: they count as hidden, and nothing there hides what is behind it",
+            prof.len()
+        )
+    });
+    let spacing = on_grid.map_or_else(|| Some(format!(
+        "part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart, and {none} of them have no ground, any off the raster or on no-data among them",
         prof.len()
     )), |(cells, widest)| {
         if cells >= cap as u64 {
             let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
             Some(format!(
-                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
+                "the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
                 metres_apart(apart)
             ))
         } else {
             (widest > 1.01).then(|| {
                 format!(
-                    "{dem_name}: Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
+                    "Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
                 )
             })
         }
     });
-    if let Some(said) = said {
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, said.into());
+    let said: Vec<String> = no_ground.into_iter().chain(spacing).collect();
+    if !said.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, format!("{dem_name}: {}", said.join("; ")).into());
     }
     // Visible and hidden stretches as separate lines.
     let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("visible", FieldType::Boolean)]);
@@ -3111,8 +3127,28 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             if crs == Crs::LonLat { "degrees".to_string() } else { format!("{}'s units", crs.label()) }
         )
     });
-    let power = f(p, "power").unwrap_or(2.0).clamp(0.5, 10.0);
-    let neighbors = p.get("neighbors").and_then(Value::as_u64).unwrap_or(12).max(1) as usize;
+    const MIN_POWER: f64 = 0.5;
+    const MAX_POWER: f64 = 10.0;
+    const MAX_NEIGHBORS: usize = 32;
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let (power, clamped_power) = match given("power") {
+        Some(_) => {
+            let given = f(p, "power").ok_or("power must be a number (0.5 to 10)")?;
+            let given = if given == 0.0 { 0.0 } else { given };
+            let kept = given.clamp(MIN_POWER, MAX_POWER);
+            (kept, (kept != given).then_some((given, kept)))
+        }
+        None => (2.0, None),
+    };
+    let (neighbors, clamped_neighbors) = match given("neighbors") {
+        Some(v) => {
+            let asked = super::whole_u64(v)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("neighbors must be a whole number from 1 to {MAX_NEIGHBORS}"))?;
+            if asked > MAX_NEIGHBORS as u64 { (MAX_NEIGHBORS, Some(asked)) } else { (asked as usize, None) }
+        }
+        None => (12, None),
+    };
     Ok(Box::new(move || {
         // Off the window's thread: the points, and the grid they set, in the system.
         let (pts, beyond_note) = rustgis_analysis::points_from(work, crs, pts)?;
@@ -3163,7 +3199,14 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
         r.lost.extend(cut.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
         let m = made(r, None)?;
-        if no_point == 0 && no_value == 0 && beyond_note.is_none() && crs_note.is_none() && cell_note.is_none() {
+        if no_point == 0
+            && no_value == 0
+            && beyond_note.is_none()
+            && crs_note.is_none()
+            && cell_note.is_none()
+            && clamped_power.is_none()
+            && clamped_neighbors.is_none()
+        {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
@@ -3192,6 +3235,34 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             }
             if let Some(note) = cell_note {
                 s.notify(note, false);
+            }
+            if let Some((asked, used)) = clamped_power {
+                let key = if asked > MAX_POWER {
+                    "Geostatistical Wizard: power {asked} is above the most it takes ({min} to {max}): using {used}"
+                } else {
+                    "Geostatistical Wizard: power {asked} is below the least it takes ({min} to {max}): using {used}"
+                };
+                s.notify_text(
+                    crate::notice_text::NoticeText::format(
+                        key,
+                        [
+                            ("asked", asked.to_string().into()),
+                            ("min", MIN_POWER.to_string().into()),
+                            ("max", MAX_POWER.to_string().into()),
+                            ("used", used.to_string().into()),
+                        ],
+                    ),
+                    false,
+                );
+            }
+            if let Some(asked) = clamped_neighbors {
+                s.notify_text(
+                    crate::notice_text::NoticeText::format(
+                        "Geostatistical Wizard: neighbors {asked} is above the most it takes (1 to {max}): using at most {max}",
+                        [("asked", asked.to_string().into()), ("max", MAX_NEIGHBORS.to_string().into())],
+                    ),
+                    false,
+                );
             }
         });
         Ok(Made { then: Some(then), ..m })

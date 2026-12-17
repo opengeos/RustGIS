@@ -506,6 +506,21 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                         sep(ui, &t);
                     }
                     if ui.small_button(tl!("Messages")).on_hover_text(tl!("Review messages and failed network requests")).clicked() {
+                        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
+                        app.ui.open_right(crate::RightPane::DiagnosticLog);
+                    }
+                    let count = app.ui.resolved_attention.observe(&app.session);
+                    if count > 0
+                        && ui.add(
+                            egui::Button::new(egui::RichText::new(crate::diagnosticlog::badge_label(count)).strong())
+                                .small()
+                                .fill(t.amber.gamma_multiply(0.15))
+                                .stroke(Stroke::new(1.0, t.amber)),
+                        )
+                            .on_hover_text(tl!("Review what needs attention in this project"))
+                            .clicked()
+                    {
+                        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
                     }
                     // What the readouts leave room for: this group without the notice, which is cut to fit.
@@ -518,7 +533,17 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                     } else if let Some(waiting) = crate::pluginpanel::pick_hint(app) {
                         // A plugin's pick says what it waits for on the map.
                         ui.add(egui::Label::new(egui::RichText::new(waiting).size(11.5).color(t.accent)).truncate());
-                    } else if let Some((n, text)) = app.session.notices.last().map(|n| (n, notice_text(n)))
+                    } else if let Some((n, text)) = app.session.notices.iter().rev().find(|n| !n.is_source_attention()).map(|n| {
+                        // An error's short form, as its toast says it; the whole notice on hover.
+                        let text = match notice_brief(app, n) {
+                            Some((Some(title), cause)) => crate::i18n::fmt("{command}: {cause}", &[("command", &title), ("cause", &cause)]),
+                            Some((None, cause)) => crate::i18n::display(&cause),
+                            None => notice_text(n),
+                        };
+                        (n, text)
+                    })
+                        // With less room it would be a lone "…" over the readouts; Messages has it.
+                        && ui.available_width() >= 48.0
                         && ui.add(
                             egui::Button::new(egui::RichText::new(&text).size(11.5).color(if n.error { t.red } else { t.text_dim }))
                                 .frame(false)
@@ -527,6 +552,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                         )
                         .on_hover_text(notice_hover(n))
                         .clicked() {
+                        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
                     }
                 });
@@ -2542,48 +2568,157 @@ pub fn about(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
-/// Shows the same primary cause as Messages, splitting logical text before RTL shaping.
-/// The file-size refusal travels as an English command error and is translated on display.
-fn notice_display(notice: &rustgis_engine::Notice) -> (String, Option<rustgis_engine::data::error::ErrorCode>) {
-    let logical = notice.translated(crate::i18n::fmt_raw).or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt_raw));
-    let translated = logical.is_some();
-    let logical = logical.unwrap_or_else(|| notice.text.clone());
-    let shown = crate::diagnosticlog::display_message(
-        if notice.error { rustgis_engine::data::diagnostics::Severity::Error } else { rustgis_engine::data::diagnostics::Severity::Info },
-        notice.loss().is_some(),
-        &logical,
-    );
-    let primary =
-        if shown.code.is_some_and(crate::diagnosticlog::shows_catalog_summary) { crate::i18n::t(shown.primary) } else { shown.primary };
-    let text = if translated { crate::i18n::display(primary) } else { crate::i18n::shaped(primary) };
-    (text, shown.code)
-}
-
+/// A notice's whole text in display form, translated where it can be.
 fn notice_text(notice: &rustgis_engine::Notice) -> String {
-    notice_display(notice).0
+    notice_translated(notice).map_or_else(|| crate::i18n::shaped(&notice.text), |text| crate::i18n::display(&text))
 }
 
 /// A deferred message stays in logical order until the complete tooltip is shaped, including
 /// its translated action label. Feeding status-bar display text back into fmt would shape twice.
 fn notice_hover(notice: &rustgis_engine::Notice) -> String {
-    let message = notice
-        .translated(crate::i18n::fmt_raw)
-        .or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt_raw))
-        .unwrap_or_else(|| notice.text.clone());
+    let message = notice_logical(notice);
     crate::i18n::fmt("{message}\n{open}", &[("message", &message), ("open", tl_raw!("Open Messages"))])
+}
+
+/// An error notice's short form, in logical order: the command that said it, by name, and its
+/// cause in plain words; `None` for a notice that is shown whole (not an error, or without a
+/// leading code and a command). Its whole text stays in History, where the toast and the status
+/// bar lead.
+fn notice_brief(app: &RustGisApp, notice: &rustgis_engine::Notice) -> Option<(Option<String>, String)> {
+    if !notice.error {
+        return None;
+    }
+    let title = notice
+        .command()
+        .map(|id| app.session.registry.get(id).map_or_else(|| id.to_string(), |spec| crate::i18n::t_raw(spec.label).to_string()));
+    match crate::diagnosticlog::plain_cause(&notice.text) {
+        Some(cause) => Some((title, cause)),
+        None => title.map(|title| (Some(title), notice_logical(notice))),
+    }
+}
+
+/// A notice's whole text in logical order, translated where it can be.
+fn notice_logical(notice: &rustgis_engine::Notice) -> String {
+    notice_translated(notice).unwrap_or_else(|| notice.text.clone())
+}
+
+fn notice_translated(notice: &rustgis_engine::Notice) -> Option<String> {
+    notice.translated(crate::i18n::fmt_raw).or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt_raw))
 }
 
 /// Makes a toast for each notice the session still holds that was given since the last call.
 /// Counted by the session's notice mark, not by its list, which keeps only the last 200 notices
 /// and so stops growing (#1755); more than 200 between two frames toast only the 200 kept.
 fn toast_new_notices(app: &mut RustGisApp, now: f64) {
-    for n in app.session.notices_since(app.map.notices_seen) {
+    // The phone still uses source error notices until it has its own Needs attention badge.
+    let phone = app.chrome.is_some();
+    let new: Vec<Toast> = app
+        .session
+        .notices_since(app.map.notices_seen)
+        .iter()
+        .filter(|n| phone || !n.is_source_attention())
+        .map(|n| {
+            let brief = notice_brief(app, n);
+            let code = brief.as_ref().and_then(|_| rustgis_engine::data::error::ErrorCode::from_message(&n.text));
+            let (title, text, details) = match brief {
+                // The phone has no Messages pane to lead to: its toast keeps the original itself.
+                Some((title, cause)) if !phone || code.is_some() => (
+                    title.filter(|_| !phone).map(|title| crate::i18n::display(&title)),
+                    crate::i18n::display(&cause),
+                    Some(if code.is_some() { n.text.clone() } else { notice_logical(n) }),
+                ),
+                _ => (None, notice_text(n), None),
+            };
+            Toast { text, title, code, details, details_open: false, record: n.record(), error: n.error, at: now, id: 0 }
+        })
+        .collect();
+    for mut toast in new {
         app.map.toasts_made += 1;
-        let (text, code) = notice_display(n);
-        let details = code.map(|_| n.text.clone());
-        app.map.toasts.push(Toast { text, code, details, details_open: false, error: n.error, at: now, id: app.map.toasts_made });
+        toast.id = app.map.toasts_made;
+        app.map.toasts.push(toast);
     }
     app.map.notices_seen = app.session.notice_mark();
+}
+
+/// The desktop's and browser's toast: the command that said it and the cause in plain words, at
+/// most two lines, with the whole notice on hover. True when **Show in Messages** was clicked.
+fn toast_brief(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
+    ui.horizontal(|ui| {
+        toast_mark(ui, toast, t);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if let Some(title) = &toast.title {
+                ui.add(egui::Label::new(egui::RichText::new(title).size(12.5).strong().color(t.text)).truncate());
+            }
+            let Some(details) = &toast.details else {
+                ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
+                return toast.error && show_in_messages(ui, toast);
+            };
+            let format = egui::TextFormat::simple(egui::FontId::proportional(12.0), t.text);
+            let mut job = egui::text::LayoutJob::single_section(toast.text.clone(), format);
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('…');
+            ui.add(egui::Label::new(job).wrap()).on_hover_text(crate::i18n::shaped(details));
+            ui.horizontal_wrapped(|ui| {
+                let show = show_in_messages(ui, toast);
+                // History keeps the start of a message this long; the toast still has all of it.
+                if details.len() > rustgis_engine::data::diagnostics::MAX_MESSAGE_BYTES
+                    && ui
+                        .link(egui::RichText::new(tl!("Copy whole message")).size(11.5))
+                        .on_hover_text(tl!("Messages keeps only the start of a message this long"))
+                        .clicked()
+                {
+                    ui.ctx().copy_text(details.clone());
+                }
+                show
+            })
+            .inner
+        })
+        .inner
+    })
+    .inner
+}
+
+fn show_in_messages(ui: &mut Ui, toast: &Toast) -> bool {
+    toast.record.is_some()
+        && ui
+            .link(egui::RichText::new(tl!("Show in Messages")).size(11.5))
+            .on_hover_text(tl!("The whole message, its code and technical details"))
+            .clicked()
+}
+
+fn toast_mark(ui: &mut Ui, toast: &Toast, t: &Tokens) {
+    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 6.0, if toast.error { t.red } else { t.green });
+}
+
+/// The phone's toast, which has no Messages pane to lead to: the cause, with the original under
+/// **Technical details**. Returns whether those are open.
+fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
+    if let Some(code) = toast.code {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(tl!("Error")).small().color(t.red));
+            ui.label(egui::RichText::new(format!("[{}]", code.spec().id)).small().monospace().color(t.red));
+        });
+    }
+    ui.horizontal(|ui| {
+        toast_mark(ui, toast, t);
+        ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
+    });
+    let Some(details) = &toast.details else { return false };
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 48.0;
+        let shown = egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
+            if ui.button(tl!("Copy diagnostics")).clicked() {
+                ui.ctx().copy_text(details.clone());
+            }
+            let kept = egui::RichText::new(tl!("Only the three newest expanded messages stay available.")).small().color(t.text_dim);
+            ui.add(egui::Label::new(kept).wrap());
+            ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
+        });
+        shown.body_returned.is_some()
+    })
+    .inner
 }
 
 /// Toasts for recent notices (errors stay longer, and any stays while the pointer is on it, so
@@ -2597,17 +2732,23 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     if app.map.toasts.is_empty() {
         return;
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(250));
     let screen = ctx.content_rect();
     // A shell with its own interface has its bars below the map, the work strip's Cancel among
     // them: the toasts stand at the map's foot, clear of them, each on the one before by its own
     // height, as many of the last three as the map above has room for (the newest always, at the
     // top when a tall sheet leaves the map none).
     let over_map = app.chrome.and(app.map.view_rect).map(|(map, _)| map.max.y);
-    let mut y = over_map.unwrap_or(screen.max.y).max(screen.min.y + 84.0) - 40.0;
     let has_messages = app.chrome.is_none();
-    let width = 340.0_f32.min((screen.width() - 56.0).max(1.0));
-    let mut open_messages = false;
+    // On the desktop they stand in the map's corner, clear of the panes beside it (Messages, where
+    // they lead, among them), when the map was drawn last frame; else in the window's.
+    let frame = ctx.cumulative_frame_nr();
+    let map = app.map.view_rect.filter(|(_, at)| has_messages && frame.saturating_sub(*at) <= 1).map(|(map, _)| map);
+    let right = map.map_or(screen.max.x - 16.0, |map| map.max.x - 12.0);
+    // Inside the map, while that leaves room to read it.
+    let left = map.map_or(screen.min.x, |map| map.min.x);
+    let width = 340.0_f32.min((right - left - 40.0).max(200.0));
+    let mut y = over_map.or(map.map(|map| map.max.y + 8.0)).unwrap_or(screen.max.y).max(screen.min.y + 84.0) - 40.0;
+    let mut show_record = None;
     for (i, toast) in app.map.toasts.iter_mut().rev().take(KEPT_OPEN).enumerate() {
         // Keyed by the notice, not the slot, so a selection stays with its text as toasts come and go.
         let id = egui::Id::unique(("toast", toast.id));
@@ -2620,7 +2761,7 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
         let mut details_open = false;
         let shown = egui::Area::new(id)
             .pivot(egui::Align2::LEFT_BOTTOM)
-            .fixed_pos(pos2(screen.max.x - width - 40.0, y))
+            .fixed_pos(pos2(right - width - 24.0, y))
             .constrain_to(egui::Rect::from_min_max(screen.min, pos2(screen.max.x, y)))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
@@ -2638,49 +2779,21 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
                             .id_salt(("toast_content", toast.id))
                             .max_height((y - screen.min.y - 24.0).max(48.0))
                             .show(ui, |ui| {
-                                if let Some(code) = toast.code {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(egui::RichText::new(tl!("Error")).small().color(t.red));
-                                        ui.label(egui::RichText::new(format!("[{}]", code.spec().id)).small().monospace().color(t.red));
-                                    });
-                                }
-                                ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                                    ui.painter().circle_filled(r.center(), 6.0, if toast.error { t.red } else { t.green });
-                                    ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
-                                });
-                                if has_messages && toast.code.is_some() && ui.small_button(tl!("Open Messages")).clicked() {
-                                    open_messages = true;
-                                }
-                                if let Some(details) = &toast.details {
-                                    ui.scope(|ui| {
-                                        if !has_messages {
-                                            ui.spacing_mut().interact_size.y = 48.0;
-                                        }
-                                        let shown = egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
-                                            if ui.button(tl!("Copy diagnostics")).clicked() {
-                                                ui.ctx().copy_text(details.clone());
-                                            }
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(tl!("Only the three newest expanded messages stay available."))
-                                                        .small()
-                                                        .color(t.text_dim),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
-                                        });
-                                        details_open = shown.body_returned.is_some();
-                                    });
+                                if has_messages {
+                                    if toast_brief(ui, toast, &t) {
+                                        show_record = toast.record;
+                                    }
+                                } else {
+                                    details_open = toast_with_details(ui, toast, &t);
                                 }
                             });
                     });
             });
-        toast.details_open = details_open;
-        if details_open || shown.response.contains_pointer() {
+        // Closing starts a fresh lifetime, independently of hovering and animation.
+        if toast.details_open || details_open || shown.response.contains_pointer() {
             toast.at = now;
         }
+        toast.details_open = details_open;
         y = shown.response.rect.min.y - 8.0;
     }
     // A fourth expansion releases the oldest owner, including its retained original text.
@@ -2688,9 +2801,11 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     if let Some(oldest) = app.map.toasts.iter().rev().filter(|toast| toast.details_open).nth(KEPT_OPEN - 1).map(|toast| toast.id) {
         app.map.toasts.retain(|toast| !toast.details_open || toast.id >= oldest);
     }
-    if open_messages {
-        app.ui.backstage = false;
-        app.ui.open_right(crate::RightPane::DiagnosticLog);
+    if app.map.toasts.iter().any(|toast| !toast.details_open) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if let Some(record) = show_record {
+        crate::diagnosticlog::show_record(app, record);
     }
 }
 
@@ -3013,6 +3128,56 @@ mod tests {
     }
 
     #[test]
+    fn expanded_toasts_poll_only_when_expiry_is_needed() {
+        use egui_kittest::kittest::Queryable;
+        use std::time::Duration;
+        let mut app = RustGisApp::with_sample();
+        // The phone's toasts have the details.
+        app.chrome = Some(|_, _| {});
+        app.session.notify("[error.invalid-expression] Missing a closing parenthesis.\n\nOriginal expression: (1", true);
+        // A collapse frame longer than the disclosure animation still starts a fresh lifetime.
+        let mut h = egui_kittest::Harness::builder()
+            .with_step_dt(0.25)
+            .with_size(vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| super::notices(app, ui.ctx()), app);
+        h.run();
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.remove_cursor();
+        h.run_steps(5);
+        let delay = |h: &egui_kittest::Harness<'_, RustGisApp>| h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(delay(&h), Duration::MAX, "expanded details need no expiry polling");
+        h.state_mut().session.notify("A timed notice", false);
+        h.run_steps(5);
+        assert!(delay(&h) <= Duration::from_millis(250), "ordinary toast still expires");
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run_steps(5);
+        assert_eq!(delay(&h), Duration::MAX, "only the expanded toast remains");
+        h.get_by_label("Technical details").focus();
+        h.run();
+        h.remove_cursor();
+        h.run_steps(5);
+        assert!(h.ctx.input(|i| i.pointer.hover_pos()).is_none());
+        let idle = h.ctx.input(|i| i.time) + 10.0;
+        h.input_mut().time = Some(idle);
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert_eq!(h.state().map.toasts.len(), 1, "keyboard collapse retains the toast");
+        let toast = &h.state().map.toasts[0];
+        assert!(!toast.details_open, "Space really collapsed the focused disclosure");
+        assert!(toast.at >= idle, "leaving the expanded state starts a fresh timed lifetime");
+        assert!(h.ctx.input(|i| i.pointer.hover_pos()).is_none());
+        assert!(delay(&h) <= Duration::from_millis(250), "collapse restarts expiry polling");
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 1.0);
+        h.run_steps(5);
+        assert_eq!(h.state().map.toasts.len(), 1, "keyboard-collapsed error survives well past 250 ms");
+        h.remove_cursor();
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run_steps(5);
+        assert!(h.state().map.toasts.is_empty(), "collapsed details expire normally");
+    }
+
+    #[test]
     fn coded_error_toasts_show_the_primary_and_open_full_messages() {
         use egui_kittest::kittest::Queryable;
         use rustgis_engine::data::error::ErrorCode;
@@ -3026,17 +3191,24 @@ mod tests {
             .build_ui_state(|ui, app: &mut RustGisApp| super::notices(app, ui.ctx()), app);
         h.run();
         h.get_by_label(primary);
-        h.get_by_label("[error.memory-budget-exceeded]");
+        assert!(h.query_by_label("[error.memory-budget-exceeded]").is_none(), "the code is in Messages");
         assert!(h.query_by_label_contains("original input and workspace details").is_none());
-        assert_eq!(notice_text(h.state().session.notices.last().unwrap()), primary, "status text shares the primary");
+        let brief = notice_brief(h.state(), h.state().session.notices.last().unwrap());
+        assert_eq!(brief, Some((None, primary.to_string())), "status text shares the primary");
         assert!(h.state().session.diagnostics.records().iter().any(|r| r.message == original));
-        h.get_by_label("Open Messages").click();
+        h.get_by_label("Show in Messages").click();
         h.run();
         assert_eq!(h.state().ui.right, Some(crate::RightPane::DiagnosticLog));
         assert!(h.state().session.diagnostics.records().iter().any(|r| r.message == original));
+        assert!(h.state().ui.history_focus.is_some(), "its entry opens in History");
+        // The phone has no Messages pane: its toast says the code and keeps the original.
         h.state_mut().chrome = Some(|_, _| {});
+        h.state_mut().map.toasts.clear();
+        h.state_mut().session.notify(original.clone(), true);
         h.run();
-        assert!(h.query_by_label("Open Messages").is_none());
+        assert!(h.query_by_label("Show in Messages").is_none());
+        h.get_by_label("[error.memory-budget-exceeded]");
+        h.get_by_label("Technical details");
         h.get_by_label(primary);
     }
 
@@ -3055,10 +3227,10 @@ mod tests {
             app,
         );
         h.run();
-        h.get_by_label("Open Messages").click();
+        h.get_by_label("Show in Messages").click();
         h.run();
         assert!(!h.state().ui.backstage);
-        h.get_by_label("Copy diagnostics");
+        assert!(h.query_by_label_contains("original workspace details").is_some(), "the entry is expanded");
         assert!(h.state().session.diagnostics.records().iter().any(|r| r.message == original));
     }
 
@@ -3084,6 +3256,107 @@ mod tests {
         let texts: Vec<&str> = app.map.toasts.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, ["batch 0", "batch 1", "batch 2"]);
         assert!(app.map.toasts.iter().all(|t| t.error));
+    }
+
+    #[test]
+    fn needs_attention_badge_opens_the_bound_layer_without_a_toast() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let layer = app.session.map_mut().layers.iter_mut().find(|layer| layer.name == "Cities").unwrap();
+        let id = layer.id;
+        let mut source = rustgis_engine::map::source::SourceLayer::default();
+        source.path = Some("missing-attention-test.geojson".into());
+        source.error = Some(rustgis_engine::data::error::ErrorCode::FileNotFound.message("Missing test file"));
+        layer.source = Some(source);
+        app.run("layer.select", json!({"layer": "Countries"})).unwrap();
+        app.session.notice_landed_rasters();
+        let map = app.session.map().instance_id();
+        app.run("map.new", json!({"name": "Second map"})).unwrap();
+        // Select layer clears a filter that hides the layer, or the selection wouldn't last.
+        app.ui.layer_filter = "Countries".into();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        assert!(!h.state().map.toasts.iter().any(|toast| toast.text.contains("missing-attention-test.geojson")));
+        assert!(h.state().session.diagnostics.records().iter().any(|record| record.message.contains("missing-attention-test.geojson")));
+        assert_eq!(h.state().ui.right, None);
+
+        // First opened, the pane shows the rows there are.
+        h.state_mut().run("ui.pane.diagnosticLog", json!({})).unwrap();
+        h.run();
+        assert!(h.state().ui.messages_tab == Some(crate::diagnosticlog::Tab::NeedsAttention));
+        h.state_mut().run("ui.pane.diagnosticLog", json!({"close": true})).unwrap();
+        h.run();
+        h.get_by_label("1 needs attention").click();
+        h.run();
+        assert_eq!(h.state().ui.right, Some(crate::RightPane::DiagnosticLog));
+        assert!(h.query_by_label("Couldn't find missing-attention-test.geojson.").is_some());
+        assert!(h.query_by_label("Error code: error.file-not-found").is_none());
+        assert!(h.query_by_label("Needs attention (1)").is_some());
+        // What to do shows by the buttons, from the cause's code, which says more than the kind.
+        let not_found = rustgis_engine::data::error::ErrorCode::FileNotFound;
+        assert!(h.query_by_label(not_found.spec().action).is_some());
+        h.get_by_label("Details").click();
+        h.run();
+        assert!(h.query_by_label("Error code: error.file-not-found").is_some());
+        h.get_by_label("Learn more").click();
+        let mut opened = Vec::new();
+        for _ in 0..2 {
+            h.step();
+            opened.extend(h.output().platform_output.commands.clone());
+        }
+        assert!(opened.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(u) if u.url == not_found.doc_url())), "{opened:?}");
+        assert!(h.query_by_label("Source: missing-attention-test.geojson").is_some());
+        // The code and path say it: neither the system's words nor the attention kind are shown.
+        assert!(h.query_by_label("Missing test file").is_none());
+        assert!(h.query_by_label_contains("source-unreadable").is_none());
+        h.get_by_label("Select layer").click();
+        h.run();
+        assert_eq!(h.state().session.map().instance_id(), map);
+        assert_eq!(h.state().session.active_layer, Some(id));
+        h.get_by_label("Repair Data Source…").click();
+        h.run();
+        assert_eq!(h.state().dialogs.open, Some("repairSource"));
+    }
+
+    /// A project file can hold two maps of one name, and `map.activate` takes the first: a row of
+    /// the second says so, and leaves the map in view.
+    #[test]
+    fn a_needs_attention_row_of_a_second_map_with_the_same_name_says_why_it_cant_open() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let name = app.session.map().name.clone();
+        app.run("map.duplicate", json!({})).unwrap();
+        let layer = app.session.map_mut().layers.iter_mut().find(|layer| layer.name == "Cities").unwrap();
+        let mut source = rustgis_engine::map::source::SourceLayer::default();
+        source.path = Some("missing-attention-test.geojson".into());
+        source.error = Some(rustgis_engine::data::error::ErrorCode::FileNotFound.message("Missing test file"));
+        layer.source = Some(source);
+        app.session.map_mut().name = name.clone();
+        app.session.project.active_map = 0;
+        app.run("map.new", json!({"name": "In view"})).unwrap();
+        let in_view = app.session.map().instance_id();
+        app.ui.open_right(crate::RightPane::DiagnosticLog);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label("Select layer").click();
+        h.run();
+        assert_eq!(h.state().session.map().instance_id(), in_view);
+        let said = format!("Two maps are named {name}.");
+        assert!(h.state().session.notices.iter().any(|n| n.error && n.text.starts_with(&said)), "{:?}", h.state().session.notices);
     }
 
     /// Command Search runs Export Table through its dialog, once there is a table to export.

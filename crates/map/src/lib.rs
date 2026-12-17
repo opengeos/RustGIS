@@ -159,6 +159,15 @@ pub struct HiddenFills {
     pub partial: bool,
 }
 
+/// A streamed layer's area to read a piece at a time ([`Layer::extent_pieces`]): its source,
+/// opened, and the request for the area.
+#[derive(Clone)]
+pub struct ExtentPieces {
+    copy: source::SourceLayer,
+    src: std::sync::Arc<dyn rustgis_data::source::FeatureSource>,
+    req: rustgis_data::source::Request,
+}
+
 /// What a whole read of a layer's source ([`Layer::load_all_counted`]) couldn't read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unreadable {
@@ -824,12 +833,10 @@ impl Layer {
             if let Some(removed) = removed {
                 source.saw_read_notes(&[removed.into()]);
             }
-            // The saved lines' fields may be among those gone (#4558).
-            // (Labels that are off draw nothing, so there is no line to lose.)
-            if self.labels.enabled
-                && let Some(note) = self.labels.callout_lines_note(&self.dataset)
-            {
-                source.saw_read_notes(&[note]);
+            // The saved lines' or priorities' fields may be among those gone (#4558, #4826).
+            // (Labels that are off draw nothing, so there is nothing to lose.)
+            if self.labels.enabled {
+                self.labels.unread_notes(&self.dataset).for_each(|note| source.saw_read_notes(&[note]));
             }
         }
         self.touch_replacement();
@@ -1062,9 +1069,10 @@ impl Layer {
                     let note = self.added_source_fields_note(&fields);
                     let had_none = self.dataset.fields.is_empty();
                     self.dataset.fields = fields;
-                    // A layer that had no fields takes them now, so a line setting they can't give
-                    // is said here, once (#4558); with saved fields a mismatch is refused above.
-                    let line_note = if had_none && self.labels.enabled { self.labels.callout_lines_note(&self.dataset) } else { None };
+                    // A layer that had no fields takes them now, so a line setting or a priority they
+                    // can't give is said here, once (#4558, #4826); with saved fields a mismatch is
+                    // refused above.
+                    let unread = (had_none && self.labels.enabled).then(|| self.labels.unread_notes(&self.dataset));
                     if let Some(source) = &mut self.source {
                         if source.schema_refused {
                             source.clear_error();
@@ -1073,9 +1081,7 @@ impl Layer {
                         if let Some(note) = note {
                             source.saw_read_notes(&[note]);
                         }
-                        if let Some(note) = line_note {
-                            source.saw_read_notes(&[note]);
-                        }
+                        unread.into_iter().flatten().for_each(|note| source.saw_read_notes(&[note]));
                     }
                 }
                 Err(error) => {
@@ -1396,6 +1402,59 @@ impl Layer {
             rustgis_data::source::materialize_extent(src, &req).map_err(|e| e.with_context(&src.info().name))
         })
         .map(|(ds, report)| Some(Self::counted_report((ds, report))))
+    }
+
+    /// [`Layer::load_extent_counted`]'s area, its source opened and the area asked for but not
+    /// read: for a caller that reads it a piece at a time ([`Layer::visit_extent_pieces`]), with
+    /// the dataset of no features the read would give, named and typed as the layer is. `None`
+    /// where `load_extent_counted` would be, for a remote source (which keeps its existing whole
+    /// area read path), and for a source that declares no geometry type, whose read takes its
+    /// first feature's, which a piece can't know.
+    pub fn extent_pieces(
+        &self,
+        request: impl FnOnce(rustgis_data::raster::Crs, Extent) -> Result<Option<rustgis_data::source::Request>, String>,
+    ) -> Result<Option<(ExtentPieces, Dataset)>, String> {
+        let Some(copy) = self.open_source()? else { return Ok(None) };
+        let Some((src, bounds)) = copy.extent_source() else { return Ok(None) };
+        if src.info().geometry_type == GeometryType::None || src.remote().is_some() {
+            return Ok(None);
+        }
+        let src = src.clone();
+        let Some(req) = request(src.coord_crs(), bounds)? else { return Ok(None) };
+        let empty = rustgis_data::source::extent_dataset(src.as_ref(), Vec::new()).map_err(|e| e.with_context(&src.info().name))?;
+        let (schema, _) = self.read_source_kept(&copy, None, || Ok((empty, rustgis_data::ReadReport::default())))?;
+        Ok(Some((ExtentPieces { copy, src, req }, schema)))
+    }
+
+    /// Reads `pieces` ([`Layer::extent_pieces`]) a piece at a time, each given to `visit` as
+    /// [`Layer::load_extent_counted`] would have held its rows ([`rustgis_data::source::visit_extent`]),
+    /// none kept, pieces of about `bytes`. Returns what the read couldn't read, as
+    /// `load_extent_counted` says it. An error of `visit`'s is returned as it is.
+    pub fn visit_extent_pieces(
+        &self,
+        pieces: &ExtentPieces,
+        bytes: usize,
+        visit: &mut dyn FnMut(Dataset) -> Result<(), String>,
+    ) -> Result<Unreadable, String> {
+        let ExtentPieces { copy, src, req } = pieces;
+        let mut failed = None;
+        let read = rustgis_data::source::visit_extent(src, req, bytes, &mut |piece| {
+            let (piece, _) = self
+                .read_source_kept(copy, None, || Ok((piece, rustgis_data::ReadReport::default())))
+                .map_err(rustgis_data::DataError::Format)?;
+            visit(piece).map_err(|e| {
+                // Kept as it is, not taken for the reader's.
+                failed = Some(e);
+                rustgis_data::DataError::Cancelled
+            })
+        });
+        let report = match (read, failed) {
+            (Err(_), Some(e)) => return Err(e),
+            (read, _) => read.map_err(|e| e.with_context(&src.info().name))?,
+        };
+        let empty = rustgis_data::source::extent_dataset(src.as_ref(), Vec::new()).map_err(|e| e.with_context(&src.info().name))?;
+        let read = self.read_source_kept(copy, None, || Ok((empty, report)))?;
+        Ok(Self::counted_report(read).1)
     }
 
     fn counted_report((ds, report): (Dataset, rustgis_data::ReadReport)) -> (Dataset, Unreadable) {
@@ -1804,6 +1863,15 @@ impl Layer {
     /// or an outline level; a polygon of one fill and its outline is otherwise drawn whole at level 0.
     pub fn draws_fill_levels(&self) -> bool {
         self.stroke_levels && (self.has_fills() || self.fill_outline_level.is_some())
+    }
+
+    /// A polygon's stacked `fills` ([`Layer::style_and_fills`]) in the order they lie over one
+    /// another on the map, bottom first: by level while it draws in levels, as stacked otherwise.
+    pub fn fills_as_drawn<'a>(&self, fills: &'a [fills::FillLayer]) -> std::borrow::Cow<'a, [fills::FillLayer]> {
+        if !self.draws_fill_levels() {
+            return fills.into();
+        }
+        fills::in_levels(fills).into_iter().map(|(_, f)| f).collect()
     }
 
     /// Whether it keeps a level for its fills of its own: a fill's ([`fills::FillLayer::level`],
@@ -6052,6 +6120,7 @@ mod tests {
         layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
         layer.labels.enabled = true;
         layer.labels.default.callout = Some(60.0);
+        layer.labels.default.priority = Some("gone".into());
         let previous = layer.replacement_revision();
         layer.refresh_replaced_source().unwrap();
         assert!(layer.labels.default.callout_from.is_some(), "kept: the columns may come back");
@@ -6063,12 +6132,13 @@ mod tests {
         let notes = layer.source.as_mut().unwrap().take_read_notes();
         assert!(notes.iter().any(|n| n.contains("1 saved column") && n.contains("'gone'")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("callout lines that start at fields the layer doesn't give")), "{notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.contains("a priority that doesn't read")).count(), 1, "{notes:?}");
         assert_eq!(notes.iter().filter(|n| n.contains("2 saved label move(s) reset")).count(), 1);
         // With the labels off there is no line to lose, so nothing is said of it.
         layer.labels.enabled = false;
         layer.refresh_replaced_source().unwrap();
         let notes = layer.source.as_mut().unwrap().take_read_notes();
-        assert!(notes.iter().all(|n| !n.contains("callout lines")), "{notes:?}");
+        assert!(notes.iter().all(|n| !n.contains("callout lines") && !n.contains("priority")), "{notes:?}");
         layer.labels.enabled = true;
         layer.sync_source(&view, true);
         assert_eq!(layer.dataset.features.len(), 1);
@@ -6155,6 +6225,19 @@ mod tests {
         assert!(layer.load_all_reported().unwrap().1.messages.is_empty());
         layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
         assert!(layer.source.as_mut().unwrap().take_read_notes().is_empty());
+    }
+
+    /// A layer saved without its fields takes them when its source opens: a label priority they
+    /// can't give is said then, once (#4826).
+    #[test]
+    fn a_priority_the_sources_fields_cannot_give_is_said_when_they_come() {
+        for (by, said) in [("gone", 1), ("rank", 0)] {
+            let mut layer = linked_schema_layer(&[], &["rank"]);
+            (layer.labels.enabled, layer.labels.default.priority) = (true, Some(by.into()));
+            layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
+            let notes = layer.source.as_mut().unwrap().take_read_notes();
+            assert_eq!(notes.iter().filter(|n| n.contains("a priority that doesn't read")).count(), said, "{by}: {notes:?}");
+        }
     }
 
     /// A text field an old project lists for a source's date column becomes a date field, unless
@@ -8148,5 +8231,45 @@ mod tests {
         ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
         ds.push(Some(ring(&[(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)])), vec![]);
         assert_eq!(Layer::new(0, ds).ambiguous_areas(), one);
+    }
+
+    /// A remote source with complete-extent bounds stays on the existing whole-area path rather
+    /// than entering piecewise Clip preparation.
+    #[test]
+    fn extent_pieces_declines_remote_sources() {
+        use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo, remote};
+        struct RemoteExtent(SourceInfo, std::sync::Arc<remote::Remote>);
+        impl FeatureSource for RemoteExtent {
+            fn info(&self) -> &SourceInfo {
+                &self.0
+            }
+            fn read(&self, _: &Request) -> rustgis_data::Result<Batch> {
+                Ok(Batch::default())
+            }
+            fn complete_extent_bounds(&self) -> Option<Extent> {
+                Some(self.0.extent)
+            }
+            fn remote(&self) -> Option<std::sync::Arc<remote::Remote>> {
+                Some(self.1.clone())
+            }
+        }
+        let url = "https://example.invalid/extent-pieces-remote-test.parquet";
+        let info = SourceInfo {
+            name: "remote".into(),
+            format: "GeoParquet",
+            geometry_type: GeometryType::Point,
+            fields: vec![],
+            extent: Extent::new(0.0, 0.0, 10.0, 10.0),
+            count: Some(10),
+            crs: "EPSG:4326".into(),
+            indexed: true,
+            notes: Default::default(),
+            zm_dropped: false,
+        };
+        let src: Box<dyn FeatureSource> = Box::new(RemoteExtent(info, remote::file(url)));
+        let layer = Layer::new_streamed(1, source::SourceLayer::from_path(url, None, src));
+        let pieces = layer.extent_pieces(|_, bounds| Ok(Some(Request { extent: Some(bounds), ..Request::all() }))).unwrap();
+        remote::forget_file(url);
+        assert!(pieces.is_none(), "remote sources must not enter piecewise preparation");
     }
 }
