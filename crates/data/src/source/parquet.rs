@@ -1391,7 +1391,7 @@ impl ParquetSource {
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
         let mut notes = crate::loss::Notes::default();
         notes.extend(super::unlocated_area_note(unlocated));
-        notes.extend(part_kept_note(part_kept));
+        notes.extend(super::part_kept_note(part_kept));
         let complete = sample.complete() && thinned == 1;
         let features = match pieces {
             Some((_, visit)) if complete_extent => {
@@ -1620,23 +1620,9 @@ impl ParquetSource {
             }
         }
         sink.finish()?;
-        out.notes.extend(part_kept_note(part_kept));
+        out.notes.extend(super::part_kept_note(part_kept));
         Ok(out)
     }
-}
-
-/// What a read says of the `features` that kept only some of their parts
-/// ([`wkb::drops_members`]).
-fn part_kept_note(features: usize) -> Option<crate::loss::Note> {
-    let what = match features {
-        0 => return None,
-        1 => "1 feature has several parts".to_string(),
-        n => format!("{n} features have several parts"),
-    };
-    Some(crate::loss::Note::loss(
-        crate::loss::LossCode::DroppedGeometry,
-        format!("{what}, of which only some are kept: those that can be read, of the first one's type (points, lines or polygons)"),
-    ))
 }
 
 /// A whole traversal keeps the encoded geometries and decoded fields of one row group
