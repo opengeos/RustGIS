@@ -11766,11 +11766,13 @@ thread_local! {
 }
 
 /// Draws the line of each placed label that has one to its letters (#4825): towards the middle of
-/// its name, or, where that would cross the text of another label or is longer than the label's
-/// `most`, to the nearest of them. One neither will do for, or can't be told to within the `looks`
-/// left, stays as it was placed. (Each line takes about a tenth of a millisecond, its letters'
-/// outlines most of it; whether the frame was asked to stop isn't looked at.)
-fn draw_to_letters(out: &mut Placement, most: &std::collections::HashMap<rustgis_map::LabelKey, f32>, mut looks: u64, w: f32, h: f32) {
+/// its name, or, where that would cross the text of another label or is longer than its callout's
+/// longest, to the nearest of them. One neither will do for, or can't be told to within the `looks`
+/// left, stays as it was placed. A label moved farther than that longest, by repel or by hand, has
+/// no limit: told by how far it is, as a lock doesn't say what moved it. (Each line takes about a
+/// tenth of a millisecond, its letters' outlines most of it; whether the frame was asked to stop
+/// isn't looked at.)
+fn draw_to_letters(out: &mut Placement, mut looks: u64, w: f32, h: f32) {
     if out.labels.iter().all(|l| l.collide.callout.is_none()) {
         return;
     }
@@ -11782,11 +11784,13 @@ fn draw_to_letters(out: &mut Placement, most: &std::collections::HashMap<rustgis
             owners.push(i);
         }
     }
-    let fixed = out.labels.len().saturating_sub(out.keys.len());
     let mut found = Vec::new();
     for (i, l) in out.labels.iter_mut().enumerate() {
         let Some([x0, y0, x1, y1]) = l.collide.callout.filter(|_| looks > 0) else { continue };
-        let most = i.checked_sub(fixed).and_then(|k| out.keys.get(k)).and_then(|(key, _)| most.get(key)).copied();
+        // (Within a hundredth of a point, as it is worked out again from where it was drawn.)
+        let near = callout_line(&text_edges(l), [l.x + x0, l.y + y0]);
+        let most = Some(l.collide.callout_reach)
+            .filter(|&most| !l.collide.pinned && near.is_some_and(|n| (n[2] - n[0]).hypot(n[3] - n[1]) <= most + 0.01));
         let clear = |line: &[f32; 4]| {
             let mut through = false;
             let looked = texts.each_hit(&repel::extent(line), &mut found, looks, |k, b| {
@@ -11998,8 +12002,6 @@ fn place_labels_with_previews(
         Placement { labels: fixed, unplaced: Vec::new(), unplaced_layers: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
     let outside = |b: &[f32; 4]| b[2] < 0.0 || b[3] < 0.0 || b[0] > w || b[1] > h;
     let (mut searches, mut spots) = (MAX_CALLOUT_SEARCHES, MAX_CALLOUT_SPOTS);
-    // The longest line of each label a callout moved.
-    let mut longest = std::collections::HashMap::new();
     // Same work bound as 20,000 heads with eight positions, shared across all bands.
     let mut layouts_left: usize = MOST_HEADS * 8;
     let mut placed_groups = std::collections::HashSet::new();
@@ -12225,10 +12227,6 @@ fn place_labels_with_previews(
             if l.collide.callout.is_some() && ground.is_some_and(|g| g.holds_half(&text_edges(&l))) {
                 l.collide.callout = None;
             }
-            // (One repel moved may have a line of any length, so one of its class has.)
-            if moved_by.is_some() && repel.is_none() {
-                longest.insert(key, collide.callout_reach);
-            }
             // Checked where it ends up, after a callout moved it: a duplicate takes no room and isn't
             // shown as unplaced, even when it was also short of room, as being a duplicate comes first.
             if duplicate(&l) {
@@ -12294,7 +12292,7 @@ fn place_labels_with_previews(
     let looks = MOST_LINE_LOOKS;
     #[cfg(test)]
     let looks = looks.min(LINE_LOOKS.get());
-    draw_to_letters(&mut out, &longest, looks, w, h);
+    draw_to_letters(&mut out, looks, w, h);
     out
 }
 
@@ -12714,8 +12712,9 @@ impl Repelled {
             l.y += dy;
             // A line only for one moved off its own place, as a lock draws it again.
             let callout = (dx != 0.0 || dy != 0.0).then_some([dx, dy]);
-            // (As repel found it clear, where there are no looks left to take it to the letters.)
-            l.collide.callout = routes.map(|[line, _]| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
+            // (As repel found it clear, where there are no looks left to take it to the letters. The
+            // one to the nearest edge where both are, as a lock draws it.)
+            l.collide.callout = routes.map(|[_, line]| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
             l.collide.callout_anchor = Some([s.feature[0] - l.x, s.feature[1] - l.y]);
             if let Some(anchor) = s.anchor {
                 out.line_anchors.push((s.key, anchor));

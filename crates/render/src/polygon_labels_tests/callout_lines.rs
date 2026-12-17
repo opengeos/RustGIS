@@ -286,15 +286,11 @@ fn a_line_that_no_route_is_known_to_be_clear_for_stays_as_placed() {
     let relative = [line[0] - name.x, line[1] - name.y, line[2] - name.x, line[3] - name.y];
     let name = PlacedLabel { collide: rustgis_tiles::Collide { callout: Some(relative), ..name.collide }, ..name };
     let drawn = |others: &[(f32, f32)], most: Option<f32>, looks: u64| {
-        let key = |i: u64| (1, i, 0, 0);
-        let place = rustgis_map::LockedPlace { place: 0, callout: None, lines: 0 };
-        let (labels, unplaced, unplaced_layers) = (Vec::new(), Vec::new(), Vec::new());
+        let (labels, unplaced, unplaced_layers) = (vec![name.clone()], Vec::new(), Vec::new());
         let mut out = Placement { labels, unplaced, unplaced_layers, keys: Vec::new(), line_anchors: Vec::new() };
-        out.labels.push(name.clone());
+        out.labels[0].collide.callout_reach = most.unwrap_or(0.0);
         out.labels.extend(others.iter().map(|&(x, y)| PlacedLabel { y, ..crate::tests::label("Vau", x, None, 0.0) }));
-        out.keys = (0..out.labels.len() as u64).map(|i| (key(i), place)).collect();
-        let most = most.map(|m| (key(0), m)).into_iter().collect();
-        draw_to_letters(&mut out, &most, looks, 600.0, 400.0);
+        draw_to_letters(&mut out, looks, 600.0, 400.0);
         out.labels[0].collide.callout.unwrap()
     };
     let far = [(60.0, 350.0)];
@@ -309,6 +305,39 @@ fn a_line_that_no_route_is_known_to_be_clear_for_stays_as_placed() {
     assert!(![aimed, relative].contains(&drawn(&[(mid[0] + 8.0, mid[1])], None, 1_000)), "in the way of the first");
     assert_eq!(drawn(&[(mid[0] + 8.0, mid[1])], None, 1), relative, "not looked for");
     assert_eq!(drawn(&[(from[0] + 8.0, from[1] - 12.0)], None, 1_000), relative, "in the way of both");
+}
+
+/// Where a class repels too, the line of a name repel left where a callout put it is no longer
+/// than the callout's longest, also once the labels are locked.
+#[test]
+fn a_line_repel_left_alone_is_within_the_callouts_longest() {
+    const LONGEST: f32 = 12.0;
+    let mut x = 2u64;
+    let mut next = || {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (x >> 40) as f64 / f64::from(1 << 24)
+    };
+    let mut d = Dataset::new("places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    for i in 0..60u8 {
+        let at = c(next() * 0.3 - 0.15, next() * 0.2 - 0.1);
+        d.push(Some(Geometry::Point(at)), vec![Value::Text(format!("Santa Lagoa Grande {i}"))]);
+    }
+    let mut m = Map::new("Map");
+    let id = m.add_dataset(d);
+    let l = &mut m.layer_mut(id).unwrap().labels;
+    l.enabled = true;
+    l.default.callout = Some(LONGEST);
+    let alone = render(&mut m, &view()).unwrap().labels;
+    m.layer_mut(id).unwrap().labels.default.repel = Some(rustgis_map::LabelRepel::default());
+    for locked in [false, true, true] {
+        m.label_display.locked = locked;
+        let labels = render(&mut m, &view()).unwrap().labels;
+        let left = |l: &&PlacedLabel| alone.iter().any(|a| a.text == l.text && (a.x - l.x).abs() < 0.01 && (a.y - l.y).abs() < 0.01);
+        let lines: Vec<f32> =
+            labels.iter().filter(left).filter_map(|l| l.collide.callout).map(|c| (c[2] - c[0]).hypot(c[3] - c[1])).collect();
+        assert!(lines.len() > 5 && labels.iter().any(|l| !left(&l)), "some left, some moved: {} lines", lines.len());
+        assert!(lines.iter().all(|&l| l <= LONGEST + 0.02), "locked {locked}: {lines:?}");
+    }
 }
 
 /// A label whose feature is as near its letters as a line ends has no line, and so no dot against
