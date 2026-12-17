@@ -1696,6 +1696,49 @@ fn lines_round_past_a_whole_turns_edge_read_the_layers_raster() {
     assert!(said.len() == 1 && said[0].contains("as its file isn't there now"), "{said:?}");
 }
 
+/// A line past 180° on a world Web Mercator raster read in place reads the part of its file a turn
+/// round, where the raster has the place; one across 180° reads the overview the layer holds, whose
+/// columns go on there, and says so (#4593). Up to 180° itself the file is read, as before.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lines_past_180_on_a_web_mercator_raster_read_the_place_a_turn_round() {
+    let d = dir("4593");
+    const N: u32 = 1025;
+    // Its edges to the centimetre, as files often give them: 3 mm short of 180°.
+    let half = 20_037_508.34;
+    let cell = 2.0 * half / f64::from(N);
+    // The height is the column.
+    let z = (0..N * N).map(|i| (i % N) as f32).collect();
+    let gt = GeoTransform { origin_x: -half, origin_y: half, pixel_width: cell, pixel_height: -cell };
+    let r = Raster::new("merc", N, N, vec![z], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("merc.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(1000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(raster(&s, "merc").tiled);
+    for (from, to, across) in
+        [(190.0, 195.0, false), (-170.0, -165.0, false), (170.0, 180.0, false), (180.0, 185.0, false), (179.0, 181.0, true)]
+    {
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "merc", "points": [[from, 0.0], [to, 0.0]], "samples": 51})).unwrap();
+        let z: Vec<Option<f64>> = p["samples"].as_array().unwrap().iter().map(|x| x["elevation"].as_f64()).collect();
+        assert!(z.iter().all(Option::is_some), "{from}° to {to}°: ground at every point: {z:?}");
+        // Halfway along, away from the edges, the column there, counted from its centre.
+        if !across {
+            let lon = rustgis_geom::fold_lon(f64::midpoint(from, to));
+            let column = (lon + 180.0) / 360.0 * f64::from(N) - 0.5;
+            assert!((z[25].unwrap() - column).abs() < 0.01, "{from}° to {to}°: {:?} at column {column}", z[25]);
+        }
+        let los = s.run("analysis.lineOfSight", &json!({"layer": "merc", "from": [from, 0.0], "to": [to, 0.0]})).unwrap();
+        assert!(los["profile"].as_array().unwrap().iter().all(|r| r["elevation"].is_number()), "{from}° to {to}°: {los}");
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect();
+        assert_eq!(said.len(), if across { 2 } else { 0 }, "{from}° to {to}°: {said:?}");
+        let overview = Some(rustgis_data::loss::LossCode::ApproximatedOverview);
+        assert!(said.iter().all(|(code, n)| *code == overview && n.contains("the line crosses 180°")), "{said:?}");
+    }
+}
+
 /// A part of a file read at a coarser level than the file's still holds both cells either side of
 /// every point a line reads between cell centres (#4597): on a ramp whose height is its column, a
 /// profile read from the 257 level of a 1025 file, coarser than the 513 overview the layer holds,

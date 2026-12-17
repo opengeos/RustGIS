@@ -342,9 +342,10 @@ fn ground_key(input: &Input, along: &Along, command: &str) -> String {
     format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer, input.file, along.round)
 }
 
-/// Whether the lines go across 180°, or lie across a geographic raster's own edge or within half a
-/// cell of it, where the raster held reads on round its columns and a part of the file, which stops
-/// at its edges, can't ([`super::imagery::turns_onto`]).
+/// Whether the lines go across 180°, or lie across the own edge of a raster in degrees or in Web
+/// Mercator, or within half a cell of it on one in degrees that goes all the way round, where the
+/// raster held reads on round its columns and a part of the file, which stops at its edges, can't
+/// ([`super::imagery::turns_onto`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn goes_round(input: &Input, along: &Along) -> bool {
     along.round || super::imagery::turns_onto(&input.held, &along.extent).is_none()
@@ -2978,7 +2979,21 @@ fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     // Part of a line with no place in the raster's system (a transverse Mercator one 90° from its
     // meridian on the equator) has no ground there, so it counts as hidden, and the points along
     // it can't be measured on the grid: said too.
-    let said = rasterops::cells_on_path(&dem, &pts).map_or_else(|| Some(format!(
+    let on_grid = rasterops::cells_on_path(&dem, &pts);
+    // Points off the raster or on no-data count as hidden, and that is said (#4593), but not where
+    // the notice below already says that part of the line has no ground.
+    let none = prof.iter().filter(|p| p.2.is_none()).count();
+    if none > 0 && on_grid.is_some() {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ApproximatedSightLine,
+            format!(
+                "{dem_name}: {none} of the {} points Line Of Sight reads along the line are off the elevation raster or on no-data, so they have no ground: they count as hidden, and nothing there hides what is behind it",
+                prof.len()
+            )
+            .into(),
+        );
+    }
+    let said = on_grid.map_or_else(|| Some(format!(
         "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
         prof.len()
     )), |(cells, widest)| {
