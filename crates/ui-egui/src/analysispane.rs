@@ -686,6 +686,8 @@ fn place_layer(app: &mut RustGisApp, p: Value) {
         let r = app.session.map().layer_by_name(&app.workflow.layer)?.raster.as_ref()?.data.as_ref()?;
         Some((r.file_pixels(), r.file_origin()))
     };
+    // The applied raster is a fresh grid read at every pixel (the engine's `rebuild`): the old held
+    // pixels are its file's, so the rows move by the grid from before the run.
     let was = grid(app);
     run(app, "raster.georeference", p);
     let Some(((sx, sy), (ox, oy))) = was.filter(|was| grid(app).is_some_and(|now| now != *was)) else { return };
