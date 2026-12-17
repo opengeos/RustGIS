@@ -941,13 +941,13 @@ fn add_styled_layer(
         if let Some(what) = layer.style.grouping_renderer() {
             report.skipped(name, format!("its {what} renderer, which groups only points"));
         }
-        for (on, what, code) in [
-            (layer.style.inverted, "inverted polygon", LossCode::ApproximatedPolygonsInverted),
-            (layer.style.merged, "merged feature", LossCode::ApproximatedMergedFeatures),
-        ] {
-            if on {
-                report.lost(name, NoteKind::Approximated, code, format!("its {what} renderer, which draws only lines and polygons"));
-            }
+        // A raster draws as it did: a wrapper (or the two nested) is said as its twins above,
+        // as `apply_style_to` says a feature style on a raster.
+        if layer.style.inverted || layer.style.inverted_around_merged {
+            report.skipped(name, "its inverted polygon renderer, which fills only around polygons");
+        }
+        if layer.style.merged {
+            report.skipped(name, "its merged feature renderer, which merges only lines and polygons");
         }
         layer.style.apply(l);
         return Ok(Some(added_name));

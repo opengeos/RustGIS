@@ -1076,12 +1076,17 @@ impl Style {
         if self.renderer.is_none() {
             return;
         }
+        // What draws in place of a wrapper the layer can't take: a graphics layer draws each
+        // graphic's own symbol, whatever the renderer.
+        let instead = if layer.graphics { "each graphic keeps its own symbol" } else { "drawn by the renderer inside it" };
         if self.inverted_around_merged {
-            let drawn = if layer.graphics { "each graphic keeps its own symbol" } else { "nor does RustGIS" };
-            report.skipped(
-                name,
-                format!("its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: {drawn}"),
-            );
+            let what = "its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing";
+            if layer.graphics {
+                let text = format!("{what}: {instead}");
+                report.lost(name, NoteKind::Approximated, LossCode::ApproximatedPolygonsInverted, text);
+            } else {
+                report.skipped(name, format!("{what}: nor does RustGIS"));
+            }
         }
         let kind = layer.geometry_type();
         if self.inverted && (layer.graphics || kind != G::Polygon) {
@@ -1090,7 +1095,7 @@ impl Style {
                 name,
                 NoteKind::Approximated,
                 LossCode::ApproximatedPolygonsInverted,
-                format!("its inverted polygon renderer{merged}, which fills only around polygons: drawn by the renderer inside it"),
+                format!("its inverted polygon renderer{merged}, which fills only around polygons: {instead}"),
             );
         } else if let Some(why) = layer.inverted_apart_on(false, layer.source.is_some()) {
             report.lost(
@@ -1105,7 +1110,7 @@ impl Style {
                 name,
                 NoteKind::Approximated,
                 LossCode::ApproximatedMergedFeatures,
-                "its merged feature renderer, which merges only lines and polygons: drawn by the renderer inside it",
+                format!("its merged feature renderer, which merges only lines and polygons: {instead}"),
             );
         } else if let Some(why) = layer.merged_apart_on(false) {
             // Merged by the inverted polygon renderer's "Merge polygons before rendering" alone.

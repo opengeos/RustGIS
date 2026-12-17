@@ -6597,6 +6597,7 @@ fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
     let mut report = Report::default();
     s.check_merged(&graphics, "graphics", &mut report);
     assert_eq!(codes(&report), [Some(Inverted), Some(Merged)], "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| n.text.ends_with(": each graphic keeps its own symbol")), "{:?}", report.notes);
 
     // Kept on a layer styled feature by feature, drawn apart: said with its loss code.
     let mut l = layer_of(G::Polygon);
@@ -6646,6 +6647,7 @@ fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
         texts(&report),
         ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: each graphic keeps its own symbol"]
     );
+    assert_eq!(codes(&report), [Some(Inverted)]);
 
     // A style without either replaces a layer's merge and fill, as QGIS's renderer replaces them.
     let (s, _) = read("singleSymbol", "polygons");
@@ -6675,9 +6677,13 @@ fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
     let xml = r#"<qgis><renderer-v2 type="invertedPolygonRenderer"><renderer-v2 type="singleSymbol"/></renderer-v2></qgis>"#;
     let s = read_style(xml, "polygons", &mut report).unwrap();
     assert!(s.renderer.is_none());
-    assert_eq!(
-        texts(&report),
-        ["its inverted polygon renderer, whose renderer inside it has nothing to draw with: the layer drawn as it was"]
-    );
+    assert_eq!(texts(&report), ["its inverted polygon renderer, whose renderer inside it has nothing to draw with"]);
     assert_eq!(codes(&report), [Some(Inverted)]);
+    // Around a heat map, the heat map is drawn: said as that.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="mergedFeatureRenderer"><renderer-v2 type="heatmapRenderer" radius="10"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "points", &mut report).unwrap();
+    assert!(s.heat.is_some(), "{:?}", report.notes);
+    let said = texts(&report);
+    assert!(said.iter().any(|t| t == "its merged feature renderer, around a heat map renderer: the heat map drawn without it"), "{said:?}");
 }

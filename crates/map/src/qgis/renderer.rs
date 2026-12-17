@@ -169,15 +169,20 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
                 if let Some(inner) = inner {
                     read_depth(inner, layer, style, report, depth + 1);
                 }
-                // A renderer inside it that RustGIS reads none from (a single symbol without its
-                // symbol): the layer is drawn as it was, without the wrapper.
+                // A renderer inside it that draws no symbol RustGIS reads (a single symbol without
+                // its symbol), or a heat map, which the wrapper doesn't go with: said here, as
+                // `Style::apply` takes the wrapper only with a renderer.
                 if style.renderer.is_none() {
                     let (what, code) = if inverted {
                         ("inverted polygon", LossCode::ApproximatedPolygonsInverted)
                     } else {
                         ("merged feature", LossCode::ApproximatedMergedFeatures)
                     };
-                    let text = format!("its {what} renderer, whose renderer inside it has nothing to draw with: the layer drawn as it was");
+                    let text = if style.heat.is_some() {
+                        format!("its {what} renderer, around a heat map renderer: the heat map drawn without it")
+                    } else {
+                        format!("its {what} renderer, whose renderer inside it has nothing to draw with")
+                    };
                     report.lost(layer, NoteKind::Approximated, code, text);
                 }
             }
