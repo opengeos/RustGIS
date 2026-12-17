@@ -1291,16 +1291,25 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     // A point left out has a residual from the engine, and none is shown for it.
     let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_all_by_label("0.00").count();
     let all = shown(&h);
+    let dashes = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_all_by_label("–").count();
+    let none = dashes(&h);
     // A residual that isn't a number is not shown as a perfect fit.
     h.state_mut().workflow.result.as_mut().unwrap()["residuals"][0]["pixels"] = json!([null, null]);
     h.step();
     assert_eq!(shown(&h), all - 1);
+    // A point in use the fit can't place shows a dash; one left out shows nothing.
+    assert_eq!(dashes(&h), none + 1);
     h.state_mut().workflow.georef[3].0 = false;
     h.step();
     h.get_by_label("Check Fit").click();
     h.step();
     h.step();
     assert_eq!(shown(&h), all - 1);
+    // A point left out of the fit has no dash, whatever its residual says.
+    let base = dashes(&h);
+    h.state_mut().workflow.result.as_mut().unwrap()["residuals"][3]["pixels"] = json!([null, null]);
+    h.step();
+    assert_eq!(dashes(&h), base);
     h.state_mut().workflow.georef[0].1[0] = "1".into();
     h.step();
     h.step();

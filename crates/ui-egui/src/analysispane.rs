@@ -526,13 +526,21 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
                     }
                     if let Some(res) = residuals {
                         row.col(|ui| {
-                            // In pixels, the length of the (x, y) offset; blank for a point left out of the fit.
-                            let offset = res.get(i).filter(|_| *on).and_then(|r| r["pixels"].as_array());
-                            if let Some([x, y]) = offset.map(Vec::as_slice) {
-                                let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else { return };
+                            // In pixels, the length of the (x, y) offset: blank for a point left out of the fit, a
+                            // dash for one in use that the fit can't place.
+                            if !*on {
+                                return;
+                            }
+                            let offset = res
+                                .get(i)
+                                .and_then(|r| r["pixels"].as_array())
+                                .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?)));
+                            if let Some((x, y)) = offset {
                                 let px = x.hypot(y);
                                 let decimals = if px < 100.0 { 2 } else { 0 };
                                 ui.label(egui::RichText::new(format!("{px:.decimals$}")).small());
+                            } else {
+                                ui.label(egui::RichText::new("–").small()).on_hover_text(tl!("No residual: the fit can't map this point"));
                             }
                         });
                     }
