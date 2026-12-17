@@ -1152,8 +1152,8 @@ impl ParquetSource {
                 crate::progress::check()?;
             }
             // A piece ends between row groups, its features in the order they were read, at its
-            // bytes or half what the read may hold, whichever is less. Row slots count too, so a
-            // Point layer with no attributes still emits pieces.
+            // bytes or half what the features read may hold (`held_limit`), whichever is less. Row
+            // slots count too, so a Point layer with no attributes still emits pieces.
             let held_bytes = held.get().saturating_add(sample.items.capacity().saturating_mul(std::mem::size_of::<Feature>()) as u64);
             if let Some((bytes, visit)) = pieces.as_mut()
                 && complete_extent

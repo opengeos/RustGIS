@@ -430,7 +430,9 @@ pub fn external_start(s: &mut Session, tool: &str, params: &Value) -> Result<Ext
         let params = params.clone();
         let (job, said, lost) = preparing(&continuation, || {
             let inputs = map_inputs(s, Some(spec), &params, Tiled::ByPath)?;
-            Ok((pin.prepare_suite(&inputs, &params)?, inputs.messages.clone(), inputs.losses.clone()))
+            let job = pin.prepare_suite(&inputs, &params)?;
+            let (said, lost) = inputs.said();
+            Ok((job, said, lost))
         })?;
         // What reading its inputs approximated or lost, said now, as a plugin tool's are.
         if !said.is_empty() {
@@ -586,7 +588,8 @@ pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<Plugi
             rustgis_plugins::tools::prepare_pinned(plugin.plugin(), tid, &inputs, resolved)
         }))
         .unwrap_or_else(|payload| Err(crate::bug(spec.name, payload.as_ref())))?;
-        Ok((job, full_ids(&inputs.loaded), inputs.messages.clone(), inputs.losses.clone()))
+        let (said, lost) = inputs.said();
+        Ok((job, full_ids(&inputs.loaded), said, lost))
     })?;
     // What reading its inputs said (a streamed or converted input's notes, a raster's held
     // overview for a file read in place), said now: the run's result is the plugin's own.
@@ -1493,6 +1496,8 @@ struct MapInputs<'a> {
     pieced: Option<(Pieced, (usize, usize))>,
     /// What that read said, once it is read.
     pieced_said: std::cell::RefCell<rustgis_data::loss::Notes>,
+    /// The rings around a pole in its pieces, and their features ([`Inputs::pieces_pole_loops`]).
+    pieced_loops: std::cell::Cell<Option<(usize, usize)>>,
 }
 
 impl MapInputs<'_> {
@@ -1830,6 +1835,7 @@ fn inputs_of<'a>(
         room: None,
         pieced,
         pieced_said: std::cell::RefCell::new(rustgis_data::loss::Notes::new()),
+        pieced_loops: std::cell::Cell::new(None),
     })
 }
 
@@ -3396,10 +3402,19 @@ impl Inputs for MapInputs<'_> {
     }
     fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
         let (pieced, _) = self.pieced.as_ref().filter(|(p, _)| p.key == layer.to_ascii_lowercase())?;
-        let l = self.snap.map.layers.iter().find(|l| l.id == pieced.layer)?;
+        // Without pieces the run would take the empty dataset that stands in for the layer.
+        let Some(l) = self.snap.map.layers.iter().find(|l| l.id == pieced.layer) else {
+            return Some(Err(format!("{layer}: the layer is no longer in the map")));
+        };
         // Errors of the read name the layer, as its read before the run does; the tool's are its own.
         let mut failed = false;
+        let (mut rings, mut features) = (0, 0);
         let read = l.visit_extent_pieces(&pieced.pieces, piece_bytes(), &mut |piece| {
+            // A projected plane has no pole to loop around.
+            if self.work == Crs::LonLat {
+                let (r, f) = rustgis_data::pole_loop_count((0..piece.features.len()).filter_map(|i| piece.features.geometry(i)));
+                (rings, features) = (rings + r, features + f);
+            }
             let done = if in_work(&piece, self.work) {
                 visit(&piece)
             } else {
@@ -3408,6 +3423,7 @@ impl Inputs for MapInputs<'_> {
             failed = done.is_err();
             done
         });
+        self.pieced_loops.set(Some((rings, features)));
         Some(match read {
             Ok(unread) => {
                 *self.pieced_said.borrow_mut() = super::whole::Unread::of(l.name.clone(), unread).lines();
@@ -3416,6 +3432,10 @@ impl Inputs for MapInputs<'_> {
             Err(e) if failed => Err(e),
             Err(e) => Err(rustgis_data::error::ErrorCode::with_context(&e, &l.name)),
         })
+    }
+    fn pieces_pole_loops(&self, layer: &str) -> Option<(usize, usize)> {
+        self.pieced.as_ref().filter(|(p, _)| p.key == layer.to_ascii_lowercase())?;
+        self.pieced_loops.get()
     }
     fn selection(&self, layer: &str) -> &[usize] {
         let Some(l) = self.snap.map.layer_by_name(layer) else {
@@ -10152,7 +10172,8 @@ mod clip_read_tests {
             _ => source::open_bytes("roads.parquet", parquet.clone(), None).unwrap(),
         };
         let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "clip");
-        TEST_PIECE_BYTES.with(|b| b.set(Some(1)));
+        // Over the room made for a piece's first rows, so a piece has more than one of them.
+        TEST_PIECE_BYTES.with(|b| b.set(Some(50_000)));
         for n in 0..2 {
             let mut narrowed = session(mask.clone(), open(n));
             let read = streamed_inputs_with(narrowed.map(), spec, &params(), false, None, true).unwrap();
@@ -10161,12 +10182,12 @@ mod clip_read_tests {
             let layer = narrowed.map().layer_by_name("Roads").unwrap();
             let mut pieces = 0;
             layer
-                .visit_extent_pieces(&pieced.pieces, 1, &mut |_| {
+                .visit_extent_pieces(&pieced.pieces, piece_bytes(), &mut |_| {
                     pieces += 1;
                     Ok(())
                 })
                 .unwrap();
-            // The GeoPackage's rows fetched together make a piece; the GeoParquet's one row group.
+            // The GeoParquet has one row group, which makes one piece.
             assert!(if n == 0 { pieces >= 2 } else { pieces == 1 }, "{pieces}");
 
             let mut whole = Session::new(crate::Project::default());
@@ -10211,6 +10232,48 @@ mod clip_read_tests {
         }
         TEST_PIECE_BYTES.with(|b| b.set(None));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the run checks in a layer's rows before and after a tool is checked in the pieces Clip
+    /// reads too: a latitude past 90° is refused, and a ring around a pole is said, in the words
+    /// for the layer read whole.
+    #[test]
+    fn clip_in_pieces_checks_the_rows_a_run_checks() {
+        let line = |c: &[(f64, f64)]| c.iter().map(|&(x, y)| Coord::new(x, y)).collect::<Vec<_>>();
+        let mut mask = Dataset::new("Mask", GeometryType::Polygon, vec![]);
+        mask.push(Some(Geometry::Polygon(vec![vec![line(&[(0.0, 75.0), (20.0, 75.0), (20.0, 85.0), (0.0, 85.0), (0.0, 75.0)])]])), vec![]);
+        let mut past = Dataset::new("Roads", GeometryType::Polyline, vec![]);
+        past.push_next(Some(Geometry::Line(vec![line(&[(0.5, 79.5), (0.5, 80.5)])])), vec![]);
+        past.push_next(Some(Geometry::Line(vec![line(&[(0.5, 79.5), (0.5, 90.25)])])), vec![]);
+        let mut around = Dataset::new("Roads", GeometryType::Polygon, vec![]);
+        around.push_next(
+            Some(Geometry::Polygon(vec![vec![line(&[(1.0, 79.0), (2.0, 79.0), (2.0, 80.0), (1.0, 80.0), (1.0, 79.0)])]])),
+            vec![],
+        );
+        around.push_next(
+            Some(Geometry::Polygon(vec![vec![line(&[(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)])]])),
+            vec![],
+        );
+        for (roads, refused, said) in
+            [(past, true, "1 feature(s) with a latitude past ±90°"), (around, false, "'Roads': 1 ring in 1 feature goes around a pole")]
+        {
+            let bytes = source::parquet::write_in(&roads, roads.coord_crs()).unwrap();
+            let mut pieced = session(mask.clone(), source::open_bytes("roads.parquet", bytes, None).unwrap());
+            let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "clip");
+            assert!(streamed_inputs_with(pieced.map(), spec, &params(), false, None, true).unwrap().pieced.is_some());
+            let mut whole = Session::new(crate::Project::default());
+            whole.map_mut().add_dataset(mask.clone());
+            whole.map_mut().add_dataset(pieced.map().layer_by_name("Roads").unwrap().load_all().unwrap());
+            let run = |s: &mut Session| {
+                let mark = s.notice_mark();
+                let err = s.run("gp.run", &json!({"tool": "clip", "params": params()})).err().map(|e| e.to_string());
+                (err, s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>())
+            };
+            let (a, b) = (run(&mut pieced), run(&mut whole));
+            assert_eq!(a, b);
+            assert_eq!(a.0.is_some(), refused, "{a:?}");
+            assert!(a.0.iter().chain(a.1.iter().map(|(text, _)| text)).any(|text| text.contains(said)), "{a:?}");
+        }
     }
 
     #[test]

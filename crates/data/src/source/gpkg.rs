@@ -555,7 +555,7 @@ impl GpkgSource {
     /// Reads indexed matches and rows missing from the index, in the same order as a whole
     /// read. The ids and fetches share a snapshot, on a connection separate from map reads.
     ///
-    /// With `pieces`, the features kept are handed to its visitor before the next rows are fetched
+    /// With `pieces`, the features kept are handed to its visitor before the next row is read
     /// once they hold its bytes, and at the end, and none are returned: the budget then bounds the
     /// ids and what one piece holds, not the whole area ([`FeatureSource::visit_complete_extent`]).
     /// The read snapshot stays open while pieces are visited so the coverage proof, picked ids and
@@ -679,7 +679,7 @@ impl GpkgSource {
             }
         } else {
             let count = |table: &str, key: &str| {
-                coverage::count_rows(&conn, table, key, &|| self.traversal_connection(), &|| {
+                coverage::count_rows(&conn, table, key, budget, &|| self.traversal_connection(), &|| {
                     coverage.as_ref().is_some_and(coverage::Coverage::unchanged)
                 })
             };
@@ -729,26 +729,26 @@ impl GpkgSource {
         let mut pending_progress = 0usize;
         for chunk in picked.chunks(CHUNK) {
             progress::check()?;
-            // A piece ends between fetches, its features in the order they were read, at its
-            // bytes or half what the read may hold, whichever is less. Row slots count too, so a
-            // Point layer with no attributes still emits pieces.
-            let held_bytes = held.saturating_add(out.features.capacity().saturating_mul(size_of::<Feature>()));
-            if let Some((bytes, visit)) = pieces.as_mut()
-                && !out.features.is_empty()
-                && held_bytes >= (*bytes).min(held_limit / 2)
-            {
-                visit(std::mem::take(&mut out.features))?;
-                held = 0;
-                if pending_progress > 0 {
-                    progress::step(std::mem::take(&mut pending_progress))?;
-                }
-            }
             let marks = vec!["?"; chunk.len()].join(",");
             let sql = format!("SELECT {select} FROM {table} WHERE {by} IN ({marks}) AND ({length_check}) ORDER BY {by}");
             let mut st = conn.prepare(&sql).map_err(sql_error)?;
             let prepared = usize::try_from(st.get_status(rusqlite::StatementStatus::MemUsed)).unwrap_or(0);
             let mut rows = st.query(params_from_iter(chunk)).map_err(sql_error)?;
             loop {
+                // A piece ends between rows, its features in the order they were read, at its
+                // bytes or half what the features read may hold (`held_limit`), whichever is less. Row
+                // slots count too, so a Point layer with no attributes still emits pieces.
+                let held_bytes = held.saturating_add(out.features.capacity().saturating_mul(size_of::<Feature>()));
+                if let Some((bytes, visit)) = pieces.as_mut()
+                    && !out.features.is_empty()
+                    && held_bytes >= (*bytes).min(held_limit / 2)
+                {
+                    visit(std::mem::take(&mut out.features))?;
+                    held = 0;
+                    if pending_progress > 0 {
+                        progress::step(std::mem::take(&mut pending_progress))?;
+                    }
+                }
                 let allocated = held.saturating_add(out.features.capacity().saturating_mul(size_of::<Feature>()));
                 let left = room.saturating_sub(prepared.saturating_add(allocated));
                 row_budget.limit.store(left, Relaxed);
@@ -2570,6 +2570,42 @@ mod tests {
         db.execute("UPDATE points SET label = CAST(zeroblob(2000000) AS TEXT) WHERE fid = 1", []).unwrap();
         let err = src.read_clip_area(&req, 1 << 20, None).unwrap_err().to_string();
         assert!(err.contains("read budget") && err.contains("use a smaller clip area"), "{err}");
+    }
+
+    /// Rows fetched together that hold more than the budget leaves for features: read whole they
+    /// are refused, and in pieces each piece ends before they reach it.
+    #[test]
+    fn rows_fetched_together_past_the_budget_are_read_in_pieces() {
+        use super::*;
+        use crate::{Dataset, Geometry};
+        use rustgis_geom::Coord;
+        let mut ds = Dataset::new("wide", GeometryType::Point, vec![Field::new("note", FieldType::Text)]);
+        for i in 0..200u32 {
+            ds.push_next(Some(Geometry::Point(Coord::new(f64::from(i % 20), f64::from(i / 20)))), vec![Value::Text("x".repeat(20_000))]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.gpkg");
+        write(&ds, &path).unwrap();
+        let src = GpkgSource::open(&path, None).unwrap();
+        let req = Request { extent: Some(Extent::new(-1.0, -1.0, 21.0, 11.0)), ..Request::all() };
+        let budget = 2 << 20;
+        let err = src.read_clip_area(&req, budget, None).unwrap_err().to_string();
+        assert!(err.contains("read budget"), "{err}");
+        let (mut pieces, mut ids) = (0, Vec::new());
+        let batch = src
+            .read_clip_area(
+                &req,
+                budget,
+                Some((usize::MAX, &mut |piece| {
+                    pieces += 1;
+                    ids.extend(piece.iter().map(|f| f.id));
+                    Ok(())
+                })),
+            )
+            .unwrap();
+        assert!(pieces > 1, "{pieces}");
+        assert_eq!(batch.matched, 200);
+        assert_eq!(ids, ds.features.rows().map(|r| r.id()).collect::<Vec<_>>());
     }
 
     /// A whole read's statement on an ordinary table of a UTF-8 database, with a REAL column, as

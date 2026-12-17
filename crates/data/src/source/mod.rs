@@ -824,7 +824,7 @@ pub trait FeatureSource: Send + Sync {
     }
     /// [`FeatureSource::read_complete_extent`] a piece at a time, for a caller that keeps none of
     /// the features: the same features in the same order, handed to `visit` in pieces of about
-    /// `bytes` each (one row group, or the rows fetched together, can make a piece larger). The
+    /// `bytes` each (one row group, or one large row, can make a piece larger). The
     /// batch returned holds no features, and counts what the whole read would (rows skipped,
     /// values unread, notes, matches). `None` where the source has no such read.
     fn visit_complete_extent(

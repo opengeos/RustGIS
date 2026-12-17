@@ -69,10 +69,11 @@ pub(super) fn count_rows(
     conn: &Connection,
     table: &str,
     key: &str,
+    budget: usize,
     another: &dyn Fn() -> Result<Connection>,
     unchanged: &dyn Fn() -> bool,
 ) -> Result<i64> {
-    if let Some(rows) = count_together(conn, table, key, PARALLEL_KEYS, another, unchanged)? {
+    if let Some(rows) = count_together(conn, table, key, (PARALLEL_KEYS, budget), another, unchanged)? {
         return Ok(rows);
     }
     // A simple COUNT(*) visits pages in one SQLite opcode without progress callbacks.
@@ -88,17 +89,26 @@ fn counting(e: rusqlite::Error) -> DataError {
     }
 }
 
+/// The connections to count on and each one's page cache in KiB, at most a quarter of the read's
+/// `budget` together: each page is read once, so a small cache does.
+fn readers_within(budget: usize, threads: usize) -> (usize, usize) {
+    let kib = budget / (4 * 1024);
+    let readers = threads.min(kib / 128);
+    (readers, kib.checked_div(readers).unwrap_or(0).min(1024))
+}
+
 /// [`count_rows`] on several connections, or `None` where one is as fast (fewer than `least` keys
-/// from first to last, one thread) or they can't be shown to read `conn`'s snapshot.
+/// from first to last, one thread), `budget` has no room for two, or they can't be shown to read
+/// `conn`'s snapshot.
 fn count_together(
     conn: &Connection,
     table: &str,
     key: &str,
-    least: u64,
+    (least, budget): (u64, usize),
     another: &dyn Fn() -> Result<Connection>,
     unchanged: &dyn Fn() -> bool,
 ) -> Result<Option<i64>> {
-    let threads = crate::threads::max();
+    let (threads, cache_kib) = readers_within(budget, crate::threads::max());
     if threads < 2 {
         return Ok(None);
     }
@@ -119,8 +129,7 @@ fn count_together(
             if let Some(probe) = progress::current() {
                 c.progress_handler(4096, Some(move || probe.cancelled())).map_err(super::err)?;
             }
-            // Each page is read once, so a small cache does.
-            c.execute_batch("PRAGMA cache_size = -1024; BEGIN").map_err(super::err)?;
+            c.execute_batch(&format!("PRAGMA cache_size = -{cache_kib}; BEGIN")).map_err(super::err)?;
             // The snapshot begins at the first read.
             c.query_row("SELECT count(*) FROM (SELECT 1 FROM sqlite_master LIMIT 1)", [], |r| r.get::<_, i64>(0)).map_err(super::err)?;
             Ok(c)
@@ -151,6 +160,13 @@ fn count_together(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_counting_connections_keep_within_a_quarter_of_the_read_budget() {
+        assert_eq!(readers_within(1 << 30, 8), (8, 1024));
+        assert_eq!(readers_within(1 << 20, 16), (2, 128));
+        assert_eq!(readers_within(0, 8), (0, 0));
+    }
+
     /// Counted on several connections, a table gives the rows one connection counts, with gaps
     /// and keys at both ends of the range; after a commit the others can't be known to read the
     /// same snapshot, so it isn't counted on them.
@@ -178,16 +194,22 @@ mod tests {
             let conn = another().unwrap();
             conn.execute_batch("BEGIN").unwrap();
             assert_eq!(conn.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), rows);
-            let together = |least| count_together(&conn, "t", "id", least, &another, &|| coverage.unchanged()).unwrap();
+            let together = |least| count_together(&conn, "t", "id", (least, 64 << 20), &another, &|| coverage.unchanged()).unwrap();
             assert_eq!(together(1), Some(rows), "{journal}");
             assert_eq!(together(PARALLEL_KEYS), None, "{journal}: too few keys");
+            let little = count_together(&conn, "t", "id", (1, 512 << 10), &another, &|| coverage.unchanged()).unwrap();
+            assert_eq!(little, None, "{journal}: no room in the read budget for two connections");
             // The whole range of keys, which no step overflows.
             conn.execute_batch("COMMIT").unwrap();
             w.execute_batch("INSERT INTO t (id) VALUES (-9223372036854775808), (9223372036854775807)").unwrap();
             assert!(!coverage.unchanged(), "{journal}: a commit shows");
             assert_eq!(together(1), None, "{journal}: another snapshot");
             let coverage = Coverage::before_snapshot(Some(coverage), || None).unwrap();
-            assert_eq!(count_together(&conn, "t", "id", 1, &another, &|| coverage.unchanged()).unwrap(), Some(rows + 2), "{journal}");
+            assert_eq!(
+                count_together(&conn, "t", "id", (1, 64 << 20), &another, &|| coverage.unchanged()).unwrap(),
+                Some(rows + 2),
+                "{journal}"
+            );
         }
     }
 }

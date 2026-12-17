@@ -3338,31 +3338,37 @@ impl<'a> ClipOutputBudget<'a> {
         Self { name, limit, measured: 0, added: 0 }
     }
 
-    fn row_bytes(g: &Geometry, attrs: &[Value]) -> usize {
-        size_of::<u64>()
-            .saturating_add(size_of::<Option<Geometry>>())
-            .saturating_add(attrs.len().saturating_mul(size_of::<Value>()))
-            .saturating_add(rustgis_data::source::chunk_memory::geometry_bytes(g))
-            .saturating_add(attrs.iter().fold(0usize, |n, v| {
-                n.saturating_add(match v {
-                    Value::Text(s) => s.capacity(),
-                    _ => 0,
-                })
-            }))
+    /// A row's slots in the output, which what it holds may have room for already.
+    fn slot_bytes(attrs: &[Value]) -> usize {
+        size_of::<u64>().saturating_add(size_of::<Option<Geometry>>()).saturating_add(attrs.len().saturating_mul(size_of::<Value>()))
+    }
+
+    /// What a row holds beside its slots.
+    fn payload_bytes(g: &Geometry, attrs: &[Value]) -> usize {
+        rustgis_data::source::chunk_memory::geometry_bytes(g).saturating_add(attrs.iter().fold(0usize, |n, v| {
+            n.saturating_add(match v {
+                Value::Text(s) => s.capacity(),
+                _ => 0,
+            })
+        }))
     }
 
     fn refused(&self) -> String {
+        let budget = if self.limit < 1 << 20 { format!("{} KiB", self.limit >> 10) } else { format!("{} MiB", self.limit >> 20) };
         format!(
-            "Clip: the features kept of '{}' hold more than the {} MiB read budget; use a smaller clip area or filter '{}' first, or change the read budget in {}",
+            "Clip: the features kept of '{}' hold more than the {budget} read budget; use a smaller clip area or filter '{}' first, or change the read budget in {}",
             self.name,
-            self.limit >> 20,
             self.name,
             rustgis_data::source::budget_setting()
         )
     }
 
+    /// Measures what `out` holds ([`rustgis_data::Features::held_bytes`], a pass over its rows) only
+    /// once the rows added since reach a quarter of the last measure, so the passes together cost a
+    /// few times the output; near the limit, each 1/32 of it.
     fn check_before_push(&mut self, out: &Dataset, g: &Geometry, attrs: &[Value]) -> Result<(), String> {
-        let row = Self::row_bytes(g, attrs);
+        let payload = Self::payload_bytes(g, attrs);
+        let row = payload.saturating_add(Self::slot_bytes(attrs));
         self.added = self.added.saturating_add(row);
         let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
         let slack = (limit / 32).max(4096);
@@ -3374,7 +3380,8 @@ impl<'a> ClipOutputBudget<'a> {
         let held = out.features.held_bytes();
         self.measured = held;
         self.added = row;
-        if held.saturating_add(row) as u64 > self.limit { Err(self.refused()) } else { Ok(()) }
+        // Slots the output must grow for are seen by the next measure.
+        if held.saturating_add(payload) as u64 > self.limit { Err(self.refused()) } else { Ok(()) }
     }
 
     fn check_final(&self, out: &Dataset) -> Result<(), String> {
@@ -3680,11 +3687,21 @@ fn clip_on_with_budget(
     let pieces = p.get("input").filter(|v| !v.is_number()).map(|_| s(p, "input"));
     let piecewise = pieces.and_then(|name| {
         let mut budget = ClipOutputBudget::new(name, read_budget());
+        // The run checked the latitudes of the layer's rows before it started, and these weren't
+        // there: refused in the same words, with the count of all of them, once all are read.
+        let mut past = 0usize;
+        let polar = crate::convert::plane() != crate::convert::Plane::Own;
         let read = inp.pieces(name, &mut |piece| {
+            if polar {
+                past += crate::latitudes_past(piece, 0..piece.features.len());
+                if past > 0 {
+                    return Ok(());
+                }
+            }
             let all: Vec<usize> = (0..piece.features.len()).collect();
             crate::control::uncounted(|| clip_rows(piece, &all, false, &mut out, Some(&mut budget)))
         });
-        read.map(|read| read.and_then(|()| budget.check_final(&out)))
+        read.map(|read| read.and_then(|()| crate::refuse_latitudes(&ds.name, past)).and_then(|()| budget.check_final(&out)))
     });
     match piecewise {
         Some(done) => done?,

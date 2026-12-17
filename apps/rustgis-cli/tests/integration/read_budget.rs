@@ -40,9 +40,10 @@ fn the_read_budget_option_reaches_whole_chunked_reads() {
 #[test]
 fn an_indexed_geopackage_clip_reports_an_area_over_the_read_budget() {
     let dir = TempDir::new("gpkg-clip-budget");
+    // Each feature alone is more than a 1 MiB budget leaves for one piece of the area.
     let mut data = Dataset::new("points", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
-    for x in 0..50 {
-        data.push_next(Some(Geometry::Point(Coord::new(f64::from(x), 0.0))), vec![Value::Text("x".repeat(40_000))]);
+    for x in [0, 20, 49] {
+        data.push_next(Some(Geometry::Point(Coord::new(f64::from(x), 0.0))), vec![Value::Text("x".repeat(700_000))]);
     }
     let input = dir.0.join("points.gpkg");
     io::write_path(&data, &input).unwrap();
