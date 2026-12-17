@@ -305,35 +305,30 @@ pub fn crs_from_wkt(text: &str) -> Result<Crs, String> {
 pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
     // A vertical system after the text's own is refused here, as any text after it: only a
     // reader that says it, with its own loss code, takes it ([`read_wkt_noted`]).
-    match read_parts(text)? {
-        (_, _, Some(_)) => Err(TEXT_FOLLOWS.into()),
-        (crs, note, None) => Ok((crs, note)),
+    // Before the system is read, which keeps a custom one for the rest of the run.
+    if vertical_note(text).is_some() {
+        return Err(TEXT_FOLLOWS.into());
     }
+    // As the parser reads it: without a byte order mark (a `.prj` saved on Windows) or the space
+    // around it, which terrio-crs doesn't take and the kept WKT doesn't need.
+    let text = text.trim_start_matches('\u{feff}').trim();
+    read_tree(&tree(text)?, None, text)
 }
 
 /// [`read_wkt`] for a reader that passes its notes on, which also takes a vertical system after the
 /// text's own ([`parse_to`]) and says it isn't kept, in a note of its own ([`vertical_note`]) so it
 /// keeps its loss code beside another. Not after another body's system, which is refused.
 pub fn read_wkt_noted(text: &str) -> Result<(Crs, Vec<Note>), String> {
-    match read_parts(text)? {
-        (crs, _, Some(_)) if crs.is_planetary() => Err(TEXT_FOLLOWS.into()),
-        (crs, note, vertical) => Ok((crs, note.into_iter().chain(vertical).collect())),
+    let vertical = vertical_note(text);
+    if vertical.is_some() && planetary_datum(text).is_some() {
+        return Err(TEXT_FOLLOWS.into());
     }
+    let (crs, note) = read_wkt(horizontal_text(text))?;
+    Ok((crs, note.into_iter().chain(vertical).collect()))
 }
 
 /// What reading text with more after its coordinate system says.
 const TEXT_FOLLOWS: &str = "text follows the coordinate system";
-
-/// The system WKT `text` describes without a vertical system after it, what [`read_wkt`] says of it,
-/// and what [`vertical_note`] says of that vertical system.
-fn read_parts(text: &str) -> Result<(Crs, Option<Note>, Option<Note>), String> {
-    // As the parser reads it: without a byte order mark (a `.prj` saved on Windows) or the space
-    // around it, which terrio-crs doesn't take and the kept WKT doesn't need.
-    let text = text.trim_start_matches('\u{feff}').trim();
-    let horizontal = horizontal_text(text);
-    let (crs, note) = read_tree(&tree(horizontal)?, None, horizontal)?;
-    Ok((crs, note, vertical_note(text)))
-}
 
 /// Whether WKT `text` is read in place of the EPSG `code` RustGIS knows that comes with it (a
 /// GeoPackage row's, a File Geodatabase's WKID):
