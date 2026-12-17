@@ -22,6 +22,26 @@ use crate::terrain::Water;
 thread_local! {
     /// Only the map's screen render entry points give their tiles eviction priority.
     static SCREEN_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The whole frame's flat view while one band of a tilted view (or patch of a globe drape) is
+    /// drawn, so every band shares one scale for adjusted Z scaling (#4000).
+    static SCALE_VIEW: std::cell::Cell<Option<View>> = const { std::cell::Cell::new(None) };
+}
+
+/// While held, [`SCALE_VIEW`] holds `view` (flat, `pitch = 0.0`) so bands of a tilted view or
+/// patches of a globe drape compute one adjusted Z factor across the whole frame (#4000).
+pub(crate) struct ScaleView(Option<View>);
+
+impl ScaleView {
+    pub(crate) fn set(view: &View) -> Self {
+        let flat = View { camera: rustgis_map::Camera { pitch: 0.0, ..view.camera }, ..*view };
+        Self(SCALE_VIEW.with(|s| s.replace(Some(flat))))
+    }
+}
+
+impl Drop for ScaleView {
+    fn drop(&mut self) {
+        let _ = SCALE_VIEW.try_with(|s| s.set(self.0));
+    }
 }
 
 pub(crate) fn with_screen_tiles<T>(screen: bool, draw: impl FnOnce() -> T) -> T {
@@ -136,6 +156,9 @@ pub(crate) struct Lights<'a> {
     /// How the light turns on each cell toward the major landforms (#3149, see
     /// [`rustgis_map::adapt::byte_turn`]).
     pub turns: Option<&'a [u8]>,
+    /// Precomputed ground size (metres) of one logical pixel for the parent raster and view,
+    /// shared across read windows, export bands and preview tiles (#4000).
+    pub z_pixel_m: Option<f64>,
 }
 
 /// Draws a raster layer onto `pm` at `opacity`. `stats` are the renderer bands' statistics
@@ -464,6 +487,14 @@ pub(crate) fn draw_preview(
         let protected: Vec<_> = columns.iter().map(|&cols| preview_halo(cols, margin, l.width)).collect();
         cog::raster::protect_window(&info, address, level, &protected, preview_halo(rows, margin, l.height), &read);
     }
+    let z_pixel_m = match style.renderer {
+        RasterRenderer::ShadedRelief { z_adjust: Some(_), .. } => {
+            let direct = direct_of(grid, place);
+            Some(pixel_ground_m(grid, view, place, direct.as_ref()).unwrap_or(0.0))
+        }
+        _ => None,
+    };
+    let part_light = Lights { z_pixel_m, ..Lights::default() };
     // Each piece ends on a chunk boundary, so a partially ready screen doesn't redraw
     // empty buffers or request the same chunk for several pieces.
     for cols in columns {
@@ -517,7 +548,7 @@ pub(crate) fn draw_preview(
                 };
                 let clip = bilinear
                     .then(|| SampleClip { cols: crop(cols, sampled_cols, part.width), rows: crop(rows, sampled_rows, part.height) });
-                draw_region(pm, part, &style, Some(&stats), view, opacity, false, place, threads, Lights::default(), None, clip.as_ref());
+                draw_region(pm, part, &style, Some(&stats), view, opacity, false, place, threads, part_light, None, clip.as_ref());
             }
         }
     }
@@ -616,6 +647,15 @@ fn draw_in_place_region(
         None => bands.iter().map(|b| r.bands.get(*b).map(|b| b.stats.clone()).unwrap_or_default()).collect(),
     };
     let stats = stats.unwrap_or(&own);
+    let z_pixel_m = match style.renderer {
+        RasterRenderer::ShadedRelief { z_adjust: Some(_), .. } => {
+            let direct = direct_of(r, place);
+            Some(pixel_ground_m(r, view, place, direct.as_ref()).unwrap_or(0.0))
+        }
+        _ => None,
+    };
+    let light = Lights { z_pixel_m: light.z_pixel_m.or(z_pixel_m), ..light };
+    let part_light = Lights { z_pixel_m: light.z_pixel_m, ..Lights::default() };
     // Its cast shadows are only worked out when the overview is the whole image (see
     // `RasterLayer::cast_shadows`), so only it is drawn with them.
     let whole = |pm: &mut Pixmap| {
@@ -845,12 +885,12 @@ fn draw_in_place_region(
         if opacity >= 1.0 {
             whole(pm);
             for part in &parts {
-                draw(pm, part, &own_style, Some(stats), view, 1.0, full_res, place, Lights::default());
+                draw(pm, part, &own_style, Some(stats), view, 1.0, full_res, place, part_light);
             }
         } else if let Some(mut both) = Pixmap::new(pm.width(), pm.height()) {
-            draw(&mut both, r, style, Some(stats), view, 1.0, full_res, place, Lights::default());
+            draw(&mut both, r, style, Some(stats), view, 1.0, full_res, place, part_light);
             for part in &parts {
-                draw(&mut both, part, &own_style, Some(stats), view, 1.0, full_res, place, Lights::default());
+                draw(&mut both, part, &own_style, Some(stats), view, 1.0, full_res, place, part_light);
             }
             pm.draw_pixmap(0, 0, both.as_ref(), &PixmapPaint { opacity, ..PixmapPaint::default() }, Transform::identity(), None);
         } else {
@@ -871,7 +911,7 @@ fn draw_in_place_region(
                 full_res,
                 place,
                 threads_for(pm.width() as usize * pm.height() as usize),
-                Lights::default(),
+                part_light,
                 band,
                 None,
             );
@@ -1121,29 +1161,119 @@ struct SampleClip {
     rows: std::ops::Range<f64>,
 }
 
-/// The ground, in metres, that a drawn pixel (a logical one, as the scale bar measures) covers at
-/// the raster's centre on screen, never less than one of its cells: no detail finer than a cell is
-/// drawn (#4000). The raster cells that a logical pixel spans there along each way, in the ground
-/// size of a cell of that way.
-/// `None` where the centre, or a step from it, has no place in the raster, or the size isn't a number.
-fn pixel_ground_m(
-    r: &Raster,
-    view: &View,
-    place: Place,
-    direct: Option<&Reprojection>,
-    k: f64,
-    centre: (f64, f64),
-    ppp: f64,
-) -> Option<f64> {
-    let at = |dx: f64, dy: f64| source(r, view, place, direct, k, centre.0 + dx, centre.1 + dy);
-    let (c, east, south) = (at(0.0, 0.0)?, at(ppp, 0.0)?, at(0.0, ppp)?);
-    // Each step's cells, in the ground size of their own direction: the two cell sizes differ on a
-    // geographic raster (and on any grid with cells that aren't square).
+/// Longitude/latitude under logical screen coordinates `(sx, sy)`, or `None` off the
+/// projection or globe.
+fn screen_to_lonlat(view: &View, place: Place, sx: f64, sy: f64) -> Option<Coord> {
+    let c = match place {
+        Place::Globe(g) => g.inverse(sx, sy)?,
+        Place::Flat(Flat::Mercator, _) => rustgis_geom::merc_to_lonlat(view.camera.to_map(sx, sy, view.width, view.height)),
+        Place::Flat(flat, _) => flat.inverse(view.camera.to_map(sx, sy, view.width, view.height))?,
+    };
+    c.is_finite().then_some(c)
+}
+
+/// Ground size in metres of one cell of `r` (at its full resolution when `r` is an overview) at
+/// the point on `r` closest to `lonlat`, or at `r`'s centre if `lonlat` cannot map into `r`.
+/// Measured on the WGS 84 ellipsoid at that point's own location, falling back to
+/// `r.cell_size_ground_m()` when `r` has no longitude/latitude transform.
+fn cell_ground_m_at(r: &Raster, lonlat: Option<Coord>) -> f64 {
+    let (dc, dr) = match r.overview {
+        Some((fw, fh)) if fw > 0 && fh > 0 => (f64::from(r.width) / f64::from(fw), f64::from(r.height) / f64::from(fh)),
+        _ => (1.0, 1.0),
+    };
+    let (col, row) = lonlat
+        .and_then(|ll| r.transformer().from_lonlat(ll))
+        .map(|w| r.transform.to_pixel(w))
+        .filter(|(c, row)| c.is_finite() && row.is_finite())
+        .map_or((f64::from(r.width) * 0.5, f64::from(r.height) * 0.5), |(c, row)| {
+            (c.clamp(0.0, f64::from(r.width)), row.clamp(0.0, f64::from(r.height)))
+        });
+    let step_m = |c0: Coord, col_to: f64, row_to: f64| -> Option<f64> {
+        let c1 = r.transformer().to_lonlat(r.transform.to_world(col_to, row_to))?;
+        let d = rustgis_geom::wgs84_distance_m(c0, c1);
+        (d.is_finite() && d > 0.0).then_some(d)
+    };
+    if let Some(c0) = r.transformer().to_lonlat(r.transform.to_world(col, row)) {
+        let cx = step_m(c0, col + dc, row).or_else(|| step_m(c0, col - dc, row));
+        let cy = step_m(c0, col, row + dr).or_else(|| step_m(c0, col, row - dr));
+        if let Some(m) = match (cx, cy) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        } {
+            return m;
+        }
+    }
+    let (cx, cy) = r.cell_size_ground_m();
+    let m = (cx * dc).max(cy * dr);
+    if m.is_finite() && m > 0.0 { m } else { 0.0 }
+}
+
+/// Returns the larger of the horizontal and vertical ground steps (in metres) covered by one
+/// logical pixel at the view's centre, floored at one ground cell of `r` (#4000).
+///
+/// When the view's centre falls off the projection or globe, tries the centre and four quadrant
+/// points of the raster's screen footprint. Steps and cell sizes are measured on the WGS 84
+/// ellipsoid at the sample point so projected distortion, latitude-dependent geographic cell
+/// widths and ±180° longitude wraps are handled directly; falls back to raster-cell steps only
+/// when the projection has no longitude/latitude inverse. Returns `None` if no sample point lands
+/// on the projection or raster.
+fn pixel_ground_m(r: &Raster, view: &View, place: Place, direct: Option<&Reprojection>) -> Option<f64> {
+    // Inside a tilted view or globe drape, measure from the whole frame's flat view so every band
+    // or patch shares one adjusted Z factor.
+    let view = SCALE_VIEW.with(std::cell::Cell::get).unwrap_or(*view);
+    let geodesic_at = |sx: f64, sy: f64| -> Option<f64> {
+        let c = screen_to_lonlat(&view, place, sx, sy)?;
+        let step_m = |tx: f64, ty: f64| -> Option<f64> {
+            let to = screen_to_lonlat(&view, place, tx, ty)?;
+            let d = rustgis_geom::wgs84_distance_m(c, to);
+            (d.is_finite() && d > 0.0).then_some(d)
+        };
+        let horiz = step_m(sx + 1.0, sy).or_else(|| step_m(sx - 1.0, sy));
+        let vert = step_m(sx, sy + 1.0).or_else(|| step_m(sx, sy - 1.0));
+        let px_m = match (horiz, vert) {
+            (Some(a), Some(b)) => a.max(b),
+            (a, b) => a.or(b)?,
+        };
+        let m = px_m.max(cell_ground_m_at(r, Some(c)));
+        m.is_finite().then_some(m)
+    };
+    let centre = (view.width * 0.5, view.height * 0.5);
+    if let Some(m) = geodesic_at(centre.0, centre.1) {
+        return Some(m);
+    }
+    let footprint = |bounds: ((f64, f64), (f64, f64))| {
+        let ((ax, ay), (bx, by)) = bounds;
+        let (w, h) = (bx - ax, by - ay);
+        [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].map(|(u, v)| (ax + w * u, ay + h * v))
+    };
+    let raster_pts = screen_bounds(r, &view, place, direct).map(footprint);
+    if let Some(pts) = raster_pts
+        && let Some(m) = pts.into_iter().find_map(|(sx, sy)| geodesic_at(sx, sy))
+    {
+        return Some(m);
+    }
+    // Fallback for local/unprojected systems without a longitude/latitude inverse.
     let (cell_x, cell_y) = r.cell_size_ground_m();
-    let ground = |to: (f64, f64)| ((to.0 - c.0) * cell_x).hypot((to.1 - c.1) * cell_y);
-    // Never less than one cell: no detail finer than that is drawn.
-    let m = ground(east).max(ground(south)).max((cell_x + cell_y) / 2.0);
-    m.is_finite().then_some(m)
+    let (dc, dr) = match r.overview {
+        Some((fw, fh)) if fw > 0 && fh > 0 => (f64::from(r.width) / f64::from(fw), f64::from(r.height) / f64::from(fh)),
+        _ => (1.0, 1.0),
+    };
+    let cell_m = (cell_x * dc).max(cell_y * dr);
+    let ppp = view.pixels_per_point;
+    let local_at = |sx: f64, sy: f64| -> Option<f64> {
+        let at = |dx: f64, dy: f64| source(r, &view, place, direct, 1.0, (sx + dx) * ppp, (sy + dy) * ppp);
+        let c = at(0.0, 0.0)?;
+        let ground = |to: (f64, f64)| ((to.0 - c.0) * cell_x).hypot((to.1 - c.1) * cell_y);
+        let horiz = at(1.0, 0.0).or_else(|| at(-1.0, 0.0)).map(ground).filter(|d| d.is_finite() && *d > 0.0);
+        let vert = at(0.0, 1.0).or_else(|| at(0.0, -1.0)).map(ground).filter(|d| d.is_finite() && *d > 0.0);
+        let px_m = match (horiz, vert) {
+            (Some(a), Some(b)) => a.max(b),
+            (a, b) => a.or(b)?,
+        };
+        let m = px_m.max(cell_m);
+        m.is_finite().then_some(m)
+    };
+    std::iter::once(centre).chain(raster_pts.into_iter().flatten()).find_map(|(sx, sy)| local_at(sx, sy))
 }
 
 fn draw_region(
@@ -1222,13 +1352,8 @@ fn draw_region(
         RasterRenderer::ShadedRelief { azimuth, altitude, z_factor, z_adjust, .. } => {
             let z = match z_adjust {
                 Some(adjust) => {
-                    // The centre of the raster on screen; where that has no place in it (on a globe it
-                    // can fall off the disc), the first of four other points in it that has.
-                    let (w, h) = (bx - ax, by - ay);
-                    let pixel_m = [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().find_map(|(u, v)| {
-                        pixel_ground_m(r, view, place, direct.as_ref(), k, ((ax + w * u) * ppp, (ay + h * v) * ppp), ppp)
-                    });
-                    adjust.z_factor(z_factor, pixel_m.unwrap_or(0.0))
+                    let pixel_m = light.z_pixel_m.unwrap_or_else(|| pixel_ground_m(r, view, place, direct.as_ref()).unwrap_or(0.0));
+                    adjust.z_factor(z_factor, pixel_m)
                 }
                 None => z_factor,
             };
@@ -3399,7 +3524,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: light, sky: None, texture: None, water: None, turns: None },
+                Lights { shadow: light, sky: None, texture: None, water: None, turns: None, z_pixel_m: None },
             );
             let p = pm.pixel(0, 0).unwrap();
             let want = |shade: u8| Colorizer::new(&style, &r, None).color(&[0.0], Some(shade)).unwrap();
@@ -3448,7 +3573,7 @@ mod tests {
             }
             style.resampling = Resampling::Nearest;
             let mut pm = Pixmap::new(1, 1).unwrap();
-            let light = Lights { shadow, sky: None, texture, water: None, turns: None };
+            let light = Lights { shadow, sky: None, texture, water: None, turns: None, z_pixel_m: None };
             draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), light);
             let p = pm.pixel(0, 0).unwrap();
             let want = Colorizer::new(&style, &r, None).color(&[0.0], Some((lit * kept).round() as u8)).unwrap();
@@ -3502,7 +3627,7 @@ mod tests {
             [p.red(), p.green(), p.blue(), p.alpha()]
         };
         let today = drawn(0.0, 0.0, Lights::default());
-        let hidden = Lights { shadow: None, sky: Some(&none), texture: None, water: None, turns: None };
+        let hidden = Lights { shadow: None, sky: Some(&none), texture: None, water: None, turns: None, z_pixel_m: None };
         assert_eq!(drawn(0.0, 0.0, hidden), today, "a sky of 0");
         assert_eq!(drawn(0.0, 1.0, Lights::default()), today, "no grid");
         // No sky at all: the direct light alone.
@@ -3515,7 +3640,8 @@ mod tests {
         // sky by its strength.
         let half_seen = vec![128u8; 4 * 18];
         for (sky, grid, want) in [(1.0, &dark, 0), (0.5, &dark, 32), (1.0, &half_seen, 32), (0.0, &dark, 64)] {
-            let light = Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), texture: None, water: None, turns: None };
+            let light =
+                Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), texture: None, water: None, turns: None, z_pixel_m: None };
             assert_eq!(drawn(1.0, sky, light), [want, want, want, 255], "sky {sky}, seen {}", grid[0]);
         }
     }
@@ -3727,6 +3853,85 @@ mod tests {
         assert_eq!(painted(1.0, Some(adjust)), painted(adjust.z_factor(1.0, 1000.0), None), "the Z of 1000 m, not of the mean cell");
         // (The mean cell, 150 m, over the 10 cells a pixel spans east, is 1500 m: another Z.)
         assert_ne!(painted(adjust.z_factor(1.0, 1500.0), None), painted(adjust.z_factor(1.0, 1000.0), None));
+    }
+
+    /// At high latitudes in Web Mercator, `pixel_ground_m` measures ground metres rather than
+    /// stretched projected metres, for both the logical pixel step and the cell-size floor (#4000).
+    #[test]
+    fn an_adjusted_z_factor_measures_ground_metres_at_high_latitude() {
+        let at60 = lonlat_to_merc(Coord::new(0.0, 60.0));
+        let gt = GeoTransform { origin_x: at60.x - 150.0, origin_y: at60.y + 150.0, pixel_width: 100.0, pixel_height: -100.0 };
+        let r = Raster::new("n60", 3, 3, vec![vec![0.0; 9]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let view = |res: f64| View {
+            width: 10.0,
+            height: 10.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: at60, res, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let place = Place::Flat(&Flat::Mercator, "mercator");
+        // At 60°N, 1000 Mercator metres is about 501 ground metres (not 1000).
+        let px = pixel_ground_m(&r, &view(1000.0), place, None).unwrap();
+        assert!((px - 501.3).abs() < 5.0, "expected ~501 ground metres at 60°N, got {px}");
+        // Zoomed in past one cell, floored at ~50 ground metres (not 100 Mercator metres).
+        let floor = pixel_ground_m(&r, &view(10.0), place, None).unwrap();
+        assert!((floor - 50.1).abs() < 2.0, "expected ~50 ground metres cell floor at 60°N, got {floor}");
+    }
+
+    /// On a geographic raster spanning a wide latitude range, the pixel ground size and cell floor
+    /// are measured at the view's latitude, not the raster's whole-extent midpoint (#4000).
+    #[test]
+    fn an_adjusted_z_factor_measures_geographic_cells_at_the_view_latitude() {
+        // 10°N to 60°N (midpoint 35°N), 0.01° cells (~1111 m N-S, ~558 m E-W at 60°N, ~912 m E-W at 35°N).
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 60.0, pixel_width: 0.01, pixel_height: -0.01 };
+        let r = Raster::new("wide", 10, 5000, vec![vec![0.0; 10 * 5000]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        // Viewing at 60°N with 4000 Mercator m/px (~2005 ground m/px).
+        let at60 = lonlat_to_merc(Coord::new(0.05, 59.95));
+        let view = View {
+            width: 100.0,
+            height: 100.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: at60, res: 4000.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let px = pixel_ground_m(&r, &view, Place::Flat(&Flat::Mercator, "mercator"), None).unwrap();
+        assert!((px - 2005.0).abs() < 20.0, "expected ~2005 ground metres at 60°N, got {px}");
+        // An overview holding a 10x coarser grid keeps the full DEM's cell size floor, matching a read window.
+        let mut overview = r.clone();
+        overview.overview = Some((100, 50_000));
+        let full_floor = cell_ground_m_at(&overview, Some(Coord::new(0.05, 59.95)));
+        let coarse_floor = cell_ground_m_at(&r, Some(Coord::new(0.05, 59.95)));
+        assert!((full_floor * 10.0 - coarse_floor).abs() < 1.0, "overview {full_floor} vs coarse {coarse_floor}");
+    }
+
+    /// On a globe crossing ±180°, the step across the antimeridian measures the short geodesic
+    /// rather than nearly a full circumference, and `ScaleView` shares one scale across tilted
+    /// bands (#4000).
+    #[test]
+    fn an_adjusted_z_factor_wraps_across_antimeridian_and_shares_tilted_scale() {
+        let gt = GeoTransform { origin_x: -180.0, origin_y: 10.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("world", 3600, 200, vec![vec![0.0; 3600 * 200]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let cam_prime = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 };
+        let cam_seam = Camera { center: lonlat_to_merc(Coord::new(179.99, 0.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 };
+        let (v_prime, v_seam) = (
+            View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: cam_prime, sky: false },
+            View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: cam_seam, sky: false },
+        );
+        let (g_prime, g_seam) = (Globe::new(&cam_prime, 200.0, 200.0), Globe::new(&cam_seam, 200.0, 200.0));
+        let m_prime = pixel_ground_m(&r, &v_prime, Place::Globe(&g_prime), None).unwrap();
+        let m_seam = pixel_ground_m(&r, &v_seam, Place::Globe(&g_seam), None).unwrap();
+        assert!((m_seam - m_prime).abs() / m_prime < 0.05, "seam {m_seam} vs prime meridian {m_prime}");
+
+        // Tilted bands share the original view's flat scale via `ScaleView`.
+        let tilted = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera: Camera { pitch: 45.0, ..cam_prime }, sky: false };
+        let band_near = View { camera: Camera { res: 10_000.0, ..cam_prime }, ..v_prime };
+        let band_far = View { camera: Camera { res: 60_000.0, ..cam_prime }, ..v_prime };
+        let place = Place::Flat(&Flat::Mercator, "mercator");
+        let _guard = ScaleView::set(&tilted);
+        let z_near = pixel_ground_m(&r, &band_near, place, None).unwrap();
+        let z_far = pixel_ground_m(&r, &band_far, place, None).unwrap();
+        assert_eq!(z_near, z_far, "every tilted band shares one adjusted Z scale");
+        assert!((z_near - 20_000.0).abs() < 50.0, "expected ~20 km from the tilted view, got {z_near}");
     }
 
     /// A 0–360° grid seen across its seam: the part in view is two strips, one at each end of
@@ -4783,14 +4988,14 @@ mod tests {
             Resampling::Nearest,
             None,
             &[],
-            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
+            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None, z_pixel_m: None },
             false,
         );
         let bilinear = relief_row(
             Resampling::Bilinear,
             None,
             &[],
-            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
+            Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None, z_pixel_m: None },
             false,
         );
         let (lit, dark) = (nearest[149].unwrap(), nearest[249].unwrap());
@@ -4806,7 +5011,7 @@ mod tests {
     fn bilinear_relief_blends_the_sky_too() {
         // Cell 2 sees no sky in every row, the others all of it.
         let sky: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
-        let light = Lights { shadow: None, sky: Some(&sky), texture: None, water: None, turns: None };
+        let light = Lights { shadow: None, sky: Some(&sky), texture: None, water: None, turns: None, z_pixel_m: None };
         let nearest = relief_row(Resampling::Nearest, None, &[], light, false);
         let bilinear = relief_row(Resampling::Bilinear, None, &[], light, false);
         let (open, hidden) = (nearest[149].unwrap(), nearest[249].unwrap());
@@ -4878,7 +5083,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
+                Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None, z_pixel_m: None },
             );
             (0..80).map(|x| pm.pixel(x, 0).unwrap().red()).collect::<Vec<_>>()
         };

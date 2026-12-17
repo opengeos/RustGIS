@@ -106,6 +106,7 @@ pub fn export_within(
         texture: texture.as_deref().map(Vec::as_slice),
         water: None,
         turns: turns.as_deref().map(Vec::as_slice),
+        z_pixel_m: None,
     };
     // A raster read in place waits for its tiles natively, two minutes at most in all.
     let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;

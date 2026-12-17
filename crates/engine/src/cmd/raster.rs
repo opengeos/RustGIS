@@ -3172,33 +3172,28 @@ fn say_adapt_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which:
 /// is drawn (past the range, the end; below 0, 0; not a number, ArcGIS Pro's default). Said as a loss
 /// (`changed.repaired`), with each layer's details as data.
 fn say_z_adjust_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: &impl Fn(&rustgis_map::Layer) -> bool) {
-    let nearest = |v: f64, max: f64, default: f64| {
-        if v.is_nan() { default } else { v.clamp(0.0, max) }
-    };
     let mut set: Vec<NoticeText> = Vec::new();
     for m in s.project.maps.get_mut(range).unwrap_or_default() {
         let map = m.name.clone();
         for l in m.layers.iter_mut().filter(|l| which(l)) {
             let name = l.name.clone();
-            if let Some(RasterRenderer::ShadedRelief { z_adjust: Some(a), .. }) = l.raster.as_mut().map(|r| &mut r.style.renderer) {
-                let (power, factor) = (
-                    nearest(a.power, ZAdjust::MAX_POWER, ZAdjust::DEFAULT.power),
-                    nearest(a.factor, ZAdjust::MAX_FACTOR, ZAdjust::DEFAULT.factor),
-                );
-                if power.to_bits() != a.power.to_bits() || factor.to_bits() != a.factor.to_bits() {
-                    set.push(NoticeText::format(
-                        "{layer} in {map} (power {power}, factor {factor}, now power {to_power}, factor {to_factor})",
-                        [
-                            ("layer", name.into()),
-                            ("map", map.clone().into()),
-                            ("power", a.power.to_string().into()),
-                            ("factor", a.factor.to_string().into()),
-                            ("to_power", power.to_string().into()),
-                            ("to_factor", factor.to_string().into()),
-                        ],
-                    ));
-                    *a = ZAdjust { power, factor };
-                }
+            if let Some(RasterRenderer::ShadedRelief { z_adjust: Some(a), .. }) = l.raster.as_mut().map(|r| &mut r.style.renderer)
+                && (!(0.0..=ZAdjust::MAX_POWER).contains(&a.power) || !(0.0..=ZAdjust::MAX_FACTOR).contains(&a.factor))
+            {
+                let power = if a.power.is_nan() { ZAdjust::DEFAULT.power } else { a.power.clamp(0.0, ZAdjust::MAX_POWER) };
+                let factor = if a.factor.is_nan() { ZAdjust::DEFAULT.factor } else { a.factor.clamp(0.0, ZAdjust::MAX_FACTOR) };
+                set.push(NoticeText::format(
+                    "{layer} in {map} (power {power}, factor {factor}, now power {to_power}, factor {to_factor})",
+                    [
+                        ("layer", name.into()),
+                        ("map", map.clone().into()),
+                        ("power", a.power.to_string().into()),
+                        ("factor", a.factor.to_string().into()),
+                        ("to_power", power.to_string().into()),
+                        ("to_factor", factor.to_string().into()),
+                    ],
+                ));
+                *a = ZAdjust { power, factor };
             }
         }
     }
