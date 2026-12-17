@@ -541,8 +541,9 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
 /// A message's cause in plain words, as a toast, the status bar and a History line say it: the
 /// first paragraph without its leading error code. Where that paragraph is the operating system's
 /// (`path: i/o: … (os error N)`) and the code already says it ([`ErrorCode::says_system_message`]),
-/// the code's own words and the file's name. `None` for a message without a leading code, which
-/// is shown as it is. History, its Copy diagnostics and Report a Problem keep the whole message.
+/// the code's own words and the file's name, or a context that names no file (a layer, a step)
+/// as it was said. `None` for a message without a leading code or with nothing after it, which is
+/// shown as it is. History, its Copy diagnostics and Report a Problem keep the whole message.
 /// In logical order: the caller puts it, or the message around it, in display form once.
 pub(crate) fn plain_cause(message: &str) -> Option<String> {
     let code = ErrorCode::from_message(message)?;
@@ -551,19 +552,43 @@ pub(crate) fn plain_cause(message: &str) -> Option<String> {
         return Some(crate::i18n::t_raw(code.spec().meaning).to_string());
     }
     let paragraph = body.split_once("\n\n").map_or(body, |(first, _)| first).trim();
+    if paragraph.is_empty() {
+        return None;
+    }
     let system = paragraph.find(": i/o: ").or_else(|| paragraph.starts_with("i/o: ").then_some(0));
     let Some(at) = system.filter(|_| code.says_system_message()) else {
         return Some(paragraph.to_string());
     };
     // What the system's words are about: the last path before them, by its file name.
-    let file = paragraph
-        .get(..at)
-        .and_then(|before| before.rsplit(": ").next())
-        .and_then(|path| path.rsplit(['/', '\\']).next())
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-    let said = code.file_cause().zip(file).map(|(template, file)| crate::i18n::fmt_raw(template, &[("file", file)]));
-    Some(said.unwrap_or_else(|| crate::i18n::t_raw(code.spec().meaning).to_string()))
+    let context = paragraph.get(..at).map(str::trim).filter(|context| !context.is_empty());
+    let file = context.and_then(file_name);
+    let meaning = crate::i18n::t_raw(code.spec().meaning);
+    Some(match (code.file_cause().zip(file), context) {
+        (Some((template, file)), _) => crate::i18n::fmt_raw(template, &[("file", file)]),
+        (None, Some(context)) => format!("{context}: {meaning}"),
+        (None, None) => meaning.to_string(),
+    })
+}
+
+/// The name of the file that ends `context`, the text before a system message, if it surely names
+/// one: an absolute path, or a name with an extension that has a letter (`v1.5` is no file). Other
+/// text names a layer, a connection or a step, and a `: ` after the last separator may be in the
+/// file's name or before it.
+fn file_name(context: &str) -> Option<&str> {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    let context = context.trim().trim_end_matches(SEPARATORS);
+    let (name, absolute) = match context.rfind(SEPARATORS) {
+        Some(at) => {
+            let folder = context.get(..at)?.rsplit(": ").next()?;
+            let drive = folder.as_bytes().get(1) == Some(&b':');
+            (context.get(at + 1..)?, folder.is_empty() || folder.starts_with(SEPARATORS) || drive)
+        }
+        None => (context, false),
+    };
+    let extension = name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()));
+    (!name.is_empty() && !name.contains(": ") && (absolute || extension)).then_some(name)
 }
 
 fn shows_catalog_summary(code: ErrorCode) -> bool {
@@ -608,8 +633,8 @@ pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
 /// The entry's time of day (UTC) for its line; [`time`] gives the date with it, on hover.
 fn clock(timestamp_ms: u64) -> String {
     let seconds = timestamp_ms / 1000;
-    let (_, minute) = rustgis_engine::map::graphics::civil(seconds);
-    format!("{minute}:{:02}", seconds % 60)
+    let (_, hour_minute) = rustgis_engine::map::graphics::civil(seconds);
+    format!("{hour_minute}:{:02}", seconds % 60)
 }
 
 #[cfg(test)]
@@ -645,6 +670,34 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
             h.run();
             assert!(h.query_by_label("What happened").is_none());
             assert!(h.query_by_label_contains(command).is_some());
+        }
+    }
+
+    #[test]
+    fn plain_causes_name_the_file_and_nothing_else_as_one() {
+        use super::{ErrorCode, plain_cause};
+        let system = "i/o: No such file or directory (os error 2)";
+        let meaning = ErrorCode::FileNotFound.spec().meaning;
+        for (detail, cause) in [
+            (format!("/data/a b/roads.geojson: {system}"), "Couldn't find roads.geojson.".to_string()),
+            (format!("C:\\\\data\\\\roads.shp: {system}"), "Couldn't find roads.shp.".to_string()),
+            (format!("line 2: layer.addData: /data/roads: {system}"), "Couldn't find roads.".to_string()),
+            // A context that names a layer or a step isn't the missing file.
+            (format!("Roads: {system}"), format!("Roads: {meaning}")),
+            (format!("Roads v1.5: {system}"), format!("Roads v1.5: {meaning}")),
+            (format!("step 1 (Clip/Erase): {system}"), format!("step 1 (Clip/Erase): {meaning}")),
+            // Nor is the end of a name that may hold a colon.
+            (format!("/tmp/roads: v2.zip: {system}"), format!("/tmp/roads: v2.zip: {meaning}")),
+            (system.to_string(), meaning.to_string()),
+            ("No layer file was given.\n\nline 2: script".to_string(), "No layer file was given.".to_string()),
+        ] {
+            assert_eq!(plain_cause(&ErrorCode::FileNotFound.message(&detail)), Some(cause), "{detail}");
+        }
+        // Only a code that says the system's words leaves them out.
+        assert_eq!(plain_cause("[error.invalid-parameter] a.tif: i/o: odd"), Some("a.tif: i/o: odd".into()));
+        assert_eq!(plain_cause("[error.editing-disabled] line 1"), Some(ErrorCode::EditingDisabled.spec().meaning.into()));
+        for plain in ["no code", "[unknown] failure", "a: [error.file-not-found] b", "[error.file-not-found]  "] {
+            assert_eq!(plain_cause(plain), None, "{plain}");
         }
     }
 

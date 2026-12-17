@@ -542,6 +542,8 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                         };
                         (n, text)
                     })
+                        // With less room it would be a lone "…" over the readouts; Messages has it.
+                        && ui.available_width() >= 48.0
                         && ui.add(
                             egui::Button::new(egui::RichText::new(&text).size(11.5).color(if n.error { t.red } else { t.text_dim }))
                                 .frame(false)
@@ -2568,8 +2570,7 @@ pub fn about(app: &mut RustGisApp, ctx: &egui::Context) {
 
 /// A notice's whole text in display form, translated where it can be.
 fn notice_text(notice: &rustgis_engine::Notice) -> String {
-    let logical = notice.translated(crate::i18n::fmt_raw).or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt_raw));
-    logical.map_or_else(|| crate::i18n::shaped(&notice.text), |text| crate::i18n::display(&text))
+    notice_translated(notice).map_or_else(|| crate::i18n::shaped(&notice.text), |text| crate::i18n::display(&text))
 }
 
 /// A deferred message stays in logical order until the complete tooltip is shaped, including
@@ -2598,10 +2599,11 @@ fn notice_brief(app: &RustGisApp, notice: &rustgis_engine::Notice) -> Option<(Op
 
 /// A notice's whole text in logical order, translated where it can be.
 fn notice_logical(notice: &rustgis_engine::Notice) -> String {
-    notice
-        .translated(crate::i18n::fmt_raw)
-        .or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt_raw))
-        .unwrap_or_else(|| notice.text.clone())
+    notice_translated(notice).unwrap_or_else(|| notice.text.clone())
+}
+
+fn notice_translated(notice: &rustgis_engine::Notice) -> Option<String> {
+    notice.translated(crate::i18n::fmt_raw).or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt_raw))
 }
 
 /// Makes a toast for each notice the session still holds that was given since the last call.
@@ -2742,7 +2744,9 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     let frame = ctx.cumulative_frame_nr();
     let map = app.map.view_rect.filter(|(_, at)| has_messages && frame.saturating_sub(*at) <= 1).map(|(map, _)| map);
     let right = map.map_or(screen.max.x - 16.0, |map| map.max.x - 12.0);
-    let width = 340.0_f32.min((right - screen.min.x - 40.0).max(1.0));
+    // Inside the map, while that leaves room to read it.
+    let left = map.map_or(screen.min.x, |map| map.min.x);
+    let width = 340.0_f32.min((right - left - 40.0).max(200.0));
     let mut y = over_map.or(map.map(|map| map.max.y + 8.0)).unwrap_or(screen.max.y).max(screen.min.y + 84.0) - 40.0;
     let mut show_record = None;
     for (i, toast) in app.map.toasts.iter_mut().rev().take(KEPT_OPEN).enumerate() {
