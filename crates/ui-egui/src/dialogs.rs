@@ -4764,6 +4764,48 @@ mod tests {
         assert_eq!(h.state().dialogs.open, Some("calculateField"), "Escape took the list, not the dialog");
     }
 
+    #[test]
+    fn calculate_field_keeps_long_diagnostic_copy_reachable() {
+        use egui_kittest::kittest::Queryable;
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::i18n::pseudo::set(self.0);
+            }
+        }
+        let _restore = Restore(crate::i18n::pseudo::on());
+        crate::i18n::pseudo::set(true);
+        for size in [vec2(1280.0, 720.0), vec2(900.0, 560.0), vec2(360.0, 760.0)] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            app.run("layer.addDataText", json!({"fileName": "pops.csv", "text": "pop_est,name\n1,a\n"})).unwrap();
+            app.run("edit.enable", json!({"on": true})).unwrap();
+            let id = app.session.project.tables[0].id;
+            app.run("ui.dialog", json!({"name": "calculateField", "table": id})).unwrap();
+            let steps = app.session.undo_depth();
+            let mut h = app_harness(app);
+            h.set_size(size);
+            h.run_steps(3);
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("cf_expression")));
+            h.run();
+            let expression = format!("1 {}", "x".repeat(6000));
+            h.event(egui::Event::Text(expression.clone()));
+            h.run();
+            h.get_by_label(crate::i18n::t("Technical details")).click();
+            h.run();
+            let copy = h.get_by_label(crate::i18n::t("Copy diagnostics")).rect();
+            assert!(h.ctx.content_rect().contains_rect(copy), "Copy diagnostics {copy:?} must fit {size:?}");
+            let original =
+                rustgis_engine::data::query::parse_with_diagnostics(&expression, &h.state().session.project.tables[0].dataset).unwrap_err();
+            h.get_by_label(crate::i18n::t("Copy diagnostics")).click();
+            let copied = (0..8).any(|_| {
+                h.step();
+                h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &original))
+            });
+            assert!(copied, "copy preserves the complete original at {size:?}");
+            assert_eq!(h.state().session.undo_depth(), steps, "invalid typing changes no data");
+        }
+    }
+
     /// A call's signature floats over the box, so the error under it stays in view: `sqrt()`
     /// shows both, apart.
     #[test]

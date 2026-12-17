@@ -312,12 +312,17 @@ pub(crate) fn invalid_expression(ui: &mut Ui, original: &str, t: &Tokens) {
 }
 
 pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
-    if rustgis_engine::data::error::ErrorCode::from_message(original).is_some() {
+    if display_message(Severity::Error, false, original).code.is_some() {
         egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
-            ui.add(egui::Label::new(crate::i18n::shaped(original)).wrap().selectable(true));
             if ui.button(tl!("Copy diagnostics")).clicked() {
                 ui.ctx().copy_text(original.to_string());
             }
+            egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() * 0.2).min(160.0)).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    ui.add(egui::Label::new(crate::i18n::shaped(original)).wrap().selectable(true));
+                },
+            );
         });
     }
 }
