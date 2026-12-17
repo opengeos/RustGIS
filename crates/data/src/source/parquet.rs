@@ -1106,8 +1106,8 @@ impl ParquetSource {
         let (mut unread_dates, mut rounded_dates) = (Vec::new(), Vec::new());
         let mut skipped = 0;
         let mut unlocated = 0usize;
-        // Features that kept only some of their parts.
-        let mut part_kept = 0usize;
+        // The features given to the sample that kept only some of their parts, by id.
+        let mut in_part = std::collections::HashSet::new();
         let mut starts = Vec::with_capacity(md.num_row_groups());
         let mut first_row = 0u64;
         // From the declared row counts, not the capped ones, so ids stay put whatever is read.
@@ -1291,7 +1291,9 @@ impl ParquetSource {
                         }
                     }
                     let before = sample.items.len();
-                    part_kept += usize::from(drops(k, &feature));
+                    if drops(k, &feature) {
+                        in_part.insert(feature.id);
+                    }
                     sample.keep(feature);
                     thinned |= sample.items.len() <= before;
                 }
@@ -1383,7 +1385,9 @@ impl ParquetSource {
                     attrs.iter().enumerate().map(|(field, col)| col.value(k, field, &mut unread_dates, &mut rounded_dates)).collect();
                 let feature = Feature { id: base.saturating_add(r as u64 + 1), geometry, attrs: values };
                 let (added, before) = (super::memory::feature_bytes(&feature) as u64, sample.items.len());
-                part_kept += usize::from(drops(k, &feature));
+                if drops(k, &feature) {
+                    in_part.insert(feature.id);
+                }
                 sample.keep(feature);
                 charge(&sample.items, added, sample.items.len() <= before, g)?;
             }
@@ -1391,6 +1395,8 @@ impl ParquetSource {
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
         let mut notes = crate::loss::Notes::default();
         notes.extend(super::unlocated_area_note(unlocated));
+        // A complete read keeps every one, some already given in pieces; a sample may have dropped some.
+        let part_kept = if complete_extent { in_part.len() } else { sample.items.iter().filter(|f| in_part.contains(&f.id)).count() };
         notes.extend(super::part_kept_note(part_kept));
         let complete = sample.complete() && thinned == 1;
         let features = match pieces {

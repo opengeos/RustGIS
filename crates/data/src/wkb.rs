@@ -5,9 +5,7 @@
 //! malformed geometry is `None`, never a panic.
 
 use crate::Geometry;
-use rustgis_geom::Coord;
-#[cfg(not(target_arch = "wasm32"))]
-use rustgis_geom::Extent;
+use rustgis_geom::{Coord, Extent};
 
 /// Deepest nesting accepted (a collection of collections of …).
 const MAX_DEPTH: usize = 8;
@@ -167,7 +165,6 @@ pub(crate) fn decode_parts(bytes: &[u8]) -> Option<(Geometry, bool)> {
 
 /// The box around every coordinate stored for a geometry [`decode`] reads, with those of the parts
 /// it doesn't keep ([`drops_members`]), as a spatial index of the stored geometry holds it.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn stored_extent(bytes: &[u8]) -> Option<Extent> {
     let (kept, part) = decode_parts(bytes)?;
     if !part {
@@ -400,34 +397,52 @@ impl Reader<'_> {
     }
 
     /// The kinds of the next geometry's members, a bit each (points, lines, polygons, [`UNUSABLE`]),
-    /// leaving out the empty ones. `None` when malformed.
+    /// leaving out the empty ones. Nothing is allocated, as the geometry decoded is still held.
+    /// `None` when malformed.
     fn kinds(&mut self, depth: usize) -> Option<u8> {
         if depth > MAX_DEPTH {
             return None;
         }
-        let start = self.pos;
         let h = self.head()?;
-        if matches!(h.ty, 1..=3) {
-            self.pos = start;
-            if self.empty(depth)? {
-                return Some(0);
-            }
-            self.pos = start;
-            let Some(kept) = self.geometry(depth)? else { return Some(UNUSABLE) };
-            let kind = 1 << (h.ty - 1);
-            let Geometry::Polygon(polygons) = kept else { return Some(kind) };
-            self.pos = start;
-            let whole = self.filled_rings(depth)? == polygons.iter().map(Vec::len).sum::<usize>();
-            return Some(if whole { kind } else { kind | UNUSABLE });
-        }
-        if !matches!(h.ty, 4..=7) {
-            return None;
-        }
         let mut kinds = 0;
-        for _ in 0..self.count(h, 5)? {
-            kinds |= self.kinds(depth + 1)?;
+        match h.ty {
+            1 => {
+                let c = self.coord(h)?;
+                kinds = if c.is_finite() { 1 } else { UNUSABLE * u8::from(!(c.x.is_nan() && c.y.is_nan())) };
+            }
+            2 => {
+                let (points, finite) = self.scan_coords(h)?;
+                kinds = if finite && points >= 2 { 2 } else { UNUSABLE * u8::from(points > 0) };
+            }
+            3 => {
+                let mut exterior = false;
+                for i in 0..self.count(h, 4)? {
+                    let (points, finite) = self.scan_coords(h)?;
+                    let usable = finite && points >= 3;
+                    exterior |= i == 0 && usable;
+                    // Without its exterior, none of the polygon is kept.
+                    kinds |= if usable && exterior { 4 } else { UNUSABLE * u8::from(points > 0) };
+                }
+            }
+            4..=7 => {
+                for _ in 0..self.count(h, 5)? {
+                    kinds |= self.kinds(depth + 1)?;
+                }
+            }
+            _ => return None,
         }
         Some(kinds)
+    }
+
+    /// Passes over a coordinate sequence, giving how many coordinates it held and whether every one
+    /// is finite.
+    fn scan_coords(&mut self, h: Head) -> Option<(usize, bool)> {
+        let n = self.count(h, h.dims * 8)?;
+        let mut finite = true;
+        for _ in 0..n {
+            finite &= self.coord(h)?.is_finite();
+        }
+        Some((n, finite))
     }
 
     /// Passes over a polygon or multipolygon, giving how many of its rings hold coordinates. `None`
@@ -455,7 +470,6 @@ impl Reader<'_> {
     }
 
     /// Grows `extent` by the next geometry's finite coordinates. `None` when malformed.
-    #[cfg(not(target_arch = "wasm32"))]
     fn expand(&mut self, depth: usize, extent: &mut Extent) -> Option<()> {
         if depth > MAX_DEPTH {
             return None;

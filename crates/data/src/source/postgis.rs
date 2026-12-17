@@ -2020,6 +2020,11 @@ impl PostgisSource {
                     params.push(Box::new(text_value(value)));
                     sets.push(format!("{} = CAST(${}::text AS {})", ident(&tg.name), params.len(), tg.ty));
                 }
+                // A removed shape isn't written, so nothing of a row read in part is lost, but the
+                // edit can't be kept either.
+                if f.geometry.is_none() && was.is_some_and(|(w, part)| *part && w.geometry.is_some()) {
+                    return Ok(Err(format!("{}: {}", self.table.label(), super::edits::parts_refused(&what(0, true, f)))));
+                }
                 if let Some(g) = &f.geometry
                     && reshaped(f)
                 {
@@ -3452,10 +3457,12 @@ mod tests {
             assert_eq!(read.part_kept, 1);
             Edits { updates: vec![(read.features[0].clone(), read.versions[0].1)], ..Edits::default() }
         };
-        let mut shape = edits();
-        shape.updates[0].0.geometry = Some(crate::Geometry::Point(rustgis_geom::Coord::new(9.0, 9.0)));
-        let error = src.save(&shape, &src.info().fields, src.coord_crs()).map(|_| ()).unwrap_err().to_string();
-        assert!(error.contains("row 1 has an edited shape") && error.contains("Nothing was saved"), "{error}");
+        for geometry in [Some(crate::Geometry::Point(rustgis_geom::Coord::new(9.0, 9.0))), None] {
+            let mut shape = edits();
+            shape.updates[0].0.geometry = geometry;
+            let error = src.save(&shape, &src.info().fields, src.coord_crs()).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains("row 1 has an edited shape") && error.contains("Nothing was saved"), "{error}");
+        }
         let mut attributes = edits();
         let note = src.info().fields.iter().position(|f| f.name == "note").unwrap();
         attributes.updates[0].0.attrs[note] = Value::Text("new".into());

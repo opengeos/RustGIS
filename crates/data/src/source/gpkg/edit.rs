@@ -71,8 +71,8 @@ pub struct SavedRows {
     /// counted as [`SavedRows::rounded_dates`] is.
     pub not_utf8: Vec<usize>,
     /// Rows read back whose geometry kept only some of its parts
-    /// ([`crate::source::part_kept_note`]), except updated rows that already did before the save:
-    /// the load said those.
+    /// ([`crate::source::part_kept_note`]), except updated rows whose stored geometry the save left
+    /// as it was: the load said those.
     pub part_kept: usize,
 }
 
@@ -323,8 +323,8 @@ impl EditTable {
         let mut utc_dates = vec![0usize; fields.len()];
         let mut fine_dates = vec![0usize; fields.len()];
         let (mut unread_dates, mut rounded_dates, mut not_utf8) = (Vec::new(), Vec::new(), Vec::new());
-        // Updated rows whose stored geometry was read with only some of its parts.
-        let mut parts_before = std::collections::HashSet::new();
+        // The stored geometry, hashed, of each updated row read with only some of its parts.
+        let mut parts_before = HashMap::new();
         for (f, _) in &edits.updates {
             let row = current.get(&f.id.cast_signed()).ok_or_else(|| self.shape_error())?;
             let mut sets = Vec::new();
@@ -346,7 +346,7 @@ impl EditTable {
             let old = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
             let (stored, part) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
             if part {
-                parts_before.insert(f.id.cast_signed());
+                parts_before.insert(f.id.cast_signed(), fingerprint(std::iter::once(old)));
             }
             let geometry_changed = stored != f.geometry;
             spatial_changed |= geometry_changed;
@@ -483,15 +483,15 @@ impl EditTable {
             .chain(additional.iter().filter(|k| rows.contains_key(*k)).map(|k| (None, *k)));
         for (original, k) in originals {
             let row = rows.get(&k).ok_or_else(|| DataError::Format(format!("row {k}: it was removed while saving")))?;
-            let (geometry, part) =
-                self.geometry(ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?), how).map_err(|why| match (how, why) {
-                    (Held::Other { crs, .. }, Unread::Unconverted) => DataError::Format(format!(
-                        "row {k}: its stored geometry can't be converted to {}, so nothing was saved",
-                        crs.label()
-                    )),
-                    _ => DataError::Format(format!("row {k}: its stored geometry can't be read, so nothing was saved")),
-                })?;
-            part_kept += usize::from(part && !parts_before.contains(&k));
+            let read_back = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
+            let (geometry, part) = self.geometry(read_back, how).map_err(|why| match (how, why) {
+                (Held::Other { crs, .. }, Unread::Unconverted) => {
+                    DataError::Format(format!("row {k}: its stored geometry can't be converted to {}, so nothing was saved", crs.label()))
+                }
+                _ => DataError::Format(format!("row {k}: its stored geometry can't be read, so nothing was saved")),
+            })?;
+            // Said at the load, unless the save (a trigger) replaced it.
+            part_kept += usize::from(part && parts_before.get(&k) != Some(&fingerprint(std::iter::once(read_back))));
             let mut feature = Feature { id: k.cast_unsigned(), geometry, attrs: vec![Value::Null; fields.len()] };
             if let Some(original) = original {
                 for &i in &unstored_fields {
@@ -1784,11 +1784,13 @@ mod tests {
 
         // Once by the index, then by a scan, as an upload always is.
         let indexed = |path: &Path| GpkgSource::open(path, None).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
         let plain = dir.path().join("plain.gpkg");
-        std::fs::write(&plain, &bytes).unwrap();
-        Connection::open(&plain).unwrap().execute_batch("DROP TABLE rtree_c_geom").unwrap();
-        let upload = GpkgMemSource::open_shared(super::super::super::Shared(Arc::new(bytes)), None).unwrap();
+        std::fs::copy(&path, &plain).unwrap();
+        let no_extent = "DROP TABLE rtree_c_geom; UPDATE gpkg_contents SET min_x = NULL";
+        Connection::open(&plain).unwrap().execute_batch(no_extent).unwrap();
+        let upload = GpkgMemSource::open_shared(super::super::super::Shared(Arc::new(std::fs::read(&plain).unwrap())), None).unwrap();
+        // Measured from the geometries, with the parts left out, as no extent is declared.
+        assert_eq!(upload.info().extent, Extent::new(1.0, 2.0, 40.0, 40.0));
         let view = |limit| Request { extent: Some(Extent::new(0.0, 0.0, 50.0, 50.0)), limit, own: None };
         for source in [&indexed(&path) as &dyn FeatureSource, &indexed(&plain), &upload] {
             for (limit, said) in [(1, 0), (2, 1)] {
@@ -1821,6 +1823,23 @@ mod tests {
         let edits = Edits { inserts: vec![Feature { id: 9, geometry: None, attrs: vec![Value::Null] }], ..Default::default() };
         let saved = table.save(&edits, &table.info().fields, [1, 2].into_iter(), &saved.revision, table.coord_crs()).unwrap().unwrap();
         assert_eq!((saved.features[0].geometry.as_ref(), saved.part_kept), (Some(&point), 1));
+
+        // An edited attribute whose trigger replaces a collection read in part with another: new.
+        let replaced = "CREATE TRIGGER moved AFTER UPDATE OF name ON c BEGIN
+            UPDATE c SET geom = (SELECT geom FROM c WHERE fid = 2) WHERE fid = NEW.fid; END";
+        let mut other = collection.clone();
+        // The low byte of the point's x, after the 8-byte header, the collection's 9 and the point's 5.
+        other[8 + 9 + 5] ^= 1;
+        conn.execute("UPDATE c SET geom = ?1 WHERE fid = 1", [&other]).unwrap();
+        conn.execute_batch(replaced).unwrap();
+        let table = EditTable::open(&path, "c").unwrap();
+        let read = table.read_editable(MAX_EDITABLE).unwrap();
+        assert_eq!(read.part_kept, 3);
+        let mut edited = read.features[0].clone();
+        edited.attrs[0] = Value::Text("moved".into());
+        let edits = Edits { updates: vec![(edited, read.versions[0].1)], ..Default::default() };
+        let saved = table.save(&edits, &table.info().fields, [1, 2, 3].into_iter(), &read.revision, table.coord_crs()).unwrap().unwrap();
+        assert_eq!((saved.changes.updated, saved.part_kept), (1, 1));
     }
 
     #[test]
