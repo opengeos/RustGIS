@@ -67,11 +67,12 @@ impl<K> Default for TiltSettle<K> {
 type Stop = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 /// Draws `map` for `view`; what it approximated is handed over to `relay`, the one of the project
-/// it was started for.
+/// it was started for. The copy reads nothing: its owner has ([`Map::leave_reads`]).
 fn draw(mut map: Map, view: View, backend: Backend, stop: Stop, relay: &render::ApproximationRelay) -> Done {
     let t0 = web_time::Instant::now();
     let _stop = render::cancel::install(stop.clone());
     let archives = render::archive_revisions([&map]);
+    map.leave_reads();
     // On the UI thread in the browser, a frame's worth of tile pictures at a time; on a worker
     // natively, all of them.
     #[cfg(target_arch = "wasm32")]

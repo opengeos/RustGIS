@@ -3088,11 +3088,14 @@ impl SourceLayer {
         self.reset_window();
     }
 
-    /// Reads the view again, keeping the selection parked for the next read.
+    /// Reads the view again, keeping the selection parked for the next read and the size of a row
+    /// measured so far ([`SourceLayer::draw_limit`]): the same source's rows are about as large.
     pub(crate) fn reread(&mut self) {
         let selected = std::mem::take(&mut self.saved_selection);
+        let row_bytes = self.estimated_row_bytes;
         self.reset_window();
         self.saved_selection = selected;
+        self.estimated_row_bytes = row_bytes;
     }
 
     /// Applies the layer's definition query (`fields` are the layer's) as views are read; a

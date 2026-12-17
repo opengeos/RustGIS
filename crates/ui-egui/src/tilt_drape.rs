@@ -167,6 +167,8 @@ impl TiltDrape {
     /// is done. False when no thread could be started.
     #[cfg(not(target_arch = "wasm32"))]
     fn start(&mut self, ctx: &egui::Context, mut map: Map, view: View, max_side: u32, key: DrapeKey, tiles: u64, time: f64) -> bool {
+        // Its caller has read what the view shows into the map itself.
+        map.leave_reads();
         // What the drape approximates goes to the relay of the project it is started for.
         let relay = self.relay.clone();
         self.start_with(ctx, key, move || {

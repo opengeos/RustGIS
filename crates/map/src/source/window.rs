@@ -976,6 +976,23 @@ mod tests {
         assert!(read_with_fields(source.as_ref(), &Request::all(), bytes, &crate::Projection::WebMercator, 0, Some(usize::MAX)).is_err());
     }
 
+    /// Reading the view again (a new definition query's) keeps the size of a row measured, and so how
+    /// many features a frame samples: the map drew the file again for the count alone.
+    #[test]
+    fn reading_again_keeps_how_many_features_a_frame_samples() {
+        let mut src = super::super::SourceLayer::from_path("memory.fgb", None, source());
+        src.byte_budget = 64 * 1024;
+        let unmeasured = src.draw_limit();
+        src.projection = Some(crate::Projection::WebMercator);
+        let mut layer = crate::Layer::new_streamed(1, src);
+        assert!(!layer.sync_source(&Extent::new(-10.0, -10.0, 10.0, 10.0), true));
+        let src = layer.source.as_mut().unwrap();
+        let measured = src.draw_limit();
+        assert!(measured < unmeasured, "{measured}");
+        src.reread();
+        assert_eq!(src.draw_limit(), measured);
+    }
+
     #[test]
     fn export_mode_replaces_an_interaction_sample_and_preserves_selection() {
         let mut src = super::super::SourceLayer::from_path("memory.fgb", None, source());
