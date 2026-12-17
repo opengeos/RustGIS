@@ -51,7 +51,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.georeference", "Georeference", "Imagery › Alignment", georeference).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .read_ahead("Georeference", true, |s, p, _| georeference_ahead(s, p).map(Into::into))
             .params(
-            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF); resampling, cellSize, name and path with transform only}"#,
+            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF); resampling, cellSize, name and path with transform only}"#,
         ),
         C::new("raster.project", "Project Raster", "Analyze › Raster", project_raster).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer": raster name|id, "crs"?: EPSG code or "EPSG:n" of the output (default the layer's), "cellSize"?: number or [x, y] in the output's units (default about the layer's pixel there), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view" (default the layer's footprint), "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "resampling"?: "nearest" (default) | "bilinear" | "cubic" | "average" (the mean of the pixels whose centres fall in a cell) | "mode" (their most frequent value, the least of those tied), "name"?: new layer (default "<layer> projected"), "path"?: GeoTIFF to write it to}"#,
@@ -63,7 +63,7 @@ pub fn commands() -> Vec<C> {
         ),
         // A fit is a measurement of the points, not a project change: no undo step.
         C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into)).params(
-            r#"{"points": [[column, row, x, y, on?], …] (on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit every transform and recommend one; transform and leaveOneOut are then ignored), "leaveOneOut"?: bool (default true)}"#,
+            r#"{"points": [[column, row, x, y, on?], …] (column and row in the file's pixels; on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit every transform and recommend one; transform and leaveOneOut are then ignored), "leaveOneOut"?: bool (default true)}"#,
         ),
         C::new("raster.change", "Change Detection", "Imagery › Image Analysis", change).inputs(change_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Change Detection", change_work)
@@ -335,6 +335,9 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         if pts.len() < 2 {
             return Err("give at least two control points [column, row, lon, lat]".into());
         }
+        // The points are in the file's pixels, as a transform's are; the layer may hold bigger ones.
+        let ((sx, sy), (ox, oy)) = (r.file_pixels(), r.file_origin());
+        let pts: Vec<[f64; 4]> = pts.into_iter().map(|[c, row, x, y]| [(c - ox) / sx, (row - oy) / sy, x, y]).collect();
         // y = a·t + b by least squares.
         let fit = |ts: &[f64], ys: &[f64]| -> Option<(f64, f64)> {
             let n = ts.len() as f64;
@@ -350,12 +353,14 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         let (rows, lats): (Vec<f64>, Vec<f64>) = pts.iter().map(|p| (p[1], p[3])).unzip();
         let (ax, bx) = fit(&cols, &lons).ok_or("the control points need different columns")?;
         let (ay, by) = fit(&rows, &lats).ok_or("the control points need different rows")?;
-        if ax <= 0.0 || ay >= 0.0 {
+        if !(ax > 0.0 && ay < 0.0) {
             return Err("the points must keep north up (longitude rising with columns, latitude falling with rows)".into());
         }
         GeoTransform { origin_x: bx, origin_y: by, pixel_width: ax, pixel_height: ay }
     };
-    let mut out = rebuild(&r, gt, crs, copied(&r)?)?;
+    // The same pixels, so the same file grid: control points go on being the file's pixels after
+    // the layer is placed, and after that is undone.
+    let mut out = rebuild(&r, gt, crs, copied(&r)?)?.with_file_grid_of(&r);
     // The same pixels, so the same values rounded when the file was read.
     out.rounded = r.rounded.clone();
     out.rounded_some = r.rounded_some.clone();
@@ -2886,30 +2891,40 @@ pub(super) fn extent_part_around(r: &Raster, e: &Extent) -> Option<rustgis_data:
     rustgis_data::raster::Part::new((x0 - pad) / w, (y0 - pad) / h, (x1 + pad) / w, (y1 + pad) / h)
 }
 
-/// The whole turns of 360°, in columns of the geographic raster `r`, that bring the box `e` onto
-/// its own columns, as [`Raster::wrap_col`] brings a point: -100° to the 260° column of a grid from
-/// 0 to 360°. 0 for a box already there or nowhere on `r`, and in any other system. `None` where
-/// the raster held reads on round its columns and a part of its file can't: the box lies across
-/// the grid's own edge, on both its sides a turn round, or, on a grid spanning a whole turn, on it
-/// or less than half a cell of `r` from it, between its last column's centre and its first's
+/// The whole turns of 360°, in columns of `r` ([`Raster::turn_cols`]: a geographic raster, or one
+/// in Web Mercator), that bring the box `e` onto its own columns, as [`Raster::bilinear`] brings a
+/// point: -100° to the 260° column of a grid from 0 to 360°, 190° to the -170° one of a world Web
+/// Mercator grid (#4593). 0 for a box already there or nowhere on `r`, and in any other system.
+/// `None` where the raster held reads on round its columns and a part of its file can't: the box
+/// lies across the grid's own edge, on both its sides a turn round, or fits a turn round but has a
+/// point on the grid's own columns, its edge with them (180° to 185° on a world Web Mercator one,
+/// whose 180° is its last column's); or, on a geographic grid spanning a whole turn, on it or less
+/// than half a cell of `r` from it, between its last column's centre and its first's
 /// ([`Raster::bilinear`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn turns_onto(r: &Raster, e: &Extent) -> Option<f64> {
-    if !r.transformer().is_geographic() {
-        return Some(0.0);
-    }
+    let Some(turn) = r.turn_cols() else { return Some(0.0) };
     let Some(px) = edge_pixels(r, e) else { return Some(0.0) };
     let (x0, x1) = px.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
-    let (w, turn) = (f64::from(r.width), 360.0 / r.cell_size().0);
+    let w = f64::from(r.width);
     let round = r.full_turn_width().is_some();
-    let (first, last) = if round { (0.5, w - 0.5) } else { (0.0, w) };
+    // A box up to the edge of a grid not read on round its columns, or past it by a rounding (180°
+    // on a world Web Mercator one), is on it.
+    let edge = r.edge_cols();
+    let (first, last) = if round { (0.5, w - 0.5) } else { (-edge, w + edge) };
     let turns = [0.0, -turn, turn, -2.0 * turn, 2.0 * turn];
     if let Some(t) = turns.iter().find(|t| x0 + **t >= first && x1 + **t <= last) {
-        return Some(*t);
+        // A point the grid has is read there, not a turn round, so a box with one isn't turned: but
+        // on a grid whose last column repeats its first (cells centred on -180° and on 180°), whose
+        // ground there is the same. Counted in the file's columns, not the overview's `r` may hold.
+        let file_w = r.overview.map_or(w, |o| f64::from(o.0));
+        let repeats = (0.5..1.5).contains(&((w - turn) * file_w / w));
+        let on_it = !repeats && x0 <= w + edge && x1 >= -edge;
+        return (*t == 0.0 || !on_it).then_some(*t);
     }
     // Partly off the grid: on one side of it the rest has no ground, held or read. On one going all
     // the way round, a box on its very edge is on it too.
-    let mut on = turns.into_iter().filter(|t| if round { x0 + t <= w && x1 + t >= 0.0 } else { x0 + t < w && x1 + t > 0.0 });
+    let mut on = turns.into_iter().filter(|t| if round { x0 + t <= w && x1 + t >= 0.0 } else { x0 + t < w - edge && x1 + t > edge });
     match (on.next(), on.next()) {
         (None, _) => Some(0.0),
         (Some(t), None) if !round => Some(t),

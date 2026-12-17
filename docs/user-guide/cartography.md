@@ -906,12 +906,27 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Weight** (Labeling pane › Position): where labels compete for a place, the heavier class's
   label wins, whatever its layer's place in the list, as QGIS's label priority (0 to 10, 5 to
   start with). Between equal weights the layer above wins, then the class listed first, then the
-  bigger polygon; labels moved by hand still come before all of them. So the rivers' names can
-  win over the towns' without moving the river layer above them, which would change what draws
-  on top (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
+  class's **Priority field**, then the bigger polygon; labels moved by hand still come before all
+  of them. So the rivers' names can win over the towns' without moving the river layer above
+  them, which would change what draws on top
+  (`labels.placement={"layer": "Rivers", "weight": 8}`; a fraction is rounded and a number
   past 0 or 10 brought to it, with a notice; `null` is 5).
-- **Obstacle weight** (Labeling pane › Position, under Weight, for a layer with points, lines or
-  polygons): how much labels keep off a layer's points, lines and polygons (0 to 10, 0 to start
+- **Priority field** (Labeling pane › Position, under Weight): where labels of one class compete for
+  a place, the feature with the higher value in this numeric field wins, whatever the order of the
+  rows and the length of the names, so a big city's name comes before its smaller neighbours'.
+  **Lowest value first** turns the order round, as for a road class where 1 is the main road. A
+  feature with no value, or one that is no number, comes after those with one (true and false count
+  as 1 and 0, so `"capital = 1"` puts the capitals first). It ranks the labels
+  of one class only, after the weights, the layers' order and the classes' order: values of two
+  layers or two classes are never compared. It leaves no label out: a name with room shows whatever
+  its value. A line's repeated labels share its value, so those of a higher line come before a lower
+  line's first (`labels.placement={"layer": "Cities", "priorityField": "pop_max"}`, with
+  `"priorityReversed": true` for the lowest first; the command also takes an expression, as
+  `"pop_max / area"`, and `null` is none). Delete Field removes a priority that read the field, and
+  a style or symbology put on a layer that can't rank by its priority leaves it out, each with a
+  notice; Convert To Annotation keeps none.
+- **Obstacle weight** (Labeling pane › Position, under Priority field, for a layer with points,
+  lines or polygons): how much labels keep off a layer's points, lines and polygons (0 to 10, 0 to start
   with: no obstacle). A label whose class's **Weight** isn't above it isn't placed over one of
   them: it tries its other places where its class has them or its callout, else it is left out and
   shows in View Unplaced. A heavier label goes over them. A line counts as wide as its stroke,
@@ -970,12 +985,16 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   "removeDuplicates": 300}`; a number past 1 or 2000 is brought to it, with a notice; `false` or
   `null` turns it off).
 - **Callouts** (Labeling pane › Position): a label crowded off its spot moves to the nearest free
-  spot nearby, and a line is drawn from its feature to the text, as QGIS's callouts. **at most**
-  sets how long the line may be (5 to 500 points, 40 to start with): a label with no free spot
-  that close is left out, or drawn over the others with Show all labels. The line takes the
-  label's colour, over its halo. Labels along lines and labels with an icon aren't moved
-  (`labels.placement={"layer": "Cities", "callout": 60}`; `true` keeps the length, `false` turns
-  them off).
+  spot nearby, and a line is drawn from its feature to the text, as QGIS's callouts. The line aims
+  at the middle of the name and stops half a millimetre from its letters. Where it would cross
+  another label or be longer than **at most** allows, it goes to the nearest letter instead, and
+  where that won't do either, to the edge of the room round the name. A polygon's line starts at a
+  small dot on its label point, inside the polygon. A name with at least half of itself over its own
+  polygon gets no line. **at most** sets how long the line may be (5 to 500 points, 40 to start
+  with): a label with no free spot that close is left out, or drawn over the others with Show all
+  labels. The line takes the label's colour, over its halo. Labels along lines and labels with an
+  icon aren't moved (`labels.placement={"layer": "Cities", "callout": 60}`; `true` keeps the length,
+  `false` turns them off).
 - **Repel** (Labeling pane › Position › **Move crowded labels apart**): a point's or a polygon's
   labels that crowd are moved apart together, as
   R's ggrepel does in a plot, not one at a time. The labels are placed as usual first, callouts
@@ -987,15 +1006,17 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   repel and labels moved by hand push but stay where they are. To keep the labels off the points of
   a layer without labels, make it an obstacle (`obstacleWeight`). The result is used only where it
   shows more of those labels than the usual placement did, and no label that placement showed is
-  lost. A line, in the label's colour, joins a label moved off its own place to its feature. That
-  line takes room as the label does: where it would pass through another label's text, the two are
-  pushed apart (only the line's own label where the other stays), or its label goes back where the
-  usual placement had it, or is left out (a text that already covers the line's own feature doesn't
-  count). Two labels whose lines cross swap sides where that brings them nearer their features; in a
-  dense crowd some lines may still cross each other. The lines of callouts stay where they are, and
-  a label moved apart may end over one. All these lines are drawn under all the labels' texts. The
-  steps are counted, not timed, and nothing is random, so the same map and view give the same
-  labels; locked labels stay where repel put them
+  lost. A line, in the label's colour, joins a label moved off its own place to its feature, drawn
+  as a callout's is. The dot it starts at on a polygon is kept clear of the other labels, as a point
+  is. That line takes room as the label does: where it would pass through another label's text, the
+  two are pushed apart (only the line's own label where the other stays), or its label goes back
+  where the usual placement had it, or is left out (a text that already covers the line's own
+  feature doesn't count; of the repelled ones, none ends over a polygon's dot). Two labels whose
+  lines cross swap sides where that brings them nearer their features; in a dense crowd some lines
+  may still cross each other. The lines of callouts stay where they are, and a label moved apart may
+  end over one. All these lines are drawn under all the labels' texts. The steps are counted, not
+  timed, and nothing is random, so the same map and view give the same labels; locked labels stay
+  where repel put them
   (`labels.placement={"layer": "Cities", "repel": true}`; `false` or `null` turns it off).
 
     The settings are given as an object, set over those the class has, or over the defaults; `true`
@@ -1017,9 +1038,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
     - **maxOverlaps** (0 to 1000): a label crowded where it starts by more than this many others
       (labels, points and parts of obstacles; a turned or curved label counts once for each piece
       of it met) is left out, unless the usual placement showed it; `null` sets no limit.
-    - **minSegment** (0 to 500): how far from its point (a polygon's label point) a moved label
-      ends before a line joins them. In a class with callouts the line is drawn from 1 point away,
-      and it may be longer than the callouts' longest.
+    - **minSegment** (0 to 500): how far the nearest edge of a moved label ends from its point (a
+      polygon's label point) before a line joins them. In a class with callouts the line is drawn
+      from 1 point away, and it may be longer than the callouts' longest.
     - **maxIterations** (1 to 10,000): the most steps the labels are moved in.
     - **breaks** (1 to 3): the most lines a name may be broken into; 1 keeps every name on one line.
       As the labels are moved, a name takes two or three lines where that leaves it nearer its
@@ -1055,9 +1076,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   reports invalid, duplicate or excess moved-label entries that were ignored, callout lengths that
   were adjusted, label weights and obstacle weights that were not a whole number from 0 to 10,
   label clearances that were not a number from 0 to 100 points, label duplicate distances that
-  were not a number from 1 to 2000 points, and Show all labels settings that were not true or
-  false. A callout length given to `labels.placement` outside 5 to 500 points is brought within
-  range with a notice. Clean settings give no such notice.
+  were not a number from 1 to 2000 points, label priorities that did not read, and Show all labels
+  settings that were not true or false. A callout length given to `labels.placement` outside 5 to
+  500 points is brought within range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and
   italic take the family's own bold and italic faces where it has them, of normal width where the
@@ -1262,7 +1283,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   and its classes draw the line from there to the text, with the length and style of the class's
   callouts at the conversion. The fields exist only when the map draws such a line, and are empty
   for the other labels. When you move an annotation point by hand, the line stays on the feature and
-  its text end follows the text, and turning **Callouts** off on the annotation hides the lines. The
+  its text end follows the text (a polygon's line is kept without its dot), and turning **Callouts**
+  off on the annotation hides the lines. The
   conversion says how many labels keep their feature's place, and how many lines it couldn't keep
   (a point with no longitude and latitude). A project with these lines requires the `label-callout-from`
   capability: an older version refuses it instead of drawing the annotation without them. The lines

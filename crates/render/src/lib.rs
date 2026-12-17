@@ -22,6 +22,7 @@ mod gradient_fill;
 mod guide_labels;
 mod held_selection;
 mod inverted;
+mod label_line;
 mod label_places;
 pub mod layout;
 mod line_arrows;
@@ -53,6 +54,7 @@ pub mod terrain;
 pub mod testing;
 mod text;
 mod value_mask;
+pub use label_line::CALLOUT_DOT;
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;
@@ -426,6 +428,7 @@ use rustgis_data::query::Env;
 use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::globe::{V3, densify};
+use rustgis_map::label_by::{LabelRank, Rank};
 use rustgis_map::layout::TextAlign;
 use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Rgba, Symbol};
 pub use text::{covers_quietly, halo_reach};
@@ -2967,6 +2970,7 @@ fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
             class.by.size.as_deref(),
             class.by.color.as_deref(),
             class.by.angle.as_deref(),
+            class.priority.as_deref(),
         ]);
     }
     for name in names.into_iter().flatten() {
@@ -3099,6 +3103,12 @@ struct Candidate {
     /// Its class's weight (#2803), [`PLACED_FIRST`] for a label moved by hand or fixed: placed
     /// before any lighter one, whatever its priority.
     weight: u8,
+    /// Its layer's place and its class's in the layer, among equal weights: the layer above, then
+    /// the class listed first, has the greater. Above 0 for a layer's label.
+    tier: f64,
+    /// Its class's priority for its feature (#4826): compared only within its tier.
+    /// [`Rank::NONE`] without one.
+    rank: Rank,
     priority: f64,
     key: rustgis_map::LabelKey,
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
@@ -3133,6 +3143,14 @@ struct Candidate {
     /// Its class moves its crowded labels apart together (#4528): a point's or a polygon's label
     /// set by its feature, upright, on its own place.
     repel: Option<rustgis_map::LabelRepel>,
+    /// Its polygon on the screen, where its class may draw a line back to it: a name mostly over
+    /// its own polygon needs none (#4825).
+    ground: Option<std::sync::Arc<label_line::Ground>>,
+}
+
+/// Moves a label's polygon as `at` moves the label into another view or onto its ground.
+fn turn_ground(ground: &mut Option<std::sync::Arc<label_line::Ground>>, at: impl Fn(f32, f32) -> Option<(f32, f32)>) {
+    *ground = ground.take().and_then(|g| g.turned(at)).map(std::sync::Arc::new);
 }
 
 impl Candidate {
@@ -3149,6 +3167,7 @@ impl Candidate {
                     + glyphs(&c.label.glyphs)
                     + c.alternatives.iter().map(|a| size_of::<LabelPlace>() + glyphs(&a.glyphs)).sum::<usize>()
                     + c.curves.as_ref().map_or(0, label_places::Curves::bytes)
+                    + c.ground.as_ref().map_or(0, |g| g.bytes())
                     + line
             })
             .sum()
@@ -3354,6 +3373,8 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
         Candidate {
             label,
             weight,
+            tier: 0.0,
+            rank: Rank::NONE,
             priority,
             key,
             alternatives: Vec::new(),
@@ -3368,6 +3389,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             remove_duplicates: None,
             marks_point: false,
             repel: None,
+            ground: None,
         }
     }
 }
@@ -3381,7 +3403,7 @@ const GRAPHIC_TEXT_KEY: rustgis_map::LabelKey = (u32::MAX, u64::MAX, 0, 0);
 
 /// A fixed label (a graphic's text) as a tilted view places it: before every other.
 fn fixed_candidate(label: PlacedLabel) -> Candidate {
-    Candidate { weight: PLACED_FIRST, ..(label, f64::MAX, GRAPHIC_TEXT_KEY).into() }
+    Candidate { weight: PLACED_FIRST, tier: f64::MAX, ..(label, f64::MAX, GRAPHIC_TEXT_KEY).into() }
 }
 
 /// A tile style's label, placed after every layer's own: the lightest weight, and a priority
@@ -3390,11 +3412,16 @@ fn tile_candidate(label: PlacedLabel, priority: f64, i: usize) -> Candidate {
     Candidate { weight: 0, ..(label, priority - 1e13, (u32::MAX, i as u64, 0, 0)).into() }
 }
 
-/// The order labels are placed in: the heavier first, then the higher priority; a priority of no
-/// number last, not first (`total_cmp` puts NaN above everything).
+/// The order labels are placed in: the heavier first, then the layer above and the class listed
+/// first, then the higher rank among a class's own labels (#4826), then the higher priority; a
+/// priority of no number last, not first (`total_cmp` puts NaN above everything).
 fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let rank = |p: f64| if p.is_nan() { f64::NEG_INFINITY } else { p };
-    b.weight.cmp(&a.weight).then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
+    b.weight
+        .cmp(&a.weight)
+        .then_with(|| b.tier.total_cmp(&a.tier))
+        .then_with(|| b.rank.total_cmp(&a.rank))
+        .then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
 }
 
 #[cfg(test)]
@@ -4013,6 +4040,7 @@ fn lift_labels(view: &View, ground: &terrain::Ground, candidates: &mut [Candidat
         (dx.is_finite() && dy.is_finite()).then_some((dx, dy))
     };
     for c in candidates.iter_mut() {
+        turn_ground(&mut c.ground, |x, y| offset(x, y).map(|(dx, dy)| (x + dx, y + dy)));
         if let Some([ax, ay]) = c.label.collide.callout_anchor {
             let (fx, fy) = (c.label.x + ax, c.label.y + ay);
             if let (Some((fdx, fdy)), Some((dx, dy))) = (offset(fx, fy), offset(c.label.x, c.label.y)) {
@@ -4382,6 +4410,7 @@ fn raise_labels(map: &Map, view: &View, candidates: &mut [Candidate]) {
             let delta = (sx as f32 - x, sy as f32 - y);
             (delta.0.is_finite() && delta.1.is_finite()).then_some(delta)
         };
+        turn_ground(&mut c.ground, |x, y| offset(x, y).map(|(dx, dy)| (x + dx, y + dy)));
         if let Some([ax, ay]) = l.collide.callout_anchor {
             let (fx, fy) = (l.x + ax, l.y + ay);
             if let (Some((fdx, fdy)), Some((dx, dy))) = (offset(fx, fy), offset(l.x, l.y)) {
@@ -7845,7 +7874,8 @@ fn render_frame_attempt(
                     // fills or an outline level wait, and go down a level at a time after the rest
                     // (each batch of a streamed layer on its own); a point with no marks of its own
                     // draws its marker at level 0, a polygon with no stacked fills its fill, as
-                    // QGIS's symbol of one layer at pass 0.
+                    // QGIS's symbol of one layer at pass 0; so does a line of one stroke, among polygons
+                    // that wait.
                     let has_strokes = layer.has_strokes();
                     let levels = layer.stroke_levels && has_strokes;
                     // (In wireframe a polygon is its outline alone.)
@@ -7951,21 +7981,30 @@ fn render_frame_attempt(
                         // A feature under a pixel across: blend its coverage into the pixels it touches
                         // (a dense layer seen whole is mostly these, and a path each is slow). Not
                         // stacked strokes: a splat would draw them unshifted, in one colour. Stacked
-                        // fills show as the colour they make together at that size. Nor a polygon
-                        // waiting to be drawn in levels: its fill and outline go down with their
-                        // levels (one past the room drawn now is splatted here).
-                        let splat_sym = if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
+                        // fills show as the colour they make together at that size. Nor a feature
+                        // waiting for polygons to be drawn in levels: a polygon's fill and outline go
+                        // down with their levels (one past the room drawn now is splatted here).
+                        // (A point or line waits only behind a feature that waits: drawn now, it would
+                        // end up under that one.)
+                        let in_turn = fill_levels && (matches!(g, Geometry::Polygon(_)) || !stacked.is_empty());
+                        let splat_sym = || {
+                            if fills.is_empty() {
+                                sym
+                            } else {
+                                Symbol { fill: pattern_fill::tint(&layer.fills_as_drawn(fills), sym.fill), ..sym }
+                            }
+                        };
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
-                            && !(fill_levels && matches!(g, Geometry::Polygon(_)) && stacked.len() < level_room)
+                            && !(in_turn && stacked.len() < level_room)
                             && let Some(e) = drawn_extents.get(row)
-                            && (ctx.splat(dest, e, g, &splat_sym)
+                            && (ctx.splat(dest, e, g, &splat_sym())
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
                         {
-                            // (A polygon here in a layer drawing fills in levels found no room to
-                            // wait: drawn now, counted as the others past the room are.)
-                            if fill_levels && matches!(g, Geometry::Polygon(_)) {
+                            // (One here in a layer drawing fills in levels found no room to wait:
+                            // drawn now, counted as the others past the room are.)
+                            if in_turn {
                                 levels_past.set(levels_past.get() + 1);
                             }
                             continue;
@@ -7978,9 +8017,9 @@ fn render_frame_attempt(
                             _ => std::borrow::Cow::Borrowed(strokes),
                         };
                         let waits = match g {
-                            Geometry::Point(_) | Geometry::MultiPoint(_) => levels,
-                            Geometry::Line(_) => levels && !strokes.is_empty(),
-                            Geometry::Polygon(_) => fill_levels,
+                            Geometry::Point(_) | Geometry::MultiPoint(_) => levels || in_turn,
+                            Geometry::Line(_) => in_turn || levels && !strokes.is_empty(),
+                            Geometry::Polygon(_) => in_turn,
                         };
                         let room = stacked.len() < level_room;
                         if waits && !room {
@@ -8015,7 +8054,9 @@ fn render_frame_attempt(
                                     approximations::marks_capped();
                                 }
                             }
-                            Geometry::Polygon(polys) if !fills.is_empty() => ctx.filled(dest, polys, &sym, fills),
+                            // (One past the room, in a layer drawing fills in levels, still stacks its
+                            // own fills by level, as the block's walls show them.)
+                            Geometry::Polygon(polys) if !fills.is_empty() => ctx.filled(dest, polys, &sym, &layer.fills_as_drawn(fills)),
                             _ => ctx.feature(dest, g, &sym),
                         }
                     }
@@ -8053,12 +8094,12 @@ fn render_frame_attempt(
                         }
                         let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
                         since_look += rustgis_map::lod::vertices(g);
+                        let e = drawn_extents.get(*row).copied().unwrap_or_else(|| g.extent());
+                        let splat =
+                            |ctx: &Ctx, dest: &mut Canvas, s: &Symbol| globe.is_none() && !layer.graphics && ctx.splat(dest, &e, g, s);
                         // A polygon's fills at this level, then its outline if it is at it; one
                         // under a pixel across as the coverage each would have (see `splat`).
                         if let Geometry::Polygon(polys) = g {
-                            let e = drawn_extents.get(*row).copied().unwrap_or_else(|| g.extent());
-                            let splat =
-                                |ctx: &Ctx, dest: &mut Canvas, s: &Symbol| globe.is_none() && !layer.graphics && ctx.splat(dest, &e, g, s);
                             let (sym, _, fills) =
                                 if has_fills { styler.style_and_fills(*row) } else { (styler.style(*row).0, &[] as &[_], &[] as &[_]) };
                             let (_, outline) = polygon_levels(fills, layer.fill_outline_level);
@@ -8070,16 +8111,9 @@ fn render_frame_attempt(
                             } else {
                                 let here: Vec<rustgis_map::fills::FillLayer> =
                                     fills.iter().enumerate().filter(|(i, fl)| fl.level_at(*i) == level).map(|(_, fl)| *fl).collect();
-                                // Bottom first, in runs: pictures keep their path (a tint has no
-                                // colour of theirs); a run of other fills is blended in under a
-                                // pixel as the colour it makes.
-                                let picture = |fl: &rustgis_map::fills::FillLayer| {
-                                    rustgis_map::fills::fills_have_pictures(std::slice::from_ref(fl), |_| true)
-                                };
-                                for run in here.chunk_by(|a, b| picture(a) == picture(b)) {
-                                    if picture(&run[0]) || !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(run, sym.fill), ..bare }) {
-                                        ctx.filled(dest, polys, &bare, run);
-                                    }
+                                // Under a pixel, blended in as the colour they make together.
+                                if !splat(ctx, dest, &Symbol { fill: pattern_fill::tint(&here, sym.fill), ..bare }) {
+                                    ctx.filled(dest, polys, &bare, &here);
                                 }
                             }
                             let rim = Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym };
@@ -8093,6 +8127,13 @@ fn render_frame_attempt(
                         one.clear();
                         one.extend(strokes.iter().enumerate().filter(|(i, s)| s.level_at(*i) == level).map(|(_, s)| *s));
                         let points: &[Coord] = match g {
+                            // A line of one stroke, waiting with the layer's polygons.
+                            Geometry::Line(_) if strokes.is_empty() => {
+                                if !splat(ctx, dest, sym) {
+                                    ctx.feature(dest, g, sym);
+                                }
+                                continue;
+                            }
                             Geometry::Line(parts) => {
                                 *capped |= stroke_paths.draw(ctx, dest, parts, sym, &one);
                                 continue;
@@ -8109,8 +8150,9 @@ fn render_frame_attempt(
                         }
                     }
                     // A second batch of a layer read in place that draws in levels: its levels went
-                    // down after the first batch's, all of them.
-                    if !stacked.is_empty() {
+                    // down after the first batch's, all of them. (Or only points and lines, drawn at
+                    // once over the polygons of a batch before.)
+                    if !stacked.is_empty() || fill_levels && drew_any && level_batches.get() > 0 {
                         level_batches.set(level_batches.get() + 1);
                         if level_batches.get() > 1 {
                             approximations::levels_by_batch(&layer.name);
@@ -8669,6 +8711,12 @@ fn render_frame_attempt(
             } else {
                 Vec::new()
             };
+            // And its priority (#4826).
+            let label_ranks: Vec<Option<LabelRank>> = if labels.enabled && !display.paused {
+                labels.in_order().map(|c| LabelRank::with_env(c, ds_ptr, chunk_label_env.clone())).collect()
+            } else {
+                Vec::new()
+            };
             // Each class's two fields a callout's line starts at (#4558), looked up once.
             let label_from: Vec<Option<[usize; 2]>> = if labels.enabled && !display.paused {
                 let field = |name: &String| ds_ptr.field_index(name);
@@ -8809,6 +8857,8 @@ fn render_frame_attempt(
                         .then(|| layer.display_label_point(row)?.get().copied())
                         .flatten();
                     let exact;
+                    // (How much of a name is over its own polygon is read off the row as it is drawn.)
+                    let drawn = g;
                     // The label point worked out here from the exact geometry, used as it is kept.
                     let mut fresh = None;
                     let g = if cached.is_some() {
@@ -8910,6 +8960,8 @@ fn render_frame_attempt(
                         }
                         _ => 0.0,
                     };
+                    // Its polygon on the screen, worked out once, for the first class that draws lines.
+                    let mut ground: Option<Option<std::sync::Arc<label_line::Ground>>> = None;
                     // The clauses are read for the features in view only.
                     for (ci, class) in classes.classes_of(ds_ptr, row) {
                         // Locked, only the labels placed then: one class's, not every class's (and
@@ -9644,12 +9696,15 @@ fn render_frame_attempt(
                         }
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
-                        // classes listed first (#732), then bigger polygons: a class
-                        // (ci ≤ MAX_LABEL_CLASSES, 1e9 each) never outweighs a layer (1e12), nor
-                        // an area (≤ 1e8) a class. A line's repeats come after its label at the
-                        // middle, nearest first (lines have no area).
+                        // classes listed first (#732), then the class's own priority (#4826), then
+                        // bigger polygons: a class (ci ≤ MAX_LABEL_CLASSES, 1e9 each) never
+                        // outweighs a layer (1e12), nor an area (≤ 1e8) a class. A line's repeats
+                        // come after its label at the middle, nearest first (lines have no area),
+                        // and share its rank: a line that ranks higher has them all first.
                         let weight = if moved.is_some() { PLACED_FIRST } else { class.weight };
-                        let pri = (n_layers - li) as f64 * 1e12 - ci as f64 * 1e9 + area;
+                        let tier = (n_layers - li) as f64 * 1e12 - ci as f64 * 1e9;
+                        let rank = label_ranks.get(ci).and_then(Option::as_ref).map_or(Rank::NONE, |r| r.of(ds_ptr, row));
+                        let pri = tier + area;
                         let last = places.len().saturating_sub(1);
                         for (n, (i, mut lx, mut ly, mut angle, mut glyphs)) in places.into_iter().enumerate() {
                             let key = (lid, label_id(row), ci, i);
@@ -9743,6 +9798,12 @@ fn render_frame_attempt(
                             // Repelled where it is set by its feature, upright and straight.
                             let repel = repels.filter(|_| glyphs.is_empty() && curves.is_none() && angle.is_none() && anchor.is_some());
                             not_repelled.set(not_repelled.get() + usize::from(class.repel.is_some() && repel.is_none()));
+                            let polygon = match drawn {
+                                Geometry::Polygon(polys) if class.callout.is_some() || repel.is_some() => Some(polys),
+                                _ => None,
+                            };
+                            let ground = polygon
+                                .and_then(|p| ground.get_or_insert_with(|| area_labels::ground(ctx, p).map(std::sync::Arc::new)).clone());
                             label_candidates.push(Candidate {
                                 label: PlacedLabel {
                                     text,
@@ -9777,6 +9838,8 @@ fn render_frame_attempt(
                                         callout_anchor: anchor.map(|(ax, ay)| [ax as f32 - lx, ay as f32 - ly]),
                                         callout_offset: lock.as_ref().and_then(|k| k.get(&key)).and_then(|won| won.callout),
                                         callout_kept: from.is_some(),
+                                        // (At its label point, not at a place kept in fields.)
+                                        callout_dot: matches!(g, Geometry::Polygon(_)) && from.is_none(),
                                         pinned: moved.is_some(),
                                         source: fid.map(|id| (lid, id, ci as u32)),
                                         ..Default::default()
@@ -9790,6 +9853,8 @@ fn render_frame_attempt(
                                     glyphs,
                                 },
                                 weight,
+                                tier,
+                                rank,
                                 priority: pri - i as f64,
                                 key,
                                 alternatives,
@@ -9804,6 +9869,7 @@ fn render_frame_attempt(
                                 remove_duplicates: class.remove_duplicates,
                                 marks_point: is_point,
                                 repel,
+                                ground,
                             });
                             // A layer held in memory gives its candidates up as they are
                             // gathered, not after the last, when nothing keeps them for a later frame.
@@ -11525,6 +11591,7 @@ fn line_near_anchor(ctx: &Ctx<'_>, parts: &[Vec<Coord>], anchor: (f32, f32), ove
 /// icon out of sight.
 fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)> + Clone + Send + Sync + 'static)) -> Option<Candidate> {
     let feature = c.label.collide.callout_anchor.and_then(|[ax, ay]| at(c.label.x + ax, c.label.y + ay));
+    turn_ground(&mut c.ground, at);
     if let Some(curves) = &mut c.curves {
         let mut preview = curves.preview_in(&mut c.label, at)?;
         preview.swap(&mut c.label);
@@ -11571,6 +11638,7 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
 /// Alternative glyph positions may fail; their slots stay invalid rather than being renumbered.
 fn turn_candidate(c: &mut Candidate, at: impl Fn(f32, f32) -> Option<(f32, f32)> + Clone + Send + Sync + 'static) {
     let feature = c.label.collide.callout_anchor.and_then(|[ax, ay]| at(c.label.x + ax, c.label.y + ay));
+    turn_ground(&mut c.ground, &at);
     turn_with(&mut c.label, &at);
     if let Some((x, y)) = at(c.label.x, c.label.y) {
         (c.label.x, c.label.y) = (x, y);
@@ -11717,16 +11785,68 @@ fn boxes_extent(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
 }
 
 /// The callout's line a label would have where it is now, as offsets from its `x`, `y`: from its
-/// feature (`collide.callout_anchor`) to its text's nearest edge, when its class has callouts.
-/// For showing a label being moved by hand.
+/// feature (`collide.callout_anchor`) towards the middle of its text, when its class has callouts.
+/// For showing a label being moved by hand. (Where it is dropped, the line may go to another letter,
+/// clear of the other names, or not be drawn, over the label's own polygon: neither is known here.)
 pub fn callout_to(l: &PlacedLabel) -> Option<[f32; 4]> {
     let [ax, ay] = l.collide.callout_anchor.filter(|_| l.collide.callout_reach > 0.0)?;
-    let line = callout_line(&text_edges(l), [l.x + ax, l.y + ay])?;
+    let edge = callout_line(&text_edges(l), [l.x + ax, l.y + ay])?;
+    let line = label_line::Letters::of(l).line(edge, None, |_| true)?;
     Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y])
 }
 
-/// A callout's line, from its feature at `anchor` to the nearest edge of the text's boxes; none
-/// when the text covers the feature.
+/// The most entries of the grid of texts a placement goes through for its lines to keep off them.
+const MOST_LINE_LOOKS: u64 = 2_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// The looks a placement on this thread has for its lines, in place of [`MOST_LINE_LOOKS`].
+    static LINE_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(MOST_LINE_LOOKS) };
+}
+
+/// Draws the line of each placed label that has one to its letters (#4825): towards the middle of
+/// its name, or, where that would cross the text of another label or is longer than its callout's
+/// longest, to the nearest of them. One neither will do for, or can't be told to within the `looks`
+/// left, stays as it was placed. A label moved farther than that longest, by repel or by hand, has
+/// no limit: told by how far it is, as a lock doesn't say what moved it. (Each line takes about a
+/// tenth of a millisecond, its letters' outlines most of it; whether the frame was asked to stop
+/// isn't looked at.)
+fn draw_to_letters(out: &mut Placement, mut looks: u64, w: f32, h: f32) {
+    if out.labels.iter().all(|l| l.collide.callout.is_none()) {
+        return;
+    }
+    let mut texts = LabelGrid::new(w, h);
+    let mut owners = Vec::new();
+    for (i, l) in out.labels.iter().enumerate() {
+        for b in text_edges(l).into_iter().filter(|b| b.iter().all(|v| v.is_finite())) {
+            texts.insert(b);
+            owners.push(i);
+        }
+    }
+    let mut found = Vec::new();
+    for (i, l) in out.labels.iter_mut().enumerate() {
+        let Some([x0, y0, x1, y1]) = l.collide.callout.filter(|_| looks > 0) else { continue };
+        // (Within a hundredth of a point, as it is worked out again from where it was drawn.)
+        let near = callout_line(&text_edges(l), [l.x + x0, l.y + y0]);
+        let most = Some(l.collide.callout_reach)
+            .filter(|&most| !l.collide.pinned && near.is_some_and(|n| (n[2] - n[0]).hypot(n[3] - n[1]) <= most + 0.01));
+        let clear = |line: &[f32; 4]| {
+            let mut through = false;
+            let looked = texts.each_hit(&repel::extent(line), &mut found, looks, |k, b| {
+                through |= owners.get(k) != Some(&i) && repel::runs_through(line, b);
+            });
+            // (Past them, the look stopped short and told none.)
+            let whole = looked <= looks;
+            looks = looks.saturating_sub(looked);
+            whole && !through
+        };
+        let line = label_line::Letters::of(l).line([l.x + x0, l.y + y0, l.x + x1, l.y + y1], most, clear);
+        l.collide.callout = line.map(|line| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
+    }
+}
+
+/// A callout's shortest line, from its feature at `anchor` to the nearest edge of the text's boxes;
+/// none when the text covers the feature.
 fn callout_line(text: &[[f32; 4]], anchor: [f32; 2]) -> Option<[f32; 4]> {
     let (length, to) = nearest_box_point(text, anchor, [0.0, 0.0])?;
     (length >= 1.0).then_some([anchor[0], anchor[1], to[0], to[1]])
@@ -11945,6 +12065,7 @@ fn place_labels_with_previews(
             remove_duplicates,
             marks_point,
             repel,
+            ground,
             ..
         } in std::iter::once(head).chain(fallbacks)
         {
@@ -12141,6 +12262,10 @@ fn place_labels_with_previews(
             {
                 l.collide.callout = Some(relative(&l, line));
             }
+            // A name mostly over its own polygon needs no line back to it (#4825).
+            if l.collide.callout.is_some() && ground.is_some_and(|g| g.holds_half(&text_edges(&l))) {
+                l.collide.callout = None;
+            }
             // Checked where it ends up, after a callout moved it: a duplicate takes no room and isn't
             // shown as unplaced, even when it was also short of room, as being a duplicate comes first.
             if duplicate(&l) {
@@ -12203,6 +12328,10 @@ fn place_labels_with_previews(
     }
     out.unplaced = unplaced;
     repelled.apply(&mut out, &obstacles, w, h, show_unplaced);
+    let looks = MOST_LINE_LOOKS;
+    #[cfg(test)]
+    let looks = looks.min(LINE_LOOKS.get());
+    draw_to_letters(&mut out, looks, w, h);
     out
 }
 
@@ -12261,6 +12390,8 @@ struct RepelStart {
     /// Which way its own place lies from its feature, for it to break into lines there; none where
     /// its class breaks no names.
     way: Option<LabelPlacement>,
+    /// Its polygon on the screen, as [`Candidate::ground`] has it.
+    ground: Option<std::sync::Arc<label_line::Ground>>,
 }
 
 impl RepelStart {
@@ -12368,6 +12499,7 @@ impl Repelled {
                 own,
                 anchor: c.line.as_ref().and_then(|line| line.anchors.first()).copied().flatten(),
                 way: c.way.filter(|_| repel.breaks > 1),
+                ground: c.ground.clone(),
             });
         }
         out
@@ -12419,6 +12551,8 @@ impl Repelled {
                 short: repel_short(s.repel, s.label.collide.callout_reach),
                 repel: s.repel,
                 shapes: s.shapes(),
+                dot: s.label.collide.callout_dot,
+                ground: s.ground.clone(),
             })
             .collect();
         // What they keep off: the labels placed but theirs, as they collide, the obstacles and the
@@ -12439,6 +12573,12 @@ impl Repelled {
         let mut points = LabelGrid::new(w, h);
         for &([x, y], r) in &self.points {
             points.insert([x - r, y - r, x + r, y + r]);
+        }
+        // And the dots the lines of the labels already placed start at (#4825).
+        for l in out.labels.iter().enumerate().filter_map(|(i, l)| (!moving.contains(&i) && l.collide.callout_dot).then_some(l)) {
+            if let Some([x, y, ..]) = l.collide.callout {
+                points.insert(label_line::dot_box([l.x + x, l.y + y], 0.0));
+            }
         }
         // (Room to gather each look's boxes in, kept from one look to the next.)
         let found = std::cell::RefCell::new(Vec::new());
@@ -12486,6 +12626,11 @@ impl Repelled {
             .collect();
         // (Their texts there as lines keep off them, without their class's clearance.)
         let home_text: Vec<Option<[f32; 4]>> = part.iter().map(|s| label_extent(placed(s)?)).collect();
+        // (And the dots of those a callout moved there.)
+        let dotted = |l: &PlacedLabel| {
+            l.collide.callout.filter(|_| l.collide.callout_dot).map(|[x, y, ..]| label_line::dot_box([l.x + x, l.y + y], 0.0))
+        };
+        let home_dot: Vec<Option<[f32; 4]>> = part.iter().map(|s| dotted(placed(s)?)).collect();
         let mut back = vec![false; part.len()];
         loop {
             let mut changed = false;
@@ -12496,16 +12641,20 @@ impl Repelled {
                 }
             }
             for (k, by) in moved.iter_mut().enumerate() {
-                let Some((b, line)) =
-                    by.filter(|_| !back[k]).zip(movers.get(k)).map(|(to, m)| (repel::moved(&m.text, to.by), m.line(to.by)))
-                else {
-                    continue;
-                };
-                // (Nor is its line drawn through one put back.)
-                let covers = |h: &[f32; 4]| b[0] < h[2] && h[0] < b[2] && b[1] < h[3] && h[1] < b[3];
-                let through = |t: &[f32; 4]| line.is_some_and(|l| repel::runs_through(&l, t));
-                let mut homes = back.iter().zip(home.iter().zip(&home_text)).filter(|(back, _)| **back);
-                if homes.any(|(_, (h, t))| h.as_ref().is_some_and(covers) || t.as_ref().is_some_and(through)) {
+                let Some((spot, m)) = by.as_mut().filter(|_| !back[k]).zip(movers.get(k)) else { continue };
+                let b = repel::moved(&m.text, spot.by);
+                // (Nor is its line drawn through one put back, nor the dot either's starts at under the
+                // other. The rooms they keep aren't asked for here: it would show fewer names.)
+                let dot = spot.routes.filter(|_| m.dot).map(|_| label_line::dot_box(m.feature, 0.0));
+                let covers = |h: &[f32; 4]| repel::overlaps(&b, h) || dot.is_some_and(|d| repel::overlaps(&d, h));
+                let on = |d: &[f32; 4]| repel::overlaps(&b, d);
+                let homes = || back.iter().zip(home.iter().zip(&home_text).zip(&home_dot)).filter(|(back, _)| **back);
+                let clear =
+                    |l: repel::Line| (!homes().any(|(_, ((_, t), _))| t.as_ref().is_some_and(|t| repel::runs_through(&l, t)))).then_some(l);
+                let had = spot.routes.is_some();
+                spot.routes = spot.routes.map(|l| l.map(clear)).and_then(|[a, b]| a.or(b).zip(b.or(a))).map(|(a, b)| [a, b]);
+                let through = had && spot.routes.is_none();
+                if through || homes().any(|(_, ((h, _), d))| h.as_ref().is_some_and(covers) || d.as_ref().is_some_and(on)) {
                     *by = None;
                     changed = true;
                 }
@@ -12588,7 +12737,7 @@ impl Repelled {
             }
             let mut l = s.label.clone();
             l.collide.callout = None;
-            let Some(repel::Spot { by: [dx, dy], lines }) = by else {
+            let Some(repel::Spot { by: [dx, dy], lines, routes }) = by else {
                 if show_unplaced && !l.text.is_empty() && out.unplaced.len() < 2000 {
                     out.unplaced.push(PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l });
                     out.unplaced_layers.push(s.key.0);
@@ -12602,11 +12751,9 @@ impl Repelled {
             l.y += dy;
             // A line only for one moved off its own place, as a lock draws it again.
             let callout = (dx != 0.0 || dy != 0.0).then_some([dx, dy]);
-            if let Some(line) = callout_line(&text_edges(&l), s.feature)
-                .filter(|&line| callout.is_some() && repel_leads(line, s.repel, s.label.collide.callout_reach))
-            {
-                l.collide.callout = Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
-            }
+            // (As repel found it clear, where there are no looks left to take it to the letters. The
+            // one to the nearest edge where both are, as a lock draws it.)
+            l.collide.callout = routes.map(|[_, line]| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
             l.collide.callout_anchor = Some([s.feature[0] - l.x, s.feature[1] - l.y]);
             if let Some(anchor) = s.anchor {
                 out.line_anchors.push((s.key, anchor));
@@ -14548,7 +14695,7 @@ mod tests {
     }
 
     /// While a label is dragged, its callout's line is worked out where it is: from its feature,
-    /// which stays put, to its text's nearest edge; none when its class has no callouts, or its
+    /// which stays put, towards the middle of its text; none when its class has no callouts, or its
     /// text covers its feature. Its extent is what picks it.
     #[test]
     fn a_dragged_label_s_callout_follows_it() {
@@ -14562,8 +14709,9 @@ mod tests {
         assert!(e[0] < 150.0 && 150.0 < e[2] && e[1] < 50.0 && 50.0 < e[3], "{e:?}");
         let [x0, y0, x1, y1] = callout_to(&l).expect("a line");
         assert_eq!((x0, y0), (-60.0, 30.0), "from the feature");
-        // To the text's bottom-left corner: the feature is below and to the left of it.
-        assert!(((l.x + x1) - e[0]).abs() < 1e-3 && ((l.y + y1) - e[3]).abs() < 1e-3);
+        // Towards the middle of the text, as far as its letters: the feature is below and to the left.
+        assert!((x0 * y1 - x1 * y0).abs() / x0.hypot(y0) < 0.5, "aimed at the middle: {x1}, {y1}");
+        assert!((e[0]..150.0).contains(&(l.x + x1)) && (50.0..e[3] + 0.5).contains(&(l.y + y1)), "{x1}, {y1} by {e:?}");
         let none = PlacedLabel { collide: Collide { callout_reach: 0.0, ..l.collide }, ..l.clone() };
         assert!(callout_to(&none).is_none(), "no callouts");
         let over = PlacedLabel { collide: Collide { callout_anchor: Some([0.0, 0.0]), ..l.collide }, ..l.clone() };
@@ -14635,7 +14783,8 @@ mod tests {
         // Its anchor names the feature from where it was moved to, as a drag's preview reads it.
         let [ax, ay] = second.collide.callout_anchor.expect("an anchor");
         assert!(((second.x + ax) - 100.0).abs() < 1e-3 && ((second.y + ay) - 60.0).abs() < 1e-3, "anchor follows the move");
-        assert_eq!(callout_to(second), second.collide.callout, "the preview's line is the placed one");
+        let preview = callout_to(second).expect("a drag shows its line");
+        assert_eq!((preview[0], preview[1]), (x0, y0), "from its feature too");
         let len = (x1 - x0).hypot(y1 - y0);
         assert!((1.0..=40.0).contains(&len), "{len} points");
         let (a, b) = (label_boxes(first).0, label_boxes(second).0);
@@ -14676,7 +14825,7 @@ mod tests {
         let line =
             |l: PlacedLabel| place_labels(vec![(l, 1e15, (u32::MAX, 1, 0, 0))], Vec::new(), 300.0, 120.0, false).labels[0].collide.callout;
         assert_eq!(line(clear), line(plain), "a moved label's line ends at the text");
-        // Crowded off its spot: moved, its line from its feature to its text's nearest edge.
+        // Crowded off its spot: moved, its line from its feature to its text, not its clearance.
         let at = |text: &str, collide: Collide| PlacedLabel {
             y: 50.0,
             collide: Collide { callout_anchor: Some([0.0, 10.0]), ..collide },
@@ -14690,9 +14839,8 @@ mod tests {
         let second = p.labels.iter().find(|l| l.text == "Second").expect("moved, not left out");
         let [x0, y0, x1, y1] = second.collide.callout.expect("a callout's line");
         let e = label_extent(second).unwrap();
-        let (fx, fy) = (second.x + x0, second.y + y0);
-        let to = [fx.clamp(e[0], e[2]), fy.clamp(e[1], e[3])];
-        assert!(((second.x + x1) - to[0]).abs() < 1e-3 && ((second.y + y1) - to[1]).abs() < 1e-3, "to the text's edge");
+        let (x, y) = (second.x + x1, second.y + y1);
+        assert!(e[0] - 0.5 < x && x < e[2] + 0.5 && e[1] - 0.5 < y && y < e[3] + 0.5, "to the text: {x}, {y} by {e:?}");
         assert!((x1 - x0).hypot(y1 - y0) <= 40.0, "within its reach, counted to the text");
     }
 
@@ -14980,6 +15128,8 @@ mod tests {
         let taken = |alternatives: Vec<(f32, f32)>| Candidate {
             label: label("Taken", 100.0, None, 0.0),
             weight: 5,
+            tier: 0.0,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -14994,6 +15144,7 @@ mod tests {
             remove_duplicates: None,
             marks_point: false,
             repel: None,
+            ground: None,
         };
         let at = |p: &Placement| p.labels.iter().map(|l| (l.text.clone(), l.x, l.y)).collect::<Vec<_>>();
         // None: left out, as before.
@@ -15033,6 +15184,8 @@ mod tests {
         let candidate = Candidate {
             label: base.clone(),
             weight: 5,
+            tier: 0.0,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -15046,6 +15199,7 @@ mod tests {
             remove_duplicates: None,
             marks_point: false,
             repel: None,
+            ground: None,
             alternatives: vec![other.clone()],
         };
         let blocker = label("Blocker", 100.0, None, 0.0);
@@ -15081,6 +15235,8 @@ mod tests {
         let c = Candidate {
             label: base,
             weight: 5,
+            tier: 0.0,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             way: None,
@@ -15094,6 +15250,7 @@ mod tests {
             remove_duplicates: None,
             marks_point: false,
             repel: None,
+            ground: None,
             alternatives: vec![alternative.clone()],
         };
         let projected = tilt_candidate(c, &|x, y| (y > 50.0).then_some((2.0 * x + 10.0, 2.0 * y))).unwrap();
@@ -15115,6 +15272,8 @@ mod tests {
         let offer = |(x, y): (f32, f32), alternatives: Vec<(f32, f32)>| Candidate {
             label: PlacedLabel { x, y, ..label("Paris", 0.0, None, 0.0) },
             weight: 5,
+            tier: 0.0,
+            rank: Rank::NONE,
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
@@ -15129,6 +15288,7 @@ mod tests {
             remove_duplicates: None,
             marks_point: false,
             repel: None,
+            ground: None,
         };
         let c = tilt_candidate(offer((10.0, 50.0), vec![(10.0, 60.0), (10.0, 150.0), (20.0, 160.0)]), &at).unwrap();
         assert_eq!((c.label.x, c.label.y), (1010.0, 150.0));
@@ -15179,6 +15339,8 @@ mod tests {
                     Candidate {
                         label: l,
                         weight: 5,
+                        tier: 0.0,
+                        rank: Rank::NONE,
                         priority: -f64::from(i),
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
@@ -15193,6 +15355,7 @@ mod tests {
                         remove_duplicates: None,
                         marks_point: false,
                         repel: None,
+                        ground: None,
                     }
                 })
                 .collect()
@@ -15322,6 +15485,10 @@ mod tests {
         let (kept, panned) = frame(&mut m, &view_at(5.05));
         assert_eq!(kept, 1, "a panned view projects the line alone");
         assert_eq!(panned, frame(&mut build().0, &view_at(5.05)).1, "placed as a frame of its own places them");
+        // Nor is one projected for how much of its name is over it (#4825).
+        m.layer_mut(id).unwrap().labels.default.repel = Some(rustgis_map::LabelRepel::default());
+        assert_eq!(frame(&mut m, &view_at(5.0)).0, 1, "a class that repels keeps its label points");
+        m.layer_mut(id).unwrap().labels.default.repel = None;
         // A class that may read the polygon's shape (other places inside it) projects it, as before.
         m.layer_mut(id).unwrap().labels.default.other_positions = true;
         assert_eq!(frame(&mut m, &view_at(5.0)).0, 7);
@@ -16174,10 +16341,13 @@ mod tests {
     }
 
     /// Crowds of points scattered by a fixed rule: no line is drawn through the name of another,
-    /// moved or not, nor any name over another, and the same crowd always gives the same labels.
+    /// moved or not, nor any name over another, and the same crowd always gives the same labels. So
+    /// too with no looks left to take the lines to the letters.
     #[test]
     fn repel_draws_no_line_through_a_name() {
-        for (n, spread) in [(40u64, 260.0f32), (90, 420.0), (150, 600.0)] {
+        let crowds = [(40u64, 260.0f32), (90, 420.0), (150, 600.0)];
+        for ((n, spread), looks) in crowds.into_iter().flat_map(|c| [(c, MOST_LINE_LOOKS), (c, 0)]) {
+            LINE_LOOKS.set(looks);
             let mut x = n;
             let mut next = || {
                 x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -16209,7 +16379,7 @@ mod tests {
                     let a = &boxes[i];
                     assert!(!(a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]), "{n}: {i} over {j}");
                     let line = l.collide.callout.map(|[x0, y0, x1, y1]| [l.x + x0, l.y + y0, l.x + x1, l.y + y1]);
-                    assert!(!line.is_some_and(|line| repel::runs_through(&line, b)), "{n}: {i}'s line through {j}");
+                    assert!(!line.is_some_and(|line| repel::runs_through(&line, b)), "{n}, {looks} looks: {i}'s line through {j}");
                 }
                 lines += usize::from(l.collide.callout.is_some());
             }
@@ -16217,6 +16387,7 @@ mod tests {
             let places = |l: &[PlacedLabel]| l.iter().map(|l| (l.x.to_bits(), l.y.to_bits(), l.collide.callout)).collect::<Vec<_>>();
             assert_eq!(places(&labels), places(&place()), "{n}: the same every time");
         }
+        LINE_LOOKS.set(MOST_LINE_LOOKS);
     }
 
     /// Names that may break into lines (#4528): the fourteen towns all show at every text size, few
@@ -22545,7 +22716,7 @@ mod tests {
         // The one drawn at once is said, as any past the room is.
         let notes = approximations::take();
         assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
-        // A picture fill at a solid fill's level keeps its path; the solid is still blended in.
+        // A picture fill and a solid one at one level are blended in together.
         let l = small.layer_mut(tiny).unwrap();
         let dots = FillPattern::Dots {
             marker: rustgis_map::Marker::Picture(rustgis_map::Picture::new(&picture_png())),
@@ -23411,6 +23582,134 @@ mod tests {
         r.unwrap();
         let notes = approximations::take();
         assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
+        // One with no room still stacks its own fills by level, as a block's walls do (#4566): the
+        // red at level 2 over the grey stacked after it; under a pixel across too.
+        let l = m.layer_mut(id).unwrap();
+        l.fill_layers.swap(0, 1);
+        l.renderer = rustgis_map::Renderer::Single(Symbol { stroke_width: 0.0, ..symbol });
+        let mut alone = |res: f64| {
+            let camera = Camera { res, ..camera };
+            LEVEL_LIMIT.with(|c| c.set(Some(0)));
+            let r = render(&mut m, &View { camera, ..view });
+            LEVEL_LIMIT.with(|c| c.set(None));
+            colour(&r.unwrap(), 100)
+        };
+        assert_eq!(alone(1500.0), (255, 0, 0));
+        let (r, g, _) = alone(150_000.0);
+        assert!(r > g + 30, "{r} {g}");
+        approximations::take();
+    }
+
+    /// #4566: polygons under a pixel filled with a picture as dots show the picture's colour, not
+    /// the fill's own, which its dots never show; levels on or off alike.
+    #[test]
+    fn polygons_under_a_pixel_show_their_picture_fills_own_colour() {
+        use rustgis_map::fills::{FillLayer, FillPattern};
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("cells", GeometryType::Polygon, vec![]);
+        // 0.6 px squares, one a pixel, at 1500 m a pixel.
+        let px = 1500.0 / 111_319.49;
+        for i in -20..20 {
+            for j in -20..20 {
+                let (x, y) = (f64::from(i) * px, f64::from(j) * px);
+                let c = |dx: f64, dy: f64| Coord::new(x + dx * px, y + dy * px);
+                d.push(Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(0.6, 0.0), c(0.6, 0.6), c(0.0, 0.6), c(0.0, 0.0)]]])), vec![]);
+            }
+        }
+        let id = m.add_dataset(d);
+        let none = Rgba::new(0, 0, 0, 0);
+        let symbol = Symbol { fill: none, stroke: none, stroke_width: 0.0, size: 0.0, marker: Marker::Circle };
+        m.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(symbol);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 60.0, height: 60.0, pixels_per_point: 1.0, camera, sky: false };
+        // The pixels clearly green, and those clearly magenta.
+        let mut drawn = |marker: Marker, levels: bool| {
+            let l = m.layer_mut(id).unwrap();
+            l.stroke_levels = levels;
+            l.fill_layers = vec![FillLayer {
+                level: None,
+                color: Some(Rgba::rgb(255, 0, 255)),
+                pattern: FillPattern::Dots {
+                    marker,
+                    size: 4.0,
+                    outline: None,
+                    outline_width: 0.0,
+                    spacing: [4.0, 4.0],
+                    displacement: [0.0, 0.0],
+                    offset: [0.0, 0.0],
+                },
+            }];
+            let r = render(&mut m, &view).unwrap();
+            let count = |f: fn(i32, i32, i32) -> bool| {
+                r.pixmap.pixels().iter().filter(|p| f(p.red().into(), p.green().into(), p.blue().into())).count()
+            };
+            (count(|r, g, b| g > r + 30 && g > b + 30), count(|r, g, b| r > g + 30 && b > g + 30))
+        };
+        let green = Marker::Picture(solid_png(16, 16, [0, 200, 0, 255]));
+        for levels in [false, true] {
+            let (greens, magentas) = drawn(green, levels);
+            assert!(greens > 1000 && magentas == 0, "levels {levels}: {greens} green, {magentas} magenta");
+            let (greens, magentas) = drawn(Marker::Circle, levels);
+            assert!(greens == 0 && magentas > 1000, "levels {levels}, circles: {greens} green, {magentas} magenta");
+        }
+    }
+
+    /// A mixed layer whose polygons draw in levels keeps its points and lines at level 0, each in
+    /// its row's turn (#4566): a polygon before them in the layer, waiting for its levels, doesn't
+    /// bury them.
+    #[test]
+    fn a_mixed_layers_points_and_lines_stay_over_a_polygon_waiting_for_its_levels() {
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("mixed", GeometryType::Point, vec![]);
+        // 1500 m a pixel, so 0.0135° a pixel: a square 80 px across, a point and a line in it.
+        let c = |x: f64, y: f64| Coord::new(x * 1500.0 / 111_319.49, y * 1500.0 / 111_319.49);
+        let ring = vec![c(-40.0, -40.0), c(40.0, -40.0), c(40.0, 40.0), c(-40.0, 40.0), c(-40.0, -40.0)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        d.push(Some(Geometry::Point(c(0.0, 0.0))), vec![]);
+        d.push(Some(Geometry::Line(vec![vec![c(-30.0, 20.0), c(30.0, 20.0)]])), vec![]);
+        let id = m.add_dataset(d);
+        let (red, black) = (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 0, 0));
+        let symbol = Symbol { fill: red, stroke: black, stroke_width: 4.0, size: 20.0, marker: Marker::Circle };
+        let l = m.layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::Single(symbol);
+        l.stroke_levels = true;
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 100.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        // On the line, on the point's outline, and in the square off both.
+        let mut seen = || {
+            let r = render(&mut m, &view).unwrap();
+            [(50, 30), (60, 50), (25, 65)].map(|(x, y)| {
+                let p = r.pixmap.pixel(x, y).unwrap();
+                Rgba::rgb(p.red(), p.green(), p.blue())
+            })
+        };
+        assert_eq!(seen(), [black, black, red], "no outline level: each in its row's turn");
+        m.layer_mut(id).unwrap().fill_outline_level = Some(2);
+        let mut seen = || {
+            let r = render(&mut m, &view).unwrap();
+            [(50, 30), (60, 50), (25, 65), (10, 50)].map(|(x, y)| {
+                let p = r.pixmap.pixel(x, y).unwrap();
+                Rgba::rgb(p.red(), p.green(), p.blue())
+            })
+        };
+        assert_eq!(seen(), [black, black, red, black], "and with one");
+        // Points and lines with nothing waiting before them draw at once and take none of the room.
+        let l = m.layer_mut(id).unwrap();
+        let mut d = Dataset::new("mixed", GeometryType::Point, vec![]);
+        for row in [1, 2, 0] {
+            d.push(l.dataset.features[row].geometry.clone(), vec![]);
+        }
+        l.dataset = d;
+        approximations::take();
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut m, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        let p = r.unwrap().pixmap.pixel(50, 30).unwrap();
+        assert_eq!((p.red(), p.green(), p.blue()), (255, 0, 0), "the polygon, last, is over the line");
+        let notes = approximations::take();
+        assert!(!notes.iter().any(|n| n.contains("a feature at a time")), "{notes:?}");
     }
 
     #[test]
@@ -24671,6 +24970,9 @@ mod obstacle_labels_tests;
 
 #[cfg(test)]
 mod stack_labels_tests;
+
+#[cfg(test)]
+mod label_priority_tests;
 
 #[cfg(test)]
 mod to_come_tests {
