@@ -1896,7 +1896,7 @@ fn every_corpus_file_reads() {
     };
     // Pin the corpus sizes so a regeneration cannot silently drop fixtures.
     let styles = files("generated/qml", &["qml"]);
-    assert_eq!(styles.len(), 137, "style corpus changed: {styles:?}");
+    assert_eq!(styles.len(), 143, "style corpus changed: {styles:?}");
     // Raster image markers' files are found from the style's folder and the project's.
     let mut read = |source: &str, _: Option<&SvgColours>| {
         use base64::Engine;
@@ -6520,4 +6520,114 @@ fn a_shadow_left_out_is_said_only_to_be_left_out() {
         "a shadow or glow drawn without its symbols (no Source effect with it), drawn with them".to_string(),
     );
     assert_eq!(read("", &no_source).1, [without]);
+}
+
+/// QGIS's inverted polygon and merged feature renderers (written by QGIS 4.4.0) become Fill
+/// outside and Merge features, drawn by the renderer inside them; "Merge polygons before
+/// rendering" merges too, a merged feature renderer around an inverted one fills outside the
+/// merged polygons, and an inverted one around a merged one draws nothing, as QGIS draws them. A
+/// layer that can't take them draws with the renderer inside, said.
+#[test]
+fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
+    use rustgis_data::GeometryType as G;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let read = |name: &str, layer: &str| {
+        let mut report = Report::default();
+        let s = read_style(&std::fs::read_to_string(dir.join(format!("renderer-{name}.qml"))).unwrap(), layer, &mut report).unwrap();
+        (s, report)
+    };
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let layer_of = |kind: G| crate::Layer::new(1, rustgis_data::Dataset::new("p", kind, Vec::new()));
+    for (name, merged, inverted) in [
+        ("invertedPolygonRenderer", false, true),
+        ("invertedPolygonRenderer-merged-first", false, true),
+        ("invertedPolygonRenderer-categorizedSymbol", false, true),
+        ("mergedFeatureRenderer", true, false),
+        ("mergedFeatureRenderer-categorizedSymbol", true, false),
+        ("mergedFeatureRenderer-invertedPolygonRenderer", true, true),
+    ] {
+        let (s, report) = read(name, "polygons");
+        assert_eq!((s.merged, s.inverted), (merged, inverted), "{name}");
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+        assert_eq!(s.merged_first, name.ends_with("merged-first"), "{name}");
+        let mut l = layer_of(G::Polygon);
+        s.apply(&mut l);
+        assert_eq!((l.merged, l.inverted), (merged || s.merged_first, inverted), "{name}");
+        let classes = matches!(s.renderer, Some(crate::Renderer::Unique { .. }));
+        assert_eq!(classes, name.ends_with("categorizedSymbol"), "{name}: {:?}", s.renderer);
+        let mut report = Report::default();
+        s.check_merged(&l, "polygons", &mut report);
+        assert!(report.notes.is_empty(), "{name}: {:?}", report.notes);
+    }
+
+    // Lines merge, and aren't filled outside: said.
+    let (s, report) = read("mergedFeatureRenderer-lines", "lines");
+    assert!(s.merged && !s.inverted && report.notes.is_empty(), "{:?}", report.notes);
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(lines.merged);
+    let (s, _) = read("invertedPolygonRenderer-merged-first", "lines");
+    let mut lines = layer_of(G::Polyline);
+    s.apply(&mut lines);
+    assert!(!lines.inverted && !lines.merged, "its merge goes with the fill");
+    let mut report = Report::default();
+    s.check_merged(&lines, "lines", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its inverted polygon renderer (its polygons merged first), which fills only around polygons: drawn by the renderer inside it"]
+    );
+    // Points merge nothing.
+    let (s, _) = read("mergedFeatureRenderer", "points");
+    let mut points = layer_of(G::Point);
+    s.apply(&mut points);
+    assert!(!points.merged);
+    let mut report = Report::default();
+    s.check_merged(&points, "points", &mut report);
+    assert_eq!(texts(&report), ["its merged feature renderer, which merges only lines and polygons: drawn by the renderer inside it"]);
+    // A graphics layer takes neither.
+    let (s, _) = read("mergedFeatureRenderer-invertedPolygonRenderer", "polygons");
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    assert!(!graphics.merged && !graphics.inverted);
+
+    // Kept on a layer styled feature by feature, drawn apart: said with its loss code.
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    l.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
+    assert!(l.merged && l.inverted);
+    let codes: Vec<_> = report.notes.iter().map(|n| n.loss).collect();
+    assert_eq!(
+        codes,
+        [Some(rustgis_data::loss::LossCode::ApproximatedPolygonsInverted), Some(rustgis_data::loss::LossCode::ApproximatedMergedFeatures)]
+    );
+    assert!(report.notes.iter().all(|n| n.text.contains("an extruded layer stands each feature up")), "{:?}", report.notes);
+
+    // An inverted polygon renderer around a merged feature renderer draws nothing, as in QGIS.
+    let (s, report) = read("invertedPolygonRenderer-mergedFeatureRenderer", "polygons");
+    assert!(s.draws_nothing && !s.merged && !s.inverted && !s.merged_first);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: nor does RustGIS"]
+    );
+
+    // A style without either replaces a layer's merge and fill, as QGIS's renderer replaces them.
+    let (s, _) = read("singleSymbol", "polygons");
+    let mut l = layer_of(G::Polygon);
+    (l.merged, l.inverted) = (true, true);
+    s.apply(&mut l);
+    assert!(!l.merged && !l.inverted);
+    assert_eq!(
+        s.own_merge_replaced((true, true), &l).as_deref(),
+        Some("the layer's Merge features and Fill outside, turned off: the style's renderer has neither")
+    );
+    assert_eq!(s.own_merge_replaced((false, false), &l), None);
+
+    // A wrapper with no renderer inside it draws as the layer did, said.
+    let mut report = Report::default();
+    let s = read_style(r#"<qgis><renderer-v2 type="invertedPolygonRenderer" preprocessing="0"/></qgis>"#, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none() && !s.inverted);
+    assert_eq!(texts(&report), ["its inverted polygon renderer, which has no renderer inside it to draw with"]);
 }

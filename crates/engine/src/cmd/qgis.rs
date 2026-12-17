@@ -966,6 +966,7 @@ fn add_styled_layer(
     layer.style.check_extrusion(l, name, report);
     layer.style.check_heat(l, name, report);
     layer.style.check_grouping(l, name, report);
+    layer.style.check_merged(l, name, report);
     bind_time(l, name, layer.style.time.as_deref(), report);
     Ok(Some(added_name))
 }
@@ -3523,6 +3524,7 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
         // How the layer drew its points, which the style's own of the same kind may replace
         // (said after `check_heat`).
         let before = l.aggregation.clone();
+        let merge_before = (l.merged, l.inverted);
         // Its renderer, or its own heat map, clusters or displacement, takes the place of the
         // layer's, as in QGIS: said.
         if let Some(text) = style.replaced_effect(l) {
@@ -3536,6 +3538,10 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
         style.check_extrusion(l, name, report);
         style.check_heat(l, name, report);
         style.check_grouping(l, name, report);
+        style.check_merged(l, name, report);
+        if let Some(text) = style.own_merge_replaced(merge_before, l) {
+            report.approximated(name, text);
+        }
         // The layer's own settings of the same kind, replaced by the style's where they differ:
         // said.
         if let Some(text) = style.own_effect_replaced(before.as_ref(), l) {
