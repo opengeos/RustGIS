@@ -761,21 +761,25 @@ fn outline_boxes(text: &str, px: f32, face: Face, spacing: f32) -> Vec<Vec<[f32;
 /// Where a label's letters are drawn, for a line to end at (#4825): boxes in points from the
 /// label's centre, upright, small ones along each letter's outline, and one between each two
 /// letters and between its lines, so a line doesn't pass through a gap. A background that draws is
-/// one box, short of its edge by the room a line leaves, which so ends at it.
+/// one box, short of its edge by the room a line leaves (or down to its middle), which so ends at it.
 pub(crate) fn letter_boxes(l: &PlacedLabel) -> Vec<[f32; 4]> {
     let (cx, cy) = (l.center_x(), l.y);
     if let Some(b) = background_box(l) {
-        let b = crate::repel::grown(&b, -crate::label_line::LETTER_GAP);
-        return vec![[b[0] - cx, b[1] - cy, b[2] - cx, b[3] - cy]];
+        let short = |k: usize| crate::label_line::LETTER_GAP.min((b[k + 2] - b[k]) / 2.0);
+        let (dx, dy) = (short(0), short(1));
+        return vec![[b[0] + dx - cx, b[1] + dy - cy, b[2] - dx - cx, b[3] - dy - cy]];
     }
     let px = l.size * 1.33;
+    let bold = thickening(l, px);
     let mut out: Vec<[f32; 4]> = Vec::new();
     let mut above: Option<[f32; 4]> = None;
     for (line, left, width, y) in placed_lines(l, 1.0) {
         let by = [left - cx, y - cy];
         let first = out.len();
         let mut letters: Vec<[f32; 4]> = Vec::new();
-        for ink in outline_boxes(line, px, label_face(l), l.spacing * 1.33) {
+        for mut ink in outline_boxes(line, px, label_face(l), l.spacing * 1.33) {
+            // (A synthetic bold's second strike, to the right.)
+            ink.iter_mut().for_each(|b| b[2] += bold);
             letters.extend(crate::boxes_extent(&ink).map(|b| crate::repel::moved(&b, by)));
             out.extend(ink.iter().map(|b| crate::repel::moved(b, by)));
         }
@@ -1941,6 +1945,33 @@ mod coverage_tests {
                 assert!((dx - thick * angle.cos()).abs() < 1e-3 && (dy - thick * angle.sin()).abs() < 1e-3);
                 assert!(!runs[0].decorative && runs[1].decorative, "the extra visual strike does not duplicate accessible text");
             }
+        }
+    }
+
+    /// The boxes a label's line ends by hold the second strike of a synthetic bold too (#4825).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn letter_boxes_hold_a_synthetic_bolds_second_strike() {
+        if std::env::var_os("RUSTGIS_BOLD_BOXES_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "text::coverage_tests::letter_boxes_hold_a_synthetic_bolds_second_strike", "--nocapture"])
+                .env("RUSTGIS_BOLD_BOXES_CHILD", "1")
+                .env("RUSTGIS_BUILTIN_FONTS", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        for bold in [false, true] {
+            let mut label = crate::tests::label("l", 100.0, None, 0.0);
+            (label.y, label.size, label.bold, label.halo) = (100.0, 72.0, bold, None);
+            assert_eq!(super::thickening(&label, label.size * 1.33) > 1.0, bold);
+            let mut pm = crate::Canvas::new(200, 200).unwrap();
+            super::draw(&mut pm, &label, 1.0);
+            let inked = pm.pixels().pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 127).map(|(i, _)| i % 200);
+            let ink = inked.max().unwrap() as f32 + 1.0;
+            let boxes = crate::boxes_extent(&super::letter_boxes(&label)).unwrap()[2] + label.center_x();
+            assert!((ink - boxes).abs() < 1.0, "bold {bold}: ink to {ink}, boxes to {boxes}");
         }
     }
 

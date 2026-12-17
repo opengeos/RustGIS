@@ -93,22 +93,23 @@ impl Letters {
         if len > 0.0 { at((gone / len).min(1.0)) } else { from }
     }
 
-    /// The line from a label's feature to its letters, `edge` being the one to the nearest edge of
-    /// its text's boxes: towards the middle of the name when that is at most `most` long (if it has a
-    /// limit) and `clear`, else to the nearest letter, or `edge` where only that is clear.
-    pub(crate) fn line(&self, edge: [f32; 4], most: Option<f32>, mut clear: impl FnMut(&[f32; 4]) -> bool) -> Option<[f32; 4]> {
-        let from = [edge[0], edge[1]];
-        let to = self.towards_middle(from);
-        let aimed = [from[0], from[1], to[0], to[1]];
+    /// The line from a label's feature to its letters, `placed` being the one it was placed with (to
+    /// the nearest edge of its text's boxes): towards the middle of the name, else to the nearest
+    /// letter, each where it is at most `most` long (if it has a limit) and known to be `clear`.
+    /// Where neither is, `placed`, the one the label was accepted there with.
+    pub(crate) fn line(&self, placed: [f32; 4], most: Option<f32>, mut clear: impl FnMut(&[f32; 4]) -> bool) -> Option<[f32; 4]> {
+        let from = [placed[0], placed[1]];
         let long = |l: &[f32; 4]| (l[2] - l[0]).hypot(l[3] - l[1]);
-        let line = if most.is_none_or(|most| long(&aimed) <= most) && clear(&aimed) {
-            aimed
-        } else {
+        let mut fits = |[x, y]: [f32; 2]| {
+            let line = [from[0], from[1], x, y];
+            (most.is_none_or(|most| long(&line) <= most) && clear(&line)).then_some(line)
+        };
+        let near = || {
             let (off, to) = self.nearest(from)?;
             let t = (off - LETTER_GAP).max(0.0) / off.max(f32::EPSILON);
-            let near = [from[0], from[1], from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
-            if !clear(&near) && clear(&edge) { edge } else { near }
+            Some([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t])
         };
+        let line = fits(self.towards_middle(from)).or_else(|| near().and_then(&mut fits)).unwrap_or(placed);
         (long(&line) >= 0.5).then_some(line)
     }
 }
@@ -160,10 +161,11 @@ impl Ground {
         (!out.is_empty()).then_some(Ground(out))
     }
 
-    /// Moved into another view by `at`; a place it doesn't reach (behind the camera) is dropped.
-    pub(crate) fn turned(&self, at: impl Fn(f32, f32) -> Option<(f32, f32)>) -> Ground {
-        let ring = |ring: &[(f32, f32)]| ring.iter().filter_map(|&(x, y)| at(x, y)).collect::<Vec<_>>();
-        Ground(self.0.iter().map(|(_, r)| ring(r)).map(|r| (round(&r), r)).collect())
+    /// Moved into another view by `at`. None where `at` doesn't reach all of it (a place behind the
+    /// camera): what is left would be another shape.
+    pub(crate) fn turned(&self, at: impl Fn(f32, f32) -> Option<(f32, f32)>) -> Option<Ground> {
+        let ring = |ring: &[(f32, f32)]| ring.iter().map(|&(x, y)| at(x, y)).collect::<Option<Vec<_>>>();
+        self.0.iter().map(|(_, r)| ring(r).map(|r| (round(&r), r))).collect::<Option<_>>().map(Ground)
     }
 
     pub(crate) fn bytes(&self) -> usize {

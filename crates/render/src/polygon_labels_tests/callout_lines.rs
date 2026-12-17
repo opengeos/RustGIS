@@ -58,9 +58,14 @@ fn a_line_aims_at_the_middle_of_the_name_and_ends_by_its_letters() {
         let gap = from_ink(&l, [line[2], line[3]]);
         assert!((HALF_MM - 0.6..HALF_MM + 0.6).contains(&gap), "{to:?}: {gap} points from the letters");
         assert_eq!(callout_to(&l), l.collide.callout, "{to:?}: as a drag shows it");
-        // Longer than its callout may be: to the nearest letter, all the way.
+        // The first in another name's way: to the nearest letter, all the way.
         let edge = callout_line(&text_edges(&l), [line[0], line[1]]).expect("past the text");
-        let near = label_line::Letters::of(&l).line(edge, Some(1.0), |_| true).expect("a line");
+        let mut tried = 0;
+        let second = |_: &[f32; 4]| {
+            tried += 1;
+            tried == 2
+        };
+        let near = label_line::Letters::of(&l).line(edge, None, second).expect("a line");
         let gap = from_ink(&l, [near[2], near[3]]);
         assert!((HALF_MM - 0.6..HALF_MM + 0.6).contains(&gap), "{to:?}: {gap} points from the nearest letter");
     }
@@ -148,7 +153,8 @@ fn a_name_mostly_over_its_own_polygon_has_no_line() {
     }
 }
 
-/// Repel draws no line from a name it leaves mostly over its own polygon either.
+/// Repel draws no line from a name it leaves mostly over its own polygon either, nor does a lock
+/// that keeps the name there; the lines it draws stay as they were, locked.
 #[test]
 fn repel_draws_no_line_over_a_names_own_polygon() {
     let lines = |half: f64| {
@@ -160,8 +166,21 @@ fn repel_draws_no_line_over_a_names_own_polygon() {
         }
         l.touch_geometry();
         l.labels.default.repel = Some(rustgis_map::LabelRepel::default());
-        let labels = render(&mut m, &view()).unwrap().labels;
-        (labels.len(), labels.iter().filter(|l| l.collide.callout.is_some()).count())
+        let free: Vec<_> = render(&mut m, &view()).unwrap().labels.iter().map(|l| l.collide.callout).collect();
+        m.label_display.locked = true;
+        for _ in 0..2 {
+            let labels = render(&mut m, &view()).unwrap().labels;
+            assert_eq!(labels.len(), free.len());
+            for l in &labels {
+                let (line, dot) = (l.collide.callout, l.collide.callout_dot);
+                let same = |f: &&Option<[f32; 4]>| match (f, line) {
+                    (Some(f), Some(line)) => f.iter().zip(line).all(|(a, b)| (a - b).abs() < 0.05),
+                    (f, line) => f.is_none() && line.is_none(),
+                };
+                assert!(dot && free.iter().any(|f| same(&f)), "{line:?} locked, {free:?} before");
+            }
+        }
+        (free.len(), free.iter().flatten().count())
     };
     let (shown, lined) = lines(0.006);
     assert!(shown == 7 && lined > 1, "past a small polygon: {shown}, {lined} with a line");
@@ -195,4 +214,103 @@ fn repel_keeps_names_off_the_dots() {
             assert!(!covers, "{} over the dot of {}", other.text, l.text);
         }
     }
+}
+
+/// A label raised onto its block's roof, or lifted onto the relief, takes its polygon along: it is
+/// as much over it as on the ground.
+#[test]
+fn a_raised_names_polygon_rises_with_it() {
+    let camera = Camera { center: c(0.0, 0.0), res: 600.0, bearing: 0.0, pitch: 45.0 };
+    let v = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+    let (mut blocks, id) = map(Geometry::Polygon(vec![vec![square(0.0, 0.0, 0.1)]]), false);
+    let layer = blocks.layer_mut(id).unwrap();
+    layer.extrusion = Some(rustgis_map::effects::Extrusion { field: None, height: 60_000.0, factor: 1.0, ..Default::default() });
+    let fid = layer.dataset.features.first().unwrap().id;
+    let mut hill = crate::tests::hill_map();
+    let source = rustgis_map::view::TerrainSource::Layer("dem".into());
+    hill.view.terrain = Some(rustgis_map::view::Terrain { source, exaggeration: 8.0, block: None, water: None });
+    let relief = terrain::Ground::of(&hill, &camera).unwrap();
+    for roof in [true, false] {
+        let label = PlacedLabel { y: 150.0, ..crate::tests::label("Lake", 200.0, None, 0.0) };
+        let [x0, y0, x1, y1] = label_extent(&label).unwrap();
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let outline = vec![corners.map(|[x, y]| (f64::from(x), f64::from(y))).to_vec()];
+        let ground = label_line::Ground::of(std::iter::once(outline)).map(std::sync::Arc::new);
+        let mut raised = vec![Candidate { ground, ..(label, 1.0, (id, fid, 0, 0)).into() }];
+        if roof {
+            raise_labels(&blocks, &v, &mut raised);
+        } else {
+            lift_labels(&v, &relief, &mut raised);
+        }
+        let Candidate { label, ground: Some(ground), .. } = &raised[0] else { panic!("its polygon kept") };
+        assert!(label.y < 150.0 - (y1 - y0), "roof {roof}: raised past its own height, to {}", label.y);
+        assert!(ground.holds_half(&text_edges(label)), "roof {roof}");
+    }
+}
+
+/// Where another name is in the way of both the line to the middle and the one to the nearest
+/// letter, or whether one is can't be told within the looks left, or neither is within the
+/// callout's longest, the line stays as the label was placed with it.
+#[test]
+fn a_line_that_no_route_is_known_to_be_clear_for_stays_as_placed() {
+    let name = PlacedLabel { y: 100.0, ..crate::tests::label("Lagoa Grande", 300.0, None, 0.0) };
+    let extent = label_extent(&name).unwrap();
+    let from = [extent[0] - 60.0, 160.0];
+    let line = callout_line(&text_edges(&name), from).unwrap();
+    let relative = [line[0] - name.x, line[1] - name.y, line[2] - name.x, line[3] - name.y];
+    let name = PlacedLabel { collide: rustgis_tiles::Collide { callout: Some(relative), ..name.collide }, ..name };
+    let drawn = |others: &[(f32, f32)], most: Option<f32>, looks: u64| {
+        let key = |i: u64| (1, i, 0, 0);
+        let place = rustgis_map::LockedPlace { place: 0, callout: None, lines: 0 };
+        let (labels, unplaced, unplaced_layers) = (Vec::new(), Vec::new(), Vec::new());
+        let mut out = Placement { labels, unplaced, unplaced_layers, keys: Vec::new(), line_anchors: Vec::new() };
+        out.labels.push(name.clone());
+        out.labels.extend(others.iter().map(|&(x, y)| PlacedLabel { y, ..crate::tests::label("Vau", x, None, 0.0) }));
+        out.keys = (0..out.labels.len() as u64).map(|i| (key(i), place)).collect();
+        let most = most.map(|m| (key(0), m)).into_iter().collect();
+        draw_to_letters(&mut out, &most, looks, 600.0, 400.0);
+        out.labels[0].collide.callout.unwrap()
+    };
+    let far = [(60.0, 350.0)];
+    let aimed = drawn(&far, None, 1_000);
+    assert_ne!(aimed, relative, "with nothing in its way: to the middle");
+    let long = |l: [f32; 4]| (l[2] - l[0]).hypot(l[3] - l[1]);
+    let near = drawn(&far, Some(long(aimed) - 1.0), 1_000);
+    assert!(near != relative && near != aimed, "longer than its callout may be: to the nearest letter");
+    assert_eq!(drawn(&far, Some(long(near) - 0.5), 1_000), relative, "both longer");
+    // A name over the line to the middle, and looks for none of the cells it goes through.
+    let mid = [name.x + (aimed[0] + aimed[2]) / 2.0, name.y + (aimed[1] + aimed[3]) / 2.0];
+    assert!(![aimed, relative].contains(&drawn(&[(mid[0] + 8.0, mid[1])], None, 1_000)), "in the way of the first");
+    assert_eq!(drawn(&[(mid[0] + 8.0, mid[1])], None, 1), relative, "not looked for");
+    assert_eq!(drawn(&[(from[0] + 8.0, from[1] - 12.0)], None, 1_000), relative, "in the way of both");
+}
+
+/// A polygon with a place the tilted view doesn't reach is not told by the rest of it: the name
+/// keeps its line.
+#[test]
+fn a_polygon_past_the_horizon_is_not_taken_for_what_is_left_of_it() {
+    // Its far corner, out of reach, keeps its top side off the name; without it the side cuts in.
+    let label = PlacedLabel { y: 150.0, ..crate::tests::label("Lake", 200.0, None, 0.0) };
+    let outline = vec![vec![(0.0, 100.0), (0.0, 300.0), (400.0, 300.0), (400.0, 100.0), (200.0, 400.0)]];
+    let ground = || label_line::Ground::of(std::iter::once(outline.clone())).map(std::sync::Arc::new);
+    assert!(!ground().unwrap().holds_half(&text_edges(&label)), "above its top side");
+    let turned = |reach: f32| {
+        let c = Candidate { ground: ground(), ..(label.clone(), 1.0, (1, 1, 0, 0)).into() };
+        let at = move |x: f32, y: f32| (y < reach).then_some((x, y));
+        tilt_candidate(c, &at).unwrap().ground
+    };
+    assert_eq!(turned(500.0), ground(), "all of it in reach");
+    assert!(turned(350.0).is_none_or(|g| !g.holds_half(&text_edges(&label))), "over what is left of it");
+}
+
+/// A background narrower than the room a line leaves on both its sides still has a line to it.
+#[test]
+fn a_narrow_background_still_has_a_line_to_it() {
+    let mut l = PlacedLabel { size: 4.0, ..crate::tests::label("i", 200.0, None, 0.0) };
+    l.background = Some(rustgis_map::LabelBackground { padding: [0.0; 2], ..Default::default() });
+    let b = text::letter_boxes(&l);
+    assert!(b.iter().all(|b| b[0] <= b[2] && b[1] <= b[3]), "{b:?}");
+    let edge = text::background_box(&l).unwrap()[0];
+    let line = label_line::Letters::of(&l).line([100.0, l.y, 150.0, l.y], None, |_| true).unwrap();
+    assert!((line[2] - edge).abs() < HALF_MM, "{line:?} to its edge at {edge}");
 }

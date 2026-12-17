@@ -858,7 +858,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
     // nothing fixed and not its own point (the room round the boxes a little short, as the steps
     // leave it). (Its looks have a bound of their own, as many as the steps': one past it keeps
     // none moved, as a check not finished can't say one is clear.)
-    let mut kept: Vec<[f32; 4]> = Vec::new();
+    let mut kept: Vec<(usize, [f32; 4])> = Vec::new();
     // (A line is the first of its label's that is clear of the texts kept.)
     let (mut kept_texts, mut kept_lines): (Vec<[f32; 4]>, Vec<[Line; 2]>) = (Vec::new(), Vec::new());
     let mut kept_dots: Vec<[f32; 2]> = Vec::new();
@@ -881,7 +881,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
         let text = moved(&m.text, at[i]);
         let own = m.own.is_some_and(|own| overlaps(&grown(&text, -TOLERANCE), &own));
         let out_of_view = !overlaps(&text, &[0.0, 0.0, w, h]);
-        if out_of_view || !hits.is_empty() || own || kept.iter().any(|k| overlaps(&b, k)) {
+        if out_of_view || !hits.is_empty() || own || kept.iter().any(|(_, k)| overlaps(&b, k)) {
             out.push(None);
             continue;
         }
@@ -890,7 +890,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
         let dot = lines.filter(|_| m.dot).map(|_| m.feature);
         let mut through = kept_lines.iter().any(|l| l.iter().all(|l| runs_through(l, &edges)))
             || kept_dots.iter().any(|&d| overlaps(&b, &m.off_dot(d, TOLERANCE)))
-            || dot.is_some_and(|d| kept.iter().any(|k| overlaps(k, &m.off_dot(d, TOLERANCE))));
+            || dot.is_some_and(|d| kept.iter().any(|(k, b)| overlaps(b, &movers[*k].off_dot(d, TOLERANCE))));
         if let Some(both) = &mut lines {
             let mut clear = [true; 2];
             for (line, clear) in both.iter().zip(&mut clear) {
@@ -915,7 +915,7 @@ pub(crate) fn repel(movers: &[Mover], fixed: &Fixed<'_>, texts: &Texts<'_>, w: f
             let clear = l.map(|l| !runs_through(&l, &edges));
             *l = [l[usize::from(!clear[0])], l[usize::from(clear[1])]];
         }
-        kept.push(b);
+        kept.push((i, b));
         kept_texts.push(edges);
         kept_lines.extend(lines);
         kept_dots.extend(dot);
@@ -957,6 +957,24 @@ mod tests {
         /// The line it is moved by, if one is drawn.
         fn line(&self, by: [f32; 2]) -> Option<Line> {
             self.lines(by).map(|l| l[0])
+        }
+    }
+
+    /// A text keeps off the dot of a polygon's label by its own class's room, whichever of the two
+    /// comes first.
+    #[test]
+    fn a_text_by_a_dot_is_kept_by_its_own_room_in_either_order() {
+        let direction = RepelDirection::Y;
+        let repel = |point_padding| LabelRepel { point_padding, direction, max_overlaps: None, ..LabelRepel::default() };
+        let text = Mover { weight: 255, repel: repel(0.0), ..mover([107.0, 95.0, 117.0, 105.0]) };
+        let polygon = Mover { weight: 0, dot: true, repel: repel(20.0), ..mover([70.0, 94.0, 130.0, 106.0]) };
+        for movers in [[text.clone(), polygon.clone()], [polygon, text]] {
+            let (spots, _) = super::repel(&movers, &none, &|_, _, _| 0, 400.0, 300.0);
+            for (m, spot) in movers.iter().zip(&spots) {
+                let spot = spot.unwrap_or_else(|| panic!("left out, dot {}: {spots:?}", m.dot));
+                assert!(!m.dot || m.line(spot.by).is_some(), "moved off, with a line from its dot: {spot:?}");
+                assert!(m.dot || spot.by[0].hypot(spot.by[1]) < 4.0, "by the dot still: {spot:?}");
+            }
         }
     }
 

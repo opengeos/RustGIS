@@ -3142,7 +3142,7 @@ struct Candidate {
 
 /// Moves a label's polygon as `at` moves the label into another view or onto its ground.
 fn turn_ground(ground: &mut Option<std::sync::Arc<label_line::Ground>>, at: impl Fn(f32, f32) -> Option<(f32, f32)>) {
-    *ground = ground.take().map(|g| std::sync::Arc::new(g.turned(at)));
+    *ground = ground.take().and_then(|g| g.turned(at)).map(std::sync::Arc::new);
 }
 
 impl Candidate {
@@ -11761,8 +11761,10 @@ const MOST_LINE_LOOKS: u64 = 2_000_000;
 
 /// Draws the line of each placed label that has one to its letters (#4825): towards the middle of
 /// its name, or, where that would cross the text of another label or is longer than the label's
-/// `most`, to the nearest of them. (Past [`MOST_LINE_LOOKS`], the others stay as they were placed.)
-fn draw_to_letters(out: &mut Placement, most: &std::collections::HashMap<rustgis_map::LabelKey, f32>, w: f32, h: f32) {
+/// `most`, to the nearest of them. One neither will do for, or can't be told to within the `looks`
+/// left, stays as it was placed. (Each line takes about a tenth of a millisecond, its letters'
+/// outlines most of it; whether the frame was asked to stop isn't looked at.)
+fn draw_to_letters(out: &mut Placement, most: &std::collections::HashMap<rustgis_map::LabelKey, f32>, mut looks: u64, w: f32, h: f32) {
     if out.labels.iter().all(|l| l.collide.callout.is_none()) {
         return;
     }
@@ -11775,7 +11777,7 @@ fn draw_to_letters(out: &mut Placement, most: &std::collections::HashMap<rustgis
         }
     }
     let fixed = out.labels.len().saturating_sub(out.keys.len());
-    let (mut found, mut looks) = (Vec::new(), MOST_LINE_LOOKS);
+    let mut found = Vec::new();
     for (i, l) in out.labels.iter_mut().enumerate() {
         let Some([x0, y0, x1, y1]) = l.collide.callout.filter(|_| looks > 0) else { continue };
         let most = i.checked_sub(fixed).and_then(|k| out.keys.get(k)).and_then(|(key, _)| most.get(key)).copied();
@@ -11784,8 +11786,10 @@ fn draw_to_letters(out: &mut Placement, most: &std::collections::HashMap<rustgis
             let looked = texts.each_hit(&repel::extent(line), &mut found, looks, |k, b| {
                 through |= owners.get(k) != Some(&i) && repel::runs_through(line, b);
             });
+            // (Past them, the look stopped short and told none.)
+            let whole = looked <= looks;
             looks = looks.saturating_sub(looked);
-            !through
+            whole && !through
         };
         let line = label_line::Letters::of(l).line([l.x + x0, l.y + y0, l.x + x1, l.y + y1], most, clear);
         l.collide.callout = line.map(|line| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
@@ -12281,7 +12285,7 @@ fn place_labels_with_previews(
     }
     out.unplaced = unplaced;
     repelled.apply(&mut out, &obstacles, w, h, show_unplaced);
-    draw_to_letters(&mut out, &longest, w, h);
+    draw_to_letters(&mut out, &longest, MOST_LINE_LOOKS, w, h);
     out
 }
 
