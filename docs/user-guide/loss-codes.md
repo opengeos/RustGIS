@@ -564,9 +564,9 @@ with details of their own (a route is read as a line, without its points' names 
 
 ### `dropped.elevation-tiles` { #dropped.elevation-tiles }
 
-Elevation tiles that were asked for couldn't be read, or were not heights, so their cells have no value in the elevation raster made from them.
+Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.
 
-**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when a tile of the box fails (a server that errors or has none there), doesn't arrive within two minutes, or isn't a picture of heights. The notice gives how many tiles of how many, and the cells they cover have no value. Where no tile at all can be read, the command stops with an error instead.
+**Where you see it:** Elevation From Tiles (`raster.elevationFromTiles`), when a tile of the box fails (a server that errors or has none there), doesn't arrive within two minutes, or isn't a picture of heights; the tile notice gives how many tiles of how many, and the cells they cover have no value. It is also shown when tiles read hold pixels that are not opaque, which are not heights: their cells have no value and a separate notice gives how many cells were skipped. Where no tile can be read, or no opaque height is found, the command stops with an error instead.
 
 **What to do:** Check the tiles address and that its server has tiles over the box, then make the raster again; a tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for). A smaller bbox or a lower zoom asks for fewer tiles.
 

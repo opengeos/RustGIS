@@ -218,8 +218,8 @@ fn a_typed_crs_with_a_caveat_is_said() {
     assert!(said.iter().any(|n| n.text.contains("NTv2 transformation to WGS 84 (conus)")), "{said:?}");
 }
 
-/// A box reaching past the tiles' latitudes is cut, and the notice says so; the address's query key
-/// stays out of the answer.
+/// A box reaching past the tiles' latitudes is cut, and the notice says so; userinfo, fragments
+/// and secret query keys stay out of the answer while plain query parameters stay.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_box_past_the_tiles_is_cut_and_said_and_a_key_is_kept_out() {
@@ -232,10 +232,15 @@ fn a_box_past_the_tiles_is_cut_and_said_and_a_key_is_kept_out() {
     let out = s
         .run(
             "raster.elevationFromTiles",
-            &json!({"bbox": [10.0, 84.9, 10.5, 89.0], "zoom": 3, "crs": 3857, "cellSize": 20000, "tiles": "https://example.org/{z}/{x}/{y}.png?key=SECRETKEY", "name": "polar"}),
-        );
+            &json!({"bbox": [10.0, 84.9, 10.5, 89.0], "zoom": 3, "crs": 3857, "cellSize": 20000, "tiles": "https://user:secretpass@example.org/{z}/{x}/{y}.png?key=SECRETKEY&v=1#token=FRAGSECRET", "name": "polar"}),
+        )
+        .unwrap();
     let shown = format!("{out:?}");
     assert!(!shown.contains("SECRETKEY"), "{shown}");
+    assert!(!shown.contains("secretpass"), "{shown}");
+    assert!(!shown.contains("user:"), "{shown}");
+    assert!(!shown.contains("FRAGSECRET"), "{shown}");
+    assert!(shown.contains("v=1"), "{shown}");
     let notices = s.notices_since(mark);
     let cut: Vec<_> = notices.iter().filter(|n| n.text.contains("so it was cut there")).collect();
     assert!(cut.len() == 1 && cut[0].loss() == Some(rustgis_data::loss::LossCode::ChangedElevationBox), "{notices:?}");
@@ -266,4 +271,64 @@ fn transparent_pixels_are_not_heights_and_are_counted() {
     let said = s.notices_since(mark);
     let note = said.iter().find(|n| n.text.contains("were not opaque")).unwrap_or_else(|| panic!("{said:?}"));
     assert_eq!(note.loss(), Some(rustgis_data::loss::LossCode::DroppedElevationTiles));
+}
+
+/// Tiles with no opaque pixels at all hold no usable heights: refuse with an error instead of
+/// adding an empty all-NaN raster layer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn all_transparent_tiles_are_an_error() {
+    if isolate_process_test("tests::elevation_tiles::all_transparent_tiles_are_an_error") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| {
+        let pm = tiny_skia::Pixmap::new(256, 256).unwrap();
+        done(Ok(pm.encode_png().unwrap()));
+    });
+    let mut s = Session::new(Project::default());
+    let layers = s.map().layers.len();
+    let e = s.run("raster.elevationFromTiles", &params()).unwrap_err().to_string();
+    assert!(e.contains("no elevation tile held any opaque heights"), "{e}");
+    assert_eq!(s.map().layers.len(), layers, "no layer is made");
+}
+
+/// A feet-based projected CRS converts the default ground cell spacing from metres into feet.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn default_cell_size_uses_projected_crs_units() {
+    if isolate_process_test("tests::elevation_tiles::default_cell_size_uses_projected_crs_units") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| done(Ok(tile_png(50.0))));
+    let mut s = Session::new(Project::default());
+    // EPSG:2263 is NAD83 / New York Long Island (ftUS). At lat ~40.72 and zoom 12, 256-cell tiles
+    // have ground cells around 28.9 m (~95 ftUS).
+    s.run(
+        "raster.elevationFromTiles",
+        &json!({"bbox": [-74.0, 40.7, -73.96, 40.74], "zoom": 12, "crs": 2263, "tiles": TILES, "name": "nyc"}),
+    )
+    .unwrap();
+    let r = s.map().layer_by_name("nyc").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert_eq!(r.crs, rustgis_data::raster::Crs::Epsg(2263));
+    assert!((r.transform.pixel_width - 95.0).abs() < 2.0, "expected ~95 ftUS, got {}", r.transform.pixel_width);
+}
+
+/// When `cellSize` is omitted, the default output spacing matches the decoded tile side (512-cell
+/// tiles give half the spacing of 256-cell tiles).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn default_cell_size_follows_decoded_tile_side() {
+    if isolate_process_test("tests::elevation_tiles::default_cell_size_follows_decoded_tile_side") {
+        return;
+    }
+    let tile_512 = picture(512);
+    crate::render::rustgis_tiles::cache::set_fetcher(move |_, done| done(Ok(tile_512.clone())));
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("raster.elevationFromTiles", &params()).unwrap();
+    let r = s.map().layer_by_name("dem").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    // At lat 45.02 and zoom 12, a 512-cell tile has ground cells around 13.5 m (half of 27 m).
+    assert!((r.transform.pixel_width - 13.5).abs() < 0.5, "expected ~13.5 m, got {}", r.transform.pixel_width);
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("about 13.5 m")), "{notices:?}");
 }

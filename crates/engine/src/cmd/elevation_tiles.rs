@@ -22,7 +22,7 @@ pub fn commands() -> Vec<C> {
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .raster("Elevation From Tiles", elevation_work)
             .params(
-                r#"{"bbox"?: [west, south, east, north] in degrees | "view" (default), "zoom"?: a whole number from 0 to 18 (default: the finest zoom the source has, 15 for the default one, that keeps the box to at most 240 tiles), "tiles"?: an elevation tile address with {z}, {x} and {y} (default: the Terrarium tiles of the source catalogue's Elevation group), "encoding"?: "terrarium"|"mapbox" (tiles; default terrarium), "crs"?: EPSG code or "EPSG:n" of the output (default: the WGS 84 UTM zone of the box's centre; Web Mercator cells are larger than the ground they cover, so slope and viewshed read too low there), "cellSize"?: a number in the output's units (default: about a tile cell's size on the ground at the box's centre), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band: heights in metres, with no value where a tile couldn't be read"#,
+                r#"{"bbox"?: [west, south, east, north] in degrees | "view" (default), "zoom"?: a whole number from 0 to 18 (default: the finest zoom the source has, 15 for the default one, that keeps the box to at most 240 tiles, fewer on a low-memory machine), "tiles"?: an elevation tile address with {z}, {x} and {y} (default: the Terrarium tiles of the source catalogue's Elevation group), "encoding"?: "terrarium"|"mapbox" (tiles; default terrarium), "crs"?: EPSG code or "EPSG:n" of the output (default: the WGS 84 UTM zone of the box's centre; Web Mercator cells are larger than the ground they cover, so slope and viewshed read too low there), "cellSize"?: a number in the output's units (default: about a tile cell's size on the ground at the box's centre), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band: heights in metres, with no value where a tile couldn't be read"#,
             ),
     ]
 }
@@ -100,7 +100,12 @@ mod desktop {
         columns: (u32, u32),
         rows: (u32, u32),
         bbox: [f64; 4],
-        grid: warp::Grid,
+        crs: Crs,
+        bounds: [f64; 4],
+        /// Built upfront when `cellSize` was given; otherwise finalised once the first tile's side is known.
+        grid: Option<warp::Grid>,
+        /// Planned cell cap for this run (bounded by available memory, up to [`MAX_CELLS`]).
+        max_cells: u64,
         name: String,
         /// What to say of a typed `crs` that is read with a caveat.
         warning: Option<Note>,
@@ -112,7 +117,7 @@ mod desktop {
         let plan = plan(s, p)?;
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let (mosaic, mut notes) = read_tiles(&plan)?;
+            let (mosaic, side, mut notes) = read_tiles(&plan)?;
             notes.extend(plan.warning.clone());
             if plan.cut {
                 notes.push(Note::loss(
@@ -124,22 +129,30 @@ mod desktop {
                 ),
                 ));
             }
+            let cell_m = ground_cell(plan.zoom, side, centre_lat(plan.bbox));
+            let grid = match plan.grid {
+                Some(g) => g,
+                None => {
+                    let cell = default_cell_in(plan.crs, cell_m);
+                    build_grid(plan.bounds, plan.crs, cell, plan.max_cells)?
+                }
+            };
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let raster = warp::project(&mosaic, &plan.grid, warp::Method::Sample(warp::Resampling::Bilinear), plan.name.clone())?;
-            let cell = ground_cell(plan.zoom, tile_size_of(&mosaic, &plan), centre_lat(plan.bbox));
+            let raster = warp::project(&mosaic, &grid, warp::Method::Sample(warp::Resampling::Bilinear), plan.name.clone())?;
+            // Release the Web Mercator mosaic before encoding the projected raster, keeping peak around 2x output.
+            drop(mosaic);
             notes.push(Note::plain(format!(
                 "{}: elevation tiles at zoom {} have cells about {} m across on the ground here; the data behind them is often coarser, \
                  especially at high zooms",
                 plan.name,
                 plan.zoom,
-                round_to(cell, 3)
+                round_to(cell_m, 3)
             )));
-            // A key in the address's query stays out of the answer.
-            let mut shown = plan.tiles.clone();
-            rustgis_data::address::redact_query(&mut shown);
+            // Keep user-info, fragments, secret query parameters and capability wrappers out of the answer.
+            let shown = crate::sources::redact_output(&plan.tiles);
             let info = json!({
                 "bbox": plan.bbox, "zoom": plan.zoom, "tiles": shown, "encoding": plan.encoding.code(),
-                "crs": plan.grid.crs.label(), "cellSize": [plan.grid.cell_x, plan.grid.cell_y],
+                "crs": grid.crs.label(), "cellSize": [grid.cell_x, grid.cell_y],
             });
             made_noted(raster, notes, info, |_| {})
         }))
@@ -230,30 +243,49 @@ mod desktop {
             Some(c) => c,
             None => utm(lon, lat)?,
         };
-        let default_cell = ground_cell(zoom, 256, lat);
-        let cell = match p.get("cellSize").filter(|v| !v.is_null()) {
-            None => {
-                // In degrees a cell is the ground size over a degree's length, else in the system's metres.
-                if crs.is_geographic() { default_cell / 111_320.0 } else { default_cell }
+        // Peak holds two Float32 grids at once (mosaic + output during projection, or output + encoded TIFF).
+        let max_cells = rustgis_data::memory::planned(4_000_000, MAX_CELLS as usize, 8) as u64;
+        let bounds = warp::bounds_in(bbox, crs)?;
+        let grid = match p.get("cellSize").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let cell = v.as_f64().filter(|c| c.is_finite() && *c > 0.0).ok_or("cellSize is a size above 0, in the output's units")?;
+                Some(build_grid(bounds, crs, cell, max_cells)?)
             }
-            Some(v) => v.as_f64().filter(|c| c.is_finite() && *c > 0.0).ok_or("cellSize is a size above 0, in the output's units")?,
         };
-        let [x0, y0, x1, y1] = warp::bounds_in(bbox, crs)?;
-        let min_x = (x0 / cell).floor() * cell;
-        let max_y = (y1 / cell).ceil() * cell;
-        let (width, height) = (((x1 - min_x) / cell).ceil(), ((max_y - y0) / cell).ceil());
-        if !(width >= 1.0 && height >= 1.0) || width * height > MAX_CELLS as f64 {
-            return Err(format!(
-                "the output would be {} × {} cells, and a run makes at most {MAX_CELLS}: give a larger cellSize or a smaller bbox",
-                width, height
-            ));
-        }
-        let grid = warp::Grid { crs, min_x, max_y, cell_x: cell, cell_y: cell, width: width as usize, height: height as usize };
         let name = match p.get("name").filter(|v| !v.is_null()) {
             None => "Elevation".to_string(),
             Some(v) => super::super::within("name", "the output's name", v.as_str().ok_or("name is text")?.trim(), 200)?,
         };
-        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, grid, name, warning, cut })
+        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, crs, bounds, grid, max_cells, name, warning, cut })
+    }
+
+    /// Converts a ground spacing in metres into `crs`'s own horizontal units.
+    fn default_cell_in(crs: Crs, metres: f64) -> f64 {
+        if crs.is_geographic() {
+            let deg_per_unit = crs.degrees_per_unit();
+            let factor = if deg_per_unit.is_finite() && deg_per_unit > 0.0 { deg_per_unit } else { 1.0 };
+            metres / (111_320.0 * factor)
+        } else {
+            metres / crs.metres_per_unit()
+        }
+    }
+
+    /// Builds and validates the output grid over `bounds` at `cell` spacing, bounded by `max_cells`.
+    fn build_grid([x0, y0, x1, y1]: [f64; 4], crs: Crs, cell: f64, max_cells: u64) -> Result<warp::Grid, String> {
+        if !cell.is_finite() || cell <= 0.0 {
+            return Err("cellSize is a size above 0, in the output's units".into());
+        }
+        let min_x = (x0 / cell).floor() * cell;
+        let max_y = (y1 / cell).ceil() * cell;
+        let (width, height) = (((x1 - min_x) / cell).ceil(), ((max_y - y0) / cell).ceil());
+        if !(width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0) || width * height > max_cells as f64 {
+            return Err(format!(
+                "the output would be {} × {} cells, and a run makes at most {max_cells}: give a larger cellSize or a smaller bbox",
+                width, height
+            ));
+        }
+        Ok(warp::Grid { crs, min_x, max_y, cell_x: cell, cell_y: cell, width: width as usize, height: height as usize })
     }
 
     /// The default source's address and finest zoom: the source catalogue's Elevation group.
@@ -316,11 +348,6 @@ mod desktop {
         (x * k).round() / k
     }
 
-    /// The tile size the mosaic was made from (its width over its columns).
-    fn tile_size_of(mosaic: &Raster, plan: &Plan) -> u32 {
-        mosaic.width / (plan.columns.1 - plan.columns.0 + 1).max(1)
-    }
-
     /// What became of one tile of the run.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Tile {
@@ -338,13 +365,16 @@ mod desktop {
     /// Puts the heights of tile `i` (of `columns` across) into the mosaic, made from the first
     /// tile's size, and keeps nothing of the picture: a source answering with huge pictures can't
     /// make a run hold them all.
+    #[expect(clippy::too_many_arguments, reason = "internal tile decoder helper passing run state")]
     fn place(
         payload: &Payload,
         i: usize,
         (columns, rows): (usize, usize),
         encoding: TerrainEncoding,
+        max_cells: u64,
         mosaic: &mut Option<(usize, Vec<f32>)>,
         transparent: &mut usize,
+        opaque: &mut usize,
     ) -> Result<Tile, String> {
         let Payload::Image(pm) = payload else { return Ok(Tile::NotHeights) };
         let (w, h) = (pm.width(), pm.height());
@@ -354,7 +384,7 @@ mod desktop {
         let side = w as usize;
         if mosaic.is_none() {
             let (width, height) = (columns.saturating_mul(side), rows.saturating_mul(side));
-            if (width as u64).saturating_mul(height as u64) > MAX_CELLS {
+            if (width as u64).saturating_mul(height as u64) > max_cells {
                 return Err(format!("{width} × {height} cells are more than a run joins: give a lower zoom or a smaller bbox"));
             }
             *mosaic = Some((side, vec![f32::NAN; width * height]));
@@ -375,14 +405,16 @@ mod desktop {
             }
             if let Some(cell) = band.get_mut((row * side + ty) * width + col * side + tx) {
                 *cell = encoding.height(c.red(), c.green(), c.blue()) as f32;
+                *opaque += 1;
             }
         }
         Ok(Tile::Read)
     }
 
     /// Reads the tiles, waiting for those on their way, and joins their heights into one raster in
-    /// Web Mercator: NaN where a tile wasn't read. With the notices for tiles that couldn't be.
-    fn read_tiles(plan: &Plan) -> Result<(Raster, Vec<Note>), String> {
+    /// Web Mercator: NaN where a tile wasn't read. Returns the mosaic, the decoded tile side in
+    /// cells, and notices for tiles or pixels that couldn't be read as heights.
+    fn read_tiles(plan: &Plan) -> Result<(Raster, u32, Vec<Note>), String> {
         let ids: Vec<TileId> = (plan.rows.0..=plan.rows.1)
             .flat_map(|y| (plan.columns.0..=plan.columns.1).map(move |x| TileId { z: plan.zoom, x, y }))
             .collect();
@@ -393,9 +425,12 @@ mod desktop {
         let mut state = vec![Tile::Waiting; ids.len()];
         let mut mosaic: Option<(usize, Vec<f32>)> = None;
         let mut transparent = 0usize;
+        let mut opaque = 0usize;
+        let mut idle_scans = 0u32;
         loop {
             let seen = cache::generation();
             let mut pending = 0usize;
+            let mut progressed = false;
             for (i, url) in urls.iter().enumerate() {
                 if state[i] != Tile::Waiting {
                     continue;
@@ -403,18 +438,31 @@ mod desktop {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 match cache::get_tile(url, Want::Image) {
                     State::Ready(payload) => {
-                        state[i] = place(&payload, i, shape, plan.encoding, &mut mosaic, &mut transparent)?;
+                        state[i] = place(&payload, i, shape, plan.encoding, plan.max_cells, &mut mosaic, &mut transparent, &mut opaque)?;
                         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+                        progressed = true;
                     }
                     State::Failed(_) => {
                         state[i] = Tile::Failed;
                         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+                        progressed = true;
                     }
                     State::Pending => pending += 1,
                 }
             }
             if pending == 0 || start.elapsed() >= TILE_WAIT {
                 break;
+            }
+            if progressed {
+                idle_scans = 0;
+            } else {
+                idle_scans = idle_scans.saturating_add(1);
+                // Other tile traffic can keep moving the shared cache generation while none of our
+                // tiles arrive: bound the rescan rate so this thread doesn't spin.
+                if idle_scans > 1 && start.elapsed() < TILE_WAIT {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
             }
             // Asked again once a tile has come (news of none: the wait ran out, or Cancel).
             while cache::generation() == seen && start.elapsed() < TILE_WAIT {
@@ -444,6 +492,14 @@ mod desktop {
                 plan.zoom
             ));
         };
+        if opaque == 0 {
+            return Err(format!(
+                "no elevation tile held any opaque heights ({} asked for at zoom {}): check the tiles address and that the source serves \
+                 elevation tiles here",
+                ids.len(),
+                plan.zoom
+            ));
+        }
         let mut notes = Vec::new();
         let lost = missing + not_heights;
         if lost > 0 {
@@ -490,7 +546,7 @@ mod desktop {
             "Float32",
         )
         .map_err(|e| e.to_string())?;
-        Ok((mosaic, notes))
+        Ok((mosaic, u32::try_from(side).map_err(|_| "the tile size is too large")?, notes))
     }
 
     #[cfg(test)]
