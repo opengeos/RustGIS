@@ -3729,12 +3729,15 @@ impl Session {
         let mut assumed_rgb = 0u32;
         // A file read whole off the window failed among them: not said to be read in place.
         let mut whole_failed = false;
+        // One that still draws its tiles has no Needs attention row, so its notice makes a toast.
+        let mut still_draws = false;
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
                 rl.poll_preview_hold();
                 if let Some(e) = rl.error_unsaid() {
                     whole_failed |= !rl.reads_in_place();
+                    still_draws |= rl.drawing_grid().is_some();
                     failed.push((l.name.clone(), e));
                 }
                 let dropped_here = rl.dropped_unsaid();
@@ -3834,13 +3837,18 @@ impl Session {
             );
         }
         let how = if whole_failed { "" } else { " in place" };
-        match &failed[..] {
-            [] => {}
-            [(one, e)] => self.notify_source_attention(format!("{}: couldn't be read{how}: {e}", clip(one, 80)).into()),
+        let said = match &failed[..] {
+            [] => None,
+            [(one, e)] => Some(format!("{}: couldn't be read{how}: {e}", clip(one, 80))),
             many => {
                 let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
-                self.notify_source_attention(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)).into());
+                Some(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)))
             }
+        };
+        match said {
+            Some(text) if still_draws => self.notify(text, true),
+            Some(text) => self.notify_source_attention(text.into()),
+            None => {}
         }
         match &held[..] {
             [] => {}

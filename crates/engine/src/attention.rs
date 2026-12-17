@@ -81,6 +81,8 @@ pub struct SourceAttention<'a> {
     pub map: &'a Map,
     pub layer: &'a Layer,
     failure: Failure<'a>,
+    /// An earlier map has the same name, so `map.activate` can't reach this one.
+    name_taken: bool,
 }
 
 impl SourceAttention<'_> {
@@ -94,7 +96,10 @@ impl SourceAttention<'_> {
     }
 
     pub(crate) fn row(&self) -> Value {
-        let actions: Vec<_> = self.actions().map(|action| json!({"cmd": action.command(), "params": action.params()})).collect();
+        // A layer id is its map's own: run after activating the earlier map of this name, an
+        // action would change that map's layer.
+        let actions: Vec<_> =
+            self.actions().filter(|_| !self.name_taken).map(|action| json!({"cmd": action.command(), "params": action.params()})).collect();
         let diagnostic = self.diagnostic();
         json!({
             "kind": self.kind().spec().id,
@@ -161,7 +166,7 @@ impl SourceAttention<'_> {
     }
 }
 
-/// The same diagnostic is rendered through the interface translator or returned in English.
+/// What a row says. The interface translates it; commands return it in English.
 pub struct SourceDiagnostic {
     cause: NoticeText,
     /// What to do, in English: the cause's error code's action, else the kind's.
@@ -199,10 +204,13 @@ fn system_text(code: Option<ErrorCode>, detail: &str) -> Option<String> {
 
 /// Visits only layer metadata. No feature scan, file access or network work.
 pub fn sources(project: &Project) -> impl Iterator<Item = SourceAttention<'_>> {
-    project
-        .maps
-        .iter()
-        .flat_map(|map| map.layers.iter().filter_map(move |layer| Some(SourceAttention { map, layer, failure: source_failure(layer)? })))
+    project.maps.iter().enumerate().flat_map(move |(i, map)| {
+        map.layers.iter().filter_map(move |layer| {
+            let failure = source_failure(layer)?;
+            let name_taken = project.maps.iter().take(i).any(|earlier| earlier.name.eq_ignore_ascii_case(&map.name));
+            Some(SourceAttention { map, layer, failure, name_taken })
+        })
+    })
 }
 
 pub fn has_source_error(layer: &Layer) -> bool {
@@ -233,6 +241,10 @@ struct Failure<'a> {
 }
 
 fn source_failure(layer: &Layer) -> Option<Failure<'_>> {
+    // A raster whose overview failed or was cancelled still draws its tiles: it was read.
+    if layer.raster.as_ref().is_some_and(|raster| raster.drawing_grid().is_some()) {
+        return None;
+    }
     if let Some(raster) = &layer.raster
         && let Some(error) = raster.error.as_deref()
     {
@@ -341,10 +353,29 @@ mod tests {
         let mut session = Session::new(serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap());
         let raster = session.map_mut().layers[0].raster.as_mut().unwrap();
         assert!(raster.embedded.is_some());
+        raster.data = None;
         raster.error = Some("the grid's header is damaged".into());
         let rows = session.run("project.needsAttention", &Value::Null).unwrap();
         assert_eq!(rows[0]["action"], super::AttentionKind::SourceUnreadable.spec().kept_action);
         assert_eq!(rows[0]["actions"], json!([{"cmd": "layer.select", "params": {"layer": 1}}]));
+    }
+
+    /// A map whose name an earlier one has can't be activated by name, so its row offers no action
+    /// that would run on the other map's layer of the same id.
+    #[test]
+    fn a_row_of_a_second_map_with_the_same_name_offers_no_actions() {
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap();
+        project["maps"][0]["layers"][0]["raster"]["embedded"] = Value::Null;
+        project["maps"][0]["layers"][0]["raster"]["path"] = json!("/survey/elevation.tif");
+        let copy = project["maps"][0].clone();
+        project["maps"].as_array_mut().unwrap().push(copy);
+        let mut session = Session::new(serde_json::from_value(project).unwrap());
+        for map in &mut session.project.maps {
+            map.layers[0].raster.as_mut().unwrap().error = Some("GeoTIFF: TIFF signature not found".into());
+        }
+        let rows = session.run("project.needsAttention", &Value::Null).unwrap();
+        assert_eq!(rows[0]["actions"].as_array().map(Vec::len), Some(2));
+        assert_eq!(rows[1]["actions"], json!([]));
     }
 
     /// A saved raster that names no source at all still gets its row: the open's notice about it
@@ -367,6 +398,7 @@ mod tests {
         let mut session = Session::new(serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap());
         let raster = session.map_mut().layers[0].raster.as_mut().unwrap();
         raster.file_name = None;
+        raster.data = None;
         let code = rustgis_data::error::ErrorCode::PermissionDenied;
         raster.error = Some(code.message("i/o: Permission denied (os error 13)"));
         let rows = session.run("project.needsAttention", &Value::Null).unwrap();
