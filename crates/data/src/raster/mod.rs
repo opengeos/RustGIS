@@ -1799,6 +1799,13 @@ impl Raster {
         r
     }
 
+    /// This raster, made of the same pixels as `from` on another grid, as the file's pixels see them:
+    /// read at the same step, of the same file, so a pixel of either is the same place in the file.
+    pub fn with_file_grid_of(mut self, from: &Raster) -> Raster {
+        (self.step, self.overview, self.posts) = (from.step, from.overview, from.posts);
+        self
+    }
+
     /// For other crates' tests: this raster as if read at every `step`-th pixel of a file of
     /// `full` pixels, as the readers mark one read within the memory budget.
     #[doc(hidden)]

@@ -358,7 +358,9 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         }
         GeoTransform { origin_x: bx, origin_y: by, pixel_width: ax, pixel_height: ay }
     };
-    let mut out = rebuild(&r, gt, crs, copied(&r)?)?;
+    // The same pixels, so the same file grid: control points go on being the file's pixels after
+    // the layer is placed, and after that is undone.
+    let mut out = rebuild(&r, gt, crs, copied(&r)?)?.with_file_grid_of(&r);
     // The same pixels, so the same values rounded when the file was read.
     out.rounded = r.rounded.clone();
     out.rounded_some = r.rounded_some.clone();

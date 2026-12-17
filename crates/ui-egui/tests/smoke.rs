@@ -1232,7 +1232,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     raster(&mut h).data = Some(std::sync::Arc::new((*held).clone().read_at_step(2, (4, 4))));
     click(&mut h, 0.5, 1.75);
     click(&mut h, 10.0, 50.0);
-    assert_eq!(h.state_mut().workflow.georef.pop().unwrap().1, ["1.0", "0.5", "10.0000000", "50.0000000"].map(String::from));
+    assert_eq!(h.state_mut().workflow.georef.pop().unwrap().1, ["1", "0.5", "10.0000000", "50.0000000"].map(String::from));
     // Given other pixels between the two clicks (a reload), the image point is dropped.
     click(&mut h, 0.5, 1.75);
     assert_eq!(pending(&h), 1);
@@ -1245,7 +1245,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     assert!(h.state().workflow.error.is_none());
     assert!(h.state().workflow.georef.is_empty());
     click(&mut h, 10.0, 50.0);
-    assert_eq!(h.state().workflow.georef, vec![(true, ["0.5", "0.2", "10.0000000", "50.0000000"].map(String::from))]);
+    assert_eq!(h.state().workflow.georef, vec![(true, ["0.5", "0.25", "10.0000000", "50.0000000"].map(String::from))]);
     assert_eq!(pending(&h), 0, "picking goes on");
     // Another layer drops the image point that was waiting.
     click(&mut h, 0.5, 1.75);
@@ -1306,8 +1306,8 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.step();
     h.step();
     assert!(h.state().workflow.pick.is_none());
-    // Apply without a transform keeps only the pixels a reduced raster held: the rows move to that
-    // grid, so applying them again places it the same.
+    // Apply without a transform keeps the file's grid of a reduced raster, so the same rows place it
+    // the same again.
     search_layer_command(&mut h, "raster.georeference");
     h.step();
     let held = raster(&mut h).data.clone().unwrap();
@@ -1315,13 +1315,12 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.state_mut().workflow.georef = rows("0 0 10 50\n4 4 10.02 49.98\n");
     h.state_mut().workflow.transform = String::new();
     h.step();
-    let mark = h.state().session.notice_mark();
     h.get_by_label("Apply Control Points").click();
     h.step();
     h.step();
-    assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("new pixel grid")));
     let placed = raster(&mut h).data.clone().unwrap();
-    assert_eq!(h.state().workflow.georef[1].1[..2], ["2", "2"].map(String::from));
+    assert_eq!(placed.file_pixels(), (2.0, 2.0));
+    assert_eq!(h.state().workflow.georef, rows("0 0 10 50\n4 4 10.02 49.98\n"));
     h.get_by_label("Apply Control Points").click();
     h.step();
     h.step();

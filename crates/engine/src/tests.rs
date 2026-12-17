@@ -12571,7 +12571,13 @@ fn shift_and_scale_takes_the_files_pixels_on_a_raster_read_at_a_step() {
     let raster = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
     let held = (*raster.data.take().unwrap()).clone();
     raster.data = Some(std::sync::Arc::new(held.read_at_step(2, (200, 160))));
-    s.run("raster.georeference", &json!({"layer": "reduced", "points": [[0, 0, 10.0, 50.0], [200, 160, 10.1, 49.92]]})).unwrap();
+    let points = json!({"layer": "reduced", "points": [[0, 0, 10.0, 50.0], [200, 160, 10.1, 49.92]]});
+    s.run("raster.georeference", &points).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
+    // It keeps the file's grid, so the same points place it the same again.
+    let placed = s.map().layer(id).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    assert_eq!((placed.file_pixels(), placed.overview), ((2.0, 2.0), Some((200, 160))));
+    s.run("raster.georeference", &points).unwrap();
     assert_eq!(s.map().layer(id).unwrap().extent(), wanted);
 }
 

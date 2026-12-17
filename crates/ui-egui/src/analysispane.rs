@@ -441,8 +441,9 @@ fn georef_pick(app: &mut RustGisApp) {
     }
     let done = match (&app.workflow.georef_image, points.get(1)) {
         (Some((_, col, row)), Some(m)) if !other_layer => {
-            // A tenth of a pixel is finer than a click, and fits its cell.
-            let cells = [format!("{col:.1}"), format!("{row:.1}"), format!("{:.7}", m.x), format!("{:.7}", m.y)];
+            // A thousandth of a pixel is finer than a click at any zoom, and keeps the cell short.
+            let thousandth = |v: f64| ((v * 1e3).round() / 1e3).to_string();
+            let cells = [thousandth(*col), thousandth(*row), format!("{:.7}", m.x), format!("{:.7}", m.y)];
             app.workflow.georef.push((true, cells));
             true
         }
@@ -680,32 +681,6 @@ fn run_now(app: &mut RustGisApp, id: &str, p: Value) {
 #[cfg(not(target_arch = "wasm32"))]
 fn model_ran(app: &mut RustGisApp, landed: crate::Landed) {
     landed_in(app, "models", landed);
-}
-
-/// Places the layer itself (Fit To Map View, and Apply without a transform). A raster read reduced
-/// then holds no pixels but those it had, so the table's columns and rows are taken to that grid.
-fn place_layer(app: &mut RustGisApp, p: Value) {
-    let grid = |app: &RustGisApp| {
-        let r = app.session.map().layer_by_name(&app.workflow.layer)?.raster.as_ref()?.data.as_ref()?;
-        Some((r.file_pixels(), r.file_origin()))
-    };
-    // The applied raster is a fresh step-1 grid of the held pixels (the engine's `rebuild`), so each
-    // row moves from the file's pixels to the old held grid's.
-    let was = grid(app);
-    run(app, "raster.georeference", p);
-    let Some(((sx, sy), (ox, oy))) = was.filter(|was| grid(app).is_some_and(|now| now != *was)) else { return };
-    let move_cell = |cell: &mut String, o: f64, s: f64| {
-        if let Ok(v) = cell.trim().parse::<f64>() {
-            *cell = format!("{}", ((v - o) / s * 1e4).round() / 1e4);
-        }
-    };
-    for (_, [col, row, ..]) in &mut app.workflow.georef {
-        move_cell(col, ox, sx);
-        move_cell(row, oy, sy);
-    }
-    if !app.workflow.georef.is_empty() {
-        app.session.notify(tl!("The control points moved to the raster's new pixel grid"), false);
-    }
 }
 
 /// Starts what a button of the Georeference pane asks (Check Fit and Compare All: `raster.gcpFit`; Apply:
@@ -1812,7 +1787,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             );
             // In the map's own system on a flat map, so the raster fills the view as drawn.
             if ui.button(tl!("Fit To Map View")).clicked() {
-                place_layer(app, json!({"layer": app.workflow.layer, "extent": "view"}));
+                run(app, "raster.georeference", json!({"layer": app.workflow.layer, "extent": "view"}));
             }
             let fitted = app.workflow.georef_fit.as_ref().is_some_and(|(layer, transform, rows)| {
                 *layer == app.workflow.layer && *transform == app.workflow.transform && *rows == app.workflow.georef
@@ -1895,7 +1870,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             let p = json!({"layer": app.workflow.layer, "points": pts, "transform": t, "name": name});
                             start_georef(app, "raster.georeference", p);
                         } else {
-                            place_layer(app, json!({"layer": app.workflow.layer, "points": pts}));
+                            run(app, "raster.georeference", json!({"layer": app.workflow.layer, "points": pts}));
                         }
                     }
                 }
