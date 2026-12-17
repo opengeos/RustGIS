@@ -282,7 +282,10 @@ pub(crate) fn tint(fills: &[FillLayer], feature: Rgba) -> Rgba {
                 if let Marker::Picture(p) = marker
                     && let Some((mean, aspect)) = crate::picture::marker_mean(p)
                 {
-                    over(mean, per(d * d * aspect, cell));
+                    // What each image covers is added up, up to all of the cell: where they
+                    // overlap, the most they can, one's ink over another's clear part.
+                    let ink = d * d * aspect * f32::from(mean.a()) / 255.0;
+                    over(Rgba::rgb(mean.r(), mean.g(), mean.b()), per(ink, cell));
                     continue;
                 }
                 let (area, edge) = if marker == Marker::Square {
@@ -480,18 +483,19 @@ mod tests {
         // An image's dots show the image's colours (#4566), not the fill's or its outline's: red and
         // blue by halves, 4 wide and 2 high in a cell of 4 by 4, half of it.
         let green = Rgba::rgb(0, 255, 0);
-        let dots = |marker| {
+        let dots_every = |spacing, marker| {
             let pattern = FillPattern::Dots {
                 marker,
                 size: 4.0,
                 outline: Some(white),
                 outline_width: 1.0,
-                spacing: [4.0, 4.0],
+                spacing,
                 displacement: [0.0, 0.0],
                 offset: [0.0, 0.0],
             };
             tint(&[FillLayer { level: None, color: Some(green), pattern }], green)
         };
+        let dots = |marker| dots_every([4.0, 4.0], marker);
         let image = |b64: &str| Marker::Picture(rustgis_map::Picture::new(b64));
         assert_eq!(dots(image(&crate::tests::picture_png())), Rgba::new(128, 0, 128, 128));
         // Half red, half clear: red, over half its area; all clear, nothing.
@@ -505,6 +509,9 @@ mod tests {
         };
         assert_eq!(dots(left(tiny_skia::Color::from_rgba8(255, 0, 0, 255))), Rgba::new(255, 0, 0, 128));
         assert_eq!(dots(left(tiny_skia::Color::TRANSPARENT)).a(), 0);
+        // Packed twice as close across, each one's red covers the next one's clear half: all red.
+        let packed = dots_every([2.0, 4.0], left(tiny_skia::Color::from_rgba8(255, 0, 0, 255)));
+        assert_eq!(packed, red);
         // One that doesn't decode is drawn as a circle in the fill's colour, so it shows as one.
         assert_eq!(dots(image("not an image")), dots(Marker::Circle));
     }

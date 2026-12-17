@@ -894,10 +894,10 @@ fn left_off(fill: Rgba, fills: &[FillLayer]) -> bool {
 }
 
 /// How a wall looks under a polygon whose symbol fills with `fill`, or with the stacked `fills`
-/// in its place ([`rustgis_map::Layer::fills_as_drawn`]): the topmost solid fill laid over the walls' own colour `walls` by its opacity
-/// (`walls` where nothing solid fills it), and the hatches and markers stacked over that fill,
-/// bottom first, each in its colour (a fill without one takes `fill`). Gradients and shapebursts
-/// are left off walls.
+/// in its place ([`rustgis_map::Layer::fills_as_drawn`]): the topmost solid fill laid over the
+/// walls' own colour `walls` by its opacity (`walls` where nothing solid fills it), and the hatches
+/// and markers stacked over that fill, bottom first, each in its colour (a fill without one takes
+/// `fill`). Gradients and shapebursts are left off walls.
 fn unit_paint(fill: Rgba, fills: &[FillLayer], walls: Rgba) -> (Rgba, Vec<(FillPattern, Rgba)>) {
     let top = fills.iter().rposition(|f| matches!(f.pattern, FillPattern::Solid));
     let solid = if fills.is_empty() { Some(fill) } else { top.and_then(|i| fills.get(i)).map(|f| f.color.unwrap_or(fill)) };

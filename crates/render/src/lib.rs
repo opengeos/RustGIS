@@ -7955,18 +7955,27 @@ fn render_frame_attempt(
                         // fills show as the colour they make together at that size. Nor a feature
                         // waiting for polygons to be drawn in levels: a polygon's fill and outline go
                         // down with their levels (one past the room drawn now is splatted here).
-                        let splat_sym = || if fills.is_empty() { sym } else { Symbol { fill: pattern_fill::tint(fills, sym.fill), ..sym } };
+                        // (A point or line waits only behind a feature that waits: drawn now, it would
+                        // end up under that one.)
+                        let in_turn = fill_levels && (matches!(g, Geometry::Polygon(_)) || !stacked.is_empty());
+                        let splat_sym = || {
+                            if fills.is_empty() {
+                                sym
+                            } else {
+                                Symbol { fill: pattern_fill::tint(&layer.fills_as_drawn(fills), sym.fill), ..sym }
+                            }
+                        };
                         if globe.is_none()
                             && !layer.graphics
                             && strokes.is_empty()
-                            && !(fill_levels && stacked.len() < level_room)
+                            && !(in_turn && stacked.len() < level_room)
                             && let Some(e) = drawn_extents.get(row)
                             && (ctx.splat(dest, e, g, &splat_sym())
                                 || (!gpu && direct && fills.is_empty() && ctx.small_polygon(dest, e, g, &sym)))
                         {
                             // (One here in a layer drawing fills in levels found no room to wait:
                             // drawn now, counted as the others past the room are.)
-                            if fill_levels {
+                            if in_turn {
                                 levels_past.set(levels_past.get() + 1);
                             }
                             continue;
@@ -7978,12 +7987,10 @@ fn render_frame_attempt(
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
                             _ => std::borrow::Cow::Borrowed(strokes),
                         };
-                        // (Where polygons wait for their levels, so do the points and lines among
-                        // them, at level 0: drawn now, a polygon before them would go down over them.)
                         let waits = match g {
-                            Geometry::Point(_) | Geometry::MultiPoint(_) => levels || fill_levels,
-                            Geometry::Line(_) => fill_levels || levels && !strokes.is_empty(),
-                            Geometry::Polygon(_) => fill_levels,
+                            Geometry::Point(_) | Geometry::MultiPoint(_) => levels || in_turn,
+                            Geometry::Line(_) => in_turn || levels && !strokes.is_empty(),
+                            Geometry::Polygon(_) => in_turn,
                         };
                         let room = stacked.len() < level_room;
                         if waits && !room {
@@ -8018,7 +8025,9 @@ fn render_frame_attempt(
                                     approximations::marks_capped();
                                 }
                             }
-                            Geometry::Polygon(polys) if !fills.is_empty() => ctx.filled(dest, polys, &sym, fills),
+                            // (One past the room, in a layer drawing fills in levels, still stacks its
+                            // own fills by level, as the block's walls show them.)
+                            Geometry::Polygon(polys) if !fills.is_empty() => ctx.filled(dest, polys, &sym, &layer.fills_as_drawn(fills)),
                             _ => ctx.feature(dest, g, &sym),
                         }
                     }
@@ -8112,8 +8121,9 @@ fn render_frame_attempt(
                         }
                     }
                     // A second batch of a layer read in place that draws in levels: its levels went
-                    // down after the first batch's, all of them.
-                    if !stacked.is_empty() {
+                    // down after the first batch's, all of them. (Or only points and lines, drawn at
+                    // once over the polygons of a batch before.)
+                    if !stacked.is_empty() || fill_levels && drew_any && level_batches.get() > 0 {
                         level_batches.set(level_batches.get() + 1);
                         if level_batches.get() > 1 {
                             approximations::levels_by_batch(&layer.name);
@@ -23414,6 +23424,22 @@ mod tests {
         r.unwrap();
         let notes = approximations::take();
         assert!(notes.iter().any(|n| n.contains("1 of its features is drawn a feature at a time")), "{notes:?}");
+        // One with no room still stacks its own fills by level, as a block's walls do (#4566): the
+        // red at level 2 over the grey stacked after it; under a pixel across too.
+        let l = m.layer_mut(id).unwrap();
+        l.fill_layers.swap(0, 1);
+        l.renderer = rustgis_map::Renderer::Single(Symbol { stroke_width: 0.0, ..symbol });
+        let mut alone = |res: f64| {
+            let camera = Camera { res, ..camera };
+            LEVEL_LIMIT.with(|c| c.set(Some(0)));
+            let r = render(&mut m, &View { camera, ..view });
+            LEVEL_LIMIT.with(|c| c.set(None));
+            colour(&r.unwrap(), 100)
+        };
+        assert_eq!(alone(1500.0), (255, 0, 0));
+        let (r, g, _) = alone(150_000.0);
+        assert!(r > g + 30, "{r} {g}");
+        approximations::take();
     }
 
     /// #4566: polygons under a pixel filled with a picture as dots show the picture's colour, not
@@ -23511,6 +23537,21 @@ mod tests {
             })
         };
         assert_eq!(seen(), [black, black, red, black], "and with one");
+        // Points and lines with nothing waiting before them draw at once and take none of the room.
+        let l = m.layer_mut(id).unwrap();
+        let mut d = Dataset::new("mixed", GeometryType::Point, vec![]);
+        for row in [1, 2, 0] {
+            d.push(l.dataset.features[row].geometry.clone(), vec![]);
+        }
+        l.dataset = d;
+        approximations::take();
+        LEVEL_LIMIT.with(|c| c.set(Some(1)));
+        let r = render(&mut m, &view);
+        LEVEL_LIMIT.with(|c| c.set(None));
+        let p = r.unwrap().pixmap.pixel(50, 30).unwrap();
+        assert_eq!((p.red(), p.green(), p.blue()), (255, 0, 0), "the polygon, last, is over the line");
+        let notes = approximations::take();
+        assert!(!notes.iter().any(|n| n.contains("a feature at a time")), "{notes:?}");
     }
 
     #[test]

@@ -46609,8 +46609,28 @@ fn an_outline_level_reaches_the_polygons_of_a_mixed_layer() {
     assert_eq!(s.map().layer_by_name("mixed").unwrap().fill_outline_level, Some(2));
     for level in [json!(2), Value::Null] {
         let refused = s.run("layer.strokeLevels", &json!({"layer": "points", "outlineLevel": level})).unwrap_err();
-        assert_eq!(refused.to_string(), "outlineLevel is a polygon layer's");
+        assert_eq!(refused.to_string(), "outlineLevel works on layers containing polygons");
     }
+}
+
+/// Read in place, a mixed layer takes an outline level whatever the view has loaded: its polygons
+/// may lie outside it.
+#[test]
+fn an_outline_level_is_taken_by_a_mixed_layer_read_in_place_away_from_its_polygons() {
+    let dir = std::env::temp_dir().join(format!("rustgis-4566-{}-{}", std::process::id(), line!()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mixed.geojson");
+    let point = |x: f64| json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [x, 0]}});
+    let ring = json!([[[50, 40], [51, 40], [51, 41], [50, 41], [50, 40]]]);
+    let polygon = json!({"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": ring}});
+    std::fs::write(&path, json!({"type": "FeatureCollection", "features": [point(0.0), point(1.0), polygon]}).to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "mixed"})).unwrap();
+    let l = s.map().layer_by_name("mixed").unwrap();
+    assert!(l.is_streamed() && !l.has_geometry(rustgis_data::GeometryType::Polygon));
+    let answer = s.run("layer.strokeLevels", &json!({"layer": "mixed", "on": true, "outlineLevel": 2})).unwrap();
+    assert_eq!(answer, json!({"on": true, "outlineLevel": 2}));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Line Of Sight reads the ground at each cell a long line crosses, as the viewshed's rays do
