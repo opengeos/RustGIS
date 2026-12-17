@@ -574,19 +574,29 @@ fn metres_apart(a: Coord, b: Coord) -> f64 {
 }
 
 /// The box, in longitude/latitude, of the first feature with a geometry in the file at `path`, which
-/// RustGIS converts with the datum shift. `None` for a file it can't open in place.
-fn first_place(path: &str) -> Option<Extent> {
-    let source = rustgis_data::source::open_path(Path::new(path), None).ok()?;
+/// RustGIS converts with the datum shift: `None` for a file without one, which has nothing to move. An
+/// error is of a file it can't open or read in place, or that doesn't say its system.
+fn first_place(path: &str) -> rustgis_data::Result<Option<Extent>> {
+    let source = rustgis_data::source::open_path(Path::new(path), None)?;
     let mut first = None;
     // Stopped by its own error at the first one.
-    let _ = source.visit_chunks(None, 1, &mut |rows| match rows.into_iter().find_map(|f| f.into_parts().1) {
+    let read = source.visit_chunks(None, 1, &mut |rows| match rows.into_iter().find_map(|f| f.into_parts().1) {
         Some(g) => {
             first = Some(g);
             Err(rustgis_data::DataError::Cancelled)
         }
         None => Ok(()),
     });
-    lonlat_box(&first?, source.coord_crs())
+    let assumed = source.info().notes.iter().any(|n| n.loss == Some(LossCode::AssumedCrs));
+    let shapefile = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
+    match first {
+        // A shapefile without a `.prj` is taken for longitude/latitude without a word.
+        Some(_) if assumed || shapefile && path_crs(path).is_none() => {
+            Err(rustgis_data::DataError::Unsupported("a file that doesn't say its coordinate system".into()))
+        }
+        Some(g) => Ok(lonlat_box(&g, source.coord_crs())),
+        None => read.map(|_| None),
+    }
 }
 
 /// The box of `geometry`, held in `crs`, in longitude/latitude.
@@ -1259,15 +1269,15 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         && !geojson
         && let Some(path) = value_of("input").and_then(Value::as_str).filter(|n| inputs.dataset(n).is_none() && on_disk(n))
     {
-        job.first = first_place(path);
-        if job.first.is_none() {
-            job.notes.push(Note::loss(
+        match first_place(path) {
+            Ok(first) => job.first = first,
+            Err(_) => job.notes.push(Note::loss(
                 LossCode::ApproximatedDatum,
                 format!(
                     "{}: RustGIS can't tell whether the runner converts this file with its datum shift, so places may be tens of metres off: {REPROJECT_A_LAYER}",
                     spec.name
                 ),
-            ));
+            )),
         }
     }
 
@@ -1705,13 +1715,18 @@ fn hold_as_asked(ds: &mut Dataset, layer_name: &str, job: &Job, losses: &mut Vec
 /// that has it: a tool that drops its input's system (Non-Maximum Suppression) leaves none, which the
 /// format reads as longitude/latitude.
 fn parquet_said_crs(bytes: &[u8]) -> Option<Value> {
-    const KEY: &[u8] = br#""crs":"#;
+    const KEY: &[u8] = b"geo";
     // The file ends with its metadata, the metadata's length in 4 bytes, and `PAR1`.
     let end = bytes.len().checked_sub(8)?;
     let length = bytes.get(end..end + 4)?.iter().rev().fold(0usize, |n, &b| (n << 8) | usize::from(b));
     let metadata = bytes.get(end.saturating_sub(length)..end)?;
-    let at = metadata.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
-    serde_json::Deserializer::from_slice(metadata.get(at..)?).into_iter().next()?.ok()
+    // The `geo` entry: its key, then its value after the value's length, in a few bytes.
+    let mut geo = metadata.windows(KEY.len()).enumerate().filter(|(_, w)| *w == KEY).filter_map(|(at, _)| {
+        let value = metadata.get(at + KEY.len()..)?;
+        let start = value.iter().take(8).position(|&b| b == b'{')?;
+        serde_json::Deserializer::from_slice(value.get(start..)?).into_iter::<Value>().next()?.ok()
+    });
+    geo.find_map(|geo| geo.get("columns")?.get(geo.get("primary_column")?.as_str()?)?.get("crs").cloned())
 }
 
 /// The system a GeoParquet output's numbers are in, where it isn't the one `ds` was read in. The
@@ -1720,25 +1735,43 @@ fn parquet_said_crs(bytes: &[u8]) -> Option<Value> {
 /// is where the file gives none (`said`) and its numbers can be in it. It also takes some `.prj`
 /// files for a system of the same projection on another datum (ED50 / UTM zone 32N for EPSG:2077):
 /// so it is when the same numbers lie near in both, but not at the same place, unless the run was
-/// given that code (Assign Projection Vector).
-fn parquet_crs(ds: &Dataset, assumed: bool, said: Option<&Value>, job: &Job) -> Option<Crs> {
+/// given that code (Assign Projection Vector). With the loss to say, where the file doesn't confirm
+/// the system.
+fn parquet_crs(ds: &Dataset, assumed: bool, said: Option<&Value>, job: &Job) -> Option<(Crs, Option<(LossCode, &'static str)>)> {
     /// Apart by less, the two are one system; by more, the tool did convert the numbers.
     const DATUMS_APART: std::ops::Range<f64> = 0.01..2000.0;
+    /// The WKT the runner writes of the inputs' system, without its shift and perhaps with another
+    /// ellipsoid for its sphere, places the same numbers within this.
+    const SAME_PROJECTION: f64 = 25_000.0;
+    let at = ds.extent().center();
+    let place = |crs: Crs| crs.transformer().ok()?.to_lonlat(at);
+    let written = || rustgis_data::raster::wkt::crs_from_wkt(said?.get("wkt")?.as_str()?).ok();
     if assumed && job.own.is_none() {
-        return rustgis_data::raster::wkt::crs_from_wkt(said?.get("wkt")?.as_str()?).ok();
+        return Some((
+            written()?,
+            Some((
+                LossCode::ApproximatedDatum,
+                "its coordinate system has no EPSG code and is read as the runner wrote it, which may leave out its datum, so places may be tens of metres off or more: run the tool on the file's map layer instead",
+            )),
+        ));
     }
     let own = job.own.filter(|c| *c != ds.coord_crs())?;
     if assumed || said.is_none() {
-        return (assumed || own.is_geographic() || looks_projected(ds)).then_some(own);
+        let near = |c: Crs| Some(metres_apart(place(own)?, place(c)?) < SAME_PROJECTION);
+        let confirmed = ds.features.is_empty() || written().and_then(near) == Some(true);
+        let loss = (
+            LossCode::AssumedCrs,
+            "the tool's output doesn't give a coordinate system RustGIS can read, so it is taken to be in its input's: check that it lies where it should",
+        );
+        return (assumed || own.is_geographic() || looks_projected(ds)).then_some((own, (!confirmed).then_some(loss)));
     }
     let code = ds.coord_crs().epsg().to_string();
     let asked = |v: &Value| arg_text(v).split(|c: char| !c.is_ascii_digit()).any(|n| n == code);
-    if ds.coord_crs() == Crs::LonLat || job.args.iter().any(|(_, a)| matches!(a, Arg::Value(v) if asked(v))) {
+    let names_a_system = |n: &str| ["epsg", "crs"].iter().any(|s| n.contains(s));
+    if ds.coord_crs() == Crs::LonLat || job.args.iter().any(|(n, a)| names_a_system(n) && matches!(a, Arg::Value(v) if asked(v))) {
         return None;
     }
-    let at = ds.extent().center();
-    let place = |crs: Crs| crs.transformer().ok()?.to_lonlat(at);
-    DATUMS_APART.contains(&metres_apart(place(own)?, place(ds.coord_crs())?)).then_some(own)
+    DATUMS_APART.contains(&metres_apart(place(own)?, place(ds.coord_crs())?)).then_some((own, None))
 }
 
 /// The way out of a run of Reproject Vector on a file whose datum shift the runner may leave out.
@@ -1863,16 +1896,10 @@ fn load(
                     // values, a `crs` it doesn't know) is said, as when the file is added.
                     let assumed = ext == "parquet" && report.messages.iter().any(|n| n.loss == Some(LossCode::AssumedCrs));
                     let own = if ext == "parquet" { parquet_crs(&ds, assumed, parquet_said_crs(file).as_ref(), job) } else { None };
-                    // The runner writes the WKT of a raster's own system without its shift to WGS 84, and
-                    // may change its ellipsoid.
-                    if own.is_some() && job.own.is_none() {
-                        losses.push(LossMessage {
-                            code: LossCode::ApproximatedDatum,
-                            text: format!(
-                                "{layer_name}: its coordinate system has no EPSG code and is read as the runner wrote it, which may leave out its datum, so places may be tens of metres off or more: run the tool on the file's map layer instead"
-                            ),
-                        });
+                    if let Some((code, text)) = own.and_then(|(_, loss)| loss) {
+                        losses.push(LossMessage { code, text: format!("{layer_name}: {text}") });
                     }
+                    let own = own.map(|(crs, _)| crs);
                     for note in report.messages {
                         // Not that its system is taken for longitude/latitude, nor to give it one:
                         // it is held in the inputs' own below.

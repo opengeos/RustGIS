@@ -4496,8 +4496,9 @@ fn undeclared_z_in_a_local_geoparquet_is_said() {
     assert!(!info.zm_dropped && !info.notes.iter().any(|n| n.contains("Z or M")), "{:?}", info.notes);
 }
 
-/// A collection of a point and a polygon in one feature keeps its point alone, which a whole read of a
-/// GeoParquet says with the count (#4504); one of two points keeps both, and nothing is said.
+/// A collection of a point and a polygon in one feature keeps its point alone, which a read of a
+/// GeoParquet, whole, of a view or of an area, says with the count (#4504); so is a member that can't
+/// be read, a line of one vertex. One of two points keeps both, and nothing is said.
 #[test]
 fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
     let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":[]}}}"#;
@@ -4510,18 +4511,27 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
             members.iter().for_each(|g| b.extend(wkb::encode(g)));
         };
         let file = write_index_and_vectors_with(geo, None, collection);
-        let (ds, report) = materialize(open_bytes("c.parquet", file, None).unwrap().as_ref()).unwrap();
+        let source = open_bytes("c.parquet", file, None).unwrap();
+        let (ds, report) = materialize(source.as_ref()).unwrap();
         assert!(ds.features[0].geometry.is_some());
-        report
-            .messages
-            .iter()
-            .filter(|n| n.loss == Some(crate::loss::LossCode::DroppedGeometry))
-            .map(|n| n.as_str().to_string())
-            .collect::<Vec<_>>()
+        let of = |notes: &crate::loss::Notes| {
+            let lost = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedGeometry));
+            lost.map(|n| n.as_str().trim_start_matches("c: ").to_string()).collect::<Vec<_>>()
+        };
+        let whole = of(&report.messages);
+        let area = Request { extent: Some(Extent::new(-180.0, -90.0, 180.0, 90.0)), limit: 1000, own: None };
+        assert_eq!(of(&source.read(&Request { extent: None, ..area }).unwrap().notes), whole);
+        assert_eq!(of(&source.read(&area).unwrap().notes), whole);
+        assert_eq!(of(&source.read_complete_extent(&area).unwrap().notes), whole);
+        whole
     };
     let notes = said(&[&point, &polygon]);
-    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature is a collection of points, lines or polygons together")), "{notes:?}");
+    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature is a collection of which only some parts are kept")), "{notes:?}");
     assert!(said(&[&point, &point]).is_empty());
+    let line = |n: usize| Geometry::Line(vec![vec![Coord::new(0.0, 0.0); n]]);
+    for with in [&[&point, &line(1)][..], &[&line(2), &line(1)], &[&point, &line(2)]] {
+        assert_eq!(said(with), notes, "{with:?}");
+    }
 }
 
 /// A GeoParquet whose columns RustGIS has no field type for (a decimal too wide for a 64-bit
