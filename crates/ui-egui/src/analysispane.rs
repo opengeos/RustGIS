@@ -22,6 +22,9 @@ pub struct Pick {
 type LayerSystems =
     (rustgis_engine::data::raster::Crs, Option<rustgis_engine::data::raster::Crs>, Option<rustgis_engine::data::raster::Crs>);
 
+/// The map, layer and pixels an image point was clicked on.
+type PickedOn = (u64, String, std::sync::Weak<rustgis_engine::data::raster::Raster>);
+
 /// The Georeference table: whether each point is used, and its column, row, x and y as typed.
 type GeorefRows = Vec<(bool, [String; 4])>;
 
@@ -46,9 +49,8 @@ pub struct Workflow {
     pub transform: String,
     /// The Georeference control points: whether each is used, and its column, row, x and y as typed.
     pub georef: GeorefRows,
-    /// The image point of a Georeference pick that waits for its map click: the map and layer it was
-    /// clicked on, column, row.
-    georef_image: Option<((u64, String), f64, f64)>,
+    /// The image point of a Georeference pick that waits for its map click: where it was clicked, column, row.
+    georef_image: Option<(PickedOn, f64, f64)>,
     /// What the latest Check Fit was asked of (layer, transformation, points): its residuals show
     /// beside the points while the table still holds them.
     georef_fit: Option<(String, String, GeorefRows)>,
@@ -421,9 +423,14 @@ fn georef_pick(app: &mut RustGisApp) {
         app.workflow.georef_image = None;
         return;
     };
-    // Another map may hold a layer of the same name.
-    let target = (app.session.map().instance_id(), app.workflow.layer.clone());
-    let other_layer = app.workflow.georef_image.as_ref().is_some_and(|i| i.0 != target);
+    // Another map may hold a layer of the same name, and a reload gives a layer other pixels.
+    let pixels = app.session.map().layer_by_name(&app.workflow.layer).and_then(|l| l.raster.as_ref()?.data.as_ref());
+    let target = (app.session.map().instance_id(), app.workflow.layer.clone(), pixels.map(std::sync::Arc::downgrade).unwrap_or_default());
+    let other_layer = app
+        .workflow
+        .georef_image
+        .as_ref()
+        .is_some_and(|((map, layer, on), ..)| (*map, layer) != (target.0, &target.1) || !on.ptr_eq(&target.2));
     if !other_layer && app.workflow.georef_image.is_none() {
         let found = image_position(app, first);
         app.workflow.error = found.as_ref().err().cloned();
@@ -670,6 +677,27 @@ fn run_now(app: &mut RustGisApp, id: &str, p: Value) {
 #[cfg(not(target_arch = "wasm32"))]
 fn model_ran(app: &mut RustGisApp, landed: crate::Landed) {
     landed_in(app, "models", landed);
+}
+
+/// Places the layer itself (Fit To Map View, and Apply without a transform). A raster read reduced
+/// then holds no pixels but those it had, so the table's columns and rows are taken to that grid.
+fn place_layer(app: &mut RustGisApp, p: Value) {
+    let grid = |app: &RustGisApp| {
+        let r = app.session.map().layer_by_name(&app.workflow.layer)?.raster.as_ref()?.data.as_ref()?;
+        Some((r.file_pixels(), r.file_origin()))
+    };
+    let was = grid(app);
+    run(app, "raster.georeference", p);
+    let Some(((sx, sy), (ox, oy))) = was.filter(|was| grid(app).is_some_and(|now| now != *was)) else { return };
+    let move_cell = |cell: &mut String, o: f64, s: f64| {
+        if let Ok(v) = cell.trim().parse::<f64>() {
+            *cell = format!("{}", ((v - o) / s * 1e4).round() / 1e4);
+        }
+    };
+    for (_, [col, row, ..]) in &mut app.workflow.georef {
+        move_cell(col, ox, sx);
+        move_cell(row, oy, sy);
+    }
 }
 
 /// Starts what a button of the Georeference pane asks (Check Fit and Compare All: `raster.gcpFit`; Apply:
@@ -1776,7 +1804,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             );
             // In the map's own system on a flat map, so the raster fills the view as drawn.
             if ui.button(tl!("Fit To Map View")).clicked() {
-                run(app, "raster.georeference", json!({"layer": app.workflow.layer, "extent": "view"}));
+                place_layer(app, json!({"layer": app.workflow.layer, "extent": "view"}));
             }
             let fitted = app.workflow.georef_fit.as_ref().is_some_and(|(layer, transform, rows)| {
                 *layer == app.workflow.layer && *transform == app.workflow.transform && *rows == app.workflow.georef
@@ -1859,7 +1887,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             let p = json!({"layer": app.workflow.layer, "points": pts, "transform": t, "name": name});
                             start_georef(app, "raster.georeference", p);
                         } else {
-                            run(app, "raster.georeference", json!({"layer": app.workflow.layer, "points": pts}));
+                            place_layer(app, json!({"layer": app.workflow.layer, "points": pts}));
                         }
                     }
                 }
