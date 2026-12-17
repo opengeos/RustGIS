@@ -413,6 +413,9 @@ pub struct Style {
     /// Its polygons merged before they're filled outside: the inverted polygon renderer's "Merge
     /// polygons before rendering", applied with [`Style::inverted`].
     pub merged_first: bool,
+    /// Its renderer is an inverted polygon renderer around a merged feature renderer, which QGIS
+    /// draws as nothing: said by [`Style::check_merged`] (a graphics layer keeps its own symbols).
+    pub inverted_around_merged: bool,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -1072,6 +1075,13 @@ impl Style {
         use rustgis_data::GeometryType as G;
         if self.renderer.is_none() {
             return;
+        }
+        if self.inverted_around_merged {
+            let drawn = if layer.graphics { "each graphic keeps its own symbol" } else { "nor does RustGIS" };
+            report.skipped(
+                name,
+                format!("its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: {drawn}"),
+            );
         }
         let kind = layer.geometry_type();
         if self.inverted && (layer.graphics || kind != G::Polygon) {

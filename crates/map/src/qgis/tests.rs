@@ -6625,11 +6625,26 @@ fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
     // An inverted polygon renderer around a merged feature renderer draws nothing, as in QGIS.
     let (s, report) = read("invertedPolygonRenderer-mergedFeatureRenderer", "polygons");
     assert!(s.draws_nothing && !s.merged && !s.inverted && !s.merged_first);
-    // The layer's own expressions don't paint it either.
-    assert_eq!(s.symbol_by, Some(crate::symbol_by::SymbolBy::default()));
+    assert!(report.notes.is_empty(), "said where applied: {:?}", report.notes);
+    let mut l = layer_of(G::Polygon);
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_merged(&l, "polygons", &mut report);
     assert_eq!(
         texts(&report),
         ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: nor does RustGIS"]
+    );
+    // The layer's own expressions don't paint it either.
+    assert_eq!(s.symbol_by, Some(crate::symbol_by::SymbolBy::default()));
+    // A graphics layer keeps drawing each graphic's own symbol: said so.
+    let mut graphics = layer_of(G::Polygon);
+    graphics.graphics = true;
+    s.apply(&mut graphics);
+    let mut report = Report::default();
+    s.check_merged(&graphics, "graphics", &mut report);
+    assert_eq!(
+        texts(&report),
+        ["its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: each graphic keeps its own symbol"]
     );
 
     // A style without either replaces a layer's merge and fill, as QGIS's renderer replaces them.
@@ -6655,4 +6670,14 @@ fn inverted_polygon_and_merged_feature_renderers_fill_outside_and_merge() {
     assert!(s.renderer.is_none() && !s.merged);
     assert_eq!(texts(&report), ["its merged feature renderer, which has no renderer inside it to draw with"]);
     assert_eq!(codes(&report), [Some(Merged)]);
+    // One whose renderer inside reads as none (a single symbol without its symbol): said too.
+    let mut report = Report::default();
+    let xml = r#"<qgis><renderer-v2 type="invertedPolygonRenderer"><renderer-v2 type="singleSymbol"/></renderer-v2></qgis>"#;
+    let s = read_style(xml, "polygons", &mut report).unwrap();
+    assert!(s.renderer.is_none());
+    assert_eq!(
+        texts(&report),
+        ["its inverted polygon renderer, whose renderer inside it has nothing to draw with: the layer drawn as it was"]
+    );
+    assert_eq!(codes(&report), [Some(Inverted)]);
 }

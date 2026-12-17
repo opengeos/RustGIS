@@ -941,6 +941,14 @@ fn add_styled_layer(
         if let Some(what) = layer.style.grouping_renderer() {
             report.skipped(name, format!("its {what} renderer, which groups only points"));
         }
+        for (on, what, code) in [
+            (layer.style.inverted, "inverted polygon", LossCode::ApproximatedPolygonsInverted),
+            (layer.style.merged, "merged feature", LossCode::ApproximatedMergedFeatures),
+        ] {
+            if on {
+                report.lost(name, NoteKind::Approximated, code, format!("its {what} renderer, which draws only lines and polygons"));
+            }
+        }
         layer.style.apply(l);
         return Ok(Some(added_name));
     }

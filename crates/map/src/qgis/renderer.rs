@@ -143,10 +143,8 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
             // nothing at all: nor does RustGIS (the other way round, it is filled outside the
             // merged polygons, as with "Merge polygons before rendering").
             if inverted && inner.is_some_and(|i| i.attribute("type") == Some("mergedFeatureRenderer")) {
-                report.skipped(
-                    layer,
-                    "its merged feature renderer inside an inverted polygon renderer, which QGIS draws as nothing: nor does RustGIS",
-                );
+                // Said by `Style::check_merged`, which knows whether the layer is one of graphics.
+                style.inverted_around_merged = true;
                 nothing_drawn(style);
             } else if inner.is_none() {
                 let (what, code) = if inverted {
@@ -170,6 +168,17 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
                 }
                 if let Some(inner) = inner {
                     read_depth(inner, layer, style, report, depth + 1);
+                }
+                // A renderer inside it that RustGIS reads none from (a single symbol without its
+                // symbol): the layer is drawn as it was, without the wrapper.
+                if style.renderer.is_none() {
+                    let (what, code) = if inverted {
+                        ("inverted polygon", LossCode::ApproximatedPolygonsInverted)
+                    } else {
+                        ("merged feature", LossCode::ApproximatedMergedFeatures)
+                    };
+                    let text = format!("its {what} renderer, whose renderer inside it has nothing to draw with: the layer drawn as it was");
+                    report.lost(layer, NoteKind::Approximated, code, text);
                 }
             }
         }
