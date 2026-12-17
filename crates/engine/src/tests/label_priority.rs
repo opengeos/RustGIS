@@ -253,6 +253,43 @@ fn deleting_the_priority_field_removes_the_priority() {
     assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), true), "undo brings it back");
 }
 
+/// Deleting a field the priority reads with other label expressions says each in its own notice:
+/// only the priority's has its code, and the others' is the plain one it is without a priority.
+#[test]
+fn deleting_a_field_codes_the_priority_apart_from_the_other_expressions() {
+    let mut s = world();
+    place(&mut s, json!({"priorityField": "pop_max"})).unwrap();
+    s.run("labels.by", &json!({"layer": "Cities", "size": "pop_max", "color": "if(pop_max > 1, 'red', 'blue')"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("edit.deleteField", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+    let priority = "Cities: its label class Default's priority expression read the deleted field pop_max, so it is removed";
+    assert_eq!(coded(&s, mark, LossCode::DroppedLabelPriority), [priority]);
+    let rest = "Cities: its label class Default's size and colour expressions read the deleted field pop_max, so they are removed";
+    let plain: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss().is_none() && n.text == rest).collect();
+    assert_eq!(plain.len(), 1, "{:?}", said(&s, mark));
+}
+
+/// A saved priority by a field the layer doesn't have is kept, and said once on opening and when
+/// labels that were off are turned on, as a callout line's fields are; one that reads is not.
+#[test]
+fn a_saved_priority_by_a_missing_field_is_kept_and_said() {
+    let mut s = world();
+    place(&mut s, json!({"priorityField": "pop_max"})).unwrap();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    for (by, on, n) in [("\"pop_max\"", true, 0), ("\"gone\"", true, 1), ("\"gone\"", false, 0)] {
+        let labels = &mut s.map_mut().layer_mut(id).unwrap().labels;
+        (labels.default.priority, labels.enabled) = (Some(by.into()), on);
+        let mut open = Session::new(Project::from_json(&serde_json::to_string(&s.project).unwrap()).unwrap());
+        assert_eq!(priority(&open, "Cities").0.as_deref(), Some(by), "kept");
+        assert_eq!(coded(&open, 0, LossCode::DroppedLabelPriority).len(), n, "{by}, labels on: {on}: {:?}", said(&open, 0));
+        if !on {
+            let mark = open.notice_mark();
+            open.run("labels.enable", &json!({"layer": "Cities", "on": true})).unwrap();
+            assert_eq!(coded(&open, mark, LossCode::DroppedLabelPriority).len(), 1, "{:?}", said(&open, mark));
+        }
+    }
+}
+
 /// A style put on a layer its priority can't rank leaves the priority out, with a code; on one it
 /// can, it stays.
 #[test]

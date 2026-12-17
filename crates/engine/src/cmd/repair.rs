@@ -570,6 +570,17 @@ fn compatible(
             l.name
         ));
     }
+    // Nor can a priority rank by text that is dates now, as Convert Field to Dates refuses.
+    let now_dates = |i: usize| {
+        let Some(was) = l.dataset.fields.get(i) else { return false };
+        !was.ty.is_temporal() && candidate.field_index(&was.name).and_then(|j| candidate.fields.get(j)).is_some_and(|f| f.ty.is_temporal())
+    };
+    if let Some(f) = ranks.iter().find_map(|e| query::given_field(e, &now_dates)).and_then(|i| l.dataset.fields.get(i)) {
+        return Err(format!(
+            "{path}: field {} holds dates, which {}'s label priorities can't rank by; choose a file that keeps its type",
+            f.name, l.name
+        ));
+    }
     let check = |expression: &str| -> Result<(), String> {
         // Existing broken expressions are not newly invalidated by replacing the source.
         if let Ok(before) = query::parse_fields(expression, &l.dataset) {
@@ -901,6 +912,16 @@ mod tests {
         fields[1] = Field::new("people", FieldType::Text);
         let refused = super::compatible(&layer, GeometryType::Point, &fields, "text.fgb").unwrap_err();
         assert!(refused.contains("field people must remain numeric") && refused.contains("label priorities"), "{refused}");
+        // Text that reads as a number ("20240101") ranks, and dates don't; a number worked out from
+        // the field still does.
+        let code = |ty| [Field::new("name", FieldType::Text), Field::new("code", ty)];
+        layer.dataset = Dataset::new("towns", GeometryType::Point, code(FieldType::Text).to_vec());
+        for (by, kept) in [("code", false), ("coalesce(code, 0)", false), ("length(code)", true)] {
+            layer.labels.default.priority = Some(by.into());
+            assert!(super::compatible(&layer, GeometryType::Point, &code(FieldType::Text), "text.fgb").is_ok(), "{by}");
+            let dates = super::compatible(&layer, GeometryType::Point, &code(FieldType::Date), "dates.fgb");
+            assert_eq!(dates.is_ok(), kept, "{by}: {dates:?}");
+        }
         // A field named as a literal, in any class: without it the expression would read the literal.
         let fields = [Field::new("name", FieldType::Text), Field::new("null", FieldType::Integer)];
         layer.dataset = Dataset::new("towns", GeometryType::Point, fields.to_vec());

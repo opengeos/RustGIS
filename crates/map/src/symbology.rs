@@ -4850,6 +4850,13 @@ impl Labeling {
         self.in_order().filter(|c| c.callout_line_unread(ds)).map(|c| c.name.clone()).collect()
     }
 
+    /// How many classes have a priority that doesn't read on `ds`, as by a field it lacks (#4826):
+    /// kept, and their labels placed as without one until it reads.
+    pub fn priorities_unread(&self, ds: &Dataset) -> usize {
+        let unread = |c: &&LabelClass| c.priority.as_deref().is_some_and(|by| rustgis_data::query::parse_fields(by, ds).is_err());
+        self.in_order().filter(unread).count()
+    }
+
     /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a
     /// line until the fields return; none when every setting reads.
     pub fn callout_lines_note(&self, ds: &Dataset) -> Option<rustgis_data::loss::Note> {

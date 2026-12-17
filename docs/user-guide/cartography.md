@@ -915,7 +915,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   a place, the feature with the higher value in this numeric field wins, whatever the order of the
   rows and the length of the names, so a big city's name comes before its smaller neighbours'.
   **Lowest value first** turns the order round, as for a road class where 1 is the main road. A
-  feature with no value, or one that is no number, comes after those with one. It ranks the labels
+  feature with no value, or one that is no number, comes after those with one (true and false count
+  as 1 and 0, so `"capital = 1"` puts the capitals first). It ranks the labels
   of one class only, after the weights, the layers' order and the classes' order: values of two
   layers or two classes are never compared. It leaves no label out: a name with room shows whatever
   its value. A line's repeated labels share its value, so those of a higher line come before a lower

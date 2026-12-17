@@ -1322,7 +1322,7 @@ fn labels_by(s: &mut Session, p: &Value) -> CmdResult {
         }
         Ok(())
     })?;
-    super::layer::say_unread_callout_lines(s, id, was_on);
+    super::layer::say_unread_label_fields(s, id, was_on);
     let by = by.unwrap_or_default();
     Ok(json!({"text": by.text, "size": by.size, "color": by.color, "angle": by.angle}))
 }

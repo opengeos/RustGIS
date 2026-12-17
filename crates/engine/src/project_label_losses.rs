@@ -853,7 +853,7 @@ pub(crate) fn effect_notices<'a>(
 ) -> Vec<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
     let (mut held, mut raster, mut clusters, mut displaced) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut glow_held, mut glow_raster) = (Vec::new(), Vec::new());
-    let mut unread_lines = Vec::new();
+    let (mut unread_lines, mut unread_priorities) = (Vec::new(), Vec::new());
     for l in layers {
         match l.shadow {
             Some(_) if l.is_raster() => raster.push(&l.name),
@@ -878,6 +878,10 @@ pub(crate) fn effect_notices<'a>(
         // neither says anything (#4558).
         if l.labels.enabled && !l.fields_come_later() && !l.labels.callout_lines_unread(&l.dataset).is_empty() {
             unread_lines.push(&l.name);
+        }
+        // Nor a priority by a field the layer doesn't have (#4826), in the same way.
+        if l.labels.enabled && !l.fields_come_later() && l.labels.priorities_unread(&l.dataset) > 0 {
+            unread_priorities.push(&l.name);
         }
     }
     use crate::notice_text::NoticeText;
@@ -929,6 +933,13 @@ pub(crate) fn effect_notices<'a>(
             [("n", unread_lines.len().to_string().into()), ("names", names_text(&unread_lines))],
         );
         notices.push((rustgis_data::loss::LossCode::DroppedCalloutLine, text));
+    }
+    if !unread_priorities.is_empty() {
+        let text = NoticeText::format(
+            "{n} layer(s) ({names}): the priority of label classes doesn't read on the layer's fields, so their labels are placed as without one until the fields return",
+            [("n", unread_priorities.len().to_string().into()), ("names", names_text(&unread_priorities))],
+        );
+        notices.push((rustgis_data::loss::LossCode::DroppedLabelPriority, text));
     }
     notices
 }

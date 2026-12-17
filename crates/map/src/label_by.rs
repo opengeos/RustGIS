@@ -295,6 +295,8 @@ mod tests {
                 rank(&class).unwrap().of(&ds, 0)
             };
             assert!(of("0").total_cmp(&of("0 * -1.5")).is_eq());
+            // True and false rank as 1 and 0, so a clause can be a priority.
+            assert!(of("1 = 1").total_cmp(&of("1")).is_eq() && of("1 = 2").total_cmp(&of("0")).is_eq());
             let (more, less) = (of("9007199254740993"), of("9007199254740992"));
             assert_eq!(more.total_cmp(&less).is_lt(), reversed, "{more:?} {less:?}");
         }

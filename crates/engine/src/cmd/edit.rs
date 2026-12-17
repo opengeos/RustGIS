@@ -1723,17 +1723,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Nor the labels' expressions by feature (#2147): one that read the field is removed, and the
     // label draws as without it. Judged by the field it read, as the symbol's are. Said once for
     // the layer, naming each class's parts.
-    let (mut label_gone, mut priority_gone) = (Vec::new(), false);
+    // (The priority apart: its loss has a code.)
+    let (mut label_gone, mut priority_gone) = (Vec::new(), Vec::new());
     let classes = std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut());
     for (c, read) in classes.zip(&label_read) {
         let by = &mut c.by;
-        let parts = [
-            (&mut by.text, "text"),
-            (&mut by.size, "size"),
-            (&mut by.color, "colour"),
-            (&mut by.angle, "angle"),
-            (&mut c.priority, "priority"),
-        ];
+        let parts = [(&mut by.text, "text"), (&mut by.size, "size"), (&mut by.color, "colour"), (&mut by.angle, "angle")];
         let mut gone = Vec::new();
         for ((text, part), read) in parts.into_iter().zip(read) {
             if *read {
@@ -1741,9 +1736,11 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
                 gone.push(part);
             }
         }
-        priority_gone |= gone.contains(&"priority");
-        // (The next priority set isn't reversed for this one.)
-        c.priority_reversed &= c.priority.is_some();
+        if read.last() == Some(&true) {
+            // (The next priority set isn't reversed for this one.)
+            (c.priority, c.priority_reversed) = (None, false);
+            priority_gone.push((format!("{}'s priority", c.name), 1));
+        }
         if !gone.is_empty() {
             label_gone.push((format!("{}'s {}", c.name, and_list(&gone)), gone.len()));
         }
@@ -1770,7 +1767,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             [("layer", l.name.clone().into()), ("classes", clauses_gone.join(", ").into()), ("field", removed.clone().into())],
         )
     });
-    let label_note = match label_gone.as_slice() {
+    let [label_note, priority_note] = [label_gone, priority_gone].map(|gone| match gone.as_slice() {
         [] => None,
         [(one, n)] => {
             let (what, it) = if *n == 1 { ("expression", "it is") } else { ("expressions", "they are") };
@@ -1780,9 +1777,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             let each: Vec<&str> = many.iter().map(|(class, _)| class.as_str()).collect();
             Some(format!("{}: its label expressions read the deleted field {removed}, so they are removed: {}", l.name, each.join("; ")))
         }
-    };
-    // With a priority among them it is said with its loss code.
-    let (priority_note, label_note) = if priority_gone { (label_note, None) } else { (None, label_note) };
+    });
     // The layer's labels turn off if the Default class was on it, which starts again from the
     // layer's first name-like field (keeping its name, clause, visibility and the expressions left),
     // said; by a text expression that still reads, Default only loses the field. Another class on
