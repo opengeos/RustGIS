@@ -4555,7 +4555,7 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
     };
     let said = |members: &[&Geometry]| said_raw(7, &members.iter().map(|g| wkb::encode(g)).collect::<Vec<_>>());
     let notes = said(&[&point, &polygon]);
-    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature has several parts, of which only some are kept")), "{notes:?}");
+    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature lost parts of its geometry")), "{notes:?}");
     assert!(said(&[&point, &point]).is_empty());
     let line = |n: usize| Geometry::Line(vec![vec![Coord::new(0.0, 0.0); n]]);
     for with in [&[&point, &line(1)][..], &[&line(2), &line(1)], &[&point, &line(2)]] {

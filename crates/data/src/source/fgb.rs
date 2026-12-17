@@ -1660,7 +1660,7 @@ mod geometry_fits_tests {
             let lost = |notes: &crate::loss::Notes| {
                 let lost: Vec<_> = notes.iter().filter(|n| n.loss == Some(LossCode::DroppedGeometry)).collect();
                 assert_eq!(lost.len(), want, "{notes:?}");
-                assert!(lost.iter().all(|n| n.contains("1 feature has several parts")), "{notes:?}");
+                assert!(lost.iter().all(|n| n.contains("1 feature lost parts of its geometry")), "{notes:?}");
             };
             let source = open_bytes("c.fgb", bytes.clone(), None).unwrap();
             lost(&materialize(source.as_ref()).unwrap().1.messages);

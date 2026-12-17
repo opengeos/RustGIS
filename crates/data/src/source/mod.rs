@@ -296,12 +296,12 @@ pub struct Batch {
 pub fn part_kept_note(features: usize) -> Option<crate::loss::Note> {
     let what = match features {
         0 => return None,
-        1 => "1 feature has several parts".to_string(),
-        n => format!("{n} features have several parts"),
+        1 => "1 feature lost parts of its geometry".to_string(),
+        n => format!("{n} features lost parts of their geometry"),
     };
     Some(crate::loss::Note::loss(
         crate::loss::LossCode::DroppedGeometry,
-        format!("{what}, of which only some are kept: those that can be read, of the first one's type (points, lines or polygons)"),
+        format!("{what}: only the parts and holes that can be read, of the first part's type (points, lines or polygons), are kept"),
     ))
 }
 

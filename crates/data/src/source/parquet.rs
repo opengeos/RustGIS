@@ -1106,7 +1106,9 @@ impl ParquetSource {
         let (mut unread_dates, mut rounded_dates) = (Vec::new(), Vec::new());
         let mut skipped = 0;
         let mut unlocated = 0usize;
-        // The features given to the sample that kept only some of their parts, by id.
+        // Features that kept only some of their parts: counted in a complete read, which keeps every
+        // one, and by id for a sample, which may leave some out again.
+        let mut part_kept = 0usize;
         let mut in_part = std::collections::HashSet::new();
         let mut starts = Vec::with_capacity(md.num_row_groups());
         let mut first_row = 0u64;
@@ -1292,7 +1294,11 @@ impl ParquetSource {
                     }
                     let before = sample.items.len();
                     if drops(k, &feature) {
-                        in_part.insert(feature.id);
+                        if complete_extent {
+                            part_kept += 1;
+                        } else {
+                            in_part.insert(feature.id);
+                        }
                     }
                     sample.keep(feature);
                     thinned |= sample.items.len() <= before;
@@ -1395,8 +1401,7 @@ impl ParquetSource {
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
         let mut notes = crate::loss::Notes::default();
         notes.extend(super::unlocated_area_note(unlocated));
-        // A complete read keeps every one, some already given in pieces; a sample may have dropped some.
-        let part_kept = if complete_extent { in_part.len() } else { sample.items.iter().filter(|f| in_part.contains(&f.id)).count() };
+        part_kept += sample.items.iter().filter(|f| in_part.contains(&f.id)).count();
         notes.extend(super::part_kept_note(part_kept));
         let complete = sample.complete() && thinned == 1;
         let features = match pieces {

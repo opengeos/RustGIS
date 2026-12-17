@@ -1714,7 +1714,7 @@ mod tests {
             let lost = |notes: &crate::loss::Notes| {
                 let said = notes.iter().filter(|n| n.loss == Some(LossCode::DroppedGeometry)).count();
                 assert!(
-                    notes.iter().all(|n| n.loss != Some(LossCode::DroppedGeometry) || n.contains("1 feature has several parts")),
+                    notes.iter().all(|n| n.loss != Some(LossCode::DroppedGeometry) || n.contains("1 feature lost parts of its geometry")),
                     "{notes:?}"
                 );
                 said

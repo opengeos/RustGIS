@@ -34202,7 +34202,7 @@ fn geopackage_edits_save_back() {
         s.run(command, &params).unwrap();
         let said = |n: &crate::Notice| {
             n.loss() == Some(rustgis_data::loss::LossCode::DroppedGeometry)
-                && n.text.contains("1 feature has several parts")
+                && n.text.contains("1 feature lost parts of its geometry")
                 && n.text.ends_with("refuses an edited shape")
         };
         assert_eq!(s.notices_since(mark).iter().filter(|n| said(n)).count(), 1, "{command}: {:?}", s.notices_since(mark));
