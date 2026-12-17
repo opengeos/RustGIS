@@ -40,7 +40,7 @@ impl LabelBy {
 }
 
 /// Reads one expression leniently: text up to [`query::MAX_LEN`], blank or anything else none.
-fn de_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn de_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
         serde_json::Value::String(s) if !s.trim().is_empty() && !over_bound(&s) => Some(s),
         _ => None,
@@ -136,6 +136,36 @@ impl LabelExprs {
     }
 }
 
+/// A class's priority ([`crate::LabelClass::priority`], #4826) compiled against a layer's fields for
+/// one drawing.
+#[derive(Clone, Debug)]
+pub struct LabelRank {
+    by: Expr,
+    reversed: bool,
+    env: Env,
+}
+
+impl LabelRank {
+    /// None for a class with no priority, or one that doesn't read on the dataset (a field since
+    /// removed): its labels are ordered as without it.
+    pub fn with_env(class: &crate::LabelClass, ds: &Dataset, env: Env) -> Option<Self> {
+        let by = query::parse_fields(class.priority.as_deref()?, ds).ok()?;
+        Some(LabelRank { by, reversed: class.priority_reversed, env })
+    }
+
+    /// The row's rank: the greater is placed first. [`LabelRank::NONE`] where the priority gives no
+    /// number, reversed or not.
+    pub fn of(&self, ds: &Dataset, row: usize) -> f64 {
+        let v = query::value(&self.by, ds, row, &self.env).as_f64().filter(|v| v.is_finite());
+        let signed = v.map(|v| if self.reversed { -v } else { v });
+        // (`+ 0.0`: 0 and -0 are one rank.)
+        signed.map_or(Self::NONE, |v| v + 0.0)
+    }
+
+    /// The rank of a label without one: below any number's.
+    pub const NONE: f64 = f64::NEG_INFINITY;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +237,42 @@ mod tests {
         }
         let h: Holder = serde_json::from_value(serde_json::json!({"by": {"text": "", "color": "'red'", "angle": 4}})).unwrap();
         assert_eq!(h.by, LabelBy { color: Some("'red'".into()), ..Default::default() });
+    }
+
+    /// A priority (#4826) ranks the higher number first, or the lower reversed; a null, text that is
+    /// no number and an infinite value rank after every number either way, and 0 and -0 alike.
+    #[test]
+    fn a_priority_ranks_rows_and_those_without_a_number_last() {
+        let mut ds = Dataset::new("p", GeometryType::Point, vec![Field::new("rank", FieldType::Text)]);
+        for v in [
+            Value::Int(3),
+            Value::Float(-1e300),
+            Value::Null,
+            Value::Text("big".into()),
+            Value::Text(" 12 ".into()),
+            Value::Float(f64::INFINITY),
+        ] {
+            ds.push(None, vec![v]);
+        }
+        let mut class = crate::LabelClass::default_for(&ds);
+        let rank = |class: &crate::LabelClass| LabelRank::with_env(class, &ds, Env::default());
+        assert!(rank(&class).is_none(), "no priority");
+        class.priority = Some("\"gone\"".into());
+        assert!(rank(&class).is_none(), "a field the layer hasn't");
+        let order = |class: &crate::LabelClass| {
+            let r = rank(class).unwrap();
+            let mut rows: Vec<usize> = (0..ds.features.len()).collect();
+            rows.sort_by(|a, b| r.of(&ds, *b).total_cmp(&r.of(&ds, *a)));
+            rows
+        };
+        class.priority = Some("\"rank\"".into());
+        assert_eq!(order(&class), [4, 0, 1, 2, 3, 5]);
+        class.priority_reversed = true;
+        assert_eq!(order(&class), [1, 0, 4, 2, 3, 5]);
+        class.priority = Some("0".into());
+        let reversed = rank(&class).unwrap().of(&ds, 0);
+        class.priority_reversed = false;
+        assert_eq!(reversed.to_bits(), rank(&class).unwrap().of(&ds, 0).to_bits());
     }
 
     /// The bound counts characters, as the parser's does: 4,000 CJK characters (12,000 bytes)

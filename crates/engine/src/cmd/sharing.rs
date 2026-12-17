@@ -1040,12 +1040,15 @@ pub(crate) fn note_label_classes(s: &mut Session, kind: &str, p: &Value) {
             format!("{}'s style labels every feature with its Default class; its label classes' SQL clauses aren't in it.", l.name)
         })
     };
-    // Its expressions have no MapLibre equivalent written for them.
-    let by = (l.labels.default.visible && !no_field && !l.labels.default.by.is_empty()).then(|| {
-        format!(
-            "{}'s style labels with the Default class's field and text symbol ({}); its label expressions aren't in it.",
-            l.name, l.labels.default.field
-        )
+    // Its expressions and its priority (#4826) have no MapLibre equivalent written for them.
+    let lost = match (l.labels.default.by.is_empty(), l.labels.default.priority.is_none()) {
+        (true, true) => None,
+        (false, true) => Some("its label expressions aren't in it"),
+        (true, false) => Some("its label priority isn't in it"),
+        (false, false) => Some("its label expressions and priority aren't in it"),
+    };
+    let by = lost.filter(|_| l.labels.default.visible && !no_field).map(|lost| {
+        format!("{}'s style labels with the Default class's field and text symbol ({}); {lost}.", l.name, l.labels.default.field)
     });
     for text in text.into_iter().chain(by) {
         s.notify(text, false);

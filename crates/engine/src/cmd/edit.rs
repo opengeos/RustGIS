@@ -1523,6 +1523,11 @@ fn check_layer_dates(s: &Session, id: u32, fi: usize, ty: FieldType) -> Result<S
         if c.where_.as_deref().is_some_and(|w| !reads(w)) {
             return Err(format!("label class '{}' wouldn't read '{name}' as dates: change its clause first", c.name));
         }
+        // (Nor is a date a number to rank by: a priority that is the field itself would rank none.)
+        let alone = |t: &str| rustgis_data::query::parse_fields(t, &l.dataset) == Ok(rustgis_data::query::Expr::Field(fi));
+        if c.priority.as_deref().is_some_and(|t| !reads(t) || alone(t)) {
+            return Err(format!("label class '{}' wouldn't rank its labels by '{name}' as dates: change its priority field first", c.name));
+        }
     }
     // An attribute rule that stops reading would stop checking or calculating, without a word.
     let rule_reads = |r: &rustgis_map::design::AttributeRule, ds: &rustgis_data::Dataset| match r.kind {
@@ -1684,9 +1689,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let by = &l.symbol_by;
     let by_read = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].map(|t| t.as_deref().is_some_and(needs));
     // And the labels' expressions by feature that read it, class by class, Default first (#2147).
-    let label_read: Vec<[bool; 4]> = std::iter::once(&l.labels.default)
+    let label_read: Vec<[bool; 5]> = std::iter::once(&l.labels.default)
         .chain(&l.labels.classes)
-        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle].map(|t| t.as_deref().is_some_and(needs)))
+        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle, &c.priority].map(|t| t.as_deref().is_some_and(needs)))
         .collect();
     // And the label classes' clauses that read it: one that still parses without it would go on to
     // read a field named the same but for case (#1955).
@@ -1720,7 +1725,13 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let classes = std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut());
     for (c, read) in classes.zip(&label_read) {
         let by = &mut c.by;
-        let parts = [(&mut by.text, "text"), (&mut by.size, "size"), (&mut by.color, "colour"), (&mut by.angle, "angle")];
+        let parts = [
+            (&mut by.text, "text"),
+            (&mut by.size, "size"),
+            (&mut by.color, "colour"),
+            (&mut by.angle, "angle"),
+            (&mut c.priority, "priority"),
+        ];
         let mut gone = Vec::new();
         for ((text, part), read) in parts.into_iter().zip(read) {
             if *read {
@@ -1728,6 +1739,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
                 gone.push(part);
             }
         }
+        // (The next priority set isn't reversed for this one.)
+        c.priority_reversed &= c.priority.is_some();
         if !gone.is_empty() {
             label_gone.push((format!("{}'s {}", c.name, and_list(&gone)), gone.len()));
         }

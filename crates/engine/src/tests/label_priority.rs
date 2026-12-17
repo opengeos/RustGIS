@@ -1,0 +1,232 @@
+//! A label class's priority field (#4826): how `labels.placement` sets it, how a project keeps it,
+//! what requires `label-priority` and what removes it.
+
+use super::*;
+
+/// The Default class's priority, and whether its lower value wins.
+fn priority(s: &Session, layer: &str) -> (Option<String>, bool) {
+    let c = &s.map().layer_by_name(layer).unwrap().labels.default;
+    (c.priority.clone(), c.priority_reversed)
+}
+
+fn place(s: &mut Session, params: serde_json::Value) -> Result<(), String> {
+    let mut p = json!({"layer": "Cities"});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    s.run("labels.placement", &p).map(|_| ())
+}
+
+fn said(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().map(|n| n.text.clone()).collect()
+}
+
+#[test]
+fn a_class_takes_a_priority_field() {
+    let mut s = world();
+    assert_eq!(priority(&s, "Cities"), (None, false));
+    let mark = s.notice_mark();
+    place(&mut s, json!({"priorityField": "POP_MAX"})).unwrap();
+    assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), false), "the field's own name");
+    assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
+    place(&mut s, json!({"priorityReversed": true})).unwrap();
+    assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), true));
+    place(&mut s, json!({"priorityField": " pop_max / 2 "})).unwrap();
+    assert_eq!(priority(&s, "Cities"), (Some("pop_max / 2".into()), true), "an expression as given, the order kept");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(priority(&s, "Cities").0.as_deref(), Some("\"pop_max\""), "undoes");
+    for none in [json!(null), json!(" ")] {
+        place(&mut s, json!({"priorityField": "pop_max", "priorityReversed": true})).unwrap();
+        place(&mut s, json!({"priorityField": none})).unwrap();
+        assert_eq!(priority(&s, "Cities"), (None, false), "{none}: off, and no order left for the next one");
+    }
+    // Refused, changing nothing.
+    place(&mut s, json!({"priorityField": "pop_max"})).unwrap();
+    let before = serde_json::to_value(&s.project).unwrap();
+    for (bad, says) in [
+        (json!({"priorityField": 5}), "priorityField is a field's name or an expression, or null for none"),
+        (json!({"priorityField": "gone"}), "gone"),
+        (json!({"priorityField": "pop_max +"}), "priorityField"),
+        (json!({"priorityField": "name"}), "gives no number"),
+        (json!({"priorityReversed": "yes"}), "priorityReversed must be true or false"),
+        (json!({"priorityField": null, "priorityReversed": true}), "priorityReversed needs a priorityField"),
+    ] {
+        let e = place(&mut s, bad.clone()).unwrap_err();
+        assert!(e.contains(says), "{bad}: {e}");
+        assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{bad}");
+    }
+    // The class named, not Default, and a lock holds, as for a weight.
+    s.run("labels.class.add", &json!({"layer": "Cities", "name": "Big"})).unwrap();
+    place(&mut s, json!({"priorityField": null})).unwrap();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    s.map_mut().label_lock = Some(vec![((id, 0, 0, 0), rustgis_map::LockedPlace { place: 0, callout: None, lines: 0 })]);
+    place(&mut s, json!({"class": "Big", "priorityField": "pop_max"})).unwrap();
+    let labels = &s.map().layer(id).unwrap().labels;
+    assert_eq!((labels.default.priority.as_deref(), labels.classes[0].priority.as_deref()), (None, Some("\"pop_max\"")));
+    assert!(s.map().label_lock.is_some(), "a priority keeps the lock");
+}
+
+/// A field whose name isn't a word of an expression, or is one of its keywords, is taken by name; one
+/// another field shares its name with but for case is refused, as it would rank by the first.
+#[test]
+fn a_priority_field_is_taken_by_its_name() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let i = s.map().layer(id).unwrap().dataset.field_index("pop_max").unwrap();
+    for name in ["Pop. 2022", "order", "null", "say \"pop\""] {
+        s.map_mut().layer_mut(id).unwrap().dataset.fields[i].name = name.into();
+        place(&mut s, json!({"priorityField": name})).unwrap();
+        let by = priority(&s, "Cities").0.unwrap();
+        assert_eq!(by, format!("\"{}\"", name.replace('"', "\"\"")));
+        let ds = &s.map().layer(id).unwrap().dataset;
+        assert_eq!(rustgis_data::query::parse_fields(&by, ds), Ok(rustgis_data::query::Expr::Field(i)), "{name}");
+    }
+    place(&mut s, json!({"priorityField": null})).unwrap();
+    let fields = &mut s.map_mut().layer_mut(id).unwrap().dataset.fields;
+    fields[i].name = "people".into();
+    let twin = fields.iter().position(|f| f.name == "name").unwrap();
+    fields[twin].name = "PEOPLE".into();
+    for by in ["people", "people / 2"] {
+        let e = place(&mut s, json!({"priorityField": by})).unwrap_err();
+        assert!(e.contains("ignoring case") && e.contains("a label priority"), "{e}");
+    }
+    assert_eq!(priority(&s, "Cities"), (None, false));
+}
+
+/// A priority by a field converted to dates would rank none: the conversion is refused.
+#[test]
+fn a_priority_field_is_not_converted_to_dates() {
+    let mut s = world();
+    s.run("edit.addField", &json!({"layer": "Cities", "name": "code", "type": "text"})).unwrap();
+    s.run("edit.calculateField", &json!({"layer": "Cities", "field": "code", "expression": "'2022-01-01'"})).unwrap();
+    let l = s.map().layer_by_name("Cities").unwrap().id;
+    s.map_mut().layer_mut(l).unwrap().labels.default.priority = Some("\"code\"".into());
+    let p = json!({"layer": "Cities", "field": "code", "type": "date"});
+    let e = s.run("edit.convertField", &p).unwrap_err();
+    assert!(e.contains("wouldn't rank its labels by 'code' as dates"), "{e}");
+    place(&mut s, json!({"priorityField": null})).unwrap();
+    s.run("edit.convertField", &p).unwrap();
+}
+
+/// A web style says it leaves the priority out, by what the layer has.
+#[test]
+fn a_web_style_says_the_priority_is_left_out() {
+    let mut s = world();
+    s.run("labels.enable", &json!({"layer": "Cities", "on": true})).unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-label-priority-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = json!({"layer": "Cities", "path": dir.join("cities.json").display().to_string()});
+    for (params, lost) in [
+        (json!({"layer": "Cities"}), "its label priority isn't in it."),
+        (json!({"layer": "Cities", "size": "9"}), "its label expressions and priority aren't in it."),
+    ] {
+        place(&mut s, json!({"priorityField": "pop_max"})).unwrap();
+        if params.get("size").is_some() {
+            s.run("labels.by", &params).unwrap();
+        }
+        let mark = s.notice_mark();
+        s.run("share.webStyle", &p).unwrap();
+        let notes = said(&s, mark);
+        assert!(notes.iter().any(|n| n.ends_with(lost)), "{lost}: {notes:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Pasted onto a layer without the field it would rank nothing: Paste Symbology refuses it.
+#[test]
+fn a_priority_is_checked_when_the_symbology_is_pasted() {
+    let mut s = world();
+    let mut towns = s.map().layer_by_name("Cities").unwrap().dataset.clone();
+    towns.name = "Towns".into();
+    s.map_mut().add_dataset(towns);
+    s.run("labels.enable", &json!({"layer": "Cities", "on": true})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
+    s.run("layer.pasteSymbology", &json!({"layer": "Towns"})).unwrap();
+    // The field only the priority reads, which the other layer hasn't.
+    s.run("edit.addField", &json!({"layer": "Cities", "name": "seats", "type": "double"})).unwrap();
+    place(&mut s, json!({"priorityField": "seats"})).unwrap();
+    s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
+    let e = s.run("layer.pasteSymbology", &json!({"layer": "Towns"})).unwrap_err();
+    assert!(e.contains("seats"), "{e}");
+    assert_eq!(priority(&s, "Towns"), (None, false));
+}
+
+#[test]
+fn a_priority_is_saved_and_requires_label_priority() {
+    let mut s = world();
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert!(saved.get("requires").is_none());
+    assert!(!saved.to_string().contains("priority_reversed"), "off isn't written");
+    place(&mut s, json!({"priorityField": "pop_max", "priorityReversed": true})).unwrap();
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert_eq!(saved["requires"], json!(["label-priority"]));
+    let read = Session::new(Project::from_json(&saved.to_string()).unwrap());
+    assert_eq!(priority(&read, "Cities"), (Some("\"pop_max\"".into()), true), "read back as saved");
+    assert!(read.notices.iter().all(|n| !n.text.contains("priority")), "{:?}", read.notices);
+    // The fixture reads back as saved, saying nothing.
+    let mut fixture = Project::from_json(include_str!("../../../../schema/fixtures/label_priority.rgis")).unwrap();
+    let c = &fixture.maps[0].layers[0].labels.default;
+    assert_eq!((c.priority.as_deref(), c.priority_reversed), (Some("\"populacao\""), true));
+    assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["label-priority"]));
+    // Kept in a saved style too, with none left on the layer.
+    s.run("style.new", &json!({"layer": "Cities", "name": "Ranked"})).unwrap();
+    place(&mut s, json!({"priorityField": null})).unwrap();
+    assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["label-priority"]));
+}
+
+/// A priority that isn't text, an order that isn't true or false and an expression past the bound
+/// are turned off on opening, each said once.
+#[test]
+fn a_damaged_priority_is_said_on_opening() {
+    let mut s = world();
+    place(&mut s, json!({"priorityField": "pop_max"})).unwrap();
+    let clean = serde_json::to_string(&s.project).unwrap();
+    let kept = "\"priority\":\"\\\"pop_max\\\"\"";
+    assert_eq!(clean.matches(kept).count(), 1);
+    let long = format!("\"priority\":\"pop_max{}\"", " + 1".repeat(20_000));
+    for (damaged, says) in [
+        ("\"priority\":7", "1 label priority setting(s) that didn't read turned off"),
+        ("\"priority\":[],\"priority_reversed\":\"yes\"", "2 label priority setting(s) that didn't read turned off"),
+        ("\"priority\":7,\"priority_reversed\":true", "1 label priority setting(s) that didn't read turned off"),
+        (long.as_str(), "label expression"),
+    ] {
+        let mut read = Project::from_json(&clean.replace(kept, damaged)).unwrap();
+        let cities = read.maps[0].layers.iter().find(|l| l.name == "Cities").unwrap();
+        assert_eq!(cities.labels.default.priority, None, "{says}");
+        let notices = read.take_read_notices(&crate::project::ALL_PARTS);
+        let found: Vec<_> = notices.iter().filter(|n| n.text.english().contains(says)).collect();
+        assert_eq!(found.len(), 1, "{says}: {notices:?}");
+        assert!(found[0].loss.is_some(), "{says}: coded");
+        // An order left without its priority isn't taken by the next one.
+        let mut s = Session::new(read);
+        place(&mut s, json!({"priorityField": "pop_max"})).unwrap();
+        assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), false), "{says}");
+    }
+}
+
+/// Deleting the field a priority reads removes the priority and says so; another's leaves it.
+#[test]
+fn deleting_the_priority_field_removes_the_priority() {
+    let mut s = world();
+    place(&mut s, json!({"priorityField": "pop_max", "priorityReversed": true})).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Cities", "field": "adm0name"})).unwrap();
+    assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), true), "another field's");
+    let mark = s.notice_mark();
+    s.run("edit.deleteField", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+    assert_eq!(priority(&s, "Cities"), (None, false));
+    let notes = said(&s, mark);
+    let gone = "Cities: its label class Default's priority expression read the deleted field pop_max, so it is removed";
+    assert!(notes.iter().any(|n| n == gone), "{notes:?}");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(priority(&s, "Cities"), (Some("\"pop_max\"".into()), true), "undo brings it back");
+}
+
+/// The annotations Convert To Annotation makes have none of the fields, so no priority.
+#[test]
+fn annotations_keep_no_priority() {
+    let mut s = world();
+    place(&mut s, json!({"priorityField": "pop_max", "priorityReversed": true})).unwrap();
+    let r = s.run("labels.convert", &json!({"layer": "Cities"})).unwrap();
+    let id = u32::try_from(r["layer"].as_u64().unwrap()).unwrap();
+    let l = s.map().layers.iter().find(|l| l.id == id).unwrap();
+    assert!(l.labels.in_order().all(|c| c.priority.is_none() && !c.priority_reversed));
+}

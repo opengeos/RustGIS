@@ -3589,6 +3589,15 @@ pub struct LabelClass {
     /// equal weights keep the layer above and the class listed first ahead.
     #[serde(default = "default_label_weight", deserialize_with = "de_label_weight", skip_serializing_if = "is_default_label_weight")]
     pub weight: u8,
+    /// What ranks the class's own labels where they compete (#4826), as a number of people does
+    /// towns: an expression, a field's quoted name for one alone. The higher number wins; a
+    /// feature it gives no number comes after those it does. It only orders them, after the weight,
+    /// the layer and the class, and leaves none out.
+    #[serde(default, deserialize_with = "crate::label_by::de_text", skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// The lower [`priority`](LabelClass::priority) wins instead, as for a road's class.
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub priority_reversed: bool,
     /// The room (points, within [`LABEL_CLEARANCE`], [`DEFAULT_LABEL_CLEARANCE`] by default) its
     /// labels' text keeps free of other labels; two labels keep both their clearances apart.
     #[serde(
@@ -4663,6 +4672,8 @@ impl LabelClass {
             overrun: None,
             show_all: false,
             weight: DEFAULT_LABEL_WEIGHT,
+            priority: None,
+            priority_reversed: false,
             clearance: DEFAULT_LABEL_CLEARANCE,
             remove_duplicates: None,
             callout: None,
@@ -4765,13 +4776,14 @@ impl Labeling {
     }
 
     /// Turns the labels off and starts the Default class again on `ds`'s first name-like field
-    /// (`LabelClass::default_for`), keeping its name, clause, visibility and expressions by
-    /// feature (#2147; those reading the deleted field are removed before): its field was deleted.
+    /// (`LabelClass::default_for`), keeping its name, clause, visibility, expressions by feature
+    /// and priority (#2147; those reading the deleted field are removed before): its field was deleted.
     /// (A service refresh keeps Default's text symbol instead, and clears its field.)
     pub fn restart_default(&mut self, ds: &Dataset) {
         self.enabled = false;
         let old = std::mem::replace(&mut self.default, LabelClass::default_for(ds));
         (self.default.name, self.default.visible, self.default.where_, self.default.by) = (old.name, old.visible, old.where_, old.by);
+        (self.default.priority, self.default.priority_reversed) = (old.priority, old.priority_reversed);
     }
 
     /// Points every class on a field `ds` doesn't have at the Default class's field, or the first
