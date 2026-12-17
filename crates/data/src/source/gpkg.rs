@@ -1143,12 +1143,29 @@ impl FeatureSource for GpkgSource {
         self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), None, None)
     }
 
+    fn visit_every_kind(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        mixed: &std::cell::Cell<usize>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        // A table opened for editing has no file to traverse.
+        self.file.as_ref()?;
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) },
+            Some(workspace_left),
+            None,
+        ))
+    }
+
     fn visit_whole_rows(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, None, None))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None }, None, None))
     }
 
     fn visit_whole_rows_with_workspace(
@@ -1157,7 +1174,12 @@ impl FeatureSource for GpkgSource {
         workspace_left: &dyn Fn() -> usize,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), None))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            Some(workspace_left),
+            None,
+        ))
     }
 
     /// Only where the read names its order ([`GpkgSource::order_by`]): without an ORDER BY, SQLite
@@ -1181,7 +1203,12 @@ impl FeatureSource for GpkgSource {
             return None;
         }
         let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit }, Some(workspace_left), Some(&fields)))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None },
+            Some(workspace_left),
+            Some(&fields),
+        ))
     }
 }
 
@@ -1381,15 +1408,18 @@ impl GpkgSource {
             match self.feature(r, fields, keep_geometry, false, native.as_ref(), &req, &mut out)? {
                 Row::Feature(f, part) => {
                     out.matched += 1;
-                    part_kept += usize::from(part);
-                    sink.push(f, || decoder)?;
+                    let body = match r.get_ref(1) {
+                        Ok(ValueRef::Blob(blob)) if part => split_blob(blob).map(|(_, body)| body),
+                        _ => None,
+                    };
+                    part_kept += usize::from(super::split::push(&mut sink, f, part, body, decoder)?);
                 }
                 Row::Skip => {}
                 Row::Bad => out.skipped += 1,
             }
         }
         sink.finish()?;
-        out.notes.extend(super::part_kept_note(part_kept));
+        out.notes.extend(super::split::lost_note(&sink, part_kept));
         Ok(out)
     }
 }
