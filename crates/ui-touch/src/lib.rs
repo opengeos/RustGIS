@@ -815,6 +815,9 @@ struct Form {
     /// The opening [`Form::entering`] replaced while it was still open: its last text can arrive
     /// after the next field was opened, and still belongs in its own field.
     replaced: Option<Entering>,
+    /// Openings retired when a feature was saved: their late text stays out of the next feature,
+    /// and a late change that missed the save is said once.
+    retired: Vec<Retired>,
     /// The id of a late opening whose text was said not to be kept: it is said once.
     late_said: Option<String>,
     /// How many times the system's text field was opened: each opening's id is its own.
@@ -913,6 +916,20 @@ struct Entering {
     field: String,
 }
 
+/// A text-field opening retired when a feature was saved: its late text belongs to the saved
+/// feature and cannot enter the next one, and a change that missed the save is said once.
+#[derive(Clone, Debug, PartialEq)]
+struct Retired {
+    /// The id it was opened with ([`entry_id`]).
+    id: String,
+    /// The field's name.
+    field: String,
+    /// What the form held for `field` when the feature was saved.
+    saved: String,
+    /// Whether a late change for this opening has already been reported.
+    said: bool,
+}
+
 impl Form {
     /// The form for the layer `instance`: what was typed or drawn for another layer is dropped,
     /// so one layer's text never goes into another's field of the same name, nor its vertices
@@ -937,9 +954,39 @@ impl Form {
     /// what follows it let go. What an earlier opening sends (its close, arriving after the field
     /// was opened again) belongs to no field here. The last text of an opening replaced by the
     /// next one goes in its own field when that is another field still there; otherwise, and for
-    /// text of an opening this form no longer knows, it is said once.
+    /// text of an opening this form no longer knows, it is said once. An opening retired when a
+    /// feature was saved never fills the next one, and a late change that missed the save is said
+    /// once.
     fn take_typed(&mut self, app: &mut RustGisApp, typed: Vec<Typed>) {
         for typed in typed {
+            if let Some(pos) =
+                self.retired.iter().position(|r| matches!(&typed, Typed::Text { id, .. } | Typed::Closed { id, .. } if *id == r.id))
+            {
+                match typed {
+                    Typed::Text { id, text } => {
+                        if let Some(retired) = self.retired.get_mut(pos)
+                            && !retired.said
+                            && text != retired.saved
+                        {
+                            retired.said = true;
+                            if self.late_said.as_deref() != Some(id.as_str()) {
+                                self.late_said = Some(id);
+                                app.session.notify(
+                                    i18n::fmt(
+                                        "What was typed for {field} wasn't kept: the feature was saved while it was typed.",
+                                        &[("field", retired.field.as_str())],
+                                    ),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    Typed::Closed { .. } => {
+                        self.retired.remove(pos);
+                    }
+                }
+                continue;
+            }
             if let Some(old) =
                 self.replaced.clone().filter(|r| matches!(&typed, Typed::Text { id, .. } | Typed::Closed { id, .. } if *id == r.id))
             {
@@ -1001,14 +1048,24 @@ impl Form {
     }
 
     /// The form after a feature was saved, however the save was answered: nothing of the saved
-    /// feature stays for the next one. The field still open and the one it replaced are let go,
-    /// as their late text belongs to the saved feature, not the next one.
+    /// feature stays for the next one. The field still open and the one it replaced are retired so
+    /// their late text cannot enter the next feature, and a late change that missed the save is
+    /// said once.
     fn saved(&mut self) {
+        const MAX_RETIRED: usize = 8;
+        for entry in [self.entering.take(), self.replaced.take()].into_iter().flatten() {
+            let saved =
+                if self.shown == Some(entry.instance) { self.values.get(&entry.field).cloned().unwrap_or_default() } else { String::new() };
+            self.retired.retain(|r| r.id != entry.id);
+            self.retired.push(Retired { id: entry.id, field: entry.field, saved, said: false });
+        }
+        if self.retired.len() > MAX_RETIRED {
+            let drop_count = self.retired.len() - MAX_RETIRED;
+            self.retired.drain(..drop_count);
+        }
         self.values.clear();
         self.vertices.clear();
         self.photos.clear();
-        self.entering = None;
-        self.replaced = None;
     }
 }
 
@@ -3519,21 +3576,109 @@ mod tests {
     }
 
     /// A feature saved at once leaves the form as one saved later does: the late text of the
-    /// field still open is not put in the next feature.
+    /// field still open (or replaced) is not put in the next feature, unchanged late text stays
+    /// quiet, and changed late text is reported once.
     #[test]
     fn late_text_after_a_feature_saved_at_once_is_not_kept_for_the_next() {
+        use egui_kittest::kittest::Queryable;
+
+        // 1. Add Point Here (immediate point save) with an open field and a replaced field.
         let mut app = RustGisApp::with_sample();
         let cities = target(&mut app, GeometryType::Point);
         run(&mut app, "edit.addField", json!({"layer": cities.id, "name": "note", "type": "text"}));
+        run(&mut app, "edit.addField", json!({"layer": cities.id, "name": "memo", "type": "text"}));
         let open = Entering { id: entry_id(cities.instance, 0, 0), instance: cities.instance, field: "note".into() };
-        let mut state =
-            Form { shown: Some(cities.instance), entering: Some(open.clone()), replaced: Some(open.clone()), ..Form::default() };
-        state.values.insert("note".into(), "Typed".into());
-        state.saved();
-        assert!(state.values.is_empty() && state.vertices.is_empty() && state.photos.is_empty());
+        let prev = Entering { id: entry_id(cities.instance, 1, 1), instance: cities.instance, field: "memo".into() };
+        let before = app.session.map().layer(cities.id).unwrap().dataset.features.len();
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(411., 914.))
+            .build_ui_state(|ui, app: &mut RustGisApp| chrome(app, ui), app);
+        let ctx = h.ctx.clone();
+        set_sheet(&ctx, Sheet::Capture);
+        set_form(
+            &ctx,
+            Form {
+                shown: Some(cities.instance),
+                entering: Some(open.clone()),
+                replaced: Some(prev.clone()),
+                values: [("note".into(), "Lan".into()), ("memo".into(), "M1".into())].into(),
+                ..Form::default()
+            },
+        );
+        h.run_steps(2);
+        h.get_by_label("Add Point Here").click();
+        h.run_steps(1);
+        assert_eq!(h.state().session.map().layer(cities.id).unwrap().dataset.features.len(), before + 1);
+        let state = form(&ctx);
+        assert!(state.values.values().all(String::is_empty) && state.vertices.is_empty() && state.photos.is_empty());
         assert!(state.entering.is_none() && state.replaced.is_none());
-        state.take_typed(&mut app, vec![Typed::Text { id: open.id, text: "Late".into() }]);
-        assert!(state.values.is_empty(), "{:?}", state.values);
+
+        // Unchanged late text stays quiet and does not enter the next draft.
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: open.id.clone(), text: "Lan".into() });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        assert!(h.state().session.notices_since(mark).is_empty());
+
+        // Changed late text for the open field is reported once, even across multiple events.
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: open.id.clone(), text: "Lantern".into() });
+        h.state_mut().typed.push(Typed::Text { id: open.id.clone(), text: "Lantern!".into() });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0], "What was typed for note wasn't kept: the feature was saved while it was typed.");
+
+        // Changed late text for the replaced field is also reported once and kept out of the draft.
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: prev.id.clone(), text: "M2".into() });
+        h.state_mut().typed.push(Typed::Closed { id: open.id, failed: None });
+        h.state_mut().typed.push(Typed::Closed { id: prev.id, failed: None });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        assert!(form(&ctx).retired.is_empty());
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0], "What was typed for memo wasn't kept: the feature was saved while it was typed.");
+
+        // 2. Finish Line (immediate line save) also retires the open text field and reports late text.
+        let mut app = RustGisApp::with_sample();
+        let rivers = target(&mut app, GeometryType::Polyline);
+        run(&mut app, "edit.addField", json!({"layer": rivers.id, "name": "note", "type": "text"}));
+        app.session.active_layer = Some(rivers.id);
+        let open = Entering { id: entry_id(rivers.instance, 0, 0), instance: rivers.instance, field: "note".into() };
+        let before = app.session.map().layer(rivers.id).unwrap().dataset.features.len();
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size(egui::vec2(411., 914.))
+            .build_ui_state(|ui, app: &mut RustGisApp| chrome(app, ui), app);
+        let ctx = h.ctx.clone();
+        set_sheet(&ctx, Sheet::Capture);
+        set_form(
+            &ctx,
+            Form {
+                shown: Some(rivers.instance),
+                vertices: vec![(10.0, 45.0), (10.1, 45.1)],
+                entering: Some(open.clone()),
+                values: [("note".into(), "Lan".into())].into(),
+                ..Form::default()
+            },
+        );
+        h.run_steps(2);
+        h.get_by_label("Finish Line").click();
+        h.run_steps(1);
+        assert_eq!(h.state().session.map().layer(rivers.id).unwrap().dataset.features.len(), before + 1);
+        assert!(form(&ctx).vertices.is_empty() && form(&ctx).entering.is_none());
+
+        let mark = h.state().session.notice_mark();
+        h.state_mut().typed.push(Typed::Text { id: open.id, text: "Lantern".into() });
+        h.run_steps(1);
+        assert!(form(&ctx).values.values().all(String::is_empty));
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0], "What was typed for note wasn't kept: the feature was saved while it was typed.");
     }
 
     /// The system's text field sends its last text after the next field was opened in its place:
