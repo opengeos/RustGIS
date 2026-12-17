@@ -1801,6 +1801,8 @@ impl Raster {
 
     /// This raster, made of the same pixels as `from` on another grid, as the file's pixels see them:
     /// read at the same step, of the same file, so a pixel of either is the same place in the file.
+    /// `from` must have this raster's width and height: nothing checks it, and the file grid would
+    /// describe pixels these don't match.
     pub fn with_file_grid_of(mut self, from: &Raster) -> Raster {
         (self.step, self.overview, self.posts) = (from.step, from.overview, from.posts);
         self
