@@ -2499,8 +2499,19 @@ fn overlay_rounded_said(tool: &str, which: &str, lines: bool) -> rustgis_data::l
 fn clip_feature_work(largest: usize, largest_polygon: usize, largest_line: usize, candidates: usize) -> usize {
     largest
         .saturating_mul(2)
-        .saturating_add(putting_back_bytes(largest_polygon).max(line_putting_back_bytes(largest_line)))
+        .saturating_add(putting_back_bytes(largest_polygon).max(line_kept_whole_bytes(largest_line)))
         .saturating_add(candidates.saturating_mul(std::mem::size_of::<usize>()))
+}
+
+/// A Clip line's work, for one of `n` bytes of coordinates (none for no line): its vertices put
+/// back ([`line_putting_back_bytes`]), or the check whether the overlay would give it back unchanged
+/// ([`line_kept_whole`]: its coordinates, 16 bytes each, its edges, 32, and their order, 8, for each
+/// of up to [`KEEP_WHOLE_COORDS`] coordinates), whichever is more.
+fn line_kept_whole_bytes(n: usize) -> usize {
+    match n {
+        0 => 0,
+        n => line_putting_back_bytes(n).max(KEEP_WHOLE_COORDS.min(n / 16).saturating_mul(56)),
+    }
 }
 
 /// What putting a line feature's vertices back in its part ([`own_line_part`]) holds for one of `n`
@@ -3030,7 +3041,10 @@ fn line_kept_whole(pts: &[geo::Coord<f64>], tol: f64) -> bool {
         let d = l.delta();
         let len2 = d.x * d.x + d.y * d.y;
         let t = if len2 > 0.0 { (((p.x - l.start.x) * d.x + (p.y - l.start.y) * d.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        (p.x - l.start.x - t * d.x).hypot(p.y - l.start.y - t * d.y)
+        // Coordinates too far apart to square (past about 1e154) make it NaN: taken as near, so the
+        // line goes to the overlay rather than being kept on a comparison that can't be made.
+        let d = (p.x - l.start.x - t * d.x).hypot(p.y - l.start.y - t * d.y);
+        if d.is_nan() { 0.0 } else { d }
     };
     if edges.iter().any(|e| dist(e.end, &geo::Line::new(e.start, e.start)) <= tol) {
         return false;
@@ -20773,6 +20787,17 @@ mod tests {
             && ea.iter().zip(&eb).all(|(p, q)| p.iter().zip(q).all(|(a, b)| (a.0 - b.0).abs() <= tol && (a.1 - b.1).abs() <= tol))
     }
 
+    /// A line whose edges are too long to square (coordinates near 1e300) isn't kept whole on a
+    /// comparison that can't be made: this one runs back along itself.
+    #[test]
+    fn a_line_too_long_to_measure_goes_to_the_overlay() {
+        let pts = [geo::Coord { x: -1e300, y: 0.0 }, geo::Coord { x: 1e300, y: 0.0 }, geo::Coord { x: 0.0, y: 1e-3 }];
+        assert!(!line_kept_whole(&pts, 1e-6));
+        // The same shape at a size that can be measured is refused for folding back, as it should be.
+        let small = [geo::Coord { x: -1.0, y: 0.0 }, geo::Coord { x: 1.0, y: 0.0 }, geo::Coord { x: 0.0, y: 1e-9 }];
+        assert!(!line_kept_whole(&small, 1e-6));
+    }
+
     /// Every line [`line_kept_whole`] accepts comes out of the overlay with the same edges, wholly
     /// inside a mask: random walks of many sizes, some crossing themselves, a few near the grid's
     /// scale. The overlay can hand a simple line back in two stretches; Clip keeps it in one.
@@ -20842,6 +20867,8 @@ mod tests {
             vec![vec![at(11.0, 1.0), at(11.5, 2.0)]],
             vec![vec![at(1.0, 9.0), at(2.0, 9.0), at(2.0, 9.0), at(3.0, 9.5)]],
             vec![vec![at(1.0, 5.5), at(3.0, 5.5), at(3.0, 7.0), at(2.0, 5.5)]],
+            // A vertex in the middle of a straight edge, which the overlay leaves out and puts back.
+            vec![vec![at(1.0, 3.5), at(2.0, 3.5), at(3.0, 3.5)]],
         ];
         let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("row", FieldType::Integer)]);
         for (i, parts) in lines_of.iter().enumerate() {
@@ -21231,7 +21258,12 @@ mod tests {
         assert_eq!(clip_feature_work(1600, 0, 0, 3), 1600 * 2 + 3 * 8);
         assert_eq!(clip_feature_work(1600, 800, 0, 3), 1600 * 2 + 800 * 6 + 400 + KEEP_WHOLE_COORDS * 136 + 3 * 8);
         // A line's vertices are put back too (#4158), without the validity check.
-        assert_eq!(clip_feature_work(1600, 0, 1600, 3), 1600 * 2 + 1600 * 3 + 3 * 8);
+        // A line's check whether it can be kept whole (56 bytes a coordinate) outweighs putting its
+        // vertices back (48).
+        assert_eq!(clip_feature_work(1600, 0, 1600, 3), 1600 * 2 + 100 * 56 + 3 * 8);
+        assert_eq!(clip_feature_work(16, 0, 160_000, 3), 16 * 2 + 10_000 * 56 + 3 * 8);
+        // Past the coordinates a line can be kept whole with, only putting its vertices back.
+        assert_eq!(clip_feature_work(16, 0, 320_000, 3), 16 * 2 + 320_000 * 3 + 3 * 8);
     }
 
     /// Clips `input` by `mask` in a projected system's own plane, as for layers held in one.
