@@ -1688,9 +1688,18 @@ impl SourceLayer {
 
     /// A whole-source draw can succeed while the window still cannot number its rows.
     pub fn clear_whole_draw_error(&mut self) {
-        if !self.row_order_refused || self.error.as_deref() != Some(window::ROW_ORDER_REFUSAL) {
+        if !self.numbering_refused() {
             self.clear_error();
         }
+    }
+
+    /// Whether it has an error that [`SourceLayer::clear_whole_draw_error`] clears.
+    pub fn whole_draw_clears_error(&self) -> bool {
+        self.error.is_some() && !self.numbering_refused()
+    }
+
+    fn numbering_refused(&self) -> bool {
+        self.row_order_refused && self.error.as_deref() == Some(window::ROW_ORDER_REFUSAL)
     }
 
     /// Takes each persistent read failure once, so redraws do not repeat its notice. A successful
@@ -4146,8 +4155,10 @@ mod tests {
         }));
         assert!(matches!(source.poll(true), Polled::Failed(_)));
         assert_eq!(source.error_unsaid().as_deref(), Some("temporary source failure"));
+        assert!(source.whole_draw_clears_error());
         source.clear_whole_draw_error();
         assert_eq!(source.error_unsaid().as_deref(), Some(window::ROW_ORDER_REFUSAL));
+        assert!(!source.whole_draw_clears_error(), "the refusal stays, however often it is drawn");
         source.clear_whole_draw_error();
         assert_eq!(source.error_unsaid(), None, "a repeated draw must not repeat the refusal notice");
 
