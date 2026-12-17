@@ -996,12 +996,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   is. That line takes room as the label does: where it would pass through another label's text, the
   two are pushed apart (only the line's own label where the other stays), or its label goes back
   where the usual placement had it, or is left out (a text that already covers the line's own
-  feature doesn't count, but for a polygon's dot). Two labels whose lines cross swap sides where
-  that brings them nearer their features; in a dense crowd some lines may still cross each other.
-  The lines of callouts stay where they are, and a label moved apart may end over one. All these
-  lines are drawn under all the labels' texts. The steps are counted, not timed, and nothing is
-  random, so the same map and view give the same
-  labels; locked labels stay where repel put them
+  feature doesn't count; of the repelled ones, none ends over a polygon's dot). Two labels whose
+  lines cross swap sides where that brings them nearer their features; in a dense crowd some lines
+  may still cross each other. The lines of callouts stay where they are, and a label moved apart may
+  end over one. All these lines are drawn under all the labels' texts. The steps are counted, not
+  timed, and nothing is random, so the same map and view give the same labels; locked labels stay
+  where repel put them
   (`labels.placement={"layer": "Cities", "repel": true}`; `false` or `null` turns it off).
 
     The settings are given as an object, set over those the class has, or over the defaults; `true`
