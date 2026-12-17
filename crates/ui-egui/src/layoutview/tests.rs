@@ -6264,3 +6264,41 @@ fn unticking_show_grid_saves_the_crs_being_typed_first() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(grid_crs(h.state(), li, frame), [Some("EPSG:2056".to_string())]);
 }
+
+/// The number being typed for the second grid is still typed when the first is removed from
+/// outside and the headers go (#4353).
+#[test]
+fn an_interval_being_typed_stays_when_its_grid_is_left_alone() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let (mut app, li, frame) = frame_with_grid_and_sections();
+    app.run("layout.update", json!({"layout": li, "element": frame, "grid": {"index": 1, "type": "measured"}})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 6000.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.query_all_by_role_and_label(Role::SpinButton, "Interval").nth(1).unwrap().focus();
+    h.run_steps(2);
+    h.event(egui::Event::Text("50".into()));
+    h.run_steps(2);
+    let off = json!({"layout": li, "kind": "grid", "frame": frame, "index": 0, "off": true});
+    h.state_mut().run("layout.addElement", off).unwrap();
+    h.run_steps(3);
+    h.event(egui::Event::Text("0".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let kind = &h.state().session.project.layouts[li].element(frame).unwrap().kind;
+    assert_eq!(kind.grid_list().map(|g| g.step).collect::<Vec<_>>(), [500.0]);
+}

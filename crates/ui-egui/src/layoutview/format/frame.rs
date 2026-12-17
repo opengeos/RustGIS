@@ -131,6 +131,14 @@ fn grid_properties(
     let Some(g) = grid else { return };
     // The grid's widgets are its own, not its place's (#4353).
     let uid = g.instance.id();
+    // Nor its header's, which goes when one grid is left: a number being typed stays.
+    let own = egui::UiBuilder::new().scope_id(egui::Id::unique(("grid_scope", layout_id, id, uid)));
+    ui.scope_builder(own, |ui| grid_fields(app, ui, g, (li, id, layout_id), set));
+}
+
+/// The controls of a grid that is on, inside its own scope.
+fn grid_fields(app: &mut RustGisApp, ui: &mut Ui, g: &Grid, (li, id, layout_id): (usize, u32, u64), set: &dyn Fn(&mut RustGisApp, Value)) {
+    let uid = g.instance.id();
     // Each number kept across a drag until it is let go (#607).
     let key = |field: &str| egui::Id::unique(("grid_drag", id, uid, field));
     let measured = g.kind == GridKind::Measured;
