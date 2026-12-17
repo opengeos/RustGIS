@@ -6537,7 +6537,7 @@ impl<W: std::io::Write> CsvWriter<W> {
     /// it are out of the `csv` writer.
     fn write_past(&mut self, row: &[(&str, Cow<'_, str>)]) -> Result<()> {
         let w = self.w.take().ok_or_else(csv_stopped)?;
-        let mut out = w.into_inner().map_err(|e| DataError::Format(e.to_string()))?;
+        let mut out = w.into_inner().map_err(|e| DataError::from(e.into_error()))?;
         for (i, (guard, text)) in row.iter().enumerate() {
             if i > 0 {
                 out.write_all(b",")?;
@@ -6551,7 +6551,7 @@ impl<W: std::io::Write> CsvWriter<W> {
 
     /// Flushes the rows and gives the writer back.
     pub(crate) fn finish(self) -> Result<W> {
-        self.w.ok_or_else(csv_stopped)?.into_inner().map_err(|e| DataError::Format(e.to_string()))
+        self.w.ok_or_else(csv_stopped)?.into_inner().map_err(|e| DataError::from(e.into_error()))
     }
 }
 
@@ -10670,6 +10670,58 @@ mod tests {
             let unlimited = shapefile_parts_in(&ds, Crs::LonLat).unwrap().0;
             let (parts, ..) = shapefile_parts_within(&ds, Crs::LonLat, None, &Limit::new(max)).unwrap();
             assert_eq!(parts, unlimited, "{max}");
+        }
+    }
+
+    #[test]
+    fn csv_buffer_completion_preserves_io_and_cancellation() {
+        struct Refused {
+            on_write: bool,
+            cancelled: bool,
+        }
+        impl Refused {
+            fn error(&self) -> std::io::Error {
+                if self.cancelled {
+                    std::io::Error::other(DataError::Cancelled)
+                } else {
+                    std::io::Error::new(std::io::ErrorKind::StorageFull, "CSV storage refusal")
+                }
+            }
+        }
+        impl std::io::Write for Refused {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.on_write { Err(self.error()) } else { Ok(bytes.len()) }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(self.error())
+            }
+        }
+        let fields = vec![Field::new("note", FieldType::Text)];
+        for long in [false, true] {
+            let text = if long { format!("={}", "x".repeat(crate::capped::PIECE + 1)) } else { "kept text".to_string() };
+            let mut ds = Dataset::new("t", GeometryType::None, fields.clone());
+            ds.push(None, vec![Value::Text(text.clone())]);
+            for on_write in [false, true] {
+                for cancelled in [false, true] {
+                    let out = Refused { on_write, cancelled };
+                    let mut writer = CsvWriter::new(out, &fields, GeometryType::None, Crs::LonLat).unwrap();
+                    // A long guarded row drains the header first; a short row stays buffered
+                    // until finish. Both draining the bytes and flushing the sink can fail.
+                    let error = writer.write(&ds.features).and_then(|()| writer.finish().map(drop)).unwrap_err();
+                    if cancelled {
+                        assert!(matches!(error, DataError::Cancelled), "long={long}, write={on_write}: {error:?}");
+                    } else {
+                        assert_eq!(error.code(), Some(crate::error::ErrorCode::StorageFull), "long={long}, write={on_write}: {error:?}");
+                        let DataError::Io(error) = error else { panic!("concrete I/O error lost") };
+                        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+                        assert_eq!(error.to_string(), "CSV storage refusal");
+                    }
+                }
+            }
+            let written = to_csv(&ds).unwrap();
+            let (read, _) = read_csv(&written, "read").unwrap();
+            assert_eq!(read.features.len(), 1);
+            assert_eq!(read.features.value(0, 0), &Value::Text(text));
         }
     }
 
