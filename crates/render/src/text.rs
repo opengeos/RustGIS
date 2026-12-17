@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
+use ab_glyph::{Font, FontRef, GlyphId, OutlineCurve, PxScale, ScaleFont, VariableFont};
 use tiny_skia::{Paint, Pixmap, Rect, Transform};
 
 use crate::fonts::CjkRegion;
@@ -725,6 +725,78 @@ pub(crate) fn styled_bounds(text: &str, px: f32, face: Face, spacing: f32) -> Op
     Rect::from_ltrb(lo, top, hi, bottom)
 }
 
+/// Small boxes along the outline of each glyph of a line, where [`styled_bounds`] measures them;
+/// none for one that draws nothing.
+fn outline_boxes(text: &str, px: f32, face: Face, spacing: f32) -> Vec<Vec<[f32; 4]>> {
+    let Some((f, slanted)) = face_font(face) else { return Vec::new() };
+    let sf = f.as_scaled(em(f, px));
+    let base = (sf.ascent() + sf.descent()) / 2.0;
+    let (glyphs, _, _) = shape(text, px, f, sans_beside(f, face));
+    let outline = |(i, (gf, id, x, _)): (usize, (&'static FontRef<'static>, GlyphId, f32, _))| {
+        let sf = gf.as_scaled(em(gf, px));
+        let (h, v) = (sf.h_scale_factor(), sf.v_scale_factor());
+        let lean = if leans(face, f, slanted, gf) { SLANT } else { 0.0 };
+        let at = |p: ab_glyph::Point| [x + spacing * i as f32 + p.x * h + lean * p.y * v, base - p.y * v];
+        // Each curve in three steps, which at a label's size stay within its ink.
+        let piece = |c: &OutlineCurve, t: f32| {
+            let mix = |a: [f32; 2], b: [f32; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            match *c {
+                OutlineCurve::Line(a, b) => mix(at(a), at(b)),
+                OutlineCurve::Quad(a, b, c) => mix(mix(at(a), at(b)), mix(at(b), at(c))),
+                OutlineCurve::Cubic(a, b, c, d) => {
+                    let (ab, bc, cd) = (mix(at(a), at(b)), mix(at(b), at(c)), mix(at(c), at(d)));
+                    mix(mix(ab, bc), mix(bc, cd))
+                }
+            }
+        };
+        let boxes = |c: &OutlineCurve| {
+            let p = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].map(|t| piece(c, t));
+            [(p[0], p[1]), (p[1], p[2]), (p[2], p[3])].map(|(a, b)| crate::repel::extent(&[a[0], a[1], b[0], b[1]]))
+        };
+        gf.outline(id).map_or(Vec::new(), |o| o.curves.iter().flat_map(boxes).collect())
+    };
+    glyphs.into_iter().enumerate().map(outline).filter(|b| !b.is_empty()).collect()
+}
+
+/// Where a label's letters are drawn, for a line to end at (#4825): boxes in points from the
+/// label's centre, upright, small ones along each letter's outline, and one between each two
+/// letters and between its lines, so a line doesn't pass through a gap. A background that draws is
+/// one box, short of its edge by the room a line leaves, which so ends at it.
+pub(crate) fn letter_boxes(l: &PlacedLabel) -> Vec<[f32; 4]> {
+    let (cx, cy) = (l.center_x(), l.y);
+    if let Some(b) = background_box(l) {
+        let b = crate::repel::grown(&b, -crate::label_line::LETTER_GAP);
+        return vec![[b[0] - cx, b[1] - cy, b[2] - cx, b[3] - cy]];
+    }
+    let px = l.size * 1.33;
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    let mut above: Option<[f32; 4]> = None;
+    for (line, left, width, y) in placed_lines(l, 1.0) {
+        let by = [left - cx, y - cy];
+        let first = out.len();
+        let mut letters: Vec<[f32; 4]> = Vec::new();
+        for ink in outline_boxes(line, px, label_face(l), l.spacing * 1.33) {
+            letters.extend(crate::boxes_extent(&ink).map(|b| crate::repel::moved(&b, by)));
+            out.extend(ink.iter().map(|b| crate::repel::moved(b, by)));
+        }
+        if letters.is_empty() && width > 0.0 {
+            // A space on a curve, or letters no font has: about the small letters' height.
+            out.push(crate::repel::moved(&[0.0, -px * 0.2, width, px * 0.35], by));
+        }
+        out.extend(letters.windows(2).filter_map(|w| {
+            let [a, b] = w else { return None };
+            let (top, bottom) = (a[1].max(b[1]), a[3].min(b[3]));
+            (a[2] < b[0]).then(|| [a[2], top.min(bottom), b[0], top.max(bottom)])
+        }));
+        let Some(all) = out.get(first..).and_then(crate::boxes_extent) else { continue };
+        if let Some(up) = above.filter(|up| up[3] < all[1]) {
+            out.push([up[0].min(all[0]), up[3], up[2].max(all[2]), all[1]]);
+        }
+        above = Some(all);
+    }
+    out
+}
+
 /// Draws `text` from `left` (pixels), its line centred on `cy`, at `px` in `face` with `spacing`
 /// pixels between letters: italic in the family's italic face where it has one, else slanted.
 /// Plain (sans, no spacing, upright) it draws as [`text_at`] does from the left.
@@ -823,8 +895,8 @@ pub(crate) fn draw_label_text(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
     }
 }
 
-/// A label's callout line, from its feature to the edge of its text, under the text (and its
-/// halo under the line, so it shows over the map).
+/// A label's callout line, from its feature to its text, under the text, with the dot it starts at
+/// on a polygon's (and its halo under them, so they show over the map).
 pub(crate) fn draw_callout(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
     let Some([x0, y0, x1, y1]) = l.collide.callout else { return };
     let mut pb = tiny_skia::PathBuilder::new();
@@ -839,6 +911,15 @@ pub(crate) fn draw_callout(pm: &mut Canvas, l: &PlacedLabel, ppp: f32) {
         paint.anti_alias = true;
         let stroke = tiny_skia::Stroke { width: w, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
         pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        if l.collide.callout_dot
+            && let Some(dot) = tiny_skia::PathBuilder::from_circle(
+                (l.x + x0) * ppp,
+                (l.y + y0) * ppp,
+                crate::label_line::CALLOUT_DOT * ppp + (w - width) / 2.0,
+            )
+        {
+            pm.fill_path(&dot, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        }
     }
 }
 
@@ -881,26 +962,20 @@ fn draw_turned(pm: &mut Canvas, l: &PlacedLabel, angle: f32, ppp: f32, ink: Ink)
     pm.draw_pixmap(0, 0, pic.pixmap().as_ref(), &paint, t, None);
 }
 
-/// Draws an upright label: its frame when selected, then its halo and text as `ink` says.
-fn draw_upright(pm: &mut Canvas, l: &PlacedLabel, ppp: f32, ink: Ink) {
-    let px = l.size * 1.33 * ppp;
+/// Each line of an upright label at `ppp` pixels a point: its text, its left edge (where the pen
+/// starts), its width, its centre y.
+///
+/// Several lines (#577) as the map view draws them: each aligned in a block as wide as the widest
+/// (from its left unless a text graphic says otherwise, #535), the block centred on the label's
+/// point. Each line is measured once: its width places it, the widest sizes the block.
+fn placed_lines(l: &PlacedLabel, ppp: f32) -> Vec<(&str, f32, f32, f32)> {
     let (cx, cy) = (l.center_x() * ppp, l.y * ppp);
-    // Several lines (#577) as the map view draws them: each aligned in a block as wide as the
-    // widest (from its left unless a text graphic says otherwise, #535), the block centred on the
-    // label's point. Each line is measured once: its width places it, the widest sizes the block.
     let widths: Vec<(&str, f32)> = lines(&l.text).map(|line| (line, line_width(l, line, ppp))).collect();
     let (n, line_h) = (widths.len(), line_pitch(l.size) * ppp);
     let w = widths.iter().map(|(_, lw)| *lw).fold(0.0, f32::max);
-    if l.framed {
-        let [x0, y0, x1, y1] = frame_box(l).map(|v| v * ppp);
-        if let Some(r) = Rect::from_ltrb(x0, y0, x1, y1) {
-            frame(pm, r, ppp);
-        }
-    }
     let top = cy - n.saturating_sub(1) as f32 * line_h / 2.0;
-    // Each line: its text, its left edge (where the pen starts), its width, its centre y.
-    let placed: Vec<(&str, f32, f32, f32)> = widths
-        .iter()
+    widths
+        .into_iter()
         .enumerate()
         .map(|(i, (line, lw))| {
             let free = match l.line_align {
@@ -908,9 +983,23 @@ fn draw_upright(pm: &mut Canvas, l: &PlacedLabel, ppp: f32, ink: Ink) {
                 TextAlign::Center => (w - lw) / 2.0,
                 TextAlign::Right => w - lw,
             };
-            (*line, cx - w / 2.0 + free, *lw, top + i as f32 * line_h)
+            (line, cx - w / 2.0 + free, lw, top + i as f32 * line_h)
         })
-        .collect();
+        .collect()
+}
+
+/// Draws an upright label: its frame when selected, then its halo and text as `ink` says.
+fn draw_upright(pm: &mut Canvas, l: &PlacedLabel, ppp: f32, ink: Ink) {
+    let px = l.size * 1.33 * ppp;
+    let placed = placed_lines(l, ppp);
+    let (n, line_h) = (placed.len(), line_pitch(l.size) * ppp);
+    if l.framed {
+        let [x0, y0, x1, y1] = frame_box(l).map(|v| v * ppp);
+        if let Some(r) = Rect::from_ltrb(x0, y0, x1, y1) {
+            frame(pm, r, ppp);
+        }
+    }
+    let top = l.y * ppp - n.saturating_sub(1) as f32 * line_h / 2.0;
     let (styled, spacing) = (styled(l), l.spacing * 1.33 * ppp);
     // Bold with no heavier face to draw it in: each line drawn again a little to its right.
     let thick = thickening(l, px);
