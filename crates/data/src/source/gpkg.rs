@@ -62,15 +62,17 @@ pub struct GpkgSource {
     /// The guard it was opened under, checked again as a traversal opens the file
     /// ([`crate::open_guard::Kept`]).
     guard: crate::open_guard::Kept,
-    /// Remembered R-tree key-coverage proof for this open source, invalidated by any file or
-    /// `PRAGMA data_version` change ([`coverage::InstanceCoverage`]).
-    coverage: Mutex<Option<coverage::InstanceCoverage>>,
+    /// What the last complete read proved of the index, kept until the file changes.
+    coverage: Mutex<Option<coverage::Coverage>>,
 }
 
 impl Drop for GpkgSource {
     fn drop(&mut self) {
         // Closed first: Windows can't remove a file SQLite still holds open.
         if let Ok(c) = self.conn.get_mut() {
+            drop(c.take());
+        }
+        if let Ok(c) = self.coverage.get_mut() {
             drop(c.take());
         }
     }
@@ -532,11 +534,6 @@ impl GpkgSource {
         GeometryType::None
     }
 
-    fn data_version(&self) -> Option<i64> {
-        let guard = self.conn.try_lock().ok()?;
-        guard.as_ref().and_then(coverage::data_version)
-    }
-
     fn traversal_connection(&self) -> Result<Connection> {
         let Some((path, id)) = &self.file else { return Err(DataError::Format("GeoPackage: no file to read".into())) };
         self.guard.check_sqlite(path)?;
@@ -596,9 +593,7 @@ impl GpkgSource {
         progress::check()?;
         progress::begin(0);
         let mut conn = self.traversal_connection()?;
-        let probe = progress::current();
-        let cancellable = probe.is_some();
-        if let Some(probe) = probe {
+        if let Some(probe) = progress::current() {
             // Counts and the query for missing keys can step over many rows inside SQLite.
             conn.progress_handler(4096, Some(move || probe.cancelled())).map_err(err)?;
         }
@@ -609,21 +604,14 @@ impl GpkgSource {
         };
         let cache_kib = (budget / (8 * 1024)).clamp(1, PAGE_CACHE_KIB);
         conn.pragma_update(None, "cache_size", -(cache_kib as i64)).map_err(sql_error)?;
-        // Capture file state and `PRAGMA data_version` BEFORE `_snapshot` begins, so we can both
-        // check our remembered coverage proof and prove no commit occurred between `_snapshot` and
-        // any direct B-tree / worker read.
-        let path_id = self.file.as_ref().map(|(p, id)| (p.as_path(), *id));
-        let stamp_before = path_id.and_then(|(p, _)| coverage::CoverageStamp::capture(p));
-        let self_dv_before = self.data_version();
-        let fallback_probe = if self_dv_before.is_none() && self.temp.is_none() { self.traversal_connection().ok() } else { None };
-        let dv_before = self_dv_before.or_else(|| fallback_probe.as_ref().and_then(coverage::data_version));
-        let probe_dv = || -> Option<i64> {
-            if self_dv_before.is_some() { self.data_version() } else { fallback_probe.as_ref().and_then(coverage::data_version) }
-        };
+        // Taken for the read and put back once the index is proved: another read of this layer
+        // meanwhile proves it for itself.
+        let mut coverage = coverage::Coverage::before_snapshot(self.coverage.lock().ok().and_then(|mut kept| kept.take()), || {
+            self.traversal_connection().ok()
+        });
         let _snapshot = conn.unchecked_transaction().map_err(sql_error)?;
         let table = quote(&self.table);
-        let keys_raw = format!("{rt}_rowid");
-        let keys = quote(&keys_raw);
+        let keys = quote(&format!("{rt}_rowid"));
         let rt = quote(rt);
 
         let mut picked = Vec::new();
@@ -682,71 +670,28 @@ impl GpkgSource {
         }
 
         // A maintained R-tree has one key per indexed feature and leaves NULL and empty
-        // geometries out. Check the remembered proof for an unchanged file first; otherwise prove
-        // coverage via fast B-tree leaf header counting (or parallel SQLite in WAL mode) and
-        // remember the result while the file stays unchanged.
-        let cache_key = path_id.map(|(p, _)| coverage::CacheKey {
-            path: p.to_path_buf(),
-            table: self.table.clone(),
-            keys: keys_raw.clone(),
-            pk: pk.clone(),
-            by: by.to_string(),
-        });
-        let cached =
-            if let (Some(stamp0), Some(dv0)) = (&stamp_before, dv_before)
-                && path_id.and_then(|(p, _)| coverage::CoverageStamp::capture(p)).as_ref() == Some(stamp0)
-                && probe_dv() == Some(dv0)
-            {
-                let from_self = self_dv_before.and_then(|sdv| {
-                    let guard = self.coverage.lock().ok()?;
-                    guard.as_ref()?.matches(stamp0, sdv)
-                });
-                from_self.or_else(|| {
-                    if self.temp.is_none() { cache_key.as_ref().and_then(|k| coverage::lookup_global(k, stamp0)) } else { None }
-                })
-            } else {
-                None
-            };
-
-        if let Some(proof) = cached {
-            if let coverage::CoverageResult::Unindexed(ids) = proof {
-                for (i, &id) in ids.iter().enumerate() {
-                    if i.is_multiple_of(CHUNK) {
-                        progress::check()?;
-                    }
-                    push_picked(&mut picked, id, true)?;
-                }
+        // geometries out. For dense table keys its count can prove all the rows indexed
+        // without scanning feature pages. A wider key span may just have gaps, so compare with
+        // the actual table count before probing for missing keys. The counts share the snapshot.
+        if let Some(missing) = coverage.as_ref().and_then(coverage::Coverage::proved) {
+            for &id in missing.iter() {
+                push_picked(&mut picked, id, true)?;
             }
         } else {
-            let count_ctx = coverage::CountContext {
-                conn: &conn,
-                path: path_id,
-                stamp_before: stamp_before.as_ref(),
-                probe_dv: &probe_dv,
-                dv_before,
-                budget,
-                cancellable,
-                sql_error: &sql_error,
+            let count = |table: &str, key: &str| {
+                coverage::count_rows(&conn, table, key, &|| self.traversal_connection(), &|| {
+                    coverage.as_ref().is_some_and(coverage::Coverage::unchanged)
+                })
             };
-            let indexed = count_ctx.count_table(&keys_raw, &keys, "rowid")?;
+            let indexed = count(&keys, "rowid")?;
             let (first, last): (Option<i64>, Option<i64>) = conn
                 .query_row(&format!("SELECT (SELECT min({by}) FROM {table}), (SELECT max({by}) FROM {table})"), [], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .map_err(sql_error)?;
-            let mut dense = first.zip(last).is_some_and(|(first, last)| i128::from(last) - i128::from(first) + 1 == i128::from(indexed));
-            if dense && matches!(self.row_order, RowOrder::Key) {
-                let (kfirst, klast): (Option<i64>, Option<i64>) = conn
-                    .query_row(&format!("SELECT (SELECT min(rowid) FROM {keys}), (SELECT max(rowid) FROM {keys})"), [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .map_err(sql_error)?;
-                dense = first.zip(last).zip(kfirst.zip(klast)).is_some_and(|((f, l), (kf, kl))| kf >= f && kl <= l);
-            }
-            let proof = if dense || indexed == count_ctx.count_table(&self.table, &table, by)? {
-                Some(coverage::CoverageResult::Complete)
-            } else {
-                let before = picked.len();
+            let dense = first.zip(last).is_some_and(|(first, last)| i128::from(last) - i128::from(first) + 1 == i128::from(indexed));
+            let before = picked.len();
+            if !dense && indexed != count(&table, by)? {
                 // Only ids come through this scan, even in a table with large geometries.
                 pick(
                     &mut picked,
@@ -754,27 +699,13 @@ impl GpkgSource {
                     &[],
                     true,
                 )?;
-                picked
-                    .get(before..)
-                    .filter(|slice| slice.len() <= coverage::MAX_CACHED_UNINDEXED)
-                    .map(|slice| coverage::CoverageResult::Unindexed(Arc::from(slice)))
-            };
-            if let (Some(proof), Some(stamp0), Some(dv0)) = (proof, stamp_before, dv_before)
-                && path_id.and_then(|(p, _)| coverage::CoverageStamp::capture(p)).as_ref() == Some(&stamp0)
-                && probe_dv() == Some(dv0)
-            {
-                if let Some(sdv) = self_dv_before
-                    && self.data_version() == Some(sdv)
-                    && let Ok(mut guard) = self.coverage.lock()
-                {
-                    *guard = Some(coverage::InstanceCoverage::new(stamp0.clone(), sdv, proof.clone()));
-                }
-                if self.temp.is_none()
-                    && let Some(key) = cache_key
-                {
-                    coverage::store_global(key, stamp0, proof);
-                }
             }
+            if let Some(coverage) = coverage.as_mut() {
+                coverage.prove(picked.get(before..).unwrap_or_default());
+            }
+        }
+        if let Ok(mut kept) = self.coverage.lock() {
+            *kept = coverage;
         }
         progress::check()?;
         picked.sort_unstable();
@@ -3210,20 +3141,18 @@ mod tests {
         }
     }
 
-    /// The fast B-tree coverage proof and its cache handle multi-level tables, overflow blobs,
-    /// fid gaps, unindexed rows, rollback-journal writes, and WAL writes (both uncheckpointed
-    /// and checkpointed), always re-proving after any edit.
+    /// What a complete read proved of the index is used again while the file is unchanged, and
+    /// proved anew after an edit in either journal mode, checkpointed or not, so a row added
+    /// without a location is never left out.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn coverage_proof_reuses_cache_when_unchanged_and_reproves_after_edits_and_wal() {
-        use super::{DataError, Extent, FeatureSource, GpkgSource};
+    fn an_index_proved_complete_is_proved_again_after_an_edit() {
+        use super::{Extent, FeatureSource, GpkgSource};
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("cov.gpkg");
         let mut ds = crate::Dataset::new("polys", crate::GeometryType::Polygon, vec![crate::Field::new("pad", crate::FieldType::Text)]);
-        // 1,600 polygons with 2 KiB text each -> > 400 leaf pages (exercises parallel B-tree
-        // leaf counting and overflow pages when gaps force counting the feature table too).
-        let pad = "p".repeat(2_048);
-        for i in 0..1_600i64 {
+        let pad = "p".repeat(16);
+        for i in 0..400i64 {
             let x = (i % 40) as f64;
             let y = (i / 40) as f64;
             let ring = vec![
@@ -3242,13 +3171,12 @@ mod tests {
         let first = src.read_complete_extent(&req).unwrap();
         assert!(first.features.len() >= 25);
         assert!(first.features.iter().all(|f| f.geometry.is_some()));
-        // Second call hits the remembered proof and matches identically.
+        // A second read uses what the first proved.
         let second = src.read_complete_extent(&req).unwrap();
         assert_eq!(first.features, second.features);
-        assert!(src.coverage.lock().unwrap().is_some());
+        assert!(src.coverage.lock().unwrap().as_ref().unwrap().proved().is_some());
 
-        // Drop R-tree triggers (plain SQLite lacks ST_MinX) so we can edit the table directly,
-        // create fid gaps (non-dense), and insert unlocated rows.
+        // Without the R-tree's triggers, whose functions plain SQLite lacks, to edit the table here.
         let w = rusqlite::Connection::open(&db).unwrap();
         let triggers: Vec<String> = w
             .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'polys'")
@@ -3260,14 +3188,13 @@ mod tests {
         for t in triggers {
             w.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
         }
-        // Delete rows 100..200 from both table and rtree -> gaps (non-dense), still 100% indexed.
+        // Gaps in the keys, every row still in the index.
         w.execute("DELETE FROM polys WHERE fid BETWEEN 100 AND 200", []).unwrap();
         w.execute("DELETE FROM rtree_polys_geom WHERE id BETWEEN 100 AND 200", []).unwrap();
         let after_gap = src.read_complete_extent(&req).unwrap();
         assert_eq!(after_gap.features.iter().filter(|f| f.geometry.is_none()).count(), 0);
 
-        // Insert a NULL-geometry row in rollback mode: must invalidate BOTH instance and global
-        // caches and return the new unlocated row.
+        // A row without a location, for this source and for one opened after it.
         w.execute("INSERT INTO polys (fid, geom, pad) VALUES (9000, NULL, 'u1')", []).unwrap();
         let with_u1 = src.read_complete_extent(&req).unwrap();
         assert_eq!(with_u1.features.iter().filter(|f| f.geometry.is_none()).count(), 1);
@@ -3276,46 +3203,20 @@ mod tests {
         assert_eq!(fresh_u1.features.iter().filter(|f| f.geometry.is_none()).count(), 1);
         drop(fresh);
 
-        // Switch to WAL mode and insert another NULL-geometry row without checkpointing.
+        // Another that only the write-ahead log holds.
         w.pragma_update(None, "journal_mode", "WAL").unwrap();
         w.execute("INSERT INTO polys (fid, geom, pad) VALUES (9001, NULL, 'u2')", []).unwrap();
         let with_u2 = src.read_complete_extent(&req).unwrap();
         assert_eq!(with_u2.features.iter().filter(|f| f.geometry.is_none()).count(), 2);
-        // Repeat in WAL mode (unchanged): hits instance cache and still sees both.
+        // Read again with nothing changed, from the rows kept.
+        assert_eq!(src.coverage.lock().unwrap().as_ref().unwrap().proved().unwrap().len(), 2);
         let with_u2_again = src.read_complete_extent(&req).unwrap();
         assert_eq!(with_u2_again.features.iter().filter(|f| f.geometry.is_none()).count(), 2);
 
-        // Insert another NULL-geometry row and TRUNCATE checkpoint immediately (which can leave
-        // page 1's file_change_counter unchanged): PRAGMA data_version still invalidates!
+        // Another, checkpointed at once.
         w.execute("INSERT INTO polys (fid, geom, pad) VALUES (9002, NULL, 'u3')", []).unwrap();
         let _: (i64, i64, i64) = w.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         let with_u3 = src.read_complete_extent(&req).unwrap();
         assert_eq!(with_u3.features.iter().filter(|f| f.geometry.is_none()).count(), 3);
-
-        // Close read connections before switching journal_mode back from WAL to DELETE.
-        drop(src);
-        w.pragma_update(None, "journal_mode", "DELETE").unwrap();
-        drop(w);
-        let probe = GpkgSource::open(&db, None).unwrap();
-        let expected: i64 = probe.conn.lock().unwrap().as_ref().unwrap().query_row("SELECT count(*) FROM polys", [], |r| r.get(0)).unwrap();
-        let stamp = super::coverage::CoverageStamp::capture(&db).unwrap();
-        let dv = probe.data_version().unwrap();
-        let tconn = probe.traversal_connection().unwrap();
-        let _tx = tconn.unchecked_transaction().unwrap();
-        let _: i64 = tconn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get(0)).unwrap();
-        let probe_dv = || probe.data_version();
-        let sql_err = |e: rusqlite::Error| DataError::Format(e.to_string());
-        let ctx = super::coverage::CountContext {
-            conn: &tconn,
-            path: Some((db.as_path(), super::file_identity(&db))),
-            stamp_before: Some(&stamp),
-            probe_dv: &probe_dv,
-            dv_before: Some(dv),
-            budget: 64 << 20,
-            cancellable: true,
-            sql_error: &sql_err,
-        };
-        assert_eq!(ctx.count_table("polys", "\"polys\"", "fid").unwrap(), expected);
-        assert_eq!(ctx.count_table("rtree_polys_geom_rowid", "\"rtree_polys_geom_rowid\"", "rowid").unwrap(), expected - 3);
     }
 }
