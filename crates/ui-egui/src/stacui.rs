@@ -156,6 +156,9 @@ pub struct State {
     pub buffer: String,
     /// The shape being drawn on the map (`point`, `line`, `polygon` or `rectangle`).
     pub drawing: Option<&'static str>,
+    /// Bumped when the area is cleared or the dialog is set up again: a late file picker answer
+    /// for the old area is dropped.
+    area_epoch: u64,
     /// The features being read and merged on a thread of their own (a file's, or the selection's
     /// copy), by what they come from; Cancel drops the answer.
     loading: Option<(String, Slot<Result<Loaded, String>>)>,
@@ -196,6 +199,8 @@ pub struct State {
     sort_is_default: bool,
     /// The asset chosen for each item.
     pub chosen: Vec<String>,
+    /// The items ticked for download, by collection and id: only those in the list count.
+    pub ticked: std::collections::BTreeSet<(String, String)>,
     /// The item whose properties are shown.
     pub details: Option<usize>,
     /// The JSON view of the item whose details are open: its own document, read or read from.
@@ -256,6 +261,7 @@ impl Default for State {
             parts: Vec::new(),
             buffer: String::new(),
             drawing: None,
+            area_epoch: 0,
             loading: None,
             preparing: None,
             max_cloud: "20".into(),
@@ -277,6 +283,7 @@ impl Default for State {
             asked_sort: None,
             sort_is_default: false,
             chosen: Vec::new(),
+            ticked: Default::default(),
             details: None,
             json: None,
             counted: false,
@@ -707,8 +714,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                         st.formula = None;
                     }
                     st.counted = true;
-                    st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
-                    st.items = items;
+                    set_items(st, items);
                     st.searched_area = st.asked_area;
                     show_footprints(app);
                 }
@@ -847,9 +853,7 @@ fn poll_walk(app: &mut RustGisApp, ctx: &egui::Context) {
         st.formula = None;
     }
     st.counted = true;
-    let items = walk.into_items();
-    st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
-    st.items = items;
+    set_items(st, walk.into_items());
     st.searched_area = st.asked_area;
     show_footprints(app);
 }
@@ -865,7 +869,8 @@ pub fn open_preset(app: &mut RustGisApp, preset: Option<Preset>, p: &serde_json:
     {
         // A fresh dialog, keeping the last footprints (removed when the next ones come).
         let footprints = app.ui.stac.footprints.take();
-        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), ..State::default() };
+        let area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
+        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, ..State::default() };
         let st = &mut app.ui.stac;
         match preset {
             Preset::Planet | Preset::Portolan | Preset::Vantor => {
@@ -1095,8 +1100,7 @@ fn landed_link(app: &mut RustGisApp, requested_url: &str, r: Result<cache::Fetch
             Ok(mut item) => {
                 item.url.get_or_insert_with(|| effective_url.to_string());
                 app.ui.stac.collection = item.collection.clone();
-                app.ui.stac.chosen = vec![item.pick(None).map(|a| a.key.clone()).unwrap_or_default()];
-                app.ui.stac.items = vec![item.clone()];
+                set_items(&mut app.ui.stac, vec![item.clone()]);
                 app.ui.stac.details = None;
                 app.ui.stac.json = None;
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1294,12 +1298,20 @@ pub(crate) fn switch_api(st: &mut State, url: &str) {
     keep_preset_sort_for_its_api(st);
 }
 
+/// Lists `items` in place of what was listed, each with its default asset chosen. The ticks go with
+/// the old list: another one's item of the same collection and id wasn't ticked.
+fn set_items(st: &mut State, items: Vec<stac::Item>) {
+    st.ticked.clear();
+    st.chosen = items.iter().map(|i| i.pick(None).map(|a| a.key.clone()).unwrap_or_default()).collect();
+    st.items = items;
+}
+
 /// Forgets what was listed for the last API or catalog, and what is still on its way from it: a
 /// late answer would otherwise land under the new one. An asset being signed or a link being
 /// opened was asked for already and goes on.
 fn drop_listing(st: &mut State) {
     st.collections.clear();
-    st.items.clear();
+    set_items(st, Vec::new());
     // The open inspector belongs to a card of the list, and so does a read still going for it.
     (st.details, st.json) = (None, None);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1806,6 +1818,7 @@ fn clear_area(app: &mut RustGisApp) {
     app.ui.stac.parts.clear();
     app.ui.stac.loading = None;
     app.ui.stac.preparing = None;
+    app.ui.stac.area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
 }
 
 /// Adds a part, within [`MAX_PARTS`] (said when it is full).
@@ -1845,10 +1858,34 @@ fn rectangle([w, s, e, n]: [f64; 4]) -> Geometry {
 /// A file of features, read and merged on a thread of their own.
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_file(app: &mut RustGisApp) {
-    let Some(path) = crate::filedialog::FileDialog::new().pick_file() else { return };
-    let path = path.display().to_string();
-    let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-    start_loading(app, name, move || rustgis_engine::cmd::stac_area::load_file(&path));
+    if app.ui.stac.loading.is_some() {
+        app.ui.stac.error = Some(tl!("The search area is still loading: clear or cancel it first").to_string());
+        return;
+    }
+    let opened = app.session.opened;
+    let epoch = app.ui.stac.area_epoch;
+    let slot: Slot<Result<Loaded, String>> = Slot::default();
+    app.ui.stac.loading = Some((tl!("the chosen file").to_string(), slot.clone()));
+    let reserved = slot;
+    let _ = app.ask_open_file(None, &[], None, move |app, picked| {
+        let still_ours = app.ui.stac.loading.as_ref().is_some_and(|(_, s)| std::sync::Arc::ptr_eq(s, &reserved));
+        let Some(path) = picked else {
+            if still_ours {
+                app.ui.stac.loading = None;
+            }
+            return Ok(serde_json::Value::Null);
+        };
+        if app.session.opened != opened || app.ui.stac.area_epoch != epoch || !still_ours {
+            if still_ours {
+                app.ui.stac.loading = None;
+            }
+            crate::stale_pick(app, crate::tl!("the project or search area"));
+            return Ok(serde_json::Value::Null);
+        }
+        let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        start_loading_into(app, name, reserved, move || rustgis_engine::cmd::stac_area::load_file(&path));
+        Ok(serde_json::Value::Null)
+    });
 }
 
 /// Runs `job` on a thread of its own and takes its answer in [`poll_loading`]; in the browser, which
@@ -1858,7 +1895,16 @@ fn start_loading(app: &mut RustGisApp, what: String, job: impl FnOnce() -> Resul
         land(app, job());
         return;
     }
-    let slot: Slot<Result<Loaded, String>> = Slot::default();
+    start_loading_into(app, what, Slot::default(), job);
+}
+
+/// Starts `job` into a reserved result slot, keeping it as the area's one load.
+fn start_loading_into(
+    app: &mut RustGisApp,
+    what: String,
+    slot: Slot<Result<Loaded, String>>,
+    job: impl FnOnce() -> Result<Loaded, String> + Send + 'static,
+) {
     let out = slot.clone();
     let spawned = std::thread::Builder::new().name("stac-area".into()).spawn(move || {
         let answer = job();
@@ -1866,7 +1912,12 @@ fn start_loading(app: &mut RustGisApp, what: String, job: impl FnOnce() -> Resul
     });
     match spawned {
         Ok(_) => app.ui.stac.loading = Some((what, slot)),
-        Err(e) => app.ui.stac.error = Some(i18n::fmt("Couldn't start reading: {e}", &[("e", &e.to_string())])),
+        Err(e) => {
+            if app.ui.stac.loading.as_ref().is_some_and(|(_, s)| std::sync::Arc::ptr_eq(s, &slot)) {
+                app.ui.stac.loading = None;
+            }
+            app.ui.stac.error = Some(i18n::fmt("Couldn't start reading: {e}", &[("e", &e.to_string())]));
+        }
     }
 }
 
@@ -2230,6 +2281,10 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
         return;
     }
     want_thumbs(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !PHONE {
+        download_row(app, ui);
+    }
     let (mut zoom, mut add, mut details) = (None, None, None);
     // The view picked on an open card (true: JSON), whether Copy was clicked, and whether Cancel.
     let (mut view, mut copy, mut cancel) = (None::<bool>, false, false);
@@ -2268,7 +2323,30 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
                         _ => {}
                     }
                     ui.vertical(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&item.id).strong()).truncate());
+                        ui.horizontal(|ui| {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if !PHONE {
+                                let key = (item.collection.clone(), item.id.clone());
+                                let can = downloadable(item);
+                                let mut on = can && st.ticked.contains(&key);
+                                let tick = ui
+                                    .add_enabled(can, egui::Checkbox::without_text(&mut on))
+                                    .on_hover_text(tl!("Select for download"))
+                                    .on_disabled_hover_text(tl!(
+                                        "This item is on a private network and has no address to read it from again: add it instead"
+                                    ));
+                                let name = i18n::fmt("Select {id} for download", &[("id", &item.id)]);
+                                tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, can, on, &name));
+                                if tick.changed() {
+                                    if on {
+                                        st.ticked.insert(key);
+                                    } else {
+                                        st.ticked.remove(&key);
+                                    }
+                                }
+                            }
+                            ui.add(egui::Label::new(egui::RichText::new(&item.id).strong()).truncate());
+                        });
                         let date = item.datetime.get(..10).unwrap_or(&item.datetime);
                         let cloud = item.cloud.map(|c| format!("☁ {c:.0}%"));
                         let line: Vec<&str> = [item.collection.as_str(), date, cloud.as_deref().unwrap_or("")]
@@ -2459,6 +2537,80 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let key = app.ui.stac.chosen.get(i).cloned().unwrap_or_default();
         add_item_asset(app, &item, Some(key.as_str()).filter(|k| !k.is_empty()));
     }
+}
+
+/// A phone has no folder to pick, so it offers no download.
+#[cfg(not(target_arch = "wasm32"))]
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// Whether an item can be downloaded: one from a local or private network is read again from its
+/// address, so it needs one.
+#[cfg(not(target_arch = "wasm32"))]
+fn downloadable(item: &Item) -> bool {
+    item.origin_reach == Reach::Public || item.url.is_some()
+}
+
+/// Select all, None and Download selected, above the results.
+#[cfg(not(target_arch = "wasm32"))]
+fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
+    let st = &mut app.ui.stac;
+    let count = st.items.iter().filter(|i| downloadable(i) && st.ticked.contains(&(i.collection.clone(), i.id.clone()))).count();
+    let mut go = false;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(tl!("Select all")).clicked() {
+            st.ticked = st.items.iter().filter(|i| downloadable(i)).map(|i| (i.collection.clone(), i.id.clone())).collect();
+        }
+        if ui.add_enabled(count > 0, egui::Button::new(tl!("Select none"))).clicked() {
+            st.ticked.clear();
+        }
+        let label = i18n::fmt("Download selected ({n})…", &[("n", &count.to_string())]);
+        go =
+            ui.add_enabled(count > 0, egui::Button::new(label)).on_hover_text(tl!("Save each selected item's asset to a folder")).clicked();
+    });
+    if go {
+        let items = app.ui.stac.items.clone();
+        let chosen = app.ui.stac.chosen.clone();
+        let ticked = app.ui.stac.ticked.clone();
+        let opened = app.session.opened;
+        let _ = app.ask_folder(None, move |app, picked| {
+            let Some(folder) = picked else { return Ok(serde_json::Value::Null) };
+            if app.session.opened != opened {
+                crate::stale_pick(app, crate::tl!("the project"));
+                return Ok(serde_json::Value::Null);
+            }
+            let params = download_params(&items, &chosen, &ticked, &folder);
+            app.ui.stac.error = app.run("stac.download", params).err();
+            Ok(serde_json::Value::Null)
+        });
+    }
+}
+
+/// `stac.download`'s parameters for the ticked items, each with the asset chosen on its card. An
+/// item from a local or private network goes by its address, to be read again: given whole, its
+/// files would have to be public.
+#[cfg(not(target_arch = "wasm32"))]
+fn download_params(
+    items: &[Item],
+    chosen: &[String],
+    ticked: &std::collections::BTreeSet<(String, String)>,
+    folder: &str,
+) -> serde_json::Value {
+    let items: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| downloadable(i) && ticked.contains(&(i.collection.clone(), i.id.clone())))
+        .map(|(n, i)| {
+            let mut given = match &i.url {
+                Some(url) if i.origin_reach != Reach::Public => json!({"url": url}),
+                _ => stac::item_json(i),
+            };
+            if let (Some(key), Some(map)) = (chosen.get(n).filter(|k| !k.is_empty()), given.as_object_mut()) {
+                map.insert("asset".into(), json!(key));
+            }
+            given
+        })
+        .collect();
+    json!({"items": items, "folder": folder})
 }
 
 /// The band combinations an item's files can make, as (id, name): only those whose three bands it
@@ -2969,6 +3121,60 @@ fn links_unusable(n: usize) -> String {
 mod tests {
     use super::*;
     use crate::RustGisApp;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_new_list_starts_with_nothing_ticked() {
+        let mut app = RustGisApp::with_sample();
+        let st = &mut app.ui.stac;
+        let item = json_test_item(false);
+        let key = (item.collection.clone(), item.id.clone());
+        set_items(st, vec![item.clone()]);
+        st.ticked.insert(key.clone());
+        set_items(st, vec![item.clone()]);
+        assert!(st.ticked.is_empty(), "{:?}", st.ticked);
+        st.ticked.insert(key);
+        drop_listing(st);
+        assert!(st.ticked.is_empty() && st.items.is_empty(), "{:?}", st.ticked);
+    }
+
+    #[test]
+    fn only_the_ticked_items_are_downloaded_each_with_its_chosen_asset() {
+        let public = json_test_item(true);
+        let mut local = public.clone();
+        local.id = "local".into();
+        local.origin_reach = Reach::Local;
+        local.url = Some("http://10.0.0.5/local.json".into());
+        let mut unticked = public.clone();
+        unticked.id = "not this one".into();
+        let ticked = [&public, &local].iter().map(|i| (i.collection.clone(), i.id.clone())).collect();
+        let chosen = ["visual".to_string(), String::new(), "data".to_string()];
+        let p = download_params(&[public.clone(), local, unticked], &chosen, &ticked, "tiles");
+        assert_eq!(p["folder"], "tiles");
+        let items = p["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{p}");
+        assert_eq!((items[0]["id"].as_str(), items[0]["asset"].as_str()), (Some(public.id.as_str()), Some("visual")), "{p}");
+        assert_eq!(items[1], serde_json::json!({"url": "http://10.0.0.5/local.json"}));
+        // A local item with no address of its own can't be read again, so it can't be ticked.
+        let mut nameless = json_test_item(true);
+        nameless.origin_reach = Reach::Local;
+        nameless.url = None;
+        assert!(!downloadable(&nameless) && downloadable(&public));
+    }
+
+    /// The button and Command Search run the download through the app: on a thread, with progress
+    /// and Cancel, not holding the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_download_runs_off_the_window() {
+        let mut app = RustGisApp::with_sample();
+        // As in the running app, which works off the window.
+        app.reads_off_frame = true;
+        let folder = std::env::temp_dir().join(format!("rustgis-ui-stac-download-{}", std::process::id()));
+        let params = serde_json::json!({"items": [{"url": "http://127.0.0.1:9/item.json"}], "folder": folder});
+        let started = app.run("stac.download", params).unwrap();
+        assert!(started["started"].is_string() && app.export_job.is_some(), "{started}");
+    }
 
     #[test]
     fn switched_off_dates_and_cloud_limit_are_not_sent() {

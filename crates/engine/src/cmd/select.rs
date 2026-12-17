@@ -91,6 +91,7 @@ pub fn commands() -> Vec<C> {
             ds.crs = l.dataset.crs;
             // What the import lost, Define Projection can't recover in the copy either.
             ds.crs_incomplete = l.dataset.crs_incomplete;
+            ds.crs_block = l.dataset.crs_block.clone();
             for r in &l.selection {
                 if let Some(f) = l.dataset.features.row(*r) {
                     ds.push(f.geometry().cloned(), f.values().cloned().collect());
@@ -209,7 +210,7 @@ fn named_table(s: &Session, p: &Value) -> Result<Option<usize>, String> {
 fn table_by_attributes(s: &mut Session, i: usize, p: &Value) -> CmdResult {
     let w = ps(p, "where").ok_or("where is required")?;
     let table = s.project.tables.get(i).ok_or("no such table")?;
-    let rows = rustgis_data::query::select(w, &table.dataset)?;
+    let rows = rustgis_data::query::select_with_diagnostics(w, &table.dataset)?;
     let applied = rows.len();
     s.selection_intent = s.selection_intent.max(s.selection_epoch());
     let table = s.project.tables.get_mut(i).ok_or("no such table")?;
@@ -244,7 +245,7 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     let layer = s.map().layer(id).ok_or("no layer")?;
     let drawn = layer.drawn_rows(s.scale());
     // Split in place, so only the hidden matches get a list of their own.
-    let mut rows = rustgis_data::query::select(w, &layer.dataset)?;
+    let mut rows = rustgis_data::query::select_with_diagnostics(w, &layer.dataset)?;
     let mut hidden = Vec::new();
     rows.retain(|r| {
         let shown = drawn.get(*r).is_none_or(|d| *d);
