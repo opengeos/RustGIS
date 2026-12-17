@@ -55,7 +55,7 @@ pub fn new_band<T: Clone>(w: usize, h: usize, fill: T) -> Result<Vec<T>, String>
 
 /// A new single- or multi-band raster on `r`'s grid.
 pub fn derive(r: &Raster, name: &str, bands: Vec<Vec<f32>>) -> Result<Raster, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     Raster::new(name, r.width, r.height, bands, r.transform, r.crs, Some(NODATA as f64), ColorHint::Gray, "Float32")
         .map_err(|e| e.to_string())
 }
@@ -67,7 +67,7 @@ pub fn derive(r: &Raster, name: &str, bands: Vec<Vec<f32>>) -> Result<Raster, St
 /// ([`BandStats::of_byte_counts`]), the same as [`Raster::new`] makes by reading the cells twice,
 /// one of the passes on one thread; cells that aren't whole numbers to 255 take that way instead.
 pub fn derive_hillshade(r: &Raster, name: &str, mut shade: Vec<f32>) -> Result<Raster, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     for v in &mut shade {
         if !v.is_finite() || *v < 1.0 {
             *v = 0.0;
@@ -715,8 +715,8 @@ pub fn source_cell(src: &Raster, target: &Raster, col: i64, row: i64) -> Option<
 
 /// `band`'s values resampled (nearest neighbour) onto `target`'s grid, through longitude/latitude.
 pub fn resample_to(src: &Raster, b: usize, target: &Raster) -> Result<Vec<f32>, String> {
-    src.require_coordinates()?;
-    target.require_coordinates()?;
+    src.require_coordinates_coded()?;
+    target.require_coordinates_coded()?;
     band(src, b)?;
     if same_grid(src, target) {
         let d = band(src, b)?;
@@ -3206,7 +3206,7 @@ pub(crate) fn zonal_statistics_from(
     polygons: &[Vec<Vec<Coord>>],
     failed_parts: &mut Vec<usize>,
 ) -> Result<Vec<ZoneStats>, String> {
-    r.require_coordinates()?;
+    r.require_coordinates_coded()?;
     for &b in bands {
         if b >= r.band_count() {
             return Err(format!("band index {} is out of range: {} has {} bands", b + 1, r.name, r.band_count()));
@@ -4716,6 +4716,44 @@ mod tests {
         assert_eq!((pts.first().copied(), pts.last().copied()), (Some(a), Some(b)));
         // The ends alone are one step as long as the line.
         assert_eq!(cells_on_path(&polar, &[a, b]).map(|(n, _)| n), Some(apart));
+    }
+
+    /// On flat world grids that stop at 180°, a line from 179.99° to 180.01° reads the ground all the
+    /// way and sees its end, as one to -179.99° does (#4593), with a sample on 180° itself too, and
+    /// keeps the longitudes it was given. A grid that goes on past 180° (from 0 to 360°, or in a
+    /// Mercator about 150° E) is read there at 190° to 195° and at -170° to -165° alike.
+    #[test]
+    fn a_line_past_180_reads_the_ground_of_a_projected_grid() {
+        let half = std::f64::consts::PI * rustgis_geom::MERCATOR_R;
+        let flat = |crs: Crs, x: f64, w: u32, cell: f64| {
+            let gt = GeoTransform { origin_x: x, origin_y: cell * 1.5, pixel_width: cell, pixel_height: -cell };
+            Raster::new("flat", w, 3, vec![vec![0.0; w as usize * 3]], gt, crs, None, ColorHint::Gray, "Float32")
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let epsg = |code: u32| Crs::from_epsg(code).unwrap_or_else(|| panic!("{code}"));
+        let no_ground = |prof: &[(f64, Coord, Option<f64>)]| prof.iter().filter(|p| p.2.is_none()).count();
+        for code in [3857, 3395] {
+            let world = flat(epsg(code), -half, 2000, half / 1000.0);
+            let from = Coord::new(179.99, 0.0);
+            for lon in [180.01, -179.99] {
+                let to = Coord::new(lon, 0.0);
+                // With 101 samples one is on 180°.
+                for samples in [100, 101] {
+                    let prof = profile(&world, 0, &[from, to], samples);
+                    assert_eq!((prof.len(), no_ground(&prof)), (samples, 0), "EPSG:{code} to {lon}, {samples} samples");
+                }
+                let (seen, prof) = line_of_sight(&world, 0, from, to, 1.7, 2.0, 400).unwrap_or_else(|| panic!("no line of sight"));
+                assert!(seen && prof.iter().all(|p| p.2 == Some(0.0)), "EPSG:{code} to {lon}");
+            }
+            let prof = profile(&world, 0, &[from, Coord::new(180.01, 0.0)], 100);
+            assert!(prof.iter().all(|p| (179.99..=180.01).contains(&p.1.x)), "EPSG:{code}: the longitudes given");
+        }
+        let cell = half / 1000.0;
+        for (name, grid) in [("0 to 360°", flat(Crs::LonLat, 0.0, 720, 0.5)), ("EPSG:3832", flat(epsg(3832), 0.0, 500, cell))] {
+            for (from, to) in [(190.0, 195.0), (-170.0, -165.0)] {
+                assert_eq!(no_ground(&profile(&grid, 0, &[Coord::new(from, 0.0), Coord::new(to, 0.0)], 50)), 0, "{name} from {from}");
+            }
+        }
     }
 
     /// A line's cells are the larger of its column and row offsets, rounded up, the short way

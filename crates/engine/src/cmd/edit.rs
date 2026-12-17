@@ -326,7 +326,9 @@ pub(crate) fn add_feature(s: &mut Session, p: &Json) -> CmdResult {
         Target::Layer(id) => id,
     };
     let g = geometry_param(p)?;
-    add_geometry(s, id, p, g)
+    let done = add_geometry(s, id, p, g)?;
+    say_dropped_heights(s, p.get("geometry"));
+    Ok(done)
 }
 
 /// [`add_feature`] with `g` in layer `id`'s own coordinates, written as it is: for a shape made
@@ -557,6 +559,20 @@ pub(crate) fn geometry_param(p: &Json) -> Result<Geometry, String> {
         }
     }
     Err("geometry must be a GeoJSON geometry".into())
+}
+
+/// What an edit says of the Z or M values (heights or measures) in `given`, a GeoJSON geometry it
+/// took: a layer keeps x and y only, so they were dropped (#726). Said once the edit is made.
+pub(crate) const DROPPED_HEIGHTS: &str =
+    "{n} vertex(es) of the geometry given had Z or M values (heights or measures), which were dropped: RustGIS keeps x and y only";
+
+/// Says, as [`DROPPED_HEIGHTS`], how many positions of `given` had a height or measure, if any:
+/// a notice the edit's rollback takes back with it (a script failing on a later line).
+pub(crate) fn say_dropped_heights(s: &mut Session, given: Option<&Json>) {
+    let n = given.map_or(0, rustgis_data::io::geojson_zm_positions);
+    if n > 0 {
+        s.notify_loss(LossCode::DroppedZm, NoticeText::format(DROPPED_HEIGHTS, [("n", n.to_string().into())]));
+    }
 }
 
 /// Rejects empty or degenerate geometry, which would break extents, labels and rendering.
@@ -1507,6 +1523,13 @@ fn check_layer_dates(s: &Session, id: u32, fi: usize, ty: FieldType) -> Result<S
         if c.where_.as_deref().is_some_and(|w| !reads(w)) {
             return Err(format!("label class '{}' wouldn't read '{name}' as dates: change its clause first", c.name));
         }
+        // (Nor is a date a number to rank by: a priority can't give the field's own value.)
+        let gives = |t: &str| {
+            rustgis_data::query::parse_fields(t, &l.dataset).is_ok_and(|e| rustgis_data::query::given_field(&e, &|i| i == fi).is_some())
+        };
+        if c.priority.as_deref().is_some_and(|t| !reads(t) || gives(t)) {
+            return Err(format!("label class '{}' wouldn't rank its labels by '{name}' as dates: change its priority field first", c.name));
+        }
     }
     // An attribute rule that stops reading would stop checking or calculating, without a word.
     let rule_reads = |r: &rustgis_map::design::AttributeRule, ds: &rustgis_data::Dataset| match r.kind {
@@ -1668,9 +1691,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     let by = &l.symbol_by;
     let by_read = [&by.size, &by.fill, &by.stroke, &by.stroke_width, &by.angle].map(|t| t.as_deref().is_some_and(needs));
     // And the labels' expressions by feature that read it, class by class, Default first (#2147).
-    let label_read: Vec<[bool; 4]> = std::iter::once(&l.labels.default)
+    let label_read: Vec<[bool; 5]> = std::iter::once(&l.labels.default)
         .chain(&l.labels.classes)
-        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle].map(|t| t.as_deref().is_some_and(needs)))
+        .map(|c| [&c.by.text, &c.by.size, &c.by.color, &c.by.angle, &c.priority].map(|t| t.as_deref().is_some_and(needs)))
         .collect();
     // And the label classes' clauses that read it: one that still parses without it would go on to
     // read a field named the same but for case (#1955).
@@ -1700,7 +1723,8 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Nor the labels' expressions by feature (#2147): one that read the field is removed, and the
     // label draws as without it. Judged by the field it read, as the symbol's are. Said once for
     // the layer, naming each class's parts.
-    let mut label_gone = Vec::new();
+    // (The priority apart: its loss has a code.)
+    let (mut label_gone, mut priority_gone) = (Vec::new(), Vec::new());
     let classes = std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut());
     for (c, read) in classes.zip(&label_read) {
         let by = &mut c.by;
@@ -1711,6 +1735,11 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
                 *text = None;
                 gone.push(part);
             }
+        }
+        if read.last() == Some(&true) {
+            // (The next priority set isn't reversed for this one.)
+            (c.priority, c.priority_reversed) = (None, false);
+            priority_gone.push((format!("{}'s priority", c.name), 1));
         }
         if !gone.is_empty() {
             label_gone.push((format!("{}'s {}", c.name, and_list(&gone)), gone.len()));
@@ -1738,7 +1767,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             [("layer", l.name.clone().into()), ("classes", clauses_gone.join(", ").into()), ("field", removed.clone().into())],
         )
     });
-    let label_note = match label_gone.as_slice() {
+    let [label_note, priority_note] = [label_gone, priority_gone].map(|gone| match gone.as_slice() {
         [] => None,
         [(one, n)] => {
             let (what, it) = if *n == 1 { ("expression", "it is") } else { ("expressions", "they are") };
@@ -1748,7 +1777,7 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             let each: Vec<&str> = many.iter().map(|(class, _)| class.as_str()).collect();
             Some(format!("{}: its label expressions read the deleted field {removed}, so they are removed: {}", l.name, each.join("; ")))
         }
-    };
+    });
     // The layer's labels turn off if the Default class was on it, which starts again from the
     // layer's first name-like field (keeping its name, clause, visibility and the expressions left),
     // said; by a text expression that still reads, Default only loses the field. Another class on
@@ -1972,6 +2001,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     .flatten()
     {
         s.notify_text(note, false);
+    }
+    if let Some(note) = priority_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, note.into());
     }
     if let Some(note) = lines_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
@@ -2848,6 +2880,63 @@ fn split_op(e: &str) -> (&str, Option<char>, Option<&str>) {
 mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
+
+    /// A geometry given with heights or measures, to each command that takes one, says once that
+    /// they were dropped, as `dropped.zm`, counting the vertices that had them; one of x and y
+    /// only, or an edit refused, says nothing (#726).
+    #[test]
+    fn given_heights_are_said_dropped() {
+        let mut s = Session::new(crate::Project::default());
+        s.run("layer.template", &json!({"template": "polygons", "name": "parcels"})).unwrap();
+        s.map_mut().editing.settings.enabled = true;
+        let dropped = |s: &Session, mark| -> Vec<String> {
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).map(|n| n.text.clone()).collect()
+        };
+        // Each command given `z` as a height or measure on some of its vertices: the square on two
+        // (its first and last), the reshape on two, the cut on one (a measure after a `null`
+        // height). A `null` there isn't one.
+        let runs = |z: Json| {
+            let square = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, z], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0, z]]]});
+            let bump = json!({"type": "LineString", "coordinates": [[0.5, 0.5], [0.5, -1.0, z], [0.7, -1.0, z], [0.7, 0.5]]});
+            let across = json!({"type": "LineString", "coordinates": [[0.4, -2.0], [0.4, 0.5, null, z], [0.4, 2.0]]});
+            [
+                ("edit.addFeature", json!({"layer": "parcels", "geometry": square}), 2),
+                ("edit.setGeometry", json!({"layer": "parcels", "row": 0, "geometry": square}), 2),
+                ("edit.reshape", json!({"line": bump}), 2),
+                ("edit.cutPolygon", json!({"line": across}), 1),
+            ]
+        };
+        for z in [Json::Null, json!(5.0)] {
+            for (cmd, p, n) in runs(z.clone()) {
+                s.map_mut().layers[0].selection = vec![0];
+                let mark = s.notice_mark();
+                s.run(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                let said = dropped(&s, mark);
+                if z.is_null() {
+                    assert!(said.is_empty(), "{cmd}: {said:?}");
+                } else {
+                    assert_eq!(said.len(), 1, "{cmd}: {said:?}");
+                    assert!(said[0].starts_with(&format!("{n} vertex(es) ")) && said[0].contains("heights or measures"), "{cmd}: {said:?}");
+                }
+            }
+        }
+        let raised = runs(json!(5.0))[1].1["geometry"].clone();
+        // Refused, the edit drops nothing, so says nothing; nor does one a script's later failure
+        // rolls back.
+        let mark = s.notice_mark();
+        s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 99, "geometry": raised})).unwrap_err();
+        assert!(dropped(&s, mark).is_empty());
+        let rows = s.map().layers[0].dataset.features.len();
+        let script = format!(
+            "edit.addFeature {}\nedit.setGeometry {}",
+            json!({"layer": "parcels", "geometry": raised}),
+            json!({"layer": "parcels", "row": 99, "geometry": raised})
+        );
+        let mark = s.notice_mark();
+        s.run("script.run", &json!({"script": script})).unwrap_err();
+        assert_eq!(s.map().layers[0].dataset.features.len(), rows, "the script's edit is rolled back");
+        assert!(dropped(&s, mark).is_empty(), "{:?}", dropped(&s, mark));
+    }
 
     #[test]
     fn named_field_and_table_lookup_errors_keep_their_codes() {

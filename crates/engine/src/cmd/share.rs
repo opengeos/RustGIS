@@ -322,7 +322,8 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
-/// what they all said of their cast shadows once. The animation and time exports draw so.
+/// what they all said of their cast shadows once. The time export draws so.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
     png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none())
@@ -491,16 +492,33 @@ pub(super) fn view_held(camera: rustgis_map::camera::Camera, (vw, vh): (f64, f64
 
 /// [`view_held`] for a GeoTIFF of a turned view, drawn north up over the box around its frame
 /// ([`geotiff_work`]): how much of the box around the view that box holds. It holds the whole view
-/// where it holds its box, which a turned frame cut on one side may (#4600).
-fn box_held(camera: rustgis_map::camera::Camera, view_size: (f64, f64), width: Option<f64>, height: Option<f64>) -> (f64, f64) {
+/// where it holds its box, which a turned frame cut on one side may (#4600). Measured on the box
+/// as written, rounded out to whole pixels at `dpi` ([`north_up_box`]).
+fn box_held(
+    camera: rustgis_map::camera::Camera,
+    view_size: (f64, f64),
+    width: Option<f64>,
+    height: Option<f64>,
+    dpi: Option<f64>,
+) -> (f64, f64) {
     if view_held(camera, view_size, width, height) == (1.0, 1.0) {
         return (1.0, 1.0);
     }
-    let frame = export_view(camera, view_size, width, height, None);
-    let (fw, fh) = camera.rotated_size(frame.width, frame.height);
+    let frame = north_up_box(export_view(camera, view_size, width, height, dpi));
     let (vw, vh) = camera.rotated_size(view_size.0, view_size.1);
     let held = |frame_side: f64, view_side: f64| (frame_side * frame.camera.res / (view_side * camera.res)).min(1.0);
-    (held(fw, vw), held(fh, vh))
+    (held(frame.width, vw), held(frame.height, vh))
+}
+
+/// The north-up view over the box around the turned `view`, its sides in points whose pixels, once
+/// rounded, still cover the box: everything the view shows, and more at the corners.
+fn north_up_box(mut view: View) -> View {
+    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
+    let ppp = view.pixels_per_point;
+    view.width = (bw * ppp).ceil() / ppp;
+    view.height = (bh * ppp).ceil() / ppp;
+    view.camera.bearing = 0.0;
+    view
 }
 
 /// The `dropped.view-extent` loss of a frame export that holds only `held` of the view
@@ -622,7 +640,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         let into = format!("{:.0} × {:.0} points", fin(width, vw), fin(height, vh));
         let camera = s.map().camera;
         if tif && is_turned(camera.bearing) {
-            middle_only(&path, &into, "its north-up picture shows", box_held(camera, s.view_size, width, height), false)
+            middle_only(&path, &into, "its north-up picture shows", box_held(camera, s.view_size, width, height, dpi), false)
         } else {
             middle_only(&path, &into, "it shows", view_held(camera, s.view_size, width, height), false)
         }
@@ -687,14 +705,7 @@ fn geotiff_work(
     let bearing = view.camera.bearing;
     let turned = is_turned(bearing);
     if turned {
-        // North up over the box around the turned view: everything it shows, and more at the
-        // corners.
-        // In points whose pixels, once rounded, still cover the box.
-        let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-        let ppp = view.pixels_per_point;
-        view.width = (bw * ppp).ceil() / ppp;
-        view.height = (bh * ppp).ceil() / ppp;
-        view.camera.bearing = 0.0;
+        view = north_up_box(view);
         notices.push((
             rustgis_data::diagnostics::Severity::Info,
             format!("{path}: the map is turned {bearing:.0}°, so the GeoTIFF is drawn north up over the box around the view"),
@@ -728,13 +739,14 @@ fn geotiff_work(
                     held = Some(std::sync::Arc::new(bytes));
                     c
                 } else {
-                    rustgis_data::raster::cogwrite::write_file(&r, 0, Path::new(&path)).map_err(|e| format!("{path}: {e}"))?
+                    rustgis_data::raster::cogwrite::write_file(&r, 0, Path::new(&path))
+                        .map_err(|e| super::exports::data_error(&e, &path))?
                 };
                 (c.bytes, Some(json!({"overviews": c.levels.len().saturating_sub(1), "bigTiff": c.big})))
             } else {
                 let bytes = match download {
                     Some(room) => room.encode(&path, |limit| rustgis_data::raster::geotiff::write_within(&r, 0, limit))?,
-                    None => rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| format!("{path}: {e}"))?,
+                    None => rustgis_data::raster::geotiff::write(&r, 0).map_err(|e| super::exports::data_error(&e, &path))?,
                 };
                 let len = bytes.len() as u64;
                 held = super::exports::place(download.is_some(), &path, bytes)?;
@@ -853,7 +865,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     // The layer as it is now: its features are shared, and a streamed one's source is read on the
     // export's thread.
     let l = s.map().layer(id).ok_or("no layer")?.clone();
-    let asked = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(Crs::parse).transpose()?;
+    let asked = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(Crs::parse_coded).transpose()?;
     // Checked now, so a bad table option is refused before the export starts.
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let gpkg = gpkg_table(p, &ext)?;
@@ -1000,7 +1012,7 @@ pub(crate) fn write_layer(
     let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = match &chunks {
         Some((src, layer)) => {
             let (e, table) = rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, query)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| super::exports::data_error(&e, path))?;
             query_report = e.query;
             declaration_changes = e.declaration_changes;
             lonlat_extent = e.lonlat_extent;
@@ -1059,7 +1071,7 @@ pub(crate) fn write_layer(
                 held = Some(std::sync::Arc::new(bytes));
                 (PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }, lonlat)
             } else {
-                rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg).map_err(|e| e.to_string())?
+                rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg).map_err(|e| super::exports::data_error(&e, path))?
             };
             lonlat_extent = Some(lonlat);
             let PathWritten { left_out, table, notes, declaration_changes: changes } = written;

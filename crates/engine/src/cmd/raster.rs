@@ -15,7 +15,7 @@ use rustgis_map::raster::{
 use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
 
-use super::{b, f, ps, uint};
+use super::{b, f, kept, ps, uint};
 use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
@@ -136,7 +136,21 @@ pub fn commands() -> Vec<C> {
             r#"{"fromLayer"?: bool (the active or named layer's colour ramp stretch; the ramp and inversion apply to grey stretches, and stretch and resampling also apply to new file RGB composites), "layer"?, "ramp"?, "invert"?: bool, "stretch"?: "none"|"minMax"|"percentClip"|"standardDeviation"|"histogramEqualize", "low"?, "high"?: percentClip's % at each end (0 to 49; default 0.5), "n"?: standardDeviation's deviations (0.1 to 10; default 2), "resampling"?: "nearest"|"bilinear", "reset"?: bool (back to the black-to-white grey stretch)}"#,
         ),
         C::new("raster.info", "Raster Information", "Data › Information", info).view().when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?}"#),
-        C::new("share.exportRaster", "Export Raster", "Data › Information", |s, p| super::exports::write_here(s, p, "share.exportRaster")).export("Export Raster", export_work).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("share.exportRaster", "Export Raster", "Data › Information", |s, p| {
+            // Run here on the window's thread (a script step, the Assistant, the phone's own
+            // Export), waiting for a file still read whole off the window would hold the window
+            // until it lands (#4383): refused, as a tool's input still being read is. The
+            // desktop's Export runs off the window (`.export`) and waits there.
+            if s.on_window_thread
+                && super::tile_export::target(s, p)?.is_none()
+                && let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id))
+                && l.raster.as_ref().is_some_and(|r| r.overview_reading() && !r.reads_in_place())
+            {
+                return Err(format!("{}: {OVERVIEW_PENDING}", l.name));
+            }
+            super::exports::write_here(s, p, "share.exportRaster")
+        })
+        .export("Export Raster", export_work).view().when(need_exportable).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"layer"?, "path": "*.tif", "band"?: a whole band number from 1 | "all" (rasters that aren't colour ones: one band, the first by default, or "all" for every band in one file, with their names and the layer's no-data value, not with "cog"; a colour raster writes its colour bands), "cog"?: bool (a cloud-optimised GeoTIFF: 512 px tiles, Deflate, overviews; default false, an untiled GeoTIFF), "dataType"?: "UInt8"|"Int16"|"UInt16"|"Int32"|"Float32"|"Float64" (pixel type of the exported GeoTIFF or COG; integer types round to the nearest whole number, clip to the type's range, report the counts and fit NoData to the type; left out, the writer keeps its default type), "noData"?: number (NoData value to write into the file; must fit the exported pixel type; left out, the layer's NoData is kept when it fits and no valid cell uses it, or an unused value is chosen), "tiles"?: "a tile layer's name, or its index (0 = top): its raster tiles (XYZ, WMTS, WMS, a raster archive) put together as an RGBA GeoTIFF in Web Mercator; by default the tile layer picked in the Layers pane, when no layer is given or active", "bbox"?: "[west, south, east, north] in degrees, for a tile layer (default: the view's)", "zoom"?: "0..30, the tiles' zoom (default: about the zoom the view shows at one pixel a point, as on a standard-density screen); at most 1024 tiles and 8192 pixels a side"}"#,
         ),
     ]
@@ -548,15 +562,6 @@ fn automatic_class_count(p: &Value) -> Result<usize, String> {
     }
 }
 
-/// Refuses `k` when it is given (and not null) and isn't `took`, what the command takes of it: a
-/// value past its range, held to it, or one that isn't a number. `range` says what it takes.
-fn kept(p: &Value, k: &str, took: Option<f64>, range: &str) -> Result<(), String> {
-    match p.get(k).filter(|v| !v.is_null()) {
-        Some(v) if f(p, k).is_none() || f(p, k) != took => Err(format!("{k} {v}: {range}")),
-        _ => Ok(()),
-    }
-}
-
 /// The stretch `code` names ([`Stretch::from_code`]), with the percentages or deviations given
 /// as they are: one it would hold to its range (Percent Clip 0 to 49 % at each end, Standard
 /// Deviation 0.1 to 10), or that isn't a number, is refused (#4221). Those another stretch doesn't
@@ -851,7 +856,13 @@ pub(crate) fn take_read_notices(
             .into(),
         );
     }
-    notices.extend(lost.into_iter().map(|note| ReadNotice { loss: note.loss, text: note.prefixed(name).text.into() }));
+    notices.extend(lost.into_iter().map(|note| {
+        let note = note.prefixed(name);
+        match note.loss {
+            Some(code) => ReadNotice::loss(code, note.text.into()),
+            None => ReadNotice::from(note.text),
+        }
+    }));
     if let Some(r) = pixels.as_deref() {
         if let Some(held) = layer.reads_in_place().then(|| crate::in_place_overview(r, layer.tiled)).flatten() {
             notices.push(format!("{name}: {held}").into());
@@ -2261,10 +2272,12 @@ pub(crate) fn add_named_bytes_read(
         }
         return add_grads_pack(s, p, &name, bytes, zoom, drawn);
     }
-    // `"scaled"` is for a raster's bands: said ignored for anything else.
+    // `"scaled"` is for a raster's bands: said ignored for anything else. A GeoPackage's feature
+    // and raster tables aren't known by name, so `add_source_read` decides after the read.
     let photo = !scan && rustgis_data::photo::is_photo_name(&name);
     let member = super::layer::zip_member_layer(p, &name).is_some();
-    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member) {
+    let gpkg = raster::is_gpkg_name(&name);
+    if photo || !(raster::is_jpeg2000_name(&name) || raster::is_raster_name(&name) || member || gpkg) {
         super::layer::scaled_ignored(s, p, super::layer::scaled_ignored_because(&name));
     }
     if photo {
@@ -3724,6 +3737,7 @@ fn export_options(p: &Value) -> Result<Option<raster::ExportOptions>, String> {
 /// makes it a cloud-optimised one).
 pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), String> {
     let (id, r) = get(s, p)?;
+    let file_name = format!("{}.tif", r.name);
     let cog = b(p, "cog") == Some(true);
     let options = export_options(p)?;
     let (bi, every) = export_band(p, &r, cog)?;
@@ -3736,10 +3750,10 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
                 })?;
                 (bytes, Some(summary))
             } else if cog {
-                let (bytes, summary) = raster::cogwrite::write_as(&r, bi, opts).map_err(|e| e.to_string())?;
+                let (bytes, summary) = raster::cogwrite::write_as(&r, bi, opts).map_err(|e| super::exports::data_error(&e, &file_name))?;
                 (bytes, Some(summary))
             } else {
-                let (bytes, summary) = raster::geotiff::write_as(&r, bi, opts).map_err(|e| e.to_string())?;
+                let (bytes, summary) = raster::geotiff::write_as(&r, bi, opts).map_err(|e| super::exports::data_error(&e, &file_name))?;
                 (bytes, Some(summary))
             }
         }
@@ -3753,12 +3767,12 @@ pub fn geotiff_bytes(s: &mut Session, p: &Value) -> Result<(String, Vec<u8>), St
                         raster::geotiff::write_all_within(&r, limit)
                     })?
                 }
-                None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }.map_err(|e| e.to_string())?,
+                None => if cog { raster::cogwrite::write(&r, bi) } else { raster::geotiff::write(&r, bi) }
+                    .map_err(|e| super::exports::data_error(&e, &file_name))?,
             };
             (bytes, None)
         }
     };
-    let file_name = format!("{}.tif", r.name);
     let note = geotiff_note(&r, bi, every, cog, hint_for(cog), summary.as_ref())?;
     if let Some(summary) = summary.as_ref() {
         for n in export_notes(&file_name, &r, &note, Some(summary)) {
@@ -3869,15 +3883,16 @@ fn export_pixels(
             }
             None => (every_band_bytes(r, path, most)?, None),
         };
-        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         wrote_geotiff(r, bi, true, path, None, hint, summary.as_ref())
     } else if let Some(opts) = options {
         let (cog_info, summary) = if cog {
-            let (info, summary) = raster::cogwrite::write_file_as(r, bi, opts, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+            let (info, summary) =
+                raster::cogwrite::write_file_as(r, bi, opts, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?;
             (Some(info), summary)
         } else {
-            let (bytes, summary) = raster::geotiff::write_as(r, bi, opts).map_err(|e| e.to_string())?;
-            rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+            let (bytes, summary) = raster::geotiff::write_as(r, bi, opts).map_err(|e| super::exports::data_error(&e, path))?;
+            rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
             (None, summary)
         };
         wrote_geotiff(r, bi, false, path, cog_info, hint, Some(&summary))
@@ -3949,10 +3964,10 @@ pub(super) fn write_geotiff_with_guidance(
 ) -> Result<super::exports::Wrote, String> {
     let cog = if cog {
         // Tiles go to the file as they are made: the whole file is never held in memory.
-        Some(raster::cogwrite::write_file(r, bi, Path::new(path)).map_err(|e| format!("{path}: {e}"))?)
+        Some(raster::cogwrite::write_file(r, bi, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?)
     } else {
-        let bytes = raster::geotiff::write(r, bi).map_err(|e| e.to_string())?;
-        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?;
+        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         None
     };
     wrote_geotiff(r, bi, false, path, cog, band_hint, None)
@@ -3981,7 +3996,7 @@ pub(super) fn write_cog_staged(
     path: &str,
     band_hint: &str,
 ) -> Result<(super::exports::Wrote, rustgis_data::io::StagedWrite), String> {
-    let (cog, staged) = raster::cogwrite::write_staged(r, bi, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    let (cog, staged) = raster::cogwrite::write_staged(r, bi, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?;
     Ok((wrote_geotiff(r, bi, false, path, Some(cog), band_hint, None)?, staged))
 }
 
@@ -3996,7 +4011,7 @@ pub(super) fn write_plain_staged(
     band_hint: &str,
 ) -> Result<(super::exports::Wrote, rustgis_data::io::StagedWrite), String> {
     use std::io::Write;
-    let bytes = raster::geotiff::write(r, bi).map_err(|e| e.to_string())?;
+    let bytes = raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?;
     let look = || rustgis_data::progress::check().map_err(std::io::Error::other);
     let (staged, ()) = rustgis_data::io::stage_streamed(Path::new(path), |w| {
         for piece in bytes.chunks(1 << 20) {
@@ -4005,7 +4020,7 @@ pub(super) fn write_plain_staged(
         }
         look()
     })
-    .map_err(|e: std::io::Error| format!("{path}: {e}"))?;
+    .map_err(|e: std::io::Error| super::exports::io_error(&e, path))?;
     Ok((wrote_geotiff(r, bi, false, path, None, band_hint, None)?, staged))
 }
 
@@ -4824,6 +4839,9 @@ mod tests {
             let rl = s.map().layer(id).unwrap().raster.as_ref().unwrap();
             assert!(rl.data.is_none() && !rl.is_reading() && rl.overview_progress().is_none());
             assert!(rl.error.as_deref().unwrap().contains(expected));
+            // It still draws: no Needs attention row, so the notice isn't left to one.
+            assert_eq!(s.run("project.needsAttention", &Value::Null).unwrap(), json!([]));
+            assert!(s.notices.iter().any(|n| n.error && n.text.contains(expected) && !n.is_source_attention()));
             let result = s.run("identify", &json!({"lon":c.x,"lat":c.y,"mode":"topmost","defer":true})).unwrap();
             assert_eq!(result["pixelState"], "failed");
             assert!(result["pixelError"].as_str().unwrap().contains(expected));

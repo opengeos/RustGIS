@@ -342,9 +342,10 @@ fn ground_key(input: &Input, along: &Along, command: &str) -> String {
     format!("ground:{command}:{}:{:?}:{box_:?}:{}", input.layer, input.file, along.round)
 }
 
-/// Whether the lines go across 180°, or lie across a geographic raster's own edge or within half a
-/// cell of it, where the raster held reads on round its columns and a part of the file, which stops
-/// at its edges, can't ([`super::imagery::turns_onto`]).
+/// Whether the lines go across 180°, or lie across the own edge of a raster in degrees or in Web
+/// Mercator, or within half a cell of it on one in degrees that goes all the way round, where the
+/// raster held reads on round its columns and a part of the file, which stops at its edges, can't
+/// ([`super::imagery::turns_onto`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn goes_round(input: &Input, along: &Along) -> bool {
     along.round || super::imagery::turns_onto(&input.held, &along.extent).is_none()
@@ -1928,7 +1929,8 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
         let mut params = st.params.clone();
         wire(&mut params, &outputs, i, 0)?;
         let before = s.project.gp_history.len();
-        let r = super::gp::run_step(s, &st.tool, &params).map_err(|e| format!("step {} ({}): {e}", i + 1, st.tool))?;
+        let r =
+            super::gp::run_step(s, &st.tool, &params).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({})", i + 1, st.tool)))?;
         // Said once for the run; a failing step's error names its own keys already.
         if let Some(said) = rustgis_analysis::resolve_published(&st.tool).and_then(|r| super::gp::ignored_params(r.spec(), &params)) {
             ignored.push(said);
@@ -2373,7 +2375,7 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
                 src.width, src.height
             ));
         }
-        src.require_coordinates()?;
+        src.require_coordinates_coded()?;
     }
     let grid = rustgis_analysis::warp::Grid::of(src);
     let flip_x = src.transform.pixel_width < 0.0;
@@ -2977,26 +2979,37 @@ fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     // Part of a line with no place in the raster's system (a transverse Mercator one 90° from its
     // meridian on the equator) has no ground there, so it counts as hidden, and the points along
     // it can't be measured on the grid: said too.
-    let said = rasterops::cells_on_path(&dem, &pts).map_or_else(|| Some(format!(
-        "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
+    let on_grid = rasterops::cells_on_path(&dem, &pts);
+    // Points off the raster or on no-data count as hidden, and that is said (#4593): in one notice
+    // with what is said of the points' spacing.
+    let none = prof.iter().filter(|p| p.2.is_none()).count();
+    let no_ground = (none > 0 && on_grid.is_some()).then(|| {
+        format!(
+            "{none} of the {} points Line Of Sight reads along the line are off the elevation raster or on no-data, so they have no ground: they count as hidden, and nothing there hides what is behind it",
+            prof.len()
+        )
+    });
+    let spacing = on_grid.map_or_else(|| Some(format!(
+        "part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart, and {none} of them have no ground, any off the raster or on no-data among them",
         prof.len()
     )), |(cells, widest)| {
         if cells >= cap as u64 {
             let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
             Some(format!(
-                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
+                "the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
                 metres_apart(apart)
             ))
         } else {
             (widest > 1.01).then(|| {
                 format!(
-                    "{dem_name}: Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
+                    "Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
                 )
             })
         }
     });
-    if let Some(said) = said {
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, said.into());
+    let said: Vec<String> = no_ground.into_iter().chain(spacing).collect();
+    if !said.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, format!("{dem_name}: {}", said.join("; ")).into());
     }
     // Visible and hidden stretches as separate lines.
     let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("visible", FieldType::Boolean)]);

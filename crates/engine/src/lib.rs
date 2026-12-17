@@ -5,6 +5,7 @@
 //! [`Session::run`]. Programmatic calls never open dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod attention;
 pub mod box_edit;
 pub mod circle_edit;
 pub mod cmd;
@@ -751,6 +752,12 @@ impl Notice {
     /// The cause when this notice describes a classified data loss.
     pub fn loss(&self) -> Option<rustgis_data::loss::LossCode> {
         self.loss
+    }
+
+    /// This read failure has its own cue in the Needs attention badge. Keep the notice for History
+    /// and command clients, while the desktop and browser skip its transient notification.
+    pub fn is_source_attention(&self) -> bool {
+        matches!(self.localized, Some(notice_text::NoticeText::SourceAttention(_)))
     }
 
     /// Deferred interface text, or `None` for an ordinary notice whose text is already final.
@@ -2299,13 +2306,23 @@ impl Session {
     }
 
     /// Drops what is kept only to draw again sooner, for a system short of memory (a phone says
-    /// so): the tile and drawing caches ([`render::release_memory`]), and the drawing copies of
-    /// the layers switched off. Each is made or fetched again when next wanted; layers, results
-    /// and Undo history are kept.
+    /// so): the tile and drawing caches ([`render::release_memory`]), the drawing copies of the
+    /// layers switched off, their merged features too, also where a snapshot shares them, and the
+    /// merged features Undo and Redo steps hold that no layer shown shares. Each is made or
+    /// fetched again when next wanted; layers, results and Undo history are kept.
     pub fn release_memory(&mut self) {
         crate::render::release_memory();
         for layer in self.project.maps.iter_mut().flat_map(|map| &mut map.layers).filter(|layer| !layer.visible) {
+            layer.release_merged();
             layer.clear_cache();
+        }
+        let shown: Vec<&rustgis_map::Layer> = self.project.maps.iter().flat_map(|map| &map.layers).filter(|layer| layer.visible).collect();
+        for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            for layer in step.0.maps.iter_mut().flat_map(|map| &mut map.layers) {
+                if !shown.iter().any(|live| live.shares_merged_with(layer)) {
+                    layer.release_merged();
+                }
+            }
         }
     }
 
@@ -3634,8 +3651,7 @@ impl Session {
         let mut landed = Vec::new();
         let mut dates: Vec<rustgis_data::loss::Note> = Vec::new();
         let mut not_utf8 = Vec::new();
-        let mut source_errors = Vec::new();
-        let mut source_error_count = 0;
+        let mut source_errors = notice_text::SourceFailures::default();
         for map in &mut self.project.maps {
             for layer in &mut map.layers {
                 // Only a source with a local file is said here; others keep their error for their own reports.
@@ -3644,14 +3660,7 @@ impl Session {
                     && let Some(error) = source.error_unsaid()
                     && let Some(path) = source.linked_file()
                 {
-                    source_error_count += 1;
-                    // Keep a moved folder's notice readable, marking every failure said.
-                    if source_errors.len() < 5 {
-                        source_errors.push(notice_text::NoticeText::format(
-                            "{name}: {path} ({error})",
-                            [("name", layer.name.clone().into()), ("path", path.to_string().into()), ("error", error.into())],
-                        ));
-                    }
+                    source_errors.push(&error, format!("{}: {path}", layer.name));
                 }
                 // Values in date fields that weren't dates, once for a layer read in place.
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
@@ -3707,17 +3716,28 @@ impl Session {
                 None => self.notify_text(note, false),
             }
         }
-        if let Some(message) = notice_text::NoticeText::source_errors(source_error_count, source_errors, source_error_count) {
-            self.notify_text(message, true);
+        for message in source_errors.notices(true) {
+            // The layers stay without their data, so `--strict` stops on it like the other kinds.
+            self.publish_text(
+                notice_text::NoticeText::SourceAttention(Box::new(message)),
+                rustgis_data::diagnostics::Severity::Error,
+                Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer),
+            );
         }
         let (mut lost, mut held, mut failed, mut dropped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut preview_notices = Vec::new();
         let mut assumed_rgb = 0u32;
+        // A file read whole off the window failed among them: not said to be read in place.
+        let mut whole_failed = false;
+        // One that still draws its tiles has no Needs attention row, so its notice makes a toast.
+        let mut still_draws = false;
         for m in &mut self.project.maps {
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
                 rl.poll_preview_hold();
                 if let Some(e) = rl.error_unsaid() {
+                    whole_failed |= !rl.reads_in_place();
+                    still_draws |= rl.drawing_grid().is_some();
                     failed.push((l.name.clone(), e));
                 }
                 let dropped_here = rl.dropped_unsaid();
@@ -3816,13 +3836,19 @@ impl Session {
                 false,
             );
         }
-        match &failed[..] {
-            [] => {}
-            [(one, e)] => self.notify(format!("{}: couldn't be read in place: {e}", clip(one, 80)), true),
+        let how = if whole_failed { "" } else { " in place" };
+        let said = match &failed[..] {
+            [] => None,
+            [(one, e)] => Some(format!("{}: couldn't be read{how}: {e}", clip(one, 80))),
             many => {
                 let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
-                self.notify(format!("{} raster layers couldn't be read in place: {}", many.len(), names_said(&names)), true);
+                Some(format!("{} raster layers couldn't be read{how}: {}", many.len(), names_said(&names)))
             }
+        };
+        match said {
+            Some(text) if still_draws => self.notify(text, true),
+            Some(text) => self.notify_source_attention(text.into()),
+            None => {}
         }
         match &held[..] {
             [] => {}
@@ -3839,6 +3865,10 @@ impl Session {
                 )
             }
         }
+    }
+
+    fn notify_source_attention(&mut self, text: notice_text::NoticeText) {
+        self.notify_text(notice_text::NoticeText::SourceAttention(Box::new(text)), true);
     }
 
     /// Says once a session that native HTTPS trusts the bundled Mozilla roots, as a Linux or BSD
@@ -4458,10 +4488,7 @@ impl Session {
 
     /// Says a notice of what a read changed, as a loss when it has a code.
     pub(crate) fn say_read(&mut self, notice: project::ReadNotice) {
-        match notice.loss {
-            Some(code) => self.notify_loss(code, notice.text),
-            None => self.notify_text(notice.text, false),
-        }
+        self.publish_text(notice.text, notice.severity, notice.loss);
     }
 
     /// Redacts deferred translations as well as the English notice before retaining them.
@@ -4494,6 +4521,11 @@ impl Session {
     /// troubleshooting history can distinguish it from ordinary informational notices.
     pub fn warn(&mut self, text: impl Into<String>) {
         self.notice(text.into(), rustgis_data::diagnostics::Severity::Warning);
+    }
+
+    /// [`Session::warn`] with text a translated interface can show in its own language.
+    pub(crate) fn warn_text(&mut self, text: notice_text::NoticeText) {
+        self.publish_text(text, rustgis_data::diagnostics::Severity::Warning, None);
     }
 
     fn notice(&mut self, text: String, severity: rustgis_data::diagnostics::Severity) {
@@ -5740,6 +5772,27 @@ fn take_cjk_scan_summary_for_session() -> Option<rustgis_render::fonts::CjkRootS
         return summary;
     }
     rustgis_render::fonts::take_cjk_scan_summary()
+}
+
+/// What a read says of the vertical coordinate systems in `read` (each dataset with its layer's or
+/// table's name) that this version can't use (`CrsBlock::unread`): their heights taken as in an
+/// unknown one, an `assumed.vertical-crs` loss, one notice with the count and the first names.
+pub(crate) fn vertical_unread_notice<'a>(
+    read: impl IntoIterator<Item = (&'a str, &'a rustgis_data::Dataset)>,
+) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    use notice_text::NoticeText;
+    let names: Vec<NoticeText> = read
+        .into_iter()
+        .filter(|(_, ds)| ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::unread))
+        .map(|(name, _)| format!("'{}'", project::short_name(name)).into())
+        .collect();
+    (!names.is_empty()).then(|| {
+        let text = NoticeText::format(
+            "{n} layer(s) or table(s) record a vertical coordinate system this version can't use, so their heights are taken as in an unknown one (the definition is kept and saved again unchanged): {names}",
+            [("n", names.len().to_string().into()), ("names", NoticeText::list_capped(names))],
+        );
+        (rustgis_data::loss::LossCode::AssumedVerticalCrs, text)
+    })
 }
 
 /// Coded repairs of the layers and styles retained by a read. Dropped strokes and changed

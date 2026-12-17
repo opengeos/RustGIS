@@ -589,7 +589,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
-            super::tiles::cog_tiles_to_rasters(&mut m);
+            super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
             for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
                 s.say_read(notice);
             }
@@ -603,6 +603,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
                 s.notify_text(notice, false);
             }
             for (code, text) in crate::style_read_notices(&m.layers, []) {
+                s.notify_loss(code, text);
+            }
+            if let Some((code, text)) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), &l.dataset))) {
                 s.notify_loss(code, text);
             }
             m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
@@ -684,6 +687,11 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     for notice in s.project.normalize_after(when, defer_databases) {
         s.say_read(notice);
     }
+    // Both a single map file and a project's maps pass here. Leave the maps already open alone.
+    let added = s.project.maps.iter().skip(first_map).flat_map(|m| &m.tiles);
+    for notice in added.filter_map(super::tiles::ignored_tms).collect::<Vec<_>>() {
+        s.notify(notice, false);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if defer_databases && s.project.maps.iter().flat_map(|m| &m.layers).any(super::project::database_needs_open) {
         // The command's own authority: nothing is replaced. With none, a still that never
@@ -698,6 +706,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());
+    super::project::clamp_opened_terrain_exaggeration(s, first_map..s.project.maps.len());
     super::raster::say_relief_out_of_range(s, first_map..s.project.maps.len(), |_| true);
     super::connections::note_waiting(s);
     if let Some(n) = names.last()
@@ -840,6 +849,8 @@ pub(super) struct LabelsPut {
     /// Classes whose callout lines started at fields the layer doesn't have: the setting is
     /// dropped (#4558).
     callout_lines: usize,
+    /// Classes whose priority the layer can't rank by: dropped too (#4826).
+    priorities: usize,
 }
 
 /// Gives `l` the labels `labels` (a style's, or a copied layer's), keeping its own saved moves, which name
@@ -853,7 +864,7 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // Compared with the layer as it stands, its moves still in it.
     let relock = !super::labels::lock_holds(l, &labels);
     l.labels = labels;
-    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new(), callout_lines: 0 };
+    let mut put = LabelsPut { foreign, lost, relock, repointed: Vec::new(), callout_lines: 0, priorities: 0 };
     // Callout lines from fields the layer can't give come from another layer, so they can't come
     // back: the setting goes whatever state the layer's labels are in (kept, it would name fields
     // that aren't there), and is said, as saved data (#4558). Pasted symbology is
@@ -861,6 +872,17 @@ pub(super) fn put_labels(l: &mut Layer, mut labels: rustgis_map::symbology::Labe
     // (A layer whose fields come later, from its source, as when opening: nothing is dropped.)
     if !l.fields_come_later() {
         put.callout_lines = l.labels.drop_callout_lines(|f| !rustgis_map::symbology::callout_fields_read(&l.dataset, f)).len();
+        // So does a priority that doesn't read here, or gives no number, as when one is set.
+        for c in std::iter::once(&mut l.labels.default).chain(&mut l.labels.classes) {
+            let ranks = |by: &str| {
+                rustgis_data::query::parse_fields(by, &l.dataset)
+                    .is_ok_and(|e| !matches!(super::effects::weighs_nothing(by, &e, &l.dataset), super::effects::Weighing::Nothing(_)))
+            };
+            if c.priority.as_deref().is_some_and(|by| !ranks(by)) {
+                (c.priority, c.priority_reversed) = (None, false);
+                put.priorities += 1;
+            }
+        }
     }
     if as_given {
         return put;
@@ -952,6 +974,7 @@ impl LabelsPut {
         self.relock |= other.relock;
         self.repointed.extend(other.repointed);
         self.callout_lines = self.callout_lines.saturating_add(other.callout_lines);
+        self.priorities = self.priorities.saturating_add(other.priorities);
     }
 
     /// Says what couldn't be carried over, and frees the label lock if the moves no longer hold
@@ -979,6 +1002,13 @@ impl LabelsPut {
                 [("n", self.callout_lines.to_string().into()), ("what", turned_brackets(&crate::clip(what, 100)).into())],
             );
             s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
+        }
+        if self.priorities > 0 {
+            let text = crate::notice_text::NoticeText::format(
+                "{n} label class(es) in {what} had a priority field the layer doesn't have or that gives no number in it, so it is dropped",
+                [("n", self.priorities.to_string().into()), ("what", turned_brackets(&crate::clip(what, 100)).into())],
+            );
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, text);
         }
     }
 }

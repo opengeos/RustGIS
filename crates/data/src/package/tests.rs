@@ -963,11 +963,64 @@ fn a_text_file_or_an_xml_that_isn_t_metadata_is_counted_not_guessed() {
     write("a.geojson.xml", "<metadata/>");
     let found = contents(dir.path()).unwrap();
     let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-    // Neither text file, nor the CityGML model, nor what the hidden folder holds is added; the
+    // Neither text file, nor the `.xml` (no CityGML namespace), nor what the hidden folder holds is added; the
     // datasets' metadata is passed over.
     assert_eq!(names, ["p30/a.geojson", "p30/dem.tif", "p30/roads.shp"]);
     // The hidden folder holding a dataset is counted, the empty one isn't.
     assert_eq!(found.left_out, [(LeftOut::Unrecognised, 2), (LeftOut::Text, 3)]);
+}
+
+/// A CityGML 2.0 city model's root, empty.
+const CITY_MODEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0" xmlns:gml="http://www.opengis.net/gml"/>"#;
+
+#[test]
+fn a_citygml_xml_is_a_dataset_and_other_xml_stays_counted() {
+    let dir = folder_of(&["p30/a.geojson", "p30/roads.shp", "p30/roads.dbf", "p30/dem.tif"]);
+    let write = |name: &str, text: &[u8]| fs::write(dir.path().join("p30").join(name), text).unwrap();
+    write("city.xml", CITY_MODEL.as_bytes());
+    write("CITY2.XML", CITY_MODEL.as_bytes());
+    write("bom.xml", &[b"\xEF\xBB\xBF".as_slice(), CITY_MODEL.as_bytes()].concat());
+    // Metadata beside its dataset, even when it would read as a model, is passed over.
+    write("roads.shp.xml", b"<metadata/>");
+    write("dem.tif.aux.xml", b"<PAMDataset/>");
+    write("a.geojson.xml", CITY_MODEL.as_bytes());
+    // Other XML, an empty file and GML that only mentions CityGML's namespace are counted.
+    write("notes.xml", b"<notes/>");
+    write("empty.xml", b"");
+    write("wfs.xml", br#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" xmlns:c="http://www.opengis.net/citygml/2.0"/>"#);
+    write("wrapped.xml", format!("<wrap>{CITY_MODEL}</wrap>").as_bytes());
+    let found = contents(dir.path()).unwrap();
+    let names: Vec<String> = found.items.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(names, ["p30/CITY2.XML", "p30/a.geojson", "p30/bom.xml", "p30/city.xml", "p30/dem.tif", "p30/roads.shp"]);
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 4)]);
+
+    // Only models and metadata: nothing is said to be left out.
+    let clean = folder_of(&["p30/a.geojson", "p30/a.geojson.xml"]);
+    fs::write(clean.path().join("p30/city.xml"), CITY_MODEL).unwrap();
+    let found = contents(clean.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson"), PathBuf::from("p30/city.xml")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+fn a_citygml_xml_is_looked_at_only_at_its_start() {
+    let dir = folder_of(&["p30/a.geojson"]);
+    // The root comes after the bytes looked at: counted, whatever follows.
+    let late = format!("<!--{}-->{CITY_MODEL}", " ".repeat(crate::citygml::HEAD_BYTES));
+    fs::write(dir.path().join("p30/late.xml"), late).unwrap();
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
+    assert_eq!(found.left_out, [(LeftOut::Unrecognised, 1)]);
+}
+
+#[test]
+fn a_citygml_xml_only_an_older_version_folder_holds_is_counted_as_outside() {
+    let dir = folder_of(&["p30/a.geojson", "p20/a.geojson"]);
+    fs::write(dir.path().join("p20/old.xml"), CITY_MODEL).unwrap();
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/a.geojson")]);
+    assert_eq!(found.left_out, [(LeftOut::Outside, 1)]);
 }
 
 #[test]
@@ -993,8 +1046,9 @@ fn every_folder_that_couldn_t_be_removed_is_counted() {
 #[test]
 fn a_file_no_reader_opens_is_unrecognised() {
     let gone = Path::new("/nowhere/a.e00");
-    assert!(matches!(judge("a", "e00", &HashSet::new(), gone), Judged::Unrecognised));
-    assert!(matches!(judge("a", "txt", &HashSet::new(), gone), Judged::Text));
+    let beside = crate::raster::world::LowercaseNames::new([]);
+    assert!(matches!(judge("a", "e00", &beside, gone), Judged::Unrecognised));
+    assert!(matches!(judge("a", "txt", &beside, gone), Judged::Text));
 }
 
 #[test]
@@ -1002,6 +1056,61 @@ fn a_raster_read_through_gdal_is_a_dataset_and_a_picture_without_a_world_file_is
     let dir = folder_of(&["p30/elevation.img", "p30/elevation.rrd", "p30/scan.jp2", "p30/photo.png", "p30/photo.txt"]);
     let found = contents(dir.path()).unwrap();
     assert_eq!(found.items, [PathBuf::from("p30/elevation.img"), PathBuf::from("p30/scan.jp2")]);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_picture_with_an_uppercase_non_ascii_name_finds_its_world_file() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let pictures = dir.path().join("p30");
+    fs::create_dir(&pictures).unwrap();
+    image::RgbImage::new(4, 4).save(pictures.join("École.png")).unwrap();
+    fs::write(pictures.join("École.pgw"), "0.5\n0\n0\n-0.5\n10.25\n49.75\n").unwrap();
+    fs::write(pictures.join("École.prj"), WGS84).unwrap();
+
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.png")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_shapefile_with_an_uppercase_non_ascii_name_keeps_its_companions() {
+    let dir = folder_of(&["p30/École.shp", "p30/École.dbf", "p30/École.shx"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.shp")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn metadata_with_an_uppercase_non_ascii_name_stays_with_its_dataset() {
+    let dir = folder_of(&["p30/École.csv", "p30/École.csv.xml"]);
+    let found = contents(dir.path()).unwrap();
+    assert_eq!(found.items, [PathBuf::from("p30/École.csv")]);
+    assert!(found.left_out.is_empty(), "{:?}", found.left_out);
+}
+
+#[test]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn a_folder_of_pictures_with_mixed_case_world_files_is_listed_once() {
+    const WGS84: &str = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    // Put the fixture on the repository's file system; this test only runs on platforms whose
+    // usual file systems distinguish `.Pgw` from `.pgw`, so the fallback index is exercised.
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let pictures = dir.path().join("p30");
+    fs::create_dir(&pictures).unwrap();
+    for name in ["a", "b", "c"] {
+        image::RgbImage::new(4, 4).save(pictures.join(format!("{name}.png"))).unwrap();
+        fs::write(pictures.join(format!("{name}.Pgw")), "0.5\n0\n0\n-0.5\n10.25\n49.75\n").unwrap();
+        fs::write(pictures.join(format!("{name}.prj")), WGS84).unwrap();
+    }
+    crate::raster::world::take_mixed_case_listings();
+    let mut found = contents(dir.path()).unwrap().items;
+    found.sort();
+    assert_eq!(found, [PathBuf::from("p30/a.png"), PathBuf::from("p30/b.png"), PathBuf::from("p30/c.png")]);
+    assert_eq!(crate::raster::world::take_mixed_case_listings(), 0, "the pictures' folder was listed again");
 }
 
 #[test]

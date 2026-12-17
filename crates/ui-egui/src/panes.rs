@@ -66,8 +66,14 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     if app.ui.right != Some(RightPane::TimeSeries) && app.workflow.pick.as_ref().is_some_and(|p| p.purpose == "ts_point") {
         app.workflow.pick = None;
     }
-    // So for the spectral profile's points, which it goes on picking until turned off.
-    if app.ui.right != Some(RightPane::Workflows) && app.workflow.pick.as_ref().is_some_and(|p| p.purpose == crate::spectralui::PURPOSE) {
+    // So for the spectral profile's points and control points, which go on being picked until turned off.
+    if app.ui.right != Some(RightPane::Workflows)
+        && app
+            .workflow
+            .pick
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::spectralui::PURPOSE || p.purpose == crate::analysispane::GCP_PURPOSE)
+    {
         app.workflow.pick = None;
     }
     // A failed renderer switch waits for a field only while the Symbology pane shows its layer.
@@ -2436,7 +2442,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
                     ("renderer", tl_raw!(rl.style.renderer.label())),
                 ],
             ),
-            None if rl.error.is_none() && rl.reads_in_place() => tl!("Reading in place…").to_string(),
+            None if rl.loading() => raster_reading(rl).to_string(),
             None => crate::i18n::fmt(
                 "The raster's data couldn't be read: {error}",
                 &[("error", rl.error.as_deref().or(rl.path.as_deref()).unwrap_or(""))],
@@ -5294,6 +5300,65 @@ fn pending_symbology(app: &RustGisApp, ctx: &egui::Context) -> Option<PendingSym
     current.then_some(pending)
 }
 
+/// The Symbology pane's Merge features box (`layer.mergeFeatures`) for a polygon or line layer `l`.
+fn merge_features_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer, g: GeometryType) {
+    let mut on = l.merged;
+    let tip = if g == GeometryType::Polygon {
+        tl!(
+            "Draw the polygons of each class as one shape, without the outlines between neighbours; selection, labels and editing keep the features"
+        )
+    } else {
+        tl!(
+            "Join the lines of each class end to end where two meet, so dashes and markers run on; selection, labels and editing keep the features"
+        )
+    };
+    if ui.checkbox(&mut on, tl!("Merge features")).on_hover_text(tip).changed() {
+        let _ = app.run("layer.mergeFeatures", json!({"on": on}));
+    }
+}
+
+/// The Symbology pane's Fill outside box (`layer.invertPolygons`) for a polygon layer `l`.
+fn fill_outside_box(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer) {
+    let mut on = l.inverted;
+    let tip = tl!(
+        "Fill the map outside the polygons with each class's symbol, for a mask around a study area; with Merge features, outlined along the merged edges only"
+    );
+    if ui.checkbox(&mut on, tl!("Fill outside")).on_hover_text(tip).changed() {
+        let _ = app.run("layer.invertPolygons", json!({"on": on}));
+    }
+}
+
+/// Under the Fill outside box: a layer set to be filled outside its polygons that draws them as
+/// they are ([`rustgis_engine::map::Layer::inverted_apart_on`]).
+fn inverted_but_drawn(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t: &Tokens) {
+    let Some(_) = l.inverted_apart_on(globe, l.source.is_some()) else { return };
+    let text = if !l.inverts() {
+        tl!("Not filled outside while features are styled one by one (by expression, by field or proportional) or extruded")
+    } else if l.source.is_some() {
+        tl!("Not filled outside while read in place from its file: Load All Features fills outside them")
+    } else {
+        tl!("Not filled outside on the globe: the flat map fills outside them")
+    };
+    ui.label(egui::RichText::new(text).size(11.0).color(t.text_dim));
+}
+
+/// Under the Merge features box: a layer set to merge whose features are styled one by one, so
+/// drawn apart.
+fn merged_but_apart(ui: &mut Ui, l: &rustgis_engine::map::Layer, globe: bool, t: &Tokens) {
+    let text = if l.merged_apart().is_some() {
+        tl!("Not merged while features are styled one by one (by expression, by field or proportional) or extruded")
+    } else if l.merged_apart_on(globe).is_some() && l.source.is_some() && globe {
+        tl!("Not merged while read in place from its file and on the globe: Load All Features and the flat map merge them")
+    } else if l.merged_apart_on(globe).is_some() && l.source.is_some() {
+        tl!("Not merged while read in place from its file: Load All Features merges them")
+    } else if l.merged_apart_on(globe).is_some() {
+        tl!("Not merged on the globe: the flat map merges them")
+    } else {
+        return;
+    };
+    ui.label(egui::RichText::new(text).size(11.0).color(t.text_dim));
+}
+
 /// Shows the active layer's renderer controls, including No Fill for polygon layers.
 fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if app.ui.symbology_pending.as_ref().is_some_and(|pending| !pending.is_current(&app.session)) {
@@ -5437,17 +5502,33 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     if l.has_geometry(GeometryType::Polygon) && !l.graphics {
         let hidden = l.no_fill.is_some();
-        if ui
-            .button(tl!(if hidden { "Restore Fill" } else { "No Fill" }))
-            .on_hover_text(tl!(if hidden {
-                "Restore polygon fills hidden by No Fill, keeping their colors and outlines."
-            } else {
-                "Draw only polygon outlines, keeping their colors and widths."
-            }))
-            .clicked()
-        {
-            let _ = app.run(if hidden { "layer.restoreFill" } else { "layer.noFill" }, Value::Null);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(tl!(if hidden { "Restore Fill" } else { "No Fill" }))
+                .on_hover_text(tl!(if hidden {
+                    "Restore polygon fills hidden by No Fill, keeping their colors and outlines."
+                } else {
+                    "Draw only polygon outlines, keeping their colors and widths."
+                }))
+                .clicked()
+            {
+                let _ = app.run(if hidden { "layer.restoreFill" } else { "layer.noFill" }, Value::Null);
+            }
+            // On No Fill's row: the pane keeps its height.
+            if g == GeometryType::Polygon {
+                merge_features_box(app, ui, &l, g);
+                fill_outside_box(app, ui, &l);
+            }
+        });
+        merged_but_apart(ui, &l, app.session.map().projection.is_globe(), t);
+        if g == GeometryType::Polygon {
+            inverted_but_drawn(ui, &l, app.session.map().projection.is_globe(), t);
         }
+        ui.add_space(6.0);
+    }
+    if g == GeometryType::Polyline && !l.graphics {
+        merge_features_box(app, ui, &l, g);
+        merged_but_apart(ui, &l, app.session.map().projection.is_globe(), t);
         ui.add_space(6.0);
     }
     if let Some(pending) = pending_symbology(app, ui.ctx()) {
@@ -8315,7 +8396,9 @@ pub(crate) fn expression_box(
         .inner;
     // Check syntax and fields while typing; the applying command validates area values once.
     let text = buf.trim();
-    let error = (text != cur.trim() && !text.is_empty()).then(|| rustgis_engine::data::query::parse_fields(text, ds).err()).flatten();
+    let error = (text != cur.trim() && !text.is_empty())
+        .then(|| rustgis_engine::data::query::parse_fields_with_diagnostics(text, ds).err())
+        .flatten();
     let mut apply = None;
     if r.lost_focus() {
         ui.data_mut(|d| d.remove::<(String, String)>(typing));
@@ -8335,7 +8418,7 @@ pub(crate) fn expression_box(
     // Not while a word is still being chosen from the list (`pop_`, with `pop_est` offered).
     let shown = (focused || r.lost_focus() || kept.is_some()) && !crate::exprcomplete::offering(ui, id);
     if let Some(e) = error.filter(|_| shown) {
-        ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+        ui.push_id(id.with("diagnostic"), |ui| crate::diagnosticlog::invalid_expression(ui, &e, t));
     }
     apply
 }
@@ -8994,12 +9077,20 @@ fn rows_source(rl: &rustgis_engine::map::RasterLayer) -> Vec<(&'static str, Stri
     ]
 }
 
+/// What a raster layer whose pixels are on their way ([`RasterLayer::loading`]) shows meanwhile:
+/// its overview read in place, or its file read off the window as its project opened.
+///
+/// [`RasterLayer::loading`]: rustgis_engine::map::RasterLayer::loading
+pub(crate) fn raster_reading(rl: &rustgis_engine::map::RasterLayer) -> &'static str {
+    if rl.reads_in_place() { tl!("Reading in place…") } else { tl!("Reading the file…") }
+}
+
 fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens) {
     let Some(d) = &rl.data else {
-        // Read in place, its overview is on its way until it lands, or fails (said why).
+        // Its pixels are on their way until they land, or fail (said why).
         match &rl.error {
-            None if rl.reads_in_place() => {
-                ui.label(egui::RichText::new(tl!("Reading in place…")).color(t.text_dim));
+            None if rl.loading() => {
+                ui.label(egui::RichText::new(raster_reading(rl)).color(t.text_dim));
             }
             error => {
                 ui.label(egui::RichText::new(tl!("The raster's data couldn't be read.")).color(t.red));
@@ -9160,9 +9251,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     ui.label(egui::RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     let Some(rl) = l.raster.clone() else { return };
     let Some(d) = rl.data.clone() else {
-        // Read in place, its overview is on its way until it lands, or fails (as Details says).
-        if rl.error.is_none() && rl.reads_in_place() {
-            ui.label(egui::RichText::new(tl!("Reading in place…")).color(t.text_dim));
+        // Its pixels are on their way until they land, or fail (as Details says).
+        if rl.loading() {
+            ui.label(egui::RichText::new(raster_reading(&rl)).color(t.text_dim));
         } else {
             ui.label(egui::RichText::new(tl!("The raster's data couldn't be read.")).color(t.red));
         }
@@ -12929,6 +13020,24 @@ pub(crate) mod tests {
             h.run_steps(3);
         };
         let renderer = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().layer(id).unwrap().renderer.clone();
+        enter(&mut h, "(c_valid > 1");
+        h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
+        assert_eq!((renderer(&h).expression(), h.state().session.undo_depth()), (None, steps));
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.get_by_label("Copy diagnostics").click();
+        let original =
+            rustgis_engine::data::query::parse_fields_with_diagnostics("(c_valid > 1", &h.state().session.map().layer(id).unwrap().dataset)
+                .unwrap_err();
+        let copied = (0..8).any(|_| {
+            h.step();
+            h.output()
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == &original))
+        });
+        assert!(copied, "Copy diagnostics retains the complete parser result");
         enter(&mut h, "nosuch + 1");
         assert!(h.query_by_label_contains("Invalid:").is_some(), "says why");
         assert_eq!((renderer(&h).expression(), h.state().session.undo_depth()), (None, steps), "not applied");
@@ -15141,6 +15250,89 @@ mod install_completion_tests {
         h.state_mut().run("edit.undo", json!({})).unwrap();
         assert!(h.state().session.map().layer_by_name("Downloaded").is_none(), "second undo reverts download");
         assert_eq!(color_of_1(h.state()), orig_color, "second undo never restores uncommitted preview colour");
+    }
+
+    /// A background tool that lands while a class colour is dragged (`poll_tool_run` ->
+    /// `finish_gp`) keeps the preview colour out of its Undo step (#4604): after the release,
+    /// Undo twice leaves the colour the one from before the drag.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tool_landing_during_class_color_drag_keeps_preview_out_of_undo() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::raster::{RasterLayer, unique_values};
+        use rustgis_engine::map::{Ramp, Rgba};
+
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("Hazard", 3, 1, vec![vec![0.0, 1.0, 2.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut rl = RasterLayer::from_path(r, "hazard.tif");
+        rl.style.renderer = unique_values(rl.data.as_ref().unwrap(), 0, Ramp::Harbour);
+        let RasterRenderer::UniqueValues { values: orig_values, .. } = &rl.style.renderer else { panic!("unique expected") };
+        let orig_color = orig_values[1].1;
+        let before_color = RasterClassColorBefore::capture(&rl, &ClassRef::Value("1".into())).unwrap();
+
+        let mut app = RustGisApp::with_sample();
+        let id = app.session.map_mut().add_raster("Hazard", rl);
+        let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "buffer", &json!({"input": "Cities", "distance": 50})).unwrap();
+        let job_id = run.id;
+        let control = rustgis_engine::analysis::control::Control::stoppable();
+        let done = run.run(&control);
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+        app.gp.tool_run = Some(ToolJob { id: job_id, tool: "buffer", slot, control });
+        let layers = app.session.map().layers.len();
+        let preview_color = Rgba::rgb(11, 22, 33);
+        let committed_color = Rgba::rgb(200, 50, 40);
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(360.0, 400.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                finish_class_color_drag(app, ui);
+            },
+            app,
+        );
+        let opened = h.state().session.opened;
+        let map_id = h.state().session.map().instance_id();
+        h.state_mut()
+            .session
+            .map_mut()
+            .layer_mut(id)
+            .unwrap()
+            .raster
+            .as_mut()
+            .unwrap()
+            .set_class_style(&ClassRef::Value("1".into()), Some(preview_color), None)
+            .unwrap();
+        h.state_mut().class_color_drag = Some(ClassColorDrag {
+            opened,
+            map: map_id,
+            layer: id,
+            class: ClassRef::Value("1".into()),
+            preview: preview_color,
+            params: json!({"layer": id, "value": "1", "color": committed_color.hex8()}),
+            before: ClassColorBefore::Raster(before_color),
+            viewport: egui::ViewportId::ROOT,
+        });
+        let color_of_1 = |app: &RustGisApp| -> Rgba {
+            let rl = app.session.map().layer(id).unwrap().raster.as_ref().unwrap();
+            let RasterRenderer::UniqueValues { values, .. } = &rl.style.renderer else { panic!("unique expected") };
+            values[1].1
+        };
+
+        // The tool lands while the picker is still held.
+        poll_tool_run(h.state_mut(), &egui::Context::default());
+        assert!(h.state().gp.tool_run.is_none(), "the run landed");
+        assert_eq!(h.state().session.map().layers.len(), layers + 1, "the tool's layer was added");
+        assert!(h.state().class_color_drag.is_some(), "the drag stays active");
+        assert_eq!(color_of_1(h.state()), preview_color, "the live preview stays visible");
+
+        // Release: the drag commits as its own step.
+        h.step();
+        assert_eq!(color_of_1(h.state()), committed_color);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(color_of_1(h.state()), orig_color, "first undo restores the pre-drag colour");
+        assert_eq!(h.state().session.map().layers.len(), layers + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().session.map().layers.len(), layers, "second undo takes the tool back");
+        assert_eq!(color_of_1(h.state()), orig_color, "second undo never restores the preview colour");
     }
 
     /// Desktop autosave recovery copies serialize committed class colours rather than any live

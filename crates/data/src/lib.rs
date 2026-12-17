@@ -11,6 +11,7 @@ pub mod cityjson;
 mod citymodel;
 pub mod color;
 mod columns;
+pub mod crs_block;
 pub mod date;
 pub mod date_format;
 mod dbf;
@@ -68,6 +69,7 @@ mod sidecar;
 pub mod source;
 pub mod source_layers;
 pub mod sqlite;
+pub mod subject;
 pub mod sync;
 pub mod threads;
 pub mod time;
@@ -813,6 +815,12 @@ pub struct Dataset {
     /// requires `native-coordinates`.
     #[serde(default = "held_in_lonlat")]
     pub held_in: raster::Crs,
+    /// The vertical coordinate system of its heights, or that it has heights in one the file
+    /// didn't give ([`crs_block::CrsBlock`]): recorded, not applied. Its horizontal system is
+    /// [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too (which a source
+    /// read again doesn't give back), and requires `crs-block`.
+    #[serde(default)]
+    pub crs_block: Option<crs_block::CrsBlock>,
     /// The system of the map it is shown on, when that map draws it straight into its own system
     /// (the map's `direct_system`, set by the map): its places are then given in
     /// longitude/latitude for edits and drawing as that map shows them ([`Dataset::shown_conversion`]),
@@ -845,6 +853,7 @@ impl Dataset {
             zm_dropped: _,
             windowed,
             held_in,
+            crs_block: _,
             shown_in: _,
         } = self;
         crs.is_some_and(raster::Crs::needs_wkt) || (!*windowed && held_in.needs_wkt())
@@ -949,6 +958,17 @@ impl Dataset {
         // The pass converted every place: the layer's box comes from it, not from another.
         self.features.keep_lonlat_extent(self.coord_crs(), generation, places.all);
         Ok(places.notes(self.coord_crs()).collect())
+    }
+
+    /// What [`Dataset::kept_unplaced_notes`] counts of its places, for a read in pieces to add up
+    /// and say once ([`ReadPlaces::add`]): `None` while its coordinates are longitude/latitude or
+    /// its system can't be converted, where that says nothing either.
+    pub(crate) fn unplaced_places(&self) -> std::result::Result<Option<ReadPlaces>, String> {
+        let Ok(to) = self.lonlat_conversion().map(raster::Reprojection::unnoted) else { return Ok(None) };
+        if to.is_identity() {
+            return Ok(None);
+        }
+        ReadPlaces::of(&self.features, &to).map(Some)
     }
 
     /// [`Dataset::geometry_to_lonlat`] of `g`, feature `id`'s geometry, for an edit of that one
@@ -1088,7 +1108,7 @@ impl Serialize for Dataset {
     /// Saves CRS recovery and dropped Z/M state with the dataset, but omits disposable streamed rows.
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Dataset", 10)?;
+        let mut st = s.serialize_struct("Dataset", 11)?;
         st.serialize_field("name", &self.name)?;
         st.serialize_field("geometry_type", &self.geometry_type)?;
         st.serialize_field("fields", &self.fields)?;
@@ -1125,6 +1145,11 @@ impl Serialize for Dataset {
             st.serialize_field("held_in", &self.held_in)?;
         } else {
             st.skip_field("held_in")?;
+        }
+        match &self.crs_block {
+            // A window onto a source keeps it too: no reader gives it again.
+            Some(block) => st.serialize_field("crs_block", block)?,
+            None => st.skip_field("crs_block")?,
         }
         st.end()
     }
@@ -1540,15 +1565,18 @@ impl ReadPlaces {
         });
         // A Cancel that came after the last piece was taken, which no thread may have seen.
         progress::check().map_err(|e| e.to_string())?;
-        counted.into_iter().try_fold(ReadPlaces::default(), |all, r| {
-            let r = r?;
-            Ok(ReadPlaces {
-                placed: all.placed + r.placed,
-                unplaced: all.unplaced + r.unplaced,
-                beyond: all.beyond + r.beyond,
-                all: all.all.union(&r.all),
-            })
+        counted.into_iter().try_fold(ReadPlaces::default(), |mut all, r| {
+            all.add(r?);
+            Ok(all)
         })
+    }
+
+    /// Adds what another part of the same read counted.
+    pub(crate) fn add(&mut self, other: ReadPlaces) {
+        self.placed += other.placed;
+        self.unplaced += other.unplaced;
+        self.beyond += other.beyond;
+        self.all = self.all.union(&other.all);
     }
 
     pub(crate) fn notes(&self, crs: raster::Crs) -> impl Iterator<Item = loss::Note> {
@@ -1582,6 +1610,7 @@ impl Dataset {
             zm_dropped: false,
             windowed: false,
             held_in: raster::Crs::LonLat,
+            crs_block: None,
             shown_in: None,
         }
     }

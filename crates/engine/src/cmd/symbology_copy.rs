@@ -59,6 +59,10 @@ struct FeatureLook {
     hidden_fills: Option<HiddenFills>,
     stroke_levels: bool,
     fill_outline_level: Option<u8>,
+    /// Its features of one class merged before they're drawn ([`Layer::merged`]).
+    merged: bool,
+    /// Filled outside its polygons ([`Layer::inverted`]).
+    inverted: bool,
     marker_rotation: Option<MarkerRotation>,
     diagram: Option<DiagramSettings>,
     symbol_by: SymbolBy,
@@ -96,6 +100,8 @@ impl Look {
                 hidden_fills: l.hidden_fills.clone(),
                 stroke_levels: l.stroke_levels,
                 fill_outline_level: l.fill_outline_level,
+                merged: l.merged,
+                inverted: l.inverted,
                 marker_rotation: l.marker_rotation.clone(),
                 diagram: l.diagram.clone(),
                 symbol_by: l.symbol_by.clone(),
@@ -158,7 +164,7 @@ fn label_reads(l: &Layer) -> Vec<String> {
     let mut expressions = Vec::new();
     for c in std::iter::once(&l.labels.default).chain(&l.labels.classes) {
         let by = &c.by;
-        let texts = c.where_.iter().chain([&by.text, &by.size, &by.color, &by.angle].into_iter().flatten());
+        let texts = c.where_.iter().chain([&by.text, &by.size, &by.color, &by.angle, &c.priority].into_iter().flatten());
         expressions.extend(texts.filter(|t| !t.trim().is_empty() && reads(t)).cloned());
     }
     expressions
@@ -398,6 +404,12 @@ fn put_features(l: &mut Layer, look: &FeatureLook) -> super::items::LabelsPut {
     l.hidden_fills.clone_from(&look.hidden_fills);
     l.stroke_levels = look.stroke_levels;
     l.fill_outline_level = look.fill_outline_level;
+    l.merged = look.merged;
+    l.inverted = look.inverted;
+    if !l.merged {
+        // Its kept merge goes now, as when the setting is turned off.
+        l.release_merged();
+    }
     l.marker_rotation.clone_from(&look.marker_rotation);
     l.diagram.clone_from(&look.diagram);
     l.symbol_by.clone_from(&look.symbol_by);

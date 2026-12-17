@@ -568,6 +568,15 @@ const RELIEF_PRESETS_PREF: &str = "relief_saved_presets";
 /// A result an asynchronous service fills in when it's done (the app polls it each frame).
 pub type Slot<T> = std::sync::Arc<std::sync::Mutex<Option<T>>>;
 
+/// A link's files are known by download id, or by probe slot until a download starts.
+/// Neither the URL (which may repeat) nor a command parameter identifies a link.
+#[derive(Default)]
+struct DataLink {
+    downloads: Vec<u64>,
+    probes: Vec<std::sync::Weak<std::sync::Mutex<Option<Result<bool, String>>>>>,
+    zoomed: bool,
+}
+
 /// What a bug RustGIS caught while doing `what` says, in the interface's language, with its
 /// incident's reference: the session finds the incident by it and keeps its details in Messages
 /// once the text is said ([`rustgis_engine::data::incident`]).
@@ -1405,6 +1414,9 @@ pub struct UiState {
     pub(crate) pane_windows: [detach::Detached; panewindow::COUNT],
     /// The Diagnostics pane's filter (it also picks what **Copy diagnostics** copies).
     pub diagnostic_filter: rustgis_engine::data::diagnostics::Filter,
+    /// The Messages tab in view; `None` until the pane is first shown, which picks one.
+    messages_tab: Option<diagnosticlog::Tab>,
+    resolved_attention: diagnosticlog::Resolved,
     diagnostic_snapshot: Option<(u64, Vec<rustgis_engine::data::diagnostics::Record>)>,
     /// The Web Data service the Web Data pane shows (a `ui.dialog` name, see
     /// `panes::web_data_name`).
@@ -1606,9 +1618,10 @@ pub struct UiState {
     /// Service layers whose features are being read page by page (an ArcGIS layer's description
     /// first).
     pub service_pages: Vec<serviceui::PageRead>,
-    /// A link's data (`?data=`) has zoomed the map: the first of its files to land with something
-    /// to show does, whichever it is.
-    pub link_zoomed: bool,
+    /// Only files started by the same `?data=` query share a first framing.
+    data_links: Vec<DataLink>,
+    /// While dispatching a link URL or resuming one after its header probe.
+    starting_link: Option<usize>,
     /// The service Add From Service is connected (or connecting) to.
     pub service: Option<ServiceConn>,
     /// Add From Service's list: its filter, a time-enabled layer's date, and the directories
@@ -1796,6 +1809,8 @@ impl Default for UiState {
             right_open: Vec::new(),
             pane_windows: Default::default(),
             diagnostic_filter: rustgis_engine::data::diagnostics::Filter::All,
+            messages_tab: None,
+            resolved_attention: Default::default(),
             diagnostic_snapshot: None,
             web_data: "opendata",
             layer_properties_tab: layerprops::Topic::General,
@@ -1876,7 +1891,8 @@ impl Default for UiState {
             #[cfg(not(target_arch = "wasm32"))]
             page_queue: Vec::new(),
             service_pages: Vec::new(),
-            link_zoomed: false,
+            data_links: Vec::new(),
+            starting_link: None,
             service: None,
             service_browse: ServiceBrowse::default(),
             service_steps: Vec::new(),
@@ -4999,6 +5015,8 @@ impl RustGisApp {
     /// Retires the off-frame reads of the project just replaced, noting the one now open.
     fn retire_reads_of_replaced_project(&mut self) {
         self.ui.reads_opened = self.session.opened;
+        self.ui.data_links.clear();
+        self.ui.starting_link = None;
         self.retire_cog_probes();
         // A window being read stops at once, its header or tiles not yet asked for never asked
         // for: a window no download claims has no `Still` of its own to say its project is gone,
@@ -5254,8 +5272,11 @@ impl RustGisApp {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
             }
-            // Table exports, field packages and STAC downloads can all work on large inputs.
-            if let Some(command) = ["share.exportTable", "offline.package", "stac.download"].into_iter().find(|c| *c == id) {
+            // Table exports, field packages and STAC downloads can all work on large inputs; an
+            // animation draws up to 3,000 frames (#4600).
+            if let Some(command) =
+                ["share.exportTable", "offline.package", "stac.download", "animation.export"].into_iter().find(|c| *c == id)
+            {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
@@ -5651,11 +5672,15 @@ impl RustGisApp {
 
     /// Applies the engine-held background tool owner, then records the completed operation.
     pub(crate) fn finish_gp(&mut self, id: u64) -> rustgis_engine::CmdResult {
-        let result = self.session.finish_gp(id);
-        if result.is_ok() {
-            self.record_step("gp.finish", &json!({"id":id}), None);
-        }
-        result
+        // A tool landing mid-drag records the committed colour in its Undo step, as any command
+        // does: the drag preview is taken out first (#4604).
+        panes::without_drag_previews(self, true, |app| {
+            let result = app.session.finish_gp(id);
+            if result.is_ok() {
+                app.record_step("gp.finish", &json!({"id":id}), None);
+            }
+            result
+        })
     }
 
     /// Applies a workflow's admitted raster completion, checked against the parameters it was
@@ -5786,6 +5811,19 @@ impl RustGisApp {
         let Some(spec) = self.session.registry.get(id).filter(|c| c.mutates || id == "share.exportTable").copied() else { return };
         if id == "edit.applyShapeConversion" {
             self.session.notify(tl!("Shape conversion isn't recorded: its preview belongs to this session. Convert the polygon explicitly after reopening the project."), false);
+            return;
+        }
+        // Pasting uses what was copied earlier in this session, which a task doesn't keep: replayed
+        // after a restart it fails, and after another copy it pastes that instead (#4606). Said once.
+        if matches!(id, "layer.pasteSymbology" | "layer.paste") {
+            if !self.ws.recording_paste_said {
+                self.ws.recording_paste_said = true;
+                let text = crate::i18n::fmt(
+                    "{command} isn't recorded: what was copied belongs to this session. Apply a saved style or add the layer again instead.",
+                    &[("command", tl_raw!(spec.label))],
+                );
+                self.session.notify(text, false);
+            }
             return;
         }
         // A summary the web app read, added once it landed (#3883): the call that started it is
@@ -7397,6 +7435,7 @@ impl RustGisApp {
                     self.ws.recording_undo_said = false;
                     self.ws.recording_shared_said.clear();
                     self.ws.recording_key_said = false;
+                    self.ws.recording_paste_said = false;
                     self.ws.record_name.clear();
                     return Ok(json!({"recording": true, "steps": 0}));
                 }
@@ -7708,6 +7747,10 @@ impl RustGisApp {
                 if self.services.download.is_some() {
                     return Err("exporting animations needs the desktop app".into());
                 }
+                // Another export still running refuses it before the file is picked. The frames are
+                // drawn on a thread of their own, as Export Orbit's are.
+                #[cfg(not(target_arch = "wasm32"))]
+                exportjob::idle(self)?;
                 let name = format!("{} animation.zip", self.session.map().name);
                 let owner = dialogs::MapOwner::of(&self.session);
                 return self.ask_save(&name, &["zip"], tl!("PNG frames (zip)"), move |app, picked| {
@@ -8327,8 +8370,29 @@ impl RustGisApp {
         r
     }
 
-    /// Consumes completed probes and downloads on the app frame, finalizing imports in their
-    /// reserved map or discarding failed reservations even when another map is active.
+    /// Starts one web link's data files. A map position supplied by the link takes precedence.
+    pub fn add_link_data(&mut self, urls: Vec<String>, zoom: bool) {
+        self.follow_project_reads();
+        if zoom && !urls.is_empty() {
+            self.ui.starting_link = Some(self.ui.data_links.len());
+            self.ui.data_links.push(DataLink::default());
+        }
+        for url in urls {
+            if let Err(e) = self.run("ui.addUrl", json!({"url": url, "zoom": zoom})) {
+                self.session.notify(format!("?data={}", rustgis_engine::sources::message_with_address(&url, &e)), true);
+            }
+        }
+        self.ui.starting_link = None;
+    }
+
+    fn start_url_download(&mut self) -> u64 {
+        let id = self.session.download_started();
+        if let Some(link) = self.ui.starting_link.and_then(|i| self.ui.data_links.get_mut(i)) {
+            link.downloads.push(id);
+        }
+        id
+    }
+
     /// A native dialog or an engine-issued deferred request. The claim rides outside JSON.
     fn add_url(&mut self, p: &Value, request: Option<&rustgis_engine::UrlRequest>, existing: Option<u64>) -> Result<Value, String> {
         // A project replaced past the app since the last frame retires its reads first: the lists
@@ -8484,6 +8548,9 @@ impl RustGisApp {
                         o.insert(connectiontree::ORIGIN.into(), json!(origin));
                     }
                 }
+                if let Some(link) = self.ui.starting_link.and_then(|i| self.ui.data_links.get_mut(i)) {
+                    link.probes.push(Arc::downgrade(&slot));
+                }
                 self.ui.cog_probes.push((probe, claim, slot));
                 return Ok(Value::Null);
             }
@@ -8573,7 +8640,7 @@ impl RustGisApp {
                         &[("url", &rustgis_engine::sources::address_in_message(&url)), ("count", &MAX_TABLE_READS.to_string())],
                     ));
                 }
-                let id = claim.unwrap_or_else(|| self.session.download_started());
+                let id = claim.unwrap_or_else(|| self.start_url_download());
                 if area.is_some() {
                     q["bbox"] = p["bbox"].clone();
                     if let Some(filter) = p.get("where") {
@@ -8586,7 +8653,7 @@ impl RustGisApp {
             }
             let shown = rustgis_engine::sources::address_in_message(&url);
             self.session.notify(i18n::fmt("Downloading {url}…", &[("url", &shown)]), false);
-            let id = claim.unwrap_or_else(|| self.session.download_started());
+            let id = claim.unwrap_or_else(|| self.start_url_download());
             // A service's features: read page by page from the start, off the frame (an ArcGIS
             // layer's description first).
             if q.get("service").and_then(Value::as_bool) == Some(true) {
@@ -8647,6 +8714,8 @@ impl RustGisApp {
         })
     }
 
+    /// Consumes completed probes and downloads on the app frame, finalizing imports in their
+    /// reserved map or discarding failed reservations even when another map is active.
     fn poll_data_downloads(&mut self) {
         // GeoTIFFs, FlatGeobufs and GeoParquets whose headers are in: read in place, or
         // downloaded whole.
@@ -8706,6 +8775,8 @@ impl RustGisApp {
                     let pending = p.clone();
                     // Downloaded whole: the line waits for the download (`add_download`).
                     let notice_mark = self.session.notice_mark();
+                    self.ui.starting_link =
+                        self.ui.data_links.iter().position(|link| link.probes.iter().any(|p| p.as_ptr() == Arc::as_ptr(&probe)));
                     self.ui.read_table = table;
                     let started = if claim.is_some() {
                         self.add_url(&p, None, claim)
@@ -8713,6 +8784,7 @@ impl RustGisApp {
                         connectiontree::run_add_url(self, p, origin.as_deref())
                     };
                     self.ui.read_table = false;
+                    self.ui.starting_link = None;
                     if let Err(e) = started {
                         self.session.request_failed(&pending, &e);
                         self.landed_in_dialog(&pending, Err(&e));
@@ -8842,6 +8914,13 @@ impl RustGisApp {
             #[cfg(target_arch = "wasm32")]
             self.ui.window_turns.pass();
         }
+        // Failed, cancelled and completed files no longer need their link. A header probe
+        // may still start another download on a later frame.
+        self.ui.data_links.retain_mut(|link| {
+            link.downloads.retain(|id| self.session.download_under_way(*id));
+            link.probes.retain(|probe| probe.strong_count() > 0);
+            !link.downloads.is_empty() || !link.probes.is_empty()
+        });
     }
 
     /// The downloads and windows' reads under way off the frame, oldest first.
@@ -8935,6 +9014,8 @@ impl RustGisApp {
     ) -> Result<Value, String> {
         use rustgis_engine::data::source::remote;
         let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
+        // A GeoParquet's nested columns, read as fields of the features in a box.
+        let columns = rustgis_engine::cmd::layer::chosen_columns(&params)?.unwrap_or_default();
         // No "Reading" notice here: its probe gave one already.
         let slot: Slot<TableReadResult> = Slot::default();
         let land = slot.clone();
@@ -8963,6 +9044,7 @@ impl RustGisApp {
                         &address,
                         extent,
                         filter,
+                        columns,
                         Box::new(move |r| {
                             if anonymous {
                                 remote::forget_file(&fetched);
@@ -9220,7 +9302,7 @@ impl RustGisApp {
         // Named redacted, and by the address an S3 connection's wraps.
         let shown = rustgis_engine::sources::address_in_message(&url);
         self.session.notify(i18n::fmt("Reading {url}…", &[("url", &shown)]), false);
-        let id = claim.unwrap_or_else(|| self.session.download_started());
+        let id = claim.unwrap_or_else(|| self.start_url_download());
         self.ui.window_reads.push((id, url, q, slot, left, progress));
         Ok(Value::Null)
     }
@@ -9322,7 +9404,8 @@ impl RustGisApp {
         p["id"] = json!(id);
         p["url"] = json!(url);
         let zoom = p.get("zoom").and_then(rustgis_engine::cmd::bool_value) == Some(true);
-        if zoom && self.ui.link_zoomed {
+        let link = self.ui.data_links.iter().position(|link| link.downloads.contains(&id));
+        if zoom && link.is_some_and(|i| self.ui.data_links[i].zoomed) {
             p["zoom"] = json!(false);
         }
         let before = self.session.sources.changes();
@@ -9330,8 +9413,11 @@ impl RustGisApp {
         match self.run_with_prepared("layer.addDownload", p, AppDispatch::Download(id)) {
             Ok(r) => {
                 connectiontree::name_recent(self, before, origin.as_deref());
-                if r.get("zoomed").and_then(Value::as_bool) == Some(true) {
-                    self.ui.link_zoomed = true;
+                if let Some(i) = link
+                    && r.get("zoomed").and_then(Value::as_bool) == Some(true)
+                    && let Some(link) = self.ui.data_links.get_mut(i)
+                {
+                    link.zoomed = true;
                 }
                 self.map.invalidate();
                 self.landed_in_dialog(&pending, Ok(()));
@@ -11936,6 +12022,27 @@ mod record_tests {
         assert_eq!(kept, overrides);
     }
 
+    /// Paste Symbology and Paste Layers use what was copied in this session, which a task doesn't
+    /// keep: they aren't recorded, and that is said once (#4606).
+    #[test]
+    fn pasting_what_was_copied_is_not_recorded() {
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        app.record_step("layer.copySymbology", &json!({"layer": 1}), None);
+        let before = app.session.notices.len();
+        app.record_step("layer.pasteSymbology", &json!({"layer": 2}), None);
+        app.record_step("layer.paste", &json!({}), None);
+        app.record_step("layer.pasteSymbology", &json!({"layer": 3}), None);
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert!(steps.iter().all(|s| !s.command.starts_with("layer.paste")), "{steps:?}");
+        assert_eq!(app.session.notices.len() - before, 1, "{:?}", app.session.notices);
+        // Recording again says it again; a recording without a paste says nothing.
+        app.ws.recording_paste_said = false;
+        let quiet = app.session.notices.len();
+        app.record_step("layer.copySymbology", &json!({"layer": 1}), None);
+        assert_eq!(app.session.notices.len(), quiet);
+    }
+
     /// A window read off the frame is a step all the same: the command that reads it, with its box,
     /// not the download that can't be added again (#1330).
     #[test]
@@ -11998,6 +12105,35 @@ mod record_tests {
         assert!(app.session.map().layer_by_name("Private").is_some());
         assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1);
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("isn't recorded")));
+    }
+
+    /// A box of a GeoParquet by its address is read with the `"columns"` asked for, off the frame
+    /// (#4632): the read says the path the file hasn't, and lands as a layer, which refuses
+    /// `"columns"` for a table's rows only.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_vector_area_is_read_with_its_columns_off_the_frame() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        let _turn = crate::fetching::turn();
+        let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        points.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Text("a".into())]);
+        points.push(Some(Geometry::Point(Coord::new(9.0, 9.0))), vec![Value::Text("b".into())]);
+        let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&points).unwrap());
+        let mut app = RustGisApp::with_sample();
+        let mark = app.session.notice_mark();
+        let p = json!({"url": format!("{}/pts.parquet", slow.origin), "bbox": [0, 0, 5, 5], "columns": ["nope"], "name": "Named"});
+        app.add_url(&p, None, None).unwrap();
+        assert_eq!(app.ui.table_reads.len(), 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.session.map().layer_by_name("Named").is_none() {
+            assert!(std::time::Instant::now() < deadline, "the area wasn't read: {:?}", app.session.notices_since(mark));
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the area is read off the frame
+        }
+        let layer = app.session.map().layer_by_name("Named").unwrap();
+        assert_eq!(layer.dataset.features.len(), 1);
+        let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.contains("1 column asked for isn't in the file: nope")), "{said:?}");
     }
 
     /// An area read asked anonymously in text (`"true"`, as the engine reads it) stays anonymous

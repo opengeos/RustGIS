@@ -1211,8 +1211,8 @@ pub enum LeftOut {
     /// A folder, or an entry in one, that couldn't be read: what it holds isn't known.
     Unreadable,
     /// A file no reader of RustGIS opens (`.mdb`, `.e00`), an `.xml` that isn't a dataset's
-    /// metadata, a link, which isn't followed, or a hidden folder holding something: not a
-    /// companion of a dataset, notes or metadata, or a picture nothing places.
+    /// metadata or a CityGML model, a link, which isn't followed, or a hidden folder holding
+    /// something: not a companion of a dataset, notes or metadata, or a picture nothing places.
     Unrecognised,
     /// A text file (`.txt`, `.dat`), which may be a table or notes: not told apart, so not added
     /// with the rest; added by itself, it is read as a table.
@@ -1239,8 +1239,9 @@ const MAX_CONTENT_DEPTH: usize = 8;
 /// package without version folders is looked through whole, but for `esriinfo/`. Each dataset is
 /// listed once: a file geodatabase (a `.gdb` folder) as itself, a Shapefile by its `.shp` (its
 /// `.dbf`, `.shx` and the like are its own), a raster by its file, and any other file RustGIS reads
-/// by itself. A dataset's metadata (`.shp.xml`, `.aux.xml`), thumbnails and pictures with nothing
-/// placing them on the map are passed over; projects, maps, layers, toolboxes and styles, and text
+/// by itself, a CityGML model named `.xml` among them (told by its root). A dataset's metadata
+/// (`.shp.xml`, `.aux.xml`), thumbnails and pictures with nothing placing them on the map are
+/// passed over; projects, maps, layers, toolboxes and styles, and text
 /// files (`.txt`, `.dat`: a table or notes, which can't be told apart surely), are counted in
 /// [`Contents::left_out`]. Cancel is looked at entry by entry; a cancelled look is an error.
 pub fn contents(folder: &Path) -> Result<Contents> {
@@ -1457,7 +1458,7 @@ fn walk_files(
 ) -> Result<()> {
     let path = root.join(relative);
     // Every name there, links among them, for a file's companions (a world file, a `.shp`).
-    let beside: HashSet<String> = entries.iter().map(|(name, _)| name.to_lowercase()).collect();
+    let beside = crate::raster::world::LowercaseNames::new(entries.iter().map(|(name, _)| name.as_str()));
     // The names of the datasets here, without their extensions, and of the styles that may be theirs.
     let geodatabases = entries.iter().filter(|(_, kind)| *kind == Kind::Folder).map(|(name, _)| name.to_lowercase());
     let mut datasets: HashSet<String> = geodatabases.filter_map(|name| name.strip_suffix(".gdb").map(str::to_string)).collect();
@@ -1536,14 +1537,14 @@ enum Judged {
     /// A part of one (a Shapefile's `.dbf`, a world file, its metadata), notes, or a picture
     /// nothing places: passed over.
     Passed,
-    /// A file no reader opens, or an `.xml` that isn't a dataset's metadata: counted.
+    /// A file no reader opens, or an `.xml` that isn't a dataset's metadata or a CityGML model: counted.
     Unrecognised,
     /// A text file, which may be a table: counted, and added by itself to read it as one.
     Text,
 }
 
 /// What a file of lowercase `stem` and `ext`, among the lowercase names `beside`, is ([`Judged`]).
-fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged {
+fn judge(stem: &str, ext: &str, beside: &crate::raster::world::LowercaseNames<'_>, path: &Path) -> Judged {
     let data = |yes: bool| if yes { Judged::Data } else { Judged::Passed };
     // Metadata and notes, which packages hold beside their data, and a raster's or a dataset's
     // companions: its overviews, world file, coordinate system, header, code page, spatial index
@@ -1572,10 +1573,17 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
         return Judged::Passed;
     }
     // An `.xml` beside the dataset it describes (`roads.shp.xml`, `dem.tif.aux.xml`) is its
-    // metadata; another may be a dataset (a CityGML model) or not, and is counted, not guessed.
+    // metadata; another is a dataset when its root is a CityGML city model (told by the start of
+    // the file, not its name), and is counted when it is not or can't be read.
     if ext == "xml" {
         let companion = stem.ends_with(".aux") || stem.ends_with(".shp") || beside.contains(stem);
-        return if companion { Judged::Passed } else { Judged::Unrecognised };
+        return if companion {
+            Judged::Passed
+        } else if is_citygml_file(path) {
+            Judged::Data
+        } else {
+            Judged::Unrecognised
+        };
     }
     // A text file may be a table or notes, which can't be told apart surely (a quoted field may
     // hold separators or lines): counted, and added by itself if it is a table.
@@ -1591,7 +1599,7 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
         // for among the names there first, so a folder of photos isn't listed again for each.
         let world = crate::raster::world::names(Path::new(&format!("{stem}.{ext}")));
         let named = world.iter().any(|w| beside.contains(&w.to_string_lossy().to_lowercase()));
-        return data(named && crate::raster::world::places(path));
+        return data(named && crate::raster::world::places_among(path, beside));
     }
     let name = format!("x.{ext}");
     let read = crate::formats::by_extension(ext).is_some()
@@ -1600,6 +1608,15 @@ fn judge(stem: &str, ext: &str, beside: &HashSet<String>, path: &Path) -> Judged
         // folder, listed by itself.
         || crate::raster::gdal::is_gdal_raster_name(&name);
     if read { Judged::Data } else { Judged::Unrecognised }
+}
+
+/// Whether the file at `path` is a CityGML city model, by its root: only the first
+/// [`crate::citygml::HEAD_BYTES`] are read. A file that can't be read isn't.
+fn is_citygml_file(path: &Path) -> bool {
+    let mut head = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(crate::citygml::HEAD_BYTES as u64).read_to_end(&mut head))
+        .is_ok_and(|_| crate::citygml::looks_like_citygml(&head))
 }
 
 /// Whether `path` names a file geodatabase's folder (`….gdb`).

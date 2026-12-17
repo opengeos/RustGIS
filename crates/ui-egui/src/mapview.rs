@@ -36,6 +36,8 @@ struct Key {
     /// Which map, and which of its layers in what order, are shown ([`shown_layers`]): a frame
     /// is kept through a change to the contents only while this holds.
     shown: u64,
+    /// The live map drawn (`Map::instance_id`): a frame of another map never stands in.
+    map: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -358,6 +360,11 @@ fn with_answers(map: &rustgis_engine::map::Map, info: &Value, found: Vec<Value>)
 /// A notice shown as a toast.
 pub struct Toast {
     pub text: String,
+    pub code: Option<rustgis_engine::data::error::ErrorCode>,
+    /// Original diagnostic for the selectable disclosure.
+    pub details: Option<String>,
+    /// Open details survive a pause in UI frames.
+    pub details_open: bool,
     pub error: bool,
     /// When it came, or was last hovered (it stays while the pointer is on it).
     pub at: f64,
@@ -368,7 +375,7 @@ pub struct Toast {
 impl Toast {
     /// Whether it still shows at `now`: errors stay longer.
     pub(crate) fn live(&self, now: f64) -> bool {
-        now - self.at < if self.error { 6.0 } else { 3.0 }
+        self.details_open || now - self.at < if self.error { 6.0 } else { 3.0 }
     }
 }
 
@@ -1394,6 +1401,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         sources: rustgis_engine::map::source::generation(),
         // What is drawn (not how it looks), so style edits keep the frame and settle off-frame.
         shown: shown_layers(&app.session),
+        map: app.session.map().instance_id(),
     };
     // Tiles arriving draw the map again, at most a few times a second.
     static WAKER: std::sync::Once = std::sync::Once::new();
@@ -1460,27 +1468,38 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // Exact globe, tilted and tiled flat frames are composed off the UI thread. A drape or
     // cached flat picture keeps navigation and layer changes responsive while they finish.
     let tiled_flat = !globe_view && cam.bearing == 0.0 && cam.pitch == 0.0 && !app.session.map().tiles.is_empty();
-    // A flat, north-up map's exact frame after a pan, zoom or same-view content restyle is drawn
-    // off the UI thread too (#1750): its last frame stays on screen until the new one arrives, and
-    // moving again stops it. A visibility/order change or resize is still drawn at once, so it
-    // shows without waiting. The browser has one thread: there the worker draws it at once, as
-    // before.
+    // A flat, north-up map's exact frame after a pan, zoom or same-view content restyle, and after
+    // a change to what is drawn or to the view's size (below), is drawn off the UI thread too
+    // (#1750): its last frame stays on screen until the new one arrives, and moving again stops
+    // it. The browser has one thread: there the worker draws it at once, as before.
     // Opening a linked raster also uses the worker, so a wave of newly available tiles can be
     // composed while the already drawn ones stay on the map.
-    let flat_settle = cfg!(not(target_arch = "wasm32"))
+    let off_thread = cfg!(not(target_arch = "wasm32"))
         && !app.map.inline_frames
         && !globe_view
         && cam.bearing == 0.0
         && cam.pitch == 0.0
-        && settles_off_frame(
-            drawing_raster_tiles,
-            app.session.map().tiles.is_empty() && (app.map.texture.is_some() || app.map.gpu_frame.is_some()),
-            app.map.key,
-            key,
-        )
         // A frame the worker couldn't draw (it panicked, or the system refused its thread) is
         // drawn on the UI thread, as before: a refused thread costs smoothness, not the frame.
         && !app.map.tilt_settle.failed(key);
+    let has_frame = app.map.texture.is_some() || app.map.gpu_frame.is_some();
+    // A change to what is drawn (a selection, a definition query, a layer shown, hidden or moved)
+    // or to the view's size is drawn off the UI thread too: drawn here, each stopped the window for
+    // as long as drawing the whole map took (11 s for a selection on 448k parcels). The last frame
+    // stands in meanwhile, moved and scaled with the view as after a pan, and is swapped for the
+    // new one when it lands. Streamed layers' reads are taken in and started here first, as drawing
+    // would: one still on its way (a new definition query's) draws the map here as before, so the
+    // worker's copy of the map never takes a read the map itself waits for.
+    let contents_off = off_thread
+        && has_frame
+        && changes_off_frame(app.map.key, key)
+        && !rustgis_engine::render::sync_view(
+            app.session.map_mut(),
+            &View { width: w, height: h, pixels_per_point: ppp as f64, camera: cam, sky: true },
+        );
+    let flat_settle = off_thread
+        && ((app.session.map().tiles.is_empty() && contents_off)
+            || settles_off_frame(drawing_raster_tiles, app.session.map().tiles.is_empty() && has_frame, app.map.key, key));
     // A change to a flat map's appearance that leaves what is drawn unchanged (a layer's colour,
     // transparency, symbology, or labels) keeps the frame on screen, labels and all, until the
     // exact frame arrives (#1051).
@@ -1499,9 +1518,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     if keep_frame {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((KEEP_FRAME_S - waited).max(0.0) + 0.01));
     }
-    // Labels belong to the rendered contents. When visibility or data change, old labels
-    // must disappear with their layers while a preview stands in for the exact frame.
-    if app.map.key.is_none_or(|k| k.rev != key.rev) && !(keep_frame || flat_settle) {
+    // Labels belong to the rendered contents. A change to what is drawn keeps the frame on screen
+    // (labels and all) until the exact frame arrives and replaces them; only a change drawn at once
+    // clears them here.
+    if app.map.key.is_none_or(|k| k.rev != key.rev) && !(keep_frame || flat_settle || contents_off) {
         app.map.labels.clear();
         app.map.label_lonlat.clear();
         app.map.label_map.clear();
@@ -1606,6 +1626,12 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 }
             }
         }
+        // A frame still being drawn of what the map showed before another change to it (a
+        // selection switched while the last one draws) is stopped: it hands back at its next
+        // check, and the next one starts then rather than after the whole frame.
+        if contents_off && app.map.tilt_settle.key().is_some_and(|k| (k.shown, k.size) != (key.shown, key.size)) {
+            app.map.tilt_settle.cancel();
+        }
         if app.map.key != Some(key) && !app.map.tilt_settle.busy() {
             let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: cam, sky: true };
             if tilted {
@@ -1643,12 +1669,13 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             } else if app.map.preview_attempt != Some(key)
                 && !reprojects
                 // The last frame, shifted, stands in while the worker draws; if it couldn't, a preview.
-                && !((flat_settle || turned_off) && app.map.tilt_settle.busy())
+                && !((flat_settle || turned_off || contents_off) && app.map.tilt_settle.busy())
                 && !(keep_frame && app.map.tilt_settle.busy())
             {
                 // A kept frame waits for the exact one; if that couldn't be drawn, a preview.
-                // A small preview shows a visibility change immediately. The exact frame is
-                // already on its way. Even a failed preview is attempted only once per key.
+                // Where the worker can't draw a change (a streamed layer's read still on its way),
+                // a small preview shows it at once while the exact frame follows. Even a failed
+                // preview is attempted only once per key.
                 app.map.preview_attempt = Some(key);
                 let preview_ppp = f64::from(ppp.min(0.75)).min((524_288.0 / (w * h)).sqrt());
                 let view = View { width: w, height: h, pixels_per_point: preview_ppp, camera: cam, sky: true };
@@ -1854,6 +1881,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         && !declined_now
         && !settling
         && !hold
+        // A change the worker draws, made while the map still counts as moving but its camera
+        // holds (just after a wheel zoom), waits for it to rest rather than drawing the map here.
+        // A camera still changing draws here as before, so the scene on screen follows it.
+        && !(contents_off && moving && motion.is_none() && app.map.key.is_some_and(|k| k.cam == key.cam))
         && !draped
         && !tilt_draped
         && (motion.is_some()
@@ -2562,16 +2593,19 @@ fn draw_label(p: &egui::Painter, l: &PlacedLabel, at: Pos2) {
     draw_label_text(p, l, at);
 }
 
-/// Paints a label's callout's line, from its feature to the edge of the text (its halo under the
-/// line, so it shows over the map).
+/// Paints a label's callout's line, from its feature to the text, with the dot it starts at on a
+/// polygon's (their halo under them, so they show over the map).
 fn draw_callout(p: &egui::Painter, l: &PlacedLabel, at: Pos2) {
     if let Some([x0, y0, x1, y1]) = l.collide.callout {
         let ends = [at + vec2(x0, y0), at + vec2(x1, y1)];
-        let width = rustgis_engine::render::CALLOUT_WIDTH;
-        if let Some(h) = l.halo {
-            p.line_segment(ends, Stroke::new(width + 2.0, crate::theme::c32(h)));
+        let inks = l.halo.map(|h| (h, 1.0)).into_iter().chain([(l.color, 0.0)]);
+        for (c, round) in inks {
+            let c = crate::theme::c32(c);
+            p.line_segment(ends, Stroke::new(rustgis_engine::render::CALLOUT_WIDTH + 2.0 * round, c));
+            if l.collide.callout_dot {
+                p.circle_filled(ends[0], rustgis_engine::render::CALLOUT_DOT + round, c);
+            }
         }
-        p.line_segment(ends, Stroke::new(width, crate::theme::c32(l.color)));
     }
 }
 
@@ -2986,6 +3020,32 @@ fn drawn_rows_in_view(map: &rustgis_engine::map::Map, l: &rustgis_engine::map::L
     rows
 }
 
+/// A text graphic and its geographic anchor, even when the view no longer shows it.
+fn anchored_text(l: &rustgis_engine::map::Layer, row: usize) -> Option<(&str, Coord)> {
+    let ds = &l.dataset;
+    let text = rustgis_engine::map::graphics::label(ds, row)?;
+    // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
+    let place = ds.features.geometry(row)?.label_point()?;
+    let to_lonlat = ds.shown_conversion().ok()?;
+    let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
+    place.is_finite().then_some((text, place))
+}
+
+/// The destination of a released text, reporting a hidden anchor or an unmappable destination.
+fn text_drop_destination(app: &mut RustGisApp, rect: Rect, anchor: Option<Coord>, origin: Pos2, end: Option<Pos2>) -> Option<Coord> {
+    let (anchor, end) = anchor.zip(end)?;
+    let Some(at) = lonlat_to_screen(app, rect, anchor) else {
+        app.session.notify(tl!("The place grabbed went off the map; the graphic stays where it was."), true);
+        return None;
+    };
+    // The text lands at its translated anchor, which can be across the globe's edge from the pointer.
+    let to = screen_to_lonlat(app, rect, at + (end - origin));
+    if to.is_none() {
+        app.session.notify(tl!("No place there to move the graphic to; it stays where it was."), true);
+    }
+    to
+}
+
 /// A text graphic as the map shows it: the screen point its block is centred on, and its text
 /// (the dynamic values filled in) laid out as [`draw_label`] lays it out, style and all.
 fn text_shown(
@@ -2997,11 +3057,8 @@ fn text_shown(
 ) -> Option<(Pos2, egui::text::LayoutJob)> {
     use rustgis_engine::map::graphics;
     let ds = &l.dataset;
-    let text = graphics::expand(graphics::label(ds, row)?, tokens);
-    // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
-    let place = ds.features.geometry(row)?.label_point()?;
-    let to_lonlat = ds.shown_conversion().ok()?;
-    let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
+    let (label, place) = anchored_text(l, row)?;
+    let text = graphics::expand(label, tokens);
     let at = lonlat_to_screen(app, rect, place)?;
     let job = label_job(
         &text,
@@ -3595,6 +3652,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // First-person navigation: W A S D walk, Q and E fly up and down.
     if app.session.map().view.first_person && !app.ui.shortcut_editor.capturing() && !ui.ctx().egui_wants_keyboard_input() {
         let (mut fw, mut rt, mut up) = (0.0, 0.0, 0.0);
+        // The keys are the map's only where they went down on it: with the layout, the table or the
+        // Layers pane in use, they do what they do without first-person view.
+        let now = crate::inuse::pane(app);
+        let on_map = |key: egui::Key| crate::inuse::held_in(app, key).unwrap_or(now) == crate::inuse::Pane::View;
         ui.input(|i| {
             // Shortcuts (Ctrl+S, Ctrl+E…) aren't steps.
             if !i.modifiers.is_none() {
@@ -3602,22 +3663,23 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             // Nine steps a second, whatever the frame rate.
             let step = (f64::from(i.stable_dt) * 9.0).clamp(0.0, 1.0);
-            if i.key_down(egui::Key::W) {
+            let down = |key: egui::Key| i.key_down(key) && on_map(key);
+            if down(egui::Key::W) {
                 fw += step;
             }
-            if i.key_down(egui::Key::S) {
+            if down(egui::Key::S) {
                 fw -= step;
             }
-            if i.key_down(egui::Key::D) {
+            if down(egui::Key::D) {
                 rt += step;
             }
-            if i.key_down(egui::Key::A) {
+            if down(egui::Key::A) {
                 rt -= step;
             }
-            if i.key_down(egui::Key::E) {
+            if down(egui::Key::E) {
                 up += step;
             }
-            if i.key_down(egui::Key::Q) {
+            if down(egui::Key::Q) {
                 up -= step;
             }
         });
@@ -3860,16 +3922,17 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     if let Some((_, DragKind::Text { layer, row, origin })) = app.map.drag {
         let end = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         let map = app.session.map();
-        let tokens = rustgis_engine::map::graphics::TokenValues::of(map, app.session.scale());
-        let shown = map.layer(layer).and_then(|l| text_shown(app, rect, &tokens, l, row));
         if resp.drag_stopped() {
             app.map.drag = None;
-            let to = shown.zip(end).and_then(|((at, ..), end)| screen_to_lonlat(app, rect, at + (end - origin)));
+            let anchor = map.layer(layer).and_then(|l| anchored_text(l, row)).map(|(_, place)| place);
+            let to = text_drop_destination(app, rect, anchor, origin, end);
             if let Some(c) = to {
                 let _ = app.run("graphics.edit", json!({"layer": layer, "row": row, "points": [[c.x, c.y]]}));
             }
             return;
         }
+        let tokens = rustgis_engine::map::graphics::TokenValues::of(map, app.session.scale());
+        let shown = map.layer(layer).and_then(|l| text_shown(app, rect, &tokens, l, row));
         if let (Some((at, job)), Some(end)) = (shown, end) {
             let t = Tokens::get(ui.ctx());
             let painter =
@@ -6170,15 +6233,25 @@ fn later(a: u64, b: u64) -> bool {
 
 /// Whether a flat map's next exact frame is drawn off the UI thread ([`paint_map`]): a move of the
 /// view over a frame it can stand in for, tiles of a raster read in place arriving, or a same-view
-/// style/appearance change that leaves what is drawn unchanged. A change that alters what is drawn
-/// (visibility, order, priority, scale range, filters, masks, selection, geometry, resize, streamed
-/// reads) is drawn at once.
+/// style/appearance change that leaves what is drawn unchanged. A change to what is drawn goes by
+/// [`changes_off_frame`]; streamed reads arriving are drawn at once.
 fn settles_off_frame(drawing_raster_tiles: bool, frame_to_move: bool, shown: Option<Key>, key: Key) -> bool {
     shown.is_some_and(|k| {
         k.size == key.size
             && k.sources == key.sources
             && ((k.rev == key.rev && (drawing_raster_tiles || (frame_to_move && (k.cam != key.cam || k.draft))))
                 || (frame_to_move && k.shown == key.shown && later(key.rev, k.rev)))
+    })
+}
+
+/// Whether the frame on screen (`shown`) stands in while the exact frame for `key` is drawn off the
+/// UI thread, after a change to what is drawn (visibility, order, priority, scale range, filters,
+/// masks, selection, geometry) or to the view's size: a frame of the same map, drawn before the
+/// change and with the streamed layers' reads as they are. A read that arrived since, or another
+/// map, draws the map at once.
+fn changes_off_frame(shown: Option<Key>, key: Key) -> bool {
+    shown.is_some_and(|k| {
+        k.map == key.map && k.sources == key.sources && (later(key.rev, k.rev) || (k.rev == key.rev && k.size != key.size))
     })
 }
 
@@ -6222,10 +6295,10 @@ fn held_tiles(key: Key, drawing: Option<Key>, shown: Option<Key>, since_render: 
 
 #[cfg(test)]
 mod tile_redraw_tests {
-    use super::{KEEP_FRAME_MS, Key, held_tiles, keeps_frame, settles_off_frame, shows_finished};
+    use super::{KEEP_FRAME_MS, Key, changes_off_frame, held_tiles, keeps_frame, settles_off_frame, shows_finished};
 
     fn key(tiles: u64) -> Key {
-        Key { rev: 4, cam: (1, 2, 3, 0, 0), size: [800, 600], draft: false, tiles, sources: 0, shown: 0 }
+        Key { rev: 4, cam: (1, 2, 3, 0, 0), size: [800, 600], draft: false, tiles, sources: 0, shown: 0, map: 0 }
     }
 
     #[test]
@@ -6387,6 +6460,22 @@ mod tile_redraw_tests {
     }
 
     #[test]
+    fn a_change_to_what_is_drawn_stands_the_frame_in_unless_a_read_arrived_or_the_map_changed() {
+        let shown = Some(key(0));
+        // A later change to what is drawn, at the same size or another, or a resize alone.
+        assert!(changes_off_frame(shown, Key { rev: 5, shown: 1, ..key(0) }));
+        assert!(changes_off_frame(shown, Key { rev: 5, shown: 1, size: [400, 300], ..key(0) }));
+        assert!(changes_off_frame(shown, Key { size: [400, 300], ..key(0) }));
+        // Nothing changed, a read arrived, another map, or no frame: not this way.
+        assert!(!changes_off_frame(shown, key(0)));
+        assert!(!changes_off_frame(shown, Key { rev: 5, sources: 1, ..key(0) }));
+        assert!(!changes_off_frame(shown, Key { rev: 5, map: 1, ..key(0) }));
+        assert!(!changes_off_frame(None, Key { rev: 5, ..key(0) }));
+        // A frame of a later revision than the change (revisions wrap) isn't stood in for.
+        assert!(!changes_off_frame(Some(Key { rev: 6, ..key(0) }), Key { rev: 5, ..key(0) }));
+    }
+
+    #[test]
     fn a_change_to_the_map_is_drawn_at_once_while_raster_tiles_are_drawn() {
         // Tiles of a raster read in place arriving, or the view moved: off the UI thread.
         let moved = Key { cam: (9, 9, 9, 0, 0), ..key(3) };
@@ -6395,8 +6484,9 @@ mod tile_redraw_tests {
         // A same-view content restyle with a frame on screen settles off the UI thread too.
         assert!(settles_off_frame(true, true, Some(key(3)), Key { rev: 5, ..key(3) }));
         assert!(settles_off_frame(false, true, Some(key(3)), Key { rev: 5, ..key(3) }));
-        // A layer shown or hidden, a resize, or no frame on screen: drawn at once (a dropped
-        // preview's tiles are still drawn from the file, so this holds for the rest of the session).
+        // A layer shown or hidden, a resize, or no frame on screen: not here (a dropped preview's
+        // tiles are still drawn from the file, so this holds for the rest of the session), but by
+        // `changes_off_frame`.
         assert!(!settles_off_frame(true, true, Some(key(3)), Key { rev: 5, shown: 1, ..key(3) }));
         assert!(!settles_off_frame(true, false, Some(key(3)), Key { rev: 5, ..key(3) }));
         assert!(!settles_off_frame(true, true, Some(key(3)), Key { size: [400, 300], ..key(3) }));
@@ -6556,6 +6646,28 @@ mod halo_tests {
         let first_text = output.shapes.iter().position(|s| matches!(s.shape, egui::Shape::Text(_))).expect("texts");
         assert_eq!(output.shapes.iter().filter(|s| is_line(&s.shape)).count(), 4, "two lines, each over its halo");
         assert!(last_line < first_text, "{last_line} then {first_text}");
+    }
+
+    /// On screen too, the line of a polygon's label starts at a dot, over its halo (#4825).
+    #[test]
+    fn a_polygons_callout_starts_at_a_dot() {
+        let circles = |dot: bool| {
+            let mut l = label(Some(1.0));
+            l.halo = Some(Rgba::rgb(255, 255, 255));
+            (l.collide.callout, l.collide.callout_dot) = (Some([-20.0, 0.0, -5.0, 0.0]), dot);
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, &[], None);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| draw_labels(ui.painter(), [(&l, pos2(50.0, 50.0))].into_iter()));
+            output.textures_delta.clear();
+            let circle = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Circle(c) => Some((c.center, c.radius)),
+                _ => None,
+            };
+            output.shapes.iter().filter_map(circle).collect::<Vec<_>>()
+        };
+        let r = rustgis_engine::render::CALLOUT_DOT;
+        assert_eq!(circles(true), [(pos2(30.0, 50.0), r + 1.0), (pos2(30.0, 50.0), r)]);
+        assert!(circles(false).is_empty());
     }
 
     #[test]
@@ -6973,6 +7085,8 @@ mod tests {
         map.basemap = Basemap::Blank;
         map.graticule = false;
         app.map.hide_overlays = true;
+        // Each frame here is the one drawn for the paper it changed to, not the one standing in.
+        app.map.inline_frames = true;
         let ctx = egui::Context::default();
         let frame = |app: &mut RustGisApp, theme: Tokens| {
             let input = egui::RawInput { time: Some(10.0), ..Default::default() };
@@ -9055,12 +9169,21 @@ mod tests {
         }
         assert_eq!(h.state().map.key.map(|k| k.rev), Some(first), "the earlier change's frame was shown first");
         exact(&mut h, "the exact frame of the latest change did not arrive");
-        // Hiding a layer isn't kept: its preview shows at once.
+        // Hiding a layer draws no coarse preview either: the frame stands in until the exact one
+        // lands, drawn off the UI thread.
         h.state_mut().map.render_ms = 20;
+        let shown = h.state().map.key.expect("a frame");
         h.state_mut().run("layer.visibility", json!({"layer": "Countries", "visible": false})).expect("hide");
         h.step();
-        let st = h.state();
-        assert!(st.map.key.is_some_and(|k| k.rev == st.session.revision), "the hidden layer stayed on screen");
+        assert_eq!(h.state().map.key, Some(shown), "a coarse preview replaced the frame on screen");
+        exact(&mut h, "the exact frame of the hidden layer did not arrive");
+        // Nor does a selection: the frame stands in while the worker draws it.
+        h.state_mut().map.render_ms = 20;
+        let shown = h.state().map.key.expect("a frame");
+        h.state_mut().run("select.rows", json!({"layer": "Cities", "rows": [0, 1, 2]})).expect("select");
+        h.step();
+        assert_eq!(h.state().map.key, Some(shown), "a coarse preview replaced the frame on screen for a selection");
+        exact(&mut h, "the exact frame of the selection did not arrive");
     }
 
     /// A style change on a flat map without tile layers settles off the UI thread, keeping the
@@ -9110,17 +9233,21 @@ mod tests {
         h.step();
         assert_eq!(h.state().map.key.map(|k| (k.rev, k.draft)), Some((second, false)));
 
-        // Selection changes also draw at once so the highlight appears immediately.
-        h.state_mut().run("select.rows", json!({"layer": "Cities", "rows": [0]})).expect("select");
-        h.step();
-        assert_eq!(h.state().map.key.map(|k| k.rev), Some(h.state().session.revision));
-        assert!(!h.state().map.tilt_settle.busy());
-
-        // Visibility changes still draw at once so the hidden layer disappears immediately.
-        h.state_mut().run("layer.visibility", json!({"layer": "Countries", "visible": false})).expect("hide");
-        h.step();
-        assert_eq!(h.state().map.key.map(|k| k.rev), Some(h.state().session.revision));
-        assert!(!h.state().map.tilt_settle.busy());
+        // A selection or visibility change settles off the UI thread too, the frame on screen
+        // standing in meanwhile (see `a_change_to_what_is_drawn_settles_off_frame`).
+        for (command, params) in [
+            ("select.rows", json!({"layer": "Cities", "rows": [0]})),
+            ("layer.visibility", json!({"layer": "Countries", "visible": false})),
+        ] {
+            let shown = h.state().map.key.expect("frame").rev;
+            h.state_mut().run(command, params).expect(command);
+            h.step();
+            assert_eq!(h.state().map.key.map(|k| k.rev), Some(shown), "{command}: drawn on the UI thread");
+            assert!(h.state().map.tilt_settle.busy(), "{command}: not drawn on the worker");
+            h.state_mut().map.tilt_settle.wait_for_result().expect(command);
+            h.step();
+            assert_eq!(h.state().map.key.map(|k| (k.rev, k.draft)), Some((h.state().session.revision, false)), "{command}");
+        }
 
         // `inline_frames` keeps restyles synchronous for tests and headless screenshots.
         h.state_mut().map.inline_frames = true;
@@ -9128,6 +9255,90 @@ mod tests {
         h.step();
         assert_eq!(h.state().map.key.map(|k| k.rev), Some(h.state().session.revision));
         assert!(!h.state().map.tilt_settle.busy());
+    }
+
+    /// A change to what is drawn (a selection, a definition query, a layer hidden or moved) or to the
+    /// view's size is drawn off the UI thread: no frame draws the map meanwhile, the frame on screen
+    /// stands in, and the frame that lands is the one the UI thread draws for the change.
+    #[test]
+    fn a_change_to_what_is_drawn_settles_off_frame() {
+        let ctx = egui::Context::default();
+        // A second between frames: the view's size holds and the map rests between them.
+        let time = std::cell::Cell::new(10.0);
+        // The map's picture when a frame drew one.
+        let frame = |app: &mut RustGisApp, size: f32| {
+            time.set(time.get() + 1.0);
+            let input = egui::RawInput { time: Some(time.get()), ..Default::default() };
+            let before = app.map.last_render;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_size(vec2(size, 200.0));
+                main_view(app, ui, &Tokens::light());
+            });
+            let id = app.map.texture.as_ref().map(|t| t.id());
+            let image = id.and_then(|id| output.textures_delta.set.get(&id)).and_then(|deltas| {
+                let egui::ImageData::Color(image) = &deltas.last()?.image;
+                Some(image.pixels().to_vec())
+            });
+            output.textures_delta.clear();
+            (app.map.last_render != before).then_some(image).flatten()
+        };
+        let changes: [(&str, Value); 4] = [
+            ("select.rows", json!({"layer": "Cities", "rows": [0, 1, 2]})),
+            ("layer.definitionQuery", json!({"layer": "Cities", "where": "pop_max > 5000000"})),
+            ("layer.visibility", json!({"layer": "Countries", "visible": false})),
+            ("layer.move", json!({"layer": "Cities", "to": 0})),
+        ];
+        let app = |inline| {
+            let mut app = RustGisApp::with_sample();
+            assert!(app.session.map().tiles.is_empty());
+            app.map.hide_overlays = true;
+            app.map.inline_frames = inline;
+            app
+        };
+        let (mut off, mut here) = (app(false), app(true));
+        assert!(frame(&mut off, 300.0).is_some() && frame(&mut here, 300.0).is_some(), "the first frames");
+        for (i, (command, params)) in changes.iter().enumerate() {
+            off.run(command, params.clone()).expect(command);
+            here.run(command, params.clone()).expect(command);
+            // Resized as well, after the first change.
+            let size = if i == 0 { 300.0 } else { 300.0 + i as f32 * 20.0 };
+            let shown = off.map.key.expect("a frame");
+            assert_eq!(frame(&mut off, size), None, "{command}: the map was drawn on the UI thread");
+            assert_eq!(off.map.key, Some(shown), "{command}: the frame on screen was replaced");
+            assert!(off.map.tilt_settle.busy(), "{command}: not drawn on the worker");
+            off.map.tilt_settle.wait_for_result().expect(command);
+            let landed = frame(&mut off, size).expect("the worker's frame");
+            assert_eq!(off.map.key.map(|k| (k.rev, k.draft)), Some((off.session.revision, false)), "{command}");
+            let drawn = frame(&mut here, size).expect("the frame drawn here");
+            assert!(landed == drawn, "{command}: the worker's frame differs from the one drawn here");
+        }
+        // A change made while the map still moves (just after a wheel zoom) waits for it to rest,
+        // rather than drawing the map on the UI thread, then settles on the worker.
+        off.map.last_interaction = time.get() + 0.95;
+        for app in [&mut off, &mut here] {
+            app.run("select.rows", json!({"layer": "Cities", "rows": [3]})).expect("select while moving");
+        }
+        let shown = off.map.key.expect("a frame");
+        assert_eq!(frame(&mut off, 360.0), None, "drawn on the UI thread while the map moves");
+        assert_eq!(off.map.key, Some(shown));
+        assert_eq!(frame(&mut off, 360.0), None, "drawn on the UI thread once the map rests");
+        assert!(off.map.tilt_settle.busy(), "not drawn on the worker once the map rests");
+        off.map.tilt_settle.wait_for_result().expect("select while moving");
+        let landed = frame(&mut off, 360.0).expect("the worker's frame");
+        let drawn = frame(&mut here, 360.0).expect("the frame drawn here");
+        assert!(landed == drawn, "the worker's frame of a change made while moving differs");
+        // A change to the view's size alone settles off the UI thread too, once the size holds.
+        let shown = off.map.key.expect("a frame");
+        for _ in 0..2 {
+            assert_eq!(frame(&mut off, 400.0), None, "the map was drawn on the UI thread for its new size");
+        }
+        assert_eq!(off.map.key, Some(shown));
+        assert!(off.map.tilt_settle.busy(), "the new size is not drawn on the worker");
+        off.map.tilt_settle.wait_for_result().expect("resize");
+        let landed = frame(&mut off, 400.0).expect("the worker's frame");
+        // Drawn here once the size holds.
+        let drawn = (0..2).find_map(|_| frame(&mut here, 400.0)).expect("the resized frame drawn here");
+        assert!(landed == drawn, "the worker's resized frame differs from the one drawn here");
     }
 
     /// Over terrain the settled frame's mesh is finer than the moving drape's (#1523): the
@@ -9382,6 +9593,42 @@ mod tests {
         }
         assert_eq!(mv.fps(1.7), Some(10), "only the new burst counts");
         assert_eq!(mv.fps(2.3), None, "idle (no frame in 500 ms)");
+    }
+
+    #[test]
+    fn text_drop_warns_only_when_the_anchor_has_no_place() {
+        let mut app = RustGisApp::with_sample();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let at = rect.center();
+        let origin = at + vec2(20.0, 0.0);
+        app.session.map_mut().projection = Projection::Globe;
+        app.session.map_mut().camera.res = 40000.0;
+        let mark = app.session.notice_mark();
+        let anchor = screen_to_lonlat(&app, rect, at).unwrap();
+        assert!(text_drop_destination(&mut app, rect, Some(anchor), origin, None).is_none());
+        assert!(app.session.notices_since(mark).is_empty());
+        assert!(text_drop_destination(&mut app, rect, None, origin, Some(rect.min)).is_none());
+        assert!(app.session.notices_since(mark).is_empty());
+        // Grabbed right of centre, the pointer can leave the globe while the anchor is still on it.
+        let edge = (1..400).map(|x| at + vec2(x as f32, 0.0)).find(|&p| screen_to_lonlat(&app, rect, p).is_none()).unwrap();
+        let moved = text_drop_destination(&mut app, rect, Some(anchor), origin, Some(edge)).unwrap();
+        assert!(lonlat_to_screen(&app, rect, moved).unwrap().distance(edge - vec2(20.0, 0.0)) < 0.01);
+        assert!(app.session.notices_since(mark).is_empty());
+
+        for projection in [Projection::Globe, Projection::WebMercator] {
+            app.session.map_mut().projection = projection;
+            if app.session.map().projection != Projection::Globe {
+                app.session.map_mut().camera.set_pitch(85.0);
+            }
+            let anchor = screen_to_lonlat(&app, rect, at).unwrap();
+            let mark = app.session.notice_mark();
+            assert!(text_drop_destination(&mut app, rect, Some(anchor), origin, Some(rect.center_top())).is_none());
+            let notices = app.session.notices_since(mark);
+            assert_eq!(notices.len(), 1);
+            let notice = notices.first().unwrap();
+            assert!(notice.error);
+            assert_eq!(notice.text, "No place there to move the graphic to; it stays where it was.");
+        }
     }
 
     /// A text graphic's style is measured as it is drawn (#535): letter-spaced, it is hit across

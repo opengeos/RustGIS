@@ -63,6 +63,9 @@ impl Project {
         if !required.contains(&super::NATIVE_COORDINATES) && self.tables.iter().any(|t| held_natively(&t.dataset)) {
             required.push(super::NATIVE_COORDINATES);
         }
+        if !required.contains(&super::CRS_BLOCK) && self.tables.iter().any(|t| has_crs_block(&t.dataset)) {
+            required.push(super::CRS_BLOCK);
+        }
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
@@ -214,8 +217,13 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.overrun.is_some()), "label-overrun"),
         // And repel (#4528).
         (labels().any(|c| c.repel.is_some()), "label-repel"),
+        // And its `breaks`, whatever it is: a reader with repel alone would save the class without it,
+        // and a later one would read the default.
+        (labels().any(|c| c.repel.is_some()), "label-repel-breaks"),
         // And a callout line starting at fields (#4558).
         (labels().any(|c| c.callout_from.is_some()), "label-callout-from"),
+        // And a priority (#4826).
+        (labels().any(ranks_labels), "label-priority"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -571,6 +579,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-obstacles", command_sets_obstacles),
     (super::HEAT_MAP, command_draws_heat_map),
     (super::POINT_CLUSTERS, command_draws_clusters),
+    (super::FEATURES_MERGED, command_merges_features),
+    (super::POLYGONS_INVERTED, command_inverts_polygons),
     (super::POINT_DISPLACEMENT, command_displaces),
     (super::DISPLACEMENT_CENTRE_OUTLINE, command_outlines_centre),
     ("label-clearance", command_clears_labels),
@@ -579,6 +589,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-shrink", command_shrinks_labels),
     ("label-overrun", command_overruns_labels),
     ("label-repel", command_repels_labels),
+    ("label-repel-breaks", command_repels_labels),
+    ("label-priority", command_ranks_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
@@ -983,11 +995,24 @@ fn command_stacks_labels(id: &str, params: &Value) -> bool {
 }
 
 /// A saved `labels.placement` that moves a class's crowded labels apart (#4528): an older reader
-/// runs it without the key, and places them one at a time.
+/// runs it without the key, and places them one at a time, or without its `breaks`.
 fn command_repels_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("repel").is_some_and(|r| r.is_object() || r.as_bool() == Some(true)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_repels_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that ranks a class's labels by a field or an expression, or turns the
+/// order round (#4826): an older reader runs it without the key, and places them in the rows' order.
+fn command_ranks_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => {
+            params.get("priorityField").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())
+                || params.get("priorityReversed").and_then(Value::as_bool) == Some(true)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_ranks_labels)),
         _ => false,
     }
 }
@@ -3023,6 +3048,12 @@ fn held_natively(ds: &rustgis_data::Dataset) -> bool {
     !ds.windowed && ds.coord_crs() != rustgis_data::raster::Crs::LonLat
 }
 
+/// Whether a dataset is saved with a coordinate system block (`Dataset::crs_block`), a window
+/// onto a source too, which an older reader would save again without.
+fn has_crs_block(ds: &rustgis_data::Dataset) -> bool {
+    ds.crs_block.is_some()
+}
+
 /// Whether a layer's labels follow a guide line layer (#2262): an older reader would drop the
 /// guide, and place and save them as without it.
 fn label_guide(layer: &Layer) -> bool {
@@ -3060,9 +3091,16 @@ fn stacks_labels(layer: &Layer) -> bool {
 }
 
 /// Whether a layer's label classes move their crowded labels apart (#4528): an older reader would
-/// drop the setting, and place them one at a time.
+/// drop the setting, and place them one at a time. One with repel but not its `breaks` would drop
+/// that, whatever it is, and a later one would read the default in the file it saves.
 fn repels_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.repel.is_some())
+}
+
+/// Whether a label class ranks its own labels (#4826): an older reader would drop the setting, and
+/// place and save them in the rows' order.
+fn ranks_labels(class: &rustgis_map::LabelClass) -> bool {
+    class.priority.is_some()
 }
 
 /// Whether a layer's label classes have an overrun (#4442).
@@ -3100,6 +3138,25 @@ fn shares_embedded_files(map: &Map) -> bool {
 
 fn has_dbf_encoding(layer: &Layer) -> bool {
     layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
+}
+
+/// A `layer.invertPolygons` that fills outside a layer's polygons (#882 piece 8d), in a model or
+/// script too.
+fn command_inverts_polygons(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.invertPolygons" => params.get("on").and_then(Value::as_bool) != Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_inverts_polygons)),
+        _ => false,
+    }
+}
+
+/// A `layer.mergeFeatures` that merges a layer's features (#882 piece 8d), in a model or script too.
+fn command_merges_features(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.mergeFeatures" => params.get("on").and_then(Value::as_bool) != Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_merges_features)),
+        _ => false,
+    }
 }
 
 /// A saved `layer.aggregation` that draws clusters (#882 piece 8c): an older reader refuses the
@@ -3210,6 +3267,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (heat_map(layer), super::HEAT_MAP),
         (clusters(layer), super::POINT_CLUSTERS),
+        (layer.merged, super::FEATURES_MERGED),
+        (layer.inverted, super::POLYGONS_INVERTED),
         (displaced(layer), super::POINT_DISPLACEMENT),
         (outlines_centre(layer), super::DISPLACEMENT_CENTRE_OUTLINE),
         (layer.has_picture_markers(), "picture-markers"),
@@ -3239,8 +3298,11 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (shrinks_labels(layer), "label-shrink"),
         (overruns_labels(layer), "label-overrun"),
         (repels_labels(layer), "label-repel"),
+        (repels_labels(layer), "label-repel-breaks"),
         (callouts_from_fields(layer), "label-callout-from"),
+        (layer.labels.in_order().any(ranks_labels), "label-priority"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
+        (has_crs_block(&layer.dataset), super::CRS_BLOCK),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
         (has_parquet_columns(layer), super::PARQUET_COLUMNS),
@@ -3285,7 +3347,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut overrunning = false;
     let mut repelling = false;
     let mut callouts_from = false;
+    let mut ranked = false;
     let mut dbf_encoding = false;
+    let mut crs_block = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
@@ -3299,6 +3363,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut adapt = false;
     let mut heat = false;
     let mut clustered = false;
+    let mut merged = false;
+    let mut inverted = false;
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
@@ -3321,6 +3387,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         overrunning |= map.layers.iter().any(overruns_labels);
         repelling |= map.layers.iter().any(repels_labels);
         callouts_from |= map.layers.iter().any(callouts_from_fields);
+        ranked |= map.layers.iter().any(|l| l.labels.in_order().any(ranks_labels));
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
@@ -3368,6 +3435,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         widths |= map.layers.iter().any(sizes_lines);
         heat |= map.layers.iter().any(heat_map);
         clustered |= map.layers.iter().any(clusters);
+        merged |= map.layers.iter().any(|l| l.merged);
+        inverted |= map.layers.iter().any(|l| l.inverted);
         displacing |= map.layers.iter().any(displaced);
         centre_outline |= map.layers.iter().any(outlines_centre);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -3375,6 +3444,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         zarr |= map.layers.iter().any(zarr_window);
         rows |= map.layers.iter().any(grib_rows);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
+        crs_block |= map.layers.iter().any(|layer| has_crs_block(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
@@ -3416,6 +3486,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
         (heat, super::HEAT_MAP),
         (clustered, super::POINT_CLUSTERS),
+        (merged, super::FEATURES_MERGED),
+        (inverted, super::POLYGONS_INVERTED),
         (displacing, super::POINT_DISPLACEMENT),
         (centre_outline, super::DISPLACEMENT_CENTRE_OUTLINE),
         (pictures, "picture-markers"),
@@ -3440,12 +3512,15 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shrunk, "label-shrink"),
         (overrunning, "label-overrun"),
         (repelling, "label-repel"),
+        (repelling, "label-repel-breaks"),
         (callouts_from, "label-callout-from"),
+        (ranked, "label-priority"),
         (crisp, "tile-resampling"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
         (paper, "blank-paper"),
         (native, super::NATIVE_COORDINATES),
+        (crs_block, super::CRS_BLOCK),
         (dbf_encoding, super::DBF_ENCODING),
         (lidar_crs, super::LIDAR_CRS_OVERRIDE),
         (parquet_columns, super::PARQUET_COLUMNS),
@@ -3476,6 +3551,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
+        unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
         format: _,
@@ -5131,6 +5207,10 @@ mod tests {
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
             (&[crate::project::HEAT_MAP], "layer.aggregation", json!({"shape": "heatmap"})),
             (&[crate::project::POINT_CLUSTERS], "layer.aggregation", json!({"shape": "cluster"})),
+            (&[crate::project::FEATURES_MERGED], "layer.mergeFeatures", json!({"layer": "Countries", "on": true})),
+            (&[], "layer.mergeFeatures", json!({"layer": "Countries", "on": false})),
+            (&[crate::project::POLYGONS_INVERTED], "layer.invertPolygons", json!({"layer": "Countries", "on": true})),
+            (&[], "layer.invertPolygons", json!({"layer": "Countries", "on": false})),
             (&[crate::project::POINT_DISPLACEMENT], "layer.aggregation", json!({"shape": "displacement"})),
             (
                 &[crate::project::POINT_DISPLACEMENT, crate::project::DISPLACEMENT_CENTRE_OUTLINE],
@@ -5143,9 +5223,15 @@ mod tests {
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
-            (&["label-repel"], "labels.placement", json!({"repel": true})),
-            (&["label-repel"], "labels.placement", json!({"repel": {"direction": "y"}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": true})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"direction": "y"}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 2}})),
+            (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 1}})),
             (&[], "labels.placement", json!({"repel": false})),
+            (&["label-priority"], "labels.placement", json!({"priorityField": "pop_max"})),
+            (&["label-priority"], "labels.placement", json!({"priorityReversed": true})),
+            (&[], "labels.placement", json!({"priorityField": null, "priorityReversed": false})),
+            (&[], "labels.placement", json!({"priorityField": " "})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["raster-scaled"], "map.setTiles", json!({"index": 0, "scaled": true})),
             (&["raster-scaled"], "layer.addUrl", json!({"url": "https://x.org/b.tif", "cube": true, "scaled": true})),

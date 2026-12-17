@@ -39,6 +39,21 @@ error_codes! {
         "The command identifier is not registered in this RustGIS session.",
         "Check the command identifier in Command Search or in the list returned by rustgis-cli commands.",
     ),
+    MissingGeoreferencing => (
+        "error.missing-georeferencing",
+        "This raster has no known position on the map.",
+        "Georeference the image first, or choose a raster with known coordinates.",
+    ),
+    IncompatibleCoordinateBody => (
+        "error.incompatible-coordinate-body",
+        "These coordinates and the map refer to different celestial bodies.",
+        "Use coordinates and a coordinate system for the same body as the map.",
+    ),
+    CoordinateConversionFailed => (
+        "error.coordinate-conversion-failed",
+        "This position could not be converted using the selected coordinate system.",
+        "Check the coordinates and their source coordinate system. Make sure the position is within the supported area.",
+    ),
     LayerNotFound => (
         "error.layer-not-found",
         "The requested layer is not in the current map.",
@@ -62,7 +77,7 @@ error_codes! {
     InvalidExpression => (
         "error.invalid-expression",
         "An expression could not be read because its syntax is invalid.",
-        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
+        "Check the expression for missing values, quotes, parentheses or keywords and unexpected characters, then try again.",
     ),
     FieldNotFound => (
         "error.field-not-found",
@@ -200,6 +215,33 @@ impl ErrorCode {
         }
     }
 
+    /// Whether this code already says what the operating system's message says: the codes
+    /// [`Self::from_io_kind`] assigns (file not found, permission denied, …). A summary that shows
+    /// the code and the path can leave out the system's words, such as `No such file or directory
+    /// (os error 2)`; a history or a report keeps them. Other codes, and an error without a code,
+    /// need the producer's message to say what went wrong.
+    pub const fn says_system_message(self) -> bool {
+        matches!(
+            self,
+            Self::FileNotFound | Self::PermissionDenied | Self::StorageFull | Self::ReadOnly | Self::FileTooLarge | Self::OutOfMemory
+        )
+    }
+
+    /// The plain sentence a summary says for this code about one file, in English with a `{file}`
+    /// placeholder for the file's name, for the interface to translate: the one wording a toast,
+    /// the status bar, a History line and a Needs attention row share. Only the codes that say the
+    /// system's message ([`Self::says_system_message`]) and are about a file have one.
+    pub const fn file_cause(self) -> Option<&'static str> {
+        match self {
+            Self::FileNotFound => Some("Couldn't find {file}."),
+            Self::PermissionDenied => Some("The system refused access to {file}."),
+            Self::StorageFull => Some("There is no room left on the disk for {file}."),
+            Self::ReadOnly => Some("{file} is in a read-only place."),
+            Self::FileTooLarge => Some("{file} is too large."),
+            _ => None,
+        }
+    }
+
     /// Add caller context without burying an existing leading code inside the message.
     /// When a producer separates its summary from details with a blank line, keep that summary
     /// first and add the caller context to the details.
@@ -263,6 +305,22 @@ mod tests {
             assert!(message.contains(&context));
             let message = ErrorCode::with_context(&coded, &context);
             assert_eq!(ErrorCode::from_message(&message), Some(ErrorCode::PermissionDenied));
+        }
+    }
+
+    #[test]
+    fn only_the_system_io_codes_say_the_system_message() {
+        use std::io::ErrorKind as K;
+        let from_io: Vec<_> =
+            [K::NotFound, K::PermissionDenied, K::StorageFull, K::QuotaExceeded, K::ReadOnlyFilesystem, K::FileTooLarge, K::OutOfMemory]
+                .into_iter()
+                .filter_map(ErrorCode::from_io_kind)
+                .collect();
+        for code in ErrorCode::ALL {
+            assert_eq!(code.says_system_message(), from_io.contains(code), "{}", code.spec().id);
+            if let Some(cause) = code.file_cause() {
+                assert!(code.says_system_message() && cause.contains("{file}"), "{}", code.spec().id);
+            }
         }
     }
 
