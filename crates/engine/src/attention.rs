@@ -22,6 +22,9 @@ pub struct AttentionSpec {
     pub id: &'static str,
     pub meaning: &'static str,
     pub action: &'static str,
+    /// What to do for a layer whose data comes from a database or service rather than a file,
+    /// when the cause has no error code of its own.
+    pub connection_action: &'static str,
 }
 
 impl AttentionKind {
@@ -33,6 +36,7 @@ impl AttentionKind {
                 id: "source-unreadable",
                 meaning: "RustGIS couldn't read the file or table this layer's data comes from, so the layer stays in the project without its data.",
                 action: "Use Repair Data Source… to point the layer at a readable copy of the data, or restore the file and open the project again.",
+                connection_action: "Check that its database or service can be reached, then use Log In… on its connection in Data Sources to read it again.",
             },
         }
     }
@@ -127,6 +131,7 @@ impl SourceAttention<'_> {
         // The cause's code is more specific than the kind, so its advice and guide entry come first.
         let (action, guide) = match error_code {
             Some(code) => (code.spec().action, code.doc_url()),
+            None if self.layer.linked_file().is_none() => (self.kind().spec().connection_action, self.kind().doc_url()),
             None => (self.kind().spec().action, self.kind().doc_url()),
         };
         SourceDiagnostic {
@@ -281,6 +286,22 @@ mod tests {
         assert_eq!(session.run("project.needsAttention", &Value::Null).unwrap(), json!([vector, raster]));
     }
 
+    /// A layer whose data isn't a local file (a database, a service, a web address) has no
+    /// Repair Data Source, so its advice doesn't send the reader there.
+    #[test]
+    fn a_source_that_is_not_a_local_file_is_not_sent_to_repair_data_source() {
+        let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap();
+        project["maps"][0]["layers"][0]["raster"]["embedded"] = Value::Null;
+        project["maps"][0]["layers"][0]["raster"]["path"] = json!("https://example.com/elevation.tif");
+        let mut session = Session::new(serde_json::from_value(project).unwrap());
+        let raster = session.map_mut().layers[0].raster.as_mut().unwrap();
+        raster.error = Some("the server refused the read".into());
+        let rows = session.run("project.needsAttention", &Value::Null).unwrap();
+        let kind = super::AttentionKind::SourceUnreadable;
+        assert_eq!(rows[0]["action"], kind.spec().connection_action);
+        assert_eq!(rows[0]["actions"], json!([{"cmd": "layer.select", "params": {"layer": 1}}]));
+    }
+
     #[test]
     fn needs_attention_uses_the_raster_reader_cause_and_keeps_its_detail() {
         let mut project: Value = serde_json::from_str(include_str!("../../../schema/fixtures/ascii_grid_crs.rgis")).unwrap();
@@ -325,6 +346,12 @@ mod tests {
             assert!(entry.contains(spec.meaning), "docs/user-guide/index.md: `{}` should say its meaning\n{}", spec.id, spec.meaning);
             let action = format!("**What to do:** {}", spec.action);
             assert!(entry.contains(&action), "docs/user-guide/index.md: `{}` should say\n{action}", spec.id);
+            assert!(
+                entry.contains(spec.connection_action),
+                "docs/user-guide/index.md: `{}` should say\n{}",
+                spec.id,
+                spec.connection_action
+            );
             assert!(kind.doc_url().ends_with(&format!("/user-guide/#{}", spec.id)));
         }
         for line in section.lines().filter(|line| line.starts_with("##### ")) {

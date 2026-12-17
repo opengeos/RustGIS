@@ -162,6 +162,9 @@ as its format.
 **What to do:** Use Repair Data Source… to point the layer at a readable copy of the data, or
 restore the file and open the project again.
 
+For a layer from a database or service: Check that its database or service can be reached, then
+use Log In… on its connection in Data Sources to read it again.
+
 In the browser, which can't reach a file by its path, add the file again with **Add Data**.
 
 #### History

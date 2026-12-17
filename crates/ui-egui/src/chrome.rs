@@ -2705,6 +2705,8 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     if open_messages {
         app.ui.backstage = false;
+        // The toast's message is in History, not Needs attention.
+        app.ui.messages_tab = crate::diagnosticlog::Tab::History;
         app.ui.open_right(crate::RightPane::DiagnosticLog);
     }
 }
