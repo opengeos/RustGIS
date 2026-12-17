@@ -1076,8 +1076,10 @@ impl Style {
         let kind = layer.geometry_type();
         if self.inverted && (layer.graphics || kind != G::Polygon) {
             let merged = if self.merged_first { " (its polygons merged first)" } else { "" };
-            report.skipped(
+            report.lost(
                 name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedPolygonsInverted,
                 format!("its inverted polygon renderer{merged}, which fills only around polygons: drawn by the renderer inside it"),
             );
         } else if let Some(why) = layer.inverted_apart_on(false, layer.source.is_some()) {
@@ -1089,14 +1091,20 @@ impl Style {
             );
         }
         if self.merged && (layer.graphics || !matches!(kind, G::Polygon | G::Polyline)) {
-            report.skipped(name, "its merged feature renderer, which merges only lines and polygons: drawn by the renderer inside it");
-        } else if let Some(why) = layer.merged_apart_on(false) {
             report.lost(
                 name,
                 NoteKind::Approximated,
                 LossCode::ApproximatedMergedFeatures,
-                format!("its merged feature renderer, kept, its features drawn apart: {why}"),
+                "its merged feature renderer, which merges only lines and polygons: drawn by the renderer inside it",
             );
+        } else if let Some(why) = layer.merged_apart_on(false) {
+            // Merged by the inverted polygon renderer's "Merge polygons before rendering" alone.
+            let what = if self.merged {
+                "its merged feature renderer, kept, its features"
+            } else {
+                "its inverted polygon renderer's Merge polygons before rendering, kept, its polygons"
+            };
+            report.lost(name, NoteKind::Approximated, LossCode::ApproximatedMergedFeatures, format!("{what} drawn apart: {why}"));
         }
     }
 

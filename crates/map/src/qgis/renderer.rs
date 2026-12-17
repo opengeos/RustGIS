@@ -149,8 +149,17 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
                 );
                 nothing_drawn(style);
             } else if inner.is_none() {
-                let what = if inverted { "inverted polygon" } else { "merged feature" };
-                report.skipped(layer, format!("its {what} renderer, which has no renderer inside it to draw with"));
+                let (what, code) = if inverted {
+                    ("inverted polygon", LossCode::ApproximatedPolygonsInverted)
+                } else {
+                    ("merged feature", LossCode::ApproximatedMergedFeatures)
+                };
+                report.lost(
+                    layer,
+                    NoteKind::Approximated,
+                    code,
+                    format!("its {what} renderer, which has no renderer inside it to draw with"),
+                );
             } else {
                 if inverted {
                     style.inverted = true;
@@ -1396,12 +1405,14 @@ fn rules(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym: &Sym
 
 /// No feature drawn: QGIS's null renderer, a rule-based one with no rule that draws, and
 /// categories by an expression that doesn't read with none switched on. An extrusion the layer
-/// had is taken off: its roofs and walls would still be drawn.
+/// had is taken off: its roofs and walls would still be drawn, and so are the layer's own symbol
+/// expressions, which would paint the hidden symbol.
 fn nothing_drawn(style: &mut Style) {
     style.renderer = Some(Renderer::Single(symbol::hidden()));
     style.line_strokes = Some(Vec::new());
     style.fill_layers = Some(Vec::new());
     style.extrusion = Some(None);
+    style.symbol_by = Some(Default::default());
     style.draws_nothing = true;
 }
 
