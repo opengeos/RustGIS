@@ -311,18 +311,20 @@ fn a_line_that_no_route_is_known_to_be_clear_for_stays_as_placed() {
     assert_eq!(drawn(&[(from[0] + 8.0, from[1] - 12.0)], None, 1_000), relative, "in the way of both");
 }
 
-/// A label whose feature is as near its letters as a line ends keeps the line it was placed with.
+/// A label whose feature is as near its letters as a line ends has no line, and so no dot against
+/// them.
 #[test]
-fn a_line_too_short_to_take_to_the_letters_stays_as_placed() {
-    let l = PlacedLabel { size: 12.0, ..crate::tests::label("jgpqy", 200.0, None, 0.0) };
+fn a_feature_as_near_the_letters_as_a_line_ends_has_none() {
+    let l = PlacedLabel { size: 12.0, ..crate::tests::label("g", 200.0, None, 0.0) };
     let [x0, _, x1, y1] = label_extent(&l).unwrap();
-    for i in 0..=20u8 {
-        // (The tails reach under the text's box.)
-        let from = [x0 + (x1 - x0) * f32::from(i) / 20.0, y1 + 1.0];
-        let placed = callout_line(&text_edges(&l), from).unwrap();
-        let line = label_line::Letters::of(&l).line(placed, None, |_| true).unwrap_or_else(|| panic!("none from {from:?}"));
-        assert!((line[2] - line[0]).hypot(line[3] - line[1]) >= 0.5, "{line:?}");
-    }
+    let k = label_line::Letters::of(&l);
+    let lined = |under: f32| {
+        // (Its tail reaches under the text's box.)
+        let from = [(x0 + x1) / 2.0, y1 + under];
+        k.line(callout_line(&text_edges(&l), from)?, None, |_| true)
+    };
+    assert_eq!(lined(1.0), None);
+    assert!(lined(4.0).is_some());
 }
 
 /// A polygon with a place the tilted view doesn't reach is not told by the rest of it: the name

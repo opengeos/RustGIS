@@ -12606,7 +12606,8 @@ impl Repelled {
             for (k, by) in moved.iter_mut().enumerate() {
                 let Some((spot, m)) = by.as_mut().filter(|_| !back[k]).zip(movers.get(k)) else { continue };
                 let b = repel::moved(&m.text, spot.by);
-                // (Nor is its line drawn through one put back, nor the dot it starts at under one.)
+                // (Nor is its line drawn through one put back, nor the dot either's starts at under the
+                // other. The rooms they keep aren't asked for here: it would show fewer names.)
                 let dot = spot.routes.filter(|_| m.dot).map(|_| label_line::dot_box(m.feature, 0.0));
                 let covers = |h: &[f32; 4]| repel::overlaps(&b, h) || dot.is_some_and(|d| repel::overlaps(&d, h));
                 let on = |d: &[f32; 4]| repel::overlaps(&b, d);
