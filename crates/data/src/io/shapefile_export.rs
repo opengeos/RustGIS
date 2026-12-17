@@ -12,8 +12,8 @@ use super::shapefile_encode::{
     shape_type_code, shp_header, words,
 };
 use super::{
-    PathWritten, SHAPEFILE_HEADER, SHX_RECORD, Spec, TextLosses, check_shapes_written, column_spec, dbf_decimals, dbf_loss_notes,
-    dbf_names, open_staged_with, save_shapefile, shape_loss_notes, shapefile_keeps, shapefile_prj, stage_at, sync_staged,
+    PathWritten, SHAPEFILE_HEADER, SHX_RECORD, Spec, StagedWrite, TextLosses, check_shapes_written, column_spec, dbf_decimals,
+    dbf_loss_notes, dbf_names, open_staged_with, save_shapefile, shape_loss_notes, shapefile_keeps, shapefile_prj, stage_at, sync_staged,
 };
 use crate::raster::Crs;
 use crate::source::chunk_memory::geometry_bytes;
@@ -226,10 +226,10 @@ impl Parts<'_> {
                 self.bounds.add_box(piece.bounds);
                 self.shp.write_all(&piece.shp)?;
                 self.dbf.write_all(&piece.dbf)?;
-                // The room a larger row took isn't kept for the rest of the layer.
+                // About its share of a batch is kept for the next, not the room a larger row took.
                 for buffer in [&mut piece.shp, &mut piece.dbf] {
                     buffer.clear();
-                    buffer.shrink_to(BATCH_BYTES);
+                    buffer.shrink_to(2 * BATCH_BYTES / threads.max(1));
                 }
             }
             done(end - start)?;
@@ -238,8 +238,9 @@ impl Parts<'_> {
         Ok(())
     }
 
-    /// Fills in the headers and syncs the files; what the rows came to, as one piece.
-    fn finish(mut self) -> Result<Piece> {
+    /// Fills in the headers and syncs the files, giving each the mode of the one its `staged` part
+    /// replaces; what the rows came to, as one piece.
+    fn finish(mut self, staged: [&StagedWrite; 3]) -> Result<Piece> {
         check_shapes_written(self.written, self.plan.gt)?;
         let shape_type = shape_type_code(self.plan.gt, self.plan.multi_points);
         let shx_bytes = SHAPEFILE_HEADER.saturating_add(self.written.saturating_mul(SHX_RECORD)) as u64;
@@ -250,7 +251,8 @@ impl Parts<'_> {
         self.dbf.write_all(&[DBF_EOF])?;
         self.dbf.seek(SeekFrom::Start(DBF_COUNT_AT as u64))?;
         self.dbf.write_all(&dbf_count(self.written)?)?;
-        for file in [self.shp, self.shx, self.dbf] {
+        for (file, part) in [self.shp, self.shx, self.dbf].into_iter().zip(staged) {
+            part.take_destination_mode(file.get_ref())?;
             sync_staged(file)?;
         }
         let mut all = new_piece(self.plan.fields);
@@ -323,7 +325,7 @@ fn write_parts(
         parts.shx.write_all(&[0; SHAPEFILE_HEADER])?;
         parts.dbf.write_all(&header)?;
         fill(&mut parts)?;
-        counted = parts.finish()?;
+        counted = parts.finish([&shp, &shx, &dbf])?;
         if target.changing && (counted.sized.columns(fields) != columns || counted.sized.multipoints != sized.multipoints) {
             return Err(DataError::Format("Shapefile source changed while measuring its fields and geometry; try the export again".into()));
         }

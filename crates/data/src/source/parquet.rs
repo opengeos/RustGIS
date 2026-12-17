@@ -4017,7 +4017,7 @@ pub(crate) fn on_threads<T: Send>(n: usize, threads: usize, work: &(dyn Fn(usize
     crate::progress::check()?;
     done.sort_unstable_by_key(|(k, _)| *k);
     let out: Vec<T> = done.into_iter().map(|(_, r)| r).collect::<Result<_>>()?;
-    if out.len() == n { Ok(out) } else { Err(DataError::Format("part of the work was never done".into())) }
+    if out.len() == n { Ok(out) } else { Err(DataError::Format("a part of the file was never encoded".into())) }
 }
 
 /// The rows of a group (ids from `base + 1`, `rows` of them) that the sample still holds, and

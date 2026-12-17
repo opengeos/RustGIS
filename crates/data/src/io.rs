@@ -1466,22 +1466,7 @@ fn save_shapefile(
     // Streamed parts can spend a full source pass in staging after copying the old modes.
     #[cfg(unix)]
     for (_, part) in &staged {
-        if destination_permissions(part.destination())? != part.destination_permissions {
-            return Err(DataError::Format(format!(
-                "{}: permissions changed during Shapefile export. Try the export again",
-                part.destination().display()
-            )));
-        }
-    }
-    // A part written owner-only ([`open_staged_with`]) gets the mode of the one it replaces. Mounts
-    // that can't chmod need no call when it already has it.
-    #[cfg(unix)]
-    for (_, part) in &staged {
-        if let (Some(tmp), Some(mode)) = (&part.tmp, &part.destination_permissions)
-            && std::fs::metadata(tmp)?.permissions() != *mode
-        {
-            std::fs::set_permissions(tmp, mode.clone())?;
-        }
+        part.check_destination_mode()?;
     }
     let staged: Vec<_> = staged.iter_mut().filter_map(|(_, part)| part.tmp.take().map(|tmp| (tmp, part.path.clone()))).collect();
     let (kept, stale_left) = place_shapefile(files.file(), &staged, &stale)?;
@@ -2116,10 +2101,10 @@ fn open_staged(path: std::path::PathBuf, buffer: usize) -> std::io::Result<(Stag
     open_staged_with(path, buffer, false)
 }
 
-/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`] or
-/// [`save_shapefile`], which give it the destination's mode) makes a file replacing another
-/// owner-only (0600) while it is written, as a long write leaves time for the destination's mode
-/// to be narrowed meanwhile.
+/// [`open_staged`]; `private` (for a write installed only by [`StagedWrite::commit`] or after
+/// [`StagedWrite::take_destination_mode`], which give it the destination's mode) makes a file
+/// replacing another owner-only (0600) while it is written, as a long write leaves time for the
+/// destination's mode to be narrowed meanwhile.
 fn open_staged_with(
     path: std::path::PathBuf,
     buffer: usize,
@@ -2198,6 +2183,38 @@ impl StagedWrite {
     /// The destination resolved at staging time, after following any symbolic links.
     pub fn destination(&self) -> &Path {
         &self.path
+    }
+
+    /// Refuses a Shapefile's part whose destination was given another mode since it was staged.
+    #[cfg(unix)]
+    fn check_destination_mode(&self) -> Result<()> {
+        if destination_permissions(&self.path)? != self.destination_permissions {
+            return Err(DataError::Format(format!(
+                "{}: permissions changed during Shapefile export. Try the export again",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Gives `file`, this part written owner-only ([`open_staged_with`]), the mode of the one it
+    /// replaces, unless that changed meanwhile. By its handle: in a folder others can write to, its
+    /// name could lead to another file by now. Mounts that can't chmod need no call when it
+    /// already has the mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_destination_mode(&self, file: &std::fs::File) -> Result<()> {
+        #[cfg(unix)]
+        {
+            self.check_destination_mode()?;
+            if let Some(mode) = &self.destination_permissions
+                && file.metadata()?.permissions() != *mode
+            {
+                file.set_permissions(mode.clone())?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+        Ok(())
     }
 
     /// The synced output after its writer closed. On Windows this is when its last-write
@@ -10174,8 +10191,8 @@ fn shapefile_parts_within(
         {
             // Only what passes the room the `.shp` and `.shx` already hold is more to hold.
             let more = |bytes: usize, room: &AtomicUsize| bytes.saturating_sub(room.load(std::sync::atomic::Ordering::Relaxed));
-            let (shp, shx) = (shp_bytes.saturating_add(bytes), shx_bytes.saturating_add(SHX_RECORD));
-            limit.fits_more(more(shp, &shp_room).saturating_add(more(shx, &shx_room)))?;
+            let (shp_after, shx_after) = (shp_bytes.saturating_add(bytes), shx_bytes.saturating_add(SHX_RECORD));
+            limit.fits_more(more(shp_after, &shp_room).saturating_add(more(shx_after, &shx_room)))?;
         }
         shape.clear();
         let Some(encoded) = encode::encode_shape(&mut shape, f.geometry(), ds.geometry_type, multi_points)? else {
