@@ -22,8 +22,11 @@ pub struct Pick {
 type LayerSystems =
     (rustgis_engine::data::raster::Crs, Option<rustgis_engine::data::raster::Crs>, Option<rustgis_engine::data::raster::Crs>);
 
-/// The map, layer and pixels an image point was clicked on.
-type PickedOn = (u64, String, std::sync::Weak<rustgis_engine::data::raster::Raster>);
+/// The pixel grid of a raster: its size, its pixels in the file's, and where it lies.
+type Grid = (u32, u32, (f64, f64), (f64, f64), rustgis_engine::data::raster::GeoTransform);
+
+/// The map, layer and pixel grid an image point was clicked on.
+type PickedOn = (u64, String, Option<Grid>);
 
 /// The Georeference table: whether each point is used, and its column, row, x and y as typed.
 type GeorefRows = Vec<(bool, [String; 4])>;
@@ -423,14 +426,12 @@ fn georef_pick(app: &mut RustGisApp) {
         app.workflow.georef_image = None;
         return;
     };
-    // Another map may hold a layer of the same name, and a reload gives a layer other pixels.
+    // Another map may hold a layer of the same name, and a reload may give the layer another grid.
     let pixels = app.session.map().layer_by_name(&app.workflow.layer).and_then(|l| l.raster.as_ref()?.data.as_ref());
-    let target = (app.session.map().instance_id(), app.workflow.layer.clone(), pixels.map(std::sync::Arc::downgrade).unwrap_or_default());
-    let other_layer = app
-        .workflow
-        .georef_image
-        .as_ref()
-        .is_some_and(|((map, layer, on), ..)| (*map, layer) != (target.0, &target.1) || !on.ptr_eq(&target.2));
+    let grid = pixels.map(|r| (r.width, r.height, r.file_pixels(), r.file_origin(), r.transform));
+    let target = (app.session.map().instance_id(), app.workflow.layer.clone(), grid);
+    let other_layer =
+        app.workflow.georef_image.as_ref().is_some_and(|((map, layer, on), ..)| (*map, layer, on) != (target.0, &target.1, &target.2));
     if other_layer {
         app.workflow.error = Some(tl!("The layer or map changed, so the image point was dropped; pick it again").to_string());
     }
@@ -441,7 +442,7 @@ fn georef_pick(app: &mut RustGisApp) {
     }
     let done = match (&app.workflow.georef_image, points.get(1)) {
         (Some((_, col, row)), Some(m)) if !other_layer => {
-            // A thousandth of a pixel is finer than a click at any zoom, and keeps the cell short.
+            // A thousandth of a pixel is finer than a click resolves, and keeps the cell short.
             let thousandth = |v: f64| ((v * 1e3).round() / 1e3).to_string();
             let cells = [thousandth(*col), thousandth(*row), format!("{:.7}", m.x), format!("{:.7}", m.y)];
             app.workflow.georef.push((true, cells));
