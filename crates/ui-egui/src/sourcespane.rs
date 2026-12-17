@@ -473,7 +473,7 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
             if let Some(encoding) = text(x, "encoding") {
                 p["encoding"] = json!(encoding);
             }
-            crate::analysispane::run_elsewhere(app, crate::stacui::BANDS_SECTION, "raster.elevationFromTiles", p);
+            crate::analysispane::run_elsewhere(app, "rasterFunctions", "raster.elevationFromTiles", p);
             Ok(())
         }
         "tiles" => {
@@ -820,6 +820,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let mut groups: Vec<&str> = Vec::new();
                 let lib = library();
                 for (g, _) in lib {
+                    // Elevation From Tiles runs on the desktop only, so hide the Elevation library group in the browser.
+                    if cfg!(target_arch = "wasm32") && *g == "Elevation" {
+                        continue;
+                    }
                     if !groups.contains(g) {
                         groups.push(g);
                     }

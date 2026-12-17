@@ -138,6 +138,8 @@ fn bad_parameters_are_refused_with_a_way_out() {
     assert!(run(&mut s, json!({"bbox": [10.0, 45.1, 10.1, 45.0], "tiles": TILES})).contains("bbox is [west, south, east, north]"));
     assert!(run(&mut s, json!({"bbox": BOX, "tiles": "https://dem.example/{z}/{x}.png"})).contains("{z}, {x} and {y}"));
     assert!(run(&mut s, json!({"bbox": BOX, "tiles": "ftp://dem.example/{z}/{x}/{y}.png"})).contains("http or https"));
+    assert!(run(&mut s, json!({"bbox": BOX, "tiles": "http://dem.example/{z}/{x}/{y}.png?key=SECRET"})).contains("must use https"));
+    assert!(run(&mut s, json!({"bbox": BOX, "tiles": "http://user:pass@dem.example/{z}/{x}/{y}.png"})).contains("must use https"));
     assert!(run(&mut s, json!({"bbox": BOX, "tiles": TILES, "zoom": 19})).contains("0 to 18"));
     assert!(run(&mut s, json!({"bbox": BOX, "tiles": TILES, "encoding": "rainbow"})).contains("terrarium or mapbox"));
     assert!(run(&mut s, json!({"bbox": BOX, "tiles": TILES, "cellSize": 0})).contains("above 0"));
@@ -259,7 +261,45 @@ fn transparent_pixels_are_not_heights_and_are_counted() {
     crate::render::rustgis_tiles::cache::set_fetcher(|_, done| {
         let mut pm = tiny_skia::Pixmap::new(256, 256).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(131, 232, 0, 255));
-        // Ten cells in the top row see through.
+        // Clear the southern half of each tile so transparent cells definitely fall inside BOX.
+        let total = pm.pixels().len();
+        for px in pm.pixels_mut().iter_mut().skip(total / 2) {
+            *px = tiny_skia::PremultipliedColorU8::TRANSPARENT;
+        }
+        done(Ok(pm.encode_png().unwrap()));
+    });
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("raster.elevationFromTiles", &params()).unwrap();
+    let said: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedElevationTiles)).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    let ((x0, x1), (y0, y1)) = range();
+    let tiles = ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
+    let expected = tiles * (256 * 256 / 2);
+    assert!(said[0].text.contains(&format!("{expected} cells")), "{}", said[0].text);
+    let r = s.map().layer_by_name("dem").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert!(r.bands[0].data.iter().any(|v| v.is_nan()), "transparent tile pixels must become NaN in output");
+    assert!(r.bands[0].data.iter().any(|v| v.is_finite()), "opaque tile pixels must stay finite");
+}
+
+/// Failed tiles and transparent pixels in the same run produce a single DroppedElevationTiles
+/// notice carrying both counts.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_tile_and_transparent_pixels_emit_one_loss_notice() {
+    if isolate_process_test("tests::elevation_tiles::failed_tile_and_transparent_pixels_emit_one_loss_notice") {
+        return;
+    }
+    let ((x0, _), (y0, _)) = range();
+    crate::render::rustgis_tiles::cache::set_fetcher(move |url, done| {
+        let (x, y) = xy(&url);
+        if (x, y) == (x0, y0) {
+            done(Err("http status: 500".into()));
+            return;
+        }
+        let mut pm = tiny_skia::Pixmap::new(256, 256).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(131, 232, 0, 255));
         for px in pm.pixels_mut().iter_mut().take(10) {
             *px = tiny_skia::PremultipliedColorU8::TRANSPARENT;
         }
@@ -268,9 +308,52 @@ fn transparent_pixels_are_not_heights_and_are_counted() {
     let mut s = Session::new(Project::default());
     let mark = s.notice_mark();
     s.run("raster.elevationFromTiles", &params()).unwrap();
-    let said = s.notices_since(mark);
-    let note = said.iter().find(|n| n.text.contains("were not opaque")).unwrap_or_else(|| panic!("{said:?}"));
-    assert_eq!(note.loss(), Some(rustgis_data::loss::LossCode::DroppedElevationTiles));
+    let said: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedElevationTiles)).collect();
+    assert_eq!(said.len(), 1, "expected one combined notice: {said:?}");
+    assert!(said[0].text.contains("1 of") && said[0].text.contains("were not opaque"), "{}", said[0].text);
+}
+
+/// If every output cell in the requested box falls on missing or transparent pixels (even when
+/// opaque pixels exist elsewhere in the tile), refuse with an error instead of adding an all-NaN
+/// layer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn empty_projected_output_is_an_error() {
+    if isolate_process_test("tests::elevation_tiles::empty_projected_output_is_an_error") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| {
+        // Put one opaque pixel at the far north-west corner (outside the requested box inside tile 0/0/0)
+        // and leave the rest of the tile transparent.
+        let mut pm = tiny_skia::Pixmap::new(256, 256).unwrap();
+        if let Some(first) = pm.pixels_mut().first_mut() {
+            *first = tiny_skia::PremultipliedColorU8::from_rgba(131, 232, 0, 255).unwrap();
+        }
+        done(Ok(pm.encode_png().unwrap()));
+    });
+    let mut s = Session::new(Project::default());
+    let layers = s.map().layers.len();
+    let e = s
+        .run("raster.elevationFromTiles", &json!({"bbox": [10.0, 0.0, 12.0, 2.0], "zoom": 0, "tiles": TILES, "name": "empty"}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no cell of the output grid holds a height"), "{e}");
+    assert_eq!(s.map().layers.len(), layers, "no layer is made");
+}
+
+/// Using the default catalogue source preserves its provider attribution in the raster's copyright.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn default_source_preserves_provider_attribution() {
+    if isolate_process_test("tests::elevation_tiles::default_source_preserves_provider_attribution") {
+        return;
+    }
+    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| done(Ok(tile_png(100.0))));
+    let mut s = Session::new(Project::default());
+    s.run("raster.elevationFromTiles", &json!({"bbox": BOX, "zoom": ZOOM, "name": "credited"})).unwrap();
+    let r = s.map().layer_by_name("credited").unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+    assert!(r.copyright.as_deref().is_some_and(|c| c.contains("Terrain Tiles")), "{:?}", r.copyright);
 }
 
 /// Tiles with no opaque pixels at all hold no usable heights: refuse with an error instead of

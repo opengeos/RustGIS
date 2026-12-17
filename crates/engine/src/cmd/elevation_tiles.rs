@@ -107,6 +107,8 @@ mod desktop {
         /// Planned cell cap for this run (bounded by available memory, up to [`MAX_CELLS`]).
         max_cells: u64,
         name: String,
+        /// Provider credits from the source catalogue, preserved in the output raster's copyright.
+        attribution: Option<String>,
         /// What to say of a typed `crs` that is read with a caveat.
         warning: Option<Note>,
         /// The box asked for reached past the tiles' latitudes or longitudes and was cut.
@@ -139,8 +141,14 @@ mod desktop {
             };
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = warp::project(&mosaic, &grid, warp::Method::Sample(warp::Resampling::Bilinear), plan.name.clone())?;
-            // Release the Web Mercator mosaic before encoding the projected raster, keeping peak around 2x output.
+            // Release the Web Mercator mosaic before GeoTIFF encoding, so peak holds two Float32 grids at once rather than three.
             drop(mosaic);
+            if raster.bands.first().is_none_or(|b| !b.data.iter().any(|v| v.is_finite())) {
+                return Err(format!(
+                    "{}: no cell of the output grid holds a height (the requested box fell on missing or non-opaque elevation tiles)",
+                    plan.name
+                ));
+            }
             notes.push(Note::plain(format!(
                 "{}: elevation tiles at zoom {} have cells about {} m across on the ground here; the data behind them is often coarser, \
                  especially at high zooms",
@@ -177,19 +185,26 @@ mod desktop {
         if bbox[1] >= bbox[3] || bbox[0] >= bbox[2] {
             return Err("bbox lies outside the area elevation tiles cover (longitudes ±180°, latitudes within ±85.05°)".into());
         }
-        let (default_tiles, default_zoom) = default_source();
-        let tiles = match p.get("tiles").filter(|v| !v.is_null()) {
-            None => default_tiles,
+        let (default_tiles, default_zoom, default_attribution) = default_source();
+        let (tiles, attribution) = match p.get("tiles").filter(|v| !v.is_null()) {
+            None => (default_tiles, default_attribution),
             Some(v) => {
                 let url = v.as_str().map(str::trim).ok_or("tiles is a web address with {z}, {x} and {y}")?;
                 let lower = url.to_ascii_lowercase();
                 if !(lower.starts_with("https://") || lower.starts_with("http://")) {
                     return Err("tiles is a web address (http or https)".into());
                 }
+                if lower.starts_with("http://")
+                    && !matches!(rustgis_data::address::public_web_address(url), rustgis_data::address::Public::Unchanged)
+                {
+                    return Err("tiles with credentials in the address must use https".into());
+                }
                 if !(url.contains("{z}") && url.contains("{x}") && (url.contains("{y}") || url.contains("{-y}"))) {
                     return Err("tiles is an XYZ address with {z}, {x} and {y}".into());
                 }
-                super::super::within("tiles", "an address", url, 2000)?
+                let url = super::super::within("tiles", "an address", url, 2000)?;
+                let attribution = if url == default_tiles { default_attribution } else { None };
+                (url, attribution)
             }
         };
         let encoding = match p.get("encoding").filter(|v| !v.is_null()) {
@@ -257,7 +272,7 @@ mod desktop {
             None => "Elevation".to_string(),
             Some(v) => super::super::within("name", "the output's name", v.as_str().ok_or("name is text")?.trim(), 200)?,
         };
-        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, crs, bounds, grid, max_cells, name, warning, cut })
+        Ok(Plan { tiles, encoding, zoom, columns, rows, bbox, crs, bounds, grid, max_cells, name, attribution, warning, cut })
     }
 
     /// Converts a ground spacing in metres into `crs`'s own horizontal units.
@@ -288,23 +303,27 @@ mod desktop {
         Ok(warp::Grid { crs, min_x, max_y, cell_x: cell, cell_y: cell, width: width as usize, height: height as usize })
     }
 
-    /// The default source's address and finest zoom: the source catalogue's Elevation group.
-    fn default_source() -> (String, u8) {
+    /// The default source's address, finest zoom and provider credits: the source catalogue's Elevation group.
+    fn default_source() -> (String, u8, Option<String>) {
         crate::sources::library()
             .iter()
             .find(|(group, _)| *group == "Elevation")
             .map(|(_, source)| {
                 let zoom = source.extra.get("maxZoom").and_then(|z| z.as_str()).and_then(|z| z.parse().ok()).unwrap_or(DEFAULT_MAX_ZOOM);
-                (source.address.clone(), zoom)
+                let attribution = source.extra.get("attribution").and_then(|a| a.as_str()).map(str::to_string);
+                (source.address.clone(), zoom, attribution)
             })
-            .unwrap_or_else(|| ("https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png".to_string(), DEFAULT_MAX_ZOOM))
+            .unwrap_or_else(|| {
+                ("https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png".to_string(), DEFAULT_MAX_ZOOM, None)
+            })
     }
 
     /// The WGS 84 UTM zone of a point, as a coordinate system; none within 4° of the poles.
     fn utm(lon: f64, lat: f64) -> Result<Crs, String> {
         let zone = rustgis_geom::utm::utm_zone(rustgis_geom::Coord::new(lon, lat))
             .ok_or("the box's centre is outside the UTM zones (80° S to 84° N): give a crs for the output")?;
-        let code = if lat < 0.0 { 32_700 } else { 32_600 } + u32::from(zone);
+        let base = if lat < 0.0 { 32_700 } else { 32_600 };
+        let code = base + u32::from(zone);
         Crs::from_epsg(code).ok_or_else(|| format!("unknown coordinate system EPSG:{code}"))
     }
 
@@ -362,53 +381,61 @@ mod desktop {
         NotHeights,
     }
 
-    /// Puts the heights of tile `i` (of `columns` across) into the mosaic, made from the first
-    /// tile's size, and keeps nothing of the picture: a source answering with huge pictures can't
-    /// make a run hold them all.
-    #[expect(clippy::too_many_arguments, reason = "internal tile decoder helper passing run state")]
-    fn place(
-        payload: &Payload,
-        i: usize,
-        (columns, rows): (usize, usize),
+    /// Accumulates decoded heights into one Web Mercator band sized from the first valid tile,
+    /// dropping each tile picture as soon as it is decoded.
+    struct MosaicBuilder {
+        columns: usize,
+        rows: usize,
         encoding: TerrainEncoding,
         max_cells: u64,
-        mosaic: &mut Option<(usize, Vec<f32>)>,
-        transparent: &mut usize,
-        opaque: &mut usize,
-    ) -> Result<Tile, String> {
-        let Payload::Image(pm) = payload else { return Ok(Tile::NotHeights) };
-        let (w, h) = (pm.width(), pm.height());
-        if w != h || !(SIDE_MIN..=SIDE_MAX).contains(&w) {
-            return Ok(Tile::NotHeights);
+        mosaic: Option<(usize, Vec<f32>)>,
+        transparent: usize,
+        opaque: usize,
+    }
+
+    impl MosaicBuilder {
+        fn new((columns, rows): (usize, usize), encoding: TerrainEncoding, max_cells: u64) -> Self {
+            Self { columns, rows, encoding, max_cells, mosaic: None, transparent: 0, opaque: 0 }
         }
-        let side = w as usize;
-        if mosaic.is_none() {
-            let (width, height) = (columns.saturating_mul(side), rows.saturating_mul(side));
-            if (width as u64).saturating_mul(height as u64) > max_cells {
-                return Err(format!("{width} × {height} cells are more than a run joins: give a lower zoom or a smaller bbox"));
+
+        /// Puts the heights of tile `i` (of `columns` across) into the mosaic, made from the first
+        /// tile's size, and keeps nothing of the picture: a source answering with huge pictures can't
+        /// make a run hold them all.
+        fn place(&mut self, payload: &Payload, i: usize) -> Result<Tile, String> {
+            let Payload::Image(pm) = payload else { return Ok(Tile::NotHeights) };
+            let (w, h) = (pm.width(), pm.height());
+            if w != h || !(SIDE_MIN..=SIDE_MAX).contains(&w) {
+                return Ok(Tile::NotHeights);
             }
-            *mosaic = Some((side, vec![f32::NAN; width * height]));
-        }
-        let Some((mosaic_side, band)) = mosaic.as_mut() else { return Ok(Tile::NotHeights) };
-        if *mosaic_side != side {
-            return Ok(Tile::NotHeights);
-        }
-        let width = columns * side;
-        let (col, row) = (i % columns, i / columns);
-        for (k, px) in pm.pixels().iter().enumerate() {
-            let (tx, ty) = (k % side, k / side);
-            let c = px.demultiply();
-            // A pixel that isn't opaque has no height.
-            if c.alpha() < 255 {
-                *transparent += 1;
-                continue;
+            let side = w as usize;
+            if self.mosaic.is_none() {
+                let (width, height) = (self.columns.saturating_mul(side), self.rows.saturating_mul(side));
+                if (width as u64).saturating_mul(height as u64) > self.max_cells {
+                    return Err(format!("{width} × {height} cells are more than a run joins: give a lower zoom or a smaller bbox"));
+                }
+                self.mosaic = Some((side, vec![f32::NAN; width * height]));
             }
-            if let Some(cell) = band.get_mut((row * side + ty) * width + col * side + tx) {
-                *cell = encoding.height(c.red(), c.green(), c.blue()) as f32;
-                *opaque += 1;
+            let Some((mosaic_side, band)) = self.mosaic.as_mut() else { return Ok(Tile::NotHeights) };
+            if *mosaic_side != side {
+                return Ok(Tile::NotHeights);
             }
+            let width = self.columns * side;
+            let (col, row) = (i % self.columns, i / self.columns);
+            for (k, px) in pm.pixels().iter().enumerate() {
+                let (tx, ty) = (k % side, k / side);
+                let c = px.demultiply();
+                // A pixel that isn't opaque has no height.
+                if c.alpha() < 255 {
+                    self.transparent += 1;
+                    continue;
+                }
+                if let Some(cell) = band.get_mut((row * side + ty) * width + col * side + tx) {
+                    *cell = self.encoding.height(c.red(), c.green(), c.blue()) as f32;
+                    self.opaque += 1;
+                }
+            }
+            Ok(Tile::Read)
         }
-        Ok(Tile::Read)
     }
 
     /// Reads the tiles, waiting for those on their way, and joins their heights into one raster in
@@ -423,9 +450,7 @@ mod desktop {
         let start = web_time::Instant::now();
         rustgis_data::progress::begin(ids.len());
         let mut state = vec![Tile::Waiting; ids.len()];
-        let mut mosaic: Option<(usize, Vec<f32>)> = None;
-        let mut transparent = 0usize;
-        let mut opaque = 0usize;
+        let mut builder = MosaicBuilder::new(shape, plan.encoding, plan.max_cells);
         let mut idle_scans = 0u32;
         loop {
             let seen = cache::generation();
@@ -438,7 +463,7 @@ mod desktop {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 match cache::get_tile(url, Want::Image) {
                     State::Ready(payload) => {
-                        state[i] = place(&payload, i, shape, plan.encoding, plan.max_cells, &mut mosaic, &mut transparent, &mut opaque)?;
+                        state[i] = builder.place(&payload, i)?;
                         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
                         progressed = true;
                     }
@@ -479,7 +504,7 @@ mod desktop {
         // Failed, or still on its way when the wait ran out.
         let missing = count(Tile::Failed) + count(Tile::Waiting);
         let not_heights = count(Tile::NotHeights);
-        let Some((side, band)) = mosaic else {
+        let Some((side, band)) = builder.mosaic else {
             let odd = if not_heights > 0 {
                 format!("; {not_heights} came but were not square pictures of {SIDE_MIN} to {SIDE_MAX} cells a side")
             } else {
@@ -492,7 +517,7 @@ mod desktop {
                 plan.zoom
             ));
         };
-        if opaque == 0 {
+        if builder.opaque == 0 {
             return Err(format!(
                 "no elevation tile held any opaque heights ({} asked for at zoom {}): check the tiles address and that the source serves \
                  elevation tiles here",
@@ -502,29 +527,33 @@ mod desktop {
         }
         let mut notes = Vec::new();
         let lost = missing + not_heights;
-        if lost > 0 {
-            let why = match (missing, not_heights) {
-                (m, 0) => format!("{m} could not be read or didn't arrive in time"),
-                (0, n) => format!(
-                    "{n} were not heights (not square pictures of {SIDE_MIN} to {SIDE_MAX} cells a side, or another size than the first)"
-                ),
-                (m, n) => format!("{m} could not be read or didn't arrive in time, {n} were not heights"),
+        let transparent = builder.transparent;
+        // One DroppedElevationTiles notice per run carrying both tile and pixel counts when both occur.
+        if lost > 0 || transparent > 0 {
+            let tile_part = if lost > 0 {
+                let why = match (missing, not_heights) {
+                    (m, 0) => format!("{m} could not be read or didn't arrive in time"),
+                    (0, n) => format!(
+                        "{n} were not heights (not square pictures of {SIDE_MIN} to {SIDE_MAX} cells a side, or another size than the first)"
+                    ),
+                    (m, n) => format!("{m} could not be read or didn't arrive in time, {n} were not heights"),
+                };
+                Some(format!("{lost} of {} elevation tiles at zoom {} left their cells without a height ({why})", ids.len(), plan.zoom))
+            } else {
+                None
             };
-            notes.push(Note::loss(
-                LossCode::DroppedElevationTiles,
-                format!(
-                    "{}: {lost} of {} elevation tiles at zoom {} left their cells without a height ({why})",
-                    plan.name,
-                    ids.len(),
-                    plan.zoom
-                ),
-            ));
-        }
-        if transparent > 0 {
-            notes.push(Note::loss(
-                LossCode::DroppedElevationTiles,
-                format!("{}: {transparent} cells of the tiles read were not opaque, so they are not heights and have no value", plan.name),
-            ));
+            let pixel_part = if transparent > 0 {
+                Some(format!("{transparent} cells of the tiles read were not opaque, so they are not heights and have no value"))
+            } else {
+                None
+            };
+            let body = match (tile_part, pixel_part) {
+                (Some(t), Some(p)) => format!("{}: {t}; {p}", plan.name),
+                (Some(t), None) => format!("{}: {t}", plan.name),
+                (None, Some(p)) => format!("{}: {p}", plan.name),
+                (None, None) => String::new(),
+            };
+            notes.push(Note::loss(LossCode::DroppedElevationTiles, body));
         }
         let tile_m = 2.0 * HALF / f64::from(1u32 << plan.zoom.min(30));
         let transform = GeoTransform {
@@ -534,7 +563,7 @@ mod desktop {
             pixel_height: -(tile_m / side as f64),
         };
         let (width, height) = (shape.0 * side, shape.1 * side);
-        let mosaic = Raster::new(
+        let mut mosaic = Raster::new(
             plan.name.clone(),
             u32::try_from(width).map_err(|_| "the tiles are too wide")?,
             u32::try_from(height).map_err(|_| "the tiles are too tall")?,
@@ -546,6 +575,7 @@ mod desktop {
             "Float32",
         )
         .map_err(|e| e.to_string())?;
+        mosaic.copyright = plan.attribution.clone();
         Ok((mosaic, u32::try_from(side).map_err(|_| "the tile size is too large")?, notes))
     }
 
