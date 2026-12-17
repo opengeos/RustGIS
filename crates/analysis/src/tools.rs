@@ -3009,7 +3009,11 @@ fn line_to_place(g: &Geometry) -> Option<Vec<geo::Coord<f64>>> {
     if !(2..=KEEP_WHOLE_COORDS).contains(&part.len()) || part.iter().any(crate::convert::not_finite) {
         return None;
     }
-    let pts: Vec<geo::Coord<f64>> = part.iter().map(|&c| crate::convert::to_plane(c)).map(|c| geo::Coord { x: c.x, y: c.y }).collect();
+    let plane = |&c: &Coord| {
+        let c = crate::convert::to_plane(c);
+        geo::Coord { x: c.x, y: c.y }
+    };
+    let pts: Vec<geo::Coord<f64>> = part.iter().map(plane).collect();
     pts.iter().all(|c| c.x.is_finite() && c.y.is_finite()).then_some(pts)
 }
 
@@ -3040,11 +3044,15 @@ fn line_kept_whole(pts: &[geo::Coord<f64>], tol: f64) -> bool {
     let dist = |p: geo::Coord<f64>, l: &geo::Line<f64>| {
         let d = l.delta();
         let len2 = d.x * d.x + d.y * d.y;
+        // An edge too long to square (past about 1e154), or a difference past the largest number: the
+        // distance can't be measured, so it is taken as near, and the line goes to the overlay
+        // rather than being kept on a comparison that can't be made.
+        if !len2.is_finite() {
+            return 0.0;
+        }
         let t = if len2 > 0.0 { (((p.x - l.start.x) * d.x + (p.y - l.start.y) * d.y) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        // Coordinates too far apart to square (past about 1e154) make it NaN: taken as near, so the
-        // line goes to the overlay rather than being kept on a comparison that can't be made.
         let d = (p.x - l.start.x - t * d.x).hypot(p.y - l.start.y - t * d.y);
-        if d.is_nan() { 0.0 } else { d }
+        if d.is_finite() { d } else { 0.0 }
     };
     if edges.iter().any(|e| dist(e.end, &geo::Line::new(e.start, e.start)) <= tol) {
         return false;
@@ -3318,7 +3326,7 @@ impl MaskCache {
 /// budget, and their recent unions of several masks share `cache_bytes` (by default the other
 /// half of [`crate::parallel::scratch_budget`], less the masks' edge indexes made so far). The masks'
 /// edge indexes ([`MaskEdges`]) are shared by the threads and kept for the run: grid references to
-/// the masks' edges, made when a polygon feature first needs a mask's (holding each of its edges'
+/// the masks' edges, made when a polygon or line feature first needs a mask's (holding each of its edges'
 /// boxes meanwhile, twice its coordinates, on one thread).
 fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Option<usize>) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
@@ -20793,7 +20801,11 @@ mod tests {
     fn a_line_too_long_to_measure_goes_to_the_overlay() {
         let pts = [geo::Coord { x: -1e300, y: 0.0 }, geo::Coord { x: 1e300, y: 0.0 }, geo::Coord { x: 0.0, y: 1e-3 }];
         assert!(!line_kept_whole(&pts, 1e-6));
-        // The same shape at a size that can be measured is refused for folding back, as it should be.
+        // This one starts beside its own last edge, which is too long to square: that edge's nearest
+        // point can't be found, and the distance to its start (1) isn't the distance to the edge.
+        let beside = [(1.0, 1e-9), (1.0, 5.0), (0.0, 5.0), (0.0, 0.0), (1e200, 0.0)].map(|(x, y)| geo::Coord { x, y });
+        assert!(!line_kept_whole(&beside, 1e-6));
+        // The first shape at a size that can be measured is refused for folding back, as it should be.
         let small = [geo::Coord { x: -1.0, y: 0.0 }, geo::Coord { x: 1.0, y: 0.0 }, geo::Coord { x: 0.0, y: 1e-9 }];
         assert!(!line_kept_whole(&small, 1e-6));
     }
