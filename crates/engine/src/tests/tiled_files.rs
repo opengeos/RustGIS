@@ -1671,24 +1671,31 @@ fn a_geographic_volume_read_in_place_measures_its_cells_as_the_whole_raster_does
     let path = d.join("dem.tif");
     rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
     let volume = json!({"layer": "dem", "kind": "volume", "base": 100, "points": [[4.97, 58.5], [5.07, 58.5], [5.07, 59.5], [4.97, 59.5]]});
+    let volume_auto_base = json!({"layer": "dem", "kind": "volume", "points": [[4.97, 58.5], [5.07, 58.5], [5.07, 59.5], [4.97, 59.5]]});
     let open = || {
         let mut s = Session::new(Project::default());
         s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
         s
     };
-    let whole = {
+    let (whole, whole_auto) = {
         let _held = HeldWhole::at(100_000_000);
         let mut s = open();
         assert!(!raster(&s, "dem").tiled);
-        s.run("raster.measure", &volume).unwrap()
+        (s.run("raster.measure", &volume).unwrap(), s.run("raster.measure", &volume_auto_base).unwrap())
     };
     assert!(whole["cubicMetresAbove"].as_f64().unwrap() > 0.0, "{whole}");
     let _held = HeldWhole::at(1000);
     let mut s = open();
     assert!(raster(&s, "dem").tiled);
+    let overview_count = |s: &Session, mark: u64| {
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count()
+    };
     let mark = s.notice_mark();
     let got = s.run("raster.measure", &volume).unwrap();
+    let got_auto = s.run("raster.measure", &volume_auto_base).unwrap();
     assert_eq!(got["cubicMetresAbove"], whole["cubicMetresAbove"], "read in place: {got}, held whole: {whole}");
+    assert_eq!(got_auto, whole_auto, "two-pass default base read in place: {got_auto}, held whole: {whole_auto}");
+    assert_eq!(overview_count(&s, mark), 0, "in-place geographic volume read says nothing of an overview");
     // Refused for its points: nothing is read, so nothing is said of an overview.
     s.statistics_need_read_ahead(true);
     let mark_refused = s.notice_mark();
@@ -1699,10 +1706,34 @@ fn a_geographic_volume_read_in_place_measures_its_cells_as_the_whole_raster_does
     ] {
         assert!(s.run("raster.measure", &bad).is_err(), "{bad}");
     }
-    let said =
-        s.notices_since(mark_refused).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count();
-    assert_eq!(said, 0, "a refused call says nothing of an overview");
-    let _ = mark;
+    assert_eq!(overview_count(&s, mark_refused), 0, "a refused call says nothing of an overview");
+}
+
+/// Cancelling a `raster.measure` volume stops during its cell scan and records no measurement
+/// (#4740).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn volume_measurement_stops_when_cancelled() {
+    let d = dir("4740-cancel");
+    const W: u32 = 64;
+    const H: u32 = 64;
+    let z = vec![120.0_f32; (W * H) as usize];
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 10.0 / f64::from(W), pixel_height: -10.0 / f64::from(H) };
+    let r = Raster::new("dem", W, H, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let path = d.join("dem.tif");
+    rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+    let _held = HeldWhole::at(100_000_000);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert!(!raster(&s, "dem").tiled);
+    let before = s.run("raster.measurements", &Value::Null).unwrap().as_array().unwrap().len();
+    let volume = json!({"layer": "dem", "kind": "volume", "points": [[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0]]});
+    let control = rustgis_analysis::control::Control::cancelled_once_started();
+    let err = rustgis_analysis::run_under("raster.measure", &control, || s.run("raster.measure", &volume)).unwrap_err();
+    assert!(err.to_lowercase().contains("cancel"), "expected cancellation error, got: {err}");
+    assert!(control.looked() > 0, "volume scan must look at Cancel");
+    let after = s.run("raster.measurements", &Value::Null).unwrap().as_array().unwrap().len();
+    assert_eq!(after, before, "cancelled volume measurement must not record a result");
 }
 
 /// A raster read in place that goes all the way round from 0° to 360°: a line in western
