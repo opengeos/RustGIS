@@ -470,7 +470,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
         // all their widgets (a box, four cells and a button each) would cost over 20 times a table of none.
         let height = ui.spacing().interact_size.y;
         // The residuals' column takes its room from the coordinates, only while it shows.
-        let degrees = if residuals.is_some() { 40.0 } else { 60.0 };
+        let degrees = if residuals.is_some() { 35.0 } else { 60.0 };
         let widths = [42.0, 38.0, degrees, degrees];
         let mut table = egui_extras::TableBuilder::new(ui)
             .id_salt("wf_gcps")
@@ -485,7 +485,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
             table = table.column(egui_extras::Column::exact(w));
         }
         if residuals.is_some() {
-            table = table.column(egui_extras::Column::exact(34.0));
+            table = table.column(egui_extras::Column::exact(44.0));
         }
         // The heading of each coordinate is the name of the cells under it, for a screen reader.
         let mut head_ids = Vec::new();
@@ -498,7 +498,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>)
                 }
                 if residuals.is_some() {
                     header.col(|ui| {
-                        ui.label(egui::RichText::new(tl!("Error")).small().weak()).on_hover_text(tl!("Residual in the file's pixels"));
+                        ui.label(egui::RichText::new(tl!("Residual")).small().weak()).on_hover_text(tl!("Residual in the file's pixels"));
                     });
                 }
             })

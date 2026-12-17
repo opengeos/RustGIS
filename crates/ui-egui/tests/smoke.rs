@@ -1287,7 +1287,9 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.get_by_label("Check Fit").click();
     h.step();
     h.step();
-    assert_eq!(h.query_all_by_label("Error").count(), 1, "the table has the residuals' column");
+    // The result's own text names residuals too: the column is the one more label.
+    let with_column = h.query_all_by_label("Residual").count();
+    assert!(with_column > 0, "the table has the residuals' column");
     // A point left out has a residual from the engine, and none is shown for it.
     let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_all_by_label("0.00").count();
     let all = shown(&h);
@@ -1313,7 +1315,7 @@ fn georeference_points_are_picked_on_the_image_and_the_map() {
     h.state_mut().workflow.georef[0].1[0] = "1".into();
     h.step();
     h.step();
-    assert_eq!(h.query_all_by_label("Error").count(), 0);
+    assert_eq!(h.query_all_by_label("Residual").count(), with_column - 1, "the column goes with the points it was fitted to");
     // Another pane in view ends the pick, so map clicks are the map's again.
     h.get_by_label("Pick on Map").click();
     h.step();
