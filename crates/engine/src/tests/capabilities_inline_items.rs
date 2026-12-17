@@ -4,7 +4,9 @@
 use super::capabilities_inline_project::{PLACES, assert_all_need, assert_none_needs, encoded, fixtures, needs};
 use super::*;
 use crate::project::{ModelStep, StyleItem, layer_file_bytes, map_file_bytes, model_capabilities};
-use rustgis_map::{LabelGuide, Layer};
+use rustgis_map::fills::{FillLayer, FillPattern};
+use rustgis_map::symbology::{LineMark, LineMarkers, LineStroke, Marker};
+use rustgis_map::{LabelGuide, Layer, Picture};
 
 /// The label keys of #3589, the guide line of #3763 stacking (#3779), a minimum size (#3898), an overrun (#4442), repel and its line breaks (#4528) and a callout line from fields (#4558): what a class is given and
 /// the capability it needs.
@@ -55,6 +57,10 @@ fn style_of(layer: &Layer) -> StyleItem {
         renderer: layer.renderer.clone(),
         labels: layer.labels.clone(),
         transparency: layer.transparency,
+        fill_layers: layer.fill_layers.clone(),
+        line_strokes: layer.line_strokes.clone(),
+        stroke_levels: layer.stroke_levels,
+        fill_outline_level: layer.fill_outline_level,
         stroke_repairs: Default::default(),
         levels_unread: 0,
     }
@@ -207,6 +213,50 @@ fn a_saved_style_with_a_label_guide_requires_it() {
         project.styles = vec![style_of(&layer)];
         assert!(header(&project.saved_text(None).unwrap().0).contains(&"label-guide".to_string()));
     }
+}
+
+/// Picture markers in a style's own fill and stroke stacks survive a style-file round trip
+/// and make the file declare the picture-marker capability.
+#[test]
+fn a_saved_style_keeps_picture_fill_and_stroke_markers() {
+    let picture = Picture::new("aGVsbG8=");
+    let mut source = layer(None);
+    source.fill_layers = vec![FillLayer {
+        pattern: FillPattern::Dots {
+            marker: Marker::Picture(picture),
+            size: 4.0,
+            outline: None,
+            outline_width: 0.0,
+            spacing: [8.0, 8.0],
+            displacement: [0.0, 0.0],
+            offset: [0.0, 0.0],
+        },
+        ..Default::default()
+    }];
+    source.line_strokes = vec![LineStroke {
+        markers: Some(LineMarkers {
+            mark: LineMark::Marker(Marker::Picture(picture)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    source.stroke_levels = true;
+    source.fill_outline_level = Some(2);
+
+    let original = style_of(&source);
+    let encoded = serde_json::to_string(&original).unwrap();
+    let restored: StyleItem = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(restored.fill_layers, original.fill_layers);
+    assert_eq!(restored.line_strokes, original.line_strokes);
+    assert_eq!(restored.stroke_levels, original.stroke_levels);
+    assert_eq!(restored.fill_outline_level, original.fill_outline_level);
+
+    let mut project = Project::default();
+    project.styles = vec![restored];
+    let saved = project.saved_text(None).unwrap().0;
+    assert!(header(&saved).contains(&"picture-markers".to_string()));
+    assert!(header(&saved).contains(&"style-symbol-layers".to_string()));
+    assert!(header(&saved).contains(&"fill-levels".to_string()));
 }
 
 /// A `path`, whose file has its own header, and a text the command doesn't read require nothing.

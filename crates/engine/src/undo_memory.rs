@@ -1236,6 +1236,10 @@ mod tests {
                         renderer,
                         labels,
                         transparency: 0.0,
+                        fill_layers: Vec::new(),
+                        line_strokes: Vec::new(),
+                        stroke_levels: false,
+                        fill_outline_level: None,
                         stroke_repairs: Default::default(),
                         levels_unread: 0,
                     });
