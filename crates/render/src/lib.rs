@@ -11759,6 +11759,12 @@ pub fn callout_to(l: &PlacedLabel) -> Option<[f32; 4]> {
 /// The most entries of the grid of texts a placement goes through for its lines to keep off them.
 const MOST_LINE_LOOKS: u64 = 2_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// The looks a placement on this thread has for its lines, in place of [`MOST_LINE_LOOKS`].
+    static LINE_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(MOST_LINE_LOOKS) };
+}
+
 /// Draws the line of each placed label that has one to its letters (#4825): towards the middle of
 /// its name, or, where that would cross the text of another label or is longer than the label's
 /// `most`, to the nearest of them. One neither will do for, or can't be told to within the `looks`
@@ -12285,7 +12291,10 @@ fn place_labels_with_previews(
     }
     out.unplaced = unplaced;
     repelled.apply(&mut out, &obstacles, w, h, show_unplaced);
-    draw_to_letters(&mut out, &longest, MOST_LINE_LOOKS, w, h);
+    let looks = MOST_LINE_LOOKS;
+    #[cfg(test)]
+    let looks = looks.min(LINE_LOOKS.get());
+    draw_to_letters(&mut out, &longest, looks, w, h);
     out
 }
 
@@ -12585,7 +12594,6 @@ impl Repelled {
             l.collide.callout.filter(|_| l.collide.callout_dot).map(|[x, y, ..]| label_line::dot_box([l.x + x, l.y + y], 0.0))
         };
         let home_dot: Vec<Option<[f32; 4]>> = part.iter().map(|s| dotted(placed(s)?)).collect();
-        let lines: Vec<_> = moved.iter().zip(&movers).map(|(by, m)| m.lines((*by)?.by)).collect();
         let mut back = vec![false; part.len()];
         loop {
             let mut changed = false;
@@ -12596,19 +12604,19 @@ impl Repelled {
                 }
             }
             for (k, by) in moved.iter_mut().enumerate() {
-                let Some((b, m)) = by.filter(|_| !back[k]).zip(movers.get(k)).map(|(to, m)| (repel::moved(&m.text, to.by), m)) else {
-                    continue;
-                };
+                let Some((spot, m)) = by.as_mut().filter(|_| !back[k]).zip(movers.get(k)) else { continue };
+                let b = repel::moved(&m.text, spot.by);
                 // (Nor is its line drawn through one put back, nor the dot it starts at under one.)
-                let lines = lines.get(k).copied().flatten();
-                let dot = lines.filter(|_| m.dot).map(|_| label_line::dot_box(m.feature, 0.0));
+                let dot = spot.routes.filter(|_| m.dot).map(|_| label_line::dot_box(m.feature, 0.0));
                 let covers = |h: &[f32; 4]| repel::overlaps(&b, h) || dot.is_some_and(|d| repel::overlaps(&d, h));
-                let through = |t: &[f32; 4]| lines.is_some_and(|l| l.iter().all(|l| repel::runs_through(l, t)));
                 let on = |d: &[f32; 4]| repel::overlaps(&b, d);
-                let mut homes = back.iter().zip(home.iter().zip(&home_text).zip(&home_dot)).filter(|(back, _)| **back);
-                if homes
-                    .any(|(_, ((h, t), d))| h.as_ref().is_some_and(covers) || t.as_ref().is_some_and(through) || d.as_ref().is_some_and(on))
-                {
+                let homes = || back.iter().zip(home.iter().zip(&home_text).zip(&home_dot)).filter(|(back, _)| **back);
+                let clear =
+                    |l: repel::Line| (!homes().any(|(_, ((_, t), _))| t.as_ref().is_some_and(|t| repel::runs_through(&l, t)))).then_some(l);
+                let had = spot.routes.is_some();
+                spot.routes = spot.routes.map(|l| l.map(clear)).and_then(|[a, b]| a.or(b).zip(b.or(a))).map(|(a, b)| [a, b]);
+                let through = had && spot.routes.is_none();
+                if through || homes().any(|(_, ((h, _), d))| h.as_ref().is_some_and(covers) || d.as_ref().is_some_and(on)) {
                     *by = None;
                     changed = true;
                 }
@@ -12691,7 +12699,7 @@ impl Repelled {
             }
             let mut l = s.label.clone();
             l.collide.callout = None;
-            let Some(repel::Spot { by: [dx, dy], lines }) = by else {
+            let Some(repel::Spot { by: [dx, dy], lines, routes }) = by else {
                 if show_unplaced && !l.text.is_empty() && out.unplaced.len() < 2000 {
                     out.unplaced.push(PlacedLabel { color: UNPLACED, halo: Some(halo_for(UNPLACED)), icon: None, ..l });
                     out.unplaced_layers.push(s.key.0);
@@ -12705,12 +12713,8 @@ impl Repelled {
             l.y += dy;
             // A line only for one moved off its own place, as a lock draws it again.
             let callout = (dx != 0.0 || dy != 0.0).then_some([dx, dy]);
-            if let Some(line) = callout_line(&text_edges(&l), s.feature)
-                .filter(|&line| callout.is_some() && repel_leads(line, s.repel, s.label.collide.callout_reach))
-                .filter(|_| !s.ground.as_ref().is_some_and(|g| g.holds_half(&text_edges(&l))))
-            {
-                l.collide.callout = Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
-            }
+            // (As repel found it clear, where there are no looks left to take it to the letters.)
+            l.collide.callout = routes.map(|[line, _]| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
             l.collide.callout_anchor = Some([s.feature[0] - l.x, s.feature[1] - l.y]);
             if let Some(anchor) = s.anchor {
                 out.line_anchors.push((s.key, anchor));
@@ -16288,10 +16292,13 @@ mod tests {
     }
 
     /// Crowds of points scattered by a fixed rule: no line is drawn through the name of another,
-    /// moved or not, nor any name over another, and the same crowd always gives the same labels.
+    /// moved or not, nor any name over another, and the same crowd always gives the same labels. So
+    /// too with no looks left to take the lines to the letters.
     #[test]
     fn repel_draws_no_line_through_a_name() {
-        for (n, spread) in [(40u64, 260.0f32), (90, 420.0), (150, 600.0)] {
+        let crowds = [(40u64, 260.0f32), (90, 420.0), (150, 600.0)];
+        for ((n, spread), looks) in crowds.into_iter().flat_map(|c| [(c, MOST_LINE_LOOKS), (c, 0)]) {
+            LINE_LOOKS.set(looks);
             let mut x = n;
             let mut next = || {
                 x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -16323,7 +16330,7 @@ mod tests {
                     let a = &boxes[i];
                     assert!(!(a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]), "{n}: {i} over {j}");
                     let line = l.collide.callout.map(|[x0, y0, x1, y1]| [l.x + x0, l.y + y0, l.x + x1, l.y + y1]);
-                    assert!(!line.is_some_and(|line| repel::runs_through(&line, b)), "{n}: {i}'s line through {j}");
+                    assert!(!line.is_some_and(|line| repel::runs_through(&line, b)), "{n}, {looks} looks: {i}'s line through {j}");
                 }
                 lines += usize::from(l.collide.callout.is_some());
             }
@@ -16331,6 +16338,7 @@ mod tests {
             let places = |l: &[PlacedLabel]| l.iter().map(|l| (l.x.to_bits(), l.y.to_bits(), l.collide.callout)).collect::<Vec<_>>();
             assert_eq!(places(&labels), places(&place()), "{n}: the same every time");
         }
+        LINE_LOOKS.set(MOST_LINE_LOOKS);
     }
 
     /// Names that may break into lines (#4528): the fourteen towns all show at every text size, few

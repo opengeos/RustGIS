@@ -97,14 +97,14 @@ impl Letters {
 
     /// The line from a label's feature to its letters, `placed` being the one it was placed with (to
     /// the nearest edge of its text's boxes): towards the middle of the name, else to the nearest
-    /// letter, each where it is at most `most` long (if it has a limit) and known to be `clear`.
-    /// Where neither is, `placed`, the one the label was accepted there with.
+    /// letter, each where it is long enough to see, at most `most` long (if it has a limit) and known
+    /// to be `clear`. Where neither is, `placed`, the one the label was accepted there with.
     pub(crate) fn line(&self, placed: [f32; 4], most: Option<f32>, mut clear: impl FnMut(&[f32; 4]) -> bool) -> Option<[f32; 4]> {
         let from = [placed[0], placed[1]];
         let long = |l: &[f32; 4]| (l[2] - l[0]).hypot(l[3] - l[1]);
         let mut fits = |[x, y]: [f32; 2]| {
             let line = [from[0], from[1], x, y];
-            (most.is_none_or(|most| long(&line) <= most) && clear(&line)).then_some(line)
+            (long(&line) >= 0.5 && most.is_none_or(|most| long(&line) <= most) && clear(&line)).then_some(line)
         };
         let near = || {
             let (off, to) = self.nearest(from)?;

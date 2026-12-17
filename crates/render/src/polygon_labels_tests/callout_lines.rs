@@ -216,6 +216,32 @@ fn repel_keeps_names_off_the_dots() {
     }
 }
 
+/// A polygon's name is moved out from under one Repel doesn't move, set on its label point: its line
+/// starts under that one, as a point's does, rather than the name being left out.
+#[test]
+fn repel_moves_a_name_from_under_a_fixed_one() {
+    let mut m = Map::new("Map");
+    for (kind, weight) in [(GeometryType::Polygon, 1), (GeometryType::Point, 9)] {
+        let mut d = Dataset::new("places", kind, vec![Field::new("name", FieldType::Text)]);
+        for i in 0..4u8 {
+            let (x, y) = (f64::from(i % 2) * 0.15, f64::from(i / 2) * 0.1);
+            let (geometry, name) = match kind {
+                GeometryType::Point => (Geometry::Point(c(x, y)), "Cidade"),
+                _ => (Geometry::Polygon(vec![vec![square(x, y, 0.012)]]), "Lagoa"),
+            };
+            d.push(Some(geometry), vec![Value::Text(name.into())]);
+        }
+        let id = m.add_dataset(d);
+        let l = &mut m.layer_mut(id).unwrap().labels;
+        l.enabled = true;
+        (l.default.weight, l.default.placement) = (weight, LabelPlacement::Center);
+        l.default.repel = (weight == 1).then(rustgis_map::LabelRepel::default);
+    }
+    let labels = render(&mut m, &view()).unwrap().labels;
+    let lined = |name: &str| labels.iter().filter(|l| l.text == name).map(|l| l.collide.callout.is_some()).collect::<Vec<_>>();
+    assert_eq!((lined("Cidade"), lined("Lagoa")), (vec![false; 4], vec![true; 4]));
+}
+
 /// A label raised onto its block's roof, or lifted onto the relief, takes its polygon along: it is
 /// as much over it as on the ground.
 #[test]
@@ -283,6 +309,20 @@ fn a_line_that_no_route_is_known_to_be_clear_for_stays_as_placed() {
     assert!(![aimed, relative].contains(&drawn(&[(mid[0] + 8.0, mid[1])], None, 1_000)), "in the way of the first");
     assert_eq!(drawn(&[(mid[0] + 8.0, mid[1])], None, 1), relative, "not looked for");
     assert_eq!(drawn(&[(from[0] + 8.0, from[1] - 12.0)], None, 1_000), relative, "in the way of both");
+}
+
+/// A label whose feature is as near its letters as a line ends keeps the line it was placed with.
+#[test]
+fn a_line_too_short_to_take_to_the_letters_stays_as_placed() {
+    let l = PlacedLabel { size: 12.0, ..crate::tests::label("jgpqy", 200.0, None, 0.0) };
+    let [x0, _, x1, y1] = label_extent(&l).unwrap();
+    for i in 0..=20u8 {
+        // (The tails reach under the text's box.)
+        let from = [x0 + (x1 - x0) * f32::from(i) / 20.0, y1 + 1.0];
+        let placed = callout_line(&text_edges(&l), from).unwrap();
+        let line = label_line::Letters::of(&l).line(placed, None, |_| true).unwrap_or_else(|| panic!("none from {from:?}"));
+        assert!((line[2] - line[0]).hypot(line[3] - line[1]) >= 0.5, "{line:?}");
+    }
 }
 
 /// A polygon with a place the tilted view doesn't reach is not told by the rest of it: the name
