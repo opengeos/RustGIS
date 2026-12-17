@@ -337,6 +337,33 @@ rather than drawing every outline. By command:
 layer.mergeFeatures={"layer":"Parcels","on":true}
 ```
 
+### Fill outside
+
+**Fill outside** in the Symbology pane fills a polygon layer's map outside its polygons rather than
+the polygons themselves, for a mask around a study area: each class's polygons are cut out of the
+view, and the rest of it is filled with the class's symbol, its fill, patterns and effects. The
+fill reaches the edges of the view, of an export and of a print layout's map, turned or not. Each
+feature keeps its outline; with **Merge features** on as well, the polygons of a class are merged
+first and only the merged edges are outlined. As QGIS draws it, a hole in a polygon is outside it
+and filled, and so is where two polygons of a class overlap, unless the layer merges them. Under
+Single Symbol the layer is filled even with none of its polygons in view; under Unique Values or
+Graduated Colors a class is filled while one of its polygons is in view, each class over the one
+before it in the class list, so a class shows only inside the polygons of the classes after it.
+Selection, identify, labels and editing keep the polygons themselves.
+
+As with merging, a layer styled feature by feature (symbols by expression, sizes by a field,
+Proportional Symbols) or extruded draws its polygons filled, the setting kept, and so do a layer
+read in place from its file and the globe; the pane says so, and a notice
+([`approximated.polygons-inverted`](loss-codes.md#approximated.polygons-inverted)). The rings cut
+out of the view are copied for each drawing: a layer whose rings in view have more vertices than
+memory allows copying draws its polygons filled too; zoom in, or filter or clip it. A project with
+such a layer records it (`polygons-inverted`), so a RustGIS release that can't draw it refuses the
+project rather than filling the study area itself. By command:
+
+```text
+layer.invertPolygons={"layer":"Study area","on":true}
+```
+
 ### Edit a class
 
 With Unique Values or Graduated Colors — and on rasters drawn with Unique Values, Colormap or
@@ -949,7 +976,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   label's colour, over its halo. Labels along lines and labels with an icon aren't moved
   (`labels.placement={"layer": "Cities", "callout": 60}`; `true` keeps the length, `false` turns
   them off).
-- **Repel** (by command): a point's or a polygon's labels that crowd are moved apart together, as
+- **Repel** (Labeling pane › Position › **Move crowded labels apart**): a point's or a polygon's
+  labels that crowd are moved apart together, as
   R's ggrepel does in a plot, not one at a time. The labels are placed as usual first, callouts
   included. Then the labels of classes that repel, whatever their layer, that were left out or put
   at another of their positions, and those round them (also one a callout moved), start again at
@@ -974,10 +1002,16 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
     or an empty object turns repel on with those. These are the defaults, with lengths in points of
     1/96 inch, as a symbol's. A value out of its range is refused:
     `"repel": {"boxPadding": 2, "pointPadding": 1, "direction": "both", "maxOverlaps": 10, "minSegment": 4, "maxIterations": 2000, "breaks": 3}`.
+    The pane has three of them under the box while it is ticked: **Direction** (`direction`),
+    **Most lines** (`breaks`) and **Line from** (`minSegment`). The other four (`boxPadding`,
+    `pointPadding`, `maxOverlaps` and `maxIterations`) are set by command only, and the pane's
+    changes keep them. Turning repel off forgets them all: turned on again, it starts from the
+    defaults (Undo brings them back).
 
     - **boxPadding** (0 to 50): the room two moved labels keep between them, besides their
       clearances.
-    - **pointPadding** (0 to 50): more room a label keeps off the other points.
+    - **pointPadding** (0 to 50): more room a label keeps off the points of other labelled
+      features.
     - **direction**: `"x"` or `"y"` moves the labels along that axis only, for a row or a column of
       names.
     - **maxOverlaps** (0 to 1000): a label crowded where it starts by more than this many others

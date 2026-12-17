@@ -5267,8 +5267,11 @@ impl RustGisApp {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, "map.exportBlock", params).inspect_err(|e| self.command_failed(id, e, mark));
             }
-            // Table exports, field packages and STAC downloads can all work on large inputs.
-            if let Some(command) = ["share.exportTable", "offline.package", "stac.download"].into_iter().find(|c| *c == id) {
+            // Table exports, field packages and STAC downloads can all work on large inputs; an
+            // animation draws up to 3,000 frames (#4600).
+            if let Some(command) =
+                ["share.exportTable", "offline.package", "stac.download", "animation.export"].into_iter().find(|c| *c == id)
+            {
                 let mark = self.session.notice_mark();
                 return exportjob::start(self, command, params).inspect_err(|e| self.command_failed(id, e, mark));
             }
@@ -5664,11 +5667,15 @@ impl RustGisApp {
 
     /// Applies the engine-held background tool owner, then records the completed operation.
     pub(crate) fn finish_gp(&mut self, id: u64) -> rustgis_engine::CmdResult {
-        let result = self.session.finish_gp(id);
-        if result.is_ok() {
-            self.record_step("gp.finish", &json!({"id":id}), None);
-        }
-        result
+        // A tool landing mid-drag records the committed colour in its Undo step, as any command
+        // does: the drag preview is taken out first (#4604).
+        panes::without_drag_previews(self, true, |app| {
+            let result = app.session.finish_gp(id);
+            if result.is_ok() {
+                app.record_step("gp.finish", &json!({"id":id}), None);
+            }
+            result
+        })
     }
 
     /// Applies a workflow's admitted raster completion, checked against the parameters it was
@@ -5799,6 +5806,19 @@ impl RustGisApp {
         let Some(spec) = self.session.registry.get(id).filter(|c| c.mutates || id == "share.exportTable").copied() else { return };
         if id == "edit.applyShapeConversion" {
             self.session.notify(tl!("Shape conversion isn't recorded: its preview belongs to this session. Convert the polygon explicitly after reopening the project."), false);
+            return;
+        }
+        // Pasting uses what was copied earlier in this session, which a task doesn't keep: replayed
+        // after a restart it fails, and after another copy it pastes that instead (#4606). Said once.
+        if matches!(id, "layer.pasteSymbology" | "layer.paste") {
+            if !self.ws.recording_paste_said {
+                self.ws.recording_paste_said = true;
+                let text = crate::i18n::fmt(
+                    "{command} isn't recorded: what was copied belongs to this session. Apply a saved style or add the layer again instead.",
+                    &[("command", tl_raw!(spec.label))],
+                );
+                self.session.notify(text, false);
+            }
             return;
         }
         // A summary the web app read, added once it landed (#3883): the call that started it is
@@ -7410,6 +7430,7 @@ impl RustGisApp {
                     self.ws.recording_undo_said = false;
                     self.ws.recording_shared_said.clear();
                     self.ws.recording_key_said = false;
+                    self.ws.recording_paste_said = false;
                     self.ws.record_name.clear();
                     return Ok(json!({"recording": true, "steps": 0}));
                 }
@@ -7721,6 +7742,10 @@ impl RustGisApp {
                 if self.services.download.is_some() {
                     return Err("exporting animations needs the desktop app".into());
                 }
+                // Another export still running refuses it before the file is picked. The frames are
+                // drawn on a thread of their own, as Export Orbit's are.
+                #[cfg(not(target_arch = "wasm32"))]
+                exportjob::idle(self)?;
                 let name = format!("{} animation.zip", self.session.map().name);
                 let owner = dialogs::MapOwner::of(&self.session);
                 return self.ask_save(&name, &["zip"], tl!("PNG frames (zip)"), move |app, picked| {
@@ -11987,6 +12012,27 @@ mod record_tests {
         }
         let kept: Vec<_> = app.ui.downloads.iter().map(|d| d.params["crs"].clone()).collect();
         assert_eq!(kept, overrides);
+    }
+
+    /// Paste Symbology and Paste Layers use what was copied in this session, which a task doesn't
+    /// keep: they aren't recorded, and that is said once (#4606).
+    #[test]
+    fn pasting_what_was_copied_is_not_recorded() {
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        app.record_step("layer.copySymbology", &json!({"layer": 1}), None);
+        let before = app.session.notices.len();
+        app.record_step("layer.pasteSymbology", &json!({"layer": 2}), None);
+        app.record_step("layer.paste", &json!({}), None);
+        app.record_step("layer.pasteSymbology", &json!({"layer": 3}), None);
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert!(steps.iter().all(|s| !s.command.starts_with("layer.paste")), "{steps:?}");
+        assert_eq!(app.session.notices.len() - before, 1, "{:?}", app.session.notices);
+        // Recording again says it again; a recording without a paste says nothing.
+        app.ws.recording_paste_said = false;
+        let quiet = app.session.notices.len();
+        app.record_step("layer.copySymbology", &json!({"layer": 1}), None);
+        assert_eq!(app.session.notices.len(), quiet);
     }
 
     /// A window read off the frame is a step all the same: the command that reads it, with its box,

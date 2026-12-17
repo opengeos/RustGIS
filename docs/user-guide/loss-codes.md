@@ -230,6 +230,11 @@ Opening a project or importing a map, layer, group or style also reports line st
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
+For a label expression dropped while opening a project, or importing a map, layer or style file, shorten it to
+10,000 characters or fewer, or cut its list to at most four entries. One way is to split it across label classes
+whose clauses take different features; hide the Default class or give it a clause too, since it otherwise takes
+every feature.
+
 ### `dropped.glyph` { #dropped.glyph }
 
 Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.
@@ -742,6 +747,14 @@ Symbol levels were drawn less strictly than set: part of a layer was drawn a fea
 
 **What to do:** Where the overlap matters, filter or clip the layer to fewer features, or draw those features without displacement, or as a layer of their own above the rest; for a symbol's outlines left out, draw them as a line layer of the polygons' outlines.
 
+### `approximated.polygons-inverted` { #approximated.polygons-inverted }
+
+A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying.
+
+**Where you see it:** drawing a map or exporting it with **Fill outside** on (`layer.invertPolygons`) for a layer read in place from its file, styled feature by feature, extruded or with too many vertices in view, or on the globe.
+
+**What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features.
+
 ### `approximated.merged-features` { #approximated.merged-features }
 
 A layer set to merge its features drew them apart, each with its own outline or line ends: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or its lines and polygons have more vertices than memory allows merging.
@@ -890,7 +903,8 @@ such pages are.
 
 Labels of a class that moves its crowded labels apart (repel) were placed one at a time, as a class that doesn't repel places them: labels along a line, turned, curved, moved by hand, all shown or whose duplicates are removed, crowded labels past the 300 one drawing moves apart together, crowded labels whose feature is out of sight in a tilted view, and crowded labels whose moving apart took more work than one drawing allows. Or crowded names were left out before every way to break them into lines was tried, as that took more work than one drawing allows.
 
-**Where you see it:** a drawing or export of a map whose label class has `repel` set. One notice
+**Where you see it:** a drawing or export of a map whose label class has `repel` set (Labeling pane ›
+Position › **Move crowded labels apart**). One notice
 names each layer whose labels along a line, turned, curved, moved by hand, all shown or with
 duplicates removed weren't moved apart; another counts the crowded labels past the first 300 of a
 drawing; a third counts the crowded labels left when moving them apart took more work than one

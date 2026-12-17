@@ -764,7 +764,9 @@ Tab, Enter, Space and arrow key bindings can override their usual keyboard navig
 Click a displayed key to remove it, **Reset {key}** (for example, **Reset Ctrl+T**) to restore a default key, or **Reset All** to restore
 all defaults. These changes are saved as a user preference on this device. Copy, Cut and Paste stay
 fixed. While typing, shortcuts without Ctrl/⌘ are paused, including Shift and Alt combinations. During
-first-person navigation, unmodified shortcuts are paused except Escape, Home and Delete. Browsers may
+first-person navigation, unmodified shortcuts are paused, except Escape, Home and Delete, while the
+map has the keys, and W A S D Q E walk the map only then; in a layout, the attribute table and the
+Layers pane they work as usual. Browsers may
 reserve some shortcuts. In Command Search, right-click a command and choose **Keyboard Shortcuts**
 to open it in the editor. If saved preferences are unreadable or exceed the supported limits, the
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
@@ -876,7 +878,8 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
           step replays on that layer whichever is selected then; where two layers share a name it
           replays on the first, so rename one first (the recording says so). A command holding a password, key or token (a database
           connection, a signed address) isn't recorded, nor is data added from a download, which is
-          kept for the session only. A plain `key` parameter that doesn't read as an access key (a
+          kept for the session only, nor are Paste Symbology and Paste Layers, which use what was
+          copied in the session. A plain `key` parameter that doesn't read as an access key (a
           field or a lookup key, say) is recorded, and the recording warns that it might be one:
           delete that step before sharing the task if it is.
     - **Edit Steps** gives each step ▲ ▼ to reorder it, **Edit** for its title and instructions, and
@@ -898,6 +901,10 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   follow. That scale stops at the map's farthest and closest zooms: a frame far smaller than a
   view already zoomed out near the farthest shows only the middle of the view, cut on one side
   or both, which the export says (`dropped.view-extent`), as Export Map, Export Orbit and the time animation do for theirs, and a frame larger than a view at the closest zoom shows more ground round it. A frame whose centre the map's projection can't place, such as one on the way to a keyframe outside a UTM zone, ends the export with an error naming the keyframes it falls between; nothing is written.
+  The frames are drawn from a copy of the map made as the export starts. In the desktop app **Export** draws them
+  in the background, so the window stays free: the status bar shows the export, how far it has come
+  and **Cancel**, which stops it between frames and writes nothing, so a file already at that path
+  stays as it was. From a script or the command line the command runs to its end before it answers.
   Between two keyframes the view turns the short way round (from 350° to 10° it turns 20°
   through north) and tilts as smoothly as it moves. A keyframe added before RustGIS kept bearing
   and pitch follows the view's own as it is when the animation plays or is exported. A project
