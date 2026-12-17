@@ -2980,39 +2980,36 @@ fn line_of_sight(s: &mut Session, p: &Value) -> CmdResult {
     // meridian on the equator) has no ground there, so it counts as hidden, and the points along
     // it can't be measured on the grid: said too.
     let on_grid = rasterops::cells_on_path(&dem, &pts);
-    // Points off the raster or on no-data count as hidden, and that is said (#4593), but not where
-    // the notice below already says that part of the line has no ground.
+    // Points off the raster or on no-data count as hidden, and that is said (#4593): in one notice
+    // with what is said of the points' spacing.
     let none = prof.iter().filter(|p| p.2.is_none()).count();
-    if none > 0 && on_grid.is_some() {
-        s.notify_loss(
-            rustgis_data::loss::LossCode::ApproximatedSightLine,
-            format!(
-                "{dem_name}: {none} of the {} points Line Of Sight reads along the line are off the elevation raster or on no-data, so they have no ground: they count as hidden, and nothing there hides what is behind it",
-                prof.len()
-            )
-            .into(),
-        );
-    }
-    let said = on_grid.map_or_else(|| Some(format!(
-        "{dem_name}: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart",
+    let no_ground = (none > 0 && on_grid.is_some()).then(|| {
+        format!(
+            "{none} of the {} points Line Of Sight reads along the line are off the elevation raster or on no-data, so they have no ground: they count as hidden, and nothing there hides what is behind it",
+            prof.len()
+        )
+    });
+    let spacing = on_grid.map_or_else(|| Some(format!(
+        "part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at {} points along the line, which can be more than a cell apart, and {none} of them have no ground, any off the raster or on no-data among them",
         prof.len()
     )), |(cells, widest)| {
         if cells >= cap as u64 {
             let apart = prof.last().map_or(0.0, |p| p.0) / prof.len().saturating_sub(1).max(1) as f64;
             Some(format!(
-                "{dem_name}: the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
+                "the line is {cells} cells long, but Line Of Sight reads the ground at no more than {cap} points along it, one for each {} m of its length, so a ridge narrower than that can be missed",
                 metres_apart(apart)
             ))
         } else {
             (widest > 1.01).then(|| {
                 format!(
-                    "{dem_name}: Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
+                    "Line Of Sight reads the ground at no more than {cap} points along a line, spread evenly in longitude and latitude, and the elevation raster's scale changes so much along this one, {cells} cells long, that they are up to {widest:.2} cells apart in places, so a ridge narrower than that can be missed"
                 )
             })
         }
     });
-    if let Some(said) = said {
-        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, said.into());
+    let said: Vec<String> = no_ground.into_iter().chain(spacing).collect();
+    if !said.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedSightLine, format!("{dem_name}: {}", said.join("; ")).into());
     }
     // Visible and hidden stretches as separate lines.
     let mut ds = Dataset::new(name, GeometryType::Polyline, vec![Field::new("visible", FieldType::Boolean)]);

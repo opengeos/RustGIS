@@ -2018,18 +2018,22 @@ impl Raster {
         let edge = self.edge_cols();
         let on_grid = |x: &f64| (-edge..=f64::from(self.width) + edge).contains(x);
         let turned = |turn: f64| [x.rem_euclid(turn), x.rem_euclid(turn) - turn].into_iter().find(on_grid);
-        let x = if on_grid(&x) { x } else { self.turn_cols().and_then(turned).unwrap_or(x) };
+        // One turn wide: its columns go round, so its two edges are one place.
+        let full = self.full_turn_width();
+        let x = match full {
+            Some(w) => x.rem_euclid(w as f64),
+            None if on_grid(&x) => x,
+            None => self.turn_cols().and_then(turned).unwrap_or(x),
+        };
         // The nearest column, read where the four cells don't all have a value: the edge's is the
         // one inside it.
         let near = (x - 0.5).round() as i64;
-        let near = if on_grid(&x) { near.clamp(0, (i64::from(self.width) - 1).max(0)) } else { near };
+        let near = if full.is_none() && on_grid(&x) { near.clamp(0, (i64::from(self.width) - 1).max(0)) } else { near };
         let (x, y) = (x - 0.5, y - 0.5);
         let (c0, r0) = (x.floor() as i64, y.floor() as i64);
         let (fx, fy) = (x - c0 as f64, y - r0 as f64);
-        // One turn wide: its columns go round.
-        let turn = self.full_turn_width();
         let v = |c: i64, r: i64| {
-            let c = turn.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
+            let c = full.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
             self.value(band, c, r).map(f64::from)
         };
         match (v(c0, r0), v(c0 + 1, r0), v(c0, r0 + 1), v(c0 + 1, r0 + 1)) {
@@ -4071,6 +4075,11 @@ pub(crate) mod tests {
         for (lon, value) in [(155.0, Some(0.0)), (195.0, Some(4.0)), (-165.0, Some(4.0)), (145.0, None), (-145.0, None), (0.0, None)] {
             assert_eq!(at(&pacific, lon), value, "{lon}");
         }
+        // From -180° to 220°, with no data at 190° to 200°: the cell at 195° is there and has none, so
+        // the one at -165° isn't read for it.
+        let mut wide = grid(-180.0, 40);
+        wide.nodata = Some(37.0);
+        assert_eq!((at(&wide, 195.0), at(&wide, -165.0), at(&wide, 205.0), at(&wide, 225.0)), (None, Some(1.0), Some(38.0), Some(4.0)));
         // A grid that ends at 180° has -180° on its edge too, and the ground past it is still off it;
         // so on one that starts at -180°, and on either in longitude/latitude.
         let lonlat = |west: f64| {
@@ -4086,6 +4095,13 @@ pub(crate) mod tests {
             let read = [180.0, -180.0, 180.0 - 1e-12, 179.8, -180.2, 170.0].map(|lon| at(&r, lon));
             assert_eq!(read, [Some(0.0), Some(0.0), Some(0.0), None, None, None], "{:?}", r.crs);
         }
+        // On one going all the way round in longitude/latitude, 180° and -180° read one cell where
+        // the four round them don't all have a value.
+        let gt = GeoTransform { origin_x: -180.0, origin_y: 10.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let mut data: Vec<f32> = (0..72).map(|i| (i % 36) as f32).collect();
+        (data[0], data[36]) = (-9.0, -9.0);
+        let round = Raster::new("w", 36, 2, vec![data], gt, Crs::LonLat, Some(-9.0), ColorHint::Gray, "Float32").unwrap();
+        assert_eq!([180.0, -180.0, 540.0, -179.0].map(|lon| at(&round, lon)), [Some(35.0), Some(35.0), Some(35.0), None]);
         // A world grid of 1 km cells whose edges are given to the centimetre, 3 mm short of 180°.
         let cell = 2.0 * 20_037_508.34 / 40_000.0;
         let gt = GeoTransform { origin_x: -20_037_508.34, origin_y: cell, pixel_width: cell, pixel_height: -cell };

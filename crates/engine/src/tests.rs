@@ -46658,7 +46658,8 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
         )]
     );
     // A target 90° east of UTM 31N's meridian on the equator has no place in its system (#1925):
-    // what is read there, and how, is said.
+    // what is read there, and how, is said, with the points that have no ground: those on the way,
+    // which have a place but off the raster, and those without one.
     let mark = s.notice_mark();
     let los = s.run("analysis.lineOfSight", &json!({"layer": "fits", "from": ends.0, "to": [93.0, 0.0], "observerHeight": 1000})).unwrap();
     assert_eq!(los["visible"], false);
@@ -46666,7 +46667,7 @@ fn line_of_sight_sees_the_wall_a_viewshed_sees_on_a_long_line() {
     assert_eq!(
         said,
         [(
-            "fits: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at 400 points along the line, which can be more than a cell apart".to_string(),
+            "fits: part of the line has no place in the elevation raster's coordinate system, so Line Of Sight reads no ground there and counts it hidden, and it can't measure the line on the grid: it reads the ground at 400 points along the line, which can be more than a cell apart, and 399 of them have no ground, any off the raster or on no-data among them".to_string(),
             Some(rustgis_data::loss::LossCode::ApproximatedSightLine)
         )]
     );
@@ -46742,6 +46743,14 @@ fn lines_say_how_many_of_their_points_have_no_elevation() {
     let counted = format!("Profile Along Selected Lines: {none} of 200 points along the lines are off");
     assert!(none > 10 && all.len() == 1 && all[0].1.starts_with(&counted), "{none}: {all:?}");
 
+    // On to 120° E, 10,920 cells: its points are more than a cell apart too, said in the same notice.
+    // 18 of them, 109.195°/9,999 apart, are short of 11° E.
+    let mark = s.notice_mark();
+    s.run("analysis.lineOfSight", &json!({"layer": "dem", "from": [10.805, 0], "to": [120, 0], "observerHeight": 60})).unwrap();
+    let both = said(&s, mark);
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert!(both[0].1.starts_with("dem: 9982 of the 10000 points Line Of Sight reads along the line are off"), "{both:?}");
+    assert!(both[0].1.contains("hides what is behind it; the line is 10920 cells long, but"), "{both:?}");
     // From 10.805° to 11.195°, half of it past the raster's east edge at 11° E.
     let mark = s.notice_mark();
     let los =

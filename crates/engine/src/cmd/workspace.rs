@@ -253,20 +253,16 @@ pub fn commands() -> Vec<C> {
             }
             let profiled: Vec<&[Coord]> = lines.iter().take(MAX_PROFILED_LINES).map(Vec::as_slice).collect();
             // The ground under all of them read once, and said once.
-            let (r, name) = ground(s, p, &profiled, "Profile Along Selected Lines")?;
+            let r = ground(s, p, &profiled, "Profile Along Selected Lines")?;
             let read: Vec<(Value, (usize, usize))> = profiled.iter().map(|l| profile_on(&r, p, l)).collect::<Result<_, _>>()?;
-            let of_all = read.iter().fold((0, 0), |(none, of), (_, r)| (none + r.0, of + r.1));
+            let of_all = read.iter().fold((0, 0), |(none, of), (_, n)| (none + n.0, of + n.1));
             let along = if read.len() == 1 { "the line" } else { "the lines" };
-            say_no_elevation(s, &name, "Profile Along Selected Lines", along, of_all);
             let out = read.into_iter().map(|(out, _)| out).collect();
-            if unplaced > 0 {
-                s.say(rustgis_data::loss::Note::loss(
-                    rustgis_data::loss::LossCode::DroppedCalculationResult,
-                    format!(
-                        "Profile Along Selected Lines: {unplaced} line(s) have a place that can't be given in longitude/latitude, so they get no profile"
-                    ),
-                ));
-            }
+            // What has no elevation, points and whole lines, in one notice.
+            let unplaced = (unplaced > 0)
+                .then(|| format!("{unplaced} line(s) have a place that can't be given in longitude/latitude, so they get no profile"));
+            let said: Vec<String> = no_elevation(s, p, along, of_all).into_iter().chain(unplaced).collect();
+            say_missing(s, "Profile Along Selected Lines", &said);
             Ok(Value::Array(out))
         }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
@@ -611,43 +607,47 @@ fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Ra
 }
 
 /// The elevation raster `layer` names under `paths`, as [`super::workflows::ground_along`] reads it
-/// for `command`: for a layer read in place from a file, the part of its file under them (#4597);
-/// with the layer's name.
-fn ground(s: &mut Session, p: &Value, paths: &[&[Coord]], command: &str) -> Result<(super::workflows::Read, String), String> {
+/// for `command`: for a layer read in place from a file, the part of its file under them (#4597).
+fn ground(s: &mut Session, p: &Value, paths: &[&[Coord]], command: &str) -> Result<super::workflows::Read, String> {
     if paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
         return Err("a coordinate is not a number".into());
     }
     let layer = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
     let input = super::workflows::Input::of_layer(layer)?;
-    let name = input.layer_name().to_string();
-    Ok((super::workflows::ground_along(s, &input, &super::workflows::Along::of(paths), command)?, name))
+    super::workflows::ground_along(s, &input, &super::workflows::Along::of(paths), command)
 }
 
 /// An elevation profile along `path`, read for `command` ([`ground`]).
 fn profile(s: &mut Session, p: &Value, path: &[Coord], command: &str) -> CmdResult {
-    let (r, name) = ground(s, p, &[path], command)?;
+    let r = ground(s, p, &[path], command)?;
     let (out, read) = profile_on(&r, p, path)?;
-    say_no_elevation(s, &name, command, "the line", read);
+    let said = no_elevation(s, p, "the line", read);
+    say_missing(s, command, said.as_slice());
     Ok(out)
 }
 
-/// Says how many points of what `command` read on `layer` along its line or lines (`along`) have no
-/// elevation (#4593): `read` is how many have none, and how many there are ([`profile_on`]).
-fn say_no_elevation(s: &mut Session, layer: &str, command: &str, along: &str, read: (usize, usize)) {
-    let (none, of) = read;
-    if none > 0 {
-        s.notify_loss(
-            rustgis_data::loss::LossCode::DroppedCalculationResult,
-            format!(
-                "{command}: {none} of {of} points along {along} are off the elevation raster {layer} or on no-data, so they have no elevation, and the minimum, maximum, gain and loss leave them out"
-            )
-            .into(),
-        );
+/// How many points read along the line or lines (`along`) of a profile command run with `p` have no
+/// elevation (#4593), when any has none: `read` is how many have none, and how many there are
+/// ([`profile_on`]).
+fn no_elevation(s: &Session, p: &Value, along: &str, (none, of): (usize, usize)) -> Option<String> {
+    if none == 0 {
+        return None;
+    }
+    let layer = super::given_layer(s.map(), p, "layer").and_then(Result::ok).map_or_else(String::new, |l| format!(" {}", l.name));
+    Some(format!(
+        "{none} of {of} points along {along} are off the elevation raster{layer} or on no-data, so they have no elevation, and the minimum, maximum, gain and loss leave them out"
+    ))
+}
+
+/// Says in one notice what a profile `command` has no elevation for, if anything.
+fn say_missing(s: &mut Session, command: &str, said: &[String]) {
+    if !said.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalculationResult, format!("{command}: {}", said.join("; ")).into());
     }
 }
 
 /// An elevation profile of `r` along `path`, with its summary, and how many of its points have no
-/// elevation, of how many ([`say_no_elevation`]).
+/// elevation, of how many ([`no_elevation`]).
 fn profile_on(r: &rustgis_data::raster::Raster, p: &Value, path: &[Coord]) -> Result<(Value, (usize, usize)), String> {
     if path.iter().any(|c| !c.is_finite()) {
         return Err("a coordinate is not a number".into());
