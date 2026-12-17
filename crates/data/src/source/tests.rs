@@ -4504,11 +4504,11 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
     let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":[]}}}"#;
     let ring = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
     let (point, polygon) = (Geometry::Point(Coord::new(2.0, 2.0)), Geometry::Polygon(vec![vec![ring]]));
-    let said = |members: &[&Geometry]| {
+    let said_raw = |root: u8, members: &[Vec<u8>]| {
         let collection = |b: &mut Vec<u8>| {
-            *b = vec![1, 7, 0, 0, 0];
+            *b = vec![1, root, 0, 0, 0];
             b.extend(u32::try_from(members.len()).unwrap().to_le_bytes());
-            members.iter().for_each(|g| b.extend(wkb::encode(g)));
+            b.extend(members.concat());
         };
         let file = write_index_and_vectors_with(geo, None, collection);
         let source = open_bytes("c.parquet", file, None).unwrap();
@@ -4525,13 +4525,22 @@ fn a_geoparquet_collection_of_several_kinds_says_what_it_loses() {
         assert_eq!(of(&source.read_complete_extent(&area).unwrap().notes), whole);
         whole
     };
+    let said = |members: &[&Geometry]| said_raw(7, &members.iter().map(|g| wkb::encode(g)).collect::<Vec<_>>());
     let notes = said(&[&point, &polygon]);
-    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature is a collection of which only some parts are kept")), "{notes:?}");
+    assert!(matches!(notes.as_slice(), [n] if n.contains("1 feature has several parts, of which only some are kept")), "{notes:?}");
     assert!(said(&[&point, &point]).is_empty());
     let line = |n: usize| Geometry::Line(vec![vec![Coord::new(0.0, 0.0); n]]);
     for with in [&[&point, &line(1)][..], &[&line(2), &line(1)], &[&point, &line(2)]] {
         assert_eq!(said(with), notes, "{with:?}");
     }
+    // Also of a multipart line.
+    let line = |n: usize| {
+        let mut bytes = vec![1, 2, 0, 0, 0, n as u8, 0, 0, 0];
+        bytes.extend((0..2 * n).flat_map(|v| (v as f64).to_le_bytes()));
+        bytes
+    };
+    assert_eq!(said_raw(5, &[line(2), line(1)]), notes);
+    assert!(said_raw(5, &[line(2), line(2)]).is_empty());
 }
 
 /// A GeoParquet whose columns RustGIS has no field type for (a decimal too wide for a 64-bit

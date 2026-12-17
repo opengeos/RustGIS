@@ -132,11 +132,22 @@ pub fn has_zm(bytes: &[u8]) -> bool {
     ty & 0xC000_0000 != 0 || (ty & 0x0FFF_FFFF) / 1000 > 0
 }
 
-/// Whether [`decode`] keeps only some members of a collection: it keeps those of the first usable
-/// one's kind (points, lines or polygons), and none that is unusable (a line of one vertex).
-pub(crate) fn drops_members(bytes: &[u8]) -> bool {
+/// Whether [`decode`] kept in `kept` only some members of a multipart geometry or a collection: it
+/// keeps those of the first usable one's kind (points, lines or polygons), and none that is unusable
+/// (a line of one vertex).
+pub(crate) fn drops_members(bytes: &[u8], kept: &Geometry) -> bool {
+    let parts = match kept {
+        Geometry::Point(_) => 1,
+        Geometry::MultiPoint(v) => v.len(),
+        Geometry::Line(v) => v.len(),
+        Geometry::Polygon(v) => v.len(),
+    };
     let read = || Reader { b: bytes, pos: 0 };
-    read().head().is_some_and(|h| h.ty == 7) && read().kinds(0).is_some_and(|kinds| kinds.count_ones() > 1 || kinds & UNUSABLE != 0)
+    let mut root = read();
+    let Some(h) = root.head() else { return false };
+    // A multipart geometry that kept them all, as nearly every one does, isn't read again.
+    let some = h.ty == 7 || matches!(h.ty, 4..=6) && root.count(h, 5) != Some(parts);
+    some && read().kinds(0).is_some_and(|kinds| kinds.count_ones() > 1 || kinds & UNUSABLE != 0)
 }
 
 /// Encoded width: 16 bytes per coordinate, 4 per count and 5 per geometry head.

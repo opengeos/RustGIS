@@ -1086,7 +1086,7 @@ impl ParquetSource {
         let (mut unread_dates, mut rounded_dates) = (Vec::new(), Vec::new());
         let mut skipped = 0;
         let mut unlocated = 0usize;
-        // Collections of which only some members are kept.
+        // Features that kept only some of their parts.
         let mut part_kept = 0usize;
         let mut starts = Vec::with_capacity(md.num_row_groups());
         let mut first_row = 0u64;
@@ -1163,6 +1163,9 @@ impl ParquetSource {
             }
             let base = starts.get(g).copied().unwrap_or(0);
             let wanted = take.iter().filter(|&&t| t).count();
+            let drops = |k: usize, f: &Feature| {
+                f.geometry.as_ref().zip(geoms.get(k).and_then(|b| b.as_deref())).is_some_and(|(g, b)| wkb::drops_members(b, g))
+            };
             if late {
                 // The geometry test and the sampler choose the rows first; only their attributes
                 // are decoded, and so charged.
@@ -1251,7 +1254,7 @@ impl ParquetSource {
                         }
                     }
                     let before = sample.items.len();
-                    part_kept += usize::from(geoms.get(k).and_then(|b| b.as_deref()).is_some_and(wkb::drops_members));
+                    part_kept += usize::from(drops(k, &feature));
                     sample.keep(feature);
                     thinned |= sample.items.len() <= before;
                 }
@@ -1343,7 +1346,7 @@ impl ParquetSource {
                     attrs.iter().enumerate().map(|(field, col)| col.value(k, field, &mut unread_dates, &mut rounded_dates)).collect();
                 let feature = Feature { id: base.saturating_add(r as u64 + 1), geometry, attrs: values };
                 let (added, before) = (super::memory::feature_bytes(&feature) as u64, sample.items.len());
-                part_kept += usize::from(geoms.get(k).and_then(|b| b.as_deref()).is_some_and(wkb::drops_members));
+                part_kept += usize::from(drops(k, &feature));
                 sample.keep(feature);
                 charge(&sample.items, added, sample.items.len() <= before, g)?;
             }
@@ -1388,7 +1391,7 @@ impl ParquetSource {
         let md = self.reader.metadata();
         let native = extent.and_then(|e| self.reproject.extent_from_lonlat(&e));
         let mut out = Batch { complete: true, ..Batch::default() };
-        // Collections of which only some members are kept.
+        // Features that kept only some of their parts.
         let mut part_kept = 0usize;
         use crate::columns::CellBytes;
         use crate::memory::allocation_block as block;
@@ -1491,7 +1494,7 @@ impl ParquetSource {
                                 out.skipped += 1;
                                 continue;
                             };
-                            part_kept += usize::from(geometry.inside && wkb::drops_members(bytes));
+                            part_kept += usize::from(geometry.inside && wkb::drops_members(bytes, &geometry.geometry));
                             Some(geometry)
                         }
                         None => None,
@@ -1545,7 +1548,7 @@ impl ParquetSource {
                         decoder = decoder.saturating_sub(block(encoded.capacity()));
                     }
                     let decoded = wkb::decode(&encoded).and_then(|geom| self.reproject.place(geom, &req));
-                    let part = decoded.is_some() && wkb::drops_members(&encoded);
+                    let part = decoded.as_ref().is_some_and(|g| wkb::drops_members(&encoded, &g.geometry));
                     drop(encoded);
                     let Some(placed) = decoded else {
                         out.skipped += 1;
@@ -1582,17 +1585,17 @@ impl ParquetSource {
     }
 }
 
-/// What a read says of the `features` whose collection kept only some of its members
+/// What a read says of the `features` that kept only some of their parts
 /// ([`wkb::drops_members`]).
 fn part_kept_note(features: usize) -> Option<crate::loss::Note> {
     let what = match features {
         0 => return None,
-        1 => "1 feature is a collection".to_string(),
-        n => format!("{n} features are collections"),
+        1 => "1 feature has several parts".to_string(),
+        n => format!("{n} features have several parts"),
     };
     Some(crate::loss::Note::loss(
         crate::loss::LossCode::DroppedGeometry,
-        format!("{what} of which only some parts are kept: those that can be read, of the first one's type (points, lines or polygons)"),
+        format!("{what}, of which only some are kept: those that can be read, of the first one's type (points, lines or polygons)"),
     ))
 }
 

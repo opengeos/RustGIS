@@ -2983,7 +2983,7 @@ fn a_vector_output_is_geoparquet_where_the_runners_geojson_moves_it() {
             let (file, own) = ext("buffer_vector", "vector", &f, &path);
             assert_eq!(file, parquet, "{epsg} {kind}");
             let there = |c: Crs| c.transformer().unwrap().to_lonlat(Coord::new(x, y)).unwrap();
-            assert!(metres_apart(there(own.unwrap()), there(crs.unwrap())) < 0.01, "{epsg} {kind}: {own:?}");
+            assert!(wgs84_distance_m(there(own.unwrap()), there(crs.unwrap())) < 0.01, "{epsg} {kind}: {own:?}");
             assert_eq!(ext("reproject_vector", "vector", &f, &path).0, geojson, "{epsg} {kind}");
         }
         let path = dir.file(&format!("s{epsg}.tif"));
@@ -2993,9 +2993,15 @@ fn a_vector_output_is_geoparquet_where_the_runners_geojson_moves_it() {
     // A file in UTM 23S on WGS 84, and one that doesn't say its system where RustGIS looks.
     let path = dir.file("utm.gpkg");
     rustgis_data::io::write_path_in(&square(32723, 600_000.0, 7_800_000.0), Path::new(&path), Crs::from_epsg(32723).unwrap()).unwrap();
-    assert_eq!(ext("buffer_vector", "vector", &f, &path), (geojson, Crs::from_epsg(32723)));
-    let path = dir.file("unknown.geojson");
+    assert_eq!(ext("buffer_vector", "vector", &f, &path), (geojson.clone(), Crs::from_epsg(32723)));
+    let path = dir.file("other.gml");
+    std::fs::write(&path, "<gml/>").unwrap();
+    assert_eq!(ext("buffer_vector", "vector", &f, &path), (parquet.clone(), None));
+    // A GeoJSON is in longitude/latitude, but for one with a `crs`, here after its features.
+    let path = dir.file("plain.geojson");
     std::fs::write(&path, br#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+    assert_eq!(ext("buffer_vector", "vector", &f, &path), (geojson, Some(Crs::LonLat)));
+    std::fs::write(&path, br#"{"type":"FeatureCollection","features":[],"crs":{}}"#).unwrap();
     assert_eq!(ext("buffer_vector", "vector", &f, &path), (parquet, None));
 }
 
@@ -3040,10 +3046,11 @@ fn a_geoparquet_output_is_held_in_its_own_system() {
         assert!(messages.is_empty() && losses.is_empty(), "{messages:?} {losses:?}");
     }
     let (x, y) = (600_000.0, 5_500_000.0);
-    // The inputs' system is ED50 / UTM zone 32N, and the file says ELD79's.
+    // The inputs' system is ED50 / UTM zone 32N, and the file says ELD79's: a loss.
     let wrong = written(2077, x, y);
     let (ds, _, losses) = read_parquet(&parquet_job(Some(crs(23032))), &wrong);
-    assert_eq!((ds.coord_crs(), losses.len()), (crs(23032), 0));
+    assert_eq!(ds.coord_crs(), crs(23032));
+    assert!(matches!(losses.as_slice(), [l] if l.code == LossCode::AssumedCrs && l.text.contains("as EPSG:2077")), "{losses:?}");
     assert!(off_the_square(&ds, 23032, x, y) < 1e-6);
     // The run was given that code, or the inputs' system isn't known: the file's.
     let asked = Job { args: vec![("epsg".into(), Arg::Value(json!(2077)))], ..parquet_job(Some(crs(23032))) };
@@ -3157,13 +3164,17 @@ fn reproject_vector_on_a_file_of_another_datum_is_a_loss() {
         rustgis_data::io::write_path_in(&square(epsg, x, y), Path::new(&path), Crs::from_epsg(epsg).unwrap()).unwrap();
         let first = job_of(&path).unwrap().first.unwrap();
         let there = Crs::from_epsg(epsg).unwrap().transformer().unwrap().to_lonlat(Coord::new(x + 500.0, y + 500.0)).unwrap();
-        assert!(metres_apart(first.center(), there) < 1.0, "{epsg}: {first:?}");
+        assert!(wgs84_distance_m(first.center(), there) < 1.0, "{epsg}: {first:?}");
     }
     // The first point of `REPROJECTED`, where it is, and 60 m south of where it should be.
     let at = |y: f64| Job { first: Some(Extent::new(-0.3, y, -0.3, y)), ..reproject_job(json!(31983)) };
     for nothing in [0.0, 1.4] {
         assert!(reprojected(&at(53.7 + nothing / 111_320.0), REPROJECTED).2.is_empty(), "{nothing}");
     }
+    // The same place on either side of 180 degrees.
+    let edge = Job { first: Some(Extent::new(-180.0, 53.7, -180.0, 53.7)), ..reproject_job(json!(4326)) };
+    let (ds, _, losses) = reprojected(&edge, &String::from_utf8_lossy(REPROJECTED).replace("-0.3", "180.0").into_bytes());
+    assert!((ds.extent().max_x - 180.0).abs() < 1e-9 && losses.is_empty(), "{:?} {losses:?}", ds.extent());
     let (ds, _, losses) = reprojected(&at(53.7 + 60.0 / 111_320.0), REPROJECTED);
     assert_eq!(ds.coord_crs(), Crs::from_epsg(31983).unwrap());
     let [loss] = losses.as_slice() else { panic!("{losses:?}") };
@@ -3184,6 +3195,11 @@ fn reproject_vector_on_a_file_of_another_datum_is_a_loss() {
     rustgis_data::io::write_path_in(&empty, Path::new(&path), Crs::from_epsg(29193).unwrap()).unwrap();
     let job = job_of(&path).unwrap();
     assert!(job.first.is_none() && job.notes.is_empty(), "{:?}", job.notes);
+    // One whose first place has none in longitude/latitude can't be compared.
+    let path = dir.file("nowhere.gpkg");
+    rustgis_data::io::write_path_in(&square(29193, 1e30, 1e30), Path::new(&path), Crs::from_epsg(29193).unwrap()).unwrap();
+    let notes = job_of(&path).unwrap().notes;
+    assert!(matches!(notes.as_slice(), [n] if n.loss == Some(LossCode::ApproximatedDatum)), "{notes:?}");
     // One that doesn't say its system can't be compared.
     let path = dir.file("unsaid.shp");
     rustgis_data::io::write_path_in(&square(29193, 6e5, 7.8e6), Path::new(&path), Crs::from_epsg(29193).unwrap()).unwrap();
@@ -3210,14 +3226,14 @@ fn a_system_without_a_code_is_kept() {
     let path = dir.file("own.tif");
     let raster = square_raster_in(own, 9e5, -9e5);
     std::fs::write(&path, rustgis_data::raster::geotiff::write(&raster, 0).unwrap()).unwrap();
-    assert!(metres_apart(place(path_crs(&path).unwrap()), place(own)) < 0.01);
+    assert!(wgs84_distance_m(place(path_crs(&path).unwrap()), place(own)) < 0.01);
 
     // As the runner writes it: a GeoParquet with the WKT for its system.
     let mut written = rustgis_data::source::parquet::write_in(&square(29193, 9e5, -9e5), Crs::from_epsg(29193).unwrap()).unwrap();
     let with = |crs: Value| geoparquet_with_crs(&written, &crs);
     let bare = wkt.replace(",TOWGS84[-67.35,3.88,-38.22,0,0,0,0]", "");
     let (ds, messages, losses) = read_parquet(&parquet_job(None), &with(json!({"wkt": bare})));
-    let off = metres_apart(place(ds.coord_crs()), place(own));
+    let off = wgs84_distance_m(place(ds.coord_crs()), place(own));
     assert!((10.0..100.0).contains(&off), "{off} {:?}", ds.coord_crs());
     assert!(matches!(losses.as_slice(), [l] if l.code == LossCode::ApproximatedDatum) && messages.is_empty(), "{messages:?} {losses:?}");
     let (ds, _, losses) = read_parquet(&parquet_job(Some(own)), &with(json!({"wkt": bare})));
@@ -3314,7 +3330,7 @@ fn a_system_given_by_a_parameter_counts() {
         path
     });
     let unknown = dir.file("routes.geojson");
-    std::fs::write(&unknown, "{}").unwrap();
+    std::fs::write(&unknown, r#"{"crs":{}}"#).unwrap();
     assert_eq!(listed(tifs.join(";")), (parquet.clone(), sad));
     assert_eq!(listed(unknown), (parquet.clone(), None));
     assert_eq!(listed(path.clone()), (geojson.clone(), Crs::from_epsg(32723)));
