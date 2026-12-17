@@ -538,6 +538,9 @@ pub struct MapView {
     stream_wait: Option<(StreamWait, f64)>,
     /// The last frame waited so: there is a frame still to come ([`MapView::drawing`]).
     stream_waiting: bool,
+    /// A change to what is drawn waits for the moving map to rest: its frame is still to come
+    /// ([`MapView::drawing`]).
+    change_waiting: bool,
     /// Draws a flat map's frames on the UI thread, as the browser does (diagnostics and tests).
     pub inline_frames: bool,
     /// The frame shown has tile pictures still to draw: drawn again.
@@ -653,6 +656,7 @@ impl Default for MapView {
             motion_dropped: false,
             stream_wait: None,
             stream_waiting: false,
+            change_waiting: false,
             inline_frames: false,
             filling: false,
             drape_painted: false,
@@ -731,11 +735,13 @@ impl MapView {
     }
 
     /// Whether an exact frame is being composed off the UI thread, or the frame shown waits for
-    /// streamed reads, tile pictures or full-resolution popup values still to arrive.
+    /// streamed reads, tile pictures or full-resolution popup values still to arrive, or for the
+    /// map to rest before a change is drawn.
     pub fn drawing(&self) -> bool {
         self.tilt_settle.busy()
             || self.motion_frame.busy()
             || self.stream_waiting
+            || self.change_waiting
             || self.filling
             || self.popup.as_ref().is_some_and(|p| p.pixel_read.is_some())
     }
@@ -799,6 +805,7 @@ impl MapView {
         self.kept = None;
         self.stream_wait = None;
         self.stream_waiting = false;
+        self.change_waiting = false;
         self.gpu_frame = None;
         // The frame being drawn is out of date: stopped, so it uploads no scene nobody will show.
         self.tilt_settle.cancel();
@@ -1940,6 +1947,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // the view (moved to the camera below). A scene that doesn't is drawn here as before.
     let defer_moving =
         contents_off && moving && motion.is_none() && !turning && if gpu_vector { scene_holds(app, cam, w, h) } else { has_picture };
+    app.map.change_waiting = stale && !fast_engaged && defer_moving;
     if stale
         && !fast_engaged
         && !motion_off
@@ -9703,8 +9711,11 @@ mod tests {
             assert_eq!(app.map.key, key, "the last frame stands in");
             assert_ne!(app.map.tex_rect, place, "where the camera went");
             assert!(!app.map.tilt_settle.busy(), "until the map rests");
+            assert!(app.map.drawing(), "a snapshot waits for the change's frame");
             stepper.step(&mut app, 0.3);
-            stepper.worker_frame(&mut app)
+            let frame = stepper.worker_frame(&mut app);
+            assert!(!app.map.change_waiting, "the change is drawn");
+            frame
         });
         assert!(pictures[0] == pictures[1], "the worker's frame differs from the one drawn here");
     }
