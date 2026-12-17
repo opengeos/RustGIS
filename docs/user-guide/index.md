@@ -163,7 +163,7 @@ as its format.
 restore the file and open the project again.
 
 For a layer from a database or service: Check that its database or service can be reached, then
-use Log In… on its connection in Data Sources to read it again.
+open the project again. If it needs a login, use Log In… on its connection in Data Sources.
 
 In the browser, which can't reach a file by its path, add the file again with **Add Data**.
 

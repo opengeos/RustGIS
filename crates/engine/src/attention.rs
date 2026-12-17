@@ -36,7 +36,7 @@ impl AttentionKind {
                 id: "source-unreadable",
                 meaning: "RustGIS couldn't read the file or table this layer's data comes from, so the layer stays in the project without its data.",
                 action: "Use Repair Data Source… to point the layer at a readable copy of the data, or restore the file and open the project again.",
-                connection_action: "Check that its database or service can be reached, then use Log In… on its connection in Data Sources to read it again.",
+                connection_action: "Check that its database or service can be reached, then open the project again. If it needs a login, use Log In… on its connection in Data Sources.",
             },
         }
     }

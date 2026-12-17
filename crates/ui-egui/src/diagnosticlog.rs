@@ -191,8 +191,15 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
     }
     if let Some((map, name, action)) = selected {
         if app.session.map().instance_id() != map {
-            let _ = app.run("map.activate", json!({"name": name}));
-            if app.session.map().instance_id() != map {
+            // `map.activate` takes the first map of a name, and a project file can hold two: say so
+            // rather than bring the other one into view.
+            let first = app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&name)).map(|m| m.instance_id());
+            if first != Some(map) {
+                let text = crate::i18n::fmt("Two maps are named {map}. Rename one of them, then try again.", &[("map", &name)]);
+                app.session.notify(text, true);
+                return;
+            }
+            if app.run("map.activate", json!({"name": name})).is_err() {
                 return;
             }
         }
@@ -202,7 +209,9 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
                 params["name"] = json!("repairSource");
                 let _ = app.run("ui.dialog", params);
             }
-            SourceAction::Select(_) => {
+            SourceAction::Select(id) => {
+                // A layer the Layers filter hides stops being the active one on the next frame.
+                crate::panes::reveal_in_filter(app, id);
                 let _ = app.run(action.command(), params);
             }
         }

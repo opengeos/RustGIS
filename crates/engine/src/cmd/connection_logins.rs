@@ -78,7 +78,7 @@ pub(crate) fn resolve_project(s: &mut Session) {
                 }
             }
             for notice in failures.notices(false) {
-                s.notify_text(notice, true);
+                s.notify_source_attention(notice);
             }
         }
     }
@@ -271,7 +271,7 @@ pub(crate) fn notice_landed(s: &mut Session) {
                     super::note_waiting_for(s, Some(&o.key));
                 }
                 for notice in std::mem::take(&mut result.failures).notices(false) {
-                    s.notify_text(notice, true);
+                    s.notify_source_attention(notice);
                 }
             }
         }

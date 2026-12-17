@@ -2591,8 +2591,8 @@ fn notice_hover(notice: &rustgis_engine::Notice) -> String {
 /// and so stops growing (#1755); more than 200 between two frames toast only the 200 kept.
 fn toast_new_notices(app: &mut RustGisApp, now: f64) {
     // The phone still uses source error notices until it has its own Needs attention badge.
-    let shows_attention = app.chrome.is_none();
-    for n in app.session.notices_since(app.map.notices_seen).iter().filter(|n| !shows_attention || !n.is_source_attention()) {
+    let has_attention_badge = app.chrome.is_none();
+    for n in app.session.notices_since(app.map.notices_seen).iter().filter(|n| !has_attention_badge || !n.is_source_attention()) {
         app.map.toasts_made += 1;
         let (text, code) = notice_display(n);
         let details = code.map(|_| n.text.clone());
@@ -3118,6 +3118,8 @@ mod tests {
         app.session.notice_landed_rasters();
         let map = app.session.map().instance_id();
         app.run("map.new", json!({"name": "Second map"})).unwrap();
+        // Select layer clears a filter that hides the layer, or the selection wouldn't last.
+        app.ui.layer_filter = "Countries".into();
         let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(
             |ui, app: &mut RustGisApp| {
                 app.logic(ui.ctx());
@@ -3160,6 +3162,40 @@ mod tests {
         h.get_by_label("Repair Data Source…").click();
         h.run();
         assert_eq!(h.state().dialogs.open, Some("repairSource"));
+    }
+
+    /// A project file can hold two maps of one name, and `map.activate` takes the first: a row of
+    /// the second says so, and leaves the map in view.
+    #[test]
+    fn a_needs_attention_row_of_a_second_map_with_the_same_name_says_why_it_cant_open() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let name = app.session.map().name.clone();
+        app.run("map.duplicate", json!({})).unwrap();
+        let layer = app.session.map_mut().layers.iter_mut().find(|layer| layer.name == "Cities").unwrap();
+        let mut source = rustgis_engine::map::source::SourceLayer::default();
+        source.path = Some("missing-attention-test.geojson".into());
+        source.error = Some(rustgis_engine::data::error::ErrorCode::FileNotFound.message("Missing test file"));
+        layer.source = Some(source);
+        app.session.map_mut().name = name.clone();
+        app.session.project.active_map = 0;
+        app.run("map.new", json!({"name": "In view"})).unwrap();
+        let in_view = app.session.map().instance_id();
+        app.ui.open_right(crate::RightPane::DiagnosticLog);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label("Select layer").click();
+        h.run();
+        assert_eq!(h.state().session.map().instance_id(), in_view);
+        let said = format!("Two maps are named {name}.");
+        assert!(h.state().session.notices.iter().any(|n| n.error && n.text.starts_with(&said)), "{:?}", h.state().session.notices);
     }
 
     /// Command Search runs Export Table through its dialog, once there is a table to export.

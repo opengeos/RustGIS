@@ -5,8 +5,4 @@
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Subject {
     Layer { id: u32 },
-    Feature { layer: u32, fingerprint: String },
-    File { path: String },
-    Parameter { command: String, key: String },
-    Project,
 }
