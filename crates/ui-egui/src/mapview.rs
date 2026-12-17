@@ -1644,8 +1644,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             rustgis_engine::render::sync_view(app.session.map_mut(), &view);
             key.shown = shown_layers(&app.session);
             // A read that changed nothing drawn needs no frame: a layer drawn from its whole file
-            // (`SourceLayer::chunk_source`) reads the view's rows only to select and identify.
-            if let Some(k) = app.map.key.as_mut()
+            // (`SourceLayer::chunk_source`) reads the view's rows only to select and identify. One
+            // that failed does: drawing the file is what clears its error.
+            if !whole_read_failed(app.session.map())
+                && let Some(k) = app.map.key.as_mut()
                 && (Key { sources: k.sources, ..key }) == *k
             {
                 k.sources = key.sources;
@@ -1661,16 +1663,19 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         // Layers drawn from the rows read for the view (a database's) read side by side, and each
         // read that lands is drawn: the first frame waits a moment for them, so that quick ones are
         // drawn together. Not longer: the rest of the map has new ground to show too.
-        app.map.stream_waiting = off_thread && has_frame && reading && !app.map.tilt_settle.busy() && {
+        app.map.stream_waiting = false;
+        if !reading {
+            app.map.stream_wait = None;
+        } else if off_thread && has_frame && !app.map.tilt_settle.busy() {
             let change = (key.rev, key.cam, key.size);
             let since = app.map.stream_wait.filter(|(of, _)| *of == change).map_or(time, |(_, at)| at);
             app.map.stream_wait = Some((change, since));
             let left = STREAM_WAIT_S - (time - since);
             if left > 0.0 {
+                app.map.stream_waiting = true;
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left + 0.01));
             }
-            left > 0.0
-        };
+        }
         if app.map.key != Some(key) && !app.map.tilt_settle.busy() && !app.map.stream_waiting {
             let backend = if gpu_ok { rustgis_engine::render::Backend::GpuLive } else { rustgis_engine::render::Backend::Cpu };
             let upload = gpu_upload(app, gpu_ok);
@@ -1905,7 +1910,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             // As at rest: the reads are this thread's to take in.
             rustgis_engine::render::sync_view(app.session.map_mut(), &view);
             job.shown = shown_layers(&app.session);
-            if fast_engaged && app.map.key.is_some_and(|k| k.shown == job.shown) {
+            if fast_engaged && app.map.key.is_some_and(|k| k.shown == job.shown) && !whole_read_failed(app.session.map()) {
                 // What landed changed nothing drawn, and the scene still holds the view.
                 if let Some(k) = app.map.key.as_mut() {
                     k.sources = key.sources;
@@ -6229,6 +6234,12 @@ fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
         .any(|l| l.source.as_ref().is_some_and(|s| s.is_pending() && s.chunk_source().is_none()))
 }
 
+/// Whether the view's read of a layer drawn from its whole file failed: its next draw clears the
+/// error, or says the file's own.
+fn whole_read_failed(map: &rustgis_engine::map::Map) -> bool {
+    map.layers.iter().any(|l| l.visible && l.source.as_ref().is_some_and(|s| s.error.is_some() && s.chunk_source().is_some()))
+}
+
 /// Whether the frame being drawn for `drawing` is stopped for the change since (`key`) to what is
 /// drawn or to the view's size. Not for a read that landed while others are on their way
 /// (`reading`): stopped by each in turn, no frame would be shown until the last.
@@ -9702,7 +9713,9 @@ mod tests {
         // Taken in before that frame is shown: it still shows, and the next draws the read.
         state.hold(false);
         let view = View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera: app.session.map().camera, sky: true };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while rustgis_engine::render::sync_view(app.session.map_mut(), &view) {
+            assert!(std::time::Instant::now() < end, "the read never landed");
             std::thread::yield_now();
         }
         assert!(stepper.step(&mut app, 0.01).is_some(), "the frame drawn without the read shows");
@@ -9773,7 +9786,9 @@ mod tests {
             stepper.worker_frame(&mut app);
             assert!(reading(&app), "{query}");
             state.hold(false);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while reading(&app) {
+                assert!(std::time::Instant::now() < end, "{query}: the rows never landed");
                 assert_eq!(stepper.step(&mut app, 0.01), None, "{query}");
                 std::thread::yield_now();
             }
@@ -9783,6 +9798,25 @@ mod tests {
             }
             assert_eq!((state.drawn() - drawn, state.reads() - reads), (1, 1), "{query}");
         }
+    }
+
+    /// The view's rows of such a layer failing to read draws the file again, which clears the error:
+    /// it doesn't stay under Needs attention while the map draws the layer.
+    #[test]
+    fn a_failed_read_of_a_layer_drawn_from_its_file_is_recovered_by_drawing_it() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(true);
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        let drawn = state.drawn();
+        state.hold(true);
+        only(&mut app, "k = 1");
+        stepper.worker_frame(&mut app);
+        state.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.hold(false);
+        stepper.settled(&mut app);
+        assert_eq!(state.drawn() - drawn, 2, "once for the query, once for the failure");
+        assert_eq!(app.session.map().layers[0].source.as_ref().unwrap().error, None);
     }
 
     /// Over terrain the settled frame's mesh is finer than the moving drape's (#1523): the

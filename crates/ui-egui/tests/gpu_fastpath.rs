@@ -497,12 +497,17 @@ fn a_tilted_scene_follows_a_camera_that_jumps_away_and_back() {
 
 /// One turn of the mouse wheel over the map, a fraction of a zoom step.
 fn nudge(h: &mut egui_kittest::Harness<'_, RustGisApp>) -> rustgis_ui_egui::rustgis_engine::map::Camera {
+    wheel(h, 2.0)
+}
+
+/// Turns the wheel by `points` over the map's centre for a frame: the camera then.
+fn wheel(h: &mut egui_kittest::Harness<'_, RustGisApp>, points: f32) -> rustgis_ui_egui::rustgis_engine::map::Camera {
     let center = h.state().map.view_rect.expect("map rectangle").0.center();
     h.input_mut().events.extend([
         egui::Event::PointerMoved(center),
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, 2.0),
+            delta: egui::vec2(0.0, points),
             phase: egui::TouchPhase::Move,
             modifiers: Default::default(),
             source: egui::MouseWheelSource::Wheel,
@@ -603,9 +608,15 @@ fn a_read_landing_mid_zoom_is_drawn_off_the_ui_thread() {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let read =
         |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Late").expect("Late").dataset.features.len();
+    // Out and in by turns, and a hair to the side: a new camera each frame, which a slow worker
+    // can't push out of the zoom's range or off the scene.
+    let mut points = -2.0;
     while h.state().map.full_frame_camera() == rested {
         assert!(std::time::Instant::now() < end, "not shown while the map moves");
-        let camera = nudge(&mut h);
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the worker draws meanwhile
+        h.state_mut().session.map_mut().camera.pan_px(0.01, 0.0);
+        let camera = wheel(&mut h, points);
+        points = -points;
         assert_ne!(camera, last, "the map moves");
         assert_eq!(h.state().map.scene_camera(), Some(camera), "the scene follows");
         // A frame drawn here is for this camera, the worker's for an earlier one.
