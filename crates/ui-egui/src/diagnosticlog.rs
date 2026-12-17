@@ -304,6 +304,24 @@ fn time(timestamp_ms: u64) -> String {
     format!("{date} {minute}:{:02} UTC", seconds % 60)
 }
 
+/// Live validation keeps the specific primary readable and the original available for reporting.
+pub(crate) fn invalid_expression(ui: &mut Ui, original: &str, t: &Tokens) {
+    let message = display_message(Severity::Error, false, original);
+    ui.label(RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", message.primary)])).small().color(t.red));
+    expression_details(ui, original);
+}
+
+pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
+    if rustgis_engine::data::error::ErrorCode::from_message(original).is_some() {
+        egui::CollapsingHeader::new(tl!("Technical details")).show(ui, |ui| {
+            ui.add(egui::Label::new(crate::i18n::shaped(original)).wrap().selectable(true));
+            if ui.button(tl!("Copy diagnostics")).clicked() {
+                ui.ctx().copy_text(original.to_string());
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

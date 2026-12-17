@@ -2594,7 +2594,6 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     if app.map.toasts.is_empty() {
         return;
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(250));
     let screen = ctx.content_rect();
     // A shell with its own interface has its bars below the map, the work strip's Cancel among
     // them: the toasts stand at the map's foot, clear of them, each on the one before by its own
@@ -2684,6 +2683,9 @@ pub fn notices(app: &mut RustGisApp, ctx: &egui::Context) {
     // Ordinary transient notices do not withdraw an expanded message.
     if let Some(oldest) = app.map.toasts.iter().rev().filter(|toast| toast.details_open).nth(KEPT_OPEN - 1).map(|toast| toast.id) {
         app.map.toasts.retain(|toast| !toast.details_open || toast.id >= oldest);
+    }
+    if app.map.toasts.iter().any(|toast| !toast.details_open) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     if open_messages {
         app.ui.backstage = false;
@@ -3007,6 +3009,37 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         assert_eq!(stored, text);
         assert_eq!(painted, shown);
+    }
+
+    #[test]
+    fn expanded_toasts_poll_only_when_expiry_is_needed() {
+        use egui_kittest::kittest::Queryable;
+        use std::time::Duration;
+        let mut app = RustGisApp::with_sample();
+        app.session.notify("[error.invalid-expression] Missing a closing parenthesis.\n\nOriginal expression: (1", true);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| super::notices(app, ui.ctx()), app);
+        h.run();
+        h.get_by_label("Technical details").click();
+        h.run();
+        h.remove_cursor();
+        h.run_steps(5);
+        let delay = |h: &egui_kittest::Harness<'_, RustGisApp>| h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(delay(&h), Duration::MAX, "expanded details need no expiry polling");
+        h.state_mut().session.notify("A timed notice", false);
+        h.run_steps(5);
+        assert!(delay(&h) <= Duration::from_millis(250), "ordinary toast still expires");
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run_steps(5);
+        assert_eq!(delay(&h), Duration::MAX, "only the expanded toast remains");
+        h.get_by_label("Technical details").click();
+        h.run_steps(5);
+        assert!(delay(&h) <= Duration::from_millis(250), "collapse restarts expiry polling");
+        h.remove_cursor();
+        h.input_mut().time = Some(h.ctx.input(|i| i.time) + 10.0);
+        h.run_steps(5);
+        assert!(h.state().map.toasts.is_empty(), "collapsed details expire normally");
     }
 
     #[test]

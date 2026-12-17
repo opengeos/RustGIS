@@ -1014,7 +1014,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 match reads {
                     Some(Err(e)) => {
                         let t = Tokens::get(ui.ctx());
-                        ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+                        crate::diagnosticlog::invalid_expression(ui, &e, &t);
                     }
                     Some(Ok(Some(preview))) if !preview.is_empty() => {
                         ui.label(egui::RichText::new(calculation_preview(&preview)).small());
@@ -3350,7 +3350,7 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
             );
         }
         Some(crate::matchcount::Shown::Invalid(e)) => {
-            ui.label(egui::RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", &e)])).small().color(t.red));
+            crate::diagnosticlog::invalid_expression(ui, &e, t);
         }
         Some(crate::matchcount::Shown::Failed(e)) => {
             ui.label(egui::RichText::new(e).small().color(t.red));
@@ -4076,6 +4076,10 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         counted(&mut h);
+        h.state_mut().dialogs.text = "(1".into();
+        h.step();
+        h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
+        assert_eq!(h.state().dialogs.matching.starts, 1, "syntax rejection starts no worker");
         h.state_mut().dialogs.text = "nope = 1".into();
         h.step();
         assert!(h.query_by_label("Invalid: no field named 'nope'").is_some(), "said in the frame that sees it");
