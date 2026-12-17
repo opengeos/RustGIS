@@ -303,19 +303,32 @@ pub fn crs_from_wkt(text: &str) -> Result<Crs, String> {
 /// whichever way the system is read: by its code, by a UTM name or from its parameters. So is a
 /// bound system without a transformation, read as its source ([`untransformed`]).
 pub fn read_wkt(text: &str) -> Result<(Crs, Option<Note>), String> {
+    // A vertical system after the text's own is refused here, as any text after it: only a
+    // reader that says it, with its own loss code, takes it ([`read_wkt_noted`]).
+    match read_parts(text)? {
+        (_, _, Some(_)) => Err(TEXT_FOLLOWS.into()),
+        (crs, note, None) => Ok((crs, note)),
+    }
+}
+
+/// [`read_wkt`] for a reader that passes its notes on, which also takes a vertical system after the
+/// text's own ([`parse_to`]) and says it isn't kept, in a note of its own ([`vertical_note`]) so it
+/// keeps its loss code beside another. Not after another body's system, which is refused.
+pub fn read_wkt_noted(text: &str) -> Result<(Crs, Vec<Note>), String> {
+    match read_parts(text)? {
+        (crs, _, Some(_)) if crs.is_planetary() => Err(TEXT_FOLLOWS.into()),
+        (crs, note, vertical) => Ok((crs, note.into_iter().chain(vertical).collect())),
+    }
+}
+
+/// What reading text with more after its coordinate system says.
+const TEXT_FOLLOWS: &str = "text follows the coordinate system";
+
+/// The system WKT `text` describes without a vertical system after it, what [`read_wkt`] says of it,
+/// and what [`vertical_note`] says of that vertical system.
+fn read_parts(text: &str) -> Result<(Crs, Option<Note>, Option<Note>), String> {
     // As the parser reads it: without a byte order mark (a `.prj` saved on Windows) or the space
     // around it, which terrio-crs doesn't take and the kept WKT doesn't need.
-    read_parts(text).map(|(crs, note, vertical)| (crs, joined(note, vertical)))
-}
-
-/// [`read_wkt`] for a reader that passes its notes on: a vertical system's ([`vertical_note`]) apart
-/// from the rest, so each keeps its own loss code.
-pub fn read_wkt_noted(text: &str) -> Result<(Crs, Vec<Note>), String> {
-    read_parts(text).map(|(crs, note, vertical)| (crs, note.into_iter().chain(vertical).collect()))
-}
-
-/// The system WKT `text` describes, what [`read_wkt`] says of it, and of a vertical system after it.
-fn read_parts(text: &str) -> Result<(Crs, Option<Note>, Option<Note>), String> {
     let text = text.trim_start_matches('\u{feff}').trim();
     let horizontal = horizontal_text(text);
     let (crs, note) = read_tree(&tree(horizontal)?, None, horizontal)?;
@@ -336,14 +349,16 @@ fn read_parts(text: &str) -> Result<(Crs, Option<Note>, Option<Note>), String> {
 /// EPSG's codes are the Earth's, so another body's system is read from its text whatever the code.
 ///
 /// A vertical system after the text's own isn't said here, whichever system is used: the caller
-/// says it with [`vertical_note`], so it keeps its own loss code.
+/// says it with [`vertical_note`], so it keeps its own loss code. After another body's system it is
+/// refused, as by [`read_wkt_noted`].
 pub fn read_wkt_over_code(text: &str, code: u32) -> Option<Result<(Crs, Option<Note>), String>> {
-    let text = horizontal_text(text.trim_start_matches('\u{feff}').trim());
+    let whole = text.trim_start_matches('\u{feff}').trim();
     // Another body is looked for in the text first: `tree` can't parse a WKT2 whose longitudes
     // count west, so a check on the tree would miss it.
-    if planetary_datum(text).is_some() {
-        return Some(read_wkt(text));
+    if planetary_datum(whole).is_some() {
+        return Some(read_wkt(whole));
     }
+    let text = horizontal_text(whole);
     let root = match tree(text) {
         Ok(root) => root,
         // A bound system that can't be read (its target's shift to WGS 84 isn't known, say)
@@ -5718,9 +5733,11 @@ pub(crate) mod tests {
             LossCode::DroppedVerticalCrs,
             "its vertical system for heights ('Hong_Kong_Principal_Datum') isn't kept; heights are read as they are",
         );
-        let (crs, note) = read_wkt(&prj).unwrap();
-        assert_eq!((crs, note), (read_wkt(grid).unwrap().0, Some(said.clone())));
-        assert_eq!(read_wkt(grid).unwrap().1, None);
+        // Read by a reader that says it; refused by one that would keep only the system, as before.
+        let (crs, note) = read_wkt(grid).unwrap();
+        assert_eq!(note, None);
+        assert_eq!(read_wkt(&prj).unwrap_err(), TEXT_FOLLOWS);
+        assert_eq!(crs_from_wkt(&prj).unwrap_err(), TEXT_FOLLOWS);
         assert!(parses(&prj));
         assert_eq!(vertical_note(&prj), Some(said.clone()));
         assert_eq!(vertical_note(grid), None);
@@ -5730,6 +5747,11 @@ pub(crate) mod tests {
         // Beside another loss, each keeps its own code (a datum without a shift to WGS 84).
         let unshifted = r#"GEOGCS["g",DATUM["Unheard_Of",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
         let (_, alone) = read_wkt_noted(unshifted).unwrap();
+        // After another body's system, it is refused by each reader.
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        assert!(read_wkt_noted(mars).is_ok_and(|(crs, _)| crs.is_planetary()));
+        assert_eq!(read_wkt_noted(&format!("{mars}{heights}")).unwrap_err(), TEXT_FOLLOWS);
+        assert_eq!(read_wkt_over_code(&format!("{mars}{heights}"), 4326), Some(Err(TEXT_FOLLOWS.to_string())));
         let (_, both) = read_wkt_noted(&format!("{unshifted}{heights}")).unwrap();
         assert!(alone.len() == 1 && alone[0].loss.is_some_and(|c| c != LossCode::DroppedVerticalCrs), "{alone:?}");
         assert_eq!(both, [alone, vec![said]].concat());
@@ -5743,7 +5765,7 @@ pub(crate) mod tests {
             format!("{grid},{GEOG_4326}"),
             format!("{grid},VERTCS["),
         ] {
-            assert_eq!(read_wkt(&bad).unwrap_err(), "text follows the coordinate system", "{bad}");
+            assert_eq!(read_wkt_noted(&bad).unwrap_err(), TEXT_FOLLOWS, "{bad}");
         }
     }
 
