@@ -464,9 +464,9 @@ pub fn commands() -> Vec<C> {
             if !(polygons || matches!(l.geometry_type(), GeometryType::Polyline | GeometryType::Point)) || l.graphics || l.is_raster() {
                 return Err("this works on line, point and polygon layers".into());
             }
-            // A layer of points or lines may hold polygons too; one read in place, outside the rows
-            // loaded for the view.
-            if outline.is_some() && !l.has_geometry(GeometryType::Polygon) && !l.is_streamed() {
+            // A layer of points or lines may hold polygons too: what `layer.fillLayers` takes. A
+            // level is cleared whatever the layer holds (one read in place, the view's rows alone).
+            if matches!(outline, Some(Some(_))) && !l.has_geometry(GeometryType::Polygon) {
                 return Err("outlineLevel works on layers containing polygons".into());
             }
             if let Some(on) = on {
