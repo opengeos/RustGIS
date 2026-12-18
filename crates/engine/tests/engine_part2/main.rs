@@ -13837,10 +13837,12 @@ fn route_read_ahead_lands_once_rejects_stale_and_supports_scripts() {
             }
         }
         let err = read_land(&mut changed, done).unwrap_err();
-        assert!(
-            err.contains("changed") || err.contains("no layer") || err.contains("project") || err.contains("map"),
-            "change {change}: {err}"
-        );
+        let expected_err = match change {
+            0..=2 => "changed",
+            3 => "no layer",
+            _ => "project",
+        };
+        assert!(err.contains(expected_err), "change {change}: expected '{expected_err}', got: {err}");
         assert_eq!(
             changed.map().layers.len(),
             if change == 3 {
@@ -13890,7 +13892,7 @@ fn route_read_ahead_lands_once_rejects_stale_and_supports_scripts() {
     assert_eq!(read_land(&mut s, retry).unwrap()["lengthKm"], expected["lengthKm"]);
 
     // Scripts containing analysis.route prepare on a copy and replay cleanly, including a second
-    // route that consumes the first route's output layer.
+    // route that consumes the first route's output layer even when an unrelated layer shifts IDs.
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut script_s = new_session(base_project);
@@ -13901,8 +13903,11 @@ fn route_read_ahead_lands_once_rejects_stale_and_supports_scripts() {
         assert!(ahead.reads(), "script with analysis.route should prepare on a copy");
         let done = ahead.run(&Control::stoppable()).unwrap();
         assert_eq!(script_s.map().layers.len(), layers_before);
+        // An unrelated layer added while the script ran shifts Leg1's numeric layer ID at replay.
+        let extra = Dataset::new("unrelated", GeometryType::Point, vec![]);
+        rustgis_engine::cmd::layer::add_dataset(&mut script_s, extra);
         read_land(&mut script_s, done).unwrap();
-        assert_eq!(script_s.map().layers.len(), layers_before + 2);
+        assert_eq!(script_s.map().layers.len(), layers_before + 3);
         assert!(script_s.map().layer_by_name("Leg1").is_some());
         assert!(script_s.map().layer_by_name("Leg2").is_some());
     }

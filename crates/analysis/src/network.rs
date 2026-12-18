@@ -102,10 +102,18 @@ struct PreparedRow {
     segs: Vec<(Coord, Coord, f64)>,
 }
 
-/// Estimates how many segments `row` can contribute before coordinate conversion.
-fn row_segment_estimate(ds: &Dataset, row: usize) -> usize {
-    let Some(Geometry::Line(parts)) = ds.features.geometry(row) else { return 0 };
-    parts.iter().map(|part| part.len().saturating_sub(1)).sum()
+/// Estimates how many segments `row` can contribute before coordinate conversion, checking Cancel
+/// across multi-part geometries so planning stops promptly on hostile inputs.
+fn row_segment_estimate(ds: &Dataset, row: usize, pace: &mut crate::control::Pace) -> Result<usize, String> {
+    let Some(Geometry::Line(parts)) = ds.features.geometry(row) else { return Ok(0) };
+    let mut total = 0usize;
+    for part in parts {
+        if pace.stop(4096) {
+            return Err(crate::control::Cancelled.into());
+        }
+        total = total.saturating_add(part.len().saturating_sub(1));
+    }
+    Ok(total)
 }
 
 /// Maximum prepared segments held in flight for one parallel chunk, bounded by thread scratch.
@@ -406,7 +414,13 @@ impl Network {
             let mut total_batches = 0usize;
             let mut pos = 0usize;
             while pos < rows.len() {
-                let first_segs = rows.get(pos).map_or(0, |&r| row_segment_estimate(ds, r));
+                if pace.stop(4096) {
+                    return Err(crate::control::Cancelled.into());
+                }
+                let first_segs = match rows.get(pos) {
+                    Some(&r) => row_segment_estimate(ds, r, &mut pace)?,
+                    None => 0,
+                };
                 if first_segs > budget {
                     chunks.push((pos, pos + 1, false));
                     total_batches += 1;
@@ -417,7 +431,13 @@ impl Network {
                 let mut est = first_segs;
                 pos += 1;
                 while pos < rows.len() && pos - start < BUILD_CHUNK_ROWS {
-                    let next_segs = rows.get(pos).map_or(0, |&r| row_segment_estimate(ds, r));
+                    if pace.stop(4096) {
+                        return Err(crate::control::Cancelled.into());
+                    }
+                    let next_segs = match rows.get(pos) {
+                        Some(&r) => row_segment_estimate(ds, r, &mut pace)?,
+                        None => 0,
+                    };
                     if est.saturating_add(next_segs) > budget {
                         break;
                     }

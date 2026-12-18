@@ -4500,15 +4500,15 @@ impl RouteInput {
     /// Refuses stale results if the project, map, layer, rows, schema, query, CRS, effective
     /// output CRS or datum grids changed while the route ran.
     fn same(&self, now: &Self, s: &Session) -> bool {
-        let instance = self.instance == now.instance;
+        let layer_identity = self.layer_id == now.layer_id && self.instance == now.instance;
         #[cfg(not(target_arch = "wasm32"))]
-        let instance = instance || super::gp::replay_created_layer(s, self.map, self.layer_id, self.instance);
+        let layer_identity =
+            layer_identity || super::gp::replayed_layer_matches(s, self.map, self.layer_id, self.instance, now.layer_id, now.instance);
         #[cfg(target_arch = "wasm32")]
         let _ = s;
         self.opened == now.opened
             && self.map == now.map
-            && self.layer_id == now.layer_id
-            && instance
+            && layer_identity
             && self.source_name == now.source_name
             && self.out_name == now.out_name
             && self.data.features.shares(&now.data.features)
@@ -4545,6 +4545,10 @@ struct RouteAhead {
     done: Result<RouteOutcome, String>,
     /// The systems a missing datum grid placed the lines through, for the landing to say.
     converted: Vec<(String, String)>,
+    /// Worker-created `(layer_id, instance)` when recorded in a script, bound to the live layer
+    /// installed at replay so follow-up lines tolerate shifted numeric layer IDs.
+    #[cfg(not(target_arch = "wasm32"))]
+    created_layer: Option<(u32, u64)>,
 }
 
 /// Evaluates the definition query and computes the shortest route off the session, checking Cancel
@@ -4617,7 +4621,13 @@ fn route_ahead(s: &Session, p: &Value) -> Result<Option<super::reads::ReadWork>,
         // A thread of its own: nothing it converted before is this route's.
         let _ = rustgis_data::raster::crs::take_approximated();
         let (done, converted) = compute_route(&input);
-        RouteAhead { input, done, converted }
+        RouteAhead {
+            input,
+            done,
+            converted,
+            #[cfg(not(target_arch = "wasm32"))]
+            created_layer: None,
+        }
     })))
 }
 
@@ -4633,11 +4643,22 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
         Some(ahead) => Some(ahead),
         None => super::gp::take_read::<RouteAhead>(s, "analysis.route", p)?,
     };
-    let (done, converted) = match ahead {
-        Some(a) if a.input.same(&input, s) => (a.done, a.converted),
+    let (done, converted, worker_created) = match ahead {
+        Some(a) if a.input.same(&input, s) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let created = a.created_layer;
+            #[cfg(target_arch = "wasm32")]
+            let created: Option<(u32, u64)> = None;
+            (a.done, a.converted, created)
+        }
         Some(_) => return Err("the layer, its rows or its query changed while the route was computed: ask again".into()),
-        None => compute_route(&input),
+        None => {
+            let (done, converted) = compute_route(&input);
+            (done, converted, None)
+        }
     };
+    #[cfg(target_arch = "wasm32")]
+    let _ = worker_created;
     s.crs_converted_elsewhere.extend(converted.iter().cloned());
     #[cfg(not(target_arch = "wasm32"))]
     let recording = matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_)));
@@ -4646,7 +4667,12 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
         Err(err) => {
             #[cfg(not(target_arch = "wasm32"))]
             if recording {
-                super::gp::record_read(s, "analysis.route", p, RouteAhead { input, done: Err(err.clone()), converted });
+                super::gp::record_read(
+                    s,
+                    "analysis.route",
+                    p,
+                    RouteAhead { input, done: Err(err.clone()), converted, created_layer: None },
+                );
             }
             return Err(err);
         }
@@ -4656,13 +4682,20 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     }
     let nid = super::layer::add_dataset(s, outcome.dataset.clone());
     #[cfg(not(target_arch = "wasm32"))]
+    if let (Some((worker_id, worker_instance)), Some(live_instance)) =
+        (worker_created, s.map().layer(nid).map(rustgis_map::Layer::instance_id))
+    {
+        super::gp::bind_replayed_layer(s, input.map, worker_id, worker_instance, nid, live_instance);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if recording {
-        let created = s.map().layer(nid).map(|l| (input.map, nid, l.instance_id())).into_iter().collect();
+        let created_layer = s.map().layer(nid).map(|l| (nid, l.instance_id()));
+        let created = created_layer.map(|(lid, inst)| (input.map, lid, inst)).into_iter().collect();
         super::gp::record_read_with_layers(
             s,
             "analysis.route",
             p,
-            RouteAhead { input: input.clone(), done: Ok(outcome.clone()), converted },
+            RouteAhead { input: input.clone(), done: Ok(outcome.clone()), converted, created_layer },
             created,
         );
     }
