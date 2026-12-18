@@ -91,18 +91,22 @@ fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
     // What keeping the other rows may take: which are kept, and their values, which a column held
     // compactly may hold one by one in the parts rebuilt.
     let mut held = ds.features.held_bytes().saturating_add(ds.features.len());
-    let mut kept_rows = ds.features.len();
     let mut listed: [(GeometryType, Vec<usize>); 3] = KINDS.map(|kind| (kind, Vec::new()));
     for (i, row) in ds.features.rows().enumerate() {
         crate::progress::check()?;
-        let Some(kind) = row.geometry().map(crate::Geometry::kind).filter(|kind| *kind != keep) else { continue };
-        // The copy, and its place in a list that may grow to twice its length.
-        held = held.saturating_add(row_bytes(row, width)).saturating_add(2 * size_of::<usize>());
-        kept_rows = kept_rows.saturating_sub(1);
+        // A partly kept encoded column decodes its part's values before retaining only `keep`.
+        held = held.saturating_add(value_bytes(row, width));
+        let other = row.geometry().map(crate::Geometry::kind).filter(|kind| *kind != keep);
+        if other.is_some() {
+            // The copy, and its place in a list that may grow to twice its length.
+            held = held.saturating_add(row_bytes(row, width)).saturating_add(2 * size_of::<usize>());
+        }
         if held > budget {
             return Ok(None);
         }
-        if let Some((_, rows)) = listed.iter_mut().find(|(k, _)| *k == kind) {
+        if let Some(kind) = other
+            && let Some((_, rows)) = listed.iter_mut().find(|(k, _)| *k == kind)
+        {
             rows.push(i);
         }
     }
@@ -111,8 +115,7 @@ fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
         n.saturating_add(block(f.name.len())).saturating_add(block(f.alias.as_ref().map_or(0, String::len)))
     });
     let copies = listed.iter().filter(|(_, rows)| !rows.is_empty()).count();
-    let rebuilt = kept_rows.saturating_mul(width).saturating_mul(size_of::<Value>());
-    if held.saturating_add(rebuilt).saturating_add(fields.saturating_mul(copies.saturating_add(1))) > budget {
+    if held.saturating_add(fields.saturating_mul(copies.saturating_add(1))) > budget {
         return Ok(None);
     }
     let mut moved = Vec::new();
@@ -137,11 +140,16 @@ fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
     Ok(Some(split))
 }
 
+/// The most one row's `width` values hold when an encoded column is unpacked into dense storage.
+fn value_bytes(row: crate::RowRef<'_>, width: usize) -> usize {
+    row.values().fold(width.saturating_mul(size_of::<Value>()), |n, v| n.saturating_add(v.heap_bytes(&block)))
+}
+
 /// The most a copy of `row`, of `width` values, holds in columns.
 fn row_bytes(row: crate::RowRef<'_>, width: usize) -> usize {
-    let cells = width.saturating_mul(size_of::<Value>()).saturating_add(size_of::<u64>() + size_of::<Option<crate::Geometry>>());
-    let cells = row.values().fold(cells, |n, v| n.saturating_add(v.heap_bytes(&block)));
-    cells.saturating_add(row.geometry().map_or(0, |g| g.heap_bytes(&block)))
+    value_bytes(row, width)
+        .saturating_add(size_of::<u64>() + size_of::<Option<crate::Geometry>>())
+        .saturating_add(row.geometry().map_or(0, |g| g.heap_bytes(&block)))
 }
 
 /// What is said of the `features` whose geometry mixed types, each now in several layers: nothing
@@ -223,5 +231,31 @@ mod tests {
         let lines = split(&mut ds, usize::MAX).unwrap().unwrap();
         assert_eq!((ds.name.as_str(), ds.features.len(), lines.len()), ("c points", 2, 1));
         assert_eq!((lines[0].name.as_str(), lines[0].features.rows().map(|r| r.id()).collect::<Vec<_>>()), ("c lines", vec![2]));
+    }
+
+    /// Unpacking a partly kept dictionary-encoded column into dense text is counted against the
+    /// budget before splitting, so repeated long text falls back cleanly instead of overrunning it.
+    #[test]
+    fn a_split_counts_decoded_text_of_encoded_kept_rows() {
+        let fields = vec![crate::Field::new("note", crate::FieldType::Text)];
+        let mut builder = crate::columns::ReadBuilder::new(&fields);
+        let at = |x: f64| Coord::new(x, 0.0);
+        let text = "x".repeat(1024);
+        for i in 0..64 {
+            let g = if i == 0 { Geometry::Line(vec![vec![at(0.0), at(1.0)]]) } else { Geometry::Point(at(i as f64)) };
+            builder
+                .push(i as u64 + 1, Some(g), vec![Value::Text(text.clone())], usize::MAX, || DataError::Format("too large".into()))
+                .unwrap();
+        }
+        let mut ds = Dataset::new("c", GeometryType::Point, fields);
+        ds.features = builder.finish();
+        let held = ds.features.held_bytes();
+        assert!(held < 32 * 1024, "expected encoded storage, got {held}");
+        let budget = held + 16 * 1024;
+        assert!(split(&mut ds, budget).unwrap().is_none());
+        assert_eq!((ds.name.as_str(), ds.features.len()), ("c", 64));
+        let lines = split(&mut ds, usize::MAX).unwrap().unwrap();
+        assert_eq!((ds.name.as_str(), ds.features.len(), lines.len()), ("c points", 63, 1));
+        assert_eq!((lines[0].name.as_str(), lines[0].features.len()), ("c lines", 1));
     }
 }
