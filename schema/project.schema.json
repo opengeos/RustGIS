@@ -1317,6 +1317,7 @@
           "tile-style-file",
           "field-origin",
           "slope-percent",
+          "terrain-method",
           "shaded-relief-light",
           "table-export-order",
           "tabulate-intersection-unit",
@@ -1463,7 +1464,8 @@
           "layout-element-shadow",
           "layout-ellipse-shadow",
           "keyframe-turn",
-          "shaded-relief-z-scaling"
+          "shaded-relief-z-scaling",
+          "empty-group-order"
         ],
         "type": "string"
       },
@@ -1542,6 +1544,7 @@
     "tile-style-file",
     "field-origin",
     "slope-percent",
+    "terrain-method",
     "shaded-relief-light",
     "table-export-order",
     "tabulate-intersection-unit",
@@ -1688,7 +1691,8 @@
     "layout-element-shadow",
     "layout-ellipse-shadow",
     "keyframe-turn",
-    "shaded-relief-z-scaling"
+    "shaded-relief-z-scaling",
+    "empty-group-order"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

@@ -1,7 +1,7 @@
 #![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use serde_json::{Value, json};
 
-use crate::{Project, Session, sample};
+use crate::{Project, RunResult, Session, sample};
 
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
@@ -17,6 +17,8 @@ mod layout_removed_layer;
 
 #[path = "tests/drop_shadow.rs"]
 mod drop_shadow;
+#[path = "tests/empty_group_order.rs"]
+mod empty_group_order;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
 #[path = "tests/shared_raster_files.rs"]
@@ -6734,17 +6736,15 @@ fn hostile_skips(id: &str) -> bool {
 
 /// Runs `id` with `p` on `s`, and adds to `panics` each panic the run's error or the notices it
 /// gave say was caught ([`rustgis_data::incident::caught_in`]). `first` describes the run, made only for a panic.
-pub(crate) fn run_seeing_panics(
-    s: &mut Session,
-    id: &str,
-    p: &Value,
-    panics: &mut Panics,
-    first: impl Fn() -> String,
-) -> Result<Value, String> {
+pub(crate) fn run_seeing_panics(s: &mut Session, id: &str, p: &Value, panics: &mut Panics, first: impl Fn() -> String) -> RunResult {
     let mark = s.notice_mark();
-    let result = s.run(id, p);
+    let result = s.run_detailed(id, p);
     let error = result.as_ref().err().into_iter();
-    for caught in error.chain(s.notices_since(mark).iter().map(|n| &n.text)).filter_map(|t| rustgis_data::incident::caught_in(t)) {
+    for caught in error
+        .map(|e| e.message())
+        .chain(s.notices_since(mark).iter().map(|n| n.text.as_str()))
+        .filter_map(rustgis_data::incident::caught_in)
+    {
         panics.entry((id.to_string(), caught)).or_insert_with(|| (0, first())).0 += 1;
     }
     result
@@ -6814,6 +6814,14 @@ fn hostile_params_never_panic(shard: usize) {
             .collect();
         (s.states, s.unsaved_marks, s.opened, s.active_layer, s.tool, s.project.maps.len(), cam, layers)
     };
+    // Whether the session must be rebuilt. An error that says the project is as it was must be right.
+    let unlike = |result: &RunResult, moved: bool, id: &str, p: &Value| match result {
+        Ok(_) => true,
+        Err(error) => {
+            assert!(!moved || error.outcome().id().is_none(), "{id} changed the project with {p} and said it didn't: {error}");
+            moved
+        }
+    };
     let mut panics = Panics::new();
     for (id, keys) in ids {
         if hostile_skips(id) {
@@ -6843,21 +6851,21 @@ fn hostile_params_never_panic(shard: usize) {
             // full fixture constructor whenever the command succeeded or changed session/project
             // state (`Session::run` bumps `revision` on every call, including errors, so compare
             // `state_of` instead).
-            let changed = run_seeing_panics(&mut s_world, id, p, &mut panics, || format!("on world with {p}")).is_ok()
-                || state_of(&s_world) != base_world;
+            let result = run_seeing_panics(&mut s_world, id, p, &mut panics, || format!("on world with {p}"));
+            let changed = unlike(&result, state_of(&s_world) != base_world, id, p);
             let _ = run_seeing_panics(&mut s_world, "info.project", &Value::Null, &mut panics, || format!("on world, after {id} with {p}"));
             if changed {
                 s_world = world();
             }
-            let changed = run_seeing_panics(&mut s_raster, id, p, &mut panics, || format!("on raster with {p}")).is_ok()
-                || state_of(&s_raster) != base_raster;
+            let result = run_seeing_panics(&mut s_raster, id, p, &mut panics, || format!("on raster with {p}"));
+            let changed = unlike(&result, state_of(&s_raster) != base_raster, id, p);
             let _ =
                 run_seeing_panics(&mut s_raster, "info.project", &Value::Null, &mut panics, || format!("on raster, after {id} with {p}"));
             if changed {
                 s_raster = with_raster();
             }
-            let changed = run_seeing_panics(&mut s_streamed, id, p, &mut panics, || format!("on streamed with {p}")).is_ok()
-                || state_of(&s_streamed) != base_streamed;
+            let result = run_seeing_panics(&mut s_streamed, id, p, &mut panics, || format!("on streamed with {p}"));
+            let changed = unlike(&result, state_of(&s_streamed) != base_streamed, id, p);
             let _ = run_seeing_panics(&mut s_streamed, "info.project", &Value::Null, &mut panics, || {
                 format!("on streamed, after {id} with {p}")
             });
@@ -12806,6 +12814,61 @@ fn a_warp_made_ahead_says_a_missing_datum_grid() {
     let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &asked("ahead")).unwrap().run(&Control::new()).unwrap();
     crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert_eq!(said(&s, mark), here);
+}
+
+/// A route over lines held in NAD27 converts them to longitude/latitude through a missing datum
+/// grid as its graph is built, on the build's helper threads too: said by the command, as when the
+/// graph is built here, when it is built ahead on a thread of its own. The two points aren't
+/// joined, so the route itself, written back in NAD27, converts nothing to say it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_route_built_ahead_says_a_missing_datum_grid() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::loss::LossCode::ApproximatedTransformation;
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    use rustgis_geom::Coord;
+    let nad27 = rustgis_data::raster::Crs::from_epsg(4267).unwrap();
+    let mut s = Session::new(Project::default());
+    // Enough lines for the build to share them out among threads; none touches another.
+    for name in ["here", "ahead"] {
+        let mut ds = Dataset::new(name, GeometryType::Polyline, vec![]);
+        for i in 0..300 {
+            let x = -90.0 + f64::from(i) * 0.01;
+            ds.push(Some(Geometry::Line(vec![vec![Coord::new(x, 35.0), Coord::new(x + 0.005, 35.0)]])), vec![]);
+        }
+        ds.hold_as(nad27, Some(nad27)).unwrap();
+        crate::cmd::layer::add_dataset(&mut s, ds);
+    }
+    let asked = |layer: &str| json!({"layer": layer, "from": [-90.0, 35.0], "to": [-87.01, 35.0], "snapDistance": 100.0});
+    let said = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.loss() == Some(ApproximatedTransformation)).count();
+    let mark = s.notice_mark();
+    assert!(s.run("analysis.route", &asked("here")).unwrap_err().contains("connected"));
+    let here = said(&s, mark);
+    assert_eq!(here, 1, "{:?}", s.notices_since(mark));
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "analysis.route", &asked("ahead")).unwrap();
+    let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+    assert!(crate::cmd::reads::read_land(&mut s, read).unwrap_err().contains("connected"));
+    assert_eq!(said(&s, mark), here, "{:?}", s.notices_since(mark));
+
+    // Clean WGS 84 lines need no datum grid and emit no ApproximatedTransformation notice on
+    // either the inline or ahead paths.
+    for name in ["clean_here", "clean_ahead"] {
+        let mut ds = Dataset::new(name, GeometryType::Polyline, vec![]);
+        for i in 0..300 {
+            let x = -90.0 + f64::from(i) * 0.01;
+            ds.push(Some(Geometry::Line(vec![vec![Coord::new(x, 35.0), Coord::new(x + 0.005, 35.0)]])), vec![]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, ds);
+    }
+    let mark = s.notice_mark();
+    assert!(s.run("analysis.route", &asked("clean_here")).unwrap_err().contains("connected"));
+    assert_eq!(said(&s, mark), 0, "{:?}", s.notices_since(mark));
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "analysis.route", &asked("clean_ahead")).unwrap();
+    let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+    assert!(crate::cmd::reads::read_land(&mut s, read).unwrap_err().contains("connected"));
+    assert_eq!(said(&s, mark), 0, "{:?}", s.notices_since(mark));
 }
 
 /// #4714: Check Fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
@@ -20987,6 +21050,175 @@ fn geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once() {
     let r = s.map().layers[0].raster.as_ref().and_then(|rl| rl.data.as_ref()).unwrap();
     assert_eq!(r.value(0, 0, 0), Some(512.25));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Add Data reads a GeoPackage, GeoParquet or FlatGeobuf it copies into the project on the read
+/// thread, and the command takes that read rather than reopening or reading the file again on the
+/// window's thread (#4901). Covers plain copies, GeoPackage with `"columns": []`, and the
+/// engineering-drawing override (`stream: true, crs: "engineering"`).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_data_copies_read_ahead() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    let dir = std::env::temp_dir().join(format!("rustgis-copies-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..5 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![V::Int(10 + i64::from(i))]);
+    }
+    // What a session holds after Add Data: its layers' names and values, and what it said.
+    let outcome = |s: &Session, mark: u64| {
+        let layers: Vec<(String, Vec<V>)> = s
+            .map()
+            .layers
+            .iter()
+            .map(|l| {
+                let n = l.dataset.fields.iter().position(|f| f.name == "n");
+                (
+                    l.name.clone(),
+                    n.map_or_else(Vec::new, |n| (0..l.dataset.features.len()).map(|r| l.dataset.features.value(r, n).clone()).collect()),
+                )
+            })
+            .collect();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        (layers, said)
+    };
+    let cases = [
+        ("sites.gpkg", json!({})),
+        ("sites_empty_cols.gpkg", json!({"columns": []})),
+        ("sites_eng.gpkg", json!({"stream": true, "crs": "engineering"})),
+        ("sites.parquet", json!({})),
+        ("sites_eng.parquet", json!({"stream": true, "crs": "engineering"})),
+        ("sites.fgb", json!({})),
+        ("sites_eng.fgb", json!({"stream": true, "crs": "engineering"})),
+    ];
+    for (name, extra) in cases {
+        let path = dir.join(name);
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        let mut p = extra;
+        p["path"] = json!(path.display().to_string());
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        inline.run("layer.addData", &p).unwrap();
+        let expected = outcome(&inline, mark);
+        assert_eq!(expected.0.first().map(|(_, values)| values.len()), Some(5), "{name}: {expected:?}");
+
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        assert!(ahead.reads(), "{name}: read ahead");
+        let read = ahead.run(&Control::new()).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let modified = meta.modified().unwrap();
+        if name.ends_with(".gpkg") {
+            // The command still reads the file's catalog, so keep gpkg_contents and
+            // gpkg_geometry_columns intact while dropping the feature table itself (without
+            // VACUUM, so size stays equal) and restoring the mtime: landing must reuse both the
+            // opened source and the prepared dataset instead of reopening or rescanning on disk.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let triggers: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for t in triggers {
+                conn.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
+            }
+            conn.execute("DROP TABLE sites", []).unwrap();
+            drop(conn);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        } else {
+            // Zero out the file in place keeping its byte length and mtime: any reopen or second
+            // read on the window thread fails, even as root and on every platform.
+            std::fs::write(&path, vec![0u8; meta.len() as usize]).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        }
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(s.read_ahead.is_none(), "{name}: the read was taken");
+        assert_eq!(outcome(&s, mark), expected, "{name}");
+    }
+
+    // A WAL-mode GeoPackage whose sidecars are absent before read-ahead: SQLite's own read-only
+    // open creates `-wal` (0 bytes) and `-shm`, which must not invalidate the prepared read.
+    {
+        let path = dir.join("sites_wal.gpkg");
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        let p = json!({"path": path.display().to_string()});
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        inline.run("layer.addData", &p).unwrap();
+        let expected = outcome(&inline, mark);
+
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        assert!(ahead.reads(), "sites_wal.gpkg: read ahead");
+        let read = ahead.run(&Control::new()).unwrap();
+        // Verify landing reuses the prepared read by mutating via an external WAL write ONLY in
+        // a second check; first confirm the unchanged WAL database lands with read-ahead intact.
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(s.read_ahead.is_none(), "sites_wal.gpkg: the read was taken");
+        assert_eq!(outcome(&s, mark), expected, "sites_wal.gpkg");
+
+        // An external WAL commit between read-ahead and landing MUST invalidate the stamp so
+        // landing sees the committed row instead of stale prepared values.
+        let mut s2 = Session::new(Project::default());
+        let ahead2 = crate::cmd::reads::read_ahead(&mut s2, "layer.addData", &p).unwrap();
+        let read2 = ahead2.run(&Control::new()).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let triggers: Vec<String> = writer
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for t in triggers {
+            writer.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
+        }
+        writer.execute("UPDATE sites SET n = 77", []).unwrap();
+        // Keep `writer` open so the edit lives in the WAL file while landing runs.
+        crate::cmd::reads::read_land(&mut s2, read2).unwrap();
+        let n_col = s2.map().layers[0].dataset.fields.iter().position(|f| f.name == "n").unwrap();
+        assert_eq!(
+            s2.map().layers[0].dataset.features.value(0, n_col),
+            &V::Int(77),
+            "sites_wal.gpkg: external WAL write must bypass stale read-ahead"
+        );
+        drop(writer);
+    }
+
+    // FlatGeobuf upload (`layer.addDataBytes`) also reads ahead on desktop and matches inline.
+    {
+        use base64::Engine;
+        let bytes = rustgis_data::source::fgb::write(&ds).unwrap();
+        let p = json!({"fileName": "sites_upload.fgb", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        assert!(crate::cmd::raster::reads_bytes_ahead(&p), "FlatGeobuf upload enters the read queue");
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        inline.run("layer.addDataBytes", &p).unwrap();
+        let expected = outcome(&inline, mark);
+
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap();
+        assert!(ahead.reads(), "sites_upload.fgb: read ahead");
+        let read = ahead.run(&Control::new()).unwrap();
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(s.read_ahead.is_none(), "sites_upload.fgb: the read was taken");
+        assert_eq!(outcome(&s, mark), expected, "sites_upload.fgb");
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A saved project's GeoPackage raster layer (an upload kept in the project, its table as the
@@ -34355,7 +34587,7 @@ fn postgis_edits_live() {
 fn a_collection_of_several_types_adds_a_layer_for_each() {
     use rustgis_data::loss::LossCode;
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType, wkb};
-    let path = std::path::PathBuf::from(temp_path("collection_types.gpkg"));
+    let path = std::path::PathBuf::from(temp_path(&format!("collection_types_{}.gpkg", std::process::id())));
     // Removed however the test ends.
     struct Remove(std::path::PathBuf);
     impl Drop for Remove {
@@ -34406,6 +34638,19 @@ fn a_collection_of_several_types_adds_a_layer_for_each() {
         assert_eq!(lost(&s), 0);
         let said = format!("{base}: 1 feature mixes points, lines or polygons");
         assert!(s.notices.iter().any(|n| n.text.starts_with(&said)), "{:?}", s.notices);
+        // Read ahead on the read thread in the desktop app (#4901), it is split the same way.
+        let mut ahead = Session::new(Project::new("t"));
+        let work = crate::cmd::reads::read_ahead(&mut ahead, "layer.addData", &p).unwrap();
+        assert!(work.reads(), "{name:?}: read ahead");
+        let read = work.run(&rustgis_analysis::control::Control::new()).unwrap();
+        crate::cmd::reads::read_land(&mut ahead, read).unwrap();
+        assert!(ahead.read_ahead.is_none(), "{name:?}: the read was taken");
+        let shown: Vec<_> =
+            ahead.map().layers.iter().map(|l| (l.name.clone(), l.dataset.geometry_type, l.dataset.features.len())).collect();
+        let inline: Vec<_> = s.map().layers.iter().map(|l| (l.name.clone(), l.dataset.geometry_type, l.dataset.features.len())).collect();
+        assert_eq!(shown, inline, "{name:?}");
+        let text = |s: &Session| s.notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+        assert_eq!(text(&ahead), text(&s), "{name:?}");
         s.run("edit.undo", &json!({})).unwrap();
         assert!(s.map().layers.is_empty());
     }
@@ -41759,8 +42004,8 @@ fn reads_made_ahead_are_taken_by_the_command() {
         assert!(r.get("layer").is_some() || r.get("layers").is_some(), "{name}: {r}");
     }
     assert_eq!(s.map().layers.len(), 4, "{:?}", s.map().layers.iter().map(|l| &l.name).collect::<Vec<_>>());
-    // A GeoPackage, which opens without reading it whole (and any file the command reads
-    // differently), reads as it runs.
+    // A GeoPackage whose catalog can't be read (missing here), and any file the command reads
+    // differently, reads as it runs.
     let gpkg = json!({"path": dir.join("table.gpkg").display().to_string()});
     assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addData", &gpkg).unwrap().reads());
 

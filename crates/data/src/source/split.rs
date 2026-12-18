@@ -101,12 +101,12 @@ fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
             rows.push(i);
         }
     }
-    // Each other type's dataset has a copy of the fields.
+    // Each other type's dataset has a copy of the fields, beside the original's.
     let fields = ds.fields.iter().fold(block(width.saturating_mul(size_of::<crate::Field>())), |n, f| {
         n.saturating_add(block(f.name.len())).saturating_add(block(f.alias.as_ref().map_or(0, String::len)))
     });
     let copies = listed.iter().filter(|(_, rows)| !rows.is_empty()).count();
-    if held.saturating_add(fields.saturating_mul(copies)) > budget {
+    if held.saturating_add(fields.saturating_mul(copies.saturating_add(1))) > budget {
         return Ok(None);
     }
     let mut moved = Vec::new();
@@ -150,6 +150,16 @@ fn mixed_note(features: usize) -> Note {
     })
 }
 
+/// What the values of the feature `row` hold on the heap.
+fn attr_bytes(row: &Feature) -> usize {
+    row.attrs.iter().fold(block(row.attrs.capacity().saturating_mul(size_of::<Value>())), |n, v| n.saturating_add(v.heap_bytes(&block)))
+}
+
+/// What the feature `row` holds on the heap: its values and its geometry.
+pub(crate) fn feature_bytes(row: &Feature) -> usize {
+    attr_bytes(row).saturating_add(row.geometry.heap_bytes(&block))
+}
+
 /// Gives `rows` the feature `row`, read from the WKB `body` with only some of its parts kept when
 /// `part` is set; a sink that takes every type ([`FeatureSource::visit_every_kind`]) gets a row for
 /// each other type first. `decoder` is what the reader holds beside the row. Returns whether the
@@ -157,11 +167,7 @@ fn mixed_note(features: usize) -> Note {
 pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Option<&[u8]>, decoder: usize) -> Result<bool> {
     let mut lost = part;
     if part && let (Some(mixed), Some(body), Some(kept)) = (rows.mixed(), body, row.geometry.as_ref()) {
-        let attrs = row
-            .attrs
-            .iter()
-            .fold(block(row.attrs.capacity().saturating_mul(size_of::<Value>())), |n, v| n.saturating_add(v.heap_bytes(&block)));
-        let held = decoder.saturating_add(attrs).saturating_add(row.geometry.heap_bytes(&block));
+        let (attrs, held) = (attr_bytes(&row), decoder.saturating_add(feature_bytes(&row)));
         // Its members decoded again, then gathered by type.
         rows.check_workspace(held.saturating_add(crate::wkb::decode_workspace(body).saturating_mul(2)))?;
         if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept) {

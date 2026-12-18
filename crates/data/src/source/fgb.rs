@@ -535,8 +535,9 @@ impl FgbSource {
             out.matched += 1;
             let body = match f.fbs_feature().geometry() {
                 Some(g) if part && rows.mixed().is_some() => {
-                    // Its encoding, made for the other types, is counted before it is made.
-                    rows.check_workspace(wkb_bound(&g, 0))?;
+                    // Its encoding, made for the other types beside the feature read, is counted
+                    // before it is made.
+                    rows.check_workspace(wkb_bound(&g, 0).saturating_add(super::split::feature_bytes(&feature)))?;
                     f.to_wkb(CoordDimensions::xy()).ok()
                 }
                 _ => None,

@@ -87,11 +87,11 @@ pub fn commands() -> Vec<C> {
         C::new("raster.function", "Raster Functions", "Analyze › Raster", raster_function).inputs(function_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Raster Functions", function_work)
             .params(
-            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)" (bandMath's own raster calculator, not the field expression language: bands, functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": raster name|id, "function": "slope"|"aspect"|"hillshade"|"ndvi"|"bandMath"|"remap"|"threshold"|"resample", "units"?: "degrees"|"percent" (slope only; default degrees; percent is 100 × tan(angle in radians)), "method"?: "planar"|"ground" (slope, aspect, hillshade; default planar; ground scales each row's cell size by the Mercator ground scale at its row centre on Mercator DEMs), "band"?: 1-based, "expression"?: "(b4-b3)/(b4+b3)" (bandMath's own raster calculator, not the field expression language: bands, functions, comparisons, con/setnull/isnull/nodata, 'layer', 'layer'.b2), "resampling"?: "nearest"|"bilinear"|"cubic"|"average"|"mode" (bandMath: how other layers on a different grid or coordinate system are resampled onto layer's grid; default nearest for integer rasters, bilinear otherwise), "ranges"?: [[lo, hi, value]] (lo inclusive, hi exclusive; [21, 22, 1] maps integer class 21 to 1), "value"?: number, "keep"?: bool (remap: keep unmatched cells), "nir"?, "red"?: band numbers (ndvi; default 4 and 3), "azimuth"?, "altitude"?, "zFactor"?, "target"?: raster (resample onto its grid), "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.functionChain", "Function Editor", "Analyze › Raster", function_chain).inputs(chain_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Function Editor", function_chain_work)
-            .params(r#"{"layer": raster name|id, "steps": [{"function", "id"?: step output name (unique in chain), "input"?: earlier step id|raster name|id (default: previous step's output, or layer for step 1), … (as raster.function; slope units: "degrees" (default) or "percent"; bandMath quoted names resolve to earlier step ids before raster layers)}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
+            .params(r#"{"layer": raster name|id, "steps": [{"function", "id"?: step output name (unique in chain), "input"?: earlier step id|raster name|id (default: previous step's output, or layer for step 1), … (as raster.function; slope units: "degrees" (default) or "percent"; terrain method: "planar" (default) or "ground"; bandMath quoted names resolve to earlier step ids before raster layers)}], "name"?: output, "ran"?: (internal: a raster the app has worked out)}"#),
         C::new("analysis.suitability", "Suitability Modeler", "Analyze › Workflows", suitability).inputs(suitability_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Suitability Modeler", suitability_work)
             .params(
@@ -112,9 +112,14 @@ pub fn commands() -> Vec<C> {
             .params(
             r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 0.5 to 10 (default 2: a value outside is set to the nearer end, with a notice), "neighbors"?: whole number 1 to 32 (default 12: above 32 is capped at 32, with a notice), "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
         ),
-        C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
-        ),
+        C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .read_ahead("Network Analysis", true, |s, p, _| route_ahead(s, p).map(Into::into))
+            .params(
+                r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
+            ),
         C::new("analysis.neighborhood", "Neighborhood Explorer", "Analyze › Workflows", neighborhood).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"lon", "lat", "radius": metres, "layers"?: [names], "select"?: bool}"#),
@@ -968,6 +973,12 @@ struct Remaps {
     /// Each terrain step on a Mercator raster ([`mercator_cell_scale`]), with how many steps were
     /// the same; one notice says them all.
     cell_scale: Vec<(CellScale, usize)>,
+    /// Each terrain step on a Mercator raster run with `"method": "ground"` (cells measured on the
+    /// ground row by row); one plain notice says them all.
+    ground_measured: Vec<(GroundStep, usize)>,
+    /// Each terrain step run with `"method": "ground"` on a non-Mercator raster (ignored; planar
+    /// used); one plain notice says them all.
+    ground_ignored: Vec<(GroundStep, usize)>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
     /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
@@ -1022,6 +1033,8 @@ impl Remaps {
             }
         }
         let cell_scale = cell_scale_note(&self.cell_scale);
+        notes.extend(ground_measured_note(&self.ground_measured));
+        notes.extend(ground_ignored_note(&self.ground_ignored));
         // One notice for every distinct raster resampled, naming each with its method(s).
         // When two distinct retained target grids share a display name, disambiguate with their layer id.
         let mut target_ids_by_name: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
@@ -1146,6 +1159,88 @@ fn cell_scale_note(steps: &[(CellScale, usize)]) -> Option<String> {
         if total == 1 { "" } else { "s" },
         items.join("; ")
     ))
+}
+
+/// One terrain step that ran with `"method": "ground"`.
+#[derive(Clone, PartialEq, Eq)]
+struct GroundStep {
+    raster: String,
+    crs: String,
+    function: String,
+    /// Latitude or latitude span as text (`38.5° N`, or `30.0° N–60.0° N`), empty when not Mercator.
+    place: String,
+    /// Whether the Mercator raster's native first axis is north/south (`+axis=neu`), so scaling
+    /// runs column by column instead of row by row.
+    north_first: bool,
+}
+
+fn format_lat(lat: f64) -> String {
+    format!("{:.1}° {}", lat.abs(), if lat < 0.0 { "S" } else { "N" })
+}
+
+fn mercator_ground_step(r: &Raster, function: &str, ground: Option<&rustgis_geom::Extent>) -> GroundStep {
+    let ext = ground.copied().unwrap_or_else(|| r.extent());
+    let lo = format_lat(ext.min_y);
+    let hi = format_lat(ext.max_y);
+    let place = if lo == hi { lo } else { format!("{lo}–{hi}") };
+    GroundStep { raster: r.name.clone(), crs: r.crs.label(), function: function.to_string(), place, north_first: r.mercator_north_first() }
+}
+
+/// One plain notice for every Mercator terrain step measured on the ground along its northing axis.
+fn ground_measured_note(steps: &[(GroundStep, usize)]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let total: usize = steps.iter().map(|(_, n)| *n).sum();
+    let all_north_first = steps.iter().all(|(g, _)| g.north_first);
+    let any_north_first = steps.iter().any(|(g, _)| g.north_first);
+    let how = if all_north_first {
+        "column by column"
+    } else if any_north_first {
+        "by latitude"
+    } else {
+        "row by row"
+    };
+    let items: Vec<String> = steps
+        .iter()
+        .map(|(g, _)| {
+            let axis = if g.north_first { "column" } else { "row" };
+            format!("{} ({}): {} scaled by {axis} latitude ({})", g.raster, g.function, g.crs, g.place)
+        })
+        .collect();
+    Some(format!(
+        "{} terrain step{} measured a Mercator elevation model's cells on the ground {how}: {}",
+        total,
+        if total == 1 { "" } else { "s" },
+        items.join("; ")
+    ))
+}
+
+/// One plain notice for every non-Mercator terrain step that asked for `"method": "ground"`.
+fn ground_ignored_note(steps: &[(GroundStep, usize)]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let total: usize = steps.iter().map(|(_, n)| *n).sum();
+    let items: Vec<String> =
+        steps.iter().map(|(g, _)| format!("{} ({}): {} kept the default planar cell size", g.raster, g.function, g.crs)).collect();
+    Some(format!(
+        "{} terrain step{} requested method \"ground\", which only applies to Mercator DEMs: {}",
+        total,
+        if total == 1 { "" } else { "s" },
+        items.join("; ")
+    ))
+}
+
+/// Parses the optional terrain `"method"` parameter (`"planar"` default, or `"ground"`).
+fn terrain_method(p: &Value) -> Result<rasterops::TerrainMethod, String> {
+    match p.get("method") {
+        None | Some(Value::Null) => Ok(rasterops::TerrainMethod::Planar),
+        Some(Value::String(m)) => {
+            rasterops::TerrainMethod::named(m).ok_or_else(|| format!("method must be \"planar\" or \"ground\", not \"{m}\""))
+        }
+        Some(other) => Err(format!("method must be \"planar\" or \"ground\", not {other}")),
+    }
 }
 
 /// Says `notes` when the result is added.
@@ -2329,21 +2424,49 @@ fn apply_function(
         _ => None,
     };
     if let Some(terrain) = terrain {
+        let method = terrain_method(p)?;
         let (core, at_most) = core.unwrap_or(([0, 0, r.width as usize, r.height as usize], false));
         let zf = if function == "aspect" { 1.0 } else { zf };
-        let (pixels, mut edges, overflow) = rasterops::terrain_reported(r, band, zf, ground, Some(core), terrain)?;
+        let (pixels, mut edges, overflow) = rasterops::terrain_reported(r, band, zf, ground, Some(core), method, terrain)?;
         if overflow > 0 && ground.is_none() {
             return Err(format!("{overflow} {}", rasterops::PERCENT_OVERFLOW));
         }
         edges.at_most = at_most;
         remaps.terrain.push((format!("{} ({function})", r.name), edges));
-        if function != "aspect"
-            && let Some(note) = mercator_cell_scale(r, function, zf, ground)
-        {
-            // Every step counts, also one the same as an earlier step of the chain.
-            match remaps.cell_scale.iter_mut().find(|(c, _)| *c == note) {
-                Some((_, n)) => *n = n.saturating_add(1),
-                None => remaps.cell_scale.push((note, 1)),
+        match method {
+            rasterops::TerrainMethod::Planar => {
+                if function != "aspect"
+                    && let Some(note) = mercator_cell_scale(r, function, zf, ground)
+                {
+                    // Every step counts, also one the same as an earlier step of the chain.
+                    match remaps.cell_scale.iter_mut().find(|(c, _)| *c == note) {
+                        Some((_, n)) => *n = n.saturating_add(1),
+                        None => remaps.cell_scale.push((note, 1)),
+                    }
+                }
+            }
+            rasterops::TerrainMethod::Ground => {
+                if r.crs.is_mercator() {
+                    if function != "aspect" {
+                        let note = mercator_ground_step(r, function, ground);
+                        match remaps.ground_measured.iter_mut().find(|(c, _)| *c == note) {
+                            Some((_, n)) => *n = n.saturating_add(1),
+                            None => remaps.ground_measured.push((note, 1)),
+                        }
+                    }
+                } else {
+                    let note = GroundStep {
+                        raster: r.name.clone(),
+                        crs: r.crs.label(),
+                        function: function.to_string(),
+                        place: String::new(),
+                        north_first: false,
+                    };
+                    match remaps.ground_ignored.iter_mut().find(|(c, _)| *c == note) {
+                        Some((_, n)) => *n = n.saturating_add(1),
+                        None => remaps.ground_ignored.push((note, 1)),
+                    }
+                }
             }
         }
         return Ok(pixels);
@@ -2905,6 +3028,9 @@ fn function_work(s: &Session, p: &Value) -> Result<Work, String> {
     let src = raster_of(s, primary_name)?;
     check_bound_chain_target(s, bound_targets.as_ref(), primary_name, src.layer)?;
     let target = resample_target(s, p)?;
+    if matches!(ps(p, "function"), Some("slope" | "aspect" | "hillshade")) {
+        terrain_method(p)?;
+    }
     let bm_plan = band_math_plan(s, p, BandMathPrimary::Layer { src: &src, legacy_held: None }, &[], 0, false, bound_targets.as_ref())?;
     // Band math that reads other layers reads its layer whole, never a block at a time: a file
     // too large for that is refused rather than read from an overview, on a coarser grid.
@@ -3047,6 +3173,8 @@ struct BlockRemaps {
     /// Their Mercator steps ([`Remaps::cell_scale`]), the same in every block: the most steps
     /// any block ran of each, not the sum.
     cell_scale: Vec<(CellScale, usize)>,
+    ground_measured: Vec<(GroundStep, usize)>,
+    ground_ignored: Vec<(GroundStep, usize)>,
     /// The ranges that match nothing, as every block so far found them; `None` before the first.
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
@@ -3063,6 +3191,18 @@ impl BlockRemaps {
             match self.cell_scale.iter_mut().find(|(c, _)| *c == note) {
                 Some((_, total)) => *total = (*total).max(n),
                 None => self.cell_scale.push((note, n)),
+            }
+        }
+        for (note, n) in r.ground_measured {
+            match self.ground_measured.iter_mut().find(|(c, _)| *c == note) {
+                Some((_, total)) => *total = (*total).max(n),
+                None => self.ground_measured.push((note, n)),
+            }
+        }
+        for (note, n) in r.ground_ignored {
+            match self.ground_ignored.iter_mut().find(|(c, _)| *c == note) {
+                Some((_, total)) => *total = (*total).max(n),
+                None => self.ground_ignored.push((note, n)),
             }
         }
         for (i, (name, edges)) in r.terrain.into_iter().enumerate() {
@@ -3103,6 +3243,8 @@ impl BlockRemaps {
         Remaps {
             terrain: self.terrain,
             cell_scale: self.cell_scale,
+            ground_measured: self.ground_measured,
+            ground_ignored: self.ground_ignored,
             empty: self.empty.unwrap_or_default(),
             emptied: self.emptied.flatten(),
             past_f32: self.past_f32,
@@ -3480,6 +3622,9 @@ pub(crate) fn function_chain_work(s: &Session, p: &Value) -> Result<Work, String
             Some(_) => return Err(format!("step {} ({f}): input is a layer's name or id", i + 1)),
         };
         let target = resample_target(s, st).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))?;
+        if matches!(f.as_str(), "slope" | "aspect" | "hillshade") {
+            terrain_method(st).map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))?;
+        }
         if let Some(t) = &target {
             check_bound_chain_target(s, bound_targets.as_ref(), &t.layer_name, t.layer)
                 .map_err(|e| ErrorCode::with_context(&e, format!("step {} ({f})", i + 1)))?;
@@ -4212,7 +4357,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             }
         };
         // In degrees, points degrees can't hold are refused (#4136), saying what else was left out.
-        rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name).map_err(&left_out)?;
+        rustgis_analysis::points_held_in_degrees(crs, &pts, &layer_name).map_err(left_out)?;
         // The environment's extent cut at Web Mercator's limit is said with the surface's own
         // notes, such as rows left out past a pole, as it is added (#4592); one wholly past it is
         // refused before the surface is made.
@@ -4294,65 +4439,286 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     }))
 }
 
-/// Routes over the query-visible resident network, independently of selection. Invalid
-/// source segments and unreadable-query fallback are reported after a successful route.
-fn route(s: &mut Session, p: &Value) -> CmdResult {
-    let id = s.layer_id(p)?;
-    let l = s.map().layer(id).ok_or("no such layer")?;
-    if l.geometry_type() != GeometryType::Polyline {
-        return Err("routes run over a line layer".into());
+/// Captures the road layer's metadata and shared row storage without copying features, so graph
+/// construction, definition-query filtering and shortest-path search run off the UI thread.
+#[derive(Clone)]
+struct RouteInput {
+    opened: u64,
+    map: u64,
+    layer_id: u32,
+    instance: u64,
+    source_name: String,
+    out_name: String,
+    data: Dataset,
+    definition_query: Option<String>,
+    cost_field: Option<usize>,
+    from: Coord,
+    to: Coord,
+    snap_m: f64,
+    project_crs: Option<rustgis_data::raster::Crs>,
+    /// Effective output CRS chosen by [`made_in_by`], so unrelated project CRS changes do not
+    /// invalidate a route whose source CRS determines its output.
+    output_crs: (rustgis_data::raster::Crs, Option<rustgis_data::raster::Crs>),
+    grid_generation: u64,
+    _retained: crate::undo_memory::ReadRows,
+}
+
+impl RouteInput {
+    fn resolve(s: &Session, p: &Value) -> Result<Self, String> {
+        let id = s.layer_id(p)?;
+        let l = s.map().layer(id).ok_or("no such layer")?;
+        if l.geometry_type() != GeometryType::Polyline {
+            return Err("routes run over a line layer".into());
+        }
+        let name = out_name(p, format!("Route on {}", l.name))?;
+        let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
+        let from = point(p, "from")?;
+        let to = point(p, "to")?;
+        let snap_m = f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6);
+        let project_crs = s.project.coordinate_system;
+        let output_crs = made_in_by(project_crs, (l.dataset.coord_crs(), l.dataset.crs));
+        Ok(Self {
+            opened: s.opened,
+            map: s.map().instance_id(),
+            layer_id: id,
+            instance: l.instance_id(),
+            source_name: l.name.clone(),
+            out_name: name,
+            data: l.dataset.clone(),
+            definition_query: l.definition_query.clone(),
+            cost_field: cost,
+            from,
+            to,
+            snap_m,
+            project_crs,
+            output_crs,
+            grid_generation: rustgis_data::raster::crs::grid_generation(),
+            _retained: s.undo_memory.readers().retain(l.dataset.features.pieces().collect()),
+        })
     }
-    let name = out_name(p, format!("Route on {}", l.name))?;
-    let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
-    let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
-    let query_notice = resolved.query_error.and_then(|error| {
+
+    /// Refuses stale results if the project, map, layer, rows, schema, query, CRS, effective
+    /// output CRS or datum grids changed while the route ran.
+    fn same(&self, now: &Self, s: &Session) -> bool {
+        let layer_identity = self.layer_id == now.layer_id && self.instance == now.instance;
+        #[cfg(not(target_arch = "wasm32"))]
+        let layer_identity =
+            layer_identity || super::gp::replayed_layer_matches(s, self.map, self.layer_id, self.instance, now.layer_id, now.instance);
+        #[cfg(target_arch = "wasm32")]
+        let _ = s;
+        self.opened == now.opened
+            && self.map == now.map
+            && layer_identity
+            && self.source_name == now.source_name
+            && self.out_name == now.out_name
+            && self.data.features.shares(&now.data.features)
+            && self.data.fields == now.data.fields
+            && self.data.coord_crs() == now.data.coord_crs()
+            && self.data.crs == now.data.crs
+            && self.output_crs == now.output_crs
+            && self.definition_query == now.definition_query
+            && self.cost_field == now.cost_field
+            && self.from.x.to_bits() == now.from.x.to_bits()
+            && self.from.y.to_bits() == now.from.y.to_bits()
+            && self.to.x.to_bits() == now.to.x.to_bits()
+            && self.to.y.to_bits() == now.to.y.to_bits()
+            && self.snap_m.to_bits() == now.snap_m.to_bits()
+            && self.grid_generation == now.grid_generation
+    }
+}
+
+#[derive(Clone)]
+struct RouteOutcome {
+    dataset: Dataset,
+    hold_note: Option<String>,
+    length_m: f64,
+    cost: f64,
+    segments: usize,
+    skipped_segments: usize,
+    overflowing: usize,
+    query_notice: Option<crate::notice_text::NoticeText>,
+}
+
+#[derive(Clone)]
+struct RouteAhead {
+    input: RouteInput,
+    done: Result<RouteOutcome, String>,
+    /// The systems a missing datum grid placed the lines through, for the landing to say.
+    converted: Vec<(String, String)>,
+    /// Worker-created `(layer_id, instance)` when recorded in a script, bound to the live layer
+    /// installed at replay so follow-up lines tolerate shifted numeric layer IDs.
+    #[cfg(not(target_arch = "wasm32"))]
+    created_layer: Option<(u32, u64)>,
+}
+
+/// Evaluates the definition query and computes the shortest route off the session, checking Cancel
+/// in the query scan, graph construction and search. The lines are converted to longitude/latitude on this thread and the build's helpers: what a
+/// missing datum grid placed is given back with the route, for the command to say, wherever it ran.
+fn compute_route(input: &RouteInput) -> (Result<RouteOutcome, String>, Vec<(String, String)>) {
+    let done = rustgis_data::raster::crs::on_worker(|| route_here(input));
+    (done, rustgis_data::raster::crs::take_approximated())
+}
+
+fn route_here(input: &RouteInput) -> Result<RouteOutcome, String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let mut query_error = None;
+    let rows: Vec<usize> = match rustgis_data::rows::Query::compile(input.definition_query.as_deref(), &input.data) {
+        Ok(query) if query.is_filtered() => {
+            let env = rustgis_data::query::Env::default();
+            let mut kept = Vec::new();
+            for r in 0..input.data.features.len() {
+                if r & 4095 == 0 {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                if query.matches(&input.data, r, &env) {
+                    kept.push(r);
+                }
+            }
+            kept
+        }
+        Ok(_) => (0..input.data.features.len()).collect(),
+        Err(error) => {
+            query_error = Some(error);
+            (0..input.data.features.len()).collect()
+        }
+    };
+    let query_notice = query_error.and_then(|error| {
         use crate::notice_text::NoticeText;
-        let detail = NoticeText::format("{layer}: {error}", [("layer", l.name.clone().into()), ("error", error.into())]);
+        let detail = NoticeText::format("{layer}: {error}", [("layer", input.source_name.clone().into()), ("error", error.into())]);
         NoticeText::unreadable_queries(1, vec![detail])
     });
-    let rows: Vec<usize> = match resolved.rows {
-        rustgis_map::rows::Rows::All => (0..l.dataset.features.len()).collect(),
-        rustgis_map::rows::Rows::Subset(rows) => rows,
-    };
     // The network in longitude/latitude, as `from` and `to` are, whatever system the layer holds
     // its coordinates in: each line given there as its graph is built, which is kept for the
     // layer's rows, so routes over a held network reuse it as they do over one in
     // longitude/latitude. A line with a place that can't be given there is left out of it, its
     // segments counted with those with invalid coordinates, rather than the route refused.
-    let system = (l.dataset.coord_crs(), l.dataset.crs);
-    let r = network::shortest_route_held(
-        &l.dataset,
-        &rows,
-        point(p, "from")?,
-        point(p, "to")?,
-        cost,
-        f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6),
-    )?;
-    let source_name = l.name.clone();
-    let mut ds =
-        Dataset::new(name, GeometryType::Polyline, vec![Field::new("length_km", FieldType::Double), Field::new("cost", FieldType::Double)]);
-    ds.push(Some(Geometry::Line(vec![r.path.clone()])), vec![Attr::Float(r.length_m / 1000.0), Attr::Float(r.cost)]);
-    hold_as(s, &mut ds, system)?;
-    let nid = super::layer::add_dataset(s, ds);
-    if let Some(notice) = query_notice {
+    let r = network::shortest_route_held(&input.data, &rows, input.from, input.to, input.cost_field, input.snap_m)?;
+    let system = (input.data.coord_crs(), input.data.crs);
+    let mut dataset = Dataset::new(
+        input.out_name.clone(),
+        GeometryType::Polyline,
+        vec![Field::new("length_km", FieldType::Double), Field::new("cost", FieldType::Double)],
+    );
+    dataset.push(Some(Geometry::Line(vec![r.path])), vec![Attr::Float(r.length_m / 1000.0), Attr::Float(r.cost)]);
+    let hold_note = hold_as_in(input.project_crs, &mut dataset, system)?;
+    Ok(RouteOutcome {
+        dataset,
+        hold_note,
+        length_m: r.length_m,
+        cost: r.cost,
+        segments: r.rows.len(),
+        skipped_segments: r.skipped_segments,
+        overflowing: r.overflowing,
+        query_notice,
+    })
+}
+
+/// Prepares desktop routing on shared rows with progress and Cancel. Invalid requests fail at
+/// admission so they are never admitted empty or computed on the window thread.
+fn route_ahead(s: &Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
+    let input = RouteInput::resolve(s, p)?;
+    Ok(Some(super::reads::ahead("Network Analysis", "analysis.route".into(), move || {
+        // A thread of its own: nothing it converted before is this route's.
+        let _ = rustgis_data::raster::crs::take_approximated();
+        let (done, converted) = compute_route(&input);
+        RouteAhead {
+            input,
+            done,
+            converted,
+            #[cfg(not(target_arch = "wasm32"))]
+            created_layer: None,
+        }
+    })))
+}
+
+/// Routes over the query-visible resident network, independently of selection. Desktop UI, MCP,
+/// Assistant and scripts prepare the graph build and search on a background thread and land the
+/// result here; CLI, Python and browser callers compute inline. Invalid source segments and
+/// unreadable-query fallback are reported after a successful route.
+fn route(s: &mut Session, p: &Value) -> CmdResult {
+    let input = RouteInput::resolve(s, p)?;
+    let ahead = super::reads::take::<RouteAhead>(s, "analysis.route");
+    #[cfg(not(target_arch = "wasm32"))]
+    let ahead = match ahead {
+        Some(ahead) => Some(ahead),
+        None => super::gp::take_read::<RouteAhead>(s, "analysis.route", p)?,
+    };
+    let (done, converted, worker_created) = match ahead {
+        Some(a) if a.input.same(&input, s) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            let created = a.created_layer;
+            #[cfg(target_arch = "wasm32")]
+            let created: Option<(u32, u64)> = None;
+            (a.done, a.converted, created)
+        }
+        Some(_) => return Err("the layer, its rows or its query changed while the route was computed: ask again".into()),
+        None => {
+            let (done, converted) = compute_route(&input);
+            (done, converted, None)
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let _ = worker_created;
+    s.crs_converted_elsewhere.extend(converted.iter().cloned());
+    #[cfg(not(target_arch = "wasm32"))]
+    let recording = matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_)));
+    let outcome = match done {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if recording {
+                super::gp::record_read(
+                    s,
+                    "analysis.route",
+                    p,
+                    RouteAhead { input, done: Err(err.clone()), converted, created_layer: None },
+                );
+            }
+            return Err(err);
+        }
+    };
+    if let Some(note) = &outcome.hold_note {
+        s.notify(note.clone(), false);
+    }
+    let nid = super::layer::add_dataset(s, outcome.dataset.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some((worker_id, worker_instance)), Some(live_instance)) =
+        (worker_created, s.map().layer(nid).map(rustgis_map::Layer::instance_id))
+    {
+        super::gp::bind_replayed_layer(s, input.map, worker_id, worker_instance, nid, live_instance);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if recording {
+        let created_layer = s.map().layer(nid).map(|l| (nid, l.instance_id()));
+        let created = created_layer.map(|(lid, inst)| (input.map, lid, inst)).into_iter().collect();
+        super::gp::record_read_with_layers(
+            s,
+            "analysis.route",
+            p,
+            RouteAhead { input: input.clone(), done: Ok(outcome.clone()), converted, created_layer },
+            created,
+        );
+    }
+    let source_name = input.source_name;
+    if let Some(notice) = outcome.query_notice {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
     }
-    if r.skipped_segments > 0 {
+    if outcome.skipped_segments > 0 {
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedGeometry,
-            format!("{source_name}: {} segments with invalid coordinates were omitted from the route network", r.skipped_segments),
+            format!("{source_name}: {} segments with invalid coordinates were omitted from the route network", outcome.skipped_segments),
         ));
     }
-    if r.overflowing > 0 {
+    if outcome.overflowing > 0 {
         s.notify(
             format!(
                 "{source_name}: {} line(s) cost so much that a segment's cost is past the largest number, and were closed in the route network",
-                r.overflowing
+                outcome.overflowing
             ),
             false,
         );
     }
-    Ok(json!({"layer": nid, "lengthKm": r.length_m / 1000.0, "cost": r.cost, "segments": r.rows.len()}))
+    Ok(json!({"layer": nid, "lengthKm": outcome.length_m / 1000.0, "cost": outcome.cost, "segments": outcome.segments}))
 }
 
 /// Searches query-visible resident rows independently of selection, replacing selection only
