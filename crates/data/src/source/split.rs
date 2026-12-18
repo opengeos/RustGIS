@@ -36,6 +36,9 @@ pub fn layer_name(name: &str, kind: GeometryType) -> String {
 /// source; a third read, as before, when the split doesn't fit. Beside the dataset the split holds
 /// only the rows that go to the other types.
 pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
+    if let Some(read) = src.materialize_collections()? {
+        return Ok(read);
+    }
     let read = super::materialize(src)?;
     if !src.splits_kinds() || !read.1.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)) {
         return Ok(read);

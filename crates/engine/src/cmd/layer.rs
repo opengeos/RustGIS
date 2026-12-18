@@ -3968,32 +3968,11 @@ impl Opened {
         let stamp = file_stamp(path);
         let source = open();
         let whole = match &source {
-            Ok(src) if may_load && !streams_by_count(src.info().count) => Some(materialize_added_source(src.as_ref(), Some(path))),
+            Ok(src) if may_load && !streams_by_count(src.info().count) => Some(rustgis_data::source::split::materialize(src.as_ref())),
             _ => None,
         };
         Self { stamp, source, whole }
     }
-}
-
-/// Copies a whole source into the project. GeoJSON can open through its index because of the
-/// file's size, yet still be copied because of its row count. When the index left a collection out,
-/// try the bounded whole JSON importer. Files it cannot recover keep the indexed read and notice.
-fn materialize_added_source(
-    src: &dyn rustgis_data::source::FeatureSource,
-    path: Option<&str>,
-) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)> {
-    use rustgis_data::{DataError, io, source};
-    if let Some(path) = path
-        && src.info().format == "GeoJSON"
-        && src.skipped_at_open() > 0
-    {
-        match io::read_import(io::ReadInput::path(Path::new(path))) {
-            Ok(read) if read.1.skipped < src.skipped_at_open() => return Ok(read),
-            Err(DataError::Cancelled) => return Err(DataError::Cancelled),
-            _ => {}
-        }
-    }
-    source::split::materialize(src)
 }
 
 /// Whether `path` names a Parquet file, which Add Data opens ahead ([`in_place_ahead`]).
@@ -5704,11 +5683,7 @@ pub(crate) fn add_source_read(
                 false,
             );
         } else {
-            let path = match &origin {
-                Origin::Path(path) => Some(*path),
-                _ => None,
-            };
-            let (ds, mut report) = table_whole.take().unwrap_or_else(|| materialize_added_source(src.as_ref(), path)).map_err(err)?;
+            let (ds, mut report) = table_whole.take().unwrap_or_else(|| source::split::materialize(src.as_ref())).map_err(err)?;
             // A layer for each geometry type when a feature mixes them (#4837), the bottom one first.
             let mut layers = std::mem::take(&mut report.split);
             let split = !layers.is_empty();

@@ -136,7 +136,6 @@ struct Topology {
     /// and counted ([`Topology::need`]) before any arc is copied, so only geometries kept use it,
     /// and nothing is copied for one that can't be read or doesn't fit.
     budget: usize,
-    split_collections: bool,
 }
 
 impl Topology {
@@ -223,30 +222,37 @@ impl Topology {
     /// (GeoJSON reads a collection so): one member that can't be read, or nesting past four
     /// collections deep, leaves out the geometry, said once. A single-dataset read takes only a
     /// collection with one non-empty member. Whole imports can split a feature by geometry type.
-    fn need(&self, g: &Json, depth: usize) -> std::result::Result<usize, Lost> {
+    /// Returns the coordinates needed and whether a multi-member collection was accepted.
+    fn need(&self, g: &Json, depth: usize, split_collections: bool) -> std::result::Result<(usize, bool), Lost> {
         let ty = g.get("type").and_then(Json::as_str).ok_or(Unreadable)?;
         let arcs = || g.get("arcs").ok_or(Unreadable);
         let coords = g.get("coordinates");
         match ty {
-            "Point" => coords.and_then(|c| self.point(c)).map(|_| 0).ok_or(Unreadable),
+            "Point" => coords.and_then(|c| self.point(c)).map(|_| (0, false)).ok_or(Unreadable),
             "MultiPoint" => {
                 let all = coords.and_then(Json::as_array).ok_or(Unreadable)?.iter().all(|p| self.point(p).is_some());
-                if all { Ok(0) } else { Err(Unreadable) }
+                if all { Ok((0, false)) } else { Err(Unreadable) }
             }
-            "LineString" => self.line_len(arcs()?),
-            "MultiLineString" | "Polygon" => self.rings_len(arcs()?),
+            "LineString" => Ok((self.line_len(arcs()?)?, false)),
+            "MultiLineString" | "Polygon" => Ok((self.rings_len(arcs()?)?, false)),
             "MultiPolygon" => {
-                arcs()?.as_array().ok_or(Unreadable)?.iter().try_fold(0usize, |n, p| Ok(n.saturating_add(self.rings_len(p)?)))
+                let n = arcs()?.as_array().ok_or(Unreadable)?.iter().try_fold(0usize, |n, p| Ok(n.saturating_add(self.rings_len(p)?)))?;
+                Ok((n, false))
             }
             "GeometryCollection" if depth < 4 => {
                 let members = g.get("geometries").and_then(Json::as_array).ok_or(Unreadable)?;
                 let mut kept = members.iter().filter(|m| !empty_on_purpose(m));
                 let first = kept.next().ok_or(Unreadable)?;
-                if !self.split_collections && kept.next().is_some() {
-                    return Err(Unreadable);
+                let (mut n, mut multi) = self.need(first, depth + 1, split_collections)?;
+                for member in kept {
+                    if !split_collections {
+                        return Err(Unreadable);
+                    }
+                    multi = true;
+                    let (m, _) = self.need(member, depth + 1, split_collections)?;
+                    n = n.saturating_add(m);
                 }
-                let n = self.need(first, depth + 1)?;
-                kept.try_fold(n, |n, member| Ok(n.saturating_add(self.need(member, depth + 1)?)))
+                Ok((n, multi))
             }
             _ => Err(Unreadable),
         }
@@ -279,11 +285,12 @@ impl Topology {
     }
 
     /// A TopoJSON geometry as GeoJSON, or why it can't be: checked and counted against the limit
-    /// whole, then rebuilt.
-    fn geometry(&mut self, g: &Json) -> std::result::Result<Json, Lost> {
-        let n = self.need(g, 0)?;
+    /// whole, then rebuilt. Also returns whether a multi-member collection was accepted and how
+    /// many coordinates it took from the budget.
+    fn geometry(&mut self, g: &Json, split_collections: bool) -> std::result::Result<(Json, bool, usize), Lost> {
+        let (n, multi) = self.need(g, 0, split_collections)?;
         self.charge(n)?;
-        Ok(self.build(g))
+        Ok((self.build(g), multi, n))
     }
 }
 
@@ -416,107 +423,9 @@ fn read_with(file_name: &str, text: &str, budget: usize, split_collections: bool
         });
         arcs.push(pts);
     }
-    let mut topo = Topology { arcs, arcs_lost, arcs_heights_unread, transform, budget, split_collections };
+    let mut topo = Topology { arcs, arcs_lost, arcs_heights_unread, transform, budget };
     let objects = v.get("objects").and_then(Json::as_object).ok_or_else(|| DataError::Format(format!("{file_name}: no objects")))?;
-    let mut out = Vec::new();
-    for (name, obj) in objects.iter().take(MAX_OBJECTS) {
-        crate::progress::check()?;
-        // A collection without a list of geometries holds nothing that can be read.
-        let mut no_list = false;
-        let members: Vec<&Json> = match obj.get("type").and_then(Json::as_str) {
-            Some("GeometryCollection") => match obj.get("geometries").and_then(Json::as_array) {
-                Some(g) => g.iter().collect(),
-                None => {
-                    no_list = true;
-                    Vec::new()
-                }
-            },
-            _ => vec![obj],
-        };
-        // Geometries that couldn't be read, those left out at the coordinate limit, and the arcs
-        // drawn through by those rebuilt.
-        let (mut bad, mut cut, mut properties_left_out, mut point_heights) = (0usize, 0usize, 0usize, 0usize);
-        let mut used = std::collections::BTreeSet::new();
-        let features: Vec<Json> = members
-            .into_iter()
-            .map(|g| {
-                properties_left_out = properties_left_out.saturating_add(nested_properties(g, 0));
-                let geometry = if empty_on_purpose(g) {
-                    Json::Null
-                } else {
-                    match topo.geometry(g) {
-                        Ok(geometry) => {
-                            arcs_used(g, 0, &mut used);
-                            point_heights = point_heights.saturating_add(point_heights_unread(g, 0));
-                            geometry
-                        }
-                        Err(Unreadable) => {
-                            bad += 1;
-                            Json::Null
-                        }
-                        Err(Lost::Cut) => {
-                            cut += 1;
-                            Json::Null
-                        }
-                    }
-                };
-                let mut props = g.get("properties").and_then(Json::as_object).cloned().unwrap_or_else(Map::new);
-                if let Some(id) = g.get("id")
-                    && !props.contains_key("id")
-                {
-                    props.insert("id".into(), id.clone());
-                }
-                json!({"type": "Feature", "properties": props, "geometry": geometry})
-            })
-            .collect();
-        let fc = json!({"type": "FeatureCollection", "features": features});
-        let title = if objects.len() == 1 { stem.to_string() } else { format!("{stem} {name}") };
-        let read = if split_collections { crate::io::read_geojson_for_import } else { crate::io::read_geojson };
-        let (ds, mut rep) = read(&fc.to_string(), &title)?;
-        if properties_left_out > 0 {
-            let what = if properties_left_out == 1 {
-                "1 property on a nested geometry was".to_string()
-            } else {
-                format!("{properties_left_out} properties on nested geometries were")
-            };
-            rep.messages.push(format!("{what} left out: only each feature's own properties are read"));
-        }
-        // Geometries left out are said with why; their features are kept, with their attributes,
-        // so they aren't counted as skipped.
-        if bad > 0 {
-            rep.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, format!(
-                "{} couldn't be read (unreadable coordinates or arcs, a member of a collection that can't be read, or a kind of geometry not read): kept as features without geometry",
-                counted(bad, "geometry", "geometries")
-            )));
-        }
-        if cut > 0 {
-            rep.messages.push(crate::loss::Note::loss(
-                crate::loss::LossCode::DroppedGeometry,
-                format!(
-                    "{} left out at the limit of {budget} coordinates rebuilt from the file's arcs: kept as features without geometry",
-                    counted(cut, "geometry", "geometries")
-                ),
-            ));
-        }
-        let lost: usize = used.iter().filter_map(|i| topo.arcs_lost.get(*i)).sum();
-        if lost > 0 {
-            rep.messages.push(format!(
-                "{} in its arcs couldn't be read: left out of the lines and rings drawn through them",
-                counted(lost, "position", "positions")
-            ));
-        }
-        let heights = used.iter().filter_map(|i| topo.arcs_heights_unread.get(*i)).fold(point_heights, |n, h| n.saturating_add(*h));
-        if heights > 0 {
-            rep.messages.push(format!(
-                "{} with a third member that isn't a number read without a height",
-                counted(heights, "position", "positions")
-            ));
-        }
-        if no_list {
-            rep.messages.push(format!("object {name} is a geometry collection without a list of geometries: nothing in it was read"));
-        }
-        out.push((ds, rep));
-    }
+    let mut out = read_objects(&mut topo, objects, stem, budget, split_collections)?;
     if objects.len() > MAX_OBJECTS
         && let Some((_, rep)) = out.first_mut()
     {
@@ -532,6 +441,158 @@ fn read_with(file_name: &str, text: &str, budget: usize, split_collections: bool
         return Err(DataError::Format(format!("{file_name}: no objects")));
     }
     Ok(out)
+}
+
+/// Reads up to `MAX_OBJECTS` topology objects. When `split_collections` is enabled and a rebuilt
+/// multi-member collection consumes arc coordinates that leave a later geometry cut at `budget`,
+/// falls back to the non-splitting reader so ordinary geometries are never displaced.
+fn read_objects(
+    topo: &mut Topology,
+    objects: &Map<String, Json>,
+    stem: &str,
+    budget: usize,
+    split_collections: bool,
+) -> Result<Vec<(Dataset, ReadReport)>> {
+    let mut out = Vec::new();
+    let mut charged_multi = false;
+    for (name, obj) in objects.iter().take(MAX_OBJECTS) {
+        crate::progress::check()?;
+        let title = if objects.len() == 1 { stem.to_string() } else { format!("{stem} {name}") };
+        let (layer, cut_after_multi) = read_object(topo, name, obj, &title, budget, split_collections, &mut charged_multi)?;
+        if split_collections && cut_after_multi {
+            drop(out);
+            topo.budget = budget;
+            return read_objects(topo, objects, stem, budget, false);
+        }
+        out.push(layer);
+    }
+    Ok(out)
+}
+
+/// Reads one topology object into a dataset and report. When `split_collections` is enabled and
+/// splitting exceeds the GeoJSON memory budget, falls back to the non-splitting TopoJSON path so
+/// unsupported collection features retain their properties with null geometry.
+fn read_object(
+    topo: &mut Topology,
+    name: &str,
+    obj: &Json,
+    title: &str,
+    budget: usize,
+    split_collections: bool,
+    charged_multi: &mut bool,
+) -> Result<((Dataset, ReadReport), bool)> {
+    let budget_before = topo.budget;
+    let charged_before = *charged_multi;
+    // A collection without a list of geometries holds nothing that can be read.
+    let mut no_list = false;
+    let members: Vec<&Json> = match obj.get("type").and_then(Json::as_str) {
+        Some("GeometryCollection") => match obj.get("geometries").and_then(Json::as_array) {
+            Some(g) => g.iter().collect(),
+            None => {
+                no_list = true;
+                Vec::new()
+            }
+        },
+        _ => vec![obj],
+    };
+    // Geometries that couldn't be read, those left out at the coordinate limit, and the arcs
+    // drawn through by those rebuilt.
+    let (mut bad, mut cut, mut properties_left_out, mut point_heights) = (0usize, 0usize, 0usize, 0usize);
+    let mut used = std::collections::BTreeSet::new();
+    let (mut has_multi, mut cut_after_multi) = (false, false);
+    let features: Vec<Json> = members
+        .into_iter()
+        .map(|g| {
+            properties_left_out = properties_left_out.saturating_add(nested_properties(g, 0));
+            let geometry = if empty_on_purpose(g) {
+                Json::Null
+            } else {
+                match topo.geometry(g, split_collections) {
+                    Ok((geometry, multi, coords)) => {
+                        has_multi |= multi;
+                        *charged_multi |= multi && coords > 0;
+                        arcs_used(g, 0, &mut used);
+                        point_heights = point_heights.saturating_add(point_heights_unread(g, 0));
+                        geometry
+                    }
+                    Err(Unreadable) => {
+                        bad += 1;
+                        Json::Null
+                    }
+                    Err(Lost::Cut) => {
+                        cut += 1;
+                        cut_after_multi |= *charged_multi;
+                        Json::Null
+                    }
+                }
+            };
+            let mut props = g.get("properties").and_then(Json::as_object).cloned().unwrap_or_else(Map::new);
+            if let Some(id) = g.get("id")
+                && !props.contains_key("id")
+            {
+                props.insert("id".into(), id.clone());
+            }
+            json!({"type": "Feature", "properties": props, "geometry": geometry})
+        })
+        .collect();
+    if split_collections && cut_after_multi {
+        return Ok(((Dataset::new(String::new(), crate::GeometryType::None, Vec::new()), ReadReport::default()), true));
+    }
+    let fc = json!({"type": "FeatureCollection", "features": features});
+    let (ds, mut rep) = if split_collections && has_multi {
+        match crate::io::read_geojson_collections(&fc.to_string(), title) {
+            Ok(read) => read,
+            Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+            Err(_) => {
+                topo.budget = budget_before;
+                *charged_multi = charged_before;
+                return read_object(topo, name, obj, title, budget, false, charged_multi);
+            }
+        }
+    } else {
+        crate::io::read_geojson(&fc.to_string(), title)?
+    };
+    if properties_left_out > 0 {
+        let what = if properties_left_out == 1 {
+            "1 property on a nested geometry was".to_string()
+        } else {
+            format!("{properties_left_out} properties on nested geometries were")
+        };
+        rep.messages.push(format!("{what} left out: only each feature's own properties are read"));
+    }
+    // Geometries left out are said with why; their features are kept, with their attributes,
+    // so they aren't counted as skipped.
+    if bad > 0 {
+        rep.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, format!(
+            "{} couldn't be read (unreadable coordinates or arcs, a member of a collection that can't be read, or a kind of geometry not read): kept as features without geometry",
+            counted(bad, "geometry", "geometries")
+        )));
+    }
+    if cut > 0 {
+        rep.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedGeometry,
+            format!(
+                "{} left out at the limit of {budget} coordinates rebuilt from the file's arcs: kept as features without geometry",
+                counted(cut, "geometry", "geometries")
+            ),
+        ));
+    }
+    let lost: usize = used.iter().filter_map(|i| topo.arcs_lost.get(*i)).sum();
+    if lost > 0 {
+        rep.messages.push(format!(
+            "{} in its arcs couldn't be read: left out of the lines and rings drawn through them",
+            counted(lost, "position", "positions")
+        ));
+    }
+    let heights = used.iter().filter_map(|i| topo.arcs_heights_unread.get(*i)).fold(point_heights, |n, h| n.saturating_add(*h));
+    if heights > 0 {
+        rep.messages
+            .push(format!("{} with a third member that isn't a number read without a height", counted(heights, "position", "positions")));
+    }
+    if no_list {
+        rep.messages.push(format!("object {name} is a geometry collection without a list of geometries: nothing in it was read"));
+    }
+    Ok(((ds, rep), false))
 }
 
 #[cfg(test)]
@@ -937,5 +998,63 @@ mod tests {
         probe.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let _g = crate::progress::install(Some(probe));
         assert!(matches!(read("a.topojson", TOPO), Err(DataError::Cancelled)));
+    }
+
+    /// When splitting a TopoJSON mixed collection exceeds the GeoJSON memory budget, import
+    /// falls back to the non-splitting TopoJSON reader so the feature's attributes are retained
+    /// with null geometry and a `DroppedGeometry` notice (rather than skipping the row).
+    #[test]
+    fn topojson_import_falls_back_keeping_properties_when_split_exceeds_memory() {
+        let payload = "x".repeat(4096);
+        let text = format!(
+            r#"{{"type":"Topology","objects":{{"o":{{"type":"GeometryCollection","geometries":[
+                {{"type":"GeometryCollection","properties":{{"label":"{payload}"}},"geometries":[
+                    {{"type":"Point","coordinates":[1,2]}},
+                    {{"type":"LineString","arcs":[0]}},
+                    {{"type":"Polygon","arcs":[[1]]}}
+                ]}}
+            ]}}}},"arcs":[[[2,3],[3,4]],[[4,4],[5,4],[5,5],[4,4]]]}}"#
+        );
+        // Find a tight budget where non-splitting TopoJSON succeeds while splitting refuses.
+        let tight = 1024u64;
+        let (plain_ds, plain_rep) = crate::io::with_max_bytes(tight, || read("t.topojson", &text)).unwrap().remove(0);
+        assert_eq!(plain_ds.features.len(), 1);
+        assert!(plain_ds.features[0].geometry.is_none());
+        assert_eq!(plain_ds.features[0].attrs[0], crate::Value::Text(payload.clone()));
+        assert_eq!(
+            plain_rep.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).count(),
+            1,
+            "{:?}",
+            plain_rep.messages
+        );
+
+        let (ds, rep) = crate::io::with_max_bytes(tight, || read_for_import("t.topojson", &text)).unwrap().remove(0);
+        assert!(rep.split.is_empty(), "split should fall back when budget is tight");
+        assert_eq!(ds.features.len(), 1, "feature properties must be kept, not skipped");
+        assert!(ds.features[0].geometry.is_none());
+        assert_eq!(ds.features[0].attrs[0], crate::Value::Text(payload));
+        assert_eq!(rep.skipped, 0);
+        assert_eq!(rep.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).count(), 1, "{:?}", rep.messages);
+    }
+
+    /// Rebuilding a multi-member collection during whole import must not exhaust the coordinate
+    /// budget at the expense of a later ordinary geometry that non-splitting TopoJSON keeps.
+    #[test]
+    fn topojson_import_preserves_ordinary_geometry_at_coordinate_budget() {
+        let text = r#"{"type":"Topology","objects":{"o":{"type":"GeometryCollection","geometries":[
+{"type":"GeometryCollection","properties":{"label":"mix"},"geometries":[
+    {"type":"Point","coordinates":[1,2]},
+    {"type":"LineString","arcs":[0]}
+]},
+{"type":"LineString","properties":{"label":"ord"},"arcs":[0]}]}},
+"arcs":[[[0,0],[1,1]]]}"#;
+        // Budget of 2 holds only the ordinary line (2 coords); rebuilding the collection first
+        // would exhaust the budget and drop the ordinary line's geometry.
+        let (ds, rep) = read_with("c.topojson", text, 2, true).unwrap().remove(0);
+        assert!(rep.split.is_empty());
+        assert_eq!(ds.features.len(), 2);
+        assert!(ds.features[0].geometry.is_none(), "{:?}", rep.messages);
+        assert!(ds.features[1].geometry.is_some(), "ordinary line must keep its geometry: {:?}", rep.messages);
+        assert_eq!(rep.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).count(), 1, "{:?}", rep.messages);
     }
 }
