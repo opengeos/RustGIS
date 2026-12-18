@@ -179,6 +179,17 @@ pub(crate) fn feature_bytes(row: &Feature) -> usize {
     attr_bytes(row).saturating_add(row.geometry.heap_bytes(&block))
 }
 
+/// Checks the retained WKB of a server row and its first decode before reading its geometry.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_server_wkb(rows: &ReadRows<'_>, body: Option<&[u8]>) -> Result<usize> {
+    if let Some(body) = body.filter(|_| rows.is_whole()) {
+        let held = block(body.len());
+        rows.check_workspace(held.saturating_add(crate::wkb::decode_workspace(body)))?;
+        return Ok(held);
+    }
+    Ok(0)
+}
+
 /// Gives `rows` the feature `row`, read from the WKB `body` with only some of its parts kept when
 /// `part` is set; a sink that takes every type ([`FeatureSource::visit_every_kind`]) gets a row for
 /// each other type first. `decoder` is what the reader holds beside the row. Returns whether the
@@ -221,6 +232,51 @@ pub(crate) fn lost_note(rows: &ReadRows<'_>, features: usize) -> Option<Note> {
 mod tests {
     use super::*;
     use crate::{Coord, Geometry};
+
+    /// A database row holding a collection gives a whole read a row of each type, with its id and
+    /// attributes, and says no loss; a read a view at a time keeps its first type and says the loss.
+    #[test]
+    fn a_server_collection_row_gives_a_whole_read_each_type() {
+        use super::super::chunk_memory::Chunker;
+        let at = |x: f64| Coord::new(x, 0.0);
+        let mut body = vec![1u8];
+        body.extend(7u32.to_le_bytes());
+        body.extend(2u32.to_le_bytes());
+        body.extend(crate::wkb::encode(&Geometry::Point(at(1.0))));
+        body.extend(crate::wkb::encode(&Geometry::Line(vec![vec![at(0.0), at(1.0)]])));
+        let (geometry, part) = crate::wkb::decode_parts(&body).unwrap();
+        assert!(part);
+        let row = Feature { id: 7, geometry: Some(geometry), attrs: vec![Value::Int(3)] };
+
+        let (mixed, mut whole) = (Cell::new(0), Vec::new());
+        let check = |_: usize| -> Result<()> { Ok(()) };
+        let mut visit = |f: Feature, _: usize| -> Result<()> {
+            whole.push(f);
+            Ok(())
+        };
+        let mut sink = ReadRows::Whole { check_workspace: &check, visit: &mut visit, mixed: Some(&mixed) };
+        let held = check_server_wkb(&sink, Some(&body)).unwrap();
+        assert!(!push(&mut sink, row.clone(), part, Some(&body), held).unwrap());
+        assert!(lost_note(&sink, 0).is_none());
+        drop(sink);
+        assert_eq!(mixed.get(), 1);
+        let mut kinds: Vec<_> = whole.iter().map(|f| f.geometry.as_ref().map(Geometry::kind)).collect();
+        kinds.sort_by_key(|k| format!("{k:?}"));
+        assert_eq!(kinds, [Some(GeometryType::Point), Some(GeometryType::Polyline)]);
+        assert!(whole.iter().all(|f| f.id == 7 && f.attrs == [Value::Int(3)]));
+
+        let mut chunked = Vec::new();
+        let mut take = |rows: Vec<Feature>| -> Result<()> {
+            chunked.extend(rows);
+            Ok(())
+        };
+        let mut sink = ReadRows::Chunks(Chunker::new(1 << 20, &mut take).unwrap());
+        assert!(push(&mut sink, row, part, Some(&body), 0).unwrap());
+        sink.finish().unwrap();
+        assert_eq!(lost_note(&sink, 1).and_then(|n| n.loss), Some(LossCode::DroppedGeometry));
+        drop(sink);
+        assert_eq!(chunked.len(), 1);
+    }
 
     /// Rows whose copies don't fit the budget stay where they are.
     #[test]
