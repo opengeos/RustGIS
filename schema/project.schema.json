@@ -122,7 +122,8 @@
         {
           "enum": [
             "LonLat",
-            "WebMercator"
+            "WebMercator",
+            "Engineering"
           ],
           "type": "string"
         },
@@ -1316,6 +1317,7 @@
           "tile-style-file",
           "field-origin",
           "slope-percent",
+          "terrain-method",
           "shaded-relief-light",
           "table-export-order",
           "tabulate-intersection-unit",
@@ -1374,6 +1376,7 @@
           "layout-profile",
           "native-coordinates",
           "crs-block",
+          "engineering-crs",
           "layout-text-size",
           "layout-legend-fit",
           "layout-legend-class-labels",
@@ -1540,6 +1543,7 @@
     "tile-style-file",
     "field-origin",
     "slope-percent",
+    "terrain-method",
     "shaded-relief-light",
     "table-export-order",
     "tabulate-intersection-unit",
@@ -1598,6 +1602,7 @@
     "layout-profile",
     "native-coordinates",
     "crs-block",
+    "engineering-crs",
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",

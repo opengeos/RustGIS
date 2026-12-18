@@ -2132,6 +2132,34 @@ impl Raster {
             (x, y)
         }
     }
+
+    /// Whether the raster's native first axis is north/south (for example `+axis=neu`), so
+    /// latitude varies across columns rather than rows.
+    pub fn mercator_north_first(&self) -> bool {
+        self.transformer.axis_directions()[0].1 != 0.0
+    }
+
+    /// Ground cell size `(dx, dy)` at `row`'s centre for a Mercator raster: the stored cell size
+    /// multiplied by [`Crs::mercator_ground_scale`] at that row's centre latitude. `None` for any
+    /// non-Mercator coordinate system or a row whose latitude cannot be found.
+    pub fn mercator_row_cell_size(&self, row: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(f64::from(self.width) * 0.5, row as f64 + 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
+
+    /// Ground cell size `(dx, dy)` at `col`'s centre for a north-first Mercator raster (such as
+    /// `+axis=neu`), where latitude varies across columns. `None` for any non-Mercator coordinate
+    /// system or a column whose latitude cannot be found.
+    pub fn mercator_col_cell_size(&self, col: usize) -> Option<(f64, f64)> {
+        let (x, y) = self.cell_size();
+        let at = self.transform.to_world(col as f64 + 0.5, f64::from(self.height) * 0.5);
+        let lat = self.transformer.to_lonlat_unnoted(at)?.y;
+        let scale = self.crs.mercator_ground_scale(lat)?;
+        Some((x * scale, y * scale))
+    }
 }
 
 /// Reads a raster file by path: a picture with a world file beside it placed by it (#2075).
@@ -3380,8 +3408,10 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
     // it (its corners are off the outline): whatever of them is in the grid is in its extent
     // (#1701).
     if let Some(centre) = transformer.world_central_meridian().filter(|_| !e.is_empty()) {
+        // Probes that measure, not noted as conversions (#4565): `from_lonlat` takes its result back.
+        let probe = transformer.clone().unnoted();
         let inside = |lon: f64, lat: f64| {
-            transformer.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
+            probe.from_lonlat(Coord::new(lon, lat)).is_some_and(|m| {
                 let (col, row) = transform.to_pixel(m);
                 (-1e-6..=w + 1e-6).contains(&col) && (-1e-6..=h + 1e-6).contains(&row)
             })
