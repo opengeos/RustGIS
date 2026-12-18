@@ -217,6 +217,8 @@ fn check_version(ogrinfo: &Path) -> Result<()> {
     }
 }
 
+/// Keeps every version-probe I/O cause typed, including timeouts and output limits, with input context.
+/// Cancellation passes through; other non-I/O refusals keep their historical Format text.
 fn check_source_version(ogrinfo: &Path, src: &Path) -> Result<()> {
     check_version(ogrinfo).map_err(|e| match e {
         DataError::Io(cause) => DataError::Io(crate::error::io_with_context(cause, src.display())),
@@ -976,7 +978,11 @@ mod tests {
             let DataError::Io(cause) = &error else { panic!("the launch cause was flattened") };
             assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
             assert_eq!(
-                (error.code().map(|code| code.spec().id), said.contains(&program.display().to_string()), said.contains("file or folder")),
+                (
+                    error.code().map(|code| code.spec().id),
+                    said.contains("ogrinfo") && !said.contains(&program.display().to_string()),
+                    said.contains("file or folder")
+                ),
                 (Some("error.program-launch-denied"), true, false)
             );
         }

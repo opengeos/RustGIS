@@ -189,7 +189,14 @@ fn run(
         } else if launch_only && error.kind() == std::io::ErrorKind::PermissionDenied {
             std::io::Error::new(
                 error.kind(),
-                crate::error::ProgramLaunchDenied { program: c.get_program().to_string_lossy().into_owned(), source: error },
+                crate::error::ProgramLaunchDenied {
+                    program: Path::new(c.get_program())
+                        .file_name()
+                        .unwrap_or(std::ffi::OsStr::new("external program"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    source: error,
+                },
             )
         } else {
             error
@@ -443,6 +450,7 @@ mod tests {
             (Some("error.program-launch-denied"), Some("error.program-launch-denied"), true, false)
         );
         assert!(!redacted.to_string().contains("not-executable"));
+        assert!(!said.contains(&dir.path().display().to_string()), "{said}");
     }
 
     /// A durable cache folder that is only named as a workspace keeps its conversions; a real

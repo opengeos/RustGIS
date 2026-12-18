@@ -230,6 +230,14 @@ fn redact_io(e: std::io::Error, secret: &str) -> std::io::Error {
         Ok(context) => return std::io::Error::new(kind, context.redact(secret)),
         Err(inner) => inner,
     };
+    let inner = match inner.downcast::<error::MissingProgram>() {
+        Ok(missing) => {
+            let source = missing.0;
+            let source = std::io::Error::new(source.kind(), without_secret(source.to_string(), secret));
+            return std::io::Error::new(kind, error::MissingProgram(source));
+        }
+        Err(inner) => inner,
+    };
     match inner.downcast::<error::ProgramLaunchDenied>() {
         Ok(launch) => std::io::Error::new(kind, launch.redact(secret)),
         Err(inner) => std::io::Error::new(kind, without_secret(inner.to_string(), secret)),
@@ -340,11 +348,25 @@ mod io_text_tests {
             assert_eq!(redacted.code(), expected);
             assert_eq!(redacted.to_string(), format!("********.tab: {original}"));
         }
-        let source = Error::new(K::NotFound, MissingProgram(Error::new(K::NotFound, "sentinel launch")));
-        let redacted = DataError::Io(io_with_context(source, "input.tab")).redact_secret("sentinel");
-        assert_eq!(redacted.code(), Some(C::MissingProgram));
-        assert!(!redacted.to_string().contains("sentinel"));
-        assert_eq!(C::from_message(&redacted.with_context("input.tab")), Some(C::MissingProgram));
+        let mut retained = Vec::new();
+        for raw in [false, true] {
+            for contextual in [false, true] {
+                let source = if raw { Error::from_raw_os_error(2) } else { Error::new(K::NotFound, "sentinel launch") };
+                let secret = source.to_string();
+                let source = Error::new(K::NotFound, MissingProgram(source));
+                let error = DataError::Io(if contextual { io_with_context(source, "input.tab") } else { source });
+                let redacted = error.redact_secret(&secret);
+                assert!(!redacted.to_string().contains(&secret));
+                assert_eq!(C::from_message(&redacted.with_context("input.tab")), redacted.code());
+                let DataError::Io(io) = &redacted else { panic!("the I/O cause changed variant") };
+                let cause =
+                    if contextual { std::error::Error::source(io).and_then(|cause| cause.downcast_ref::<Error>()).unwrap() } else { io };
+                assert_eq!(cause.kind(), K::NotFound);
+                let marker = cause.get_ref().and_then(|inner| inner.downcast_ref::<MissingProgram>());
+                retained.push((redacted.code(), marker.is_some_and(|m| m.0.kind() == K::NotFound && !m.0.to_string().contains(&secret))));
+            }
+        }
+        assert_eq!(retained, [(Some(C::MissingProgram), true); 4]);
     }
 
     #[test]
