@@ -2796,7 +2796,7 @@ impl Transformer {
     }
 
     /// Notes a conversion through it ([`take_converted`]).
-    fn converted(&self) {
+    pub(super) fn converted(&self) {
         if let Some(mark) = &self.mark {
             mark.hit();
         }

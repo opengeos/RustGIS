@@ -3021,13 +3021,14 @@ impl Layer {
             if !query.is_filtered() {
                 return None;
             }
-            Some((0..dataset.features.len()).map(|row| query.matches(dataset, row, env)).collect::<Vec<_>>().into())
+            let keeps = (0..dataset.features.len()).map(|row| query.matches(dataset, row, env)).collect::<Vec<_>>().into();
+            Some((keeps, query.uses_geometry()))
         };
         // Its own rows: compile and run once after each change to what the query reads, not each
         // time asked (each frame of the Layers pane, each hit test, each drawing). Another dataset
         // passed in (a whole source) is run as given, so it neither stays nor replaces what the
         // layer kept.
-        if own { self.query_mask.keeps(text, dataset, env, run) } else { run() }
+        if own { self.query_mask.keeps(text, dataset, env, run) } else { run().map(|(keeps, _)| keeps) }
     }
 
     /// The rows whose shape's box, in the layer's own coordinates ([`Dataset::coord_crs`]), may
@@ -9166,6 +9167,32 @@ mod tests {
         line_layer.definition_query = None;
         assert_eq!(line_layer.query_rows_with(&line_layer.dataset, &far), None);
         assert!(!line_layer.query_mask.is_populated(), "clearing definition query drops mask");
+    }
+
+    #[test]
+    fn a_kept_definition_query_still_says_its_measures_were_approximated() {
+        // Texas South Central on NAD27, whose best datum transformation needs grids RustGIS
+        // doesn't have here: `$length` is measured through an approximated one.
+        let mut d = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        d.push(Some(Geometry::Line(vec![vec![Coord::new(2_000_000.0, 700_000.0), Coord::new(2_001_000.0, 700_000.0)]])), vec![]);
+        d.held_in = Crs::Epsg(32040);
+        let mut l = Layer::new(1, d);
+        l.definition_query = Some("$length > 0".into());
+        let env = rustgis_data::query::Env::default();
+        let approximated = || rustgis_data::raster::crs::take_approximated().iter().any(|(_, label)| label == "EPSG:32040");
+        let _ = rustgis_data::raster::crs::take_converted();
+        let runs = query_mask::RUNS.with(|r| r.get());
+        assert_eq!(l.query_rows_with(&l.dataset, &env).as_deref(), Some(&[true][..]));
+        assert!(approximated(), "the run says so");
+        // Kept: what it keeps still went through the approximated conversion.
+        assert_eq!(l.query_rows_with(&l.dataset, &env).as_deref(), Some(&[true][..]));
+        assert_eq!(query_mask::RUNS.with(|r| r.get()), runs + 1, "kept, not run again");
+        assert!(approximated(), "a kept mask says so too");
+        // A query that measures nothing converts nothing.
+        l.definition_query = Some("1 = 1".into());
+        let _ = l.query_rows_with(&l.dataset, &env);
+        let _ = l.query_rows_with(&l.dataset, &env);
+        assert!(!approximated());
     }
 
     /// The Layers pane asks for each legend on every frame (U5, #4678): the rows are walked for a
