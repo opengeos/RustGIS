@@ -1,7 +1,8 @@
 //! The rows a layer's definition query keeps, kept until anything they were found from changes, so
-//! the Layers pane, hit tests and each drawing don't run the query over every row each time they
-//! ask. Kept without the rows themselves: a byte a row.
+//! the Layers pane, hit tests and each drawing don't compile or run the query over every row each
+//! time they ask. Kept without the rows themselves: a byte a row, shared across hits via `Arc`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rustgis_data::query::Env;
@@ -22,56 +23,92 @@ struct Found {
     held_in: Crs,
     geometry_type: GeometryType,
     windowed: bool,
+    /// The datum grid generation read before evaluation: a grid that arrives changes measured
+    /// values (`$area`, `$perimeter`, `$length`) on projected layers.
+    grids: u64,
     /// The scale, page and row offset, kept only for a query that reads them
     /// ([`rustgis_data::query::reads_drawing_context`]).
     env: Option<Env>,
-    /// One entry a row: whether the query keeps it.
-    keeps: Vec<bool>,
+    /// One entry a row: whether the query keeps it, shared across callers without copying.
+    keeps: Arc<[bool]>,
 }
 
 impl Found {
-    fn of(&self, query: &str, ds: &Dataset, env: &Env) -> bool {
-        self.rows.ptr_eq(&ds.features.allocation_key())
+    fn of(&self, query: &str, ds: &Dataset, rows: &Weak<rustgis_data::Table>, env: &Env, grids: u64) -> bool {
+        self.rows.ptr_eq(rows)
             && self.query == query
             && self.fields == ds.fields
             && self.crs == ds.crs
             && self.held_in == ds.held_in
             && self.geometry_type == ds.geometry_type
             && self.windowed == ds.windowed
+            && self.grids == grids
             && self.env.as_ref().is_none_or(|kept| kept == env)
     }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    found: Mutex<Option<Found>>,
+    populated: AtomicBool,
 }
 
 /// Shared by a layer's copies (the Layers pane's of each frame, a drawing's, an Undo step's), which
 /// hold the same rows until one of them changes: one mask for all of them, found by whichever asks
 /// first.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Cache(Arc<Mutex<Option<Found>>>);
+pub(super) struct Cache(Arc<State>);
 
 impl Cache {
-    /// The rows `query` keeps of `ds` in `env`, as `find` finds them, found again only when
-    /// something they are found from has changed since they were last found.
-    pub(super) fn keeps(&self, query: &str, ds: &Dataset, env: &Env, find: impl FnOnce() -> Vec<bool>) -> Vec<bool> {
+    /// Drops any retained mask when the layer no longer evaluates a definition query, so an old
+    /// mask does not outlive the query that needed it.
+    pub(super) fn clear(&self) {
+        if !self.0.populated.load(Ordering::Acquire) {
+            return;
+        }
         // The memo is disposable; a poisoned lock leaves the rows as they were.
-        if let Some(found) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|f| f.of(query, ds, env)) {
-            return found.keeps.clone();
+        *self.0.found.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.populated.store(false, Ordering::Release);
+    }
+
+    /// The rows `query` keeps of `ds` in `env`, as `find` compiles and evaluates them, run again
+    /// only when something they are found from has changed since they were last found.
+    pub(super) fn keeps(&self, query: &str, ds: &Dataset, env: &Env, find: impl FnOnce() -> Option<Arc<[bool]>>) -> Option<Arc<[bool]>> {
+        // Read before evaluation so a datum grid arriving mid-run forces a miss on the next call.
+        let grids = rustgis_data::raster::crs::grid_generation();
+        let rows = ds.features.allocation_key();
+        // The memo is disposable; a poisoned lock leaves the rows as they were.
+        if let Some(found) = self.0.found.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|f| f.of(query, ds, &rows, env, grids))
+        {
+            return Some(Arc::clone(&found.keeps));
         }
         #[cfg(test)]
         RUNS.with(|r| r.set(r.get() + 1));
-        // Found without the lock, which a copy of the layer drawing on another thread may want.
-        let keeps = find();
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
-            rows: ds.features.allocation_key(),
+        // Compiled and run without the lock, which a copy of the layer drawing on another thread
+        // may want.
+        let Some(keeps) = find() else {
+            self.clear();
+            return None;
+        };
+        *self.0.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
+            rows,
             query: query.to_owned(),
             fields: ds.fields.clone(),
             crs: ds.crs,
             held_in: ds.held_in,
             geometry_type: ds.geometry_type,
             windowed: ds.windowed,
+            grids,
             env: rustgis_data::query::reads_drawing_context(query).then(|| env.clone()),
-            keeps: keeps.clone(),
+            keeps: Arc::clone(&keeps),
         });
-        keeps
+        self.0.populated.store(true, Ordering::Release);
+        Some(keeps)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_populated(&self) -> bool {
+        self.0.found.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 }
 
@@ -79,4 +116,33 @@ impl Cache {
 thread_local! {
     /// How many times this thread ran a layer's definition query over its rows, for the tests.
     pub(crate) static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustgis_data::{FieldType, Geometry, Value};
+    use rustgis_geom::Coord;
+
+    #[test]
+    fn found_misses_when_datum_grid_generation_changes() {
+        let mut ds = Dataset::new("p", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0)]])), vec![Value::Int(1)]);
+        let env = Env::default();
+        let rows = ds.features.allocation_key();
+        let found = Found {
+            rows: rows.clone(),
+            query: "$length > 0".into(),
+            fields: ds.fields.clone(),
+            crs: ds.crs,
+            held_in: ds.held_in,
+            geometry_type: ds.geometry_type,
+            windowed: ds.windowed,
+            grids: 1,
+            env: None,
+            keeps: Arc::from([true]),
+        };
+        assert!(found.of("$length > 0", &ds, &rows, &env, 1));
+        assert!(!found.of("$length > 0", &ds, &rows, &env, 2));
+    }
 }
