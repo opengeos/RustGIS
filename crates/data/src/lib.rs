@@ -170,6 +170,9 @@ pub fn io_text(e: &std::io::Error) -> String {
     if let Some(context) = e.get_ref().and_then(|inner| inner.downcast_ref::<error::IoContext>()) {
         return context.to_string();
     }
+    if e.get_ref().is_some_and(|inner| inner.is::<error::ProgramLaunchDenied>()) {
+        return format!("i/o: {e}");
+    }
     // A file a run's guard refused says why in its own words ([`open_guard::check`]).
     if let Some(refused) = e.get_ref().and_then(|inner| inner.downcast_ref::<open_guard::Refused>()) {
         return refused.to_string();
@@ -216,10 +219,15 @@ fn redact_io(e: std::io::Error, secret: &str) -> std::io::Error {
         return e;
     }
     let kind = e.kind();
-    let message = e.to_string();
-    match e.into_inner().and_then(|inner| inner.downcast::<error::IoContext>().ok()) {
-        Some(context) => std::io::Error::new(kind, context.redact(secret)),
-        None => std::io::Error::new(kind, without_secret(message, secret)),
+    // io_mentions found a custom error; keep its kind defensively if that invariant changes.
+    let Some(inner) = e.into_inner() else { return std::io::Error::from(kind) };
+    let inner = match inner.downcast::<error::IoContext>() {
+        Ok(context) => return std::io::Error::new(kind, context.redact(secret)),
+        Err(inner) => inner,
+    };
+    match inner.downcast::<error::ProgramLaunchDenied>() {
+        Ok(launch) => std::io::Error::new(kind, launch.redact(secret)),
+        Err(inner) => std::io::Error::new(kind, without_secret(inner.to_string(), secret)),
     }
 }
 
@@ -302,18 +310,26 @@ mod io_text_tests {
 
     #[test]
     fn owned_io_context_keeps_classification_display_and_redaction() {
-        use crate::error::{ErrorCode as C, MissingProgram, io_with_context};
+        use crate::error::{ErrorCode as C, MissingProgram, ProgramLaunchDenied, io_with_context};
         use std::io::{Error, ErrorKind as K};
         for (source, expected) in [
             (Error::new(K::NotFound, MissingProgram(Error::new(K::NotFound, "launch detail"))), Some(C::MissingProgram)),
             (Error::new(K::PermissionDenied, "permission detail"), Some(C::PermissionDenied)),
+            (
+                Error::new(K::PermissionDenied, ProgramLaunchDenied { program: "launch".into(), source: Error::from(K::PermissionDenied) }),
+                Some(C::ProgramLaunchDenied),
+            ),
             (Error::other("[error.file-too-large] unclassified detail"), None),
         ] {
             let original = io_text(&source);
+            let kind = source.kind();
+            let raw = source.to_string();
             let contextual = DataError::Io(io_with_context(source, "private-input.tab"));
             assert_eq!(contextual.code(), expected);
             assert_eq!(contextual.to_string(), format!("private-input.tab: {original}"));
-            assert!(std::error::Error::source(&contextual).is_some());
+            let DataError::Io(io) = &contextual else { panic!("the system cause was flattened") };
+            let cause = std::error::Error::source(io).and_then(|cause| cause.downcast_ref::<std::io::Error>()).unwrap();
+            assert_eq!((cause.kind(), cause.to_string()), (kind, raw));
             let redacted = contextual.redact_secret("private-input");
             assert_eq!(redacted.code(), expected);
             assert_eq!(redacted.to_string(), format!("********.tab: {original}"));

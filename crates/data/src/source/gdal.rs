@@ -966,6 +966,20 @@ mod tests {
         let DataError::Io(error) = error else { panic!("the launch cause was flattened") };
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(std::error::Error::source(&error).is_some());
+        #[cfg(unix)]
+        {
+            let program = dir.path().join("ogrinfo");
+            std::fs::write(&program, b"not executable").unwrap();
+            let error = check_source_version(&program, &input).unwrap_err();
+            let said = error.to_string();
+            assert!(said.contains(&input.display().to_string()), "{said}");
+            let DataError::Io(cause) = &error else { panic!("the launch cause was flattened") };
+            assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                (error.code().map(|code| code.spec().id), said.contains(&program.display().to_string()), said.contains("file or folder")),
+                (Some("error.program-launch-denied"), true, false)
+            );
+        }
     }
 
     /// A GDAL program is told the drivers it may open its input with, each as `-if`: without them a
