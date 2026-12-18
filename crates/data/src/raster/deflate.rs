@@ -7,9 +7,10 @@
 //! a code table and runs don't. So each block of up to 64 KiB is one dynamic Huffman block of
 //! literals, with runs of a repeated byte as matches at distance 1; or stored, when it is noise
 //! or that is no larger. Float32 rows wide enough split their blocks at the predictor's byte
-//! planes, so each plane gets its own code table and the noisy low ones go out stored. A strip of
-//! one byte value is one block of the longest matches. Classes (predictor 1), whose codes repeat
-//! across rows and in patterns, keep `miniz_oxide`'s match search at its default level.
+//! planes (plane 0, plane 1, and planes 2 and 3 together), so planes 0 and 1 each get their own
+//! code table and the noisy low planes go out stored. A strip of one byte value is one block of
+//! the longest matches. Classes (predictor 1), whose codes repeat across rows and in patterns,
+//! keep `miniz_oxide`'s match search at its default level.
 //!
 //! Code lengths are limited to 15 bits by package-merge (Larmore and Hirschberg, "A fast
 //! algorithm for optimal length-limited Huffman codes", JACM 37(3), 1990). The output depends only
@@ -56,22 +57,76 @@ pub(super) struct Layout {
 }
 
 /// Reusable per-thread scratch space so encoding many strips or tiles makes no repeated heap
-/// allocations.
+/// allocations for run and code-length tables.
 #[derive(Default)]
 pub(super) struct Scratch {
     runs: Vec<(u32, u32)>,
     rle: Vec<(u8, u8)>,
-    out: Vec<u8>,
 }
 
 /// Compresses `data` into a standard RFC 1950 zlib-wrapped Deflate stream using `scratch`,
-/// returning an exact-sized `Vec<u8>`.
+/// returning an owned `Vec<u8>`.
 pub(super) fn compress_zlib(data: &[u8], layout: Layout, scratch: &mut Scratch) -> Vec<u8> {
-    if layout.predictor == 1 && is_constant(data).is_none() {
+    if let Some(byte) = is_constant(data) {
+        return compress_constant(byte, data, &mut scratch.rle);
+    }
+    if layout.predictor == 1 {
         return miniz_oxide::deflate::compress_to_vec_zlib(data, CLASSES_LEVEL);
     }
-    compress_into(data, layout, scratch);
-    scratch.out.to_vec()
+    if data.is_empty() {
+        // Zlib header (0x78 0x01) + final fixed empty block (0x03 0x00) + Adler-32 of empty (1).
+        return vec![0x78, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+    }
+
+    let plane_split = uses_plane_split(layout) && data.len().is_multiple_of(layout.line);
+
+    // Every emitted block is <= MAX_BLOCK and falls back to stored whenever stored is smaller, so
+    // each block writes at most `block.len() + 6` bytes. Adding generous slack guarantees
+    // `SliceBitWriter` never runs out of room.
+    let est_blocks = if plane_split {
+        let rows = data.len() / layout.line;
+        let q = layout.line / 4;
+        rows.saturating_mul(2 * q.div_ceil(MAX_BLOCK) + (2 * q).div_ceil(MAX_BLOCK))
+    } else {
+        data.len().div_ceil(MAX_BLOCK)
+    };
+    let cap = data.len().saturating_add(est_blocks.saturating_mul(16)).saturating_add(128);
+    let mut out = vec![0u8; cap];
+    if let Some(head) = out.get_mut(..2) {
+        head[0] = 0x78;
+        head[1] = 0x01;
+    }
+
+    let mut bw = SliceBitWriter::new(&mut out, 2);
+    let Scratch { runs, rle } = scratch;
+    if plane_split {
+        // Float32 rows after the floating-point predictor hold four planes, most significant byte
+        // first: planes 0 and 1 each get their own segment and code table, and the noisy low
+        // planes (2 and 3) share one segment so they go out stored together.
+        let q = layout.line / 4;
+        let mut row = 0usize;
+        while row < data.len() {
+            let ends = [row + q, row + 2 * q, row + layout.line];
+            let mut from = row;
+            for to in ends {
+                emit_blocks(&mut bw, data, from, to, to == data.len(), runs, rle);
+                from = to;
+            }
+            row += layout.line;
+        }
+    } else {
+        emit_blocks(&mut bw, data, 0, data.len(), true, runs, rle);
+    }
+
+    bw.align_byte();
+    bw.write_bytes(&adler32(data).to_be_bytes());
+    let final_len = bw.pos;
+    if final_len > out.len() {
+        miniz_oxide::deflate::compress_to_vec_zlib(data, CLASSES_LEVEL)
+    } else {
+        out.truncate(final_len);
+        out
+    }
 }
 
 /// Whether `layout` splits each Float32 row into three byte-plane segments.
@@ -94,71 +149,6 @@ pub(super) fn worst_overhead(pieces: u64, raw_bytes: u64, total_rows: u64, layou
     // Each piece has 2-byte zlib header + 4-byte Adler-32; each stored block adds at most 6 bytes
     // (3-bit header + up to 7-bit byte alignment + 4-byte LEN/NLEN).
     pieces.saturating_mul(6).saturating_add(blocks.saturating_mul(6)).max(raw_bytes / 512)
-}
-
-/// Compresses `data` into `scratch.out`.
-fn compress_into(data: &[u8], layout: Layout, scratch: &mut Scratch) {
-    if let Some(byte) = is_constant(data) {
-        compress_constant(byte, data, &mut scratch.rle, &mut scratch.out);
-        return;
-    }
-
-    if data.is_empty() {
-        scratch.out.clear();
-        // Zlib header (0x78 0x01) + final fixed empty block (0x03 0x00) + Adler-32 of empty (1).
-        scratch.out.extend_from_slice(&[0x78, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
-        return;
-    }
-
-    let plane_split = uses_plane_split(layout) && data.len().is_multiple_of(layout.line);
-
-    // Every emitted block is <= MAX_BLOCK and falls back to stored whenever stored is smaller, so
-    // each block writes at most `block.len() + 6` bytes. Adding generous slack guarantees
-    // `SliceBitWriter` never runs out of room.
-    let est_blocks = if plane_split {
-        let rows = data.len() / layout.line;
-        let q = layout.line / 4;
-        rows.saturating_mul(2 * q.div_ceil(MAX_BLOCK) + (2 * q).div_ceil(MAX_BLOCK))
-    } else {
-        data.len().div_ceil(MAX_BLOCK)
-    };
-    let cap = data.len().saturating_add(est_blocks.saturating_mul(16)).saturating_add(128);
-    scratch.out.clear();
-    scratch.out.resize(cap, 0);
-    if let Some(head) = scratch.out.get_mut(..2) {
-        head[0] = 0x78;
-        head[1] = 0x01;
-    }
-
-    let mut bw = SliceBitWriter::new(&mut scratch.out, 2);
-    let Scratch { runs, rle, .. } = scratch;
-    if plane_split {
-        // Float32 rows after the floating-point predictor hold four planes, most significant byte
-        // first: blocks that stop at each plane's end get a code table of their own, and the noisy
-        // low planes go out stored.
-        let q = layout.line / 4;
-        let mut row = 0usize;
-        while row < data.len() {
-            let ends = [row + q, row + 2 * q, row + layout.line];
-            let mut from = row;
-            for to in ends {
-                emit_blocks(&mut bw, data, from, to, to == data.len(), runs, rle);
-                from = to;
-            }
-            row += layout.line;
-        }
-    } else {
-        emit_blocks(&mut bw, data, 0, data.len(), true, runs, rle);
-    }
-
-    bw.align_byte();
-    bw.write_bytes(&adler32(data).to_be_bytes());
-    let final_len = bw.pos;
-    if final_len > scratch.out.len() {
-        scratch.out = miniz_oxide::deflate::compress_to_vec_zlib(data, CLASSES_LEVEL);
-    } else {
-        scratch.out.truncate(final_len);
-    }
 }
 
 /// Encodes `data[from..to]` in blocks of at most [`MAX_BLOCK`] bytes, the last one final when
@@ -556,16 +546,15 @@ fn emit_stored(bw: &mut SliceBitWriter<'_>, block: &[u8], is_last: bool) {
 }
 
 /// Encodes a constant strip of `data.len() >= 16` identical bytes in one minimal dynamic block.
-fn compress_constant(byte: u8, data: &[u8], rle: &mut Vec<(u8, u8)>, out: &mut Vec<u8>) {
+fn compress_constant(byte: u8, data: &[u8], rle: &mut Vec<(u8, u8)>) -> Vec<u8> {
     let len = data.len();
     let cap = (len / 258) + 256;
-    out.clear();
-    out.resize(cap, 0);
+    let mut out = vec![0u8; cap];
     if let Some(head) = out.get_mut(..2) {
         head[0] = 0x78;
         head[1] = 0x01;
     }
-    let mut bw = SliceBitWriter::new(out, 2);
+    let mut bw = SliceBitWriter::new(&mut out, 2);
     let rem_total = len - 1;
     let full_258 = rem_total / 258;
     let rem = rem_total % 258;
@@ -632,9 +621,10 @@ fn compress_constant(byte: u8, data: &[u8], rle: &mut Vec<(u8, u8)>, out: &mut V
     bw.write_bytes(&adler32_const(byte, len).to_be_bytes());
     let final_len = bw.pos;
     if final_len > out.len() {
-        *out = miniz_oxide::deflate::compress_to_vec_zlib(data, CLASSES_LEVEL);
+        miniz_oxide::deflate::compress_to_vec_zlib(data, CLASSES_LEVEL)
     } else {
         out.truncate(final_len);
+        out
     }
 }
 

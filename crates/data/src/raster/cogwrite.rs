@@ -547,10 +547,10 @@ pub(super) fn few_classes(b: &super::Band) -> bool {
 
 /// Whether a band of a few whole numbers, unnamed, written as bytes in rows of `w`, compresses
 /// as well as values (differences, [`super::deflate`]) as it does as classes (no predictor, a match
-/// search), within 5%: tried on up to 1 MiB of its rows, up to eight runs of rows across it. A
-/// hillshade of gentle terrain has a few dozen shades that change most pixels: as values it comes
-/// out a quarter smaller and twenty times as fast. Classes in patches, or in a pattern, stay
-/// classes. Only how the band is compressed follows from this, not what it is.
+/// search), within 5%: tried on up to 64 rows (no more than 1 MiB), up to eight runs of rows
+/// across it. A hillshade of gentle terrain has a few dozen shades that change most pixels: as
+/// values it comes out a quarter smaller and twenty times as fast. Classes in patches, or in a
+/// pattern, stay classes. Only how the band is compressed follows from this, not what it is.
 pub(super) fn steps(r: &Raster, b: &super::Band, w: usize, written_nodata: Option<f64>) -> bool {
     let rows = if w == 0 || !b.classes.is_empty() { 0 } else { b.data.len() / w };
     // Skip bands whose single row already exceeds 1 MiB, so planning never allocates wide-row
