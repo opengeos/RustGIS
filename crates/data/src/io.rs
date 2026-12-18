@@ -2472,15 +2472,32 @@ pub fn read_geojson_with_limit(text: &str, name: &str, bytes: usize) -> Result<(
     read_geojson_budget(text, name, Some(bytes))
 }
 
+#[derive(Clone, Copy, Default)]
+struct GeoJsonBudget {
+    paste: Option<usize>,
+    max_limit: Option<usize>,
+}
+
+impl GeoJsonBudget {
+    fn planned(self) -> u64 {
+        let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+        self.max_limit.map_or(planned, |limit| planned.min(limit as u64))
+    }
+
+    fn limit(self) -> usize {
+        usize::try_from(self.planned()).unwrap_or(usize::MAX).min(self.paste.unwrap_or(usize::MAX))
+    }
+}
+
 fn read_geojson_budget(text: &str, name: &str, budget: Option<usize>) -> Result<(Dataset, ReadReport)> {
-    read_geojson_impl(text, name, budget, false).map(|(ds, report, _)| (ds, report))
+    read_geojson_impl(text, name, GeoJsonBudget { paste: budget, max_limit: None }, false).map(|(ds, report, _)| (ds, report))
 }
 
 /// Whole imports can give a collection's geometry types separate layers. Retry only when the
 /// ordinary read skipped a GeometryCollection, and retain its loss report when the split exceeds
 /// the budget.
 pub(crate) fn read_geojson_for_import(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
-    let (ds, report, skipped_collection) = read_geojson_impl(text, name, None, false)?;
+    let (ds, report, skipped_collection) = read_geojson_impl(text, name, GeoJsonBudget::default(), false)?;
     if !skipped_collection {
         return Ok((ds, report));
     }
@@ -2495,14 +2512,21 @@ pub(crate) fn read_geojson_for_import(text: &str, name: &str) -> Result<(Dataset
 /// Reads GeoJSON with multi-member collections preserved and split by geometry type,
 /// without falling back to the single-dataset reader on budget refusal.
 pub(crate) fn read_geojson_collections(text: &str, name: &str) -> Result<(Dataset, ReadReport)> {
-    read_geojson_impl(text, name, None, true).map(|(ds, report, _)| (ds, report))
+    read_geojson_impl(text, name, GeoJsonBudget::default(), true).map(|(ds, report, _)| (ds, report))
 }
 
-fn read_geojson_impl(text: &str, name: &str, budget: Option<usize>, collections: bool) -> Result<(Dataset, ReadReport, bool)> {
-    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
-    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+/// [`read_geojson_collections`], further bounded by `limit` bytes of working and decoded memory
+/// (such as a source whole-read budget).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_geojson_collections_within(text: &str, name: &str, limit: usize) -> Result<(Dataset, ReadReport)> {
+    read_geojson_impl(text, name, GeoJsonBudget { paste: None, max_limit: Some(limit) }, true).map(|(ds, report, _)| (ds, report))
+}
+
+fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections: bool) -> Result<(Dataset, ReadReport, bool)> {
+    let limit = budget.limit();
     let summary = CollectionSummary { collections, ..Default::default() };
-    let mut scan = CollectionScan { start: text.as_ptr() as usize, limit, summary, paste_budget: budget, ..CollectionScan::default() };
+    let mut scan =
+        CollectionScan { start: text.as_ptr() as usize, limit, summary, paste_budget: budget.paste, ..CollectionScan::default() };
     match stream_features(text, &mut scan) {
         Ok((rest, members)) => match rest.get("type").and_then(Json::as_str) {
             Some("FeatureCollection") => {
@@ -2524,7 +2548,7 @@ fn read_geojson_impl(text: &str, name: &str, budget: Option<usize>, collections:
                     drop(scan.summary);
                     drop(scan.ranges);
                     let mut ds = Dataset::new(
-                        copy_read_text(name).map_err(|_| geojson_workspace_error(budget))?,
+                        copy_read_text(name).map_err(|_| geojson_workspace_error(budget.paste))?,
                         GeometryType::None,
                         columns.fields,
                     );
@@ -4187,7 +4211,7 @@ fn finish_geojson<'a>(
     name: &str,
     root: &Map<String, Json>,
     summary: CollectionSummary,
-    budget: Option<usize>,
+    budget: GeoJsonBudget,
     staging: usize,
     initial_rows: usize,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
@@ -4201,7 +4225,7 @@ fn finish_geojson<'a>(
     // guards the desktop, and the browser no less than before #2408.
     let cells = (kept as u64).saturating_mul(width as u64);
     let table = cells.saturating_mul(std::mem::size_of::<Value>() as u64);
-    if let Some(budget) = budget {
+    if let Some(budget) = budget.paste {
         let rows = (kept as u64).saturating_mul(std::mem::size_of::<crate::Feature>() as u64);
         let schema = (width as u64).saturating_mul(PASTE_SCHEMA_BYTES_PER_FIELD as u64);
         if table.saturating_add(rows).saturating_add(schema) > budget as u64 {
@@ -4210,9 +4234,9 @@ fn finish_geojson<'a>(
             )));
         }
     }
-    let planned = max_bytes().saturating_mul(MEMORY_PER_BYTE);
+    let planned = budget.planned();
     let too_large = || {
-        DataError::Format(if let Some(budget) = budget {
+        DataError::Format(if let Some(budget) = budget.paste {
             format!("{name}: the expanded features exceed {budget} bytes of paste preparation; paste fewer features or fields at a time")
         } else {
             format!("{name}: the expanded GeoJSON features exceed the planned memory; use fewer fields or split the file")
@@ -4229,7 +4253,7 @@ fn finish_geojson<'a>(
     }
     let Schema { order, index, .. } = schema;
     drop(index);
-    let limit = usize::try_from(planned).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let limit = budget.limit();
     let scratch = staging.saturating_add(geojson_object_bytes(root));
     let schema_slots = allocation_block(width.saturating_mul(size_of::<Field>())).saturating_add(allocation_block(name.len()));
     let mut schema_peak = scratch
@@ -4377,7 +4401,7 @@ fn settle_geojson(
 fn read_geojson_value_budget(
     mut root: Json,
     name: &str,
-    budget: Option<usize>,
+    budget: GeoJsonBudget,
     text: Option<&str>,
     collections: bool,
 ) -> Result<(Dataset, ReadReport, bool)> {
@@ -4419,7 +4443,7 @@ fn read_geojson_value_budget(
         crate::progress::check()?;
         decoded = decoded.saturating_add(geojson_decoded_bytes(row));
     }
-    let limit = usize::try_from(max_bytes().saturating_mul(MEMORY_PER_BYTE)).unwrap_or(usize::MAX).min(budget.unwrap_or(usize::MAX));
+    let limit = budget.limit();
     let fixed = decoded.saturating_add(geojson_object_bytes(&top));
     for row in &rows {
         crate::progress::check()?;
@@ -4427,8 +4451,8 @@ fn read_geojson_value_budget(
             row,
             feature_text,
             geojson_geometry_workspace(row),
-            &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget),
-            budget,
+            &mut |bytes| check_geojson_limit(limit, fixed.saturating_add(bytes), budget.paste),
+            budget.paste,
         )?;
     }
     let initial_rows = decoded;
@@ -11175,7 +11199,7 @@ mod tests {
         // An unreadable non-collection feature does not mark `skipped_collection`, avoiding a
         // redundant second pass.
         let bad_point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"note":"GeometryCollection"},"geometry":{"type":"Point","coordinates":["x",2]}}]}"#;
-        let (_, bad_report, skipped_collection) = read_geojson_impl(bad_point, "sites", None, false).unwrap();
+        let (_, bad_report, skipped_collection) = read_geojson_impl(bad_point, "sites", GeoJsonBudget::default(), false).unwrap();
         assert_eq!(bad_report.skipped, 1);
         assert!(!skipped_collection);
         let (_, bad_import) = read_geojson_for_import(bad_point, "sites").unwrap();

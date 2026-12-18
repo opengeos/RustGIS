@@ -435,6 +435,36 @@ impl GeoJsonSource {
         self.version.check(f.get_ref())?;
         Ok(batch)
     }
+    /// Re-reads the verified opened file version through the bounded whole-file collection
+    /// importer when open-time indexing skipped a `GeometryCollection`, bounded by `budget`.
+    fn materialize_collections_within(&self, budget: usize) -> Result<Option<(crate::Dataset, crate::ReadReport)>> {
+        if !self.skipped_collection {
+            return Ok(None);
+        }
+        self.guard.check(&self.path)?;
+        let mut file = crate::provenance::open(&self.path)?;
+        self.version.check(&file)?;
+        let file_bytes = usize::try_from(self.version.len).ok().map(crate::memory::allocation_block);
+        let Some(remaining) = file_bytes.and_then(|bytes| budget.checked_sub(bytes)) else {
+            return Ok(None);
+        };
+        if self.version.len > crate::io::max_bytes() || remaining == 0 {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        std::io::Read::by_ref(&mut file).take(self.version.len.saturating_add(1)).read_to_string(&mut text)?;
+        self.version.check(&file)?;
+        crate::provenance::buffer(&self.path, &file, text.as_bytes());
+        let remaining = budget.saturating_sub(crate::memory::allocation_block(text.capacity()));
+        if remaining == 0 {
+            return Ok(None);
+        }
+        match crate::io::read_geojson_collections_within(&text, &self.info.name, remaining) {
+            Err(DataError::Cancelled) => Err(DataError::Cancelled),
+            Ok((ds, report)) if report.skipped < self.unreadable => Ok(Some((ds, report))),
+            Ok(_) | Err(_) => Ok(None),
+        }
+    }
 }
 
 impl FeatureSource for GeoJsonSource {
@@ -467,21 +497,9 @@ impl FeatureSource for GeoJsonSource {
         if !self.skipped_collection {
             return Ok(None);
         }
-        self.guard.check(&self.path)?;
-        let mut file = crate::provenance::open(&self.path)?;
-        self.version.check(&file)?;
-        if self.version.len > crate::io::max_bytes() {
-            return Ok(None);
-        }
-        let mut text = String::new();
-        std::io::Read::by_ref(&mut file).take(self.version.len.saturating_add(1)).read_to_string(&mut text)?;
-        self.version.check(&file)?;
-        crate::provenance::buffer(&self.path, &file, text.as_bytes());
-        match crate::io::read_geojson_collections(&text, &self.info.name) {
-            Err(DataError::Cancelled) => Err(DataError::Cancelled),
-            Ok((ds, report)) if report.skipped < self.unreadable => Ok(Some((ds, report))),
-            Ok(_) | Err(_) => Ok(None),
-        }
+        let reserved = super::read_budget::reserve();
+        let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
+        self.materialize_collections_within(budget)
     }
 
     /// Counted when it was opened, as a file read whole counts them.
@@ -1087,6 +1105,10 @@ mod tests {
             assert_eq!(row.id(), 1);
             assert_eq!(row.value(0), &crate::Value::Text("one".into()));
         }
+
+        // A whole-read budget smaller than the decoded/split rows returns `None` so the ordinary
+        // bounded read path handles the file within its configured cap.
+        assert!(source.materialize_collections_within(text.len() + 64).unwrap().is_none());
 
         // Below max_bytes, falls back cleanly to the indexed read with its DroppedFeature loss.
         let (fallback_ds, fallback_report) =

@@ -540,17 +540,25 @@ fn read_object(
     }
     let fc = json!({"type": "FeatureCollection", "features": features});
     let (ds, mut rep) = if split_collections && has_multi {
-        match crate::io::read_geojson_collections(&fc.to_string(), title) {
+        let split_read = {
+            let text = fc.to_string();
+            drop(fc);
+            crate::io::read_geojson_collections(&text, title)
+        };
+        match split_read {
             Ok(read) => read,
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(_) => {
+                drop(used);
                 topo.budget = budget_before;
                 *charged_multi = charged_before;
                 return read_object(topo, name, obj, title, budget, false, charged_multi);
             }
         }
     } else {
-        crate::io::read_geojson(&fc.to_string(), title)?
+        let text = fc.to_string();
+        drop(fc);
+        crate::io::read_geojson(&text, title)?
     };
     if properties_left_out > 0 {
         let what = if properties_left_out == 1 {
