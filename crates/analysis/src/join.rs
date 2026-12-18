@@ -326,15 +326,15 @@ impl Merge {
     /// can be equal; a `mean` of whole numbers is worked out from their exact sum, and said to be
     /// rounded when it is a whole number a decimal can't hold.
     pub fn apply<'v, V: Into<ValueRef<'v>> + Copy>(&self, ty: FieldType, values: &[V]) -> (Value, Lost) {
-        let values: Vec<ValueRef<'v>> = values.iter().map(|v| (*v).into()).collect();
-        let present = || values.iter().copied().filter(|v| !v.is_null());
+        let view = |v: &V| -> ValueRef<'v> { (*v).into() };
+        let present = || values.iter().map(view).filter(|v| !v.is_null());
         let numbers: Vec<f64> = present().filter_map(ValueRef::as_f64).collect();
         // The numbers no decimal holds, which `numbers` leaves out.
         let unread = present().filter(|v| is_number(*v)).count().saturating_sub(numbers.len());
         let mut lost = Lost::default();
         let value = match self.rule {
-            Rule::First => values.first().map_or(Value::Null, |v| v.to_value()),
-            Rule::Last => values.last().map_or(Value::Null, |v| v.to_value()),
+            Rule::First => values.first().map_or(Value::Null, |v| view(v).to_value()),
+            Rule::Last => values.last().map_or(Value::Null, |v| view(v).to_value()),
             Rule::Count => Value::Int(i64::try_from(present().count()).unwrap_or(i64::MAX)),
             Rule::Join => Value::Text(present().map(|v| v.to_string()).collect::<Vec<_>>().join(&self.delimiter)),
             Rule::Sum if ty == FieldType::Integer => {
