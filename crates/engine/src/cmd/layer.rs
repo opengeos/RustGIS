@@ -3775,7 +3775,7 @@ pub(crate) fn open_read(
 /// Whether `"columns"` asks for nested columns to read (a non-empty list, or an invalid value for
 /// the command to refuse). `null` and `[]` ask for none.
 #[cfg(not(target_arch = "wasm32"))]
-fn columns_asked(p: &Value) -> bool {
+pub(super) fn columns_asked(p: &Value) -> bool {
     p.get("columns").is_some_and(|c| !c.is_null() && c.as_array().is_none_or(|c| !c.is_empty()))
 }
 
@@ -3939,9 +3939,8 @@ pub(crate) fn is_parquet_name(path: &str) -> bool {
 }
 
 /// Whether Add Data opens the file at `path` ahead, and reads it there when it copies it: a
-/// Parquet or FlatGeobuf file ([`in_place_ahead`]).
-#[cfg(not(target_arch = "wasm32"))]
-fn is_opened_ahead(path: &str) -> bool {
+/// Parquet or FlatGeobuf file ([`in_place_ahead`], [`super::raster::reads_bytes_ahead`]).
+pub(crate) fn is_opened_ahead(path: &str) -> bool {
     is_parquet_name(path) || path.to_ascii_lowercase().ends_with(".fgb")
 }
 
@@ -5082,9 +5081,46 @@ fn gpkg_raster_plan(path: &str, selected: Option<&str>) -> rustgis_data::Result<
     Ok(rustgis_data::raster::gpkg::list_tables(Path::new(path))?.into_iter().take(room).map(|t| t.table_name).collect())
 }
 
+/// A GeoPackage's stamp ([`file_stamp`]) without SQLite's `-shm` shared-memory WAL index, whose
+/// mtime updates on every read-only open. Real writes modify the main file, `-wal`, or `-journal`.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_stamp(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
+    let mut stamp = file_stamp(path)?;
+    stamp.retain(|(name, _, _)| !name.to_string_lossy().to_ascii_lowercase().ends_with("-shm"));
+    Some(stamp)
+}
+
+/// Confirms `before` and `after` ([`gpkg_stamp`] taken before and after reading a GeoPackage on
+/// the read thread) match apart from an empty `-wal` that SQLite's own read-only open creates for
+/// a WAL-mode database, returning `after` as the steady-state stamp to check at landing.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_read_stamp(
+    before: Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>,
+    after: Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>,
+) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
+    let (before, after) = (before?, after?);
+    for entry in &before {
+        if !after.contains(entry) {
+            return None;
+        }
+    }
+    for entry in &after {
+        if before.contains(entry) {
+            continue;
+        }
+        let lower = entry.0.to_string_lossy().to_ascii_lowercase();
+        let own_wal = lower.ends_with(".gpkg-wal") && entry.1 == 0;
+        if !own_wal {
+            return None;
+        }
+    }
+    Some(after)
+}
+
 /// Add Data's read of a GeoPackage's raster and feature tables, made on the read thread so
 /// decoding tiles and opening or copying feature tables doesn't hold the window; it looks at
-/// Cancel between tiles, tables, and rows. Which tables it reads is looked up here, from the
+/// Cancel between tiles, tables, and rows, but not inside one table's open (where counting rows
+/// or mandatory Z/M is one table scan). Which tables it reads is looked up here, from the
 /// file's catalog. `None` for a GeoPackage with no table to add (or a catalog that can't be read),
 /// which [`add_source_read`] opens as it runs.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5101,13 +5137,14 @@ fn gpkg_tables_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
     let key = gpkg_tables_key(path, selected);
     let (path, q) = (path.to_string(), p.clone());
     Some(super::reads::ahead("Add Data", key, move || -> GpkgAhead {
-        let stamp = file_stamp(&path);
+        let before = gpkg_stamp(&path);
         let mut rasters = Vec::with_capacity(names.len());
         for name in names {
             let read = rustgis_data::raster::gpkg::read_path(Path::new(&path), Some(&name));
             let cancelled = matches!(read, Err(rustgis_data::DataError::Cancelled));
             rasters.push((name, read));
             if cancelled {
+                let stamp = gpkg_read_stamp(before, gpkg_stamp(&path));
                 return GpkgAhead { stamp, rasters, features: Vec::new() };
             }
         }
@@ -5124,6 +5161,7 @@ fn gpkg_tables_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
                 break;
             }
         }
+        let stamp = gpkg_read_stamp(before, gpkg_stamp(&path));
         GpkgAhead { stamp, rasters, features }
     }))
 }
@@ -5176,7 +5214,8 @@ fn add_source_with(
 /// ([`gpkg_tables_ahead`]). A desktop upload's raster tables are read here, as the command runs:
 /// an upload is a file's bytes the app already holds whole within the upload limit, as its feature
 /// tables are read here too, and the desktop opens a GeoPackage it can reach by its path.
-/// Each read looks at Cancel between tiles, tables, and rows.
+/// Each read looks at Cancel between tiles, tables, and rows, but not inside one table's open
+/// (where counting rows or mandatory Z/M is one table scan).
 pub(crate) fn add_source_read(
     s: &mut Session,
     p: &Value,
@@ -5219,7 +5258,7 @@ pub(crate) fn add_source_read(
     #[cfg(not(target_arch = "wasm32"))]
     let GpkgAhead { rasters: mut gpkg_ahead, features: mut gpkg_features, .. } = match &origin {
         Origin::Path(path) if is_gpkg => super::reads::take::<GpkgAhead>(s, &gpkg_tables_key(path, selected))
-            .filter(|ahead| ahead.stamp.is_some() && ahead.stamp == file_stamp(path))
+            .filter(|ahead| ahead.stamp.is_some() && ahead.stamp == gpkg_stamp(path))
             .unwrap_or_default(),
         _ => GpkgAhead::default(),
     };
@@ -14011,5 +14050,40 @@ mod geodatabase_tests {
         assert_eq!(notices2.len(), 1, "{notices2:?}");
         assert_eq!(notices2[0].1, Some(LossCode::DroppedFeature));
         assert!(notices2[0].0.contains("2 raster datasets (int8, dem) couldn't be read"), "{notices2:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wal_geopackage_read_ahead_keeps_matching_stamp() {
+        use rustgis_analysis::control::Control;
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        let dir = std::env::temp_dir().join(format!("rustgis-wal-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal_sites.gpkg");
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 1.0))), vec![V::Int(10)]);
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        let path_str = path.display().to_string();
+        let mut s = crate::Session::new(crate::Project::default());
+        let ahead = super::super::reads::read_ahead(&mut s, "layer.addData", &serde_json::json!({"path": path_str})).unwrap();
+        assert!(ahead.reads());
+        let done = ahead.run(&Control::new()).unwrap();
+        let prepared = super::super::reads::prepared::<super::GpkgAhead>(&done).expect("GpkgAhead prepared");
+        assert!(prepared.stamp.is_some());
+        assert_eq!(prepared.stamp, super::gpkg_stamp(&path_str), "WAL open sidecars must not invalidate stamp");
+        assert_eq!(prepared.features.len(), 1);
+        drop(done);
+        let _ = std::fs::remove_dir_all(&dir);
+        // A non-empty `-wal` appearing during the read must invalidate the stamp.
+        let before = vec![(std::ffi::OsString::from("wal_sites.gpkg"), 4096, None)];
+        let after_dirty =
+            vec![(std::ffi::OsString::from("wal_sites.gpkg"), 4096, None), (std::ffi::OsString::from("wal_sites.gpkg-wal"), 4152, None)];
+        assert!(super::gpkg_read_stamp(Some(before), Some(after_dirty)).is_none());
     }
 }

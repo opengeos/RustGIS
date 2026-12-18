@@ -21084,6 +21084,83 @@ fn add_data_copies_read_ahead() {
         assert!(s.read_ahead.is_none(), "{name}: the read was taken");
         assert_eq!(outcome(&s, mark), expected, "{name}");
     }
+
+    // A WAL-mode GeoPackage whose sidecars are absent before read-ahead: SQLite's own read-only
+    // open creates `-wal` (0 bytes) and `-shm`, which must not invalidate the prepared read.
+    {
+        let path = dir.join("sites_wal.gpkg");
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        let p = json!({"path": path.display().to_string()});
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        inline.run("layer.addData", &p).unwrap();
+        let expected = outcome(&inline, mark);
+
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        assert!(ahead.reads(), "sites_wal.gpkg: read ahead");
+        let read = ahead.run(&Control::new()).unwrap();
+        // Verify landing reuses the prepared read by mutating via an external WAL write ONLY in
+        // a second check; first confirm the unchanged WAL database lands with read-ahead intact.
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(s.read_ahead.is_none(), "sites_wal.gpkg: the read was taken");
+        assert_eq!(outcome(&s, mark), expected, "sites_wal.gpkg");
+
+        // An external WAL commit between read-ahead and landing MUST invalidate the stamp so
+        // landing sees the committed row instead of stale prepared values.
+        let mut s2 = Session::new(Project::default());
+        let ahead2 = crate::cmd::reads::read_ahead(&mut s2, "layer.addData", &p).unwrap();
+        let read2 = ahead2.run(&Control::new()).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let triggers: Vec<String> = writer
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for t in triggers {
+            writer.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
+        }
+        writer.execute("UPDATE sites SET n = 77", []).unwrap();
+        // Keep `writer` open so the edit lives in the WAL file while landing runs.
+        crate::cmd::reads::read_land(&mut s2, read2).unwrap();
+        let n_col = s2.map().layers[0].dataset.fields.iter().position(|f| f.name == "n").unwrap();
+        assert_eq!(
+            s2.map().layers[0].dataset.features.value(0, n_col),
+            &V::Int(77),
+            "sites_wal.gpkg: external WAL write must bypass stale read-ahead"
+        );
+        drop(writer);
+    }
+
+    // FlatGeobuf upload (`layer.addDataBytes`) also reads ahead on desktop and matches inline.
+    {
+        use base64::Engine;
+        let bytes = rustgis_data::source::fgb::write(&ds).unwrap();
+        let p = json!({"fileName": "sites_upload.fgb", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        assert!(crate::cmd::raster::reads_bytes_ahead(&p), "FlatGeobuf upload enters the read queue");
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        inline.run("layer.addDataBytes", &p).unwrap();
+        let expected = outcome(&inline, mark);
+
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addDataBytes", &p).unwrap();
+        assert!(ahead.reads(), "sites_upload.fgb: read ahead");
+        let read = ahead.run(&Control::new()).unwrap();
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(s.read_ahead.is_none(), "sites_upload.fgb: the read was taken");
+        assert_eq!(outcome(&s, mark), expected, "sites_upload.fgb");
+    }
+
     let _ = std::fs::remove_dir_all(dir);
 }
 
