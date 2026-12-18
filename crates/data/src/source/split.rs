@@ -85,7 +85,7 @@ fn read_split(src: &dyn FeatureSource) -> Result<Option<(Dataset, ReadReport)>> 
 /// Moves the features of other types than `ds`'s commonest out of it, into a dataset for each, and
 /// names them all by type. `None`, with `ds` as it was, when their copies would take more than
 /// `budget` with the rows held.
-fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
+pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
     let width = ds.fields.len();
     let keep = crate::io::dominant_type(ds);
     // What keeping the other rows may take: which are kept, and their values, which a column held
@@ -154,7 +154,7 @@ fn row_bytes(row: crate::RowRef<'_>, width: usize) -> usize {
 
 /// What is said of the `features` whose geometry mixed types, each now in several layers: nothing
 /// is lost.
-fn mixed_note(features: usize) -> Note {
+pub(crate) fn mixed_note(features: usize) -> Note {
     Note::plain(if features == 1 {
         "1 feature mixes points, lines or polygons, so each type has a layer of its own, with the feature's attributes in each".to_string()
     } else {

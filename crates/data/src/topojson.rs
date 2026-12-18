@@ -136,6 +136,7 @@ struct Topology {
     /// and counted ([`Topology::need`]) before any arc is copied, so only geometries kept use it,
     /// and nothing is copied for one that can't be read or doesn't fit.
     budget: usize,
+    split_collections: bool,
 }
 
 impl Topology {
@@ -220,9 +221,8 @@ impl Topology {
     /// Checks a geometry whole, members of a collection included, and counts the coordinates
     /// rebuilding it takes from arcs, before anything is rebuilt. It is read whole or not at all
     /// (GeoJSON reads a collection so): one member that can't be read, or nesting past four
-    /// collections deep, leaves out the geometry, said once. Once empty members are dropped, a
-    /// collection must have exactly one left, since GeoJSON holds one; any other count is
-    /// unreadable, and takes no coordinates from the limit.
+    /// collections deep, leaves out the geometry, said once. A single-dataset read takes only a
+    /// collection with one non-empty member. Whole imports can split a feature by geometry type.
     fn need(&self, g: &Json, depth: usize) -> std::result::Result<usize, Lost> {
         let ty = g.get("type").and_then(Json::as_str).ok_or(Unreadable)?;
         let arcs = || g.get("arcs").ok_or(Unreadable);
@@ -240,9 +240,13 @@ impl Topology {
             }
             "GeometryCollection" if depth < 4 => {
                 let members = g.get("geometries").and_then(Json::as_array).ok_or(Unreadable)?;
-                let kept: Vec<&Json> = members.iter().filter(|m| !empty_on_purpose(m)).collect();
-                let [only] = kept.as_slice() else { return Err(Unreadable) };
-                self.need(only, depth + 1)
+                let mut kept = members.iter().filter(|m| !empty_on_purpose(m));
+                let first = kept.next().ok_or(Unreadable)?;
+                if !self.split_collections && kept.next().is_some() {
+                    return Err(Unreadable);
+                }
+                let n = self.need(first, depth + 1)?;
+                kept.try_fold(n, |n, member| Ok(n.saturating_add(self.need(member, depth + 1)?)))
             }
             _ => Err(Unreadable),
         }
@@ -337,11 +341,15 @@ fn read_transform(t: &Json) -> Option<([f64; 2], [f64; 2])> {
 /// objects; parsing the whole document first, and an object's features once rebuilt, are steps
 /// without a look.
 pub fn read(file_name: &str, text: &str) -> Result<Vec<(Dataset, ReadReport)>> {
-    read_with(file_name, text, MAX_COORDS)
+    read_with(file_name, text, MAX_COORDS, false)
+}
+
+pub(crate) fn read_for_import(file_name: &str, text: &str) -> Result<Vec<(Dataset, ReadReport)>> {
+    read_with(file_name, text, MAX_COORDS, true)
 }
 
 /// [`read`], rebuilding at most `budget` coordinates from arcs.
-fn read_with(file_name: &str, text: &str, budget: usize) -> Result<Vec<(Dataset, ReadReport)>> {
+fn read_with(file_name: &str, text: &str, budget: usize, split_collections: bool) -> Result<Vec<(Dataset, ReadReport)>> {
     let stem = std::path::Path::new(file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("topology");
     let stem = stem.strip_suffix(".topo").unwrap_or(stem);
     let v: Json = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
@@ -408,7 +416,7 @@ fn read_with(file_name: &str, text: &str, budget: usize) -> Result<Vec<(Dataset,
         });
         arcs.push(pts);
     }
-    let mut topo = Topology { arcs, arcs_lost, arcs_heights_unread, transform, budget };
+    let mut topo = Topology { arcs, arcs_lost, arcs_heights_unread, transform, budget, split_collections };
     let objects = v.get("objects").and_then(Json::as_object).ok_or_else(|| DataError::Format(format!("{file_name}: no objects")))?;
     let mut out = Vec::new();
     for (name, obj) in objects.iter().take(MAX_OBJECTS) {
@@ -463,7 +471,8 @@ fn read_with(file_name: &str, text: &str, budget: usize) -> Result<Vec<(Dataset,
             .collect();
         let fc = json!({"type": "FeatureCollection", "features": features});
         let title = if objects.len() == 1 { stem.to_string() } else { format!("{stem} {name}") };
-        let (ds, mut rep) = crate::io::read_geojson(&fc.to_string(), &title)?;
+        let read = if split_collections { crate::io::read_geojson_for_import } else { crate::io::read_geojson };
+        let (ds, mut rep) = read(&fc.to_string(), &title)?;
         if properties_left_out > 0 {
             let what = if properties_left_out == 1 {
                 "1 property on a nested geometry was".to_string()
@@ -726,7 +735,7 @@ mod tests {
         let text = r#"{"type":"Topology","objects":{"o":{"type":"GeometryCollection","geometries":[
 {"type":"LineString","arcs":[0]},{"type":"LineString","arcs":[0]},{"type":"LineString","arcs":[0]}]}},
 "arcs":[[[0,0],[1,1]]]}"#;
-        let (ds, rep) = read_with("l.topojson", text, 4).unwrap().remove(0);
+        let (ds, rep) = read_with("l.topojson", text, 4, false).unwrap().remove(0);
         assert_eq!((ds.features.len(), rep.skipped), (3, 0));
         // The limit said is the one used.
         assert!(rep.messages.iter().any(|m| m.starts_with("1 geometry left out at the limit of 4 coordinates")), "{:?}", rep.messages);
@@ -736,7 +745,7 @@ mod tests {
         let nested = r#"{"type":"Topology","objects":{"o":{"type":"GeometryCollection","geometries":[
 {"type":"GeometryCollection","geometries":[{"type":"LineString","arcs":[0]}]}]}},
 "arcs":[[[0,0],[1,1]]]}"#;
-        let (_, rep) = read_with("n.topojson", nested, 1).unwrap().remove(0);
+        let (_, rep) = read_with("n.topojson", nested, 1, false).unwrap().remove(0);
         assert!(rep.messages.iter().any(|m| m.starts_with("1 geometry left out at the limit of 1")), "{:?}", rep.messages);
     }
 
@@ -747,7 +756,7 @@ mod tests {
         let text = r#"{"type":"Topology","objects":{"o":{"type":"GeometryCollection","geometries":[
 {"type":"GeometryCollection","geometries":[{"type":"LineString","arcs":[0]},{"type":"LineString","arcs":[0]}]},
 {"type":"LineString","arcs":[0]}]}},"arcs":[[[0,0],[1,1]]]}"#;
-        let (ds, rep) = read_with("c.topojson", text, 2).unwrap().remove(0);
+        let (ds, rep) = read_with("c.topojson", text, 2, false).unwrap().remove(0);
         assert!(ds.features[0].geometry.is_none(), "{:?}", rep.messages);
         assert!(ds.features[1].geometry.is_some(), "{:?}", rep.messages);
         assert!(rep.messages.iter().any(|m| m.starts_with("1 geometry couldn't be read")), "{:?}", rep.messages);
@@ -795,7 +804,7 @@ mod tests {
         let text = format!(
             r#"{{"type":"Topology","objects":{{"o":{{"type":"GeometryCollection","geometries":[{bad},{bad},{bad},{{"type":"LineString","arcs":[0]}}]}}}},"arcs":[[[0,0],[1,1]]]}}"#
         );
-        let (ds, rep) = read_with("w.topojson", &text, 2).unwrap().remove(0);
+        let (ds, rep) = read_with("w.topojson", &text, 2, false).unwrap().remove(0);
         assert_eq!(rep.skipped, 0);
         assert!(ds.features[3].geometry.is_some(), "{:?}", rep.messages);
         assert!(rep.messages.iter().any(|m| m.starts_with("3 geometries couldn't be read")), "{:?}", rep.messages);
@@ -808,7 +817,7 @@ mod tests {
         // read, and its 2 coordinates don't count against the limit of 2, so the second is read.
         let text = r#"{"type":"Topology","objects":{"o":{"type":"GeometryCollection","geometries":[
 {"type":"MultiLineString","arcs":[[0],[9]]},{"type":"LineString","arcs":[0]}]}},"arcs":[[[0,0],[1,1]]]}"#;
-        let (ds, rep) = read_with("b.topojson", text, 2).unwrap().remove(0);
+        let (ds, rep) = read_with("b.topojson", text, 2, false).unwrap().remove(0);
         assert!(ds.features[1].geometry.is_some(), "{:?}", rep.messages);
         assert!(rep.messages.iter().all(|m| !m.contains("limit")), "{:?}", rep.messages);
     }
@@ -915,7 +924,7 @@ mod tests {
         // Two arcs of 2 positions joined: 3 coordinates written, so a limit of 3 holds it.
         let text = r#"{"type":"Topology","objects":{"o":{"type":"LineString","arcs":[0,1]}},
 "arcs":[[[0,0],[1,1]],[[1,1],[2,2]]]}"#;
-        let (ds, rep) = read_with("j.topojson", text, 3).unwrap().remove(0);
+        let (ds, rep) = read_with("j.topojson", text, 3, false).unwrap().remove(0);
         let Some(Geometry::Line(l)) = &ds.features[0].geometry else { panic!("{:?}", rep.messages) };
         assert_eq!(l[0].len(), 3);
         assert!(rep.messages.is_empty(), "{:?}", rep.messages);

@@ -3687,7 +3687,11 @@ fn read_whole(p: &Value, path: &str) -> WholeRead {
         return Ok(read);
     }
     let encoding = dbf_encoding(p)?;
-    let read = || rustgis_data::io::read_path_with_encoding(Path::new(path), encoding.as_deref()).map_err(|e| whole_read_error(path, e));
+    let read = || {
+        let mut input = rustgis_data::io::ReadInput::path(Path::new(path));
+        input.options.encoding = encoding.as_deref();
+        rustgis_data::io::read_import(input).map_err(|e| whole_read_error(path, e))
+    };
     // A file its edits can be written back to: the files as read, to compare with before then.
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_data::sync::is_syncable(path) {
@@ -3743,6 +3747,14 @@ fn read_synced(path: &str, read: impl FnOnce() -> WholeRead) -> WholeRead {
         && let Ok(full) = std::path::absolute(path)
     {
         ds.source = Some(full.display().to_string());
+    }
+    // A split layer has only part of the source and cannot publish over it.
+    if !report.split.is_empty() {
+        for other in &mut report.split {
+            other.source.clone_from(&ds.source);
+        }
+        report.messages.push(format!("{path}: layers split by geometry type cannot publish edits back to the source file"));
+        return Ok((ds, report));
     }
     report.synced = match files {
         Some(files) => Some(rustgis_data::sync::Synced::record(files, &ds).map_err(|e| format!("{path}: {e}"))?),
@@ -3956,11 +3968,32 @@ impl Opened {
         let stamp = file_stamp(path);
         let source = open();
         let whole = match &source {
-            Ok(src) if may_load && !streams_by_count(src.info().count) => Some(rustgis_data::source::materialize(src.as_ref())),
+            Ok(src) if may_load && !streams_by_count(src.info().count) => Some(materialize_added_source(src.as_ref(), Some(path))),
             _ => None,
         };
         Self { stamp, source, whole }
     }
+}
+
+/// Copies a whole source into the project. GeoJSON can open through its index because of the
+/// file's size, yet still be copied because of its row count. When the index left a collection out,
+/// try the bounded whole JSON importer. Files it cannot recover keep the indexed read and notice.
+fn materialize_added_source(
+    src: &dyn rustgis_data::source::FeatureSource,
+    path: Option<&str>,
+) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)> {
+    use rustgis_data::{DataError, io, source};
+    if let Some(path) = path
+        && src.info().format == "GeoJSON"
+        && src.skipped_at_open() > 0
+    {
+        match io::read_import(io::ReadInput::path(Path::new(path))) {
+            Ok(read) if read.1.skipped < src.skipped_at_open() => return Ok(read),
+            Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+            _ => {}
+        }
+    }
+    source::split::materialize(src)
 }
 
 /// Whether `path` names a Parquet file, which Add Data opens ahead ([`in_place_ahead`]).
@@ -4483,6 +4516,41 @@ fn add_reads(
     overlays: Vec<(String, rustgis_data::raster::Raster)>,
     zoom: Option<bool>,
 ) -> CmdResult {
+    let mut q = p.clone();
+    let expanded = reads.iter().any(|read| !read.report.split.is_empty());
+    if expanded {
+        // Expand after picking objects by name, and before stacking their individual layers.
+        reads.sort_by_key(|r| {
+            r.report.split.iter().fold(stack_rank(r.dataset.geometry_type), |rank, ds| rank.min(stack_rank(ds.geometry_type)))
+        });
+        let mut expanded_reads = Vec::new();
+        for (index, mut read) in reads.into_iter().enumerate() {
+            let others = std::mem::take(&mut read.report.split);
+            if !others.is_empty() {
+                let base = if index == 0 { ps(p, "name").map(str::trim).filter(|s| !s.is_empty()) } else { None };
+                let base = base.unwrap_or(&read.dataset.name);
+                for mut dataset in others {
+                    dataset.name = rustgis_data::source::split::layer_name(base, dataset.geometry_type);
+                    expanded_reads.push(rustgis_data::io::LayerRead {
+                        dataset,
+                        report: Default::default(),
+                        styles: Vec::new(),
+                        group: None,
+                    });
+                }
+                read.report.messages = read.report.messages.prefixed(base);
+                read.dataset.name = rustgis_data::source::split::layer_name(base, read.dataset.geometry_type);
+                if index == 0
+                    && let Some(params) = q.as_object_mut()
+                {
+                    params.remove("name");
+                }
+            }
+            expanded_reads.push(read);
+        }
+        reads = expanded_reads;
+    }
+    let zoom = zoom.or_else(|| (expanded && super::map_is_empty(s)).then_some(true));
     let mut added: Vec<(Value, usize)> = Vec::new();
     let mut failed = Vec::new();
     // Listed after the layers in the result, as before they went in first. On an empty map the
@@ -4519,7 +4587,6 @@ fn add_reads(
     let ungrouped = models.len().saturating_sub(room);
     models.truncate(room);
     let slot: std::collections::HashMap<String, usize> = models.iter().enumerate().map(|(i, (m, _))| (m.clone(), i)).collect();
-    let mut q = p.clone();
     // A name given names the group of a model added by itself; a zip's goes to its first layer.
     let group_name = ps(p, "name")
         .map(str::trim)
@@ -5637,7 +5704,11 @@ pub(crate) fn add_source_read(
                 false,
             );
         } else {
-            let (ds, mut report) = table_whole.take().unwrap_or_else(|| source::split::materialize(src.as_ref())).map_err(err)?;
+            let path = match &origin {
+                Origin::Path(path) => Some(*path),
+                _ => None,
+            };
+            let (ds, mut report) = table_whole.take().unwrap_or_else(|| materialize_added_source(src.as_ref(), path)).map_err(err)?;
             // A layer for each geometry type when a feature mixes them (#4837), the bottom one first.
             let mut layers = std::mem::take(&mut report.split);
             let split = !layers.is_empty();
@@ -10744,7 +10815,8 @@ pub(crate) fn add_data_text_after(s: &mut Session, p: &Value, zoom: Option<bool>
     if let Some(read) = read_delimited(p, name, || Ok(text.as_bytes().to_vec()))? {
         return add_read(s, p, read, zoom);
     }
-    let read = rustgis_data::io::read_bytes(name, text.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
+    let read =
+        rustgis_data::io::read_import(rustgis_data::io::ReadInput::bytes(name, text.as_bytes())).map_err(|e| format!("{name}: {e}"))?;
     add_read(s, p, read, zoom)
 }
 
@@ -10755,12 +10827,30 @@ pub(crate) fn add_read(
     read: (rustgis_data::Dataset, rustgis_data::ReadReport),
     zoom: Option<bool>,
 ) -> CmdResult {
-    let (mut ds, report) = read;
+    let (mut ds, mut report) = read;
     if let Some(n) = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         ds.name = n.to_string();
     }
     for m in report.messages {
-        s.say(m);
+        s.say(if report.split.is_empty() { m } else { m.prefixed(&ds.name) });
+    }
+    if !report.split.is_empty() {
+        let name = ds.name.clone();
+        let mut layers = std::mem::take(&mut report.split);
+        layers.push(ds);
+        layers.sort_by_key(|ds| stack_rank(ds.geometry_type));
+        let empty_before = super::map_is_empty(s);
+        let mut ids = Vec::new();
+        let mut features = 0usize;
+        for mut ds in layers {
+            ds.name = rustgis_data::source::split::layer_name(&name, ds.geometry_type);
+            features = features.saturating_add(ds.features.len());
+            ids.push(add_dataset(s, ds));
+        }
+        if zoom.unwrap_or(empty_before) {
+            s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
+        }
+        return Ok(json!({"layer": ids.first(), "layers": ids, "features": features}));
     }
     if ds.geometry_type == GeometryType::None {
         let name = ds.name.clone();
