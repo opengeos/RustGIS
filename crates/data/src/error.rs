@@ -218,6 +218,7 @@ impl IoContext {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn io_with_context(source: std::io::Error, context: impl std::fmt::Display) -> std::io::Error {
     // Readers recognise a guard refusal's concrete marker, rather than its I/O kind.
     if crate::open_guard::refusal(&source) {
