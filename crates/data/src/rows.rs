@@ -17,12 +17,6 @@ impl Query {
         Ok(Self { expr })
     }
 
-    /// Whether evaluating it can measure a row's geometry ([`query::uses_geometry`]), which it
-    /// does in longitude/latitude ([`Dataset::wgs84_measure`]).
-    pub fn uses_geometry(&self) -> bool {
-        self.expr.as_ref().is_some_and(query::uses_geometry)
-    }
-
     /// Whether a query was supplied, so consumers can avoid allocating an all-true mask.
     pub fn is_filtered(&self) -> bool {
         self.expr.is_some()

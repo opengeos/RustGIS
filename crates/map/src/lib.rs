@@ -3021,14 +3021,13 @@ impl Layer {
             if !query.is_filtered() {
                 return None;
             }
-            let keeps = (0..dataset.features.len()).map(|row| query.matches(dataset, row, env)).collect::<Vec<_>>().into();
-            Some((keeps, query.uses_geometry()))
+            Some((0..dataset.features.len()).map(|row| query.matches(dataset, row, env)).collect::<Vec<_>>().into())
         };
         // Its own rows: compile and run once after each change to what the query reads, not each
         // time asked (each frame of the Layers pane, each hit test, each drawing). Another dataset
         // passed in (a whole source) is run as given, so it neither stays nor replaces what the
         // layer kept.
-        if own { self.query_mask.keeps(text, dataset, env, run) } else { run().map(|(keeps, _)| keeps) }
+        if own { self.query_mask.keeps(text, dataset, env, run) } else { run() }
     }
 
     /// The rows whose shape's box, in the layer's own coordinates ([`Dataset::coord_crs`]), may
@@ -9172,7 +9171,8 @@ mod tests {
     #[test]
     fn a_kept_definition_query_still_says_its_measures_were_approximated() {
         // Texas South Central on NAD27, whose best datum transformation needs grids RustGIS
-        // doesn't have here: `$length` is measured through an approximated one.
+        // doesn't have here (unit tests start with no grid folders): `$length` is measured through
+        // an approximated one.
         let mut d = Dataset::new("roads", GeometryType::Polyline, vec![]);
         d.push(Some(Geometry::Line(vec![vec![Coord::new(2_000_000.0, 700_000.0), Coord::new(2_001_000.0, 700_000.0)]])), vec![]);
         d.held_in = Crs::Epsg(32040);
@@ -9188,11 +9188,42 @@ mod tests {
         assert_eq!(l.query_rows_with(&l.dataset, &env).as_deref(), Some(&[true][..]));
         assert_eq!(query_mask::RUNS.with(|r| r.get()), runs + 1, "kept, not run again");
         assert!(approximated(), "a kept mask says so too");
+
+        // When EPSG:32040 was already converted earlier in the same command before the cache miss,
+        // the kept mask must still record the conversion so a later command hitting the cache
+        // reports it too.
+        let _ = l.dataset.lonlat_conversion().unwrap().point(Coord::new(2_000_000.0, 700_000.0));
+        l.definition_query = Some("$length >= 0".into());
+        assert_eq!(l.query_rows_with(&l.dataset, &env).as_deref(), Some(&[true][..]));
+        let _ = rustgis_data::raster::crs::take_converted();
+        assert_eq!(l.query_rows_with(&l.dataset, &env).as_deref(), Some(&[true][..]));
+        assert!(approximated(), "kept mask still reports when miss followed an earlier conversion");
+
+        // A short-circuited measure branch converts nothing on the miss and must stay silent on a hit.
+        l.definition_query = Some("1 = 1 OR $length > 0".into());
+        let _ = rustgis_data::raster::crs::take_converted();
+        assert_eq!(l.query_rows_with(&l.dataset, &env).as_deref(), Some(&[true][..]));
+        assert!(!approximated(), "short-circuited miss converts nothing");
+        assert_eq!(l.query_rows_with(&l.dataset, &env).as_deref(), Some(&[true][..]));
+        assert!(!approximated(), "short-circuited hit stays silent");
+
         // A query that measures nothing converts nothing.
         l.definition_query = Some("1 = 1".into());
         let _ = l.query_rows_with(&l.dataset, &env);
         let _ = l.query_rows_with(&l.dataset, &env);
         assert!(!approximated());
+
+        // A layer whose rows have no geometry converts nothing on miss or hit.
+        let mut empty_geom = Dataset::new("null_roads", GeometryType::Polyline, vec![]);
+        empty_geom.push(None, vec![]);
+        empty_geom.held_in = Crs::Epsg(32040);
+        let mut null_layer = Layer::new(2, empty_geom);
+        null_layer.definition_query = Some("$length > 0".into());
+        let _ = rustgis_data::raster::crs::take_converted();
+        assert_eq!(null_layer.query_rows_with(&null_layer.dataset, &env).as_deref(), Some(&[false][..]));
+        assert!(!approximated(), "null-geometry miss converts nothing");
+        assert_eq!(null_layer.query_rows_with(&null_layer.dataset, &env).as_deref(), Some(&[false][..]));
+        assert!(!approximated(), "null-geometry hit stays silent");
     }
 
     /// The Layers pane asks for each legend on every frame (U5, #4678): the rows are walked for a
