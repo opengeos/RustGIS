@@ -30,6 +30,7 @@ pub mod planets;
 pub mod presentation;
 pub mod projection;
 pub mod qgis;
+mod query_mask;
 pub mod raster;
 pub mod report;
 mod row_boxes;
@@ -465,6 +466,10 @@ pub struct Layer {
     /// Geometry families in the current rows, invalidated by copy-on-write edits and window reads.
     #[serde(skip)]
     geometry_kinds: geometry_kinds::Cache,
+    /// The rows its definition query last kept, until anything they were found from changes
+    /// ([`Layer::query_rows_with`]).
+    #[serde(skip)]
+    query_mask: query_mask::Cache,
     /// Bumped whenever geometry changes so caches rebuild.
     #[serde(default)]
     pub geometry_rev: u64,
@@ -631,6 +636,7 @@ impl Layer {
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
+            query_mask: _,
             geometry_rev: _,
             levels_unread: _,
             stroke_reads: _,
@@ -939,6 +945,7 @@ impl Layer {
             stroke_reads: StrokeReads::default(),
             view_memory: Default::default(),
             geometry_kinds: Default::default(),
+            query_mask: Default::default(),
         }
     }
 
@@ -2664,6 +2671,7 @@ impl Layer {
         std::mem::swap(&mut self.drawn, &mut live.drawn);
         std::mem::swap(&mut self.view_memory, &mut live.view_memory);
         std::mem::swap(&mut self.geometry_kinds, &mut live.geometry_kinds);
+        std::mem::swap(&mut self.query_mask, &mut live.query_mask);
         // `live` holds this layer's source and rows now, emptied as an Undo step's layer: rows and
         // a window the restored layer held (an earlier step's, which couldn't take the rows then)
         // go too.
@@ -2967,7 +2975,12 @@ impl Layer {
                 return Some(matches.collect());
             }
         }
-        Some((0..dataset.features.len()).map(|row| query.matches(dataset, row, env)).collect())
+        let run = || (0..dataset.features.len()).map(|row| query.matches(dataset, row, env)).collect();
+        // Its own rows: run once after each change to what the query reads, not each time asked
+        // (each frame of the Layers pane, each hit test, each drawing). Another dataset passed in
+        // (a whole source) is run as given, so it neither stays nor replaces what the layer kept.
+        let text = self.definition_query.as_deref().unwrap_or_default();
+        Some(if std::ptr::eq(dataset, &self.dataset) { self.query_mask.keeps(text, dataset, env, run) } else { run() })
     }
 
     /// The rows whose shape's box, in the layer's own coordinates ([`Dataset::coord_crs`]), may
@@ -6222,6 +6235,7 @@ impl Layer {
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
+            query_mask: _,
             geometry_rev: _,
             levels_unread: _,
             stroke_reads: _,
@@ -8976,6 +8990,55 @@ mod tests {
         l.min_scale = None;
         l.dataset.features.truncate_rows(0);
         assert_eq!(labels(l, 1e6), None);
+    }
+
+    /// A definition query runs over the rows once after each change to what it reads (U5, #4678):
+    /// its text, a value, the rows (an edit, a reload, a streamed layer's rows read again), the
+    /// scale for one reading `@map_scale`; not each time the Layers pane, a hit test or a drawing
+    /// asks. What it keeps is what running it afresh keeps, and a copy (an Undo step, a drawing)
+    /// takes what was found without running it again.
+    #[test]
+    fn a_definition_query_runs_once_a_change() {
+        let mut m = Map::new("Map");
+        m.add_dataset(points());
+        let l = &mut m.layers[0];
+        let runs = || query_mask::RUNS.with(|r| r.get());
+        let far = rustgis_data::query::Env::default().at_scale(Some(1e6));
+        let near = rustgis_data::query::Env::default().at_scale(Some(1e3));
+        let mut before = None;
+        // Asked twice after a change: one run, what a fresh run keeps, not what was kept before.
+        let mut asks = |l: &Layer, env: &rustgis_data::query::Env, what: &str| {
+            let at = runs();
+            let kept = l.query_rows_with(&l.dataset, env);
+            assert_eq!(l.query_rows_with(&l.dataset, env), kept, "{what}: the same when asked again");
+            assert_eq!(runs() - at, 1, "{what}: one run over the rows");
+            let query = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset).unwrap();
+            let afresh = (0..l.dataset.features.len()).map(|r| query.matches(&l.dataset, r, env)).collect::<Vec<_>>();
+            assert_eq!(kept.as_deref(), Some(afresh.as_slice()), "{what}: as run afresh");
+            assert_ne!(kept, before, "{what}: changed");
+            before = kept;
+        };
+        l.definition_query = Some("n >= 2".into());
+        asks(l, &far, "a query set");
+        assert_eq!(l.dataset.features.set_value(0, 0, Value::Int(5)), Some(Value::Int(1)));
+        asks(l, &far, "a value set");
+        l.dataset.push(Some(Geometry::Point(Coord::new(5.0, 5.0))), vec![Value::Int(1)]);
+        asks(l, &far, "a row added");
+        l.dataset.features = points().features;
+        asks(l, &far, "the rows read again");
+        l.definition_query = Some("n = 1".into());
+        asks(l, &far, "another query");
+        // A query that reads no scale isn't run again at another.
+        let at = runs();
+        assert_eq!(l.query_rows_with(&l.dataset, &near), Some(vec![true, false]));
+        assert_eq!(runs(), at, "the scale it doesn't read");
+        // A copy, as Undo keeps one, takes what was found.
+        let copy = l.clone();
+        assert_eq!(copy.query_rows_with(&copy.dataset, &far), Some(vec![true, false]));
+        assert_eq!(runs(), at, "a copy of the layer");
+        l.definition_query = Some("@map_scale < 10000".into());
+        asks(l, &far, "a query reading the scale");
+        asks(l, &near, "the scale it reads");
     }
 
     /// A Web Mercator map fits an extent reaching past its 85°, clamped, but not one wholly past
