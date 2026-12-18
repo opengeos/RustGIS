@@ -538,7 +538,10 @@ fn read_object(
     if split_collections && cut_after_multi {
         return Ok(((Dataset::new(String::new(), crate::GeometryType::None, Vec::new()), ReadReport::default()), true));
     }
-    let fc = json!({"type": "FeatureCollection", "features": features});
+    let mut fc_obj = Map::with_capacity(2);
+    fc_obj.insert("type".into(), Json::String("FeatureCollection".into()));
+    fc_obj.insert("features".into(), Json::Array(features));
+    let fc = Json::Object(fc_obj);
     let (ds, mut rep) = if split_collections && has_multi {
         let split_read = {
             let text = fc.to_string();

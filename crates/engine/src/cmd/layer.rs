@@ -4527,15 +4527,22 @@ fn add_reads(
         }
         reads = expanded_reads;
     }
-    let zoom = zoom.or_else(|| (expanded && super::map_is_empty(s)).then_some(true));
+    let frame_expanded = expanded && !reads.is_empty() && zoom.unwrap_or_else(|| super::map_is_empty(s));
     let mut added: Vec<(Value, usize)> = Vec::new();
     let mut failed = Vec::new();
     // Listed after the layers in the result, as before they went in first. On an empty map the
     // first layer added is what is framed, as before, not the first image.
     let mut images: Vec<(Value, usize)> = Vec::new();
-    let frame_first = zoom.is_none() && !reads.is_empty() && super::map_is_empty(s);
-    let image_zoom = if frame_first { Some(false) } else { zoom };
-    let mut read_zoom = if frame_first { Some(true) } else { zoom };
+    let frame_first = !frame_expanded && zoom.is_none() && !reads.is_empty() && super::map_is_empty(s);
+    let image_zoom = if frame_first || frame_expanded { Some(false) } else { zoom };
+    let mut read_zoom = if frame_expanded {
+        Some(false)
+    } else if frame_first {
+        Some(true)
+    } else {
+        zoom
+    };
+    let mut expanded_ids: Vec<u32> = Vec::new();
     for (name, raster) in overlays {
         match super::raster::add_overlay(s, &name, raster, image_zoom) {
             Ok(r) => images.push((r, s.project.active_map)),
@@ -4585,12 +4592,15 @@ fn add_reads(
                 let map_idx = s.project.active_map;
                 if let Some(id) = r.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()) {
                     apply_styles(s, id, &styles);
+                    if frame_expanded && map_idx == s.project.active_map {
+                        expanded_ids.push(id);
+                    }
                     if let Some(at) = group.as_deref().and_then(|g| slot.get(g)) {
                         models[*at].1.push((map_idx, id));
                     }
                 }
                 // A standalone table isn't drawn, so it frames nothing.
-                if r.get("layer").is_some() {
+                if !frame_expanded && r.get("layer").is_some() {
                     read_zoom = zoom;
                 }
                 added.push((r, map_idx));
@@ -4601,8 +4611,11 @@ fn add_reads(
             Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
-    // No layer was added to frame the empty map: the first image frames it, as it did before.
-    if read_zoom == Some(true)
+    // Frame all split layers together once; otherwise, if no layer was added to frame the empty
+    // map, the first image frames it, as it did before.
+    if frame_expanded && !expanded_ids.is_empty() {
+        s.zoom_to_layers(&expanded_ids, rustgis_map::ExtentOf::All);
+    } else if (read_zoom == Some(true) || (frame_expanded && expanded_ids.is_empty()))
         && let Some((first, first_map)) = images.first()
         && *first_map == s.project.active_map
     {

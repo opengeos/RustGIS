@@ -35171,6 +35171,18 @@ fn json_collection_imports_keep_each_geometry_type() {
                     }
                 }
                 assert_eq!(s.notices.iter().any(|n| n.text.contains("1 feature mixes points, lines or polygons")), split);
+                if split {
+                    let ext_val = s.run("map.extent", &json!({})).unwrap();
+                    let bounds = ext_val["extent"].as_array().unwrap();
+                    let min_x = bounds[0].as_f64().unwrap();
+                    let min_y = bounds[1].as_f64().unwrap();
+                    let max_x = bounds[2].as_f64().unwrap();
+                    let max_y = bounds[3].as_f64().unwrap();
+                    assert!(
+                        min_x <= 1.0 && min_y <= 2.0 && max_x >= 5.0 && max_y >= 5.0,
+                        "{command} {ext}: view extent {ext_val} must cover all split layers"
+                    );
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if command == "layer.addData" && ext == "geojson" && split {
                     assert!(s.run("source.publish", &json!({"layer":ids[0]})).is_err());
