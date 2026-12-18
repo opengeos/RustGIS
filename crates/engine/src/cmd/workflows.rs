@@ -4471,7 +4471,9 @@ impl RouteInput {
             return Err("routes run over a line layer".into());
         }
         let name = out_name(p, format!("Route on {}", l.name))?;
-        let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
+        let cost = ps(p, "costField")
+            .map(|n| l.dataset.field_index(n).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{n}'"))))
+            .transpose()?;
         let from = point(p, "from")?;
         let to = point(p, "to")?;
         let snap_m = f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6);
@@ -5102,9 +5104,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         s.say(note);
     }
     super::share::notify_null_numbers(s, &target, null_numbers);
-    if let Some(note) = query_note {
-        s.notify_text(note, false);
-    }
+    super::share::notify_query_note(s, query_note);
     Ok(json!({"text": text}))
 }
 
@@ -5202,7 +5202,11 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
         notes.push(format!("Exported {path}"));
         let target = path.clone();
         let query_note = super::share::query_export_note(&target, &layer.name, &query_report);
-        let refused_notes = super::share::null_numbers_note(&target, null_numbers).iter().chain(&query_note).map(|n| n.english()).collect();
+        let refused_notes = super::share::null_numbers_note(&target, null_numbers)
+            .iter()
+            .map(crate::notice_text::NoticeText::english)
+            .chain(query_note.iter().map(super::share::QueryExportNote::english))
+            .collect();
         let then = (null_numbers > 0 || query_note.is_some()).then(|| {
             Box::new(move |s: &mut Session, _: &mut Value| {
                 super::share::notify_null_numbers(s, &target, null_numbers);
