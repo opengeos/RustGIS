@@ -2,6 +2,7 @@
 //! attribute similarity and neighbourhood summaries.
 
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rustgis_data::{Dataset, Geometry};
@@ -88,6 +89,8 @@ const MAX_NODES: usize = 5_000_000;
 const BUILD_CHUNK_ROWS: usize = 4096;
 const BUILD_BATCH_ROWS: usize = 64;
 const BUILD_PARALLEL_MIN_ROWS: usize = 256;
+const PREPARED_SEG_FLUSH: usize = 1024;
+const PREPARED_ROW_INIT_CAP: usize = 4096;
 
 /// One row's validated, lon/lat-converted segments with WGS 84 geodesic lengths, built on a worker
 /// thread and folded into the graph in exact source order.
@@ -99,18 +102,37 @@ struct PreparedRow {
     segs: Vec<(Coord, Coord, f64)>,
 }
 
-/// Converts and measures one batch of rows without touching shared graph state.
+/// Estimates how many segments `row` can contribute before coordinate conversion.
+fn row_segment_estimate(ds: &Dataset, row: usize) -> usize {
+    let Some(Geometry::Line(parts)) = ds.features.geometry(row) else { return 0 };
+    parts.iter().map(|part| part.len().saturating_sub(1)).sum()
+}
+
+/// Maximum prepared segments held in flight for one parallel chunk, bounded by thread scratch.
+fn chunk_segment_budget() -> usize {
+    let seg_bytes = size_of::<(Coord, Coord, f64)>().max(1);
+    (rustgis_data::memory::thread_scratch() / 4 / seg_bytes).clamp(65_536, 262_144)
+}
+
+/// Converts and measures one batch of rows without touching shared graph state. Stops early once
+/// the shared running segment count across the chunk passes `max_segments` so hostile polylines
+/// cannot retain unbounded prepared memory before the fold cap runs.
 fn prepare_batch(
     ds: &Dataset,
     to: &rustgis_data::raster::Reprojection,
     batch: &[usize],
     cost_field: Option<usize>,
+    shared_segs: &AtomicUsize,
+    max_segments: usize,
 ) -> Result<Vec<PreparedRow>, String> {
     let mut out = Vec::with_capacity(batch.len());
     let mut pace = crate::control::Pace::default();
-    let mut batch_segs = 0usize;
+    let mut unflushed = 0usize;
     for &r in batch {
         crate::control::check()?;
+        if shared_segs.load(Ordering::Relaxed) > max_segments {
+            break;
+        }
         let Some(line @ Geometry::Line(held)) = ds.features.geometry(r) else { continue };
         let weight = match cost_field.map(|fi| ds.value(r, fi).as_f64()) {
             Some(Some(w)) if w.is_finite() && w > 0.0 => w,
@@ -130,9 +152,11 @@ fn prepare_batch(
             continue;
         }
         let approx: usize = parts.iter().map(|p| p.len().saturating_sub(1)).sum();
-        let mut segs = Vec::with_capacity(approx);
+        let remaining = max_segments.saturating_sub(shared_segs.load(Ordering::Relaxed)).saturating_add(1);
+        let mut segs = Vec::with_capacity(approx.min(remaining).min(PREPARED_ROW_INIT_CAP));
         let mut skipped = 0usize;
-        for part in parts {
+        let mut hit_cap = false;
+        'parts: for part in parts {
             for w in part.windows(2) {
                 if pace.stop(4096) {
                     return Err(crate::control::Cancelled.into());
@@ -144,16 +168,29 @@ fn prepare_batch(
                 }
                 let len = wgs84_distance_m(*a, *b);
                 segs.push((*a, *b, len));
-                batch_segs += 1;
-                if batch_segs > MAX_SEGMENTS {
-                    // Stop an individual hostile polyline from growing unchecked before the fold cap.
-                    out.push(PreparedRow { row: r, weight, skipped, overflowed: false, segs });
-                    return Ok(out);
+                unflushed += 1;
+                if unflushed >= PREPARED_SEG_FLUSH {
+                    let total = shared_segs.fetch_add(unflushed, Ordering::Relaxed).saturating_add(unflushed);
+                    unflushed = 0;
+                    if total > max_segments {
+                        hit_cap = true;
+                        break 'parts;
+                    }
                 }
+            }
+        }
+        if unflushed > 0 {
+            let total = shared_segs.fetch_add(unflushed, Ordering::Relaxed).saturating_add(unflushed);
+            unflushed = 0;
+            if total > max_segments {
+                hit_cap = true;
             }
         }
         if !segs.is_empty() || skipped > 0 {
             out.push(PreparedRow { row: r, weight, skipped, overflowed: false, segs });
+        }
+        if hit_cap {
+            break;
         }
     }
     Ok(out)
@@ -213,6 +250,17 @@ impl Network {
     }
 
     fn build_on(ds: &Dataset, rows: &[usize], cost_field: Option<usize>, threads: usize) -> Result<Self, String> {
+        Self::build_with_limits(ds, rows, cost_field, threads, MAX_SEGMENTS, chunk_segment_budget())
+    }
+
+    fn build_with_limits(
+        ds: &Dataset,
+        rows: &[usize],
+        cost_field: Option<usize>,
+        threads: usize,
+        max_segments: usize,
+        chunk_seg_budget: usize,
+    ) -> Result<Self, String> {
         let to = ds.lonlat_conversion()?;
         let route_error = |reason, skipped, overflowing| route_error(ds, reason, skipped, overflowing);
         let mut skipped_segments = 0usize;
@@ -260,85 +308,159 @@ impl Network {
                 *d = d.saturating_add(1);
             }
             segs.push(Segment { a: ia, b: ib, line: line_idx, len });
-            if segs.len() > MAX_SEGMENTS || nodes.len() > MAX_NODES {
+            if segs.len() > max_segments || nodes.len() > MAX_NODES {
                 return Err(route_error("the network is too large".into(), skipped, over));
             }
             Ok(())
         };
 
         let mut pace = crate::control::Pace::default();
-        if threads <= 1 {
-            crate::control::begin(rows.len());
-            for (i, r) in rows.iter().enumerate() {
+        let fold_row_serial = |r: usize,
+                               skipped_segments: &mut usize,
+                               overflowing: &mut usize,
+                               ids: &mut NodeIds,
+                               nodes: &mut Vec<Coord>,
+                               deg: &mut Vec<u32>,
+                               segs: &mut Vec<Segment>,
+                               lines: &mut Vec<(usize, f64)>,
+                               prev_node: &mut Option<((i64, i64), u32)>,
+                               pace: &mut crate::control::Pace|
+         -> Result<(), String> {
+            let Some(line @ Geometry::Line(held)) = ds.features.geometry(r) else { return Ok(()) };
+            // A cost multiplies each edge's length; no value means 1, and zero or less closes the
+            // line (impassable).
+            let weight = match cost_field.map(|fi| ds.value(r, fi).as_f64()) {
+                Some(Some(w)) if w.is_finite() && w > 0.0 => w,
+                Some(Some(_)) => return Ok(()),
+                _ => 1.0,
+            };
+            let Some(line) = Dataset::converted_to_lonlat(&to, line) else {
+                *skipped_segments += held.iter().map(|part| part.len().saturating_sub(1)).sum::<usize>();
+                return Ok(());
+            };
+            let Geometry::Line(parts) = &*line else { return Ok(()) };
+            if cost_overflows(parts, weight, pace)? {
+                *overflowing += 1;
+                return Ok(());
+            }
+            let mut line_idx: Option<u32> = None;
+            for part in parts {
+                for w in part.windows(2) {
+                    if pace.stop(4096) {
+                        return Err(crate::control::Cancelled.into());
+                    }
+                    let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+                    // Non-finite coordinates cast to ordinary integer keys (NaN becomes zero).
+                    // Keep unroutable segments out before they can corrupt a valid shared node.
+                    if !a.is_finite() || !b.is_finite() || a.y.abs() > 90.0 || b.y.abs() > 90.0 {
+                        *skipped_segments += 1;
+                        continue;
+                    }
+                    let idx = match line_idx {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = u32::try_from(lines.len())
+                                .map_err(|_| route_error("the network is too large".into(), *skipped_segments, *overflowing))?;
+                            lines.push((r, weight));
+                            line_idx = Some(idx);
+                            idx
+                        }
+                    };
+                    let len = wgs84_distance_m(*a, *b);
+                    push_seg(*a, *b, len, idx, *skipped_segments, *overflowing, ids, nodes, deg, segs, prev_node)?;
+                }
+            }
+            Ok(())
+        };
+
+        // Reserve the final quarter of build progress for CSR construction so progress never hits
+        // 100% before interning and CSR edge layout finish.
+        let (csr_base, csr_steps) = if threads <= 1 {
+            let csr_steps = (rows.len() / 4).max(1);
+            crate::control::begin(rows.len().saturating_add(csr_steps));
+            for (i, &r) in rows.iter().enumerate() {
                 crate::control::check()?;
                 crate::control::reached(i);
-                let Some(line @ Geometry::Line(held)) = ds.features.geometry(*r) else { continue };
-                // A cost multiplies each edge's length; no value means 1, and zero or less closes the
-                // line (impassable).
-                let weight = match cost_field.map(|fi| ds.value(*r, fi).as_f64()) {
-                    Some(Some(w)) if w.is_finite() && w > 0.0 => w,
-                    Some(Some(_)) => continue,
-                    _ => 1.0,
-                };
-                let Some(line) = Dataset::converted_to_lonlat(&to, line) else {
-                    skipped_segments += held.iter().map(|part| part.len().saturating_sub(1)).sum::<usize>();
-                    continue;
-                };
-                let Geometry::Line(parts) = &*line else { continue };
-                if cost_overflows(parts, weight, &mut pace)? {
-                    overflowing += 1;
+                fold_row_serial(
+                    r,
+                    &mut skipped_segments,
+                    &mut overflowing,
+                    &mut ids,
+                    &mut nodes,
+                    &mut deg,
+                    &mut segs,
+                    &mut lines,
+                    &mut prev_node,
+                    &mut pace,
+                )?;
+            }
+            crate::control::reached(rows.len());
+            (rows.len(), csr_steps)
+        } else {
+            // Parallel chunked build: each chunk is bounded by both row count and estimated
+            // segment bytes (within thread scratch), converts and measures on worker threads, and
+            // folds in exact source order. Any single row larger than the chunk budget folds
+            // directly without buffering prepared segments.
+            let budget = chunk_seg_budget.max(1);
+            let mut chunks: Vec<(usize, usize, bool)> = Vec::new();
+            let mut total_batches = 0usize;
+            let mut pos = 0usize;
+            while pos < rows.len() {
+                let first_segs = rows.get(pos).map_or(0, |&r| row_segment_estimate(ds, r));
+                if first_segs > budget {
+                    chunks.push((pos, pos + 1, false));
+                    total_batches += 1;
+                    pos += 1;
                     continue;
                 }
-                let mut line_idx: Option<u32> = None;
-                for part in parts {
-                    for w in part.windows(2) {
-                        if pace.stop(4096) {
-                            return Err(crate::control::Cancelled.into());
-                        }
-                        let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
-                        // Non-finite coordinates cast to ordinary integer keys (NaN becomes zero).
-                        // Keep unroutable segments out before they can corrupt a valid shared node.
-                        if !a.is_finite() || !b.is_finite() || a.y.abs() > 90.0 || b.y.abs() > 90.0 {
-                            skipped_segments += 1;
-                            continue;
-                        }
-                        let idx = match line_idx {
-                            Some(idx) => idx,
-                            None => {
-                                let idx = u32::try_from(lines.len())
-                                    .map_err(|_| route_error("the network is too large".into(), skipped_segments, overflowing))?;
-                                lines.push((*r, weight));
-                                line_idx = Some(idx);
-                                idx
-                            }
-                        };
-                        let len = wgs84_distance_m(*a, *b);
-                        push_seg(
-                            *a,
-                            *b,
-                            len,
-                            idx,
-                            skipped_segments,
-                            overflowing,
+                let start = pos;
+                let mut est = first_segs;
+                pos += 1;
+                while pos < rows.len() && pos - start < BUILD_CHUNK_ROWS {
+                    let next_segs = rows.get(pos).map_or(0, |&r| row_segment_estimate(ds, r));
+                    if est.saturating_add(next_segs) > budget {
+                        break;
+                    }
+                    est = est.saturating_add(next_segs);
+                    pos += 1;
+                }
+                let batches = (pos - start).div_ceil(BUILD_BATCH_ROWS);
+                chunks.push((start, pos, true));
+                total_batches += batches;
+            }
+            let fold_total = total_batches.saturating_mul(2);
+            let csr_steps = (total_batches / 4).max(1);
+            crate::control::begin(fold_total.saturating_add(csr_steps));
+            for (start, end, parallel) in chunks {
+                crate::control::check()?;
+                let Some(chunk) = rows.get(start..end) else { continue };
+                if !parallel {
+                    if let Some(&r) = chunk.first() {
+                        fold_row_serial(
+                            r,
+                            &mut skipped_segments,
+                            &mut overflowing,
                             &mut ids,
                             &mut nodes,
                             &mut deg,
                             &mut segs,
+                            &mut lines,
                             &mut prev_node,
+                            &mut pace,
                         )?;
                     }
+                    crate::control::advance(2);
+                    continue;
                 }
-            }
-        } else {
-            // Parallel chunked build: each chunk stays bounded in memory (at most BUILD_CHUNK_ROWS
-            // rows in flight), converts and measures on worker threads, and folds in source order.
-            let total_batches = rows.len().div_ceil(BUILD_BATCH_ROWS);
-            crate::control::begin(total_batches);
-            for chunk in rows.chunks(BUILD_CHUNK_ROWS) {
-                crate::control::check()?;
                 let batches: Vec<&[usize]> = chunk.chunks(BUILD_BATCH_ROWS).collect();
-                let prepared =
-                    crate::parallel::try_map_on(&batches, threads, || (), |_, _, batch| prepare_batch(ds, &to, batch, cost_field))?;
+                let shared_segs = AtomicUsize::new(segs.len());
+                let workers = threads.min(batches.len());
+                let prepared = crate::parallel::try_map_each_on(
+                    &batches,
+                    workers,
+                    || (),
+                    |_, _, batch| prepare_batch(ds, &to, batch, cost_field, &shared_segs, max_segments),
+                )?;
                 for batch_rows in prepared {
                     for pr in batch_rows {
                         skipped_segments += pr.skipped;
@@ -371,9 +493,11 @@ impl Network {
                             )?;
                         }
                     }
+                    crate::control::advance(1);
                 }
             }
-        }
+            (fold_total, csr_steps)
+        };
 
         if segs.is_empty() && skipped_segments > 0 {
             return Err(route_error("no usable network remains".into(), skipped_segments, overflowing));
@@ -398,9 +522,14 @@ impl Network {
         drop(deg);
 
         let mut adj_edges = vec![AdjEdge { to: 0, seg: 0, cost: 0.0 }; total_edges as usize];
+        let seg_total = segs.len().max(1);
         for (si, seg) in segs.iter().enumerate() {
             if pace.stop(4096) {
                 return Err(crate::control::Cancelled.into());
+            }
+            if si & 4095 == 0 {
+                let csr_done = si.saturating_mul(csr_steps) / seg_total;
+                crate::control::reached(csr_base.saturating_add(csr_done));
             }
             let si_u32 = si as u32;
             let weight = lines.get(seg.line as usize).map_or(1.0, |&(_, w)| w);
@@ -2648,5 +2777,45 @@ mod tests {
         assert_eq!(r_reversed.rows, vec![1], "reversed source order chooses row 1 first");
         assert_eq!(r_forward.cost.to_bits(), r_reversed.cost.to_bits());
         assert_eq!(r_forward.length_m.to_bits(), r_reversed.length_m.to_bits());
+    }
+
+    #[test]
+    fn parallel_build_bounds_chunk_memory_and_refuses_hostile_polylines_like_serial() {
+        // 300 rows of 200-segment polylines (60,000 segments total), plus one 5,000-segment row
+        // larger than a small chunk budget to exercise both bounded chunk splitting and direct
+        // folding of single giant rows.
+        let mut ds = Dataset::new("hostile", GeometryType::Polyline, vec![]);
+        for i in 0..300usize {
+            let y = 35.0 + (i as f64) * 0.001;
+            let n_segs = if i == 100 { 5_000 } else { 200 };
+            let pts: Vec<Coord> = (0..=n_segs).map(|k| Coord::new(-90.0 + (k as f64) * 0.0001, y)).collect();
+            ds.push(Some(Geometry::Line(vec![pts])), vec![]);
+        }
+        let rows: Vec<usize> = (0..ds.features.len()).collect();
+
+        // When the limit is below total segments, both serial and parallel refuse with the same error.
+        let limit = 10_000;
+        let serial_err = Network::build_with_limits(&ds, &rows, None, 1, limit, 4_000).err().unwrap();
+        let parallel_err = Network::build_with_limits(&ds, &rows, None, 4, limit, 4_000).err().unwrap();
+        assert!(serial_err.contains("too large"), "{serial_err}");
+        assert!(parallel_err.contains("too large"), "{parallel_err}");
+
+        // Shared segment counter stops batch preparation before preparing all 64 batches in a chunk.
+        let to = ds.lonlat_conversion().unwrap();
+        let shared = AtomicUsize::new(0);
+        let prepared = prepare_batch(&ds, &to, &rows[..64], None, &shared, limit).unwrap();
+        let prepared_segs: usize = prepared.iter().map(|r| r.segs.len()).sum();
+        assert!(prepared_segs <= limit + PREPARED_SEG_FLUSH, "prepared {prepared_segs} segments past limit {limit}");
+
+        // Right at the exact segment total, multi-chunk parallel build matches serial bit-for-bit.
+        let total_segs = 299 * 200 + 5_000;
+        let one = Network::build_with_limits(&ds, &rows, None, 1, total_segs, 4_000).unwrap();
+        let four = Network::build_with_limits(&ds, &rows, None, 4, total_segs, 4_000).unwrap();
+        assert_eq!(one.segs.len(), total_segs);
+        assert_eq!(one.adj_offsets, four.adj_offsets);
+        assert_eq!(one.segs.len(), four.segs.len());
+        assert!(
+            one.adj_edges.iter().zip(&four.adj_edges).all(|(a, b)| a.to == b.to && a.seg == b.seg && a.cost.to_bits() == b.cost.to_bits())
+        );
     }
 }

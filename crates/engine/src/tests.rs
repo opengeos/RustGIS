@@ -12848,6 +12848,25 @@ fn a_route_built_ahead_says_a_missing_datum_grid() {
     let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
     assert!(crate::cmd::reads::read_land(&mut s, read).unwrap_err().contains("connected"));
     assert_eq!(said(&s, mark), here, "{:?}", s.notices_since(mark));
+
+    // Clean WGS 84 lines need no datum grid and emit no ApproximatedTransformation notice on
+    // either the inline or ahead paths.
+    for name in ["clean_here", "clean_ahead"] {
+        let mut ds = Dataset::new(name, GeometryType::Polyline, vec![]);
+        for i in 0..300 {
+            let x = -90.0 + f64::from(i) * 0.01;
+            ds.push(Some(Geometry::Line(vec![vec![Coord::new(x, 35.0), Coord::new(x + 0.005, 35.0)]])), vec![]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, ds);
+    }
+    let mark = s.notice_mark();
+    assert!(s.run("analysis.route", &asked("clean_here")).unwrap_err().contains("connected"));
+    assert_eq!(said(&s, mark), 0, "{:?}", s.notices_since(mark));
+    let mark = s.notice_mark();
+    let read = crate::cmd::reads::read_ahead(&mut s, "analysis.route", &asked("clean_ahead")).unwrap();
+    let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+    assert!(crate::cmd::reads::read_land(&mut s, read).unwrap_err().contains("connected"));
+    assert_eq!(said(&s, mark), 0, "{:?}", s.notices_since(mark));
 }
 
 /// #4714: Check Fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what

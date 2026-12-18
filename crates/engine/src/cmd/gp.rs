@@ -945,18 +945,33 @@ pub(crate) enum RanAhead {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// A read-only command's prepared result, replayed by its ordinary admitted handler.
+/// A read-only or layer-creating command's prepared result, replayed by its ordinary admitted handler.
 pub(crate) struct ScriptRead {
     command: &'static str,
     params: Value,
     value: Box<dyn std::any::Any + Send>,
+    /// Worker-created `(map, layer id, instance)` identities installed by this read during recording.
+    created_layers: Vec<(u64, u32, u64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Keeps a typed worker result in prefix order for the live command's authorized replay.
 pub(crate) fn record_read<T: Send + 'static>(s: &mut Session, command: &'static str, params: &Value, value: T) {
+    record_read_with_layers(s, command, params, value, Vec::new());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Keeps a typed worker result and any worker-created layer identities it installed during
+/// recording, so later script steps can bind to the replayed layer over its shared row storage.
+pub(crate) fn record_read_with_layers<T: Send + 'static>(
+    s: &mut Session,
+    command: &'static str,
+    params: &Value,
+    value: T,
+    created_layers: Vec<(u64, u32, u64)>,
+) {
     if let Some(Ahead::Recording(ran)) = &mut s.tools_ahead {
-        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value) }));
+        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value), created_layers }));
     }
 }
 
@@ -1080,8 +1095,13 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
     // Their worker identities must survive until live replay reaches those steps too.
     let created_layers = tools
         .iter()
-        .filter_map(|ran| if let RanAhead::Tool(tool) = ran { Some(tool) } else { None })
-        .flat_map(|tool| tool.grid_outputs.iter().map(|layer| (tool.read.map.instance_id(), layer.id, layer.instance_id())))
+        .flat_map(|ran| match ran {
+            RanAhead::Tool(tool) => {
+                tool.grid_outputs.iter().map(|layer| (tool.read.map.instance_id(), layer.id, layer.instance_id())).collect::<Vec<_>>()
+            }
+            RanAhead::Read(read) => read.created_layers.clone(),
+            RanAhead::Table(_) => Vec::new(),
+        })
         .collect();
     let files = match s.files_ahead.take() {
         Some(FilesAhead::Recording(read)) => read,

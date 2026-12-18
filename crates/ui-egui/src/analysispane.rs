@@ -217,6 +217,7 @@ struct RouteRequest {
     map: u64,
     layer: String,
     instance: Option<u64>,
+    cost_field: String,
 }
 
 /// A pane/input change relinquishes ownership of a pending route display. The read still completes
@@ -240,6 +241,7 @@ fn start_route(app: &mut RustGisApp, params: Value) {
         map: app.session.map().instance_id(),
         layer: app.workflow.layer.clone(),
         instance: app.session.map().layer_by_name(&app.workflow.layer).map(|l| l.instance_id()),
+        cost_field: app.workflow.field.clone(),
     });
     (app.workflow.result, app.workflow.error) = (None, None);
     // Success here is only an admission receipt. Completion owns success and every failure.
@@ -257,6 +259,7 @@ pub(crate) fn route_ran(app: &mut RustGisApp, request: u64, landed: crate::Lande
     let Some(asked) = app.workflow.route_request.take() else { return };
     if app.workflow.section != "network"
         || app.workflow.layer != asked.layer
+        || app.workflow.field != asked.cost_field
         || app.session.opened != asked.opened
         || app.session.map().instance_id() != asked.map
         || app.session.map().layer_by_name(&asked.layer).map(|l| l.instance_id()) != asked.instance
@@ -1712,12 +1715,17 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 (app.workflow.result, app.workflow.error) = (None, None);
             }
             let cost_fields = fields_of(&app.workflow.layer, true);
+            let cost_before = app.workflow.field.clone();
             ui.horizontal(|ui| {
                 ui.label(tl!("Cost"));
                 let mut options = vec![String::new()];
                 options.extend(cost_fields);
                 combo(ui, "wf_nc", "Cost", &mut app.workflow.field, &options);
             });
+            if app.workflow.field != cost_before {
+                forget_route(&mut app.workflow);
+                (app.workflow.result, app.workflow.error) = (None, None);
+            }
             pick_button(app, ui, "route", 2, "Click the start, then the end");
             if let Some(p) = picked(app, "route")
                 && let (Some(a), Some(b)) = (p.first(), p.get(1))
