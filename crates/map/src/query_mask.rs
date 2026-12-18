@@ -9,6 +9,11 @@ use rustgis_data::query::Env;
 use rustgis_data::raster::Crs;
 use rustgis_data::{Dataset, Field, GeometryType};
 
+/// Bounded entries per layer so callers alternating two drawing contexts (for example the Layers
+/// pane's default environment and a scaled map or layout page) do not evict each other for a query
+/// that reads `@map_scale` or a series page. Queries that do not read drawing context use one slot.
+const MAX_ENTRIES: usize = 2;
+
 /// Everything a query's matches are found from, as it was: compared by value, but for the rows,
 /// compared by identity, which any change to a row's value or geometry, or to which rows there
 /// are, replaces ([`rustgis_data::Features::allocation_key`]): an edit, a reload, a streamed
@@ -34,6 +39,19 @@ struct Found {
 }
 
 impl Found {
+    /// Whether `other` was found for the same layer data, query text, schema, coordinate system
+    /// and datum grids, differing at most in `env`.
+    fn same_layer(&self, other: &Found) -> bool {
+        self.rows.ptr_eq(&other.rows)
+            && self.query == other.query
+            && self.fields == other.fields
+            && self.crs == other.crs
+            && self.held_in == other.held_in
+            && self.geometry_type == other.geometry_type
+            && self.windowed == other.windowed
+            && self.grids == other.grids
+    }
+
     fn of(&self, query: &str, ds: &Dataset, rows: &Weak<rustgis_data::Table>, env: &Env, grids: u64) -> bool {
         self.rows.ptr_eq(rows)
             && self.query == query
@@ -49,7 +67,7 @@ impl Found {
 
 #[derive(Debug, Default)]
 struct State {
-    found: Mutex<Option<Found>>,
+    entries: Mutex<Vec<Found>>,
     populated: AtomicBool,
 }
 
@@ -60,14 +78,16 @@ struct State {
 pub(super) struct Cache(Arc<State>);
 
 impl Cache {
-    /// Drops any retained mask when the layer no longer evaluates a definition query, so an old
+    /// Drops any retained masks when the layer no longer evaluates a definition query, so an old
     /// mask does not outlive the query that needed it.
     pub(super) fn clear(&self) {
         if !self.0.populated.load(Ordering::Acquire) {
             return;
         }
         // The memo is disposable; a poisoned lock leaves the rows as they were.
-        *self.0.found.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.clear();
+        entries.shrink_to_fit();
         self.0.populated.store(false, Ordering::Release);
     }
 
@@ -78,9 +98,16 @@ impl Cache {
         let grids = rustgis_data::raster::crs::grid_generation();
         let rows = ds.features.allocation_key();
         // The memo is disposable; a poisoned lock leaves the rows as they were.
-        if let Some(found) = self.0.found.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|f| f.of(query, ds, &rows, env, grids))
         {
-            return Some(Arc::clone(&found.keeps));
+            let mut entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((pos, keeps)) =
+                entries.iter().enumerate().find_map(|(i, f)| f.of(query, ds, &rows, env, grids).then(|| (i, Arc::clone(&f.keeps))))
+            {
+                if pos > 0 && pos < entries.len() {
+                    entries.swap(0, pos);
+                }
+                return Some(keeps);
+            }
         }
         #[cfg(test)]
         RUNS.with(|r| r.set(r.get() + 1));
@@ -90,8 +117,8 @@ impl Cache {
             self.clear();
             return None;
         };
-        *self.0.found.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
-            rows,
+        let found = Found {
+            rows: rows.clone(),
             query: query.to_owned(),
             fields: ds.fields.clone(),
             crs: ds.crs,
@@ -101,14 +128,29 @@ impl Cache {
             grids,
             env: rustgis_data::query::reads_drawing_context(query).then(|| env.clone()),
             keeps: Arc::clone(&keeps),
-        });
+        };
+        let mut entries = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|f| f.same_layer(&found));
+        if let Some(pos) = entries.iter().position(|f| f.of(query, ds, &rows, env, grids)) {
+            if let Some(slot) = entries.get_mut(pos) {
+                *slot = found;
+            }
+            if pos > 0 && pos < entries.len() {
+                entries.swap(0, pos);
+            }
+        } else {
+            if entries.len() >= MAX_ENTRIES {
+                entries.pop();
+            }
+            entries.insert(0, found);
+        }
         self.0.populated.store(true, Ordering::Release);
         Some(keeps)
     }
 
     #[cfg(test)]
     pub(crate) fn is_populated(&self) -> bool {
-        self.0.found.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        !self.0.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 }
 

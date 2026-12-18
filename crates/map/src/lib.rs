@@ -9097,6 +9097,15 @@ mod tests {
         l.definition_query = Some("@map_scale < 10000".into());
         asks(l, &far, "a query reading the scale");
         asks(l, &near, "the scale it reads");
+        // Alternating two environments (such as default and scaled) does not evict either slot.
+        let default_env = rustgis_data::query::Env::default();
+        let at = runs();
+        let default_kept = l.query_rows_with(&l.dataset, &default_env);
+        let near_kept = l.query_rows_with(&l.dataset, &near);
+        assert_eq!(runs() - at, 1, "default env populates second slot while near stays cached");
+        assert_eq!(l.query_rows_with(&l.dataset, &default_env), default_kept);
+        assert_eq!(l.query_rows_with(&l.dataset, &near), near_kept);
+        assert_eq!(runs() - at, 1, "alternating default and scaled envs does not thrash");
 
         // Changing fields, crs, held_in or windowed each invalidates the mask once.
         l.definition_query = Some("n = 1".into());
