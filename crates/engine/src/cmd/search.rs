@@ -6,7 +6,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rustgis_data::Value as Attr;
+use rustgis_data::ValueRef as Attr;
 use rustgis_geom::{Coord, Extent, GridError};
 use serde_json::{Value, json};
 
@@ -227,8 +227,8 @@ fn search_map(map: &rustgis_map::Map, query: &str, limit: usize) -> Results {
                 for (fi, v) in feat.values().enumerate() {
                     let rank = match v {
                         Attr::Text(t) => rank_text(t, &needle),
-                        Attr::Int(i) => number.filter(|n| *n == *i as f64).map(|_| 0),
-                        Attr::Float(x) => number.filter(|n| n == x).map(|_| 0),
+                        Attr::Int(i) => number.filter(|n| *n == i as f64).map(|_| 0),
+                        Attr::Float(x) => number.filter(|n| *n == x).map(|_| 0),
                         _ => None,
                     };
                     if let Some(rank) = rank {
