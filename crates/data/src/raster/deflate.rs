@@ -74,10 +74,32 @@ pub(super) fn compress_zlib(data: &[u8], layout: Layout, scratch: &mut Scratch) 
     scratch.out.to_vec()
 }
 
+/// Whether `layout` splits each Float32 row into three byte-plane segments.
+fn uses_plane_split(layout: Layout) -> bool {
+    layout.predictor == 3 && layout.sample_bytes == 4 && layout.line >= 4096 && layout.line.is_multiple_of(4)
+}
+
+/// Worst-case zlib framing overhead (headers, stored-block headers, and Adler-32) for `pieces`
+/// strips or tiles totalling `raw_bytes` uncompressed bytes across `total_rows` rows, given
+/// `layout`. Always at least `raw_bytes / 512` to cover `miniz_oxide`'s stored-block expansion.
+pub(super) fn worst_overhead(pieces: u64, raw_bytes: u64, total_rows: u64, layout: Layout) -> u64 {
+    let blocks = if uses_plane_split(layout) {
+        let q = (layout.line / 4) as u64;
+        let max_block = MAX_BLOCK as u64;
+        let per_row = (2 * q.div_ceil(max_block)).saturating_add((2 * q).div_ceil(max_block));
+        total_rows.saturating_mul(per_row)
+    } else {
+        (raw_bytes / (MAX_BLOCK as u64)).saturating_add(pieces)
+    };
+    // Each piece has 2-byte zlib header + 4-byte Adler-32; each stored block adds at most 6 bytes
+    // (3-bit header + up to 7-bit byte alignment + 4-byte LEN/NLEN).
+    pieces.saturating_mul(6).saturating_add(blocks.saturating_mul(6)).max(raw_bytes / 512)
+}
+
 /// Compresses `data` into `scratch.out`.
 fn compress_into(data: &[u8], layout: Layout, scratch: &mut Scratch) {
     if let Some(byte) = is_constant(data) {
-        compress_constant(byte, data.len(), &mut scratch.rle, &mut scratch.out);
+        compress_constant(byte, data, &mut scratch.rle, &mut scratch.out);
         return;
     }
 
@@ -88,11 +110,7 @@ fn compress_into(data: &[u8], layout: Layout, scratch: &mut Scratch) {
         return;
     }
 
-    let plane_split = layout.predictor == 3
-        && layout.sample_bytes == 4
-        && layout.line >= 4096
-        && layout.line.is_multiple_of(4)
-        && data.len().is_multiple_of(layout.line);
+    let plane_split = uses_plane_split(layout) && data.len().is_multiple_of(layout.line);
 
     // Every emitted block is <= MAX_BLOCK and falls back to stored whenever stored is smaller, so
     // each block writes at most `block.len() + 6` bytes. Adding generous slack guarantees
@@ -136,7 +154,11 @@ fn compress_into(data: &[u8], layout: Layout, scratch: &mut Scratch) {
     bw.align_byte();
     bw.write_bytes(&adler32(data).to_be_bytes());
     let final_len = bw.pos;
-    scratch.out.truncate(final_len);
+    if final_len > scratch.out.len() {
+        scratch.out = miniz_oxide::deflate::compress_to_vec_zlib(data, CLASSES_LEVEL);
+    } else {
+        scratch.out.truncate(final_len);
+    }
 }
 
 /// Encodes `data[from..to]` in blocks of at most [`MAX_BLOCK`] bytes, the last one final when
@@ -533,8 +555,9 @@ fn emit_stored(bw: &mut SliceBitWriter<'_>, block: &[u8], is_last: bool) {
     bw.write_bytes(block);
 }
 
-/// Encodes a constant strip of `len >= 16` identical bytes in one minimal dynamic block.
-fn compress_constant(byte: u8, len: usize, rle: &mut Vec<(u8, u8)>, out: &mut Vec<u8>) {
+/// Encodes a constant strip of `data.len() >= 16` identical bytes in one minimal dynamic block.
+fn compress_constant(byte: u8, data: &[u8], rle: &mut Vec<(u8, u8)>, out: &mut Vec<u8>) {
+    let len = data.len();
     let cap = (len / 258) + 256;
     out.clear();
     out.resize(cap, 0);
@@ -608,7 +631,11 @@ fn compress_constant(byte: u8, len: usize, rle: &mut Vec<(u8, u8)>, out: &mut Ve
     bw.align_byte();
     bw.write_bytes(&adler32_const(byte, len).to_be_bytes());
     let final_len = bw.pos;
-    out.truncate(final_len);
+    if final_len > out.len() {
+        *out = miniz_oxide::deflate::compress_to_vec_zlib(data, CLASSES_LEVEL);
+    } else {
+        out.truncate(final_len);
+    }
 }
 
 /// A run of one byte this long or longer, after the same byte, is sent as a match at distance 1.
@@ -1000,5 +1027,24 @@ mod tests {
             assert_eq!(z1, z2, "case {i} not deterministic across scratch reuse");
             assert_eq!(decode_both(&z1), *raw, "case {i} round-trip failed");
         }
+    }
+
+    #[test]
+    fn worst_overhead_bounds_noisy_plane_split_rows() {
+        // 1,024-column Float32 row (4,096 bytes) splits into three stored blocks when noisy.
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut raw = Vec::with_capacity(4096 * 16);
+        for _ in 0..4096 * 16 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            raw.push((rng >> 56) as u8);
+        }
+        let layout = Layout { line: 4096, predictor: 3, sample_bytes: 4 };
+        let z = compress_zlib(&raw, layout, &mut Scratch::default());
+        let actual_overhead = (z.len() - raw.len()) as u64;
+        let bound = worst_overhead(1, raw.len() as u64, 16, layout);
+        assert!(actual_overhead <= bound, "actual overhead {actual_overhead} exceeded bound {bound}");
+        assert!(bound > (raw.len() as u64) / 512, "plane-split overhead bound must exceed raw/512");
     }
 }

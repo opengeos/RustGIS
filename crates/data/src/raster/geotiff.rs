@@ -3159,7 +3159,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
     // names, and the first one's class names (the red band's, for a colour file), go to GDAL's
     // metadata tag, read back on open. Grey or RGB samples come first, then those `extra` says
     // what they are (unassociated alpha, 2, or data, 0). A single band of classes takes no
-    // predictor.
+    // predictor, unless it is unnamed bytes whose values compress as well with differences.
     // Set when no-data is written as NaN (see [`alpha_hits_no_data`]): the tag then says so.
     let nan_tag = std::cell::Cell::new(false);
     let nodata_tag = || if nan_tag.get() { Some("nan".to_string()) } else { r.nodata.map(|d| d.to_string()) };
@@ -3172,7 +3172,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             sample,
             photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
             extra,
-            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(b, w as usize, sample == Sample::UInt8))),
+            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, sample == Sample::UInt8, r.nodata))),
             tags: geo_entries(r, &geo, written, nodata_tag()),
         })
     };
@@ -3446,7 +3446,7 @@ fn encode_as(
         sample: target,
         photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
         extra,
-        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(b, w as usize, target == super::PixelType::UInt8))),
+        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(r, b, w as usize, target == super::PixelType::UInt8, summary.written_nodata))),
         tags: geo_entries(r, &geo, &written, nodata_tag),
     };
     let src_opaque = super::alpha_max(&r.data_type);

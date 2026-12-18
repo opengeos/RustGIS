@@ -136,7 +136,7 @@ fn raster(c: &Case) -> Raster {
     Raster::new("t", c.w, c.h, out, gt, Crs::from_epsg(32617).expect("UTM 17N"), None, color, data_type).expect("raster")
 }
 
-/// The first cell of `got` that differs from `want`'s, bit for bit (any NaN equals any NaN).
+/// The first cell of `got` that differs from `want`'s, bit for bit (non-finite cells write as NaN).
 fn differs(want: &Raster, got: &Raster) -> Option<String> {
     if (got.width, got.height, got.bands.len()) != (want.width, want.height, want.bands.len()) {
         return Some(format!(
@@ -151,7 +151,7 @@ fn differs(want: &Raster, got: &Raster) -> Option<String> {
     }
     for (bi, (a, b)) in want.bands.iter().zip(&got.bands).enumerate() {
         for (i, (x, y)) in a.data.iter().zip(&b.data).enumerate() {
-            if x.to_bits() != y.to_bits() && !(x.is_nan() && y.is_nan()) {
+            if x.to_bits() != y.to_bits() && !(!x.is_finite() && y.is_nan()) {
                 return Some(format!("band {bi} cell {i}: wrote {x}, read {y}"));
             }
         }
@@ -191,4 +191,16 @@ fn rasters_read_back_as_written() {
     if let Err(e) = result {
         panic!("PROPERTY_SEED={seed}: {e}");
     }
+}
+
+#[test]
+fn nonfinite_bits_read_back_as_nan() {
+    let c = Case { w: 1, h: 1, values: Values::Bits, pixel: None, rgb: false, seed: 0x70f4_785b_cacd_8ddb };
+    let r = raster(&c);
+    assert!(r.bands[0].data[0].is_infinite(), "seed should exercise an infinity");
+    let options = ExportOptions { data_type: c.pixel, nodata: None };
+    let strips = geotiff::write_all_as(&r, options).expect("GeoTIFF").0;
+    read_back("GeoTIFF", &strips, &r).expect("GeoTIFF read back");
+    let tiles = cogwrite::write_as(&r, 0, options).expect("COG").0;
+    read_back("COG", &tiles, &r).expect("COG read back");
 }

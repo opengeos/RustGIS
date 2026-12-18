@@ -547,35 +547,40 @@ pub(super) fn few_classes(b: &super::Band) -> bool {
 
 /// Whether a band of a few whole numbers, unnamed, written as bytes in rows of `w`, compresses
 /// as well as values (differences, [`super::deflate`]) as it does as classes (no predictor, a match
-/// search), within 5%: tried on up to 1 MiB of its rows, eight runs of rows across it. A hillshade
-/// of gentle terrain has a few dozen shades that change most pixels: as values it comes out a
-/// quarter smaller and twenty times as fast. Classes in patches, or in a pattern, stay classes.
-/// Only how the band is compressed follows from this, not what it is.
-pub(super) fn steps(b: &super::Band, w: usize) -> bool {
+/// search), within 5%: tried on up to 1 MiB of its rows, up to eight runs of rows across it. A
+/// hillshade of gentle terrain has a few dozen shades that change most pixels: as values it comes
+/// out a quarter smaller and twenty times as fast. Classes in patches, or in a pattern, stay
+/// classes. Only how the band is compressed follows from this, not what it is.
+pub(super) fn steps(r: &Raster, b: &super::Band, w: usize, written_nodata: Option<f64>) -> bool {
     let rows = if w == 0 || !b.classes.is_empty() { 0 } else { b.data.len() / w };
-    let take = ((1usize << 20) / w.max(1)).clamp(1, 64).min(rows);
+    // Skip bands whose single row already exceeds 1 MiB, so planning never allocates wide-row
+    // scratch before the strip writer checks the job's memory allowance.
+    let take = ((1usize << 20) / w.max(1)).min(64).min(rows);
     if take == 0 {
         return false;
     }
-    let (groups, run) = (take.div_ceil(8), take.min(8));
-    let mut raw = Vec::with_capacity(take * w);
+    let groups = take.div_ceil(8);
+    let run = take / groups;
+    let mut raw = Vec::with_capacity(groups * run * w);
+    let fill = written_nodata.map_or(0, |d| d as u8);
     for g in 0..groups {
         let y = if groups > 1 { g * (rows - run) / (groups - 1) } else { 0 };
         let cells = b.data.get(y * w..(y + run) * w).unwrap_or_default();
-        raw.extend(cells.iter().map(|v| *v as u8));
+        raw.extend(cells.iter().map(|v| if r.is_valid(*v) { v.round().clamp(0.0, 255.0) as u8 } else { fill }));
     }
-    let classes = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6).len();
+    let mut scratch = super::deflate::Scratch::default();
+    let classes =
+        super::deflate::compress_zlib(&raw, super::deflate::Layout { line: w, predictor: 1, sample_bytes: 1 }, &mut scratch).len();
     let mut row = Vec::new();
     predict_rows(&mut raw, w, 1, Sample::UInt8, 2, &mut row);
-    let layout = super::deflate::Layout { line: w, predictor: 2, sample_bytes: 1 };
-    let values = super::deflate::compress_zlib(&raw, layout, &mut super::deflate::Scratch::default()).len();
-    values * 20 <= classes * 21
+    let values = super::deflate::compress_zlib(&raw, super::deflate::Layout { line: w, predictor: 2, sample_bytes: 1 }, &mut scratch).len();
+    (values as u64).saturating_mul(20) <= (classes as u64).saturating_mul(21)
 }
 
 /// Whether a band is compressed as classes: named classes, or a few whole numbers that don't
 /// compress as well as values ([`steps`], tried only on bytes).
-pub(super) fn compressed_as_classes(b: &super::Band, w: usize, bytes: bool) -> bool {
-    !b.classes.is_empty() || (few_classes(b) && !(bytes && steps(b, w)))
+pub(super) fn compressed_as_classes(r: &Raster, b: &super::Band, w: usize, bytes: bool, written_nodata: Option<f64>) -> bool {
+    !b.classes.is_empty() || (few_classes(b) && !(bytes && steps(r, b, w, written_nodata)))
 }
 
 /// What goes into the file: which bands, as what.
@@ -615,6 +620,10 @@ fn fits_shorts(r: &Raster, b: usize) -> bool {
 /// otherwise `band` alone. 16-bit rasters stay 16-bit, and a grey byte raster is written as bytes
 /// when no pixel needs a no-data value the bytes can't hold. Grey with alpha keeps both bands; a palette raster keeps its colour table.
 fn plan(r: &Raster, band: usize) -> Result<Plan> {
+    plan_inner(r, band, true)
+}
+
+fn plan_inner(r: &Raster, band: usize, probe_steps: bool) -> Result<Plan> {
     let int_nodata = |max: f64| r.nodata.filter(|d| (0.0..=max).contains(d) && d.fract() == 0.0).map(|d| f64::from(d as u16));
     // The type of a set of bands: bytes, else 16-bit when that is what they are, else floats.
     let sample_of = |bands: &[usize]| {
@@ -724,15 +733,16 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
         _ => Sample::Float32,
     };
     let max = if sample == Sample::UInt8 { 255.0 } else { 65_535.0 };
+    let nodata = if sample.is_float() { r.nodata } else { int_nodata(max) };
     // A few distinct whole numbers are classes; photographs and rasters with a range are not.
     let categorical = !b.classes.is_empty() || (!sample.is_float() && few_classes(b));
-    let stepped = categorical && sample == Sample::UInt8 && steps(b, r.width as usize);
+    let stepped = probe_steps && categorical && sample == Sample::UInt8 && steps(r, b, r.width as usize, nodata);
     Ok(Plan {
         bands: vec![band],
         sample,
         rgb: false,
         alpha: None,
-        nodata: if sample.is_float() { r.nodata } else { int_nodata(max) },
+        nodata,
         palette: None,
         categorical,
         stepped,
@@ -744,7 +754,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
 /// Builds a COG [`Plan`] for an explicit `dataType` or `noData` choice, returning both the plan
 /// and its [`ExportSummary`].
 fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, ExportSummary)> {
-    let default_target = || -> Result<PixelType> { Ok(plan(r, band)?.sample) };
+    let default_target = || -> Result<PixelType> { Ok(plan_inner(r, band, false)?.sample) };
     if matches!(r.color, ColorHint::Rgb { .. }) && r.bands.len() >= 3 {
         let has_alpha = r.bands.len() >= 4 && matches!(r.color, ColorHint::Rgb { alpha: true });
         let rgbi = r.bands.len() == 4 && !has_alpha;
@@ -852,7 +862,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
     let bands = vec![band];
     let summary = plan_export(r, &bands, None, false, target, options.nodata, err)?;
     let categorical = !b.classes.is_empty() || (!target.is_float() && few_classes(b));
-    let stepped = categorical && target == Sample::UInt8 && steps(b, r.width as usize);
+    let stepped = categorical && target == Sample::UInt8 && steps(r, b, r.width as usize, summary.written_nodata);
     Ok((
         Plan {
             bands,
@@ -873,7 +883,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
 /// The bands [`write`] keeps of `r` with `band` asked for, 0-based: the colour bands, grey and
 /// alpha, or `band` alone; an error when it can't write `r`.
 pub fn bands_written(r: &Raster, band: usize) -> Result<Vec<usize>> {
-    plan(r, band).map(|p| p.bands)
+    plan_inner(r, band, false).map(|p| p.bands)
 }
 
 /// One image of the file: the full one (factor 1) or an overview.
@@ -1429,11 +1439,13 @@ fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, flavour: Flavour, out
         levels.push(Level::new(w, h, f));
     }
 
-    // The worst a file can come to: every tile uncompressed (Deflate's expansion is under 0.1%),
-    // plus the headers and tile tables.
+    let layout = super::deflate::Layout { line: TILE as usize * spp * bps, predictor: predictor(plan), sample_bytes: bps };
+    // The worst a file can come to: every tile uncompressed plus worst-case Deflate framing,
+    // headers and tile tables.
     let tiles: usize = levels.iter().map(Level::tiles).sum();
     let raw = (tiles as u64).saturating_mul((TILE as u64 * TILE as u64) * (spp * bps) as u64);
-    let worst = raw.saturating_add(raw / 512).saturating_add(tiles as u64 * 64).saturating_add(1 << 20);
+    let overhead = super::deflate::worst_overhead(tiles as u64, raw, (tiles as u64).saturating_mul(u64::from(TILE)), layout);
+    let worst = raw.saturating_add(overhead).saturating_add(tiles as u64 * 64).saturating_add(1 << 20);
     let big = match flavour {
         Flavour::Auto => worst >= u64::from(u32::MAX),
         Flavour::Classic => false,
@@ -1454,7 +1466,6 @@ fn write_plan_to<W: Write + Seek>(r: &Raster, plan: &Plan, flavour: Flavour, out
         .flat_map(|(i, lv)| (0..lv.down).flat_map(move |ty| (0..lv.across).map(move |tx| (i, tx, ty))))
         .collect();
     let mut places: Vec<Vec<(u64, u64)>> = vec![Vec::new(); levels.len()];
-    let layout = super::deflate::Layout { line: TILE as usize * spp * bps, predictor: predictor(plan), sample_bytes: bps };
     let tile_bytes = (TILE as usize * TILE as usize).saturating_mul(spp * bps);
     in_order(
         order.len(),
@@ -1590,11 +1601,13 @@ pub(super) fn write_strips<W: Write + Seek>(
         .map(|plan| plan.max(crate::memory::thread_scratch() as u64));
     row_scratch_fits(line, per_strip as usize, plan)?;
 
-    // The worst a file can come to: every strip uncompressed (Deflate's expansion is under 0.1%),
-    // plus the headers, the strip tables and the other tags.
+    let layout = super::deflate::Layout { line, predictor, sample_bytes: img.sample.bytes() };
+    // The worst a file can come to: every strip uncompressed plus worst-case Deflate framing,
+    // headers, strip tables and the other tags.
     let raw = (line as u64).saturating_mul(u64::from(img.h));
     let tags: u64 = img.tags.iter().map(|e| e.data.len() as u64).sum();
-    let worst = raw.saturating_add(raw / 512).saturating_add(strips as u64 * 64).saturating_add(tags).saturating_add(1 << 20);
+    let overhead = super::deflate::worst_overhead(strips as u64, raw, u64::from(img.h), layout);
+    let worst = raw.saturating_add(overhead).saturating_add(strips as u64 * 64).saturating_add(tags).saturating_add(1 << 20);
     let big = worst >= u64::from(u32::MAX);
 
     let (bits, format) = img.sample.tiff_type();
@@ -1623,7 +1636,6 @@ pub(super) fn write_strips<W: Write + Seek>(
     out.write_all(&head.bytes)?;
     let mut pos = head.bytes.len() as u64;
 
-    let layout = super::deflate::Layout { line, predictor, sample_bytes: img.sample.bytes() };
     let mut places = vec![Vec::with_capacity(strips)];
     let (h, per_strip) = (img.h as usize, per_strip as usize);
     in_order(
@@ -2001,7 +2013,8 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 Self::most_bands()
             )));
         }
-        let plan = stream_plan(bytes, template.nodata, n, &template.color, template.white_is_zero);
+        let classes = samples == Samples::Classes;
+        let plan = stream_plan(bytes, classes, template.nodata, n, &template.color, template.white_is_zero);
         // With alpha, alpha says which pixels have a value, as [`write_to`] writes it: no no-data
         // value is written, a pixel with none is see-through, its colours what they are (a black
         // one stays black), and an integer template's alpha is held on a float's scale, opaque
@@ -2019,9 +2032,12 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             levels.push(Level::new(w, h, f));
         }
         let tiles: usize = levels.iter().map(Level::tiles).sum();
+        let bps = if bytes { 1 } else { 4 };
+        let layout = super::deflate::Layout { line: TILE as usize * n * bps, predictor: predictor(&plan), sample_bytes: bps };
         // The worst a file can come to, as [`write_to`] reckons it.
-        let raw = (tiles as u64).saturating_mul(u64::from(TILE) * u64::from(TILE) * if bytes { 1 } else { 4 }).saturating_mul(n as u64);
-        let worst = raw.saturating_add(raw / 512).saturating_add(tiles as u64 * 64).saturating_add(1 << 20);
+        let raw = (tiles as u64).saturating_mul(u64::from(TILE) * u64::from(TILE) * bps as u64).saturating_mul(n as u64);
+        let overhead = super::deflate::worst_overhead(tiles as u64, raw, (tiles as u64).saturating_mul(u64::from(TILE)), layout);
+        let worst = raw.saturating_add(overhead).saturating_add(tiles as u64 * 64).saturating_add(1 << 20);
         let big = worst >= u64::from(u32::MAX);
         // A header past what a reader takes at a file's start couldn't be read in place: its
         // tiles' tables alone, an offset and a count each, refused before they are made.
@@ -2373,10 +2389,11 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
 }
 
 /// What a [`TileStream`] writes: `n` bands of 32-bit floats, or with `bytes` one band of bytes
-/// whose no-data value is `nodata`, averaged in its overviews; red, green and blue first for an
-/// RGB `color` of three bands or more (the fourth alpha when it says so), grey and alpha first for
-/// grey and alpha, else grey (0 as white with `white_is_zero`), the further bands nothing in particular.
-fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint, white_is_zero: bool) -> Plan {
+/// whose no-data value is `nodata`; averaged in its overviews unless `categorical` (classes, which
+/// keep predictor 1 and pick a pixel in overviews). Red, green and blue come first for an RGB
+/// `color` of three bands or more (the fourth alpha when it says so), grey and alpha first for grey
+/// and alpha, else grey (0 as white with `white_is_zero`), the further bands nothing in particular.
+fn stream_plan(bytes: bool, categorical: bool, nodata: Option<f64>, n: usize, color: &ColorHint, white_is_zero: bool) -> Plan {
     let (sample, nodata) = match bytes {
         true => (Sample::UInt8, nodata.filter(|d| (0.0..=255.0).contains(d)).map(|d| f64::from(d as u16))),
         false => (Sample::Float32, nodata),
@@ -2393,7 +2410,7 @@ fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint, wh
         alpha,
         nodata,
         palette: None,
-        categorical: false,
+        categorical,
         stepped: false,
         white_is_zero,
         scale_alpha: false,
@@ -3690,7 +3707,7 @@ mod tests {
         let classes: Vec<f32> = (0..w * h).map(|i| ((i % w / 40 + i / w / 20) % 6 + 1) as f32).collect();
         for (data, predictor) in [(shades, 2), (classes, 1)] {
             let r = utm(w, h, vec![data.clone()], ColorHint::Gray, "UInt8", None);
-            assert_eq!(steps(&r.bands[0], w as usize), predictor == 2);
+            assert_eq!(steps(&r, &r.bands[0], w as usize, r.nodata), predictor == 2);
             for file in [geotiff::write(&r, 0).unwrap(), write(&r, 0).unwrap()] {
                 let mut dec = Decoder::new(Cursor::new(file.as_slice())).unwrap();
                 assert_eq!(dec.find_tag_unsigned::<u16>(Tag::Predictor).unwrap(), Some(predictor));
@@ -3745,5 +3762,20 @@ mod tests {
                 assert!(got == want || (got.is_nan() && want.is_nan()), "COG case {ci} cell {j}: got {got} want {want}");
             }
         }
+    }
+
+    #[test]
+    fn streamed_classes_use_predictor_one_and_round_trip() {
+        let (w, h) = (64u32, 64u32);
+        let data: Vec<f32> = (0..w * h).map(|i| ((i % w / 8 + i / w / 8) % 5 + 1) as f32).collect();
+        let template = utm(1, 1, vec![vec![1.0]], ColorHint::Gray, "Float32", Some(-9999.0));
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&template, w, h, Samples::Classes, &mut out).unwrap();
+        stream.put(&data).unwrap();
+        stream.finish().unwrap();
+        let bytes = out.into_inner();
+        let mut dec = Decoder::new(Cursor::new(bytes.as_slice())).unwrap();
+        assert_eq!(dec.find_tag_unsigned::<u16>(Tag::Predictor).unwrap(), Some(1));
+        assert_eq!(geotiff::read(Cursor::new(bytes), "back").unwrap().bands[0].data, data);
     }
 }
