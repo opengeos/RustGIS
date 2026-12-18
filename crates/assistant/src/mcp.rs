@@ -185,6 +185,7 @@ impl ArchiveBatch {
                                 | "edit.previewShapeConversion"
                                 | "raster.imageGrid"
                                 | "layer.sizeBy"
+                                | "analysis.route"
                         )
                     )
                 {

@@ -112,9 +112,14 @@ pub fn commands() -> Vec<C> {
             .params(
             r#"{"layer": points, "field": numeric field, "crs"?: projected coordinate system ("EPSG:32616") to make it in (default the environment's, else the layer's projected system, else degrees; "EPSG:4326" for degrees), "cellSize"?: in degrees, or in the units of the crs, "power"?: 0.5 to 10 (default 2: a value outside is set to the nearer end, with a notice), "neighbors"?: whole number 1 to 32 (default 12: above 32 is capped at 32, with a notice), "name"?: output, "ran"?: (internal: a surface the app has worked out)}"#,
         ),
-        C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
-        ),
+        C::new("analysis.route", "Network Analysis", "Analyze › Workflows", route)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .read_ahead("Network Analysis", true, |s, p, _| Ok(route_ahead(s, p).into()))
+            .params(
+                r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "snapDistance"?: metres, "name"?: output}"#,
+            ),
         C::new("analysis.neighborhood", "Neighborhood Explorer", "Analyze › Workflows", neighborhood).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"lon", "lat", "radius": metres, "layers"?: [names], "select"?: bool}"#),
@@ -4281,43 +4286,175 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     }))
 }
 
-/// Routes over the query-visible resident network, independently of selection. Invalid
-/// source segments and unreadable-query fallback are reported after a successful route.
-fn route(s: &mut Session, p: &Value) -> CmdResult {
-    let id = s.layer_id(p)?;
-    let l = s.map().layer(id).ok_or("no such layer")?;
-    if l.geometry_type() != GeometryType::Polyline {
-        return Err("routes run over a line layer".into());
+/// Captures the road layer's metadata and shared row storage without copying features, so graph
+/// construction, definition-query filtering and shortest-path search run off the UI thread.
+#[derive(Clone)]
+struct RouteInput {
+    opened: u64,
+    map: u64,
+    layer_id: u32,
+    instance: u64,
+    source_name: String,
+    out_name: String,
+    data: Dataset,
+    definition_query: Option<String>,
+    cost_field: Option<usize>,
+    from: Coord,
+    to: Coord,
+    snap_m: f64,
+    grid_generation: u64,
+    _retained: crate::undo_memory::ReadRows,
+}
+
+impl RouteInput {
+    fn resolve(s: &Session, p: &Value) -> Result<Self, String> {
+        let id = s.layer_id(p)?;
+        let l = s.map().layer(id).ok_or("no such layer")?;
+        if l.geometry_type() != GeometryType::Polyline {
+            return Err("routes run over a line layer".into());
+        }
+        let name = out_name(p, format!("Route on {}", l.name))?;
+        let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
+        let from = point(p, "from")?;
+        let to = point(p, "to")?;
+        let snap_m = f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6);
+        Ok(Self {
+            opened: s.opened,
+            map: s.map().instance_id(),
+            layer_id: id,
+            instance: l.instance_id(),
+            source_name: l.name.clone(),
+            out_name: name,
+            data: l.dataset.clone(),
+            definition_query: l.definition_query.clone(),
+            cost_field: cost,
+            from,
+            to,
+            snap_m,
+            grid_generation: rustgis_data::raster::crs::grid_generation(),
+            _retained: s.undo_memory.readers().retain(l.dataset.features.pieces().collect()),
+        })
     }
-    let name = out_name(p, format!("Route on {}", l.name))?;
-    let cost = ps(p, "costField").map(|n| l.dataset.field_index(n).ok_or_else(|| format!("no field named '{n}'"))).transpose()?;
-    let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
-    let query_notice = resolved.query_error.and_then(|error| {
+
+    /// Refuses stale results if the project, map, layer, rows, schema, query, CRS or datum grids
+    /// changed while the route ran.
+    fn same(&self, now: &Self, s: &Session) -> bool {
+        let instance = self.instance == now.instance;
+        #[cfg(not(target_arch = "wasm32"))]
+        let instance = instance || super::gp::replay_created_layer(s, self.map, self.layer_id, self.instance);
+        #[cfg(target_arch = "wasm32")]
+        let _ = s;
+        self.opened == now.opened
+            && self.map == now.map
+            && self.layer_id == now.layer_id
+            && instance
+            && self.source_name == now.source_name
+            && self.out_name == now.out_name
+            && self.data.features.shares(&now.data.features)
+            && self.data.fields == now.data.fields
+            && self.data.coord_crs() == now.data.coord_crs()
+            && self.data.crs == now.data.crs
+            && self.definition_query == now.definition_query
+            && self.cost_field == now.cost_field
+            && self.from.x.to_bits() == now.from.x.to_bits()
+            && self.from.y.to_bits() == now.from.y.to_bits()
+            && self.to.x.to_bits() == now.to.x.to_bits()
+            && self.to.y.to_bits() == now.to.y.to_bits()
+            && self.snap_m.to_bits() == now.snap_m.to_bits()
+            && self.grid_generation == now.grid_generation
+    }
+}
+
+#[derive(Clone)]
+struct RouteOutcome {
+    route: network::Route,
+    query_notice: Option<crate::notice_text::NoticeText>,
+}
+
+#[derive(Clone)]
+struct RouteAhead {
+    input: RouteInput,
+    done: Result<RouteOutcome, String>,
+}
+
+/// Evaluates the definition query and computes the shortest route off the session, checking Cancel
+/// in the query scan, graph construction and search.
+fn compute_route(input: &RouteInput) -> Result<RouteOutcome, String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let mut query_error = None;
+    let rows: Vec<usize> = match rustgis_data::rows::Query::compile(input.definition_query.as_deref(), &input.data) {
+        Ok(query) if query.is_filtered() => {
+            let env = rustgis_data::query::Env::default();
+            let mut kept = Vec::new();
+            for r in 0..input.data.features.len() {
+                if r & 4095 == 0 {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                if query.matches(&input.data, r, &env) {
+                    kept.push(r);
+                }
+            }
+            kept
+        }
+        Ok(_) => (0..input.data.features.len()).collect(),
+        Err(error) => {
+            query_error = Some(error);
+            (0..input.data.features.len()).collect()
+        }
+    };
+    let query_notice = query_error.and_then(|error| {
         use crate::notice_text::NoticeText;
-        let detail = NoticeText::format("{layer}: {error}", [("layer", l.name.clone().into()), ("error", error.into())]);
+        let detail = NoticeText::format("{layer}: {error}", [("layer", input.source_name.clone().into()), ("error", error.into())]);
         NoticeText::unreadable_queries(1, vec![detail])
     });
-    let rows: Vec<usize> = match resolved.rows {
-        rustgis_map::rows::Rows::All => (0..l.dataset.features.len()).collect(),
-        rustgis_map::rows::Rows::Subset(rows) => rows,
-    };
     // The network in longitude/latitude, as `from` and `to` are, whatever system the layer holds
     // its coordinates in: each line given there as its graph is built, which is kept for the
     // layer's rows, so routes over a held network reuse it as they do over one in
     // longitude/latitude. A line with a place that can't be given there is left out of it, its
     // segments counted with those with invalid coordinates, rather than the route refused.
-    let system = (l.dataset.coord_crs(), l.dataset.crs);
-    let r = network::shortest_route_held(
-        &l.dataset,
-        &rows,
-        point(p, "from")?,
-        point(p, "to")?,
-        cost,
-        f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6),
-    )?;
-    let source_name = l.name.clone();
-    let mut ds =
-        Dataset::new(name, GeometryType::Polyline, vec![Field::new("length_km", FieldType::Double), Field::new("cost", FieldType::Double)]);
+    let route = network::shortest_route_held(&input.data, &rows, input.from, input.to, input.cost_field, input.snap_m)?;
+    Ok(RouteOutcome { route, query_notice })
+}
+
+/// Prepares desktop routing on shared rows with progress and Cancel. Invalid requests prepare
+/// nothing so the synchronous command reports their error immediately.
+fn route_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let input = RouteInput::resolve(s, p).ok()?;
+    Some(super::reads::ahead("Network Analysis", "analysis.route".into(), move || {
+        let done = compute_route(&input);
+        RouteAhead { input, done }
+    }))
+}
+
+/// Routes over the query-visible resident network, independently of selection. Desktop UI, MCP,
+/// Assistant and scripts prepare the graph build and search on a background thread and land the
+/// result here; CLI, Python and browser callers compute inline. Invalid source segments and
+/// unreadable-query fallback are reported after a successful route.
+fn route(s: &mut Session, p: &Value) -> CmdResult {
+    let input = RouteInput::resolve(s, p)?;
+    let ahead = super::reads::take::<RouteAhead>(s, "analysis.route");
+    #[cfg(not(target_arch = "wasm32"))]
+    let ahead = match ahead {
+        Some(ahead) => Some(ahead),
+        None => super::gp::take_read::<RouteAhead>(s, "analysis.route", p)?,
+    };
+    let done = match ahead {
+        Some(a) if a.input.same(&input, s) => a.done,
+        Some(_) => return Err("the layer, its rows or its query changed while the route was computed: ask again".into()),
+        None => compute_route(&input),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) {
+        super::gp::record_read(s, "analysis.route", p, RouteAhead { input: input.clone(), done: done.clone() });
+    }
+    let RouteOutcome { route: r, query_notice } = done?;
+    let system = (input.data.coord_crs(), input.data.crs);
+    let source_name = input.source_name;
+    let mut ds = Dataset::new(
+        input.out_name,
+        GeometryType::Polyline,
+        vec![Field::new("length_km", FieldType::Double), Field::new("cost", FieldType::Double)],
+    );
     ds.push(Some(Geometry::Line(vec![r.path.clone()])), vec![Attr::Float(r.length_m / 1000.0), Attr::Float(r.cost)]);
     hold_as(s, &mut ds, system)?;
     let nid = super::layer::add_dataset(s, ds);

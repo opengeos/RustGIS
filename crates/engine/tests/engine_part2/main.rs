@@ -13775,6 +13775,106 @@ fn similar_prepared_results_require_current_inputs() {
     }
 }
 
+/// `analysis.route` prepares off the window thread, lands one Undo step, refuses stale results
+/// after data/query/map/project changes, leaves nothing behind on Cancel, and replays in scripts.
+#[test]
+fn route_read_ahead_lands_once_rejects_stale_and_supports_scripts() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_engine::cmd::reads::{read_ahead, read_land};
+    use rustgis_geom::Coord;
+
+    let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("cost", FieldType::Double)]);
+    ds.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.05, 0.0), Coord::new(0.1, 0.0)]])), vec![V::Float(1.0)]);
+    ds.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.05, 0.05), Coord::new(0.1, 0.0)]])), vec![V::Float(2.0)]);
+
+    let mut s = new_session(Project::default());
+    let id = rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
+    let p = json!({"layer": id, "from": [0.0, 0.0], "to": [0.1, 0.0], "costField": "cost", "snapDistance": 100.0});
+    let expected = {
+        let mut direct = new_session(s.project.clone());
+        direct.run("analysis.route", &p).unwrap()
+    };
+
+    let layers_before = s.map().layers.len();
+    let read = read_ahead(&mut s, "analysis.route", &p).unwrap();
+    assert!(read.reads());
+    let control = Control::stoppable();
+    let done = read.run(&control).unwrap();
+    assert_eq!(s.map().layers.len(), layers_before, "worker must not mutate session");
+    let landed = read_land(&mut s, done).unwrap();
+    assert_eq!(landed["lengthKm"], expected["lengthKm"]);
+    assert_eq!(landed["cost"], expected["cost"]);
+    assert_eq!(landed["segments"], expected["segments"]);
+    assert_eq!(s.map().layers.len(), layers_before + 1);
+    assert!(s.can_undo());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.map().layers.len(), layers_before, "one Undo step removes the route layer");
+
+    // Stale mutations while worker ran must reject without adding any layer or Undo step.
+    let base_project = s.project.clone();
+    for change in 0..5 {
+        let mut changed = new_session(base_project.clone());
+        let before = changed.map().layers.len();
+        let done = read_ahead(&mut changed, "analysis.route", &p).unwrap().run(&Control::stoppable()).unwrap();
+        match change {
+            0 => changed.map_mut().layer_mut(id).unwrap().definition_query = Some("cost > 1.5".into()),
+            1 => drop(changed.map_mut().layer_mut(id).unwrap().dataset.features.set_value(0, 0, V::Float(5.0))),
+            2 => drop(
+                changed
+                    .map_mut()
+                    .layer_mut(id)
+                    .unwrap()
+                    .dataset
+                    .features
+                    .set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.1, 0.0)]]))),
+            ),
+            3 => {
+                changed.map_mut().layers.retain(|l| l.id != id);
+            }
+            _ => {
+                changed.project = Project::default();
+            }
+        }
+        let err = read_land(&mut changed, done).unwrap_err();
+        assert!(
+            err.contains("changed") || err.contains("no layer") || err.contains("project") || err.contains("map"),
+            "change {change}: {err}"
+        );
+        assert_eq!(
+            changed.map().layers.len(),
+            if change == 3 {
+                before - 1
+            } else if change == 4 {
+                0
+            } else {
+                before
+            }
+        );
+        assert!(!changed.can_undo(), "rejected stale route must leave no Undo step (change {change})");
+    }
+
+    // Cancel leaves nothing behind and allows an immediate retry.
+    let cancelled = read_ahead(&mut s, "analysis.route", &p).unwrap();
+    assert!(cancelled.run(&Control::cancelled_once_started()).err().is_some_and(|e| e.contains("cancelled")));
+    assert_eq!(s.map().layers.len(), layers_before);
+    let retry = read_ahead(&mut s, "analysis.route", &p).unwrap().run(&Control::stoppable()).unwrap();
+    assert_eq!(read_land(&mut s, retry).unwrap()["lengthKm"], expected["lengthKm"]);
+
+    // Scripts containing analysis.route prepare on a copy and replay cleanly.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut script_s = new_session(base_project);
+        let script = json!({"script": format!("analysis.route {p}")});
+        let ahead = read_ahead(&mut script_s, "script.run", &script).unwrap();
+        assert!(ahead.reads(), "script with analysis.route should prepare on a copy");
+        let done = ahead.run(&Control::stoppable()).unwrap();
+        assert_eq!(script_s.map().layers.len(), layers_before);
+        read_land(&mut script_s, done).unwrap();
+        assert_eq!(script_s.map().layers.len(), layers_before + 1);
+    }
+}
+
 /// An unusable reference is an error before selection or success notices are applied.
 #[test]
 fn similar_invalid_reference_is_refused_without_selecting() {
