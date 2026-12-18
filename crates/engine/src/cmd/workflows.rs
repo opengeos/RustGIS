@@ -4375,11 +4375,19 @@ struct RouteOutcome {
 struct RouteAhead {
     input: RouteInput,
     done: Result<RouteOutcome, String>,
+    /// The systems a missing datum grid placed the lines through, for the landing to say.
+    converted: Vec<(String, String)>,
 }
 
 /// Evaluates the definition query and computes the shortest route off the session, checking Cancel
-/// in the query scan, graph construction and search.
-fn compute_route(input: &RouteInput) -> Result<RouteOutcome, String> {
+/// in the query scan, graph construction and search. The lines are converted to longitude/latitude on this thread and the build's helpers: what a
+/// missing datum grid placed is given back with the route, for the command to say, wherever it ran.
+fn compute_route(input: &RouteInput) -> (Result<RouteOutcome, String>, Vec<(String, String)>) {
+    let done = rustgis_data::raster::crs::on_worker(|| route_here(input));
+    (done, rustgis_data::raster::crs::take_approximated())
+}
+
+fn route_here(input: &RouteInput) -> Result<RouteOutcome, String> {
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let mut query_error = None;
     let rows: Vec<usize> = match rustgis_data::rows::Query::compile(input.definition_query.as_deref(), &input.data) {
@@ -4421,8 +4429,10 @@ fn compute_route(input: &RouteInput) -> Result<RouteOutcome, String> {
 fn route_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     let input = RouteInput::resolve(s, p).ok()?;
     Some(super::reads::ahead("Network Analysis", "analysis.route".into(), move || {
-        let done = compute_route(&input);
-        RouteAhead { input, done }
+        // A thread of its own: nothing it converted before is this route's.
+        let _ = rustgis_data::raster::crs::take_approximated();
+        let (done, converted) = compute_route(&input);
+        RouteAhead { input, done, converted }
     }))
 }
 
@@ -4438,14 +4448,15 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
         Some(ahead) => Some(ahead),
         None => super::gp::take_read::<RouteAhead>(s, "analysis.route", p)?,
     };
-    let done = match ahead {
-        Some(a) if a.input.same(&input, s) => a.done,
+    let (done, converted) = match ahead {
+        Some(a) if a.input.same(&input, s) => (a.done, a.converted),
         Some(_) => return Err("the layer, its rows or its query changed while the route was computed: ask again".into()),
         None => compute_route(&input),
     };
+    s.crs_converted_elsewhere.extend(converted.iter().cloned());
     #[cfg(not(target_arch = "wasm32"))]
     if matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_))) {
-        super::gp::record_read(s, "analysis.route", p, RouteAhead { input: input.clone(), done: done.clone() });
+        super::gp::record_read(s, "analysis.route", p, RouteAhead { input: input.clone(), done: done.clone(), converted });
     }
     let RouteOutcome { route: r, query_notice } = done?;
     let system = (input.data.coord_crs(), input.data.crs);
