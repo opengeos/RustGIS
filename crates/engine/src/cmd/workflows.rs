@@ -129,11 +129,15 @@ pub fn commands() -> Vec<C> {
         C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| {
             // All resident rows: completeness profiling is independent of map filters/selection.
             let ds = feature_ds(s, p)?;
+            let id = s.layer_id(p)?;
             let rows: Vec<Value> = network::profile_fields(ds)
                 .into_iter()
                 .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
                 .collect();
-            Ok(json!({"layer": ds.name, "features": ds.features.len(), "fields": rows}))
+            let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
+            // The features profiled are the part of a layer read in place that was read for the view.
+            super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
+            Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer"?}"#),
@@ -4980,6 +4984,15 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
 /// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
 /// window's source offset here, as on the map, while `table.statistics` counts resident rows.
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
+    let answer = explore_rows(s, p)?;
+    // The features explored are the part of a layer read in place that was read for the view.
+    if let Ok(id) = s.layer_id(p) {
+        super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
+    }
+    Ok(answer)
+}
+
+fn explore_rows(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
     if l.is_raster() {
