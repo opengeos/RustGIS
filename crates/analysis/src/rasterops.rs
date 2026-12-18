@@ -369,8 +369,6 @@ fn terrain_counted_on(
     }
     let value = |v: Option<f64>| v.filter(|v| v.is_finite()).map(|v| v as f32).unwrap_or(NODATA);
     let mut out = new_band(w, h, NODATA)?;
-    // Whether each row holds only real measurements, for the rows that take the straight pass.
-    let clean: Vec<bool> = data.chunks(w).map(|row| row.iter().all(|v| r.is_valid(*v))).collect();
     // A cell's gradient and its function cost about one unit of the threshold's (some 30 ns).
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(h, len, 0));
     crate::control::begin(h);
@@ -399,9 +397,11 @@ fn terrain_counted_on(
             };
             // Three rows without a no-data or non-finite cell, over a known cell size: no cell
             // needs its neighbours checked, so the interior is a straight pass over the rows. The
-            // arithmetic is the general path's below, cell for cell.
+            // rows are looked at here, on the thread that makes the row, so Cancel is looked at
+            // between rows as for any other. The arithmetic is the general path's below, cell for
+            // cell.
             if let Some(cell) = row_cell
-                && clean.get(row - 1..=row + 1).is_some_and(|c| c.iter().all(|&clean| clean))
+                && [top, mid, bottom].iter().all(|s| s.iter().all(|v| r.is_valid(*v)))
                 && w >= 3
             {
                 let (sx, sy) = (r.transform.pixel_width.signum(), -r.transform.pixel_height.signum());
@@ -5529,11 +5529,15 @@ mod tests {
         // one in degrees.
         let flipped = GeoTransform { pixel_height: 30.0, origin_y: 4_999_000.0, ..projected };
         let mirrored = GeoTransform { pixel_width: -30.0, origin_x: 501_000.0, ..projected };
-        for (label, crs, gt) in [
-            ("projected", Crs::from_epsg(32632).unwrap_or(Crs::LonLat), projected),
-            ("flipped", Crs::from_epsg(32632).unwrap_or(Crs::LonLat), flipped),
-            ("mirrored", Crs::from_epsg(32632).unwrap_or(Crs::LonLat), mirrored),
-            ("degrees", Crs::LonLat, degrees),
+        // A Mercator grid measured on the ground has a cell size for each row.
+        let web = GeoTransform { origin_x: 0.0, origin_y: 8_399_737.0, pixel_width: 30_000.0, pixel_height: -30_000.0 };
+        let planar = TerrainMethod::Planar;
+        for (label, crs, gt, method) in [
+            ("projected", Crs::from_epsg(32632).unwrap(), projected, planar),
+            ("flipped", Crs::from_epsg(32632).unwrap(), flipped, planar),
+            ("mirrored", Crs::from_epsg(32632).unwrap(), mirrored, planar),
+            ("degrees", Crs::LonLat, degrees, planar),
+            ("mercator on the ground", Crs::WebMercator, web, TerrainMethod::Ground),
         ] {
             let (straight, by_cell) = (make(false, crs, gt), make(true, crs, gt));
             let functions = [
@@ -5543,11 +5547,8 @@ mod tests {
                 ("hillshade", TerrainFunction::Hillshade { azimuth: 315.0, altitude: 45.0 }),
             ];
             for (name, function) in functions {
-                let run = |r: &Raster| {
-                    terrain_reported(r, 0, 1.3, None, None, TerrainMethod::Planar, function)
-                        .map(|(pixels, _, _)| pixels)
-                        .unwrap_or_default()
-                };
+                let run =
+                    |r: &Raster| terrain_reported(r, 0, 1.3, None, None, method, function).map(|(pixels, _, _)| pixels).unwrap_or_default();
                 let (a, b) = (run(&straight), run(&by_cell));
                 assert_eq!((a.len(), b.len()), (w * h, w * h), "{label} {name}");
                 let mut compared = 0;
