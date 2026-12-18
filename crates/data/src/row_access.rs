@@ -80,8 +80,8 @@ impl<'a> RowRef<'a> {
 
     /// The [`Value`] field `field` is stored as, or `None` past the row's last field: for the
     /// expression evaluator, which hands field values on as `Cow<Value>` without copying their
-    /// text, and for the retained-memory estimate of a read, which counts text capacity.
-    /// Everything else reads [`RowRef::value`].
+    /// text, and for the memory estimates of a whole-layer read and of a split into layers, which
+    /// count text capacity. Everything else reads [`RowRef::value`].
     #[inline]
     pub(crate) fn stored_value(self, field: usize) -> Option<&'a Value> {
         match self.at {
