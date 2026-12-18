@@ -495,6 +495,11 @@ fn read_object(
         },
         _ => vec![obj],
     };
+    let split_memory = usize::try_from(crate::io::max_bytes().saturating_mul(crate::io::MEMORY_PER_BYTE)).unwrap_or(usize::MAX);
+    if split_collections && !split_rebuild_fits(topo, obj, &members, split_memory)? {
+        drop(members);
+        return read_object(topo, name, obj, title, budget, false, charged_multi);
+    }
     // Geometries that couldn't be read, those left out at the coordinate limit, and the arcs
     // drawn through by those rebuilt.
     let (mut bad, mut cut, mut properties_left_out, mut point_heights) = (0usize, 0usize, 0usize, 0usize);
@@ -546,7 +551,8 @@ fn read_object(
         let split_read = {
             let text = fc.to_string();
             drop(fc);
-            crate::io::read_geojson_collections(&text, title)
+            let left = split_memory.saturating_sub(crate::memory::allocation_block(text.capacity()));
+            crate::io::read_geojson_collections_within(&text, title, left)
         };
         match split_read {
             Ok(read) => read,
@@ -603,7 +609,37 @@ fn read_object(
     if no_list {
         rep.messages.push(format!("object {name} is a geometry collection without a list of geometries: nothing in it was read"));
     }
-    Ok(((ds, rep), false))
+    // Even an object read without splitting may have lost coordinates to a previous split.
+    Ok(((ds, rep), cut_after_multi))
+}
+
+/// Budget the rebuilt tree and its serialized text before expanding a split object. Shared arcs
+/// can expand it far beyond its input size. An ordinary read retains its own limits.
+fn split_rebuild_fits(topo: &Topology, obj: &Json, members: &[&Json], memory: usize) -> Result<bool> {
+    if !members.iter().any(|g| g.get("type").and_then(Json::as_str) == Some("GeometryCollection")) {
+        return Ok(true);
+    }
+    let mut remaining = topo.budget;
+    let mut has_multi = false;
+    for g in members {
+        crate::progress::check()?;
+        if let Ok((coords, multi)) = topo.need(g, 0, true)
+            && let Some(left) = remaining.checked_sub(coords)
+        {
+            remaining = left;
+            has_multi |= multi;
+        }
+    }
+    if !has_multi {
+        return Ok(true);
+    }
+    // Allow for cloned properties and structure, including JSON escaping (up to six bytes per byte).
+    let structure = crate::io::geojson_decoded_bytes(obj).saturating_mul(8);
+    // A position adds a temporary Pos, JSON slots in a coordinate array, and up to three formatted
+    // f64s with delimiters. Allow for the temporary JSON and growth of the serialization buffer.
+    let per_position = (size_of::<Pos>() + size_of::<Json>() + crate::memory::allocation_block(3 * size_of::<Json>()) + 80) * 2;
+    let workspace = structure.saturating_add(topo.budget.saturating_sub(remaining).saturating_mul(per_position));
+    Ok(workspace <= memory)
 }
 
 #[cfg(test)]

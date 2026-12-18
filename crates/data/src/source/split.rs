@@ -11,7 +11,7 @@ use crate::{DataError, Dataset, Feature, GeometryType, ReadReport, Result, Value
 use std::cell::Cell;
 
 /// The geometry types a source is split by, in the order their layers are given.
-const KINDS: [GeometryType; 3] = [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon];
+pub(crate) const KINDS: [GeometryType; 3] = [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon];
 
 /// The name of the layer of `name`'s features of type `kind` ("parcels polygons").
 pub fn layer_name(name: &str, kind: GeometryType) -> String {

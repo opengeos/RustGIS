@@ -48,7 +48,7 @@ pub const BYTES_CEILING: u64 = 4 << 30;
 ///   7.75.
 ///
 /// Planned at 8: at the limit, even the costliest measured takes about a quarter of the memory.
-const MEMORY_PER_BYTE: u64 = 8;
+pub(crate) const MEMORY_PER_BYTE: u64 = 8;
 
 /// Largest file read into memory on this computer (#2408): on the desktop as much as a quarter of
 /// its memory holds at [`MEMORY_PER_BYTE`] a byte, from [`BYTES_FLOOR`] up to [`BYTES_CEILING`],
@@ -2517,7 +2517,6 @@ pub(crate) fn read_geojson_collections(text: &str, name: &str) -> Result<(Datase
 
 /// [`read_geojson_collections`], further bounded by `limit` bytes of working and decoded memory
 /// (such as a source whole-read budget).
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_geojson_collections_within(text: &str, name: &str, limit: usize) -> Result<(Dataset, ReadReport)> {
     read_geojson_impl(text, name, GeoJsonBudget { paste: None, max_limit: Some(limit) }, true).map(|(ds, report, _)| (ds, report))
 }
@@ -3840,8 +3839,8 @@ pub fn geojson_zm_positions(mut g: &Json) -> usize {
 
 /// Decodes a collection without losing members. The JSON tree is already depth-limited, and
 /// the caller has planned for its geometry workspace. Unreadable members refuse the collection.
-fn geojson_collection(row: &Json) -> Result<Option<(Geometry, Vec<Geometry>, bool)>> {
-    fn visit(g: &Json, depth: usize, by_kind: &mut [Vec<Geometry>; 3], zm: &mut bool) -> Result<bool> {
+fn geojson_collection(row: &Json) -> Result<Option<(Geometry, Vec<Geometry>, [bool; 3])>> {
+    fn visit(g: &Json, depth: usize, by_kind: &mut [Vec<Geometry>; 3], zm: &mut [bool; 3]) -> Result<bool> {
         crate::progress::check()?;
         if depth >= 64 {
             return Ok(false);
@@ -3856,22 +3855,19 @@ fn geojson_collection(row: &Json) -> Result<Option<(Geometry, Vec<Geometry>, boo
             return Ok(!members.is_empty());
         }
         let Some(geometry) = geometry_from_geojson(g) else { return Ok(false) };
-        *zm |= geojson_zm_positions(g) > 0;
-        let slot = match geometry.kind() {
-            GeometryType::Point => 0,
-            GeometryType::Polyline => 1,
-            GeometryType::Polygon => 2,
-            GeometryType::None => return Ok(false),
-        };
-        if let Some(parts) = by_kind.get_mut(slot) {
+        if let Some(slot) = crate::source::split::KINDS.iter().position(|kind| *kind == geometry.kind())
+            && let (Some(parts), Some(had_z)) = (by_kind.get_mut(slot), zm.get_mut(slot))
+        {
+            *had_z |= geojson_zm_positions(g) > 0;
             parts.push(geometry);
+            return Ok(true);
         }
-        Ok(true)
+        Ok(false)
     }
 
     let Some(g) = row.get("geometry") else { return Ok(None) };
     let mut by_kind = [Vec::new(), Vec::new(), Vec::new()];
-    let mut zm = false;
+    let mut zm = [false; 3];
     if !visit(g, 0, &mut by_kind, &mut zm)? {
         return Ok(None);
     }
@@ -4275,6 +4271,7 @@ fn finish_geojson<'a>(
     let left = limit.checked_sub(scratch.saturating_add(read_schema_bytes(&ds))).ok_or_else(too_large)?;
     // Only features kept count toward the heights dropped. Split rows share the input row ID.
     let (mut zm, mut mixed, mut id) = (0usize, 0usize, 0u64);
+    let mut zm_by_kind = [false; 3];
     for row in rows {
         crate::progress::check()?;
         let (row, staged_rows) = row?;
@@ -4296,18 +4293,19 @@ fn finish_geojson<'a>(
         if builder.held_bytes().saturating_add(geometry_workspace) > conversion {
             return Err(too_large());
         }
-        let (geom, others, had_z) = match geojson_geometry(&row) {
+        let (geom, others, row_zm) = match geojson_geometry(&row) {
             Ok(geom) => {
                 let had_z = geom.is_some() && geojson_has_z(&row);
-                (geom, Vec::new(), had_z)
+                let by_kind = crate::source::split::KINDS.map(|kind| had_z && geom.as_ref().is_some_and(|g| g.kind() == kind));
+                (geom, Vec::new(), by_kind)
             }
             Err(()) if collections && row.pointer("/geometry/type").and_then(Json::as_str) == Some("GeometryCollection") => {
-                let Some((first, others, had_z)) = geojson_collection(&row)? else {
+                let Some((first, others, by_kind)) = geojson_collection(&row)? else {
                     // Only a collection retried here still needs to be counted as skipped.
                     skipped += 1;
                     continue;
                 };
-                (Some(first), others, had_z)
+                (Some(first), others, by_kind)
             }
             Err(()) => continue,
         };
@@ -4317,7 +4315,10 @@ fn finish_geojson<'a>(
             geojson_attrs(&mut row, &ds.fields, |bytes| if fixed.saturating_add(bytes) > conversion { Err(too_large()) } else { Ok(()) })?;
         drop(row);
         id += 1;
-        zm += usize::from(had_z);
+        zm += usize::from(row_zm.into_iter().any(|lost| lost));
+        for (seen, lost) in zm_by_kind.iter_mut().zip(row_zm) {
+            *seen |= lost;
+        }
         mixed += usize::from(!others.is_empty());
         if !others.is_empty() {
             let mut pending = other_bytes.saturating_add(geom.heap_bytes(&allocation_block));
@@ -4341,6 +4342,9 @@ fn finish_geojson<'a>(
     let (mut ds, mut report) = settle_geojson(ds, report, declared, zm)?;
     if collections && mixed > 0 {
         report.split = crate::source::split::split(&mut ds, left).map(|split| split.ok_or_else(too_large))??;
+        for layer in std::iter::once(&mut ds).chain(&mut report.split) {
+            layer.zm_dropped = crate::source::split::KINDS.iter().zip(zm_by_kind).any(|(kind, lost)| *kind == layer.geometry_type && lost);
+        }
         // Selection and rename use the original object name until the layers are added.
         ds.name = name.to_string();
         report.messages.push(crate::source::split::mixed_note(mixed));
@@ -11205,6 +11209,22 @@ mod tests {
         let (_, bad_import) = read_geojson_for_import(bad_point, "sites").unwrap();
         assert_eq!(bad_import.skipped, 1);
         assert_eq!(bad_import.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedFeature)).count(), 1);
+    }
+
+    #[test]
+    fn geojson_split_marks_only_geometry_types_with_heights() {
+        let mixed = r#"{"type":"GeometryCollection","geometries":[
+            {"type":"Point","coordinates":[1,2,3]},
+            {"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}]}"#;
+        let (ds, report) = read_geojson_for_import(mixed, "sites").unwrap();
+        assert_eq!(report.split.len(), 1);
+        for layer in std::iter::once(&ds).chain(&report.split) {
+            assert_eq!(crate::zm_export_note([layer], "export").is_some(), layer.geometry_type == GeometryType::Point);
+        }
+        let loss = crate::loss::LossCode::DroppedZm;
+        let notices: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(loss)).collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].as_str(), crate::zm_note(Some(1)));
     }
 
     /// A whole-valued Double is read as Integer only when the header declares no decimals for it;
