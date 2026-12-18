@@ -202,10 +202,38 @@ pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Displa
 #[error("{0}")]
 pub(crate) struct MissingProgram(#[source] pub(crate) std::io::Error);
 
+/// Caller context around an owned system failure, without turning its diagnostic into a cause.
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {}", crate::io_text(.source))]
+pub(crate) struct IoContext {
+    context: String,
+    code: Option<ErrorCode>,
+    #[source]
+    source: std::io::Error,
+}
+
+impl IoContext {
+    pub(crate) fn redact(self, secret: &str) -> Self {
+        Self { context: crate::without_secret(self.context, secret), code: self.code, source: crate::redact_io(self.source, secret) }
+    }
+}
+
+pub(crate) fn io_with_context(source: std::io::Error, context: impl std::fmt::Display) -> std::io::Error {
+    // Readers recognise a guard refusal's concrete marker, rather than its I/O kind.
+    if crate::open_guard::refusal(&source) {
+        return source;
+    }
+    let code = ErrorCode::of_io(&source);
+    std::io::Error::new(source.kind(), IoContext { context: context.to_string(), code, source })
+}
+
 impl ErrorCode {
     /// A typed terminal I/O failure; guard refusals and carried cancellation retain their own
     /// meaning instead of becoming generic filesystem errors.
     pub fn of_io(error: &std::io::Error) -> Option<Self> {
+        if let Some(context) = error.get_ref().and_then(|inner| inner.downcast_ref::<IoContext>()) {
+            return context.code;
+        }
         if crate::open_guard::refusal(error)
             || error
                 .get_ref()

@@ -167,6 +167,9 @@ impl DataError {
 /// `i/o: …` for any other.
 pub fn io_text(e: &std::io::Error) -> String {
     use std::io::ErrorKind as K;
+    if let Some(context) = e.get_ref().and_then(|inner| inner.downcast_ref::<error::IoContext>()) {
+        return context.to_string();
+    }
     // A file a run's guard refused says why in its own words ([`open_guard::check`]).
     if let Some(refused) = e.get_ref().and_then(|inner| inner.downcast_ref::<open_guard::Refused>()) {
         return refused.to_string();
@@ -208,6 +211,18 @@ fn io_mentions(e: &std::io::Error, secret: &str) -> bool {
     e.get_ref().is_some() && e.to_string().contains(secret)
 }
 
+fn redact_io(e: std::io::Error, secret: &str) -> std::io::Error {
+    if !io_mentions(&e, secret) {
+        return e;
+    }
+    let kind = e.kind();
+    let message = e.to_string();
+    match e.into_inner().and_then(|inner| inner.downcast::<error::IoContext>().ok()) {
+        Some(context) => std::io::Error::new(kind, context.redact(secret)),
+        None => std::io::Error::new(kind, without_secret(message, secret)),
+    }
+}
+
 impl DataError {
     /// The error with `secret` (a password the driver sent) taken out of its message, whatever a
     /// server or driver echoes, keeping the kind: a refused login stays [`DataError::Login`].
@@ -224,10 +239,7 @@ impl DataError {
             DataError::MissingGeoreferencing(m) => DataError::MissingGeoreferencing(without_secret(m, secret)),
             DataError::Unsupported(m) => DataError::Unsupported(without_secret(m, secret)),
             DataError::NoChunks(m) => DataError::NoChunks(without_secret(m, secret)),
-            DataError::Io(e) if io_mentions(&e, secret) => {
-                DataError::Io(std::io::Error::new(e.kind(), without_secret(e.to_string(), secret)))
-            }
-            DataError::Io(e) => DataError::Io(e),
+            DataError::Io(e) => DataError::Io(redact_io(e, secret)),
             DataError::Cancelled => DataError::Cancelled,
         }
     }
@@ -286,6 +298,31 @@ mod io_text_tests {
         }
         // Explicit string diagnostics still preserve their code through a wrapper.
         assert_eq!(C::from_message(&C::with_context(detail, "input.geojsonl")), Some(C::FileNotFound));
+    }
+
+    #[test]
+    fn owned_io_context_keeps_classification_display_and_redaction() {
+        use crate::error::{ErrorCode as C, MissingProgram, io_with_context};
+        use std::io::{Error, ErrorKind as K};
+        for (source, expected) in [
+            (Error::new(K::NotFound, MissingProgram(Error::new(K::NotFound, "launch detail"))), Some(C::MissingProgram)),
+            (Error::new(K::PermissionDenied, "permission detail"), Some(C::PermissionDenied)),
+            (Error::other("[error.file-too-large] unclassified detail"), None),
+        ] {
+            let original = io_text(&source);
+            let contextual = DataError::Io(io_with_context(source, "private-input.tab"));
+            assert_eq!(contextual.code(), expected);
+            assert_eq!(contextual.to_string(), format!("private-input.tab: {original}"));
+            assert!(std::error::Error::source(&contextual).is_some());
+            let redacted = contextual.redact_secret("private-input");
+            assert_eq!(redacted.code(), expected);
+            assert_eq!(redacted.to_string(), format!("********.tab: {original}"));
+        }
+        let source = Error::new(K::NotFound, MissingProgram(Error::new(K::NotFound, "sentinel launch")));
+        let redacted = DataError::Io(io_with_context(source, "input.tab")).redact_secret("sentinel");
+        assert_eq!(redacted.code(), Some(C::MissingProgram));
+        assert!(!redacted.to_string().contains("sentinel"));
+        assert_eq!(C::from_message(&redacted.with_context("input.tab")), Some(C::MissingProgram));
     }
 
     #[test]
