@@ -88,12 +88,17 @@ fn read_split(src: &dyn FeatureSource) -> Result<Option<(Dataset, ReadReport)>> 
 fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
     let width = ds.fields.len();
     let keep = crate::io::dominant_type(ds);
-    let mut held = ds.features.held_bytes();
+    // What keeping the other rows may take: which are kept, and their values, which a column held
+    // compactly may hold one by one in the parts rebuilt.
+    let mut held = ds.features.held_bytes().saturating_add(ds.features.len());
+    let mut kept_rows = ds.features.len();
     let mut listed: [(GeometryType, Vec<usize>); 3] = KINDS.map(|kind| (kind, Vec::new()));
     for (i, row) in ds.features.rows().enumerate() {
         crate::progress::check()?;
         let Some(kind) = row.geometry().map(crate::Geometry::kind).filter(|kind| *kind != keep) else { continue };
-        held = held.saturating_add(row_bytes(row, width)).saturating_add(size_of::<usize>());
+        // The copy, and its place in a list that may grow to twice its length.
+        held = held.saturating_add(row_bytes(row, width)).saturating_add(2 * size_of::<usize>());
+        kept_rows = kept_rows.saturating_sub(1);
         if held > budget {
             return Ok(None);
         }
@@ -106,7 +111,8 @@ fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
         n.saturating_add(block(f.name.len())).saturating_add(block(f.alias.as_ref().map_or(0, String::len)))
     });
     let copies = listed.iter().filter(|(_, rows)| !rows.is_empty()).count();
-    if held.saturating_add(fields.saturating_mul(copies.saturating_add(1))) > budget {
+    let rebuilt = kept_rows.saturating_mul(width).saturating_mul(size_of::<Value>());
+    if held.saturating_add(rebuilt).saturating_add(fields.saturating_mul(copies.saturating_add(1))) > budget {
         return Ok(None);
     }
     let mut moved = Vec::new();

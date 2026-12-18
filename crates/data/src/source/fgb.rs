@@ -537,7 +537,9 @@ impl FgbSource {
                 Some(g) if part && rows.mixed().is_some() => {
                     // Its encoding, made for the other types beside the feature read, is counted
                     // before it is made.
-                    rows.check_workspace(wkb_bound(&g, 0).saturating_add(super::split::feature_bytes(&feature)))?;
+                    // It is written into a buffer that may grow to twice its length.
+                    let encoding = wkb_bound(&g, 0).saturating_mul(2);
+                    rows.check_workspace(encoding.saturating_add(super::split::feature_bytes(&feature)))?;
                     f.to_wkb(CoordDimensions::xy()).ok()
                 }
                 _ => None,
@@ -1165,13 +1167,13 @@ fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option
 type GeometryKind = flatgeobuf::GeometryType;
 
 /// The most the 2D WKB of `g`, nested `depth` deep, takes: a head and count for it and for each
-/// part, line and ring, and 16 bytes a coordinate. Deeper than [`geometry_part_fits`] reads is
-/// counted as nothing, as such a geometry isn't read.
+/// part, line and ring, and 21 bytes a coordinate (a multipoint's points each have a head). Deeper
+/// than [`geometry_part_fits`] reads is counted as nothing, as such a geometry isn't read.
 fn wkb_bound(g: &flatgeobuf::Geometry<'_>, depth: u32) -> usize {
     if depth > 32 {
         return 0;
     }
-    let coords = g.xy().map_or(0, |xy| xy.len() / 2).saturating_mul(16);
+    let coords = g.xy().map_or(0, |xy| xy.len() / 2).saturating_mul(21);
     let ends = g.ends().map_or(1, |e| e.len().max(1)).saturating_mul(18);
     let parts = g.parts().map_or(0, |p| p.iter().fold(0usize, |n, part| n.saturating_add(wkb_bound(&part, depth + 1))));
     crate::memory::allocation_block(coords.saturating_add(ends).saturating_add(parts).saturating_add(9))
