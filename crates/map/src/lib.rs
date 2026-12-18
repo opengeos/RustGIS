@@ -8995,8 +8995,8 @@ mod tests {
     /// A definition query runs over the rows once after each change to what it reads (U5, #4678):
     /// its text, a value, the rows (an edit, a reload, a streamed layer's rows read again), the
     /// scale for one reading `@map_scale`; not each time the Layers pane, a hit test or a drawing
-    /// asks. What it keeps is what running it afresh keeps, and a copy (an Undo step, a drawing)
-    /// takes what was found without running it again.
+    /// asks. What it keeps is what running it afresh keeps, and the layer's copies (the pane's of
+    /// each frame, an Undo step, a drawing) share what any of them found.
     #[test]
     fn a_definition_query_runs_once_a_change() {
         let mut m = Map::new("Map");
@@ -9036,6 +9036,12 @@ mod tests {
         let copy = l.clone();
         assert_eq!(copy.query_rows_with(&copy.dataset, &far), Some(vec![true, false]));
         assert_eq!(runs(), at, "a copy of the layer");
+        // What a copy finds serves the layer too: the Layers pane asks of a copy made each frame.
+        l.dataset.features = points().features;
+        let copy = l.clone();
+        assert_eq!(copy.query_rows_with(&copy.dataset, &far), Some(vec![true, false]));
+        assert_eq!(l.query_rows_with(&l.dataset, &far), Some(vec![true, false]));
+        assert_eq!(runs(), at + 1, "one run, by the copy");
         l.definition_query = Some("@map_scale < 10000".into());
         asks(l, &far, "a query reading the scale");
         asks(l, &near, "the scale it reads");

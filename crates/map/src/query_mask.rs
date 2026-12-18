@@ -12,7 +12,7 @@ use rustgis_data::{Dataset, Field, GeometryType};
 /// compared by identity, which any change to a row's value or geometry, or to which rows there
 /// are, replaces ([`rustgis_data::Features::allocation_key`]): an edit, a reload, a streamed
 /// layer's rows read again.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Found {
     rows: Weak<rustgis_data::Table>,
     query: String,
@@ -25,9 +25,8 @@ struct Found {
     /// The scale, page and row offset, kept only for a query that reads them
     /// ([`rustgis_data::query::reads_drawing_context`]).
     env: Option<Env>,
-    /// One entry a row: whether the query keeps it. Shared by the layer's copies (Undo steps,
-    /// drawings) that took it, never copied.
-    keeps: Arc<[bool]>,
+    /// One entry a row: whether the query keeps it.
+    keeps: Vec<bool>,
 }
 
 impl Found {
@@ -43,16 +42,11 @@ impl Found {
     }
 }
 
-/// A layer's own: a copy of the layer takes what it holds, and what a copy finds later (a
-/// streamed chunk's rows, an Undo step's) stays that copy's.
-#[derive(Debug, Default)]
-pub(super) struct Cache(Mutex<Option<Found>>);
-
-impl Clone for Cache {
-    fn clone(&self) -> Self {
-        Cache(Mutex::new(self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()))
-    }
-}
+/// Shared by a layer's copies (the Layers pane's of each frame, a drawing's, an Undo step's), which
+/// hold the same rows until one of them changes: one mask for all of them, found by whichever asks
+/// first.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Cache(Arc<Mutex<Option<Found>>>);
 
 impl Cache {
     /// The rows `query` keeps of `ds` in `env`, as `find` finds them, found again only when
@@ -60,7 +54,7 @@ impl Cache {
     pub(super) fn keeps(&self, query: &str, ds: &Dataset, env: &Env, find: impl FnOnce() -> Vec<bool>) -> Vec<bool> {
         // The memo is disposable; a poisoned lock leaves the rows as they were.
         if let Some(found) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|f| f.of(query, ds, env)) {
-            return found.keeps.to_vec();
+            return found.keeps.clone();
         }
         #[cfg(test)]
         RUNS.with(|r| r.set(r.get() + 1));
@@ -75,7 +69,7 @@ impl Cache {
             geometry_type: ds.geometry_type,
             windowed: ds.windowed,
             env: rustgis_data::query::reads_drawing_context(query).then(|| env.clone()),
-            keeps: keeps.as_slice().into(),
+            keeps: keeps.clone(),
         });
         keeps
     }
