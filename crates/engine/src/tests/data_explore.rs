@@ -202,8 +202,7 @@ fn many_fields_notice_is_concise_and_command_is_read_only() {
 
 /// What an exploration of the layer below says of the part of it that was read for the view (#4940).
 #[cfg(not(target_arch = "wasm32"))]
-const PART_READ: &str =
-    "sites: only 2 of its 102 features read for the view were analysed: Load All Features (layer.loadAll) to analyse them all";
+const PART_READ: &str = "sites: only 2 of its 102 features read for the view were considered: Load All Features (layer.loadAll) to analyze all features the definition query keeps";
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

@@ -685,8 +685,10 @@ fn say_streamed_covered(s: &mut Session, id: u32, what: Covered) {
 pub(super) enum Checked {
     /// A domain's count of the values outside it.
     Domain,
-    /// Exploratory Analysis, or the Data Engineering profile.
+    /// Data Engineering, or Exploratory Analysis without a definition query.
     Analysis,
+    /// Exploratory Analysis when a definition query filters the layer.
+    FilteredAnalysis,
 }
 
 /// Says that a check or an analysis of layer `id`'s values looked only at the features read for the
@@ -704,11 +706,19 @@ pub(super) fn say_streamed_checked(s: &mut Session, id: u32, what: Checked) {
             [("layer", layer), ("read", read)],
         ),
         (Checked::Analysis, Some(total)) => NoticeText::format(
-            "{layer}: only {read} of its {total} features read for the view were analysed: Load All Features (layer.loadAll) to analyse them all",
+            "{layer}: only {read} of its {total} features read for the view were analyzed: Load All Features (layer.loadAll) to analyze them all",
             [("layer", layer), ("read", read), ("total", total.to_string().into())],
         ),
         (Checked::Analysis, None) => NoticeText::format(
-            "{layer}: {read} features read for the view were analysed; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyse them all",
+            "{layer}: {read} features read for the view were analyzed; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze them all",
+            [("layer", layer), ("read", read)],
+        ),
+        (Checked::FilteredAnalysis, Some(total)) => NoticeText::format(
+            "{layer}: only {read} of its {total} features read for the view were considered: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
+            [("layer", layer), ("read", read), ("total", total.to_string().into())],
+        ),
+        (Checked::FilteredAnalysis, None) => NoticeText::format(
+            "{layer}: {read} features read for the view were considered; its total isn't known, so there may be more: Load All Features (layer.loadAll) to analyze all features the definition query keeps",
             [("layer", layer), ("read", read)],
         ),
     };
