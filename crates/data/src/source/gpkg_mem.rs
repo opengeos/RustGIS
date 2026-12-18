@@ -505,6 +505,10 @@ impl FeatureSource for GpkgMemSource {
         self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks))
     }
 
+    fn splits_kinds(&self) -> bool {
+        true
+    }
+
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,

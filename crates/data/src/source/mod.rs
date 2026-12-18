@@ -761,10 +761,16 @@ pub trait FeatureSource: Send + Sync {
     ) -> Option<Result<Batch>> {
         self.visit_whole_rows(check_workspace, visit)
     }
-    /// For [`split::materialize`]: like `visit_whole_rows_with_workspace`, but a feature whose
-    /// geometry mixes types (a collection of a point and a polygon) is given as a row for each type,
-    /// next to each other, with its id and attributes in each, and counted in `mixed`. `None` for a
-    /// source that can't: its reads keep the first type and say so.
+    /// Whether [`FeatureSource::visit_every_kind`] gives every type, asked before a read so that a
+    /// source that can't is read only once. A source that can't keeps the first type and says so.
+    #[doc(hidden)]
+    fn splits_kinds(&self) -> bool {
+        false
+    }
+    /// For [`split::materialize`], where [`FeatureSource::splits_kinds`] says so: like
+    /// `visit_whole_rows_with_workspace`, but a feature whose geometry mixes types (a collection of
+    /// a point and a polygon) is given as a row for each type, next to each other, with its id and
+    /// attributes in each, and counted in `mixed`.
     #[doc(hidden)]
     fn visit_every_kind(
         &self,
@@ -1931,6 +1937,7 @@ fn read_whole_rows(
         Ok(())
     };
     let result = match mixed {
+        Some(_) if !src.splits_kinds() => None,
         Some(mixed) => src.visit_every_kind(&check_workspace, &workspace_left, mixed, &mut push),
         None => src.visit_whole_rows_with_workspace(&check_workspace, &workspace_left, &mut push),
     }?;

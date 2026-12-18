@@ -533,7 +533,14 @@ impl FgbSource {
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
             out.matched += 1;
-            let body = if part && rows.mixed().is_some() { f.to_wkb(CoordDimensions::xy()).ok() } else { None };
+            let body = match f.fbs_feature().geometry() {
+                Some(g) if part && rows.mixed().is_some() => {
+                    // Its encoding, made for the other types, is counted before it is made.
+                    rows.check_workspace(wkb_bound(&g, 0))?;
+                    f.to_wkb(CoordDimensions::xy()).ok()
+                }
+                _ => None,
+            };
             let held = body.as_ref().map_or(0, Vec::capacity);
             part_kept += usize::from(super::split::push(rows, feature, part, body.as_deref(), held)?);
         }
@@ -1038,6 +1045,11 @@ impl FeatureSource for FgbSource {
         self.visit_file(extent, super::chunk_memory::ReadRows::Chunks(chunks))
     }
 
+    fn splits_kinds(&self) -> bool {
+        // A conversion's output has the types its converter gave it.
+        !matches!(self.input, Input::Remote(_) | Input::Path(_, Some(_)))
+    }
+
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
@@ -1045,10 +1057,6 @@ impl FeatureSource for FgbSource {
         mixed: &std::cell::Cell<usize>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        // A conversion's output has the types its converter gave it.
-        if matches!(self.input, Input::Remote(_) | Input::Path(_, Some(_))) {
-            return None;
-        }
         Some(self.visit_file(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) }))
     }
 }
@@ -1154,6 +1162,19 @@ fn area_geometry(feature: &flatgeobuf::FgbFeature, kind: GeometryKind) -> Option
 }
 
 type GeometryKind = flatgeobuf::GeometryType;
+
+/// The most the 2D WKB of `g`, nested `depth` deep, takes: a head and count for it and for each
+/// part, line and ring, and 16 bytes a coordinate. Deeper than [`geometry_part_fits`] reads is
+/// counted as nothing, as such a geometry isn't read.
+fn wkb_bound(g: &flatgeobuf::Geometry<'_>, depth: u32) -> usize {
+    if depth > 32 {
+        return 0;
+    }
+    let coords = g.xy().map_or(0, |xy| xy.len() / 2).saturating_mul(16);
+    let ends = g.ends().map_or(1, |e| e.len().max(1)).saturating_mul(18);
+    let parts = g.parts().map_or(0, |p| p.iter().fold(0usize, |n, part| n.saturating_add(wkb_bound(&part, depth + 1))));
+    crate::memory::allocation_block(coords.saturating_add(ends).saturating_add(parts).saturating_add(9))
+}
 
 /// Checks coordinate counts and ring or line ends before decoding geometry, including each
 /// nested part. The decoder follows the stored ends and takes only the first coordinate of a

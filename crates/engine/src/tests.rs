@@ -34342,6 +34342,16 @@ fn a_collection_of_several_types_adds_a_layer_for_each() {
     use rustgis_data::loss::LossCode;
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType, wkb};
     let path = std::path::PathBuf::from(temp_path("collection_types.gpkg"));
+    // Removed however the test ends.
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _remove = Remove(path.clone());
+    // One left by a run that was stopped.
+    let _ = std::fs::remove_file(&path);
     let c = Coord::new;
     let point = Geometry::Point(c(1.0, 2.0));
     let polygon = Geometry::Polygon(vec![vec![vec![c(3.0, 3.0), c(4.0, 3.0), c(4.0, 4.0), c(3.0, 3.0)]]]);
@@ -34413,7 +34423,6 @@ fn a_collection_of_several_types_adds_a_layer_for_each() {
     let mut s = Session::new(Project::new("t"));
     s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
     assert_eq!(s.map().layers.len(), 1);
-    let _ = std::fs::remove_file(&path);
 }
 
 /// Edits go back to one local GeoPackage table atomically, without replacing the file or

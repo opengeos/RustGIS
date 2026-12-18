@@ -891,6 +891,10 @@ impl FeatureSource for ParquetSource {
         self.visit_file_chunks(extent, bytes, visit)
     }
 
+    fn splits_kinds(&self) -> bool {
+        self.remote.is_none() && !self.converted
+    }
+
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
@@ -898,9 +902,6 @@ impl FeatureSource for ParquetSource {
         mixed: &std::cell::Cell<usize>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        if self.remote.is_some() || self.converted {
-            return None;
-        }
         self.attribute();
         Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) }))
     }

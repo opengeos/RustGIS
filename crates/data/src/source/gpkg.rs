@@ -1143,6 +1143,11 @@ impl FeatureSource for GpkgSource {
         self.visit_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks), None, None)
     }
 
+    fn splits_kinds(&self) -> bool {
+        // A table opened for editing has no file to traverse.
+        self.file.is_some()
+    }
+
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
@@ -1150,8 +1155,6 @@ impl FeatureSource for GpkgSource {
         mixed: &std::cell::Cell<usize>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        // A table opened for editing has no file to traverse.
-        self.file.as_ref()?;
         Some(self.visit_rows(
             None,
             super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) },

@@ -37,7 +37,7 @@ pub fn layer_name(name: &str, kind: GeometryType) -> String {
 /// only the rows that go to the other types.
 pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
     let read = super::materialize(src)?;
-    if !read.1.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)) {
+    if !src.splits_kinds() || !read.1.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)) {
         return Ok(read);
     }
     drop(read);
@@ -63,6 +63,8 @@ fn read_split(src: &dyn FeatureSource) -> Result<Option<(Dataset, ReadReport)>> 
     let builder = crate::columns::ReadBuilder::new(&info.fields);
     let Some(read) = super::read_whole_rows(src, builder, budget, too_large, Some(&mixed)) else { return Ok(None) };
     let (mut batch, held) = read?;
+    // The rows with their copies for the other types, within a whole read's cap.
+    super::check_read_at_once_summary(info, &batch, held.len())?;
     if mixed.get() == 0 {
         return super::materialize_batch(src, batch, Some(held)).map(Some);
     }
@@ -98,6 +100,14 @@ fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
         if let Some((_, rows)) = listed.iter_mut().find(|(k, _)| *k == kind) {
             rows.push(i);
         }
+    }
+    // Each other type's dataset has a copy of the fields.
+    let fields = ds.fields.iter().fold(block(width.saturating_mul(size_of::<crate::Field>())), |n, f| {
+        n.saturating_add(block(f.name.len())).saturating_add(block(f.alias.as_ref().map_or(0, String::len)))
+    });
+    let copies = listed.iter().filter(|(_, rows)| !rows.is_empty()).count();
+    if held.saturating_add(fields.saturating_mul(copies)) > budget {
+        return Ok(None);
     }
     let mut moved = Vec::new();
     for (kind, rows) in listed.into_iter().filter(|(_, rows)| !rows.is_empty()) {
@@ -146,7 +156,7 @@ fn mixed_note(features: usize) -> Note {
 /// feature lost parts no row has.
 pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Option<&[u8]>, decoder: usize) -> Result<bool> {
     let mut lost = part;
-    if part && let (Some(mixed), Some(body), Some(kept)) = (rows.mixed(), body, row.geometry.as_ref().map(crate::Geometry::kind)) {
+    if part && let (Some(mixed), Some(body), Some(kept)) = (rows.mixed(), body, row.geometry.as_ref()) {
         let attrs = row
             .attrs
             .iter()
