@@ -164,8 +164,8 @@ loss_codes! {
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
-        "A calculation gave no result for some rows, or for some points of an elevation profile, so the field or the elevation was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a profile's point may be off its raster or on no-data.",
-        "Check the rows the notice names (or its expression, for a calculated field). For an elevation profile, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data)."
+        "A calculation gave no result for some rows, or for some points along a line over an elevation raster, so the field or the elevation was left empty there, or a total the notice gives leaves them out or takes the ground there as level. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a point may be off the raster or on no-data.",
+        "Check the rows the notice names (or its expression, for a calculated field). For an elevation profile or a distance over the surface, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data)."
     ),
     DroppedZm => (
         "dropped.zm",
@@ -232,6 +232,12 @@ loss_codes! {
         Dropped,
         "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
+    ),
+    DroppedMaskCoverage => (
+        "dropped.mask-coverage",
+        Dropped,
+        "Part of a mask lies past the squares of a raster that have four valid cell centres (outside the raster's edge or on no-data), so the contours stop short of the mask's boundary there.",
+        "Use a raster that covers the whole mask (with at least a half-cell margin outside its boundary), fill its no-data cells first (Fill No Data), or shrink the mask to the valued area."
     ),
     DroppedTransparencyMask => (
         "dropped.transparency-mask",
@@ -712,6 +718,12 @@ loss_codes! {
         Assumed,
         "The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).",
         "Give the coordinate system the coordinates are in (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedEngineeringCrs => (
+        "assumed.engineering-crs",
+        Assumed,
+        "The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.",
+        "If the coordinates are in another unit, or have a place on the globe, give the coordinate system (\"crs\" when adding the data, or Define Projection)."
     ),
     AssumedBandColours => (
         "assumed.band-colours",

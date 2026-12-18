@@ -162,6 +162,10 @@ mod crs_block;
 #[path = "tests/held_layers.rs"]
 mod held_layers;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/engineering_crs.rs"]
+mod engineering_crs;
+
 #[path = "tests/map_system_places.rs"]
 mod map_system_places;
 #[path = "tests/mercator_terrain.rs"]
@@ -3522,6 +3526,7 @@ fn a_qgis_raster_style_colours_a_raster() {
 fn imported_tasks_and_notebooks_reject_network_and_reserved_actions() {
     let mut s = world();
     plugin("eng-item-containment", &[]);
+    let mut policy_codes = Vec::new();
     for (command, params) in [
         ("layer.geocode", json!({"layer": "Cities", "address": "name"})),
         ("connection.test", json!({"id": "saved-connection"})),
@@ -3531,10 +3536,12 @@ fn imported_tasks_and_notebooks_reject_network_and_reserved_actions() {
         let task = json!({"name": "From a file", "steps": steps});
         let why = s.run("task.import", &json!({"text": task.to_string()})).unwrap_err();
         assert!(why.contains("network") && why.contains("imported"), "{why}");
+        policy_codes.push(rustgis_data::error::ErrorCode::from_message(&why).map(|code| code.spec().id));
         // Opened projects and later edits reach the execution check without task.import.
         s.run("task.new", &json!({"name": command, "steps": steps, "imported": true})).unwrap();
         let why = s.run("task.run", &json!({"task": command})).unwrap_err();
         assert!(why.contains("from a file"), "{why}");
+        policy_codes.push(rustgis_data::error::ErrorCode::from_message(&why).map(|code| code.spec().id));
     }
     let text = json!({"name": "Shared", "cells": [
         {"kind": "code", "source": "select.all {\"layer\":\"Cities\"}"},
@@ -3553,6 +3560,7 @@ fn imported_tasks_and_notebooks_reject_network_and_reserved_actions() {
     assert_eq!(result["error"], 2);
     assert!(rustgis_plugins::get("eng-item-containment").is_some(), "no uninstall handler ran");
     rustgis_plugins::unload("eng-item-containment");
+    assert_eq!(policy_codes, [Some("error.operation-not-permitted"); 6]);
 }
 
 /// Plugin tools are rejected through all imported item runners, including models' direct tool
@@ -33199,6 +33207,7 @@ fn a_model_from_a_file_checks_each_step_with_its_tool() {
     s.run("model.new", &json!({"name": "Export", "steps": export, "imported": true})).unwrap();
     let e = s.run("model.run", &json!({"name": "Export"})).unwrap_err();
     assert!(e.contains("step 1 (vectorToPmtiles)") && e.contains("from a file"), "{e}");
+    assert_eq!(rustgis_data::error::ErrorCode::from_message(&e).map(|code| code.spec().id), Some("error.operation-not-permitted"));
     assert!(s.take_gp_files().is_empty(), "nothing was exported");
     // Made here, the same model runs.
     s.run("model.new", &json!({"name": "Export here", "steps": export})).unwrap();
@@ -34009,8 +34018,13 @@ fn scans_have_no_coordinates_to_give_away() {
     let _ = std::fs::remove_file(&out);
     let e = s.run("share.exportRaster", &json!({"path": out.display().to_string()})).unwrap_err();
     assert!(e.contains("georeference it first") && !out.exists(), "{e}");
+    let plain_code = rustgis_data::error::ErrorCode::from_message(&e);
     let e = s.run("share.exportRaster", &json!({"path": out.display().to_string(), "cog": true})).unwrap_err();
     assert!(e.contains("georeference it first") && !out.exists(), "as a COG: {e}");
+    assert_eq!(
+        [plain_code, rustgis_data::error::ErrorCode::from_message(&e)],
+        [Some(rustgis_data::error::ErrorCode::MissingGeoreferencing); 2],
+    );
     let before = s.map().layer_by_name("flat").unwrap().raster.clone().unwrap().placement;
     let tools: [(&str, Value); 15] = [
         ("raster.function", json!({"layer": "flat", "function": "hillshade"})),
@@ -38563,6 +38577,34 @@ fn export_raster_band_all_downloads_every_band_within_the_room() {
     assert!(small.take_gp_files().is_empty());
     let e = crate::cmd::raster::geotiff_bytes(&mut small, &json!({"layer": "Reflectance", "band": "all"})).unwrap_err();
     assert!(e.contains("Reflectance.tif: stopped once the file passed the"), "{e}");
+    // A multiband scan also refuses the file and byte-helper paths without losing its cause.
+    let files = write_notices::Files::new();
+    let path = files.path().join("unplaced-all.tif");
+    let mut scan = Session::new(Project::default());
+    scan.run(
+        "layer.addDataBytes",
+        &json!({"fileName":"scan.tif", "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &expected), "as":"scan"}),
+    )
+    .unwrap();
+    let before = serde_json::to_value(&scan.project).unwrap();
+    let history = (scan.undo_label(), scan.redo_label());
+    let mut codes = Vec::new();
+    for data_type in [None, Some("Float32")] {
+        let mut params = json!({"layer":"scan", "path":path, "band":"all"});
+        if let Some(data_type) = data_type {
+            params["dataType"] = json!(data_type);
+        }
+        let command = scan.run("share.exportRaster", &params).unwrap_err();
+        let bytes = crate::cmd::raster::geotiff_bytes(&mut scan, &params).unwrap_err();
+        for error in [command, bytes] {
+            assert!(error.contains("georeference it first"), "{error}");
+            codes.push(rustgis_data::error::ErrorCode::from_message(&error));
+        }
+        assert!(!path.exists());
+        assert_eq!(serde_json::to_value(&scan.project).unwrap(), before);
+        assert_eq!((scan.undo_label(), scan.redo_label()), history);
+    }
+    assert_eq!(codes, [Some(rustgis_data::error::ErrorCode::MissingGeoreferencing); 4]);
 }
 
 /// `share.exportRaster` with `dataType` and `noData` (#4256): exports a Float32 raster as UInt8,

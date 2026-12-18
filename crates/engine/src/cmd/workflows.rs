@@ -318,6 +318,91 @@ impl Input {
         let _ = (part, share);
         self.read()
     }
+
+    /// `read`, a part of this layer's file, with the other of the two columns that hold the same
+    /// ground ([`Raster::repeats_column`]) read for the cells of the one it holds with no data, as
+    /// the raster held whole reads it (#4853): one more read of the file, of that column along the
+    /// part's rows, made only when a cell there has none. Only at the file's own size: the edge
+    /// columns of an overview hold other ground too, and a part read every k-th pixel, whose last
+    /// column can be the repeated one, isn't given the other.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_repeated_column(&self, mut read: Read) -> Result<Read, String> {
+        let (Some((name, path)), Some(place)) = (self.file(), read.place.as_mut()) else { return Ok(read) };
+        let ((left, top), (_, w, h)) = (place.at, place.grid);
+        let (cols, rows) = (read.raster.width, read.raster.height);
+        if cols == 0 || rows == 0 || w < 2 || read.raster.overview.is_some() || !self.held.repeats_column() {
+            return Ok(read);
+        }
+        let (col, other) = match (left == 0, left.saturating_add(cols) == w) {
+            (true, false) => (0, w - 1),
+            (false, true) => (cols - 1, 0),
+            // Away from both, or holding both.
+            _ => return Ok(read),
+        };
+        let empty: Vec<(usize, u32)> = (0..read.raster.bands.len())
+            .flat_map(|band| (0..rows).map(move |row| (band, row)))
+            .filter(|&(band, row)| read.raster.value(band, i64::from(col), i64::from(row)).is_none())
+            .collect();
+        let Some((min_row, max_row)) =
+            empty.iter().fold(None, |acc: Option<(u32, u32)>, &(_, r)| Some(acc.map_or((r, r), |(lo, hi)| (lo.min(r), hi.max(r)))))
+        else {
+            return Ok(read);
+        };
+        let span_rows = max_row - min_row + 1;
+        let Some(part) = rustgis_data::raster::Part::pixels(
+            (other, other + 1),
+            (top.saturating_add(min_row), top.saturating_add(max_row).saturating_add(1)),
+            (w, h),
+        ) else {
+            return Ok(read);
+        };
+        let unexpected = || -> Result<Read, String> {
+            self.held.check_original_file(std::path::Path::new(path)).map_err(|e| format!("{name}: {e}"))?;
+            Err(format!("{name}: could not read its repeated edge column at full size; use Reload Data and retry"))
+        };
+        let Some((beside, _count)) = super::gp::read_tiled_part_raw(name, path, part, 1, &self.held, &self.open_guard)? else {
+            return unexpected();
+        };
+        let mut beside = beside.raster;
+        if beside.overview.is_some() || (beside.width, beside.height) != (1, span_rows) || beside.bands.len() != read.raster.bands.len() {
+            return unexpected();
+        }
+        // Only cells that `read` lacks are candidates to take; mask the rest before scaling so
+        // physical-unit losses count only those cells.
+        let total = beside.bands.len().saturating_mul(span_rows as usize);
+        let all_empty = empty.len() == total;
+        if !all_empty {
+            let mut want = vec![false; total];
+            for &(band, row) in &empty {
+                if let Some(slot) = want.get_mut(band.saturating_mul(span_rows as usize) + row.saturating_sub(min_row) as usize) {
+                    *slot = true;
+                }
+            }
+            for (band, b) in beside.bands.iter_mut().enumerate() {
+                for (r, v) in b.data.iter_mut().enumerate() {
+                    if !want.get(band.saturating_mul(span_rows as usize) + r).copied().unwrap_or(false) {
+                        *v = f32::NAN;
+                    }
+                }
+            }
+        }
+        let lost = rustgis_map::raster::physical_units(&mut beside, !self.held.applied_scales.is_empty());
+        let raster = std::sync::Arc::make_mut(&mut read.raster);
+        let mut taken = false;
+        for (band, row) in empty {
+            let at = row as usize * cols as usize + col as usize;
+            if let Some(v) = beside.value(band, 0, i64::from(row.saturating_sub(min_row)))
+                && let Some(cell) = raster.bands.get_mut(band).and_then(|b| b.data.get_mut(at))
+            {
+                *cell = v;
+                taken = true;
+            }
+        }
+        if taken || lost.removed() > 0 || lost.underflowed > 0 || lost.rounded > 0 {
+            place.note.add_part(&beside, lost, !all_empty);
+        }
+        Ok(read)
+    }
 }
 
 /// The part of a file read in place a command along a line reads ([`ground_along`]), with what
@@ -386,7 +471,8 @@ fn ground_part(input: &Input, along: &Along) -> Option<rustgis_data::raster::Par
 }
 
 /// The part of `input`'s file under `part` read, at the finest level a run can hold
-/// ([`Input::read_part`]), with what its run says of it. One read of the file: the GeoTIFF reader
+/// ([`Input::read_part`]), with what its run says of it. One read of the file, or two for a part at
+/// 180° of a grid that repeats a column ([`Input::with_repeated_column`]): the GeoTIFF reader
 /// looks at Cancel between the strips or tiles it decodes, through the progress probe of the run
 /// it is read in (the app's read ahead, a tool's), and gives
 /// [`rustgis_data::DataError::Cancelled`]; a strip or tile being decoded is finished first. A file
@@ -399,7 +485,7 @@ fn read_ground(input: &Input, part: rustgis_data::raster::Part) -> Ground {
     }
     let mut run = RunReads::start();
     // Share 1: this run's only read of the file, so the part may take all of what a run holds.
-    let read = input.read_part(part, 1);
+    let read = input.read_part(part, 1).and_then(|read| input.with_repeated_column(read));
     if let Ok(read) = &read {
         read.used();
     }
@@ -411,9 +497,21 @@ fn read_ground(input: &Input, part: rustgis_data::raster::Part) -> Ground {
 /// a file to read ([`ground_part`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ground_ahead(input: Input, along: Along, command: &'static str) -> Option<super::reads::ReadWork> {
+    if drawing_refused(&input, command).is_err() {
+        return None;
+    }
     let part = ground_part(&input, &along)?;
     let key = ground_key(&input, &along, command);
     Some(super::reads::ahead(command, key, move || read_ground(&input, part)))
+}
+
+/// Why `command` can't read the ground of `input` along its lines: they are longitude/latitude,
+/// measured on the ellipsoid, and a local engineering drawing has no place on the globe (#1971).
+fn drawing_refused(input: &Input, command: &str) -> Result<(), String> {
+    if input.held.crs != Crs::Engineering {
+        return Ok(());
+    }
+    Err(format!("{command} works on the globe, where {}, a local engineering drawing, has no place", input.layer_name))
 }
 
 /// The ground a command reads along lines (Line Of Sight, the profiles), `along` them (#4597). A
@@ -427,6 +525,7 @@ pub(crate) fn ground_ahead(input: Input, along: Along, command: &'static str) ->
 /// [`rustgis_data::loss::LossCode::ApproximatedOverview`], with the size read and the raster's, as
 /// are values rounded as the file was read.
 pub(crate) fn ground_along(s: &mut Session, input: &Input, along: &Along, command: &str) -> Result<Read, String> {
+    drawing_refused(input, command)?;
     let held = &input.held;
     let full = held.overview;
     // The browser has no files to read by path.
@@ -1933,7 +2032,8 @@ fn model_script(s: &mut Session, p: &Value) -> CmdResult {
     // a model from a file.
     let from_file = |n: &str| s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(n)) && !s.item_trusted("model", n);
     if !trusted || ps(p, "name").is_some_and(from_file) {
-        return Err(format!("{name} came in a file, so it can't become a script; make a new model with its steps"));
+        return Err(ErrorCode::OperationNotPermitted
+            .message(format!("{name} came in a file, so it can't become a script; make a new model with its steps")));
     }
     // A run of steps reads `%n` and layers otherwise than a graph's connections do.
     if p.get("graph").is_none_or(Value::is_null) && s.project.models.iter().any(|m| m.name.eq_ignore_ascii_case(&name) && m.graph.is_none())
@@ -1992,11 +2092,11 @@ fn run_steps(s: &mut Session, model: Model) -> CmdResult {
             .enumerate()
             .find(|(_, st)| super::items::touches_files(s, "gp.run", &json!({"tool": st.tool, "params": st.params})))
     {
-        return Err(format!(
+        return Err(ErrorCode::OperationNotPermitted.message(format!(
             "step {} ({}) reads or writes files, uses the network or runs other software, which a model from a file can't do; make a new model with that step to run it",
             i + 1,
             st.tool
-        ));
+        )));
     }
     // The parameters the steps ignore are said once for the run, as a graph's run says them
     // (#2307). A failed run's error carries them, as its notices go back with its changes.
@@ -4263,6 +4363,10 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
         return Err("lon must be a finite number and lat within -90 to 90".into());
     }
     let radius = f(p, "radius").filter(|r| *r > 0.0).ok_or("radius is required (metres)")?.min(5e6);
+    // Its place is longitude/latitude, which a local engineering drawing's map has none of (#1971).
+    if s.map().projection == rustgis_map::Projection::Engineering {
+        return Err("Neighborhood Explorer works on the globe, where a local engineering drawing has no place: use Select Layer By Location with a buffer instead".into());
+    }
     let only: Option<Vec<String>> =
         p.get("layers").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_ascii_lowercase)).collect());
     let mut out = Vec::new();

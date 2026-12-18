@@ -138,11 +138,11 @@ Cells of a raster were left without a value in a result because they lie outside
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
-A calculation gave no result for some rows, or for some points of an elevation profile, so the field or the elevation was left empty there, or a total the notice gives leaves them out. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a profile's point may be off its raster or on no-data.
+A calculation gave no result for some rows, or for some points along a line over an elevation raster, so the field or the elevation was left empty there, or a total the notice gives leaves them out or takes the ground there as level. The input may have no place that can be given in longitude and latitude, the result may be too large to hold, or a point may be off the raster or on no-data.
 
-**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; an elevation profile (`profile.*`) with points off the raster or on no-data, which its minimum, maximum, gain and loss leave out; Profile Along Selected Lines, for lines it can't place; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
+**Where you see it:** Calculate Field; Calculate Geometry Attributes; table statistics; Dissolve on lines, for repeated pieces it can't measure; an elevation profile (`profile.*`) with points off the raster or on no-data, which its minimum, maximum, gain and loss leave out; a distance over the surface (`raster.measure`) with such points, where it takes the ground as level, and a volume with cells of no data, which it leaves out; Profile Along Selected Lines, for lines it can't place; surface elevation for added features whose label point is outside the surface or has no data (a calculation rule may still supply `z`).
 
-**What to do:** Check the rows the notice names (or its expression, for a calculated field). For an elevation profile, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data).
+**What to do:** Check the rows the notice names (or its expression, for a calculated field). For an elevation profile or a distance over the surface, use an elevation raster that covers the whole line, or fill its no-data cells first (Fill No Data).
 
 ### `dropped.zm` { #dropped.zm }
 
@@ -209,6 +209,14 @@ A layer's mask was cleared because the destination map has no compatible mask la
 **Where you see it:** Paste Layers and Add Layer File.
 
 **What to do:** Copy or add the mask layer with the layer it masks.
+
+### `dropped.mask-coverage` { #dropped.mask-coverage }
+
+Part of a mask lies past the squares of a raster that have four valid cell centres (outside the raster's edge or on no-data), so the contours stop short of the mask's boundary there.
+
+**Where you see it:** Contour (`contour`), when a `mask` polygon layer reaches past the squares of four valid cell centres (past half a cell inside the raster's edge, or across no-data cells). The notice gives how much of the mask's area has no contour coverage.
+
+**What to do:** Use a raster that covers the whole mask (with at least a half-cell margin outside its boundary), fill its no-data cells first (Fill No Data), or shrink the mask to the valued area.
 
 ### `dropped.color-table` { #dropped.color-table }
 
@@ -998,6 +1006,14 @@ The output of a GeoLibre tool is taken to be in the coordinate system of the too
 **Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, the output of a GeoLibre tool, PostGIS or SQL Server data, Zarr stores, GrADS grids and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
+
+### `assumed.engineering-crs` { #assumed.engineering-crs }
+
+The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.
+
+**Where you see it:** reading a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
+
+**What to do:** If the coordinates are in another unit, or have a place on the globe, give the coordinate system ("crs" when adding the data, or Define Projection).
 
 ### `assumed.band-colours` { #assumed.band-colours }
 
