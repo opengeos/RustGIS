@@ -5083,10 +5083,28 @@ fn gpkg_raster_plan(path: &str, selected: Option<&str>) -> rustgis_data::Result<
 
 /// A GeoPackage's stamp ([`file_stamp`]) without SQLite's `-shm` shared-memory WAL index, whose
 /// mtime updates on every read-only open. Real writes modify the main file, `-wal`, or `-journal`.
+/// On Unix, SQLite names `-wal` and `-journal` beside the resolved target when opened through a
+/// symlink, so resolved-target sidecars are observed too (matching [`crate::observe`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn gpkg_stamp(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
     let mut stamp = file_stamp(path)?;
     stamp.retain(|(name, _, _)| !name.to_string_lossy().to_ascii_lowercase().ends_with("-shm"));
+    let p = Path::new(path);
+    if let Ok(resolved) = std::fs::canonicalize(p)
+        && resolved != p
+    {
+        for suffix in ["-wal", "-journal"] {
+            let mut sidecar = resolved.as_os_str().to_owned();
+            sidecar.push(suffix);
+            match std::fs::metadata(&sidecar) {
+                Ok(m) if m.is_file() => stamp.push((sidecar, m.len(), m.modified().ok())),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        stamp.sort();
+    }
     Some(stamp)
 }
 
@@ -5109,7 +5127,7 @@ fn gpkg_read_stamp(
             continue;
         }
         let lower = entry.0.to_string_lossy().to_ascii_lowercase();
-        let own_wal = lower.ends_with(".gpkg-wal") && entry.1 == 0;
+        let own_wal = lower.ends_with("-wal") && entry.1 == 0;
         if !own_wal {
             return None;
         }
@@ -14079,6 +14097,40 @@ mod geodatabase_tests {
         assert_eq!(prepared.stamp, super::gpkg_stamp(&path_str), "WAL open sidecars must not invalidate stamp");
         assert_eq!(prepared.features.len(), 1);
         drop(done);
+
+        // Through a symlink in another directory, a WAL commit beside the resolved target must
+        // invalidate the stamp so landing rereads the committed value.
+        #[cfg(unix)]
+        {
+            let link_dir = dir.join("links");
+            std::fs::create_dir_all(&link_dir).unwrap();
+            let link = link_dir.join("linked.gpkg");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let link_str = link.display().to_string();
+            let mut s_link = crate::Session::new(crate::Project::default());
+            let ahead_link = super::super::reads::read_ahead(&mut s_link, "layer.addData", &serde_json::json!({"path": link_str})).unwrap();
+            let done_link = ahead_link.run(&Control::new()).unwrap();
+            let prep_link = super::super::reads::prepared::<super::GpkgAhead>(&done_link).expect("linked GpkgAhead");
+            assert_eq!(prep_link.stamp, super::gpkg_stamp(&link_str));
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            let triggers: Vec<String> = writer
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for t in triggers {
+                writer.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
+            }
+            writer.execute("UPDATE sites SET n = 88", []).unwrap();
+            assert_ne!(prep_link.stamp, super::gpkg_stamp(&link_str), "target WAL commit must invalidate symlink stamp");
+            super::super::reads::read_land(&mut s_link, done_link).unwrap();
+            let n_col = s_link.map().layers[0].dataset.fields.iter().position(|f| f.name == "n").unwrap();
+            assert_eq!(s_link.map().layers[0].dataset.features.value(0, n_col), &V::Int(88));
+            drop(writer);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
         // A non-empty `-wal` appearing during the read must invalidate the stamp.
         let before = vec![(std::ffi::OsString::from("wal_sites.gpkg"), 4096, None)];
