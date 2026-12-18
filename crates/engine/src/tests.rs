@@ -20989,6 +20989,85 @@ fn geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Add Data reads a GeoPackage, GeoParquet or FlatGeobuf it copies into the project on the read
+/// thread, and the command takes that read rather than reading the file again on the window's
+/// thread (#4901).
+#[cfg(unix)]
+#[test]
+fn add_data_copies_read_ahead() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    let dir = std::env::temp_dir().join(format!("rustgis-copies-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..5 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![V::Int(10 + i64::from(i))]);
+    }
+    // What a session holds after Add Data: its layers' names and values, and what it said.
+    let outcome = |s: &Session, mark: u64| {
+        let layers: Vec<(String, Vec<V>)> = s
+            .map()
+            .layers
+            .iter()
+            .map(|l| {
+                let n = l.dataset.fields.iter().position(|f| f.name == "n");
+                (
+                    l.name.clone(),
+                    n.map_or_else(Vec::new, |n| (0..l.dataset.features.len()).map(|r| l.dataset.features.value(r, n).clone()).collect()),
+                )
+            })
+            .collect();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        (layers, said)
+    };
+    for name in ["sites.gpkg", "sites.parquet", "sites.fgb"] {
+        let path = dir.join(name);
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        let p = json!({"path": path.display().to_string()});
+        let mut inline = Session::new(Project::default());
+        let mark = inline.notice_mark();
+        inline.run("layer.addData", &p).unwrap();
+        let expected = outcome(&inline, mark);
+        assert_eq!(expected.0.first().map(|(_, values)| values.len()), Some(5), "{name}: {expected:?}");
+
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        assert!(ahead.reads(), "{name}: read ahead");
+        let read = ahead.run(&Control::new()).unwrap();
+        if name.ends_with(".gpkg") {
+            // The command still reads the file's catalog, so the file stays, changed where only
+            // a second read would see it, and stamped as it was when it was read ahead.
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            // Its spatial index's triggers call functions only a GeoPackage library has.
+            let triggers: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for t in triggers {
+                conn.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
+            }
+            conn.execute("UPDATE sites SET n = 99", []).unwrap();
+            drop(conn);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        } else {
+            // The file unreadable, stamped as it was: what the command adds can only come from
+            // the read (an administrator reads it anyway, and the test shows nothing then).
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(s.read_ahead.is_none(), "{name}: the read was taken");
+        assert_eq!(outcome(&s, mark), expected, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A saved project's GeoPackage raster layer (an upload kept in the project, its table as the
 /// subdataset) reopens through the GeoPackage reader.
 #[cfg(not(target_arch = "wasm32"))]
