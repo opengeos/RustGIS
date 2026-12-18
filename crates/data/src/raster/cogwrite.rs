@@ -545,6 +545,39 @@ pub(super) fn few_classes(b: &super::Band) -> bool {
     !b.classes.is_empty() || b.stats.categories.as_ref().is_some_and(|c| c.len() <= 64)
 }
 
+/// Whether a band of a few whole numbers, unnamed, written as bytes in rows of `w`, compresses
+/// as well as values (differences, [`super::deflate`]) as it does as classes (no predictor, a match
+/// search), within 5%: tried on up to 1 MiB of its rows, eight runs of rows across it. A hillshade
+/// of gentle terrain has a few dozen shades that change most pixels: as values it comes out a
+/// quarter smaller and twenty times as fast. Classes in patches, or in a pattern, stay classes.
+/// Only how the band is compressed follows from this, not what it is.
+pub(super) fn steps(b: &super::Band, w: usize) -> bool {
+    let rows = if w == 0 || !b.classes.is_empty() { 0 } else { b.data.len() / w };
+    let take = ((1usize << 20) / w.max(1)).clamp(1, 64).min(rows);
+    if take == 0 {
+        return false;
+    }
+    let (groups, run) = (take.div_ceil(8), take.min(8));
+    let mut raw = Vec::with_capacity(take * w);
+    for g in 0..groups {
+        let y = if groups > 1 { g * (rows - run) / (groups - 1) } else { 0 };
+        let cells = b.data.get(y * w..(y + run) * w).unwrap_or_default();
+        raw.extend(cells.iter().map(|v| *v as u8));
+    }
+    let classes = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6).len();
+    let mut row = Vec::new();
+    predict_rows(&mut raw, w, 1, Sample::UInt8, 2, &mut row);
+    let layout = super::deflate::Layout { line: w, predictor: 2, sample_bytes: 1 };
+    let values = super::deflate::compress_zlib(&raw, layout, &mut super::deflate::Scratch::default()).len();
+    values * 20 <= classes * 21
+}
+
+/// Whether a band is compressed as classes: named classes, or a few whole numbers that don't
+/// compress as well as values ([`steps`], tried only on bytes).
+pub(super) fn compressed_as_classes(b: &super::Band, w: usize, bytes: bool) -> bool {
+    !b.classes.is_empty() || (few_classes(b) && !(bytes && steps(b, w)))
+}
+
 /// What goes into the file: which bands, as what.
 struct Plan {
     bands: Vec<usize>,
@@ -558,6 +591,9 @@ struct Plan {
     palette: Option<Vec<[u8; 4]>>,
     /// Classes (a palette's, or few whole numbers): overviews take a pixel, never an average.
     categorical: bool,
+    /// Classes of a few whole numbers that compress as well as values ([`steps`]): written with a
+    /// predictor.
+    stepped: bool,
     /// Grey with 0 as white ([`Raster::white_is_zero`]).
     white_is_zero: bool,
     /// Rescale alpha to an integer sample's opaque value: only for an explicit `dataType` or
@@ -615,6 +651,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
                     nodata: int_nodata(max),
                     palette: None,
                     categorical: false,
+                    stepped: false,
                     white_is_zero: false,
                     scale_alpha: false,
                 });
@@ -630,6 +667,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
             nodata: r.nodata,
             palette: None,
             categorical: false,
+            stepped: false,
             white_is_zero: false,
             scale_alpha: false,
         });
@@ -646,6 +684,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
             nodata,
             palette: None,
             categorical: false,
+            stepped: false,
             white_is_zero: r.white_is_zero,
             scale_alpha: false,
         });
@@ -673,6 +712,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
             nodata,
             palette: Some(colors.clone()),
             categorical: true,
+            stepped: false,
             white_is_zero: false,
             scale_alpha: false,
         });
@@ -686,6 +726,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
     let max = if sample == Sample::UInt8 { 255.0 } else { 65_535.0 };
     // A few distinct whole numbers are classes; photographs and rasters with a range are not.
     let categorical = !b.classes.is_empty() || (!sample.is_float() && few_classes(b));
+    let stepped = categorical && sample == Sample::UInt8 && steps(b, r.width as usize);
     Ok(Plan {
         bands: vec![band],
         sample,
@@ -694,6 +735,7 @@ fn plan(r: &Raster, band: usize) -> Result<Plan> {
         nodata: if sample.is_float() { r.nodata } else { int_nodata(max) },
         palette: None,
         categorical,
+        stepped,
         white_is_zero: r.white_is_zero,
         scale_alpha: false,
     })
@@ -728,6 +770,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
                 nodata: summary.written_nodata,
                 palette: None,
                 categorical: false,
+                stepped: false,
                 white_is_zero: false,
                 scale_alpha: true,
             },
@@ -756,6 +799,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
                 nodata: summary.written_nodata,
                 palette: None,
                 categorical: false,
+                stepped: false,
                 white_is_zero: r.white_is_zero,
                 scale_alpha: true,
             },
@@ -794,6 +838,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
                 nodata: summary.written_nodata,
                 palette: Some(colors.clone()),
                 categorical: true,
+                stepped: false,
                 white_is_zero: false,
                 scale_alpha: true,
             },
@@ -807,6 +852,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
     let bands = vec![band];
     let summary = plan_export(r, &bands, None, false, target, options.nodata, err)?;
     let categorical = !b.classes.is_empty() || (!target.is_float() && few_classes(b));
+    let stepped = categorical && target == Sample::UInt8 && steps(b, r.width as usize);
     Ok((
         Plan {
             bands,
@@ -816,6 +862,7 @@ fn plan_with(r: &Raster, band: usize, options: ExportOptions) -> Result<(Plan, E
             nodata: summary.written_nodata,
             palette: None,
             categorical,
+            stepped,
             white_is_zero: r.white_is_zero,
             scale_alpha: true,
         },
@@ -981,10 +1028,10 @@ fn tile_samples(r: &Raster, plan: &Plan, lv: &Level, tx: u32, ty: u32) -> Vec<u8
     raw
 }
 
-/// The TIFF predictor `plan`'s tiles are written with: none (1) for classes, differences along the
-/// row (2) for whole numbers, the floating-point one (3) for floats.
+/// The TIFF predictor `plan`'s tiles are written with: none (1) for classes that repeat,
+/// differences along the row (2) for whole numbers, the floating-point one (3) for floats.
 fn predictor(plan: &Plan) -> u16 {
-    predictor_of(plan.sample, plan.categorical)
+    predictor_of(plan.sample, plan.categorical && !plan.stepped)
 }
 
 /// The TIFF predictor for samples of type `sample`: none (1) for classes, differences along the row
@@ -2339,7 +2386,18 @@ fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint, wh
         ColorHint::GrayAlpha if n >= 2 => (false, Some(1)),
         _ => (false, None),
     };
-    Plan { bands: (0..n).collect(), sample, rgb, alpha, nodata, palette: None, categorical: false, white_is_zero, scale_alpha: false }
+    Plan {
+        bands: (0..n).collect(),
+        sample,
+        rgb,
+        alpha,
+        nodata,
+        palette: None,
+        categorical: false,
+        stepped: false,
+        white_is_zero,
+        scale_alpha: false,
+    }
 }
 
 /// How a [`TileStream`] holds a pixel's value in its file: `given` (the template's no-data, or
@@ -3608,6 +3666,35 @@ mod tests {
                 let (x, y) = ((i % w as usize) as i64, (i / w as usize) as i64);
                 let expected = r.is_valid(v).then_some(v);
                 assert_eq!(back.value(0, x, y), expected, "{dt:?} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn few_values_that_step_are_differenced_and_classes_are_not() {
+        // Forty shades that change most pixels in small steps, without a pattern (a hillshade of
+        // gentle terrain), and six classes in patches: both a few whole numbers, so both classes to
+        // overviews.
+        let (w, h) = (600u32, 500u32);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut shade = 30i64;
+        let shades: Vec<f32> = (0..w * h)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                shade = (shade + (seed % 5) as i64 - 2).clamp(10, 50);
+                shade as f32
+            })
+            .collect();
+        let classes: Vec<f32> = (0..w * h).map(|i| ((i % w / 40 + i / w / 20) % 6 + 1) as f32).collect();
+        for (data, predictor) in [(shades, 2), (classes, 1)] {
+            let r = utm(w, h, vec![data.clone()], ColorHint::Gray, "UInt8", None);
+            assert_eq!(steps(&r.bands[0], w as usize), predictor == 2);
+            for file in [geotiff::write(&r, 0).unwrap(), write(&r, 0).unwrap()] {
+                let mut dec = Decoder::new(Cursor::new(file.as_slice())).unwrap();
+                assert_eq!(dec.find_tag_unsigned::<u16>(Tag::Predictor).unwrap(), Some(predictor));
+                assert_eq!(geotiff::read(Cursor::new(file), "back").unwrap().bands[0].data, data);
             }
         }
     }

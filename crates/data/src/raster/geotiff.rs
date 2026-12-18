@@ -3134,7 +3134,7 @@ fn put_cells<T: Sync, const N: usize>(
 /// prepare the strips in parallel: interleaving every band of a strip is one step, which for a
 /// row wider than 1,048,576 pixels (a strip holds at least one row) runs that row with no look.
 fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write + std::io::Seek)) -> Result<()> {
-    use super::cogwrite::{Sample, Strips, few_classes, geo_entries};
+    use super::cogwrite::{Sample, Strips, compressed_as_classes, geo_entries};
     // A scan's place is only where it was laid on the view: not coordinates to write into a file.
     r.require_coordinates().map_err(missing_georeferencing)?;
     let gt = r.transform;
@@ -3172,7 +3172,7 @@ fn encode(r: &Raster, band: usize, every: bool, out: &mut (impl std::io::Write +
             sample,
             photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
             extra,
-            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(few_classes)),
+            classes: matches!(written, [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(b, w as usize, sample == Sample::UInt8))),
             tags: geo_entries(r, &geo, written, nodata_tag()),
         })
     };
@@ -3379,7 +3379,7 @@ fn encode_as(
     options: super::ExportOptions,
     out: &mut (impl std::io::Write + std::io::Seek),
 ) -> Result<super::ExportSummary> {
-    use super::cogwrite::{Strips, few_classes, geo_entries, plan_export, rescale_alpha};
+    use super::cogwrite::{Strips, compressed_as_classes, geo_entries, plan_export, rescale_alpha};
     r.require_coordinates().map_err(missing_georeferencing)?;
     // This writer has no colour table to write: a palette's colours would be lost without a word.
     if matches!(r.color, ColorHint::Palette(_)) {
@@ -3446,7 +3446,7 @@ fn encode_as(
         sample: target,
         photometric: if rgb { 2 } else { u16::from(!r.white_is_zero) },
         extra,
-        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(few_classes)),
+        classes: matches!(written.as_slice(), [b] if r.bands.get(*b).is_some_and(|b| compressed_as_classes(b, w as usize, target == super::PixelType::UInt8))),
         tags: geo_entries(r, &geo, &written, nodata_tag),
     };
     let src_opaque = super::alpha_max(&r.data_type);

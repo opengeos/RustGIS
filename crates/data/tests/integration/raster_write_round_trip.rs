@@ -1,5 +1,6 @@
 //! A raster written as a GeoTIFF (in strips) or a COG (in tiles) reads back cell for cell, as a
-//! property: values that change smoothly, noise, steps, few classes, one value, any bit pattern,
+//! property: values that change smoothly, noise, steps, few classes, few shades that change most
+//! pixels (classes to the writer, compressed as values), one value, any bit pattern,
 //! as bytes, whole numbers and floats, one band or three, narrow and wide (a float row of 1024
 //! pixels or more splits its Deflate blocks at the predictor's byte planes), and short last strips
 //! and tiles. Writing twice gives the same bytes.
@@ -34,6 +35,8 @@ enum Values {
     Steps,
     /// A few class codes in patches.
     Classes(u8),
+    /// A few whole numbers that change most pixels, as a hillshade of gentle terrain.
+    Shades,
     /// One value everywhere.
     Constant,
     /// Any bit pattern, NaN and infinities among them (floats only).
@@ -59,6 +62,7 @@ fn case() -> impl Strategy<Value = Case> {
         1 => Just(Values::Noise),
         2 => Just(Values::Steps),
         2 => (2u8..12).prop_map(Values::Classes),
+        2 => Just(Values::Shades),
         1 => Just(Values::Constant),
         1 => Just(Values::Bits),
     ];
@@ -113,6 +117,7 @@ fn raster(c: &Case) -> Raster {
                     Values::Noise => lo + (hi - lo) * (next() % 1_000_003) as f64 / 1_000_003.0,
                     Values::Steps => lo + ((x / 17 + y / 11) % 9) as f64 * (hi - lo) / 9.0,
                     Values::Classes(k) => f64::from(((x / 13 + (y / 7) * 3 + (x * y) / 101) % usize::from(k)) as u8 + 1),
+                    Values::Shades => ((fx / 9.0).sin() * (fy / 7.0).cos() * 20.0 + 30.0).round(),
                     Values::Constant => lo + (hi - lo) / 3.0,
                     Values::Bits => {
                         let v = f64::from(f32::from_bits(next() as u32));
@@ -127,7 +132,7 @@ fn raster(c: &Case) -> Raster {
     }
     let gt = GeoTransform { origin_x: 500_000.0, origin_y: 4_000_000.0, pixel_width: 30.0, pixel_height: -30.0 };
     let (color, data_type) = if c.rgb { (ColorHint::Rgb { alpha: false }, "UInt8") } else { (ColorHint::Gray, "Float32") };
-    let data_type = if !c.rgb && matches!(c.values, Values::Classes(_)) { "UInt8" } else { data_type };
+    let data_type = if !c.rgb && matches!(c.values, Values::Classes(_) | Values::Shades) { "UInt8" } else { data_type };
     Raster::new("t", c.w, c.h, out, gt, Crs::from_epsg(32617).expect("UTM 17N"), None, color, data_type).expect("raster")
 }
 
