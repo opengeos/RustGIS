@@ -18256,6 +18256,285 @@ fn stac_download_saves_each_items_asset() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Serves STAC items `<id>.json` and their assets `<id>.tif` (the id's bytes), as `serve_stac_items`
+/// does, but answers 401 to a request without the header `X-Key: <key>` when a key is given. The
+/// item `far` points its asset at `far_base` instead. Returns the base address and what was asked,
+/// as (path, whether it carried the key).
+fn serve_stac_items_behind_a_key(
+    ids: &[&str],
+    key: Option<&str>,
+    far_base: &str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    let (key, far_base) = (key.map(str::to_string), far_base.to_string());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            // The whole head: a request may arrive in pieces.
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while head.len() < 16384 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                }
+            }
+            let req = String::from_utf8_lossy(&head).to_string();
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let received = req.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.trim().eq_ignore_ascii_case("x-key").then(|| value.trim().to_string())
+            });
+            let sent = received.is_some();
+            let authed = key.as_ref().is_some_and(|k| received.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(k)));
+            log.lock().unwrap().push((path.clone(), sent));
+            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+            if key.is_some() && !authed {
+                let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if !ids.contains(&id) {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                let body = if path.ends_with(".json") {
+                    let href = if id == "far" { format!("{far_base}/far.tif") } else { format!("./{id}.tif") };
+                    json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                        "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                        "assets": {"data": {"href": href, "type": "image/tiff", "roles": ["data"]}}})
+                    .to_string()
+                    .into_bytes()
+                } else {
+                    id.into_bytes()
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        }
+    });
+    (base, asked)
+}
+
+/// `stac.download` with `connection` (#4662) sends the saved connection's login for the items and
+/// files at the connection's own address, and for no other address, whether it runs through
+/// `Session::run` or starts as the pane starts it; it is refused with `anonymous`, with a
+/// connection that isn't one, or whose login isn't open, before anything is fetched. No secret is
+/// said anywhere.
+#[test]
+fn stac_download_sends_the_connections_login_to_its_own_address() {
+    const KEY: &str = "RGSYNTH_stac_download_4662";
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (open_base, open_asked) = serve_stac_items_behind_a_key(&["far"], None, "");
+    let (base, asked) = serve_stac_items_behind_a_key(&["a", "b", "far", "c"], Some(KEY), &open_base);
+    let url = |id: &str| json!({"url": format!("{base}/{id}.json")});
+    let mut s = Session::new(Project::default());
+    let connection = s
+        .run("connection.new", &json!({"kind": "stac", "name": "Private", "address": base, "auth": "header", "keyName": "X-Key"}))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Not logged in: refused before a request, whatever the way in.
+    let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir, "connection": connection})).unwrap_err();
+    assert!(!why.contains(KEY) && asked.lock().unwrap().is_empty(), "{why}: {asked:?}");
+    s.run("connection.login", &json!({"id": connection, "apiKey": KEY, "allowInsecure": true})).unwrap();
+    // Without the connection nothing is sent, and the items are refused, as before.
+    let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir})).unwrap_err();
+    assert!(why.contains("nothing was downloaded"), "{why}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent), "{asked:?}");
+    asked.lock().unwrap().clear();
+    // With it: the item and its asset go with the key, the asset of `far` (another address) without.
+    let mark = s.notice_mark();
+    let r = s.run("stac.download", &json!({"items": [url("a"), url("b"), url("far")], "folder": dir, "connection": connection})).unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(3), Some(0)), "{r}");
+    let saved: Vec<_> = r["files"].as_array().unwrap().iter().map(|f| std::fs::read(f.as_str().unwrap()).unwrap()).collect();
+    assert_eq!(saved, [b"a".to_vec(), b"b".to_vec(), b"far".to_vec()], "{r}");
+    let asked_here = asked.lock().unwrap().clone();
+    let paths: Vec<_> = asked_here.iter().map(|(p, _)| p.as_str()).collect();
+    for wanted in ["/a.json", "/a.tif", "/b.json", "/b.tif", "/far.json"] {
+        assert!(asked_here.iter().any(|(p, sent)| p == wanted && *sent), "{wanted} went without the login: {asked_here:?}");
+    }
+    assert!(!paths.contains(&"/far.tif"), "the other address's file was asked of the login's server: {asked_here:?}");
+    let elsewhere = open_asked.lock().unwrap().clone();
+    assert!(elsewhere.iter().any(|(p, _)| p == "/far.tif") && elsewhere.iter().all(|(_, sent)| !sent), "{elsewhere:?}");
+    // The secret and its wrapper are said nowhere: not in the answer, a notice or a file name.
+    let said = format!("{r} {:?}", s.notices_since(mark));
+    let names: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    for text in [said, names.join(" ")] {
+        assert!(!text.contains(KEY) && !text.contains(rustgis_data::login_address::PREFIX), "{text}");
+    }
+    // Started as the pane starts it: the login is opened and sent too.
+    asked.lock().unwrap().clear();
+    let params = json!({"items": [url("c")], "folder": dir, "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s, "stac.download", &params).unwrap();
+    let (started, wrote) = (run.started(), run.run(&rustgis_analysis::control::Control::new()));
+    let landed = crate::cmd::exports::export_land(&mut s, started, wrote).unwrap();
+    assert_eq!(landed["downloaded"], 1, "{landed}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+    // A bound item that fails says so without the key or the wrapper: the run goes on and names it.
+    asked.lock().unwrap().clear();
+    let mark = s.notice_mark();
+    let r = s.run("stac.download", &json!({"items": [url("a"), url("gone")], "folder": dir, "connection": connection})).unwrap();
+    assert_eq!((r["reused"].as_u64(), r["failed"].as_u64()), (Some(1), Some(1)), "{r}");
+    let said = format!("{r} {:?}", s.notices_since(mark));
+    assert!(said.contains("1 of 2 items were not downloaded: item 2"), "{said}");
+    assert!(!said.contains(KEY) && !said.contains(rustgis_data::login_address::PREFIX), "{said}");
+    // An item URL with surrounding spaces is trimmed before binding, as `stac::item` trims it.
+    asked.lock().unwrap().clear();
+    let padded = json!({"url": format!("  {base}/a.json  ")});
+    let r = s
+        .run("stac.download", &json!({"items": [padded], "folder": dir.join("trimmed"), "connection": connection, "list": "mosaic.json"}))
+        .unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+    let list_text = std::fs::read_to_string(dir.join("trimmed").join("mosaic.json")).unwrap();
+    assert!(!list_text.contains(KEY) && !list_text.contains(rustgis_data::login_address::PREFIX), "{list_text}");
+    // A login that ended after the export started (the pane's way) is refused as the run starts,
+    // before anything is sent.
+    asked.lock().unwrap().clear();
+    let params = json!({"items": [url("b")], "folder": dir.join("ended"), "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s, "stac.download", &params).unwrap();
+    s.run("connection.logout", &json!({"id": connection})).unwrap();
+    let why = run.run(&rustgis_analysis::control::Control::new()).err().expect("an ended login was used");
+    assert!(why.contains("account changed") && !why.contains(KEY) && !why.contains(rustgis_data::login_address::PREFIX), "{why}");
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    // Refused before any request.
+    asked.lock().unwrap().clear();
+    let fresh = dir.join("refused");
+    for (extra, wanted) in [
+        (json!({"connection": 5}), "connection must be a saved web-service connection id"),
+        (json!({"connection": "nope"}), "No saved web-service connection"),
+        (json!({"connection": connection, "anonymous": true}), "can't both be given"),
+        (json!({"connection": connection, "anonymous": "true"}), "can't both be given"),
+    ] {
+        let mut p = json!({"items": [url("a")], "folder": fresh});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let why = s.run("stac.download", &p).unwrap_err();
+        assert!(why.contains(wanted), "{p}: {why}");
+    }
+    // In an anonymous scope (a plugin's) a connection is refused too.
+    let p = json!({"items": [url("a")], "folder": fresh, "connection": connection});
+    let why = crate::service_logins::anonymously(&mut s, true, |s| s.run("stac.download", &p)).unwrap().unwrap_err();
+    assert!(why.contains("can't both be given"), "{why}");
+    assert!(asked.lock().unwrap().is_empty() && !fresh.exists(), "{:?}", asked.lock().unwrap());
+    // A null or blank connection is none: nothing is sent.
+    for none in [json!(null), json!("  ")] {
+        let why = s.run("stac.download", &json!({"items": [url("a")], "folder": dir, "connection": none})).unwrap_err();
+        assert!(why.contains("nothing was downloaded"), "{none}: {why}");
+        assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent), "{:?}", asked.lock().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `stac.download` opening a remembered (not yet active) login succeeds on both `Session::run`
+/// and `export_start`/`export_land`, refuses invalid parameters without opening the login, and
+/// still detects a logout that happens after the export starts.
+#[test]
+fn stac_download_opens_a_remembered_login_and_keeps_its_continuation_valid() {
+    const KEY: &str = "RGSYNTH_stac_remembered_4662";
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-remembered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, asked) = serve_stac_items_behind_a_key(&["a", "b"], Some(KEY), "");
+    let url = |id: &str| json!({"url": format!("{base}/{id}.json")});
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+
+    // Save the connection and remember its login in a first session.
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let connection = first
+        .run("connection.new", &json!({"kind": "stac", "name": "Saved", "address": base, "auth": "header", "keyName": "X-Key"}))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    first.run("connection.login", &json!({"id": connection, "apiKey": KEY, "remember": true, "allowInsecure": true})).unwrap();
+    let saved_connections = first.connections.connections.clone();
+
+    let fresh_session = || {
+        let mut s = Session::new(Project::default());
+        s.database_logins.set_store(Some(store.clone()));
+        s.connections.connections = saved_connections.clone();
+        s
+    };
+
+    // Invalid parameters are refused before the remembered login is opened.
+    let mut s = fresh_session();
+    let c = s.connections.find(&connection).unwrap().clone();
+    assert!(!crate::service_logins::logged_in(&s, &c));
+    for bad in [
+        json!({"items": [], "folder": dir.join("bad"), "connection": connection}),
+        json!({"items": [url("a")], "folder": "", "connection": connection}),
+        json!({"items": [url("a")], "folder": dir.join("bad"), "list": "../escape.json", "connection": connection}),
+    ] {
+        assert!(s.run("stac.download", &bad).is_err(), "{bad}");
+        assert!(!crate::service_logins::logged_in(&s, &c), "refused start opened login: {bad}");
+    }
+
+    // Direct `Session::run` opens the remembered login and finishes cleanly without an account-change error.
+    let r = s
+        .run("stac.download", &json!({"items": [url("a")], "folder": dir.join("direct"), "connection": connection, "list": "mosaic.json"}))
+        .unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(crate::service_logins::logged_in(&s, &c));
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+    let list_text = std::fs::read_to_string(dir.join("direct").join("mosaic.json")).unwrap();
+    assert!(!list_text.contains(KEY) && !list_text.contains(rustgis_data::login_address::PREFIX), "{list_text}");
+
+    // Pane path (`export_start` -> `ExportRun::run` -> `export_land`) opens the remembered login and lands cleanly.
+    asked.lock().unwrap().clear();
+    let mut s2 = fresh_session();
+    assert!(!crate::service_logins::logged_in(&s2, &c));
+    let params = json!({"items": [url("b")], "folder": dir.join("pane"), "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s2, "stac.download", &params).unwrap();
+    assert!(crate::service_logins::logged_in(&s2, &c));
+    let (started, wrote) = (run.started(), run.run(&rustgis_analysis::control::Control::new()));
+    let landed = crate::cmd::exports::export_land(&mut s2, started, wrote).unwrap();
+    assert_eq!((landed["downloaded"].as_u64(), landed["failed"].as_u64()), (Some(1), Some(0)), "{landed}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+
+    // Logging out after `export_start` opened the remembered login still aborts the run.
+    asked.lock().unwrap().clear();
+    let mut s3 = fresh_session();
+    let params = json!({"items": [url("a")], "folder": dir.join("logout"), "connection": connection});
+    let run = crate::cmd::exports::export_start(&mut s3, "stac.download", &params).unwrap();
+    s3.run("connection.logout", &json!({"id": connection})).unwrap();
+    let why = run.run(&rustgis_analysis::control::Control::new()).err().expect("logout after start was allowed");
+    assert!(why.contains("account changed") && !why.contains(KEY) && !why.contains(rustgis_data::login_address::PREFIX), "{why}");
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+
+    // An approved non-User scope (Assistant/MCP) opening a remembered login also succeeds: the
+    // enclosing request predicate installed by `with_node` sees the opened web login.
+    struct AlwaysLive;
+    impl crate::policy::Revocation for AlwaysLive {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    asked.lock().unwrap().clear();
+    let mut s4 = fresh_session();
+    assert!(!crate::service_logins::logged_in(&s4, &c));
+    let scope = crate::policy::Scope::assistant(4662, std::sync::Arc::new(AlwaysLive));
+    let call = crate::policy::Call::command(
+        "stac.download",
+        json!({"items": [url("a")], "folder": dir.join("assistant"), "connection": connection}),
+    );
+    let permit = match s4.review(&scope, &call) {
+        crate::policy::Outcome::NeedsApproval(p) => p.allow(),
+        crate::policy::Outcome::Allowed => panic!("stac.download should require approval under Ask"),
+        crate::policy::Outcome::Refused(e) => panic!("refused instead of a review: {e}"),
+    };
+    let r = s4.run_permitted(scope, permit, &call).unwrap();
+    assert_eq!((r["downloaded"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(crate::service_logins::logged_in(&s4, &c));
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent), "{asked:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `stac.download` with `list` (#4543) saves a STAC ItemCollection of what it saved beside the files:
 /// each item names its file in the folder, an earlier list is replaced, and nothing else is.
 #[test]
@@ -21365,6 +21644,85 @@ fn add_data_copies_read_ahead() {
     }
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Desktop downloads take their prepared rows and keep the same geometry layers and notices
+/// as the inline command, including a mixed GeoPackage's selected feature table.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_download_reads_copied_sources_ahead() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use std::sync::Arc;
+
+    let mut ds = Dataset::new("sites", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![V::Int(7)]);
+    let fgb = rustgis_data::source::fgb::write(&ds).unwrap();
+    let dir = scaled_dir("download-ahead");
+    let path = dir.0.join("sites.gpkg");
+    write_mixed_collection_gpkg(&path);
+    rustgis_data::source::gpkg::write_table_in(
+        &ds,
+        &path,
+        rustgis_data::raster::Crs::LonLat,
+        &rustgis_data::io::GpkgTable { mode: rustgis_data::io::GpkgMode::AddTable, name: Some("sites_two".into()) },
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (fid INTEGER PRIMARY KEY, note TEXT);
+             INSERT INTO gpkg_contents (table_name, data_type) VALUES ('notes', 'attributes');",
+        )
+        .unwrap();
+    }
+    let gpkg = std::fs::read(&path).unwrap();
+
+    for (name, bytes, extra, count, omitted, matches) in [
+        ("sites.fgb", &fgb, json!({}), 1, false, true),
+        ("sites.gpkg", &gpkg, json!({}), 2, true, true),
+        ("sites.gpkg", &gpkg, json!({"layer": "C"}), 2, false, true),
+        ("sites.gpkg", &gpkg, json!({"layer": "sites_two"}), 1, false, false),
+    ] {
+        let url = format!("https://example.org/{name}");
+        let outcome = |s: &Session| {
+            let layers: Vec<_> =
+                s.map().layers.iter().map(|l| (l.name.clone(), l.dataset.geometry_type, l.dataset.features.clone())).collect();
+            let notices: Vec<_> = s.notices_since(0).iter().map(|n| (n.text.clone(), n.loss())).collect();
+            (layers, notices)
+        };
+        let mut inline = Session::new(Project::default());
+        let id = inline.download_started();
+        assert!(inline.download_landed(id, bytes.clone()));
+        let mut p = extra;
+        p["id"] = json!(id);
+        p["url"] = json!(url);
+        p["name"] = json!("Downloaded");
+        let expected = inline.run("layer.addDownload", &p).unwrap();
+        assert_eq!(expected["features"], count, "{name}");
+        assert_eq!(inline.map().layers.len(), count as usize, "{name}");
+        assert_eq!(inline.notices_since(0).iter().any(|n| n.text.contains("1 attribute-only table(s) not added")), omitted, "{name}");
+
+        assert_eq!(
+            inline.notices_since(0).iter().any(|n| n.text.contains("the first of 2 feature tables (c, sites_two)")),
+            omitted,
+            "{name}"
+        );
+
+        let mut s = Session::new(Project::default());
+        let id = s.download_started();
+        p["id"] = json!(id);
+        let (file, ..) =
+            crate::cmd::raster::download_page(&url, &p, bytes).unwrap_or_else(|| panic!("{name}: desktop download should read ahead"));
+        let first_table = json!({"layer": "C"});
+        let read_params = if matches { &p } else { &first_table };
+        let read = crate::cmd::raster::read_download_rows(&file, Arc::new(bytes.clone()), read_params).unwrap();
+        // The filename still identifies the format. Landing must consume the prepared
+        // source and rows when they match, or reread the bytes for the requested table.
+        let landed_bytes = if matches { vec![0; bytes.len()] } else { bytes.clone() };
+        assert!(s.download_landed_page(id, landed_bytes, file, read_params, read));
+        assert_eq!(s.run("layer.addDownload", &p).unwrap(), expected, "{name} {p}");
+        assert_eq!(outcome(&s), outcome(&inline), "{name}");
+    }
 }
 
 /// A saved project's GeoPackage raster layer (an upload kept in the project, its table as the
@@ -34825,33 +35183,18 @@ fn json_collection_imports_keep_each_geometry_type() {
     }
 }
 
-/// Adding a GeoPackage whose feature mixes geometry types gives a layer for each type, the polygons
-/// at the bottom, and one Undo takes them all out; read in place it stays one layer and says what it
-/// leaves out (#4837).
+/// Writes one feature whose geometry collection contains a point and a polygon.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_collection_of_several_types_adds_a_layer_for_each() {
-    use rustgis_data::loss::LossCode;
+fn write_mixed_collection_gpkg(path: &std::path::Path) {
     use rustgis_data::{Coord, Dataset, Geometry, GeometryType, wkb};
-    let path = std::path::PathBuf::from(temp_path(&format!("collection_types_{}.gpkg", std::process::id())));
-    // Removed however the test ends.
-    struct Remove(std::path::PathBuf);
-    impl Drop for Remove {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _remove = Remove(path.clone());
-    // One left by a run that was stopped.
-    let _ = std::fs::remove_file(&path);
     let c = Coord::new;
     let point = Geometry::Point(c(1.0, 2.0));
     let polygon = Geometry::Polygon(vec![vec![vec![c(3.0, 3.0), c(4.0, 3.0), c(4.0, 4.0), c(3.0, 3.0)]]]);
     let mut ds = Dataset::new("c", GeometryType::Point, Vec::new());
     ds.push(Some(point.clone()), Vec::new());
-    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    rustgis_data::source::gpkg::write(&ds, path).unwrap();
     {
-        let db = rusqlite::Connection::open(&path).unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
         // The file's spatial index triggers call functions this connection lacks.
         let sql = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'c'";
         let triggers: Vec<String> = db.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
@@ -34865,6 +35208,29 @@ fn a_collection_of_several_types_adds_a_layer_for_each() {
         db.execute("UPDATE c SET geom = ?1", [blob]).unwrap();
         db.execute("UPDATE gpkg_geometry_columns SET geometry_type_name = 'GEOMETRYCOLLECTION'", []).unwrap();
     }
+}
+
+/// Adding a GeoPackage whose feature mixes geometry types gives a layer for each type, the polygons
+/// at the bottom, and one Undo takes them all out; read in place it stays one layer and says what it
+/// leaves out (#4837).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_collection_of_several_types_adds_a_layer_for_each() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType, wkb};
+    let c = Coord::new;
+    let path = std::path::PathBuf::from(temp_path(&format!("collection_types_{}.gpkg", std::process::id())));
+    // Removed however the test ends.
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _remove = Remove(path.clone());
+    // One left by a run that was stopped.
+    let _ = std::fs::remove_file(&path);
+    write_mixed_collection_gpkg(&path);
     let lost = |s: &Session| s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedGeometry)).count();
     let path = path.display().to_string();
     for (name, base) in [(None, "c"), (Some("Sites"), "Sites")] {
@@ -46844,7 +47210,7 @@ fn a_parquet_table_reads_only_the_fields_named() {
     }
     assert_eq!(s.project.tables.len(), 1, "nothing more was added");
     // A download: a Parquet table reads the columns named, a CSV file refuses them.
-    s.downloaded.push((7, std::fs::read(&path).unwrap()));
+    s.downloaded.push((7, std::fs::read(&path).unwrap().into()));
     let r = s.run("layer.addDownload", &json!({"id": 7, "url": "https://example.com/INFLUD26.parquet", "fields": ["name", "CO_MUN_RES"]}));
     kept(&s, &r.unwrap());
     s.downloaded.push((
@@ -46852,7 +47218,8 @@ fn a_parquet_table_reads_only_the_fields_named() {
         b"a,b
 1,2
 "
-        .to_vec(),
+        .to_vec()
+        .into(),
     ));
     let e = s.run("layer.addDownload", &json!({"id": 8, "url": "https://example.com/t.csv", "fields": ["a"]})).unwrap_err();
     assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
