@@ -2032,7 +2032,7 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let lidar = rustgis_data::lidar::is_lidar_name(&name);
     let crs = if lidar { super::layer::parse_lidar_crs(p).ok()? } else { None };
     // What `open_read` reads of the command's parameters, not its data.
-    let asked = serde_json::json!({"stream": p.get("stream"), "columns": p.get("columns")});
+    let asked = serde_json::json!({"stream": p.get("stream"), "columns": p.get("columns"), "crs": p.get("crs")});
     let (data, stream, key) = (data.to_string(), b(p, "stream"), bytes_key(&name, p));
     Some(super::reads::ahead("Add Data", key, move || -> SourceBytes {
         use base64::Engine;

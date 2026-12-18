@@ -20996,9 +20996,10 @@ fn geopackage_rasters_are_read_ahead_and_unreadable_ones_said_once() {
 }
 
 /// Add Data reads a GeoPackage, GeoParquet or FlatGeobuf it copies into the project on the read
-/// thread, and the command takes that read rather than reading the file again on the window's
-/// thread (#4901).
-#[cfg(unix)]
+/// thread, and the command takes that read rather than reopening or reading the file again on the
+/// window's thread (#4901). Covers plain copies, GeoPackage with `"columns": []`, and the
+/// engineering-drawing override (`stream: true, crs: "engineering"`).
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn add_data_copies_read_ahead() {
     use rustgis_analysis::control::Control;
@@ -21027,10 +21028,20 @@ fn add_data_copies_read_ahead() {
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         (layers, said)
     };
-    for name in ["sites.gpkg", "sites.parquet", "sites.fgb"] {
+    let cases = [
+        ("sites.gpkg", json!({})),
+        ("sites_empty_cols.gpkg", json!({"columns": []})),
+        ("sites_eng.gpkg", json!({"stream": true, "crs": "engineering"})),
+        ("sites.parquet", json!({})),
+        ("sites_eng.parquet", json!({"stream": true, "crs": "engineering"})),
+        ("sites.fgb", json!({})),
+        ("sites_eng.fgb", json!({"stream": true, "crs": "engineering"})),
+    ];
+    for (name, extra) in cases {
         let path = dir.join(name);
         rustgis_data::io::write_path(&ds, &path).unwrap();
-        let p = json!({"path": path.display().to_string()});
+        let mut p = extra;
+        p["path"] = json!(path.display().to_string());
         let mut inline = Session::new(Project::default());
         let mark = inline.notice_mark();
         inline.run("layer.addData", &p).unwrap();
@@ -21042,12 +21053,14 @@ fn add_data_copies_read_ahead() {
         let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
         assert!(ahead.reads(), "{name}: read ahead");
         let read = ahead.run(&Control::new()).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let modified = meta.modified().unwrap();
         if name.ends_with(".gpkg") {
-            // The command still reads the file's catalog, so the file stays, changed where only
-            // a second read would see it, and stamped as it was when it was read ahead.
-            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            // The command still reads the file's catalog, so keep gpkg_contents and
+            // gpkg_geometry_columns intact while dropping the feature table itself (without
+            // VACUUM, so size stays equal) and restoring the mtime: landing must reuse both the
+            // opened source and the prepared dataset instead of reopening or rescanning on disk.
             let conn = rusqlite::Connection::open(&path).unwrap();
-            // Its spatial index's triggers call functions only a GeoPackage library has.
             let triggers: Vec<String> = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
                 .unwrap()
@@ -21058,14 +21071,14 @@ fn add_data_copies_read_ahead() {
             for t in triggers {
                 conn.execute(&format!("DROP TRIGGER \"{t}\""), []).unwrap();
             }
-            conn.execute("UPDATE sites SET n = 99", []).unwrap();
+            conn.execute("DROP TABLE sites", []).unwrap();
             drop(conn);
             std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
         } else {
-            // The file unreadable, stamped as it was: what the command adds can only come from
-            // the read (an administrator reads it anyway, and the test shows nothing then).
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Zero out the file in place keeping its byte length and mtime: any reopen or second
+            // read on the window thread fails, even as root and on every platform.
+            std::fs::write(&path, vec![0u8; meta.len() as usize]).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
         }
         crate::cmd::reads::read_land(&mut s, read).unwrap();
         assert!(s.read_ahead.is_none(), "{name}: the read was taken");
@@ -41752,8 +41765,8 @@ fn reads_made_ahead_are_taken_by_the_command() {
         assert!(r.get("layer").is_some() || r.get("layers").is_some(), "{name}: {r}");
     }
     assert_eq!(s.map().layers.len(), 4, "{:?}", s.map().layers.iter().map(|l| &l.name).collect::<Vec<_>>());
-    // A GeoPackage, which opens without reading it whole (and any file the command reads
-    // differently), reads as it runs.
+    // A GeoPackage whose catalog can't be read (missing here), and any file the command reads
+    // differently, reads as it runs.
     let gpkg = json!({"path": dir.join("table.gpkg").display().to_string()});
     assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addData", &gpkg).unwrap().reads());
 
