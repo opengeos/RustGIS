@@ -204,7 +204,7 @@ impl Popup {
 
     /// Captures weak identity stamps for the vector layers listed in this popup from `map`, so a
     /// subsequent reload or edit is detected even if it lands before the first visible frame (#2643).
-    fn capture_layers(&mut self, map: &rustgis_engine::map::Map) {
+    pub(crate) fn capture_layers(&mut self, map: &rustgis_engine::map::Map) {
         let results = self.info["results"].as_array().cloned().unwrap_or_else(|| vec![self.info.clone()]);
         let mut stamps = Vec::new();
         for r in &results {
@@ -5274,16 +5274,6 @@ fn follow_popup(app: &mut RustGisApp) {
                 attributes_updated = true;
             }
         }
-        if let Some(stamps) = &mut pp.layer_stamps {
-            for s in stamps.iter_mut() {
-                if let Some(layer) = map.layer(s.id)
-                    && layer.instance_id() == s.instance
-                {
-                    s.replacement = layer.replacement_revision();
-                    s.rows = layer.dataset.features.allocation_key();
-                }
-            }
-        }
     }
     let here: Vec<bool> = results
         .iter()
@@ -5315,6 +5305,7 @@ fn follow_popup(app: &mut RustGisApp) {
             }
             pp.info = info;
         }
+        pp.capture_layers(map);
         return;
     }
     let kept: Vec<Value> = results.iter().zip(here).filter(|(_, h)| *h).map(|(r, _)| r.clone()).collect();
@@ -5324,6 +5315,7 @@ fn follow_popup(app: &mut RustGisApp) {
         o.insert("results".into(), Value::Array(kept));
     }
     pp.info = info;
+    pp.capture_layers(map);
 }
 
 /// Adds what the WMS layers asked answer to the popup, asking a layer from a project once its
@@ -10663,5 +10655,38 @@ mod tests {
         app.session.revision += 1;
         follow_popup(&mut app);
         assert!(app.map.popup.is_none(), "reloading a windowed layer must close its stale popup");
+        // Multi-result popup: dropping a removed or reloaded layer's result also drops its stamp
+        // so subsequent frames do not re-scan remaining layers.
+        let rivers = app.session.map().layer_by_name("Rivers").unwrap();
+        let rivers_id = rivers.id;
+        let river_fid = rivers.dataset.features.row(0).unwrap().id();
+        let countries = app.session.map().layer_by_name("Countries").unwrap();
+        let countries_id = countries.id;
+        let country_fid = countries.dataset.features.row(0).unwrap().id();
+        let multi = json!({
+            "layer": "Rivers",
+            "layerId": rivers_id,
+            "row": 0,
+            "fid": river_fid,
+            "attributes": {},
+            "results": [
+                {"layer": "Rivers", "layerId": rivers_id, "row": 0, "fid": river_fid, "attributes": {}},
+                {"layer": "Countries", "layerId": countries_id, "row": 0, "fid": country_fid, "attributes": {}}
+            ]
+        });
+        let mut popup = Popup::new(multi, Coord::new(0.0, 0.0), app.session.project.active_map, app.session.opened);
+        popup.capture_layers(app.session.map());
+        app.map.popup = Some(popup);
+        app.map.popup_rev = app.session.revision;
+        {
+            let l = app.session.map_mut().layer_mut(countries_id).unwrap();
+            l.dataset.windowed = true;
+            l.touch_replacement();
+        }
+        follow_popup(&mut app);
+        let pp = app.map.popup.as_ref().expect("popup stays open for surviving Rivers result");
+        let stamps = pp.layer_stamps.as_ref().unwrap();
+        assert_eq!(stamps.len(), 1, "dropped Countries result must not keep a stale stamp");
+        assert_eq!(stamps[0].id, rivers_id);
     }
 }

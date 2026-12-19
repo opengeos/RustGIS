@@ -13011,7 +13011,17 @@ pub(crate) mod tests {
             h.query_all_by_role(egui::accesskit::Role::ComboBox).find(|n| n.value().as_deref() == Some("None")).unwrap().click();
             h.run_steps(3);
             h.get_by_label("pop_max").click();
-            h.run_steps(3);
+            let pending_id = egui::Id::unique(("size_by_pending", h.state().session.map().layer(id).unwrap().instance_id()));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                h.step();
+                if h.ctx.data(|d| d.get_temp::<SizeByDraft>(pending_id)).is_some_and(|d| d.scan.is_none()) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "size-by range scan never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: background size-by range scan lands asynchronously
+            }
+            h.run_steps(2);
             let bounds: Vec<_> = h.query_all_by_label("Values").filter_map(|n| n.value()).collect();
             assert_eq!(bounds, ["0.0", "100.0"]);
             assert!(h.state().session.map().layer(id).unwrap().size_by.is_none());

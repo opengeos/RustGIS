@@ -78,16 +78,24 @@ impl FileRevision {
 
 /// A linked file and its companions, observed together. `-shm` is SQLite reader coordination,
 /// not content, and is deliberately not observed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Observation {
     primary: Option<FileRevision>,
     companions: Vec<Option<FileRevision>>,
     /// Canonical path captured on non-Unix desktop platforms (Windows) for cross-spelling /
-    /// symlink identity matching without blocking the UI thread (#2643). On Unix, `(dev, ino)`
-    /// in `primary` identifies the file directly.
+    /// symlink identity matching without blocking the UI thread (#2643). Excluded from
+    /// `PartialEq` so a transient `canonicalize` error never breaks revision equality.
     #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
     resolved: Option<std::path::PathBuf>,
 }
+
+impl PartialEq for Observation {
+    fn eq(&self, other: &Self) -> bool {
+        self.primary == other.primary && self.companions == other.companions
+    }
+}
+
+impl Eq for Observation {}
 
 fn has_extension(path: &Path, ext: &[&str]) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ext.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -129,8 +137,9 @@ impl Observation {
 
     /// Whether two observations refer to the same underlying file on disk (even through a
     /// symlink, `..`, or different letter case on case-insensitive filesystems) (#2643).
-    /// On Unix (Linux and macOS), `(dev, ino)` is authoritative so case-sensitive volumes keep
-    /// distinct case-variant files separate while case-insensitive volumes and symlinks match.
+    /// On Unix (Linux and macOS), `(dev, ino)` is authoritative; on Windows, `canonicalize`
+    /// (`GetFinalPathNameByHandleW`) returns the on-disk canonical casing so case-insensitive
+    /// directories match while per-directory case-sensitive folders keep distinct files separate.
     pub fn same_file(&self, other: &Self) -> bool {
         #[cfg(unix)]
         {
@@ -142,14 +151,7 @@ impl Observation {
         #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
         {
             if let (Some(a), Some(b)) = (&self.resolved, &other.resolved) {
-                #[cfg(windows)]
-                {
-                    return a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
-                }
-                #[cfg(not(windows))]
-                {
-                    return a == b;
-                }
+                return a == b;
             }
             false
         }
@@ -158,6 +160,13 @@ impl Observation {
             let _ = other;
             false
         }
+    }
+
+    /// Whether two observations describe the same file revision even when one was observed
+    /// through a symlink (which checks both link-beside and target-beside SQLite sidecar slots)
+    /// and the other through the canonical target path (#2643).
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.primary == other.primary && self.companions.iter().flatten().eq(other.companions.iter().flatten())
     }
 
     /// Metadata only: safe for an archive's final landing, with no scan or decompression.

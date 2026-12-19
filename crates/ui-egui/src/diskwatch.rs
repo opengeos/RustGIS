@@ -34,6 +34,15 @@ pub(crate) enum Seen {
     Folder,
 }
 
+impl Seen {
+    fn same_revision(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Seen::Present(a), Seen::Present(b)) => a.same_revision(b),
+            _ => self == other,
+        }
+    }
+}
+
 fn look(path: &str) -> Seen {
     if std::path::Path::new(path).is_dir() {
         return Seen::Folder;
@@ -191,10 +200,10 @@ impl Monitor {
                 t.baseline = Some(seen.clone());
             }
             if let Some((before, result, stale)) = &acknowledged
-                && (t.baseline.as_ref() == Some(before) || verified.as_ref() == Some(target))
+                && (t.baseline.as_ref().is_some_and(|b| b.same_revision(before)) || verified.as_ref() == Some(target))
                 && !stale.contains(target)
             {
-                t.baseline = Some(result.clone());
+                t.baseline = Some(if seen.same_revision(result) { seen.clone() } else { result.clone() });
             }
             // Up to date again: a Not Now given for an earlier episode doesn't hide the next one.
             // (A file missing since it was first seen is not "up to date": its Not Now holds.)
@@ -334,23 +343,15 @@ impl Monitor {
     }
 }
 
-/// A path as the targets reading it are grouped: absolute, without resolving links on the UI
-/// thread (file-identity matching across symlinks and case-insensitive Unix volumes runs on the
-/// observation thread via `Observation::same_file`). On Windows, case is folded so two case
-/// spellings of one file map to a single watched key; on Linux and macOS, case is kept so
-/// case-sensitive volumes keep distinct case-variant files independently watched (#2643).
+/// A path as the targets reading it are grouped: absolute, without resolving links or folding
+/// letter case on the UI thread (so case-sensitive volumes and per-directory case-sensitive
+/// Windows folders keep distinct case-variant files independently watched; file-identity matching
+/// across symlinks, hard links, and case-insensitive aliases runs on the observation thread via
+/// `Observation::same_file`) (#2643).
 pub(crate) fn key(path: &str) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
     // Rebuilt from its components: a `.` step is dropped.
-    let normalized = absolute.components().collect::<std::path::PathBuf>().display().to_string();
-    #[cfg(target_os = "windows")]
-    {
-        normalized.to_lowercase()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        normalized
-    }
+    absolute.components().collect::<std::path::PathBuf>().display().to_string()
 }
 
 /// One target as the project has it now.
@@ -1969,9 +1970,18 @@ mod tests {
         let ctx = egui::Context::default();
         scan(&mut app, &ctx, 2);
         assert_eq!(app.diskwatch.status(&alias_target), Status::Unchanged);
+        // Adding an unrelated table via the unwatched real path must acknowledge the alias so
+        // the untouched watched table stays Unchanged.
+        app.run("share.exportLayer", json!({"layer": src_id, "path": real_gpkg, "mode": "addTable", "tableName": "other"})).unwrap();
+        scan(&mut app, &ctx, 3);
+        assert_eq!(
+            app.diskwatch.status(&alias_target),
+            Status::Unchanged,
+            "adding an unrelated table via the unwatched real path must keep the alias Unchanged"
+        );
         // Writing to the watched table via the unwatched real path leaves the alias marked Changed.
         app.run("share.exportLayer", json!({"layer": src_id, "path": real_gpkg, "mode": "replaceTable", "tableName": "keep"})).unwrap();
-        scan(&mut app, &ctx, 3);
+        scan(&mut app, &ctx, 4);
         assert_eq!(
             app.diskwatch.status(&alias_target),
             Status::Changed,
