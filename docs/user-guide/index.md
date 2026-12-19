@@ -169,6 +169,26 @@ For data kept in the project: Add the layer's data to the map again from its ori
 
 In the browser, which can't reach a file by its path, add the file again with **Add Data**.
 
+##### Features with invalid geometry { #geometry-invalid }
+
+Check Geometry found features in this layer whose shapes break the rules for valid geometry,
+such as a ring that crosses itself or isn't closed. Tools that read their shapes may give wrong
+results for them or leave them out.
+
+**What to do:** Use Repair Geometry on the layer, or edit the features listed, then run Check
+Geometry again to confirm they're fixed.
+
+The row appears when you run **Check Geometry** on a layer, never on its own: one row for the
+layer, with how many features it flagged and of what kinds. **Select flagged** selects them,
+**Repair Geometry** runs that tool on the layer, and **Check again** runs the check again.
+**Show features** lists them a page at a time, each with what is wrong in plain words and
+**Zoom to** and **Select** for that feature. When the check ran on a selection, the row says how
+many of the layer's features it covered; the others weren't checked. An edit to the layer's
+shapes after the check marks the row **Needs rechecking**: run Check Geometry again to update
+it (Undo of the edit makes it current again). Check results last for the session: after the
+project is opened again, nothing is listed until the check runs again. Scripts and agents list
+the features with `attention.features`.
+
 #### History
 
 Messages are collected even while the pane is closed. The newest entries appear first, one line

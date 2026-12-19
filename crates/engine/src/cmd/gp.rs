@@ -813,6 +813,7 @@ impl ToolRun {
                         let (messages, losses) = inputs.said();
                         r.messages.extend(messages);
                         r.losses.extend(losses);
+                        inputs.stamp_findings(r);
                     }
                     if let Err(e) = result.as_mut().map_or(Ok(()), |r| inputs.hold_results(r)) {
                         result = Err(hold_error(name, control, e));
@@ -1564,6 +1565,18 @@ struct MapInputs<'a> {
 }
 
 impl MapInputs<'_> {
+    /// Stamps what a check found with the layer it read, as this run's snapshot holds it, so the
+    /// session can tell later whether the layer still holds what was checked
+    /// ([`crate::attention::geometry`]). A layer held in another system than the one the check
+    /// worked in was read as a converted copy: its flagged features are fingerprinted again from
+    /// the geometry the layer holds, which is what a later look compares.
+    fn stamp_findings(&self, result: &mut rustgis_analysis::ToolResult) {
+        let Some(findings) = result.findings.as_deref_mut() else { return };
+        let layer = self.snap.map.layer_by_name(&findings.input).filter(|layer| !layer.is_raster());
+        let converted = layer.is_some_and(|layer| !layer.is_streamed() && self.loaded.contains_key(&findings.input.to_ascii_lowercase()));
+        crate::attention::geometry::stamp(findings, layer, converted);
+    }
+
     /// What reading the inputs said, as messages and losses, what the layer read a piece at a
     /// time said in its place among them ([`Pieced`]).
     fn said(&self) -> (Vec<String>, Vec<LossMessage>) {
@@ -5158,6 +5171,7 @@ pub(crate) fn execute(
                 let (messages, losses) = inputs.said();
                 result.messages.extend(messages);
                 result.losses.extend(losses);
+                inputs.stamp_findings(result);
             }
             // The conversion stays under this run's Cancel, as in `ToolRun::run`: the tool's own
             // probe ended with it.
@@ -5695,6 +5709,8 @@ fn apply_with(
     // File outputs reach the message publication below only after the native atomic write.
     // Pending browser downloads return above that point and are retained on delivery instead.
     let wrote_file = matches!(&result.output, Output::File { .. });
+    // What a check found is kept for its layer once its output has landed.
+    let findings = result.findings.take();
     // The first content a tool adds to an empty map (a generator's) is framed, as an added
     // layer is ([`super::map_is_empty`]).
     let empty_before = super::map_is_empty(s);
@@ -5853,6 +5869,9 @@ fn apply_with(
             ret
         }
     };
+    if let Some(findings) = findings {
+        s.geometry_checks.land(findings, &s.project);
+    }
     let messages: ToolMessages = result
         .messages
         .iter()
@@ -6920,6 +6939,7 @@ mod file_tests {
                     Ran { name: "Raster tool".into(), id: "rasterTool".into(), command: None, started: 1000 },
                     p.clone(),
                     Ok(rustgis_analysis::ToolResult {
+                        findings: None,
                         losses: Vec::new(),
                         output: Output::Layers(vec![rustgis_analysis::OutputLayer::Raster {
                             name: "aeti".into(),
@@ -6962,6 +6982,7 @@ mod file_tests {
                 Ran { name: "File export".into(), id: "vectorToPmtiles".into(), command: None, started: 1000 },
                 p.clone(),
                 Ok(rustgis_analysis::ToolResult {
+                    findings: None,
                     losses: Vec::new(),
                     output: Output::File { file_name: "cities.pmtiles".into(), bytes: b"archive".to_vec() },
                     messages: vec!["Exported data".into()],
@@ -7710,6 +7731,7 @@ mod batch_tests {
                     vec![rustgis_data::Field::new("col", rustgis_data::FieldType::Integer)],
                 );
                 Ok(rustgis_analysis::ToolResult {
+                    findings: None,
                     losses: Vec::new(),
                     output: rustgis_analysis::Output::Layers(vec![rustgis_analysis::OutputLayer::Table(table)]),
                     messages: Vec::new(),
@@ -8083,6 +8105,7 @@ mod batch_tests {
         _params: &serde_json::Value,
     ) -> Result<rustgis_analysis::ToolResult, String> {
         Ok(rustgis_analysis::ToolResult {
+            findings: None,
             losses: Vec::new(),
             output: rustgis_analysis::Output::Layers(Vec::new()),
             messages: vec!["custom message from empty tool".to_string()],
@@ -8137,6 +8160,7 @@ mod batch_tests {
         _params: &serde_json::Value,
     ) -> Result<rustgis_analysis::ToolResult, String> {
         Ok(rustgis_analysis::ToolResult {
+            findings: None,
             losses: Vec::new(),
             output: rustgis_analysis::Output::Layers(Vec::new()),
             messages: vec!["Processed 10 features".to_string(), "0 features matched criteria".to_string()],
@@ -10101,6 +10125,7 @@ mod raster_input_tests {
     fn a_raster_file_made_from_an_engineering_drawing_is_refused() {
         let s = Session::new(crate::Project::default());
         let raster = || rustgis_analysis::ToolResult {
+            findings: None,
             output: Output::Layers(vec![rustgis_analysis::OutputLayer::Raster {
                 name: "Made".into(),
                 file_name: "made.tif".into(),

@@ -114,14 +114,40 @@ pub(crate) fn decode_workspace_within(bytes: &[u8], available: usize) -> usize {
 /// Encodes a geometry as ISO WKB (2D, little-endian).
 pub fn encode(g: &Geometry) -> Vec<u8> {
     let mut out = Vec::with_capacity(wkb_size(g));
+    encode_into(g, &mut out, false);
+    out
+}
+
+/// The geometry's fingerprint ([`crate::subject::Fingerprint`]): XXH3-128 over its ISO WKB (2D,
+/// little-endian) with every zero written as +0.0 and every NaN as one quiet NaN, so equal shapes
+/// have equal fingerprints however their coordinates were computed. A missing geometry hashes as
+/// an empty geometry collection. `scratch` is reused between calls, so a run hashing many
+/// geometries allocates for the largest only.
+pub fn fingerprint(g: Option<&Geometry>, scratch: &mut Vec<u8>) -> u128 {
+    scratch.clear();
+    match g {
+        Some(g) => encode_into(g, scratch, true),
+        // ISO WKB for an empty GeometryCollection, little-endian.
+        None => scratch.extend_from_slice(&[1, 7, 0, 0, 0, 0, 0, 0, 0]),
+    }
+    twox_hash::xxhash3_128::Hasher::oneshot(scratch)
+}
+
+/// [`encode`] into `out`; `canonical` writes -0.0 as 0.0 and every NaN as one ([`fingerprint`]).
+fn encode_into(g: &Geometry, out: &mut Vec<u8>, canonical: bool) {
     let head = |out: &mut Vec<u8>, ty: u32| {
         out.push(1);
         out.extend_from_slice(&ty.to_le_bytes());
     };
     let count = |out: &mut Vec<u8>, n: usize| out.extend_from_slice(&(u32::try_from(n).unwrap_or(u32::MAX)).to_le_bytes());
+    let bits = |n: f64| match () {
+        _ if canonical && n == 0.0 => 0,
+        _ if canonical && n.is_nan() => f64::NAN.to_bits(),
+        _ => n.to_bits(),
+    };
     let coord = |out: &mut Vec<u8>, c: &Coord| {
-        out.extend_from_slice(&c.x.to_le_bytes());
-        out.extend_from_slice(&c.y.to_le_bytes());
+        out.extend_from_slice(&bits(c.x).to_le_bytes());
+        out.extend_from_slice(&bits(c.y).to_le_bytes());
     };
     let ring = |out: &mut Vec<u8>, r: &[Coord]| {
         count(out, r.len());
@@ -129,36 +155,35 @@ pub fn encode(g: &Geometry) -> Vec<u8> {
     };
     match g {
         Geometry::Point(c) => {
-            head(&mut out, 1);
-            coord(&mut out, c);
+            head(out, 1);
+            coord(out, c);
         }
         Geometry::MultiPoint(v) => {
-            head(&mut out, 4);
-            count(&mut out, v.len());
+            head(out, 4);
+            count(out, v.len());
             for c in v {
-                head(&mut out, 1);
-                coord(&mut out, c);
+                head(out, 1);
+                coord(out, c);
             }
         }
         Geometry::Line(parts) => {
-            head(&mut out, 5);
-            count(&mut out, parts.len());
+            head(out, 5);
+            count(out, parts.len());
             for p in parts {
-                head(&mut out, 2);
-                ring(&mut out, p);
+                head(out, 2);
+                ring(out, p);
             }
         }
         Geometry::Polygon(polys) => {
-            head(&mut out, 6);
-            count(&mut out, polys.len());
+            head(out, 6);
+            count(out, polys.len());
             for rings in polys {
-                head(&mut out, 3);
-                count(&mut out, rings.len());
-                rings.iter().for_each(|r| ring(&mut out, r));
+                head(out, 3);
+                count(out, rings.len());
+                rings.iter().for_each(|r| ring(out, r));
             }
         }
     }
-    out
 }
 
 /// Encodes a geometry only when it fits a single-type ISO WKB column.

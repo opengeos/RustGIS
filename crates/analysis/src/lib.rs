@@ -20,6 +20,7 @@ pub mod control;
 pub mod convert;
 pub mod density;
 pub mod dggs;
+pub mod findings;
 pub mod geodesic;
 pub mod georef;
 mod join;
@@ -198,6 +199,9 @@ pub struct ToolResult {
     /// Losses identified by the producer. Consumers that display plain text read both
     /// `messages` and the text of these losses.
     pub losses: Vec<rustgis_data::loss::LossMessage>,
+    /// What a check found, feature by feature, for the session to keep beside the layer it
+    /// checked (Check Geometry's). `None` for every other tool.
+    pub findings: Option<Box<findings::GeometryFindings>>,
 }
 
 /// Access to the map's layers by name.
