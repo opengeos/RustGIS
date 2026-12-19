@@ -89,7 +89,8 @@ clients that browse the registry can install it without `rustgis-cli` on your ma
 [command line image](installation.md#the-command-line-in-docker) with
 [Docker](https://docs.docker.com/get-docker/), and the client asks for two settings:
 
-- **data_folder**: the folder of data RustGIS may use. It is mounted at `/data` in the container,
+- **data_folder**: the folder of data RustGIS may use, as an absolute path without commas (Docker's
+  `--mount` reads a comma as the start of another setting). It is mounted at `/data` in the container,
   so the agent opens `/data/parcels.geojson`, not the path on your machine. The container sees no
   other folder of yours.
 - **access_level**: `full` by default, so the agent can read and write files in `/data` and use

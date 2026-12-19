@@ -34,7 +34,7 @@
           "isRequired": true,
           "variables": {
             "data_folder": {
-              "description": "Absolute path of the folder holding your data; the agent sees it as /data",
+              "description": "Absolute path of the folder holding your data, without commas; the agent sees it as /data",
               "format": "filepath",
               "isRequired": true
             }
