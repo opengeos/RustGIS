@@ -79,8 +79,9 @@ first. Download the `.mcpb` file for your computer from the
 (`rustgis-mcp-<version>-macos-aarch64.mcpb` for a Mac with Apple silicon, `-windows-x86_64` for
 most Windows PCs) and open it in Claude Desktop. The bundle holds `rustgis-cli` and starts
 `rustgis-cli mcp --sample` at Ask, so the agent works on the World Atlas sample and can't read or
-write your files or reach the internet. To work on your own data, install RustGIS and configure
-`rustgis-cli mcp` as above.
+write your files or reach the internet through RustGIS. Like any `rustgis-cli mcp`, it offers the
+agent the [skills](user-guide/assistant.md#skills) you have turned on. To work on your own data,
+install RustGIS and configure `rustgis-cli mcp` as above.
 
 Then ask, for example:
 

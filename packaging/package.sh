@@ -50,22 +50,23 @@ name="RustGIS-$version-$os-$arch"
 
 # MCP bundle (https://github.com/modelcontextprotocol/mcpb): a zip with manifest.json at its root,
 # one per platform, as the manifest has no field for the processor. `mcpb_bundle <rustgis-cli>`
-# packs the given binary (the signed one on macOS). Zip keeps the binary's executable bit, which
-# clients restore when they unpack it.
+# packs the given binary (the signed one on macOS). Every file sits at the root: the MCPB tools'
+# unpack fails on a folder entry, which zip and 7z would write for a subfolder. Zip keeps the
+# binary's executable bit, which clients restore when they unpack it.
 mcpb_bundle() {
   local m="$work/mcpb" platform
   case "$os" in linux) platform=linux ;; macos) platform=darwin ;; windows) platform=win32 ;; esac
-  mkdir -p "$m/server"
-  cp "$1" "$m/server/rustgis-cli$exe"
+  mkdir -p "$m"
+  cp "$1" "$m/rustgis-cli$exe"
   cp "$root/LICENSE" "$notices" "$m/"
   logo "$m/icon.png" 512
   sed -e "s/@VERSION@/$version/g" -e "s/@PLATFORM@/$platform/g" -e "s/@EXE@/$exe/g" \
     "$root/packaging/mcpb/manifest.json" > "$m/manifest.json"
   local out="$dist/rustgis-mcp-$version-$os-$arch.mcpb"
   if [ "$os" = windows ]; then
-    (cd "$m" && 7z a -tzip -bso0 "$out" .)
+    (cd "$m" && 7z a -tzip -bso0 "$out" *)
   else
-    (cd "$m" && zip -X -q -r "$out" .)
+    (cd "$m" && zip -X -D -q "$out" *)
   fi
 }
 

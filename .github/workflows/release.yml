@@ -359,7 +359,8 @@ jobs:
       - name: Check each bundle
         run: |
           set -euo pipefail
-          mcpb() { npx --yes @anthropic-ai/mcpb@2.1.2 "$@"; }
+          npm install --prefix "$RUNNER_TEMP/mcpb-tools" --no-audit --no-fund --ignore-scripts @anthropic-ai/mcpb@2.1.2
+          mcpb() { "$RUNNER_TEMP/mcpb-tools/node_modules/.bin/mcpb" "$@"; }
           shopt -s nullglob
           bundles=(dist/rustgis-mcp-*.mcpb)
           [ "${#bundles[@]}" -gt 0 ] || { echo "::error::No MCP bundles in dist/"; exit 1; }
@@ -374,11 +375,11 @@ jobs:
             arch="${rest##*-}"; rest="${rest%-*}"
             os="${rest##*-}"; version="${rest%-*}"
             case "$os" in linux) platform=linux exe="" ;; macos) platform=darwin exe="" ;; windows) platform=win32 exe=.exe ;; *) echo "::error::$b: unknown OS $os"; exit 1 ;; esac
-            jq -e --arg v "$version" --arg p "$platform" --arg e "server/rustgis-cli$exe" \
+            jq -e --arg v "$version" --arg p "$platform" --arg e "rustgis-cli$exe" \
               '.version == $v and .compatibility.platforms == [$p] and .server.entry_point == $e' "$d/manifest.json" \
               || { echo "::error::$b: manifest doesn't match its name"; jq . "$d/manifest.json"; exit 1; }
-            test -s "$d/server/rustgis-cli$exe"
-            [ -n "$exe" ] || test -x "$d/server/rustgis-cli"
+            test -s "$d/rustgis-cli$exe"
+            [ -n "$exe" ] || test -x "$d/rustgis-cli"
             if [ "$os-$arch" = linux-x86_64 ]; then
               cmd="$(jq -r .server.mcp_config.command "$d/manifest.json")"
               cmd="${cmd//'${__dirname}'/$d}"
