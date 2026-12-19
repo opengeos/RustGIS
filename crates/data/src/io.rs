@@ -5802,12 +5802,19 @@ where
     if wkt_given.is_some() && (x.is_some() || y.is_some()) {
         return Err(DataError::Format("give x and y columns, or a WKT column, not both".into()));
     }
-    let (x, y) = match (x, y) {
-        (Some(x), Some(y)) => (Some(x), Some(y)),
+    let (x, y, inferred_other_pair) = match (x, y) {
+        (Some(x), Some(y)) => (Some(x), Some(y), None),
         (None, None) if wkt_given.is_none() => {
-            if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) }.unzip()
+            let picked =
+                if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
+            let other = match (picked, found_non_geographic_xy(headers), found_geographic_xy(headers)) {
+                (Some(p), Some(a), Some(b)) if a != b => Some(if p == a { b } else { a }),
+                _ => None,
+            };
+            let (px, py) = picked.unzip();
+            (px, py, other)
         }
-        (None, None) => (None, None),
+        (None, None) => (None, None, None),
         _ => return Err(DataError::Format("give both the x and the y column".into())),
     };
     let xy = x.zip(y);
@@ -5905,6 +5912,18 @@ where
     if let Some((_, names)) = coordinate_names {
         let note = try_header_list(UNMATCHED_COORDINATES_PREFIX, names, UNMATCHED_COORDINATES_SUFFIX, coordinate_note_len)?;
         report.messages.push(note);
+    }
+    if let (Some((px, py)), Some((ox, oy))) = (xy, inferred_other_pair)
+        && let (Some(px_name), Some(py_name), Some(ox_name), Some(oy_name)) =
+            (headers.get(px), headers.get(py), headers.get(ox), headers.get(oy))
+    {
+        report.messages.push(crate::loss::Note::plain(format!(
+            "used '{}' and '{}' for point coordinates (the file also has '{}' and '{}')",
+            px_name.trim(),
+            py_name.trim(),
+            ox_name.trim(),
+            oy_name.trim(),
+        )));
     }
     if malformed > 0 {
         report
@@ -16816,5 +16835,32 @@ mod tests {
         let corrupt_shx = five_points_with_header_words(dir.path(), "corrupt_shx", 50);
         std::fs::write(corrupt_shx.with_extension("shx"), [0u8; 10]).unwrap();
         assert!(read_shapefile_in(&corrupt_shx, "corrupt_shx", None).is_err());
+    }
+
+    #[test]
+    fn csv_dual_coord_pairs_reports_inferred_pair_and_single_pair_stays_quiet() {
+        let single = "lon,lat,name\n-83.9,35.9,Knoxville\n";
+        let (_, clean_report) = read_csv_with(single, "pts", &CsvOptions::default()).unwrap();
+        assert!(
+            clean_report.messages.iter().all(|m| !m.contains("for point coordinates")),
+            "single pair must not emit dual-pair notice: {:?}",
+            clean_report.messages
+        );
+
+        let dual = "Longitude,Latitude,X,Y\n-83.9,35.9,500000,4000000\n";
+        let (_, geo_report) = read_csv_with(dual, "dual", &CsvOptions::default()).unwrap();
+        assert!(
+            geo_report.messages.iter().any(|m| m.loss.is_none() && m.contains("used 'Longitude' and 'Latitude' for point coordinates")),
+            "geographic inference must name chosen pair: {:?}",
+            geo_report.messages
+        );
+
+        let proj_opts = CsvOptions { crs: Some(Crs::Epsg(32617)), ..Default::default() };
+        let (_, proj_report) = read_csv_with(dual, "dual", &proj_opts).unwrap();
+        assert!(
+            proj_report.messages.iter().any(|m| m.loss.is_none() && m.contains("used 'X' and 'Y' for point coordinates")),
+            "projected inference must prefer and name X/Y: {:?}",
+            proj_report.messages
+        );
     }
 }

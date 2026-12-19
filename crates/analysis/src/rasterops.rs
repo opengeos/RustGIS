@@ -2838,6 +2838,57 @@ impl std::fmt::Display for PolygonTransformError {
 
 impl std::error::Error for PolygonTransformError {}
 
+/// Whether point `p` lies inside `ring` or on its boundary (within a tiny tolerance so holes
+/// touching the exterior at a vertex or edge are still accepted).
+fn ring_contains_or_on(ring: &[Coord], p: Coord) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let eps = 1e-11;
+    let mut inside = false;
+    let mut prev = match ring.last() {
+        Some(&c) => c,
+        None => return false,
+    };
+    for &cur in ring {
+        // Point-on-segment check.
+        let (dx, dy) = (cur.x - prev.x, cur.y - prev.y);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 { ((p.x - prev.x) * dx + (p.y - prev.y) * dy) / len2 } else { 0.0 }.clamp(0.0, 1.0);
+        let (px, py) = (prev.x + t * dx, prev.y + t * dy);
+        if (p.x - px).hypot(p.y - py) <= eps {
+            return true;
+        }
+        // Standard ray-casting parity check.
+        if (cur.y > p.y) != (prev.y > p.y) {
+            let x_cross = prev.x + (p.y - prev.y) * (cur.x - prev.x) / (cur.y - prev.y);
+            if p.x < x_cross {
+                inside = !inside;
+            }
+        }
+        prev = cur;
+    }
+    inside
+}
+
+/// Whether every vertex and edge midpoint of `hole` lies inside or on `exterior`, preventing
+/// even-odd scanline fill from counting a hole outside its exterior ring as positive area (#2643).
+fn hole_inside_exterior(hole: &[Coord], exterior: &[Coord]) -> bool {
+    let Some(mut prev) = hole.last().copied() else { return false };
+    for &cur in hole {
+        if !ring_contains_or_on(exterior, cur) {
+            return false;
+        }
+        let mid = Coord::new(0.5 * (prev.x + cur.x), 0.5 * (prev.y + cur.y));
+        if !ring_contains_or_on(exterior, mid) {
+            return false;
+        }
+        prev = cur;
+    }
+    true
+}
+
 /// Transforms a single polygon's rings (exterior ring + optional holes) to WGS 84 lon/lat coordinates.
 ///
 /// - The exterior ring must have at least 3 points and all points must project successfully.
@@ -2886,6 +2937,9 @@ pub fn transform_polygon_to_lonlat(rings: &[Vec<Coord>], tr: Option<&Transformer
         }
         if hole_lonlat.len() < 3 {
             return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "fewer than 3 vertices".into() });
+        }
+        if out_rings.first().is_some_and(|ext| !hole_inside_exterior(&hole_lonlat, ext)) {
+            return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "hole extends outside its exterior ring".into() });
         }
         out_rings.push(hole_lonlat);
     }
@@ -3024,10 +3078,17 @@ impl ToWorld<'_> {
             Self::Own(to) => to.vertex(c),
         }
     }
+
+    fn is_geographic(&self) -> bool {
+        match self {
+            Self::LonLat(tr) => tr.is_geographic(),
+            Self::Own(to) => to.is_geographic(),
+        }
+    }
 }
 
-/// Projects a complete ring to the raster grid without dropping failed vertices.
-fn project_ring(tr: ToWorld<'_>, t: &GeoTransform, ring: &[Coord]) -> Option<Vec<(f64, f64)>> {
+/// Projects a complete ring to world coordinates without dropping failed vertices.
+fn world_ring(tr: ToWorld<'_>, ring: &[Coord]) -> Option<Vec<Coord>> {
     if ring.len() < 3 {
         return None;
     }
@@ -3036,7 +3097,17 @@ fn project_ring(tr: ToWorld<'_>, t: &GeoTransform, ring: &[Coord]) -> Option<Vec
             if !c.is_finite() {
                 return None;
             }
-            let pt = t.to_pixel(tr.world(c)?);
+            let w = tr.world(c)?;
+            w.is_finite().then_some(w)
+        })
+        .collect()
+}
+
+/// Converts a world-space ring to raster pixel coordinates, adding `lon_shift` to X.
+fn pixels_ring(t: &GeoTransform, ring: &[Coord], lon_shift: f64) -> Option<Vec<(f64, f64)>> {
+    ring.iter()
+        .map(|&c| {
+            let pt = t.to_pixel(Coord::new(c.x + lon_shift, c.y));
             (pt.0.is_finite() && pt.1.is_finite()).then_some(pt)
         })
         .collect()
@@ -3131,19 +3202,54 @@ impl Placed {
         failed_parts: &mut Vec<usize>,
     ) -> Option<Self> {
         let (width, height) = size;
-        let parts: Vec<Vec<Vec<(f64, f64)>>> = polygons
-            .iter()
-            .enumerate()
-            .filter_map(|(index, rings)| {
-                // Reject a complete part if any ring fails, so a lost hole cannot enlarge it.
-                let part =
-                    if rings.is_empty() { None } else { rings.iter().map(|ring| project_ring(tr, t, ring)).collect::<Option<Vec<_>>>() };
-                if part.is_none() {
-                    failed_parts.push(index);
+        let geo_bounds = tr.is_geographic().then(|| {
+            let x0 = t.origin_x;
+            let x1 = t.origin_x + t.pixel_width * f64::from(width);
+            (x0.min(x1), x0.max(x1))
+        });
+        let mut parts: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+        for (index, rings) in polygons.iter().enumerate() {
+            // Reject a complete part if any ring fails, so a lost hole cannot enlarge it.
+            let Some(world_part) =
+                (if rings.is_empty() { None } else { rings.iter().map(|ring| world_ring(tr, ring)).collect::<Option<Vec<_>>>() })
+            else {
+                failed_parts.push(index);
+                continue;
+            };
+            // On geographic rasters stored in 0..360 (or with zones in 0..360 over -180..180),
+            // emit every 360-degree shift of the part that overlaps the raster's longitude span (#2643).
+            let shifts: Vec<f64> = if let Some((lo, hi)) = geo_bounds {
+                let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+                for c in world_part.iter().flatten() {
+                    min_x = min_x.min(c.x);
+                    max_x = max_x.max(c.x);
                 }
-                part
-            })
-            .collect();
+                let mut chosen = Vec::new();
+                for shift in [-360.0, 0.0, 360.0] {
+                    if max_x + shift >= lo - 1e-9 && min_x + shift <= hi + 1e-9 {
+                        chosen.push(shift);
+                    }
+                }
+                if chosen.is_empty() { vec![0.0] } else { chosen }
+            } else {
+                vec![0.0]
+            };
+            let mut part_failed = false;
+            let mut shifted_parts = Vec::with_capacity(shifts.len());
+            for shift in shifts {
+                if let Some(px_part) = world_part.iter().map(|ring| pixels_ring(t, ring, shift)).collect::<Option<Vec<_>>>() {
+                    shifted_parts.push(px_part);
+                } else {
+                    part_failed = true;
+                    break;
+                }
+            }
+            if part_failed {
+                failed_parts.push(index);
+            } else {
+                parts.extend(shifted_parts);
+            }
+        }
         let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for &(x, y) in parts.iter().flatten().flatten() {
             (c0, r0, c1, r1) = (c0.min(x), r0.min(y), c1.max(x), r1.max(y));
@@ -5651,7 +5757,15 @@ mod tests {
             let found = polygon_mask_on(ToWorld::LonLat(&tr), &t, (width, height), &polygons, &mut Vec::new()).unwrap();
             let parts: Vec<Vec<Vec<(f64, f64)>>> = polygons
                 .iter()
-                .map(|rings| rings.iter().map(|ring| project_ring(ToWorld::LonLat(&tr), &t, ring).unwrap()).collect())
+                .map(|rings| {
+                    rings
+                        .iter()
+                        .map(|ring| {
+                            let world = world_ring(ToWorld::LonLat(&tr), ring).unwrap();
+                            pixels_ring(&t, &world, 0.0).unwrap()
+                        })
+                        .collect()
+                })
                 .collect();
             let want = plain(&parts, width, height);
             let mut got = vec![false; want.len()];
@@ -6478,5 +6592,29 @@ mod tests {
         let one = band_math_extras_on(Some(1), &dem, "con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)", &[], &[]).unwrap().0;
         let par = band_math_extras_on(Some(4), &dem, "con('dem' < 0, int(sqrt(9.80665 * -b1)), 0)", &[], &[]).unwrap().0;
         assert_eq!(one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), par.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn zonal_mask_rejects_hole_outside_exterior_and_wraps_0_360_and_detects_custom_web_mercator() {
+        // 1. Hole strictly outside exterior is rejected instead of counting as positive area (#2643).
+        let ext = vec![Coord::new(0.0, 0.0), Coord::new(10.0, 0.0), Coord::new(10.0, 10.0), Coord::new(0.0, 10.0)];
+        let good_hole = vec![Coord::new(2.0, 2.0), Coord::new(4.0, 2.0), Coord::new(4.0, 4.0), Coord::new(2.0, 4.0)];
+        let bad_hole = vec![Coord::new(20.0, 20.0), Coord::new(22.0, 20.0), Coord::new(22.0, 22.0), Coord::new(20.0, 22.0)];
+        assert!(transform_polygon_to_lonlat(&[ext.clone(), good_hole], None).is_ok());
+        assert!(matches!(transform_polygon_to_lonlat(&[ext, bad_hole], None), Err(PolygonTransformError::InvalidHole { index: 1, .. })));
+
+        // 2. Geographic raster stored in 0..360 matches a zone at -105..-95 -> 255..265 (#2643).
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 50.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("g", 360, 100, vec![vec![1.0; 360 * 100]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let zone = vec![vec![vec![Coord::new(-105.0, 35.0), Coord::new(-95.0, 35.0), Coord::new(-95.0, 45.0), Coord::new(-105.0, 45.0)]]];
+        let (cols, rows, mask) = polygon_mask(&r, &zone).unwrap().expect("zone must wrap onto 0..360 raster");
+        assert_eq!(cols, 255..265);
+        assert_eq!(rows, 5..15);
+        assert_eq!(mask.iter().filter(|&&b| b).count(), 100);
+
+        // 3. Custom PROJ definition equivalent to Web Mercator is recognised (#2643).
+        let custom_wm = Crs::parse("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs").unwrap();
+        assert!(custom_wm.is_web_mercator());
+        assert!(!Crs::Epsg(32617).is_web_mercator());
     }
 }

@@ -7890,6 +7890,10 @@ impl ToGrid {
         Ok(Self { crs, same, from: unproject, to: crs.transformer()?, direct })
     }
 
+    pub(crate) fn is_geographic(&self) -> bool {
+        self.to.is_geographic()
+    }
+
     pub(crate) fn place(&self, c: Coord) -> Option<Coord> {
         self.try_place(c).ok()
     }

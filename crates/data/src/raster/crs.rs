@@ -667,6 +667,29 @@ impl Crs {
         }
     }
 
+    /// Whether this CRS is Web Mercator (EPSG:3857) or a custom definition equivalent to it
+    /// (for example a GeoTIFF Mercator that arrived as `Crs::Custom`) (#2643).
+    pub fn is_web_mercator(self) -> bool {
+        match self {
+            Crs::WebMercator => true,
+            Crs::LonLat | Crs::Engineering => false,
+            Crs::Epsg(code) => Self::from_epsg(u32::from(code)) == Some(Crs::WebMercator),
+            Crs::Custom(_) => {
+                let Ok(t) = self.transformer() else { return false };
+                if t.is_geographic() {
+                    return false;
+                }
+                let Ok(wm) = Crs::WebMercator.transformer() else { return false };
+                const CHECKS: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 45.0), (-120.0, -30.0), (150.0, 60.0)];
+                CHECKS.iter().all(|&(lon, lat)| {
+                    let c = Coord::new(lon, lat);
+                    let (Some(a), Some(b)) = (t.from_lonlat(c), wm.from_lonlat(c)) else { return false };
+                    a.is_finite() && b.is_finite() && (a.x - b.x).hypot(a.y - b.y) <= 1.0
+                })
+            }
+        }
+    }
+
     /// Degrees per unit of a geographic system's coordinates: 1 for one in degrees, 0.9 for one
     /// held in grads (100 to a right angle); 1 for a system that isn't geographic or whose
     /// conversion can't be made.
