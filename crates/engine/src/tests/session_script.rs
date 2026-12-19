@@ -59,6 +59,8 @@ fn a_session_script_does_the_session_again_in_a_new_session() {
     assert!(text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).all(|l| !l.contains("gone.geojson")), "{text}");
     assert!(!text.contains("It drew the map"), "a layer export draws no map: {text}");
     assert!(!text.contains("no longer there"), "{text}");
+    // A failed add may have changed the project part way: its comment says so.
+    assert!(text.contains("anything it changed before it failed isn't changed here"), "{text}");
 
     // Each line as the `run` tool takes it: a command id, then its parameters as JSON.
     let mut again = Session::new(Project::default());
@@ -193,6 +195,48 @@ fn a_session_script_keeps_undo_to_the_steps_it_makes() {
     assert_eq!(python.lines().filter(|l| l.starts_with("s.run(\"edit.undo\")")).count(), 1, "{python}");
     assert!(python.contains("# 5. edit.undo (") && python.contains("would take back or bring back a different one"), "{python}");
     assert!(!python.contains("hunter2"), "{python}");
+
+    // A script whose lines undo would take back its own lines' step: it is a comment.
+    let mut inner = Session::new(Project::default());
+    inner.log.push(e("project.new", json!({})));
+    inner.log.push(e("script.run", json!({"script": "map.new {\"name\":\"A\"}\nedit.undo"})));
+    let text = inner.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.lines().all(|l| l.starts_with('#') || !l.contains("edit.undo")), "{text}");
+    assert!(text.contains("# 2. script.run (") && text.contains("a script can't run it"), "{text}");
+}
+
+/// Only a file that isn't there is "no longer there": one that can't be looked at (here, a path
+/// under a file) isn't said to be gone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_session_script_says_gone_only_of_a_file_that_is_gone() {
+    use crate::project_log::LogEntry;
+    let dir = folder("gone");
+    let file = dir.join("points.geojson");
+    std::fs::write(&file, POINTS).unwrap();
+    let read = |path: &std::path::Path| LogEntry {
+        command: "layer.addData".into(),
+        params: json!({"path": path}),
+        ok: true,
+        project: "G".into(),
+        inputs: vec![rustgis_data::provenance::Fingerprint {
+            path: path.display().to_string(),
+            size: None,
+            modified_ns: None,
+            sha256: None,
+            hash_unavailable: None,
+            incomplete: None,
+        }],
+        ..Default::default()
+    };
+    let mut s = Session::new(Project::default());
+    s.log.push(LogEntry { command: "project.new".into(), ok: true, ..Default::default() });
+    s.log.push(read(&file.join("x")));
+    s.log.push(read(&dir.join("gone.geojson")));
+    let text = s.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(!text.contains("x, which is no longer there"), "{text}");
+    assert!(text.contains("gone.geojson, which is no longer there"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The script reads the session log, which holds the user's own commands: in the user's session

@@ -269,7 +269,8 @@ impl Walk {
         let step = self.step_of(e);
         // A step the session made and the script doesn't, as it made it.
         let made_differently = match &step {
-            Step::Comment { .. } => e.ok && !NOT_WORK.contains(&e.command.as_str()),
+            // A command that failed may have changed the project part way.
+            Step::Comment { .. } => (e.ok || changes_project(&e.command)) && !NOT_WORK.contains(&e.command.as_str()),
             Step::Lines(_) => true,
             Step::Run { .. } | Step::Note(_) => false,
         };
@@ -288,7 +289,8 @@ impl Walk {
         let with = |why: String| Step::Comment { why, cmd: Some((cmd.clone(), params.clone())) };
         if !e.ok {
             let error = e.error.as_deref().map(line).unwrap_or_default();
-            return with(format!("failed when it ran ({error})"));
+            let part = if changes_project(&cmd) { "; anything it changed before it failed isn't changed here" } else { "" };
+            return with(format!("failed when it ran ({error}){part}"));
         }
         if NOT_WORK.contains(&cmd.as_str()) {
             return with("it reads or writes the session's code or log, not its work".into());
@@ -320,7 +322,14 @@ impl Walk {
             if cmd == "script.run"
                 && let Some(lines) = params.get("script").and_then(Value::as_str)
             {
-                return Step::Lines(lines.to_string());
+                // An undo among them would take back a step of the script's own instead.
+                let undoes = lines
+                    .lines()
+                    .filter_map(crate::parameters::script_line)
+                    .any(|l| l.is_ok_and(|(id, _)| matches!(id.as_str(), "edit.undo" | "edit.redo")));
+                if !undoes {
+                    return Step::Lines(lines.to_string());
+                }
             }
             return with("a script can't run it: run it by itself".into());
         }
@@ -336,6 +345,11 @@ impl Walk {
         }
         Step::Run { notes, cmd, params }
     }
+}
+
+/// Whether `id` is a command that changes the project (an unknown one may).
+fn changes_project(id: &str) -> bool {
+    super::spec(id).is_none_or(crate::CommandSpec::changes_project)
 }
 
 /// Whether the log is on after `e`, a `project.logCommands` that ran well, when it was `was`.
@@ -378,46 +392,56 @@ fn writable_id(id: &str) -> bool {
 /// What is known of the files the log's entries read: looked at once each.
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "the browser has no files to look at"))]
-struct Files(HashMap<String, Option<(u64, Option<String>)>>);
+struct Files(HashMap<String, Look>);
+
+/// What a look at a file found.
+#[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "the browser has no files to look at"))]
+enum Look {
+    /// It is there, with its size and modification time.
+    There(u64, Option<String>),
+    /// It isn't there.
+    Gone,
+    /// It wasn't or couldn't be looked at (another error than its absence, a path that isn't a
+    /// full local one or that the log kept with a secret taken out, the browser).
+    Unknown,
+}
 
 impl Files {
-    /// The file's size and modification time now, or `None` when it isn't there. Only full local
-    /// paths as they were read are looked at (not one the log kept with a secret taken out); in the
-    /// browser, none.
     #[cfg(not(target_arch = "wasm32"))]
-    fn now(&mut self, path: &str) -> Option<Option<(u64, Option<String>)>> {
+    fn now(&mut self, path: &str) -> Look {
         if !std::path::Path::new(path).is_absolute() || path.contains("[REDACTED]") {
-            return None;
+            return Look::Unknown;
         }
-        Some(
-            self.0
-                .entry(path.to_string())
-                .or_insert_with(|| {
-                    std::fs::metadata(path).ok().map(|m| {
-                        let modified =
-                            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos().to_string());
-                        (m.len(), modified)
-                    })
-                })
-                .clone(),
-        )
+        self.0
+            .entry(path.to_string())
+            .or_insert_with(|| match std::fs::metadata(path) {
+                Ok(m) => {
+                    let modified =
+                        m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos().to_string());
+                    Look::There(m.len(), modified)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Look::Gone,
+                Err(_) => Look::Unknown,
+            })
+            .clone()
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn now(&mut self, _: &str) -> Option<Option<(u64, Option<String>)>> {
-        None
+    fn now(&mut self, _: &str) -> Look {
+        Look::Unknown
     }
 
     fn missing(&mut self, path: &str) -> bool {
-        matches!(self.now(path), Some(None))
+        matches!(self.now(path), Look::Gone)
     }
 
     fn changed(&mut self, read: &rustgis_data::provenance::Fingerprint) -> bool {
         match self.now(&read.path) {
-            Some(Some((size, modified))) => {
+            Look::There(size, modified) => {
                 read.size.is_some_and(|s| s != size) || read.modified_ns.as_ref().zip(modified.as_ref()).is_some_and(|(a, b)| a != b)
             }
-            _ => false,
+            Look::Gone | Look::Unknown => false,
         }
     }
 }
