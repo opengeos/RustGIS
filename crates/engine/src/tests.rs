@@ -37701,6 +37701,7 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
         other_family: 0,
     };
     let converted = ConvertedFile {
+        stamp: None,
         total: 66,
         skipped: vec!["late1".into(), "late2".into()],
         converted: vec![
@@ -37721,6 +37722,12 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
     assert!(said.iter().any(|t| t == &format!("{path}: 1 empty tables were left out")), "{said:?}");
     assert!(said.iter().any(|t| t.contains("added the first 64 of 66 tables")), "{said:?}");
     assert!(!said.iter().any(|t| t.contains("blank")), "an empty table isn't named: {said:?}");
+    // A file changed between converting its tables and adding them: refused, nothing added.
+    let changed = ConvertedFile { stamp: Some([None, None]), total: 1, skipped: Vec::new(), converted: Vec::new() };
+    let layers = s.map().layers.len();
+    let e = land_file_tables(&mut s, &json!({"database": database}), &db, changed).unwrap_err();
+    assert_eq!(e, format!("{path} changed while its tables were converted: add it again"));
+    assert_eq!(s.map().layers.len(), layers);
     std::fs::remove_dir_all(&dir).ok();
 }
 

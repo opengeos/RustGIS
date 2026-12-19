@@ -1466,6 +1466,8 @@ mod tests {
         assert!(app.reads.job.is_some(), "converted on a thread of its own");
         landed(&mut app, 60);
         assert!(app.session.map().layers.is_empty());
+        let named = missing.display().to_string();
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(&named)), "said: {:?}", app.session.notices.last());
         assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
         assert!(app.reads.job.is_none());
         // A read whose thread can't start isn't made on the frame instead: refused, to retry,

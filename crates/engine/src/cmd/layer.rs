@@ -6389,9 +6389,27 @@ type PreparedFile = Result<ConvertedFile, String>;
 /// how many there were before [`rustgis_data::source::duckdb::MAX_TABLES`] and the names past it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ConvertedFile {
+    /// The file (and its write-ahead log) as it was before converting: a file changed by the time
+    /// the tables land is refused, so the rows added always come with the file they came from.
+    pub(crate) stamp: Option<FileStamp>,
     pub(crate) total: usize,
     pub(crate) skipped: Vec<String>,
     pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<rustgis_data::source::duckdb::Output>)>,
+}
+
+/// A DuckDB file's size and time of change, and its `.wal`'s, if it has one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type FileStamp = [Option<(u64, std::time::SystemTime)>; 2];
+
+/// What [`FileStamp`] keeps of the DuckDB file `db` now (its `.wal` too, which [`file_stamp`] doesn't
+/// take for a sidecar); `None` for a database that isn't a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn duckdb_stamp(db: &rustgis_data::source::duckdb::Database) -> Option<FileStamp> {
+    let rustgis_data::source::duckdb::Database::File(f) = db else { return None };
+    let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let mut wal = f.clone().into_os_string();
+    wal.push(".wal");
+    Some([stamp(f), stamp(std::path::Path::new(&wal))])
 }
 
 /// The key of `layer.addDatabase`'s read made ahead. It holds the address with its secrets left
@@ -6501,7 +6519,9 @@ fn database_names(db: &rustgis_data::source::duckdb::Database) -> (String, Strin
 /// Lists a database's tables with a geometry column (or the one `wanted` names) and converts each
 /// into GeoParquet in the cache, without the session: where the command runs, or on the desktop's
 /// read thread ([`add_database_ahead`], #4605), Cancel looked at between tables. One table's
-/// failure is the add's error; one of several is kept for [`land_file_tables`] to say.
+/// failure is the add's error; one of several is kept for [`land_file_tables`] to say. The tables
+/// are converted one after another, as before: each is a run of the `duckdb` program, which takes
+/// the memory and threads a table needs, so several at once would compete for them.
 #[cfg(not(target_arch = "wasm32"))]
 fn convert_file_tables(
     db: &rustgis_data::source::duckdb::Database,
@@ -6525,6 +6545,7 @@ fn convert_file_tables(
     let skipped: Vec<String> =
         if total > duckdb::MAX_TABLES { tables.split_off(duckdb::MAX_TABLES).iter().map(|t| t.label()).collect() } else { Vec::new() };
     let single = tables.len() == 1;
+    let stamp = duckdb_stamp(db);
     let mut converted = Vec::with_capacity(tables.len());
     for t in tables {
         rustgis_data::progress::check().map_err(err)?;
@@ -6534,7 +6555,7 @@ fn convert_file_tables(
         }
         converted.push((t, out));
     }
-    Ok(ConvertedFile { total, skipped, converted })
+    Ok(ConvertedFile { stamp, total, skipped, converted })
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -6545,7 +6566,10 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (path, original) = database_names(db);
     let path = path.as_str();
-    let ConvertedFile { total, skipped, converted } = c;
+    let ConvertedFile { stamp, total, skipped, converted } = c;
+    if stamp.is_some() && stamp != duckdb_stamp(db) {
+        return Err(format!("{path} changed while its tables were converted: add it again"));
+    }
     let mut parts = Vec::new();
     let mut empty = 0usize;
     for (t, out) in converted {
