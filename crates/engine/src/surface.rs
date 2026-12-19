@@ -71,7 +71,7 @@ impl crate::Session {
             .map(|c| (c.id, c.label));
         let ids = rustgis_data::suggest::closest(id, candidates, rustgis_data::suggest::MAX);
         let first = ids.first().and_then(|top| self.registry.get(top)).map(brief_keys).unwrap_or_default();
-        rustgis_data::suggest::did_you_mean_or_search(&ids, &first, "command", "search_commands")
+        rustgis_data::suggest::did_you_mean_or_search(&ids, &first, "command", "search_commands, or info.commands outside an agent")
     }
 }
 
@@ -142,7 +142,7 @@ mod tests {
         assert!(!s.can_undo(), "a suggestion never runs");
         let err = s.run("qqqq", &json!({})).unwrap_err();
         assert!(
-            err.ends_with("unknown command 'qqqq'; no command has a close name. Search the commands by what they do (search_commands)."),
+            err.ends_with("unknown command 'qqqq'; no command has a close name. Search the commands by what they do (search_commands, or info.commands outside an agent)."),
             "nothing close, no names: {err}"
         );
         // A script's line says the same.
