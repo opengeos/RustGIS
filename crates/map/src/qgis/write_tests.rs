@@ -253,7 +253,11 @@ fn every_setting_left_out_or_approximated_is_said() {
     l.priority = 2;
     l.renderer = Renderer::Unique {
         field: String::new(),
-        classes: vec![("a\u{1}b".into(), Symbol::default_for(GeometryType::Polygon, 0))],
+        classes: vec![
+            ("a\u{1}b".into(), Symbol::default_for(GeometryType::Polygon, 0)),
+            ("c\u{FFFF}".into(), Symbol::default_for(GeometryType::Polygon, 2)),
+            (String::new(), Symbol::default_for(GeometryType::Polygon, 3)),
+        ],
         other: Symbol::default_for(GeometryType::Polygon, 1),
         ramp: Default::default(),
         class_labels: Default::default(),
@@ -274,7 +278,10 @@ fn every_setting_left_out_or_approximated_is_said() {
         assert!(has(LossCode::DroppedQgisExport, start), "{start}: {said:?}");
     }
     assert!(has(LossCode::ApproximatedQgisExport, "class values or labels with control characters"), "{said:?}");
-    assert!(!written.text.contains('\u{1}'), "XML 1.0 can't hold it");
+    assert!(!written.text.contains('\u{1}') && !written.text.contains('\u{FFFF}'), "XML 1.0 can't hold them");
+    // A class of the empty value would be QGIS's rest: left out, said.
+    assert!(has(LossCode::DroppedQgisExport, "its class of the value \"\""), "{said:?}");
+    assert_eq!(written.text.matches("<category value=\"\"").count(), 1, "the rest only: {}", written.text);
 
     // An image marker is written as a circle.
     let mut p = layer(GeometryType::Point);
@@ -285,11 +292,46 @@ fn every_setting_left_out_or_approximated_is_said() {
         "{:?}",
         codes(&written)
     );
-    assert!(
-        written.text.contains("<Option name=\"name\" type=\"QString\" value=\"circle\"/>") || written.text.contains("value=\"circle\""),
-        "{}",
-        written.text
-    );
+    assert!(written.text.contains("<Option name=\"name\" type=\"QString\" value=\"circle\"/>"), "{}", written.text);
+}
+
+/// A dash pattern of an odd count of steps is drawn twice over: written so, it reads back as drawn.
+#[test]
+fn an_odd_dash_pattern_is_written_as_drawn() {
+    let mut l = layer(GeometryType::Polyline);
+    let dash = Dash::new(&[6.0, 3.0, 1.5]).unwrap();
+    l.line_strokes = vec![LineStroke { dash: Some(dash), ..LineStroke::default() }];
+    let (back, _) = round_trip(&l);
+    let steps: Vec<f32> = back.line_strokes.iter().find_map(|s| s.dash).map(|d| d.steps().to_vec()).unwrap_or_default();
+    assert_eq!(steps.len(), 6, "{steps:?}");
+    assert!(steps.iter().zip(dash.even_steps()).all(|(a, b)| close(*a, b)), "{steps:?}");
+}
+
+/// A style past the room it may take is stopped, not written whole.
+#[test]
+fn a_style_past_its_room_is_stopped() {
+    let mut l = layer(GeometryType::Point);
+    let a = Symbol::default_for(GeometryType::Point, 0);
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: (0..200).map(|i| (i.to_string(), a)).collect(),
+        other: a,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: false,
+    };
+    let whole = write_style(&l).unwrap().text.len();
+    assert!(write_style_within(&l, whole - 1).unwrap().is_none());
+    assert!(write_style_within(&l, 4_000).unwrap().is_none());
+    assert_eq!(write_style_within(&l, whole).unwrap().map(|w| w.text.len()), Some(whole));
 }
 
 /// The rest switched off is still drawn by RustGIS when its symbol draws (it's left out of point

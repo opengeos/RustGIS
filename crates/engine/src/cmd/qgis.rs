@@ -3658,6 +3658,31 @@ pub(crate) fn style_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWo
     Some(super::reads::ahead("Import QGIS Style", ahead_key(id), move || StyleAhead { read: read_style_file(&p, &layer), layer }))
 }
 
+/// `style.exportQgis`: a feature layer's look written as a QGIS layer style (`.qml`), saying
+/// what the style couldn't hold, each with its loss code (#882 piece 14a).
+fn export_style(s: &mut Session, p: &Value) -> CmdResult {
+    super::exports::file_command(s, "style.exportQgis", p, |s, out| {
+        let (_, bytes, notes) = style_file(s, p, out)?;
+        let listed: Vec<Value> = notes.iter().map(|n| json!({"text": n.text, "loss": n.loss.map(|c| c.spec().id)})).collect();
+        Ok(super::exports::Made { notes, ..super::exports::Made::new(bytes, json!({"path": out.path, "notes": listed})) })
+    })
+}
+
+/// The layer `p` names, its look as a QGIS layer style: its name, the file, and what the style
+/// couldn't hold, each note after the layer's name. For `style.exportQgis` and Save As's
+/// `qgisStyle` item; stopped as soon as it passes `out`'s room.
+pub(crate) fn style_file(
+    s: &Session,
+    p: &Value,
+    out: super::exports::Output<'_>,
+) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no such layer")?;
+    let written = qgis::write_style_within(layer, out.most())?.ok_or_else(|| out.refusal())?;
+    let notes = written.notes.prefixed(&rustgis_data::loss::shown(&layer.name));
+    Ok((layer.name.clone(), written.text.into_bytes(), notes))
+}
+
 /// Imports a QGIS style onto a layer. Its reads are made before it runs where the app can make
 /// them on a thread of its own ([`super::reads`]: the desktop app, with Cancel, no progress count;
 /// the style is applied only when they are done, so a cancelled import leaves the layer as it was);
@@ -3666,27 +3691,6 @@ pub(crate) fn style_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWo
 /// parsed within [`MAX_XML`], and its raster image and SVG markers' images within [`MARKER_READ_BYTES`],
 /// each file read once and decoded once to check it (see [`marker_images`] and [`marker_image`]).
 /// Cancel is looked at before each image: the file's one read and the XML's one parse don't.
-/// `style.exportQgis`: a feature layer's look written as a QGIS layer style (`.qml`), saying
-/// what the style couldn't hold, each with its loss code (#882 piece 14a).
-fn export_style(s: &mut Session, p: &Value) -> CmdResult {
-    super::exports::file_command(s, "style.exportQgis", p, |s, out| {
-        let (_, bytes, notes) = style_file(s, p)?;
-        let listed: Vec<Value> = notes.iter().map(|n| json!({"text": n.text, "loss": n.loss.map(|c| c.spec().id)})).collect();
-        Ok(super::exports::Made { notes, ..super::exports::Made::new(bytes, json!({"path": out.path, "notes": listed})) })
-    })
-}
-
-/// The layer `p` names, its look as a QGIS layer style: its name, the file, and what the style
-/// couldn't hold, each note after the layer's name. For `style.exportQgis` and Save As's
-/// `qgisStyle` item.
-pub(crate) fn style_file(s: &Session, p: &Value) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
-    let id = s.layer_id(p)?;
-    let layer = s.map().layer(id).ok_or("no such layer")?;
-    let written = qgis::write_style(layer)?;
-    let notes = written.notes.prefixed(&rustgis_data::loss::shown(&layer.name));
-    Ok((layer.name.clone(), written.text.into_bytes(), notes))
-}
-
 fn import_style(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let name = s.map().layer(id).map(|l| l.name.clone()).ok_or("no such layer")?;

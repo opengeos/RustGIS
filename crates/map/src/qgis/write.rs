@@ -54,6 +54,12 @@ impl Said {
 
 /// `layer`'s style as a QGIS layer style: refused for a raster, whose colouring isn't written yet.
 pub fn write_style(layer: &Layer) -> Result<Written, String> {
+    write_style_within(layer, usize::MAX)?.ok_or_else(|| "the style would be too large".into())
+}
+
+/// [`write_style`], stopped (`None`) as soon as the text passes `most` bytes: a layer of many
+/// classes isn't written whole to be refused after.
+pub fn write_style_within(layer: &Layer, most: usize) -> Result<Option<Written>, String> {
     if layer.raster.is_some() {
         return Err("a raster layer's style can't be exported as a QGIS style yet: only feature layers' can".into());
     }
@@ -79,13 +85,15 @@ pub fn write_style(layer: &Layer) -> Result<Written, String> {
         qgis_scale(layer.min_scale),
         qgis_scale(layer.max_scale),
     );
-    renderer(&mut out, layer, g, &mut said);
+    if !renderer(&mut out, layer, g, &mut said, most) {
+        return Ok(None);
+    }
     let _ = writeln!(out, "  <blendMode>{}</blendMode>", blend_mode(layer.blend));
     out.push_str("  <featureBlendMode>0</featureBlendMode>\n");
     let _ = writeln!(out, "  <layerOpacity>{}</layerOpacity>", num(f64::from(1.0 - layer.transparency.clamp(0.0, 100.0) / 100.0)));
     let _ = writeln!(out, "  <layerGeometryType>{}</layerGeometryType>", geometry_code(g));
     out.push_str("</qgis>\n");
-    Ok(Written { text: out, notes: said.notes })
+    Ok((out.len() <= most).then_some(Written { text: out, notes: said.notes }))
 }
 
 /// What of `layer` the style doesn't hold yet, each said.
@@ -139,15 +147,20 @@ fn left_out(layer: &Layer, said: &mut Said) {
     }
 }
 
-/// Says `text` (a class value or label) loses the control characters XML can't hold.
+/// Whether XML 1.0 can hold `c` (as itself or as a character reference).
+fn xml_char(c: char) -> bool {
+    !((c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t')) && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// Says `text` (a class value or label) loses the characters XML can't hold.
 fn say_control(text: &str, said: &mut Said) {
-    if text.chars().any(|c| (c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t')) {
+    if text.chars().any(|c| !xml_char(c)) {
         said.approximated("class values or labels with control characters, which a QGIS style can't hold, written without them");
     }
 }
 
-/// The renderer: `<renderer-v2>` with its symbols.
-fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said) {
+/// The renderer: `<renderer-v2>` with its symbols; false, stopped, once it passes `most` bytes.
+fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, most: usize) -> bool {
     let levels = u8::from(layer.stroke_levels);
     let open = |out: &mut String, kind: &str, attr: Option<&str>| {
         let attr = attr.map(|a| format!(" attr=\"{}\"", esc(a))).unwrap_or_default();
@@ -157,6 +170,12 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said) {
         );
     };
     let mut symbols: Vec<String> = Vec::new();
+    // The bytes of the symbols written so far.
+    let mut held = 0usize;
+    let mut room = |out: &String, symbols: &[String]| {
+        held += symbols.last().map_or(0, String::len);
+        out.len().saturating_add(held) <= most
+    };
     match &layer.renderer {
         Renderer::Single(s) => {
             open(out, "singleSymbol", None);
@@ -202,6 +221,12 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said) {
                 if !seen.insert(value.as_str()) {
                     continue;
                 }
+                // QGIS (and Import QGIS Style) takes a category of an empty value, or of NULL, as
+                // the rest of the values: such a class can't be written as one.
+                if value.is_empty() || value == "NULL" {
+                    said.dropped(format!("its class of the value \"{value}\", which QGIS reads as all other values"));
+                    continue;
+                }
                 let strokes = class_strokes.get(value).unwrap_or(&layer.line_strokes);
                 let fills = class_fills.get(value).unwrap_or(&layer.fill_layers);
                 let label = class_labels.get(value).unwrap_or(value);
@@ -216,6 +241,9 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said) {
                     symbols.len(),
                 );
                 symbols.push(symbol(layer, g, s, strokes, fills, said));
+                if !room(out, &symbols) {
+                    return false;
+                }
             }
             // QGIS's category of no value takes every other value. The rest switched off is left out
             // only when it draws nothing: RustGIS still draws it otherwise (as a class switched off).
@@ -259,6 +287,9 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said) {
                     symbols.len(),
                 );
                 symbols.push(symbol(layer, g, s, strokes, fills, said));
+                if !room(out, &symbols) {
+                    return false;
+                }
                 lo = *b;
             }
             out.push_str("    </ranges>\n");
@@ -270,6 +301,7 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said) {
     }
     out.push_str("    </symbols>\n");
     out.push_str("  </renderer-v2>\n");
+    out.len() <= most
 }
 
 /// Whether a class draws anything: its symbol, or a stack of its own. A class switched off (its
@@ -429,7 +461,7 @@ fn simple_line(st: &LineStroke, s: &Symbol) -> Vec<(&'static str, String)> {
     match st.dash {
         Some(d) => {
             props.push(("use_custom_dash", "1".into()));
-            props.push(("customdash", d.steps().iter().map(|v| mm(*v)).collect::<Vec<_>>().join(";")));
+            props.push(("customdash", d.even_steps().iter().map(|v| mm(*v)).collect::<Vec<_>>().join(";")));
             props.push(("customdash_unit", "MM".into()));
         }
         None => props.push(("use_custom_dash", "0".into())),
@@ -571,7 +603,7 @@ fn esc(s: &str) -> String {
             '\r' => out.push_str("&#13;"),
             '\t' => out.push_str("&#9;"),
             // Characters XML 1.0 can't hold at all.
-            c if (c as u32) < 0x20 => {}
+            c if !xml_char(c) => {}
             c => out.push(c),
         }
     }

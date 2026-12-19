@@ -2306,7 +2306,7 @@ fn item_output_within(
         }
         "toneCurve" => super::raster::curve_file(s, p)?,
         "qgisStyle" => {
-            let (name, bytes, notes) = super::qgis::style_file(s, p)?;
+            let (name, bytes, notes) = super::qgis::style_file(s, p, out)?;
             construction_notes.extend(notes);
             (name, bytes)
         }
