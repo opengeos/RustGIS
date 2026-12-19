@@ -1356,11 +1356,8 @@ fn search_commands(s: &Session, a: &Value) -> Result<Value, String> {
         hits.sort_by_key(|(sc, c)| (std::cmp::Reverse(*sc), c.params.len()));
         out.insert("matches".into(), json!(hits.len()));
         let hits = hits.into_iter().take(limit).map(|(_, c)| {
-            let keys = match rustgis_engine::surface::keys(c) {
-                // A description that names no keys (prose) is shown as it is.
-                k if k.is_empty() && c.param_keys().is_none() => c.params.to_string(),
-                k => k,
-            };
+            // Only keys: a description that names none (prose) gives none here, and `ids` gives it.
+            let keys = rustgis_engine::surface::keys(c);
             json!({"id": c.id, "label": c.label, "keys": clip_signature(&keys, MAX_KEYS), "changesProject": c.changes_project()})
         });
         out.insert("commands".into(), Value::Array(hits.collect()));

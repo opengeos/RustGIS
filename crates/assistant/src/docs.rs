@@ -246,7 +246,9 @@ pub fn search_with(query: &str, limit: usize, skills: &[Skill]) -> Result<Value,
             }
             // Sections holding every word come first.
             let score = score + if matched == words.len() { 20 } else { 0 };
-            let url = if heading.is_empty() || heading == title { page_url.clone() } else { format!("{page_url}#{}", slug(heading)) };
+            // A skill's address is its resource's, which has no sections: `section` names the one hit.
+            let whole = heading.is_empty() || heading == title || path.starts_with(SKILLS);
+            let url = if whole { page_url.clone() } else { format!("{page_url}#{}", slug(heading)) };
             hits.push((score, json!({"page": path, "title": title, "section": heading, "url": url, "snippet": snippet(body, &words)})));
         }
     }

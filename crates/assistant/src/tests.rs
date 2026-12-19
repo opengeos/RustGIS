@@ -1974,6 +1974,14 @@ fn mcp_docs_tools_reach_the_enabled_skills() {
     assert!(!err, "{text}");
     let found: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(found["results"][0]["page"], "skills/mine", "{text}");
+    // Its address reads as it is given: the section is a field of its own.
+    assert_eq!(
+        (found["results"][0]["url"].as_str(), found["results"][0]["section"].as_str()),
+        (Some("rustgis://skills/mine"), Some("Steps")),
+        "{text}"
+    );
+    let r = rpc(&server, &mut s, "resources/read", json!({"uri": found["results"][0]["url"]}));
+    assert!(r["contents"][0]["text"].as_str().is_some_and(|t| t.contains("zanzibarish")), "{r}");
     for skill in crate::skills::built_in() {
         let (err, text) = call_tool(&server, &mut s, "read_doc", json!({"page": format!("skills/{}", skill.name)}));
         assert!(!err, "{}: {text}", skill.name);
