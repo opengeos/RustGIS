@@ -3204,19 +3204,13 @@ impl SourceLayer {
     /// The extent to read for a view, or `None` when the window serves it. `own` is the view in
     /// map units with the map's projection, given when the map is in the source's own system: the
     /// window is then read and kept in map units too, its longitude/latitude extent the place of
-    /// that box there. `reach` is how far past the view the layer draws, as a fraction of the
-    /// view's size (0 for a layer drawing nothing past it): a drop shadow or glow casts onto the
-    /// view from features just past its edge (#4613), so the window is reused only while it
-    /// holds the view grown by it, and a new read is made for that grown view.
-    pub fn wanted_in(&self, view: &Extent, own: Option<(&Flat, Extent)>, reach: f64) -> Option<Wanted> {
-        let reach = if reach.is_finite() { reach.max(0.0) } else { 0.0 };
-        let v = clamp_world(&view.padded(reach, 0.0));
+    /// that box there.
+    pub fn wanted_in(&self, view: &Extent, own: Option<(&Flat, Extent)>) -> Option<Wanted> {
+        let v = clamp_world(view);
         if v.is_empty() {
             return None;
         }
-        let own = own
-            .map(|(flat, o)| (flat, o.padded(reach, 0.0)))
-            .filter(|(_, o)| !o.is_empty() && [o.min_x, o.min_y, o.max_x, o.max_y].iter().all(|n| n.is_finite()));
+        let own = own.filter(|(_, o)| !o.is_empty() && [o.min_x, o.min_y, o.max_x, o.max_y].iter().all(|n| n.is_finite()));
         // A view past the world (zoomed out) reads the world, as in longitude/latitude: clamped to
         // the world's box in map units, or read in longitude/latitude where the map can't place
         // the world (a system for an area).
@@ -4003,7 +3997,7 @@ mod tests {
         let rows = |min_x: f64, max_x: f64| Extent::new(min_x, -5.0, max_x, 5.0);
         let mut layer = super::SourceLayer::default();
         // The first read for the view 0 to 30: the view padded by half its size either way.
-        let first = layer.wanted_in(&rows(0.0, 30.0), None, 0.0).expect("a first read");
+        let first = layer.wanted_in(&rows(0.0, 30.0), None).expect("a first read");
         assert_eq!(first.extent.min_x, -15.0);
         assert_eq!(first.extent.max_x, 45.0);
         layer.window = Some(super::Window {
@@ -4016,17 +4010,15 @@ mod tests {
             narrowed: None,
             own: None,
         });
-        // Panned to 14.75 to 44.75: a shadow reaching 10 (a third of the view) comes from as far
-        // as 54.75, past the window's 45.
+        // Panned to 14.75 to 44.75: a shadow reaching 10 to the right comes from as far as 54.75,
+        // past the window's 45.
         let panned = rows(14.75, 44.75);
-        assert!(layer.wanted_in(&panned, None, 0.0).is_none(), "without a shadow the window still serves it");
-        let again = layer.wanted_in(&panned, None, 10.0 / 30.0).expect("a shadow reads again");
+        assert!(layer.wanted_in(&panned, None).is_none(), "without a shadow the window still serves it");
+        let grown = rows(14.75, 54.75);
+        let again = layer.wanted_in(&grown, None).expect("a shadow reaching past the window reads again");
         assert!(again.extent.max_x >= 54.75, "the new read holds the features casting onto the view: {:?}", again.extent);
         // A shadow that stays within the window keeps it.
-        assert!(layer.wanted_in(&panned, None, 0.005).is_none());
-        // A non-finite or negative reach is none.
-        assert!(layer.wanted_in(&panned, None, f64::NAN).is_none());
-        assert!(layer.wanted_in(&panned, None, -1.0).is_none());
+        assert!(layer.wanted_in(&rows(14.75, 44.9), None).is_none());
     }
 
     fn a_window(west: f64) -> super::Window {

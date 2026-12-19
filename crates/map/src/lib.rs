@@ -1058,21 +1058,14 @@ impl Layer {
     /// read, and starts one when the view has moved beyond what was read. With `block`, reads in
     /// place and waits (for exports). Returns whether a read is still running.
     pub fn sync_source(&mut self, view: &Extent, block: bool) -> bool {
-        self.sync_source_with(view, None, 0.0, block, &rustgis_data::query::Env::default())
+        self.sync_source_with(view, None, block, &rustgis_data::query::Env::default())
     }
 
     /// Updates the source window, using the page when its definition query depends on it. `own`
     /// is the view in map units with the map's system: taken when the source, once open, is in
     /// that system and tests its features against a box there
     /// (`FeatureSource::reads_own_box`).
-    fn sync_source_with(
-        &mut self,
-        view: &Extent,
-        own: Option<&MapView<'_>>,
-        reach: f64,
-        block: bool,
-        env: &rustgis_data::query::Env,
-    ) -> bool {
+    fn sync_source_with(&mut self, view: &Extent, own: Option<&MapView<'_>>, block: bool, env: &rustgis_data::query::Env) -> bool {
         let Some(src) = &mut self.source else { return false };
         if !src.is_open() {
             // Opened once after a project loads; a failure is kept, not retried every frame.
@@ -1171,7 +1164,7 @@ impl Layer {
         // Decided now that the source is open: one opened in this very call (an export waiting for
         // it) reads in map units from its first window.
         let own = own.filter(|m| src.reads_own_box() && src.coord_crs() == m.system).map(|m| (m.flat, m.view));
-        if let Some(wanted) = src.wanted_in(view, own, reach) {
+        if let Some(wanted) = src.wanted_in(view, own) {
             src.start_wanted(wanted, block);
             match src.poll(block) {
                 source::Polled::Done(window, batch) => {
@@ -1849,21 +1842,6 @@ impl Layer {
             Some(r) if scale.is_finite() && scale > 0.0 => (r / scale).clamp(SIZE_FACTORS.0, SIZE_FACTORS.1) as f32,
             _ => 1.0,
         }
-    }
-
-    /// How far past the map, in points, the layer's drop shadow and outer glow reach onto it (0
-    /// with neither), at a scale: the larger of the two, their offset, spread and blur, with room
-    /// for the blur's tail and the layer's symbol size factor. Features that far past the view
-    /// still draw onto it.
-    pub fn beneath_reach_points(&self, scale: f64) -> f64 {
-        let held = |v: f64| if v.is_finite() { v } else { 0.0 };
-        let shadow = self
-            .shadow
-            .map(|s| s.drawn())
-            .filter(|s| s.opacity > 0.0)
-            .map_or(0.0, |s| held(s.dx).abs().max(held(s.dy).abs()) + held(s.blur) * 1.5 + 1.0);
-        let glow = self.glow.map(|g| g.drawn()).filter(|g| g.opacity > 0.0).map_or(0.0, |g| held(g.spread) + held(g.blur) * 1.5 + 1.0);
-        shadow.max(glow) * f64::from(self.size_factor(scale).max(1.0))
     }
 
     /// Whether some feature may be drawn with stacked strokes ([`Layer::strokes`]).
@@ -5343,20 +5321,20 @@ impl Map {
         block: bool,
         env: &rustgis_data::query::Env,
     ) -> bool {
-        self.sync_sources_reaching(view, own, scale, 0.0, block, env)
+        self.sync_sources_reaching(view, own, scale, block, env, |_| None)
     }
 
-    /// [`Map::sync_sources_in`] for a view whose layers draw their shadows and glows past it:
-    /// `per_point` is how much of the view's size (its shorter side) a point is, so a layer's
-    /// window holds the features just past the view that cast onto it (#4613). 0: none.
+    /// [`Map::sync_sources_in`] for a view whose layers draw past it (drop shadows and outer
+    /// glows, #4613): `reach_view` may return a grown `(lonlat, own)` extent for a layer whose
+    /// effect reaches past the view, or `None` to keep `(view, own)` as given.
     pub fn sync_sources_reaching(
         &mut self,
         view: &Extent,
         own: Option<&Extent>,
         scale: f64,
-        per_point: f64,
         block: bool,
         env: &rustgis_data::query::Env,
+        mut reach_view: impl FnMut(&Layer) -> Option<(Extent, Option<Extent>)>,
     ) -> bool {
         if self.reads_left {
             return false;
@@ -5411,9 +5389,13 @@ impl Map {
         let flat = self.flat();
         // The view in map units with the map's system, for each layer to take once its source is
         // open and says its own system ([`Layer::sync_source_with`]).
-        let own = own.and_then(|o| Self::own_system_of(&flat, &self.projection).map(|system| MapView { flat: &flat, system, view: *o }));
+        let own_sys = Self::own_system_of(&flat, &self.projection);
         for l in self.layers.iter_mut().filter(|l| l.is_streamed() && l.visible && l.in_scale_range(scale) && !held.contains(&l.id)) {
-            pending |= l.sync_source_with(view, own.as_ref(), l.beneath_reach_points(scale) * per_point, block, env);
+            let grown = reach_view(l);
+            let l_view = grown.as_ref().map_or(view, |(v, _)| v);
+            let l_own_ext = grown.as_ref().map_or(own.copied(), |(_, o)| *o);
+            let l_own = l_own_ext.and_then(|o| own_sys.map(|system| MapView { flat: &flat, system, view: o }));
+            pending |= l.sync_source_with(l_view, l_own.as_ref(), block, env);
         }
         // A view kept for its frames fits in what its share leaves beside the rows it holds now,
         // hidden or not: a share shrunk by another streamed layer, or a larger view installed,
@@ -8302,7 +8284,7 @@ mod tests {
                 page: Some(std::sync::Arc::new(rustgis_data::query::SeriesPage { feature_id: 1, name: number.to_string(), number })),
                 ..Default::default()
             };
-            l.sync_source_with(&view, None, 0.0, true, &env);
+            l.sync_source_with(&view, None, true, &env);
             assert_eq!(l.dataset.features.len(), 1);
             assert_eq!(l.dataset.value(0, 0), &Value::Int(number as i64 - 1));
             assert_eq!(l.drawn_rows_with(1e6, &env), [true]);
