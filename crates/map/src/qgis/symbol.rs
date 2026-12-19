@@ -1216,7 +1216,7 @@ fn along(
     let base = LineMarkers {
         at,
         interval: size(p, "interval", reference, layer, report).unwrap_or(3.0 * 96.0 / 25.4),
-        offset_along: offset(p, "offset_along_line", reference, layer, report).unwrap_or(0.0),
+        offset_along: held_offset(whole_offset(p, "offset_along_line", reference, layer, report), MAX_MARKER_INTERVAL, layer, report),
         rotate: prop(p, "rotate") != Some("0"),
         // QGIS's default stretch is 4 mm.
         // (Its unit is `average_angle_unit`, not the `_length_unit` `size` would look for.)
@@ -1227,7 +1227,7 @@ fn along(
             .unwrap_or(4.0 * 96.0 / 25.4),
         ..LineMarkers::default()
     };
-    let across = offset(p, "offset", reference, layer, report).unwrap_or(0.0);
+    let across = whole_offset(p, "offset", reference, layer, report);
     let pass = pass_of(l, levels, layer, report);
     let Some(sym) = l.children().find(|c| c.has_tag_name("symbol")) else { return Vec::new() };
     let alpha = sym.attribute("alpha").and_then(|a| a.trim().parse::<f32>().ok()).filter(|a| a.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
@@ -1262,7 +1262,7 @@ fn along(
             if alpha < 1.0 && st.markers.is_some_and(|m| matches!(m.mark, LineMark::Marker(Marker::Picture(_)))) {
                 report.approximated(layer, SEE_THROUGH_IMAGES);
             }
-            st.offset += across;
+            st.offset = held_offset(f64::from(st.offset) + across, MAX_STROKE_OFFSET, layer, report);
             st.level = pass;
             st.color = st.color.map(fade);
             if let Some(m) = &mut st.markers {
@@ -1344,12 +1344,13 @@ fn marker_mark(
     let markers = LineMarkers {
         mark: LineMark::Marker(shape),
         size: size(p, "size", reference, layer, report).unwrap_or(2.0 * 96.0 / 25.4),
-        offset_along: held_offset(f64::from(base.offset_along) + f64::from(along_x), MAX_MARKER_INTERVAL, layer, report),
+        offset_along: held_offset(f64::from(base.offset_along) + along_x, MAX_MARKER_INTERVAL, layer, report),
         angle: prop(p, "angle").and_then(|a| a.trim().parse::<f32>().ok()).unwrap_or(0.0),
         outline,
         ..base
     };
-    Some(LineStroke { color: Some(fill), width: Some(width), offset: across, markers: Some(markers), ..LineStroke::default() })
+    // (Its offset across, held with the line's own where they add up.)
+    Some(LineStroke { color: Some(fill), width: Some(width), offset: across as f32, markers: Some(markers), ..LineStroke::default() })
 }
 
 /// A hashed line's line layer `class` (its settings `p`; the hashed line's `hp`) as a stroke of
@@ -1388,7 +1389,7 @@ fn hash_mark(
 /// A marker's offset (`offset`, "x,y" in its unit) along and across the line, in points: when it
 /// turns with the line its x runs along it and its y to the right of it; when it doesn't, taken
 /// the same way (noted).
-fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, layer: &str, report: &mut Report) -> (f32, f32) {
+fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, layer: &str, report: &mut Report) -> (f64, f64) {
     let Some((x, y)) = prop(p, "offset").and_then(|o| o.split_once(',')) else { return (0.0, 0.0) };
     let parse = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
     let (x, y) = (parse(x), parse(y));
@@ -1399,10 +1400,8 @@ fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, l
         report.approximated(layer, "offsets of upright markers along lines, taken along and across the line");
     }
     let unit = prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT));
-    (
-        super::in_points(x, unit, reference, layer, report) as f32,
-        held_offset(super::in_points(y, unit, reference, layer, report), MAX_STROKE_OFFSET, layer, report),
-    )
+    // Held where they add up to the mark's place, with the line's own.
+    (super::in_points(x, unit, reference, layer, report), super::in_points(y, unit, reference, layer, report))
 }
 
 /// `still`: the layer's markers turn by a field, but this symbol's don't.
@@ -1753,14 +1752,31 @@ fn point_offset(
     )
 }
 
-/// A mark's offset `v` (points) held to `most` either way, as RustGIS puts a mark no farther;
-/// one cut (or not a number, drawn at none) is said.
+/// A mark's offset `v` (points) held to `most` either way, as RustGIS puts a mark no farther
+/// (one past it, infinite too, at `most`); one cut, or not a number (drawn at none), is said.
 fn held_offset(v: f64, most: f32, layer: &str, report: &mut Report) -> f32 {
-    let kept = if v.is_finite() { (v as f32).clamp(-most, most) } else { 0.0 };
-    if !v.is_finite() || (f64::from(kept) - v).abs() > 1e-3 {
-        report.approximated(layer, "markers' offsets past the farthest RustGIS puts a mark, drawn at it");
+    if v.is_nan() {
+        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedMarkOffset, "markers' offsets that aren't numbers, drawn at none");
+        return 0.0;
+    }
+    let kept = v.clamp(-f64::from(most), f64::from(most)) as f32;
+    if (f64::from(kept) - v).abs() > 1e-3 {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            LossCode::ApproximatedMarkOffset,
+            "markers' offsets past the farthest RustGIS puts a mark, drawn at it",
+        );
     }
     kept
+}
+
+/// An offset setting `k` (with its `k_unit`) of a symbol layer in points, not held: a mark's is
+/// held with the rest of its offset ([`held_offset`]).
+fn whole_offset(p: &[(String, String)], k: &str, reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
+    let Some(v) = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) else { return 0.0 };
+    let unit = prop(p, &format!("{k}_unit")).or(prop(p, SYMBOL_UNIT));
+    super::in_points(v, unit, reference, layer, report)
 }
 
 /// Whether `node`'s image path (`name`) is set by a field or an expression.

@@ -678,24 +678,33 @@ fn fills_under_no_fill_and_small_dots_are_written_as_drawn() {
 /// within is read as is, unsaid.
 #[test]
 fn a_marker_lines_offset_past_the_farthest_is_said() {
-    let read = |offset: &str| {
+    let read = |offset: &str, line_offset: &str| {
         let qml = format!(
-            r#"<qgis version="3.40.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="line" name="0" alpha="1"><layer class="MarkerLine" enabled="1"><Option type="Map"><Option name="interval" type="QString" value="10"/><Option name="placements" type="QString" value="Interval"/><Option name="rotate" type="QString" value="1"/></Option><symbol type="marker" name="@0@0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" type="QString" value="circle"/><Option name="color" type="QString" value="200,0,0,255"/><Option name="size" type="QString" value="2"/><Option name="offset" type="QString" value="{offset}"/><Option name="offset_unit" type="QString" value="Pixel"/></Option></layer></symbol></layer></symbol></symbols></renderer-v2></qgis>"#
+            r#"<qgis version="3.40.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="line" name="0" alpha="1"><layer class="MarkerLine" enabled="1"><Option type="Map"><Option name="interval" type="QString" value="10"/><Option name="placements" type="QString" value="Interval"/><Option name="rotate" type="QString" value="1"/><Option name="offset" type="QString" value="{line_offset}"/><Option name="offset_unit" type="QString" value="Pixel"/></Option><symbol type="marker" name="@0@0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" type="QString" value="circle"/><Option name="color" type="QString" value="200,0,0,255"/><Option name="size" type="QString" value="2"/><Option name="offset" type="QString" value="{offset}"/><Option name="offset_unit" type="QString" value="Pixel"/></Option></layer></symbol></layer></symbol></symbols></renderer-v2></qgis>"#
         );
         let mut report = Report::default();
         let style = super::read_style(&qml, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
         let mut back = layer(GeometryType::Polyline);
         style.apply(&mut back);
-        let cut = report.notes.iter().any(|n| n.text.starts_with("markers' offsets past"));
+        let cut =
+            report.notes.iter().any(|n| n.text.starts_with("markers' offsets past") && n.loss == Some(LossCode::ApproximatedMarkOffset));
         let across: Vec<f32> = back.line_strokes.iter().map(|st| st.offset).collect();
-        (cut, across)
+        let along: Vec<f32> = back.line_strokes.iter().filter_map(|st| st.markers.map(|m| m.offset_along)).collect();
+        (cut, across, along)
     };
-    let (cut, across) = read("0,1500");
-    assert!(cut && across.iter().any(|y| close(*y, crate::symbology::MAX_STROKE_OFFSET)), "{across:?}");
-    let (cut, across) = read("0,5");
+    let most = crate::symbology::MAX_STROKE_OFFSET;
+    let (cut, across, _) = read("0,1500", "0");
+    assert!(cut && across.iter().any(|y| close(*y, most)), "{across:?}");
+    let (cut, across, _) = read("0,5", "0");
     assert!(!cut && across.iter().any(|y| close(*y, 5.0)), "{across:?}");
-    let (cut, _) = read("20000,0");
-    assert!(cut);
+    // The line's own offset and its mark's add up past the farthest: held there and said; one
+    // past it with a mark's taking it back is read as is.
+    let (cut, across, _) = read("0,60", "60");
+    assert!(cut && across.iter().any(|y| close(*y, most)), "{across:?}");
+    let (cut, across, _) = read("0,-1100", "1150");
+    assert!(!cut && across.iter().any(|y| close(*y, 50.0)), "{across:?}");
+    let (cut, _, along) = read("20000,0", "0");
+    assert!(cut && along.iter().any(|x| close(*x, crate::symbology::MAX_MARKER_INTERVAL)), "{along:?}");
 }
 
 /// A size by field is kept, unused, on a point layer of a single symbol: nothing is lost, nothing

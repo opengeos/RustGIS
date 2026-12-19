@@ -623,6 +623,12 @@ loss_codes! {
         "Arrow lines of an imported style were drawn otherwise than QGIS draws them: widths, heads, outlines or offsets past what RustGIS draws at the nearest, a length or offset that doesn't read as a number as QGIS's default or none, a kind of head or arrow RustGIS doesn't read at the end or whole, a curve or repeat setting it doesn't read as on, a hairline outline 1 point wide, an outline width too large or not a number as a hairline or QGIS's default width, a fill of a pattern or several layers in one colour with one outline, an arrow line in a line pattern fill as a plain line as wide as its body, without heads or outline, and an annotation's or a print layout line's symbol with an arrow line as one line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, markers or the layers under it, and in an annotation without dashes either.",
         "Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.",
     ),
+    ApproximatedMarkOffset => (
+        "approximated.mark-offset",
+        Approximated,
+        "Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number drawn at none.",
+        "Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.",
+    ),
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,

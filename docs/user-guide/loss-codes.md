@@ -871,6 +871,14 @@ Arrow lines of an imported style were drawn otherwise than QGIS draws them: widt
 
 **What to do:** Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.
 
+### `approximated.mark-offset` { #approximated.mark-offset }
+
+Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number drawn at none.
+
+**Where you see it:** importing a QGIS project or style with marker offsets (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.
+
 ### `approximated.terrain-tiles` { #approximated.terrain-tiles }
 
 A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.
