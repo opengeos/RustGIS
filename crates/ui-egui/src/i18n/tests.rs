@@ -449,12 +449,23 @@ fn fitted_cache_bounds_total_bytes_and_skips_oversized_strings() {
     assert_eq!(cache.map.len(), 1);
     let kept_bytes = cache.bytes;
 
-    // Strings larger than FITTED_MAX_ENTRY_BYTES are not cached and do not evict existing entries.
+    // Strings larger than FITTED_MAX_ENTRY_BYTES (up to FITTED_MAX_BYTES total) reuse a single
+    // oversized slot without entering or evicting the main map; resizing replaces that one slot.
     let huge = "س".repeat(FITTED_MAX_ENTRY_BYTES + 16);
-    cache.insert((huge.clone(), 200, 1, 0), huge);
+    cache.insert((huge.clone(), 200, 1, 0), huge.clone());
     assert_eq!(cache.map.len(), 1);
     assert_eq!(cache.bytes, kept_bytes);
     assert!(cache.map.contains_key(&keep_key));
+    assert_eq!(cache.get(&huge, 200, 1, 0), Some(&huge));
+    cache.insert((huge.clone(), 208, 1, 0), huge.clone());
+    assert_eq!(cache.get(&huge, 200, 1, 0), None);
+    assert_eq!(cache.get(&huge, 208, 1, 0), Some(&huge));
+
+    // Strings whose key + value exceed FITTED_MAX_BYTES are not cached at all.
+    let giant = "س".repeat(FITTED_MAX_BYTES);
+    cache.insert((giant.clone(), 200, 1, 0), giant.clone());
+    assert_eq!(cache.get(&giant, 200, 1, 0), None);
+    assert_eq!(cache.get(&huge, 208, 1, 0), Some(&huge));
 
     // Repeated width buckets for a large-but-cacheable string stay within FITTED_MAX_BYTES.
     let chunk = "ا".repeat(FITTED_MAX_ENTRY_BYTES / 2);

@@ -124,7 +124,9 @@ fn ellipsize_row(logical: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> 
 }
 
 /// Splits one oversized word across rows in logical character order so each row fits `max_width`
-/// (taking at least one character per row), stopping once `max_rows` is exceeded.
+/// (taking at least one character per row), stopping once `max_rows` is exceeded. An LTR-start
+/// continuation slice is split before its first RTL letter so front-to-back rows never carry RTL
+/// letters.
 fn push_oversized_word(mut rest: &str, max_width: f32, max_rows: Option<usize>, width: &dyn Fn(&str) -> f32, rows: &mut Vec<String>) {
     let shape = |chunk: &str| {
         if back_to_front(chunk) { visual_line(chunk) } else { chunk.to_owned() }
@@ -133,12 +135,30 @@ fn push_oversized_word(mut rest: &str, max_width: f32, max_rows: Option<usize>, 
         if max_rows.is_some_and(|cap| rows.len() > cap) {
             break;
         }
-        let whole = shape(rest);
+        let chunk = if !back_to_front(rest)
+            && let Some(rtl_pos) = rest
+                .char_indices()
+                .find(|&(_, c)| {
+                    let mut buf = [0u8; 4];
+                    has_rtl_letter(c.encode_utf8(&mut buf))
+                })
+                .map(|(i, _)| i)
+            && rtl_pos > 0
+        {
+            rest.get(..rtl_pos).unwrap_or(rest)
+        } else {
+            rest
+        };
+        let whole = shape(chunk);
         if width(&whole) <= max_width {
             rows.push(whole);
-            break;
+            let Some(tail) = rest.get(chunk.len()..) else {
+                break;
+            };
+            rest = tail;
+            continue;
         }
-        let ends: Vec<usize> = rest.char_indices().skip(1).map(|(i, _)| i).chain(std::iter::once(rest.len())).collect();
+        let ends: Vec<usize> = chunk.char_indices().skip(1).map(|(i, _)| i).chain(std::iter::once(chunk.len())).collect();
         let mut lo = 0usize;
         let mut hi = ends.len();
         while lo + 1 < hi {
@@ -146,7 +166,7 @@ fn push_oversized_word(mut rest: &str, max_width: f32, max_rows: Option<usize>, 
             let Some(&byte_end) = ends.get(mid) else {
                 break;
             };
-            let Some(prefix) = rest.get(..byte_end) else {
+            let Some(prefix) = chunk.get(..byte_end) else {
                 break;
             };
             if width(&shape(prefix)) <= max_width {
@@ -158,7 +178,7 @@ fn push_oversized_word(mut rest: &str, max_width: f32, max_rows: Option<usize>, 
         let Some(&cut) = ends.get(lo) else {
             break;
         };
-        let (Some(head), Some(tail)) = (rest.get(..cut), rest.get(cut..)) else {
+        let (Some(head), Some(tail)) = (chunk.get(..cut), rest.get(cut..)) else {
             break;
         };
         rows.push(shape(head));
@@ -166,7 +186,8 @@ fn push_oversized_word(mut rest: &str, max_width: f32, max_rows: Option<usize>, 
     }
 }
 
-/// One line of [`fit`]: rows of whole words that fit, each in display form.
+/// One line of [`fit`] or [`fit_max_rows`]: rows of whole words that fit (splitting oversized
+/// single words in logical character order when `max_rows` is given), each in display form.
 fn fit_line(line: &str, max_width: f32, max_rows: Option<usize>, width: &dyn Fn(&str) -> f32, rows: &mut Vec<String>) {
     let words: Vec<&str> = line.split(' ').collect();
     let mut start = 0;
@@ -294,6 +315,16 @@ mod tests {
             assert!(rows[1].starts_with("تهران"), "row 2 should continue in logical order: {rows:?}");
             assert!(rows[1].ends_with('…'), "row 2 should end with logical-end ellipsis: {rows:?}");
         }
+
+        // An LTR-start continuation inside an oversized mixed-script word ends before its first RTL
+        // letter so no front-to-back row holds RTL letters (even when the LTR head itself wraps).
+        let mixed_short_ltr = "تهرانتهرانABسلام";
+        let fitted = painted(&super::fit_max_rows(mixed_short_ltr, 10.0, 3, &chars));
+        assert_eq!(fitted, "تهرانتهران\nAB\nسلام");
+
+        let mixed_long_ltr = "تهرانتهرانABCDEFGHIJKLMNOسلام";
+        let fitted = painted(&super::fit_max_rows(mixed_long_ltr, 10.0, 4, &chars));
+        assert_eq!(fitted, "تهرانتهران\nABCDEFGHIJ\nKLMNO\nسلام");
     }
 
     #[test]
