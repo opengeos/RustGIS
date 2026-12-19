@@ -550,6 +550,22 @@ A label class's priority, which orders its labels where they compete, was remove
 
 **What to do:** Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.
 
+### `dropped.locked-label` { #dropped.locked-label }
+
+Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.
+
+**Where you see it:** taking Labeling > Lock while a labelled layer read for the view is still loading or failed to read, on a map drawn in the background.
+
+**What to do:** Turn Lock off and on once the layer has loaded.
+
+### `dropped.locked-tile-label` { #dropped.locked-tile-label }
+
+A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.
+
+**Where you see it:** taking Labeling > Lock on a flat Web Mercator map drawn in the background that has a vector tile layer, a map style or a vector tile archive. The labels already on screen go when the map next redraws; a tilted view places every label afresh, so it still shows them.
+
+**What to do:** Turn Lock off to see them again.
+
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
 Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.
