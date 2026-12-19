@@ -529,11 +529,13 @@ impl Col {
         }
     }
 
-    /// What row `i` keeps: its number in a typed chunk, else its [`Value`] and the value's text
-    /// (counted whole where a dictionary shares it).
+    /// What row `i` keeps: its number in a typed chunk, and the chunk's bits a word at a time on
+    /// every 64th row when it has an empty row; else its [`Value`] and the value's text (counted
+    /// whole where a dictionary shares it).
     pub(crate) fn kept_bytes(&self, i: usize) -> usize {
-        if self.typed.is_some() {
-            return size_of::<i64>();
+        if let Some(t) = &self.typed {
+            let bits = if !t.set.is_empty() && i.is_multiple_of(64) { size_of::<u64>() } else { 0 };
+            return size_of::<i64>() + bits;
         }
         self.stored(i).map_or(0, |v| {
             size_of::<Value>().saturating_add(match &*v {
@@ -811,6 +813,13 @@ impl Col {
     /// What decoding the column allocates: a dense buffer of its rows and a copy of each value's text.
     pub(crate) fn decoded_bytes(&self) -> usize {
         column_buffer_bytes(self.len()).saturating_add(self.heap_payload_bytes(&allocation_block))
+    }
+
+    /// What an edit that adds, removes or moves rows allocates rebuilding a typed chunk as values
+    /// ([`make_dense_mut`], three times its numbers), while the numbers stay for Undo; 0 for a
+    /// chunk kept otherwise.
+    pub(crate) fn rebuilt_bytes(&self) -> usize {
+        if self.typed.is_some() { self.decoded_bytes() } else { 0 }
     }
 
     pub(crate) fn heap_payload_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
@@ -1987,8 +1996,9 @@ impl Table {
     }
 
     /// Calls `f` on field `field`'s value in each row, in order, to change it in place, copying
-    /// the parts of the column another owner holds first. Each part changed is typed or encoded
-    /// again within `scratch` bytes (if given).
+    /// the parts of the column another owner holds first. Every part is decoded to call `f` on its
+    /// values, so each is typed or encoded again afterwards, changed or not, within `scratch`
+    /// bytes (if given).
     pub(crate) fn each_value_mut<E>(
         &mut self,
         field: usize,

@@ -683,8 +683,8 @@ impl Features {
         self.try_each_value_mut_within(field, None, f)
     }
 
-    /// [`Features::try_each_value_mut`] for a reader, typing or encoding the parts changed only
-    /// within the `scratch` bytes (if given) its read has left.
+    /// [`Features::try_each_value_mut`] for a reader, typing or encoding the column's parts again
+    /// only within the `scratch` bytes (if given) its read has left.
     pub(crate) fn try_each_value_mut_within<E>(
         &mut self,
         field: usize,

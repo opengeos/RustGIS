@@ -15090,17 +15090,19 @@ mod tests {
         assert!(e.contains("a.xlsx") && e.contains("memory budget"), "{e}");
     }
 
-    /// A layer's numbers kept typed count 8 bytes each against a zip's allowance, not a value's 24.
+    /// A layer's numbers kept typed count 8 bytes each against a zip's allowance, not a value's 24,
+    /// and a column with an empty row its bit a row.
     #[test]
     fn retained_cost_counts_numbers_as_they_are_kept() {
         let n = crate::columns::PART;
         let fields = vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Double)];
         let mut ds = Dataset::new("n", GeometryType::None, fields.clone());
+        let a = |i: usize| if i == 0 { Value::Null } else { Value::Int(i as i64) };
         ds.features = crate::Features::from(
-            (0..n).map(|i| crate::Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64), Value::Float(i as f64)])).collect::<Vec<_>>(),
+            (0..n).map(|i| crate::Feature::new(i as u64 + 1, None, vec![a(i), Value::Float(i as f64)])).collect::<Vec<_>>(),
         );
         let schema = fields.iter().map(|f| size_of::<Field>() + f.name.capacity()).sum::<usize>() * 2;
-        assert_eq!(retained_cost(&ds), schema + n * (size_of::<crate::Feature>() + 2 * size_of::<i64>()) * 2);
+        assert_eq!(retained_cost(&ds), schema + (n * (size_of::<crate::Feature>() + 2 * size_of::<i64>()) + n / 8) * 2);
     }
 
     /// A zipped workbook of several sheets names the member and says how to pick another sheet
