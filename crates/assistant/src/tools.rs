@@ -1393,8 +1393,9 @@ fn help_ids(a: &Value) -> Result<(Vec<String>, usize), String> {
         Some(_) => return Err(bad()),
     };
     let (mut first, mut more) = (Vec::new(), 0usize);
+    let mut seen = std::collections::HashSet::new();
     for id in given.into_iter().map(str::trim).filter(|id| !id.is_empty()) {
-        if first.iter().any(|f: &String| f == id) {
+        if !seen.insert(id) {
             continue;
         }
         if first.len() < MAX_HELP_IDS {

@@ -1845,6 +1845,7 @@ fn mcp_instructions_steer_without_forcing_lookups() {
         "Run a command you know",
         "An unknown id is refused with the closest ids",
         "refused with the keys it reads",
+        "ignores a key ran without it: apply only what remains",
         "For an assumed.* loss code, ask the user",
         "After a failed call, check the project state",
         "~ (the home folder)",
@@ -1922,6 +1923,11 @@ fn search_commands_gives_full_help_for_ids() {
     let r = read(&mut s, json!({"ids": many}));
     assert_eq!(r["help"].as_array().map(Vec::len), Some(5), "{r}");
     assert!(r["note"].as_str().is_some_and(|n| n.contains("other 2")), "{r}");
+    // An id named twice past the fifth is left once.
+    let mut twice = many[..6].to_vec();
+    twice.push(many[5]);
+    let r = read(&mut s, json!({"ids": twice}));
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("other 1")), "{r}");
     // Internal plumbing isn't offered by id either.
     assert_eq!(read(&mut s, json!({"ids": ["gp.finish"]}))["unknown"], json!(["gp.finish"]));
     for bad in [json!({"ids": [1]}), json!({"ids": {"a": 1}}), json!({"ids": []}), json!({})] {
@@ -1935,6 +1941,8 @@ fn search_tools_lists_parameters_in_brief() {
     let mut s = sample();
     let call = ToolCall { id: "x".into(), name: "search_tools".into(), args: json!({"query": "buffer"}) };
     let found: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    // The tool named by the word comes before those that only mention it.
+    assert_eq!(found["tools"][0]["id"], "buffer", "{found}");
     let buffer = found["tools"].as_array().unwrap().iter().find(|t| t["id"] == "buffer").unwrap();
     let params = buffer["params"].as_str().unwrap();
     assert!(params.starts_with("input:") && params.contains(" distance"), "{params}");
