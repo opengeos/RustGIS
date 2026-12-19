@@ -1259,7 +1259,8 @@ impl Agent {
         let spectral = command == Some("raster.spectral") && rustgis_engine::cmd::imagery::spectral_reads_in_place(s, params);
         let raster_read = (identify || spectral || command.is_some_and(|c| rustgis_engine::cmd::surface::reads_in_place(s, c, params)))
             && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()));
-        let background_read = cfg!(not(target_arch = "wasm32")) && matches!(command, Some("analysis.route" | "labels.report"));
+        let background_read =
+            cfg!(not(target_arch = "wasm32")) && matches!(command, Some("analysis.route" | "labels.convert" | "labels.report"));
         if allow && call.name == "run_command" && (raster_read || background_read) {
             let mut completion = tools::CommandCompletion::capture(s);
             let ahead = tools::policy_call(&call)
@@ -2339,5 +2340,46 @@ mod tests {
             .next_back()
             .expect("tool result recorded");
         assert!(recorded.contains("\"layers\"") && recorded.contains("\"unplaced\""), "{recorded}");
+    }
+
+    /// On the desktop, Assistant `labels.convert` prepares its placement off the window thread via
+    /// `Step::Read` and lands the resulting annotation layer cleanly (#4956).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_labels_convert_pauses_for_background_read() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        use rustgis_engine::geom::Coord;
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro".into())]);
+        s.map_mut().add_dataset(ds);
+        s.run("labels.field", &json!({"layer": "Cities", "field": "name"})).unwrap();
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("convert cities labels", &s), Step::Send(_)));
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "lc1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": "labels.convert", "params": {"layer": "Cities"}}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let reply = Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] });
+        assert_eq!(a.receive(a.generation(), reply, &mut s), Step::Read, "must pause for background read worker");
+        assert!(s.map().layer_by_name("Cities Annotation").is_none(), "not yet landed");
+        let ahead = a.take_read().expect("pending read prepared");
+        let control = rustgis_engine::analysis::control::Control::stoppable();
+        let done = ahead.run(&control);
+        let step = a.finish_read(a.generation(), done, &mut s);
+        assert!(matches!(step, Step::Send(_)), "{step:?}");
+        assert!(s.map().layer_by_name("Cities Annotation").is_some(), "annotation layer landed");
     }
 }

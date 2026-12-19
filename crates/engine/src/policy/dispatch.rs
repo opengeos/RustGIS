@@ -161,6 +161,7 @@ impl Session {
                 | "raster.imageGrid"
                 | "layer.sizeBy"
                 | "analysis.route"
+                | "labels.convert"
                 | "labels.report"
         ) {
             return Err(
@@ -196,9 +197,10 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let original_params = params;
-        // Zooms without params (the ribbon's Full Extent and Zoom To Layer) and `labels.report`
+        // Zooms without params (the ribbon's Full Extent and Zoom To Layer) and label commands
         // with null params read as `{}`; other reads still need an object.
-        let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command) || command == "labels.report";
+        let null_as_empty =
+            crate::cmd::shown::COMMANDS.contains(&command) || matches!(command, "labels.convert" | "labels.report");
         let mut params = if null_as_empty && params.is_null() {
             Default::default()
         } else {
