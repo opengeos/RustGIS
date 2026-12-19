@@ -93,7 +93,8 @@ clients that browse the registry can install it without `rustgis-cli` on your ma
   so the agent opens `/data/parcels.geojson`, not the path on your machine. The container sees no
   other folder of yours.
 - **access_level**: `full` by default, so the agent can read and write files in `/data` and use
-  the internet; `ask` refuses those calls (see [What the agent may do](#what-the-agent-may-do)).
+  the internet (on Linux, the container runs as user ID 1000, which needs permission on the
+  folder); `ask` refuses those calls (see [What the agent may do](#what-the-agent-may-do)).
 
 The agent can still load the World Atlas sample on request. Set up by hand, the same server is:
 

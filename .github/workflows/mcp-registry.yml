@@ -75,6 +75,13 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # Before any ref or file uses it.
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::expected a version such as 0.12.0, got '$VERSION'"; exit 1; }
+
       # The release's own server.json: called from docker.yml, the release's tag is already the
       # ref; run by hand, check that tag out rather than main.
       - name: Checkout repository
@@ -91,7 +98,6 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::expected a version such as 0.12.0, got '$VERSION'"; exit 1; }
           jq --arg v "$VERSION" --arg image "ghcr.io/opengeos/rustgis-cli:$VERSION" \
             '.version = $v | .packages |= map(if .registryType == "oci" then .identifier = $image else . end)' \
             server.json > "$RUNNER_TEMP/server.json"
