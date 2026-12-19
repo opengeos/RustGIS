@@ -108,6 +108,10 @@ pub struct Popup {
     /// The project it was opened on (`Session::opened`): answers still on their way when another
     /// project opens are dropped.
     pub opened: u64,
+    /// Source generation when the popup opened, so background reloads invalidate stale attributes (#2643).
+    sources: u64,
+    /// Arc-shared feature snapshots of vector layers shown in this popup when it opened (zero copy).
+    layer_features: Option<Vec<(u32, rustgis_engine::data::Features)>>,
     /// The WMS layers being asked what is at the point, whose features join the list.
     pub asks: Vec<Ask>,
     /// When it opened: it waits for the WMS layers' answers up to [`ASK_WAIT`] from then.
@@ -182,6 +186,8 @@ impl Popup {
             index: 0,
             map,
             opened,
+            sources: rustgis_engine::map::source::generation(),
+            layer_features: None,
             asks,
             since: web_time::Instant::now(),
             pixel_read: None,
@@ -2580,6 +2586,9 @@ struct MovingLabel {
     class: String,
     project: u64,
     map: usize,
+    /// Source generation and Arc-shared feature handle when grabbed, so a reload cancels the drag (#2643).
+    sources: u64,
+    features: Option<rustgis_engine::data::Features>,
 }
 
 /// The layer's label drawn at a point of the map view (relative to it as `rect` is), topmost first:
@@ -3909,7 +3918,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             && let Some(class) = label_class_name(app, layer, class)
         {
             let (project, map) = (app.session.opened, app.session.project.active_map);
-            app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map });
+            let sources = rustgis_engine::map::source::generation();
+            let features = app.session.map().layer(layer).map(|l| l.dataset.features.clone());
+            app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, sources, features });
             DragKind::Label { origin }
         } else if middle {
             crate::boxedit::cancel(app);
@@ -3967,7 +3978,11 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // Esc, another tool, or another map or project shown drops it where it was.
     if let Some((_, DragKind::Label { origin })) = app.map.drag {
         let same = app.map.moving_label.as_ref().is_some_and(|m| {
-            m.project == app.session.opened && m.map == app.session.project.active_map && app.session.tool == Tool::MoveLabel
+            m.project == app.session.opened
+                && m.map == app.session.project.active_map
+                && app.session.tool == Tool::MoveLabel
+                && m.sources == rustgis_engine::map::source::generation()
+                && m.features.as_ref().is_none_or(|f| app.session.map().layer(m.layer).is_some_and(|l| l.dataset.features.shares(f)))
         });
         if !same || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             app.map.cancel_label_drag();
@@ -5116,19 +5131,49 @@ enum Home<'a> {
 /// removed layer leave its list, and it closes when the one it shows is gone or another map is in
 /// view. Checked once per change of the session.
 fn follow_popup(app: &mut RustGisApp) {
-    if app.map.popup_rev == app.session.revision {
+    let current_sources = rustgis_engine::map::source::generation();
+    // Capture initial Arc-shared feature handles on the first frame after the popup opens so a
+    // subsequent `layer.reloadData` that replaces the layer's data is detected immediately (#2643).
+    if let Some(pp) = &mut app.map.popup
+        && pp.layer_features.is_none()
+        && pp.map == app.session.project.active_map
+    {
+        let map = app.session.map();
+        let results = pp.info["results"].as_array().cloned().unwrap_or_else(|| vec![pp.info.clone()]);
+        let mut snaps = Vec::new();
+        for r in &results {
+            if let Some(id) = r.get("layerId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+                && !snaps.iter().any(|(seen, _)| *seen == id)
+                && let Some(layer) = map.layer(id)
+            {
+                snaps.push((id, layer.dataset.features.clone()));
+            }
+        }
+        pp.layer_features = Some(snaps);
+    }
+    let sources_changed = app.map.popup.as_ref().is_some_and(|pp| pp.sources != current_sources);
+    if app.map.popup_rev == app.session.revision && !sources_changed {
         return;
     }
     app.map.popup_rev = app.session.revision;
     let active = app.session.project.active_map;
     let map = app.session.map();
     let Some(pp) = &mut app.map.popup else { return };
-    // Another map in view, however it came (a tab, the Browser, a command).
-    if pp.map != active {
+    // Another map in view, or another project.
+    if pp.map != active || pp.opened != app.session.opened {
         app.map.popup = None;
         return;
     }
-    let results = pp.info["results"].as_array().cloned().unwrap_or_else(|| vec![pp.info.clone()]);
+    // A background source reload invalidates streamed features or replaced layer snapshots (#2643).
+    if sources_changed {
+        app.map.popup = None;
+        return;
+    }
+    let layer_changed = pp
+        .layer_features
+        .as_ref()
+        .is_some_and(|snaps| snaps.iter().any(|(id, snap)| map.layer(*id).is_some_and(|l| !l.dataset.features.shares(snap))));
+    let mut results = pp.info["results"].as_array().cloned().unwrap_or_else(|| vec![pp.info.clone()]);
     let home = |r: &Value| match r.get("layerId").and_then(Value::as_u64) {
         None => Home::NoLayer,
         Some(id) => u32::try_from(id).ok().and_then(|id| map.layer(id)).map_or(Home::LayerGone, Home::Layer),
@@ -5141,9 +5186,38 @@ fn follow_popup(app: &mut RustGisApp) {
         }
     }
     let mut found = std::collections::HashSet::new();
+    let mut refreshed_attrs: std::collections::HashMap<(u32, u64), serde_json::Map<String, Value>> = Default::default();
     for (id, fids) in &sought {
         if let Some(layer) = map.layer(*id) {
-            found.extend(layer.dataset.features.rows().filter(|f| fids.contains(&f.id())).map(|f| (*id, f.id())));
+            for f in layer.dataset.features.rows().filter(|f| fids.contains(&f.id())) {
+                found.insert((*id, f.id()));
+                if layer_changed {
+                    let mut attrs = serde_json::Map::new();
+                    for (field, val) in layer.dataset.fields.iter().zip(f.values()) {
+                        attrs.insert(field.name.clone(), json!(val.to_string()));
+                    }
+                    refreshed_attrs.insert((*id, f.id()), attrs);
+                }
+            }
+        }
+    }
+    let mut attributes_updated = false;
+    if layer_changed {
+        for r in &mut results {
+            if let (Some(id), Some(fid)) = (r.get("layerId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()), r["fid"].as_u64())
+                && let Some(attrs) = refreshed_attrs.get(&(id, fid))
+                && let Some(obj) = r.as_object_mut()
+            {
+                obj.insert("attributes".into(), Value::Object(attrs.clone()));
+                attributes_updated = true;
+            }
+        }
+        if let Some(snaps) = &mut pp.layer_features {
+            for (id, snap) in snaps.iter_mut() {
+                if let Some(layer) = map.layer(*id) {
+                    *snap = layer.dataset.features.clone();
+                }
+            }
         }
     }
     let here: Vec<bool> = results
@@ -5162,6 +5236,13 @@ fn follow_popup(app: &mut RustGisApp) {
         return;
     }
     if here.iter().all(|h| *h) {
+        if attributes_updated {
+            let mut info = results.first().cloned().unwrap_or_else(|| pp.info.clone());
+            if let Value::Object(o) = &mut info {
+                o.insert("results".into(), Value::Array(results));
+            }
+            pp.info = info;
+        }
         return;
     }
     let kept: Vec<Value> = results.iter().zip(here).filter(|(_, h)| *h).map(|(r, _)| r.clone()).collect();

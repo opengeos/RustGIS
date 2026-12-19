@@ -55,6 +55,7 @@ fn kind(decl: &crate::manifest::ParamDecl) -> ParamKind {
         "vectorLayer" => ParamKind::VectorLayer,
         "polygonLayer" => ParamKind::PolygonLayer,
         "pointLayer" => ParamKind::PointLayer,
+        "lineLayer" => ParamKind::LineLayer,
         "field" => ParamKind::Field,
         "numericField" => ParamKind::NumericField,
         "number" => ParamKind::Number,

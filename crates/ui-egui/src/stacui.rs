@@ -215,6 +215,9 @@ pub struct State {
     /// The footprints layer of the last search.
     footprints: Option<u32>,
     waiting: Option<(Asked, Answer)>,
+    /// The project generation (`Session::opened`) that started `waiting`, so a listing asked
+    /// before `project.new`/`project.open` never lands into the new project (#2643).
+    waiting_opened: u64,
     /// Whether `api` came from a document's links (an opened item or collection) rather than from
     /// the user: a request body goes to such an address only on the internet.
     api_from_document: bool,
@@ -294,6 +297,7 @@ impl Default for State {
             thumbs: Default::default(),
             footprints: None,
             waiting: None,
+            waiting_opened: 0,
             api_from_document: false,
             error: None,
             info: None,
@@ -641,9 +645,13 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         Some((Asked::Token { href, opened, .. }, _)) => Some((*opened, href.clone())),
         _ => None,
     };
-    if let Some((opened, address)) = pending
-        && !app.service_read_current(opened, &address, None)
-    {
+    if let Some((opened, address)) = pending {
+        if !app.service_read_current(opened, &address, None) {
+            app.ui.stac.waiting = None;
+            app.ui.stac.info = None;
+            return;
+        }
+    } else if app.ui.stac.waiting.is_some() && app.ui.stac.waiting_opened != app.session.opened {
         app.ui.stac.waiting = None;
         app.ui.stac.info = None;
         return;
@@ -660,6 +668,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     {
         let get = get.clone();
         let slot = fetch_service(app, &get, false);
+        app.ui.stac.waiting_opened = app.session.opened;
         app.ui.stac.waiting = Some((Asked::Search(get, None), slot));
         return;
     }
@@ -1231,6 +1240,7 @@ fn fetch_children(app: &mut RustGisApp) {
     st.info = Some(tl!("Reading the catalog…").to_string());
     st.counted = false;
     let slot = fetch_service(app, &url, from_document);
+    app.ui.stac.waiting_opened = app.session.opened;
     app.ui.stac.waiting = Some((Asked::Children(url), slot));
 }
 
@@ -1603,6 +1613,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
             Ok(api) => {
                 let typed = app.ui.stac.api.trim().to_string();
                 let slot = fetch_service(app, &stac::collections_url(&api), false);
+                app.ui.stac.waiting_opened = app.session.opened;
                 app.ui.stac.waiting = Some((Asked::Collections(typed), slot));
             }
             Err(e) => app.ui.stac.error = Some(e),
@@ -2311,6 +2322,7 @@ fn send_search(app: &mut RustGisApp, p: serde_json::Value, is_static: bool) {
                 None => fetch_service(app, &url, false),
             };
             app.ui.stac.asked_sort = p["sortby"].as_str().map(str::to_string);
+            app.ui.stac.waiting_opened = app.session.opened;
             app.ui.stac.waiting = Some((Asked::Search(url, get), slot));
         }
         Err(e) => app.ui.stac.error = Some(e),
@@ -5036,5 +5048,26 @@ mod tests {
         assert!(read("https://stac.example/api/collections/c/items/extra.tif"), "{notices:?}");
         assert!(read("https://stac.example/doc/visual.tif"), "{notices:?}");
         assert!(!read("https://stac.example/a.tif"), "the search item's address was used: {notices:?}");
+    }
+
+    /// A pending STAC catalog listing asked before `project.new` is discarded instead of landing
+    /// in the new project's panel and notices (#2643).
+    #[test]
+    fn stac_listing_from_previous_project_is_dropped_on_project_switch() {
+        let mut app = RustGisApp::with_sample();
+        let slot = Slot::default();
+        let body = json!({"collections": [{"id": "c1", "title": "Collection One"}]}).to_string().into_bytes();
+        *slot.lock().unwrap() = Some(Ok(cache::Fetched {
+            bytes: body,
+            validators: Default::default(),
+            origin: Origin::named("https://stac.example/collections"),
+        }));
+        app.ui.stac.waiting_opened = app.session.opened;
+        app.ui.stac.waiting = Some((Asked::Collections("https://stac.example".into()), slot));
+        app.session.run("project.new", &json!({})).unwrap();
+        let ctx = egui::Context::default();
+        poll(&mut app, &ctx);
+        assert!(app.ui.stac.waiting.is_none());
+        assert!(app.ui.stac.collections.is_empty(), "stale listing must not populate the new project's STAC panel");
     }
 }

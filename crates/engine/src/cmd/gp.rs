@@ -1975,6 +1975,7 @@ fn raster_param_names(kind: rustgis_analysis::ParamKind, value: &Value, tiled: T
         // A suite tool stages any input layer or path a parameter names, not what it writes.
         ParamKind::Layer
         | ParamKind::PolygonLayer
+        | ParamKind::LineLayer
         | ParamKind::PointLayer
         | ParamKind::VectorLayer
         | ParamKind::VectorLayers
@@ -3949,6 +3950,7 @@ pub fn run_batch_with(s: &mut Session, p: &Value, control: &std::sync::Arc<rustg
                     rustgis_analysis::ParamKind::Layer
                         | rustgis_analysis::ParamKind::PolygonLayer
                         | rustgis_analysis::ParamKind::PointLayer
+                        | rustgis_analysis::ParamKind::LineLayer
                         | rustgis_analysis::ParamKind::VectorLayer
                         | rustgis_analysis::ParamKind::RasterLayer
                 )

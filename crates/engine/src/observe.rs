@@ -82,6 +82,10 @@ impl FileRevision {
 pub struct Observation {
     primary: Option<FileRevision>,
     companions: Vec<Option<FileRevision>>,
+    /// Canonical path captured on the observation thread for cross-spelling / symlink identity
+    /// matching without blocking the UI thread (#2643).
+    #[cfg(not(target_arch = "wasm32"))]
+    resolved: Option<std::path::PathBuf>,
 }
 
 fn has_extension(path: &Path, ext: &[&str]) -> bool {
@@ -112,7 +116,38 @@ impl Observation {
         if has_extension(path, &["mbtiles"]) {
             sqlite_sidecars(path, "archive", &mut companions)?;
         }
-        Ok(Self { primary, companions })
+        #[cfg(not(target_arch = "wasm32"))]
+        let resolved = std::fs::canonicalize(path).ok();
+        Ok(Self {
+            primary,
+            companions,
+            #[cfg(not(target_arch = "wasm32"))]
+            resolved,
+        })
+    }
+
+    /// Whether two observations refer to the same underlying file on disk (even through a
+    /// symlink, `..`, or different letter case on case-insensitive filesystems) (#2643).
+    pub fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if let (Some(a), Some(b)) = (&self.primary, &other.primary)
+            && a.identity_change.0 == b.identity_change.0
+            && a.identity_change.1 == b.identity_change.1
+        {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(a), Some(b)) = (&self.resolved, &other.resolved) {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() {
+                return true;
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            if a == b {
+                return true;
+            }
+        }
+        false
     }
 
     /// Metadata only: safe for an archive's final landing, with no scan or decompression.
@@ -153,7 +188,14 @@ impl Observation {
             wal.push(".wal");
             companions.push(FileRevision::read(Path::new(&wal), Presence::Sidecar, "source")?);
         }
-        Ok(Self { primary, companions })
+        #[cfg(not(target_arch = "wasm32"))]
+        let resolved = std::fs::canonicalize(path).ok();
+        Ok(Self {
+            primary,
+            companions,
+            #[cfg(not(target_arch = "wasm32"))]
+            resolved,
+        })
     }
 
     /// Nothing is at the linked path.

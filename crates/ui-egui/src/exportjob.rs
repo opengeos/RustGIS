@@ -32,6 +32,7 @@ pub struct ExportJob {
 struct TableStep {
     params: Value,
     active: Option<(String, bool)>,
+    recording_gen: u64,
 }
 
 /// Whether Save or Save As is writing the project on its thread.
@@ -82,7 +83,7 @@ pub fn start(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Va
     // Export Table and Save used the synchronous recording path before they moved to this
     // worker. Other background exports aren't recorded yet.
     let table_step = if matches!(command, "share.exportTable" | "project.save" | "project.saveAs") && app.ws.recording.is_some() {
-        Some(TableStep { params: p.clone(), active: app.layer_acted_on(command, &p) })
+        Some(TableStep { params: p.clone(), active: app.layer_acted_on(command, &p), recording_gen: app.ws.recording_gen })
     } else {
         None
     };
@@ -140,7 +141,9 @@ pub fn land(app: &mut RustGisApp) -> bool {
         app.session.keep_background_failure(mark, command, error, on, outcome);
     }
     if let Ok(answer) = &landed {
-        if let Some(step) = table_step {
+        if let Some(step) = table_step
+            && app.ws.recording_gen == step.recording_gen
+        {
             app.record_step(command, &step.params, step.active);
         }
         if let Some(write) = write {
@@ -302,7 +305,7 @@ mod tests {
                 control,
                 slot,
                 writes: None,
-                table_step: Some(TableStep { params, active }),
+                table_step: Some(TableStep { params, active, recording_gen: app.ws.recording_gen }),
             });
             assert!(!land(&mut app));
             assert!(app.export_job.is_none());
@@ -552,6 +555,30 @@ mod tests {
         let r = rustgis_engine::data::raster::geotiff::read(std::io::Cursor::new(std::fs::read(&path).unwrap()), "map").unwrap();
         // 400 × 300 points at 192 DPI.
         assert_eq!((r.width, r.height, r.bands.len()), (800, 600, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A background Export Table started during one recording must not append into a later
+    /// recording started after the first stopped (#2643).
+    #[test]
+    fn background_export_does_not_record_into_a_later_recording() {
+        let mut app = RustGisApp::with_sample();
+        let dir = std::env::temp_dir().join(format!("rustgis-export-recgen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cities.csv");
+        // Add a standalone table, start recording #1 via ui.taskRecord, and start background export.
+        app.run("layer.addDataText", json!({"fileName": "ranks.csv", "text": "name,score\na,1\n"})).unwrap();
+        app.run("ui.taskRecord", Value::Null).unwrap();
+        start(&mut app, "share.exportTable", json!({"table": "ranks", "path": path.display().to_string()})).unwrap();
+        // Stop recording #1 and start recording #2 before the export lands.
+        app.run("ui.taskRecord", Value::Null).unwrap();
+        app.run("ui.taskRecord", Value::Null).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "Export Table never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for background export completion
+        }
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "export from recording #1 must not land in recording #2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

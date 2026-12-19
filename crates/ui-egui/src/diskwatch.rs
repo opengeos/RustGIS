@@ -265,22 +265,39 @@ impl Monitor {
     /// the write didn't refresh (another layer on the table it wrote): they stay marked.
     /// `writer` is the target whose data it did refresh (the saving layer), if any.
     pub(crate) fn wrote(&mut self, key: &str, before: Seen, result: Seen, stale: HashSet<Target>, writer: Option<&Target>, next_scan: u64) {
-        if !self.watches(key) {
-            return;
+        let mut keys: Vec<String> = Vec::new();
+        if self.watches(key) {
+            keys.push(key.to_string());
         }
-        let source = self.sources.entry(key.to_string()).or_default();
-        // A second write right after the first, with nothing between them, continues it; its
-        // writer is refreshed by it, whatever the first left stale.
-        let (before, stale) = match source.wrote.take() {
-            Some((first_before, _, first_result, first_stale)) if first_result == before => {
-                let carried = first_stale.into_iter().filter(|t| Some(t) != writer);
-                (first_before, carried.chain(stale).collect())
+        // Also match watched aliases that resolve to the same underlying file (symlinks, `..`,
+        // or alternate case spellings) using the observation thread's OS file identity (#2643).
+        if let Seen::Present(ref before_obs) = before {
+            for (other_key, src) in &self.sources {
+                if other_key == key {
+                    continue;
+                }
+                let matches = matches!(&src.settled, Some(Seen::Present(obs)) if obs.same_file(before_obs))
+                    || matches!(&src.last, Some((Seen::Present(obs), _)) if obs.same_file(before_obs));
+                if matches && self.watches(other_key) {
+                    keys.push(other_key.clone());
+                }
             }
-            _ => (before, stale),
-        };
-        source.wrote = Some((before, next_scan, result, stale));
-        // Only a publish marks its writer verified, after this ([`Monitor::verified`]).
-        source.verified = None;
+        }
+        for target_key in keys {
+            let source = self.sources.entry(target_key).or_default();
+            // A second write right after the first, with nothing between them, continues it; its
+            // writer is refreshed by it, whatever the first left stale.
+            let (before, stale) = match source.wrote.take() {
+                Some((first_before, _, first_result, first_stale)) if first_result == before => {
+                    let carried = first_stale.into_iter().filter(|t| Some(t) != writer);
+                    (first_before, carried.chain(stale.clone()).collect())
+                }
+                _ => (before.clone(), stale.clone()),
+            };
+            source.wrote = Some((before, next_scan, result.clone(), stale));
+            // Only a publish marks its writer verified, after this ([`Monitor::verified`]).
+            source.verified = None;
+        }
     }
 
     /// The write just recorded ([`Monitor::wrote`]) checked `target`'s file against its record
@@ -292,14 +309,22 @@ impl Monitor {
     }
 }
 
-/// A path as the targets reading it are grouped: absolute, without resolving links (the linked
-/// path itself is what is watched). On Linux and macOS `..` is kept: after a link to a folder it
-/// leads somewhere a lexical step back wouldn't, so two spellings of one file may be watched as
-/// two. (Windows resolves `..` lexically, and so does `absolute` there.)
+/// A path as the targets reading it are grouped: absolute, without resolving links on the UI
+/// thread (file-identity matching across symlinks runs on the observation thread via
+/// `Observation::same_file`). On macOS and Windows, case is folded so two case spellings of one
+/// file map to a single watched key (#2643).
 pub(crate) fn key(path: &str) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
     // Rebuilt from its components: a `.` step is dropped.
-    absolute.components().collect::<std::path::PathBuf>().display().to_string()
+    let normalized = absolute.components().collect::<std::path::PathBuf>().display().to_string();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        normalized
+    }
 }
 
 /// One target as the project has it now.

@@ -1135,6 +1135,7 @@ fn param_line(p: &rustgis_engine::analysis::ParamSpec) -> String {
     let takes = match p.kind {
         K::Layer => tl_raw!("layer"),
         K::PolygonLayer => tl_raw!("polygon layer"),
+        K::LineLayer => tl_raw!("line layer"),
         K::PointLayer => tl_raw!("point layer"),
         K::RasterLayer => tl_raw!("raster layer"),
         K::VectorLayer => tl_raw!("vector layer"),

@@ -7570,6 +7570,7 @@ impl RustGisApp {
             "ui.taskRecord" => match self.ws.recording.take() {
                 None => {
                     self.ws.recording = Some(Vec::new());
+                    self.ws.recording_gen = self.ws.recording_gen.wrapping_add(1);
                     self.ws.recording_full = false;
                     self.ws.recording_undo_said = false;
                     self.ws.recording_shared_said.clear();
