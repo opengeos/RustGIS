@@ -175,7 +175,12 @@ pub fn commands() -> Vec<C> {
         C::new("layer.copySymbology", "Copy Symbology", "Layers", copy).roles(&[]).effects(crate::policy::Effects::NONE).view().when(need_layer).params(
             r#"{"layer"?: name|id (default: the active layer; one layer, a feature layer or a raster)}"#,
         ),
-        C::new("layer.pasteSymbology", "Paste Symbology", "Layers", paste).roles(&[]).effects(crate::policy::Effects::NONE).when(need_copied).params(
+        C::new("layer.pasteSymbology", "Paste Symbology", "Layers", paste)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE)
+            .when(need_copied)
+            .read_ahead("Paste Symbology", true, |s, p, _| Ok(super::design::areas_ahead(s, "layer.pasteSymbology", p).into()))
+            .params(
             r#"{"layer"?: name|id | [name|id, …] (default: the layer selection; feature layers of the copied layer's geometry, or rasters if a raster was copied: a layer that can't draw it, as one without a field it classes by or with too few bands, is left as it is and named)}"#,
         ),
     ]
@@ -279,7 +284,19 @@ fn refusal(l: &Layer, clip: &SymbologyClip) -> Option<String> {
     }
 }
 
+/// Target layers for `layer.pasteSymbology` that would read `$area` after pasting (#4381).
+pub(crate) fn area_candidates<'a>(s: &'a Session, p: &Value) -> Vec<&'a Layer> {
+    let Some(clip) = s.symbology_clipboard.as_ref() else { return Vec::new() };
+    let Look::Features(look) = &clip.look else { return Vec::new() };
+    let Ok(ids) = super::layer::layer_ids(s, p) else { return Vec::new() };
+    ids.into_iter()
+        .filter_map(|id| s.map().layer(id))
+        .filter(|l| refusal(l, clip).is_none() && super::design::has_area_display_with(l, &look.renderer, &look.labels, &look.symbol_by))
+        .collect()
+}
+
 fn paste(s: &mut Session, p: &Value) -> CmdResult {
+    super::design::install_measured_areas(s)?;
     let clip = s.symbology_clipboard.clone().ok_or("no symbology has been copied")?;
     let ids = super::layer::layer_ids(s, p)?;
     // Every layer is checked before one is changed: a paste that is refused changes nothing.

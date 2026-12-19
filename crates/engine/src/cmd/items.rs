@@ -139,6 +139,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"path"?: "*.rgisstyle", "text"?: style file JSON, "data"?: base64 file}"#),
         C::new("style.import", "Import Styles", "Style › Styles", import_styles).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path"?: "*.rgislyr|*.rgismap|*.rgis", "text"?: JSON, "data"?: base64 file}"#),
         C::new("style.apply", "Apply Style", "Style › Styles", |s, p| {
+            super::design::install_measured_areas(s)?;
             let name = ps(p, "name").ok_or("name is required")?;
             let st = s.project.styles.iter().find(|t| t.name.eq_ignore_ascii_case(name)).cloned().ok_or_else(|| format!("no style '{name}'"))?;
             let id = s.layer_id(p)?;
@@ -160,6 +161,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
+        .read_ahead("Apply Style", true, |s, p, _| Ok(super::design::areas_ahead(s, "style.apply", p).into()))
         .params(r#"{"layer"?, "name": style}"#),
         C::new("style.remove", "Delete Style", "Browser", |s, p| {
             let name = ps(p, "name").ok_or("name is required")?;

@@ -161,6 +161,8 @@ impl Session {
                 | "raster.imageGrid"
                 | "layer.sizeBy"
                 | "analysis.route"
+                | "style.apply"
+                | "layer.pasteSymbology"
         ) {
             return Err(
                 "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field or routing commands can prepare a scoped read".into()

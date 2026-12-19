@@ -108,6 +108,38 @@ impl AmbiguousAreas {
         counts
     }
 
+    /// Like [`Self::from_features_in`], advancing progress and stopping on Cancel
+    /// (`rustgis_data::progress::step`) between features so a large pole-reaching layer can be
+    /// counted off the window thread (#4381).
+    pub fn try_from_features_in<'a>(
+        features: impl IntoIterator<Item = rustgis_data::RowRef<'a>>,
+        crs: rustgis_data::raster::Crs,
+    ) -> rustgis_data::Result<Self> {
+        let to = if crs == rustgis_data::raster::Crs::LonLat {
+            None
+        } else {
+            match crs.to(rustgis_data::raster::Crs::LonLat) {
+                Ok(to) => Some(to),
+                Err(_) => return Ok(Self::default()),
+            }
+        };
+        let mut counts = Self::default();
+        rustgis_data::progress::check()?;
+        for row in features {
+            rustgis_data::progress::step(1)?;
+            let Some(g) = row.geometry() else { continue };
+            let rings = match &to {
+                Some(to) => to.geometry(g).ambiguous_area_rings(),
+                None => g.ambiguous_area_rings(),
+            };
+            if rings > 0 {
+                counts.rings = counts.rings.saturating_add(rings);
+                counts.features = counts.features.saturating_add(1);
+            }
+        }
+        Ok(counts)
+    }
+
     fn from_geometries<'a>(geometries: impl Iterator<Item = &'a rustgis_data::Geometry>) -> Self {
         let mut counts = Self::default();
         for geometry in geometries {

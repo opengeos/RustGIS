@@ -187,6 +187,8 @@ impl ArchiveBatch {
                                 | "raster.imageGrid"
                                 | "layer.sizeBy"
                                 | "analysis.route"
+                                | "style.apply"
+                                | "layer.pasteSymbology"
                         )
                     )
                 {
@@ -202,6 +204,12 @@ impl ArchiveBatch {
                 }
                 if args.get("command").and_then(Value::as_str).map(str::trim).is_some_and(|c| {
                     rustgis_engine::cmd::surface::COMMANDS.contains(&c) && !rustgis_engine::cmd::surface::reads_in_place(s, c, &params)
+                }) {
+                    return None;
+                }
+                if args.get("command").and_then(Value::as_str).map(str::trim).is_some_and(|c| {
+                    rustgis_engine::cmd::design::AREA_COMMANDS.contains(&c)
+                        && !rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, &params)
                 }) {
                     return None;
                 }

@@ -1260,7 +1260,9 @@ impl Agent {
         let raster_read = (identify || spectral || command.is_some_and(|c| rustgis_engine::cmd::surface::reads_in_place(s, c, params)))
             && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()));
         let route_read = cfg!(not(target_arch = "wasm32")) && command == Some("analysis.route");
-        if allow && call.name == "run_command" && (raster_read || route_read) {
+        let area_read = cfg!(not(target_arch = "wasm32"))
+            && command.is_some_and(|c| rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, params));
+        if allow && call.name == "run_command" && (raster_read || route_read || area_read) {
             let mut completion = tools::CommandCompletion::capture(s);
             let ahead = tools::policy_call(&call)
                 .and_then(|c| c.ok_or_else(|| "missing point read call".to_string()))
