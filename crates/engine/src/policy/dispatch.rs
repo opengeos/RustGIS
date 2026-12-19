@@ -199,8 +199,7 @@ impl Session {
         let original_params = params;
         // Zooms without params (the ribbon's Full Extent and Zoom To Layer) and label commands
         // with null params read as `{}`; other reads still need an object.
-        let null_as_empty =
-            crate::cmd::shown::COMMANDS.contains(&command) || matches!(command, "labels.convert" | "labels.report");
+        let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command) || matches!(command, "labels.convert" | "labels.report");
         let mut params = if null_as_empty && params.is_null() {
             Default::default()
         } else {
