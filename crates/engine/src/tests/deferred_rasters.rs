@@ -923,7 +923,8 @@ fn saved_project_of_many(dir: &Dir, n: usize) -> std::path::PathBuf {
 /// Draws frames until none of the project's rasters is being read.
 fn frames_until_all_landed(s: &mut Session) {
     let deadline = web_time::Instant::now() + std::time::Duration::from_secs(60);
-    let reading = |s: &Session| s.map().layers.iter().filter_map(|l| l.raster.as_ref()).any(|r| r.is_reading());
+    let reading =
+        |s: &Session| s.project.maps.iter().flat_map(|m| m.layers.iter()).filter_map(|l| l.raster.as_ref()).any(|r| r.is_reading());
     while reading(s) {
         assert!(web_time::Instant::now() < deadline, "the rasters never landed");
         s.notice_landed_rasters();
@@ -1425,4 +1426,37 @@ fn sync_command_on_same_file_during_pending_open_keeps_open_input() {
     );
     assert!(named.iter().all(|i| i.incomplete.is_none()), "open mark must clear once landed: {named:?}");
     assert!(s.open_read_seen.is_empty());
+}
+
+/// Removing a pending deferred raster records `removed before it landed` in the open's log mark,
+/// while removing one copy of a duplicated map keeps the shared read alive for the surviving copy
+/// (#4872).
+#[test]
+fn removing_a_pending_raster_records_reason_and_preserves_shared_copy() {
+    let dir = dir("log-remove-pending");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    let id = s.map().layers.iter().find(|l| l.raster.is_some()).unwrap().id;
+    s.run("layer.remove", &json!({"layer": id})).unwrap();
+    let named = logged_dem(&s);
+    let marks: Vec<_> = named.iter().filter_map(|i| i.incomplete.as_deref()).collect();
+    assert_eq!(marks, ["read after the project showed: not listed (removed before it landed)"], "{named:?}");
+    assert!(s.open_reads.is_empty());
+    release.send(()).unwrap();
+    frames_until_all_landed(&mut s);
+
+    // Duplicating a map shares the pending read id; removing one copy must not settle it while the
+    // surviving copy still owns it.
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    s.run("map.duplicate", &json!({})).unwrap();
+    let id = s.map().layers.iter().find(|l| l.raster.is_some()).unwrap().id;
+    s.run("layer.remove", &json!({"layer": id})).unwrap();
+    assert!(!s.open_reads.is_empty(), "surviving copy still owns the pending read");
+    release.send(()).unwrap();
+    frames_until_all_landed(&mut s);
+    let named = logged_dem(&s);
+    assert!(named.iter().any(|i| i.incomplete.is_none() && i.size.is_some()), "{named:?}");
+    assert!(named.iter().all(|i| i.incomplete.is_none()), "{named:?}");
 }

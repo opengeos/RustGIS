@@ -1212,16 +1212,26 @@ impl Session {
     }
 
     /// Settles an outgoing raster layer's landed or pending deferred open-read inputs when it is
-    /// replaced in place (e.g. via `relinked` during Reload Data or Repair Data Source), so the
-    /// original open's log mark records why it did not land (#4872).
+    /// replaced in place (e.g. via `relinked` during Reload Data or Repair Data Source) or removed
+    /// from the map, so the original open's log mark records why it did not land (#4872). Skips
+    /// abandonment if another raster (e.g. from a duplicated map) still holds the same read id.
     pub(crate) fn settle_replaced_raster(&mut self, mut old: rustgis_map::RasterLayer, why: &str) {
         let Some(path) = old.path.clone() else { return };
         if let Some((read_id, landed)) = old.take_landed_inputs() {
             self.landed_open_inputs.push(LandedOpenInput::new(self.opened, read_id, path, landed));
             self.apply_landed_open_inputs(false);
         } else if let Some(read_id) = old.abandon_read_inputs() {
-            self.landed_open_inputs.push(LandedOpenInput::new(self.opened, read_id, path, Err(why.to_string())));
-            self.apply_landed_open_inputs(false);
+            let shared = self
+                .project
+                .maps
+                .iter()
+                .flat_map(|m| m.layers.iter())
+                .filter_map(|l| l.raster.as_ref())
+                .any(|r| r.read_inputs_id() == Some(read_id));
+            if !shared {
+                self.landed_open_inputs.push(LandedOpenInput::new(self.opened, read_id, path, Err(why.to_string())));
+                self.apply_landed_open_inputs(false);
+            }
         }
     }
 
