@@ -203,16 +203,42 @@ mod desktop {
         // validated once against this initial revision/digest (#4795).
         let initial_list_target = list.map(|name| inspect_list_destination(&folder.join(name))).transpose()?;
         let mut made = Made::default();
-        made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
-        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        // Create missing ancestors shallowest first and record only those this run actually
+        // creates (deepest first), so cleanup never removes a folder a concurrent run created.
+        let ancestors: Vec<&Path> = folder.ancestors().take_while(|a| !a.as_os_str().is_empty()).collect();
+        for dir in ancestors.into_iter().rev() {
+            if dir.is_dir() {
+                continue;
+            }
+            match std::fs::create_dir(dir) {
+                Ok(()) => made.folders.insert(0, dir.to_path_buf()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        // Verify before fetching any tile that the destination volume supports atomic no-clobber
+        // file creation so unsupported volumes (FAT32/exFAT, some network shares) fail fast with
+        // an actionable message instead of failing after downloading (#4795).
+        rustgis_data::io::check_atomic_new_file(folder).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Unsupported {
+                format!(
+                    "cannot save STAC downloads to {}: this volume does not support atomic no-clobber file creation (such as FAT32, exFAT, or some network shares); choose a folder on a local NTFS, APFS, or Linux filesystem instead ({e})",
+                    folder.display()
+                )
+            } else if rustgis_data::open_guard::refusal(&e) {
+                e.to_string()
+            } else {
+                format!("{}: {e}", folder.display())
+            }
+        })?;
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut reused, mut shortened) = (0usize, 0usize);
+        let (mut reused_existing, mut shortened) = (0usize, 0usize);
         for (n, given) in items.iter().enumerate() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             match one(given, asset, folder, anonymous, login, &files) {
                 Ok(ItemOutcome::Duplicate) => {}
                 Ok(ItemOutcome::Reused { path, cut, entry }) => {
-                    reused += 1;
+                    reused_existing += 1;
                     files.push(path.display().to_string());
                     entries.push(entry);
                     shortened += usize::from(cut);
@@ -237,16 +263,20 @@ mod desktop {
         // Final cancellation and open-guard barrier before any staged tile is made visible.
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let published_any = commit_staged_tiles(&mut made, &mut reused)?;
+        let mut reused_at_commit = 0usize;
+        let published_any = commit_staged_tiles(&mut made, &mut reused_at_commit)?;
         made.folders.clear();
         let listed = prepared_list.map(|prepared| commit_list_with(prepared, published_any, || {})).transpose()?;
+        let reused = reused_existing.saturating_add(reused_at_commit);
         let downloaded = files.len().saturating_sub(reused);
         let mut notes = Notes::new();
         if reused > 0 {
-            notes.push(Note::plain(format!(
-                "{reused} file(s) had already been downloaded to {}: kept, not fetched again",
-                folder.display()
-            )));
+            let notice = if reused_at_commit == 0 {
+                format!("{reused} file(s) had already been downloaded to {}: kept, not fetched again", folder.display())
+            } else {
+                format!("{reused} file(s) were already present in {}: kept existing file(s)", folder.display())
+            };
+            notes.push(Note::plain(notice));
         }
         if shortened > 0 {
             notes.push(Note::loss(
@@ -581,6 +611,9 @@ mod desktop {
         let kept_suffix = if published_any { format!(" (downloaded tiles were kept in {})", folder.display()) } else { String::new() };
         match target {
             ListTarget::New => {
+                if !published_any {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
                 staged.commit_new_unchecked().map_err(|error| {
                     if error.kind() == std::io::ErrorKind::AlreadyExists {
                         format!("{} was created while the list was being written: give list another name{kept_suffix}", path.display())

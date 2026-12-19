@@ -19,6 +19,11 @@ use crate::{DataError, Result};
 
 /// The most bytes a list may take, and the most tiles it may name.
 const MAX_LIST_BYTES: u64 = 64 << 20;
+/// The most bytes [`tile_places`] reads and parses on the planner thread before returning `None`
+/// (failing closed to `Unlisted::Unknown`). Parsing into `serde_json::Value` peaks at roughly 5x
+/// the list file size (<= ~5 MiB here), keeping admission checks fast and bounded without holding
+/// the window on a 64 MiB list.
+const MAX_PLAN_LIST_BYTES: u64 = 1 << 20;
 /// Tiles named in the notice of those left out; the rest are counted.
 const NAMED: usize = 3;
 /// Values (cells times bands) the whole is held at, at most: what a screen shows of it.
@@ -129,13 +134,17 @@ fn tiles(text: &[u8], name: &str, folder: &Path, asset: Option<&str>) -> Result<
 /// The local tile paths a STAC ItemCollection at `path` would open for `asset`, using the same
 /// selection rules as [`read`]. Opens without following symbolic links (`O_NOFOLLOW | O_NONBLOCK`
 /// on Unix) so a link swapped in after a protected-root check cannot be read at admission. Returns
-/// `None` when the file is not a regular file, is a link, cannot be read or parsed within
-/// [`MAX_LIST_BYTES`], or lists more than [`MAX_TILES`] items.
+/// `None` when the file is not a regular file, is a link, exceeds [`MAX_PLAN_LIST_BYTES`] (1 MiB,
+/// bounding planner-thread read and JSON parse work), cannot be read or parsed, or lists more than
+/// [`MAX_TILES`] items.
 pub fn tile_places(path: &Path, asset: Option<&str>) -> Option<Vec<PathBuf>> {
     let file = crate::io::open_regular_no_follow(path).ok()??;
+    if file.metadata().ok()?.len() > MAX_PLAN_LIST_BYTES {
+        return None;
+    }
     let mut text = Vec::new();
-    file.take(MAX_LIST_BYTES + 1).read_to_end(&mut text).ok()?;
-    if text.len() as u64 > MAX_LIST_BYTES {
+    file.take(MAX_PLAN_LIST_BYTES + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > MAX_PLAN_LIST_BYTES {
         return None;
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mosaic");
@@ -693,6 +702,11 @@ mod tests {
         let junk = dir.0.join("junk.json");
         std::fs::write(&junk, "not json").unwrap();
         assert_eq!(tile_places(&junk, None), None);
+        // Lists larger than `MAX_PLAN_LIST_BYTES` fail closed at admission without parsing on the
+        // planner thread.
+        let oversized = dir.0.join("oversized.json");
+        std::fs::write(&oversized, vec![b' '; (MAX_PLAN_LIST_BYTES + 1) as usize]).unwrap();
+        assert_eq!(tile_places(&oversized, None), None);
         #[cfg(unix)]
         {
             let link = dir.0.join("linked.json");

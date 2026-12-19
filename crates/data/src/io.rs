@@ -2430,8 +2430,8 @@ impl StagedWrite {
 }
 
 /// Atomically installs `tmp` at `dest` without clobbering an existing entry, using `hard_link`
-/// (and `renameat2(RENAME_NOREPLACE)` on Linux when hard links are unsupported). Never creates a
-/// partial file at `dest` and never unlinks `dest` on failure.
+/// (and `renameat2(RENAME_NOREPLACE)` / Apple `renameatx_np(RENAME_EXCL)` when hard links are
+/// unsupported). Never creates a partial file at `dest` and never unlinks `dest` on failure.
 #[cfg(not(target_arch = "wasm32"))]
 fn install_new_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(tmp, dest) {
@@ -2440,11 +2440,39 @@ fn install_new_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         Err(_) => rustix::fs::renameat_with(rustix::fs::CWD, tmp, rustix::fs::CWD, dest, rustix::fs::RenameFlags::NOREPLACE)
             .map_err(std::io::Error::from),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         Err(error) => Err(error),
+    }
+}
+
+/// Checks whether `folder` supports atomic no-clobber file installation
+/// ([`StagedWrite::commit_new_unchecked`]) by linking/renaming a private empty probe file inside
+/// `folder` and removing both temporary names before returning. Returns `Ok(())` when supported;
+/// returns [`std::io::ErrorKind::Unsupported`] when `folder` is writable but its volume lacks hard
+/// links and atomic no-replace rename (such as FAT32, exFAT, or some network shares), or the
+/// underlying I/O error if `folder` cannot be written at all.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_atomic_new_file(folder: &Path) -> std::io::Result<()> {
+    crate::open_guard::check(folder)?;
+    let (src, writer) = open_staged_mode(folder.join("rustgis-atomic-probe-src"), 64, StagePrivacy::Always)?;
+    drop(writer);
+    let dst = temp_beside(&folder.join("rustgis-atomic-probe-dst"))?;
+    let Some(src_path) = src.tmp.as_deref() else {
+        return Ok(());
+    };
+    match install_new_file(src_path, &dst) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&dst);
+            Ok(())
+        }
+        Err(error) if crate::open_guard::refusal(&error) || error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(error) => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("volume does not support atomic no-clobber file creation ({error})"),
+        )),
     }
 }
 
@@ -12652,6 +12680,10 @@ mod tests {
         // `commit_if` accepting replaces atomically and leaves no temp file.
         stage_no_follow(&clean, b"replacement").unwrap().commit_if(|_| Ok::<(), std::io::Error>(())).unwrap();
         assert_eq!(std::fs::read(&clean).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // `check_atomic_new_file` succeeds on a local filesystem and leaves no probe files behind.
+        check_atomic_new_file(dir.path()).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 

@@ -2231,9 +2231,23 @@ fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Rast
     // The `.aux.xml` sidecar, read first: a no-data value it gives (for a file that has none) keeps
     // those pixels out of the rounded count as they are read.
     #[cfg(not(target_arch = "wasm32"))]
-    let snapshot = matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Snapshot::capture(path)).transpose().map_err(DataError::Format)?;
+    check_pam_sidecars(path)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let other_pam = snapshot.is_none().then(|| pam::read(path)).transpose().map_err(DataError::Format)?.flatten();
+    let snapshot = match matches!(ext.as_str(), "tif" | "tiff").then(|| pam::Snapshot::capture(path)).transpose() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            check_pam_sidecars(path)?;
+            return Err(DataError::Format(error));
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let other_pam = match snapshot.is_none().then(|| pam::read(path)).transpose() {
+        Ok(pam) => pam.flatten(),
+        Err(error) => {
+            check_pam_sidecars(path)?;
+            return Err(DataError::Format(error));
+        }
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let pam = snapshot.as_ref().and_then(pam::Snapshot::metadata).or(other_pam.as_ref());
     #[cfg(target_arch = "wasm32")]
@@ -2459,6 +2473,18 @@ pub fn stored_sample_bits(path: &Path) -> Option<u16> {
     geotiff::sample_bits(path)
 }
 
+/// Checks every existing PAM `.aux.xml` sidecar beside `path` under the active open guard,
+/// preserving a refusal as a typed [`DataError::Io`] error (#4795).
+#[cfg(not(target_arch = "wasm32"))]
+fn check_pam_sidecars(path: &Path) -> Result<()> {
+    for sidecar in pam::sidecar_paths(path) {
+        if std::fs::symlink_metadata(&sidecar).is_ok() {
+            crate::open_guard::check(&sidecar)?;
+        }
+    }
+    Ok(())
+}
+
 /// `part` of the GeoTIFF at `path`, as [`read_path`] reads the file but holding only that part,
 /// at the finest level whose part fits `max` samples: the full image when it does, read from the
 /// strips or tiles that hold it alone. The `.aux.xml` beside it is applied as it is to the whole
@@ -2479,11 +2505,7 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
     }
     // Check PAM sidecars before the world-file early return so a refused sidecar is never hidden
     // by a readable world file (#4795).
-    for sidecar in pam::sidecar_paths(path) {
-        if std::fs::symlink_metadata(&sidecar).is_ok() {
-            crate::open_guard::check(&sidecar)?;
-        }
-    }
+    check_pam_sidecars(path)?;
     // A world file is compared with the file's whole grid as it is read: read whole.
     // A world file the run's guard refuses stops the read rather than falling back (#4795).
     if let Some((found, read)) = world::beside(path) {
@@ -2509,11 +2531,7 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
             Ok(snapshot) => snapshot,
             Err(error) => {
                 // Preserve an open-guard refusal as a typed Io error if a sidecar swapped in mid-read.
-                for sidecar in pam::sidecar_paths(path) {
-                    if std::fs::symlink_metadata(&sidecar).is_ok() {
-                        crate::open_guard::check(&sidecar)?;
-                    }
-                }
+                check_pam_sidecars(path)?;
                 return Err(DataError::Format(error));
             }
         };

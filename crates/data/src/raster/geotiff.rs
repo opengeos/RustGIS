@@ -1903,71 +1903,77 @@ fn decimate_parallel(
             f.get_or_insert(e);
         }
     };
+    let open_guard = crate::open_guard::current();
     let work = || {
-        let _guard = crate::progress::install(probe.clone());
-        if let Err(e) = crate::progress::check() {
-            return fail(e);
-        }
-        let dec = open().map_err(err).and_then(|r| Decoder::new(r).map_err(err)).map(|d| d.with_limits(limits.clone()));
-        let mut dec = match dec.and_then(|mut d| d.seek_to_image(image).map_err(err).map(|()| d)) {
-            Ok(d) => d,
-            Err(e) => return fail(e),
-        };
-        let mut table = table.clone();
-        while !failed.load(Ordering::Relaxed) {
+        crate::open_guard::with_guard(open_guard.clone(), || {
+            let _guard = crate::progress::install(probe.clone());
             if let Err(e) = crate::progress::check() {
                 return fail(e);
             }
-            let p = next.fetch_add(1, Ordering::Relaxed);
-            if p >= examined {
-                break;
-            }
-            let Some((plane, index)) = chunks.nth(p, span, k).and_then(|i| chunks.wanted(i, k, span)) else {
-                if let Err(e) = crate::progress::step(1) {
-                    return fail(e);
-                }
-                continue;
+            let dec = open()
+                .map_err(|e| if crate::open_guard::refusal(&e) { DataError::Io(e) } else { err(e) })
+                .and_then(|r| Decoder::new(r).map_err(err))
+                .map(|d| d.with_limits(limits.clone()));
+            let mut dec = match dec.and_then(|mut d| d.seek_to_image(image).map_err(err).map(|()| d)) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
             };
-            // A chunk the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
-            if table.absent(&mut dec, index) {
-                let placed = match out.lock() {
-                    Ok(mut o) => {
-                        chunks.fill(&mut o.0, fill, plane, index, k, span);
-                        Ok(())
-                    }
-                    Err(_) => Err(err("a chunk couldn't be decoded")),
-                };
-                if let Err(e) = placed.and_then(|()| crate::progress::step(1)) {
+            let mut table = table.clone();
+            while !failed.load(Ordering::Relaxed) {
+                if let Err(e) = crate::progress::check() {
                     return fail(e);
                 }
-                continue;
-            }
-            match read_chunk(&mut dec, index, &mut table) {
-                Ok((buf, gaps)) => {
-                    let changed = rounded_bits(&buf, nodata);
-                    let (mut values, dt) = match to_f32(buf, (ow, oh)) {
-                        Ok(v) => v,
-                        Err(e) => return fail(e),
-                    };
-                    super::lerc::blank(&mut values, gaps.as_deref());
+                let p = next.fetch_add(1, Ordering::Relaxed);
+                if p >= examined {
+                    break;
+                }
+                let Some((plane, index)) = chunks.nth(p, span, k).and_then(|i| chunks.wanted(i, k, span)) else {
+                    if let Err(e) = crate::progress::step(1) {
+                        return fail(e);
+                    }
+                    continue;
+                };
+                // A chunk the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
+                if table.absent(&mut dec, index) {
                     let placed = match out.lock() {
                         Ok(mut o) => {
-                            let (bands, data_type, rounded) = &mut *o;
-                            *data_type = dt;
-                            chunks.place(bands, &values, changed.as_deref(), rounded, plane, index, k, span)
+                            chunks.fill(&mut o.0, fill, plane, index, k, span);
+                            Ok(())
                         }
                         Err(_) => Err(err("a chunk couldn't be decoded")),
                     };
-                    if let Err(e) = placed {
+                    if let Err(e) = placed.and_then(|()| crate::progress::step(1)) {
                         return fail(e);
                     }
+                    continue;
                 }
-                Err(e) => return fail(e),
+                match read_chunk(&mut dec, index, &mut table) {
+                    Ok((buf, gaps)) => {
+                        let changed = rounded_bits(&buf, nodata);
+                        let (mut values, dt) = match to_f32(buf, (ow, oh)) {
+                            Ok(v) => v,
+                            Err(e) => return fail(e),
+                        };
+                        super::lerc::blank(&mut values, gaps.as_deref());
+                        let placed = match out.lock() {
+                            Ok(mut o) => {
+                                let (bands, data_type, rounded) = &mut *o;
+                                *data_type = dt;
+                                chunks.place(bands, &values, changed.as_deref(), rounded, plane, index, k, span)
+                            }
+                            Err(_) => Err(err("a chunk couldn't be decoded")),
+                        };
+                        if let Err(e) = placed {
+                            return fail(e);
+                        }
+                    }
+                    Err(e) => return fail(e),
+                }
+                if let Err(e) = crate::progress::step(1) {
+                    return fail(e);
+                }
             }
-            if let Err(e) = crate::progress::step(1) {
-                return fail(e);
-            }
-        }
+        });
     };
     std::thread::scope(|scope| {
         // A thread the OS refuses costs speed, not the read: this one decodes chunks too.
