@@ -4951,6 +4951,23 @@ fn found_projected_xy(headers: &[String]) -> Option<(usize, usize)> {
     found_planar_xy(headers).or_else(|| found_geographic_xy(headers))
 }
 
+/// Finds all distinct complete coordinate pairs in `headers` other than `picked` so the import
+/// notice names every candidate pair that was not chosen (#2643).
+fn inferred_other_xy_pairs(headers: &[String], picked: (usize, usize)) -> Vec<(usize, usize)> {
+    let find = |name: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
+    let alias = |names: &[&str]| headers.iter().position(|h| names.iter().any(|name| h.trim().eq_ignore_ascii_case(name)));
+    let exact_xy = find("x").zip(find("y"));
+    let alias_xy = alias(X_NAMES).zip(alias(Y_NAMES));
+    let mixed_planar = if exact_xy.is_none() && alias_xy.is_none() { found_planar_xy(headers) } else { None };
+    let mut others = Vec::new();
+    for pair in [found_geographic_xy(headers), exact_xy, alias_xy, mixed_planar].into_iter().flatten() {
+        if pair != picked && !others.contains(&pair) {
+            others.push(pair);
+        }
+    }
+    others
+}
+
 /// Finds both axes among planar aliases and generic X/Y names.
 fn found_planar_xy(headers: &[String]) -> Option<(usize, usize)> {
     let find = |names: &[&str], generic: &str| {
@@ -5802,22 +5819,16 @@ where
     if wkt_given.is_some() && (x.is_some() || y.is_some()) {
         return Err(DataError::Format("give x and y columns, or a WKT column, not both".into()));
     }
-    let (x, y, inferred_other_pair) = match (x, y) {
-        (Some(x), Some(y)) => (Some(x), Some(y), None),
+    let (x, y, inferred_other_pairs) = match (x, y) {
+        (Some(x), Some(y)) => (Some(x), Some(y), Vec::new()),
         (None, None) if wkt_given.is_none() => {
             let picked =
                 if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
-            let other = match (picked, found_non_geographic_xy(headers), found_geographic_xy(headers)) {
-                (Some(p), Some(a), Some(b)) if a != b && p == a => Some(b),
-                (Some(p), Some(a), Some(b)) if a != b && p == b => Some(a),
-                (Some(p), _, Some(b)) if p != b => Some(b),
-                (Some(p), Some(a), _) if p != a => Some(a),
-                _ => None,
-            };
+            let others = picked.map_or_else(Vec::new, |p| inferred_other_xy_pairs(headers, p));
             let (px, py) = picked.unzip();
-            (px, py, other)
+            (px, py, others)
         }
-        (None, None) => (None, None, None),
+        (None, None) => (None, None, Vec::new()),
         _ => return Err(DataError::Format("give both the x and the y column".into())),
     };
     let xy = x.zip(y);
@@ -5830,17 +5841,25 @@ where
     let coordinate_note_len = coordinate_names.as_ref().map_or(0, |(bytes, _)| {
         bytes.saturating_add(UNMATCHED_COORDINATES_PREFIX.len()).saturating_add(UNMATCHED_COORDINATES_SUFFIX.len())
     });
-    let ambiguity_note = match (xy, inferred_other_pair) {
-        (Some((px, py)), Some((ox, oy))) => match (headers.get(px), headers.get(py), headers.get(ox), headers.get(oy)) {
-            (Some(px_name), Some(py_name), Some(ox_name), Some(oy_name)) => Some(format!(
-                "used '{}' and '{}' for point coordinates (the file also has '{}' and '{}')",
-                quoted_value(px_name.trim()),
-                quoted_value(py_name.trim()),
-                quoted_value(ox_name.trim()),
-                quoted_value(oy_name.trim()),
-            )),
-            _ => None,
-        },
+    let ambiguity_note = match xy {
+        Some((px, py)) if !inferred_other_pairs.is_empty() => {
+            let others: Vec<String> = inferred_other_pairs
+                .iter()
+                .filter_map(|&(ox, oy)| {
+                    let (ox_name, oy_name) = (headers.get(ox)?, headers.get(oy)?);
+                    Some(format!("'{}' and '{}'", quoted_value(ox_name.trim()), quoted_value(oy_name.trim())))
+                })
+                .collect();
+            match (headers.get(px), headers.get(py)) {
+                (Some(px_name), Some(py_name)) if !others.is_empty() => Some(format!(
+                    "used '{}' and '{}' for point coordinates (the file also has {})",
+                    quoted_value(px_name.trim()),
+                    quoted_value(py_name.trim()),
+                    others.join("; "),
+                )),
+                _ => None,
+            }
+        }
         _ => None,
     };
     let coordinate_note_bytes = allocation_block(coordinate_note_len)
@@ -16905,6 +16924,30 @@ mod tests {
             proj_report.messages.iter().any(|m| m.loss.is_none() && m.contains("used 'X' and 'Y' for point coordinates")),
             "projected inference must prefer and name X/Y: {:?}",
             proj_report.messages
+        );
+
+        let triple = "Longitude,Latitude,X,Y,Easting,Northing\n-83.9,35.9,500000,4000000,500001,4000001\n";
+        let (_, triple_geo) = read_csv_with(triple, "triple", &CsvOptions::default()).unwrap();
+        assert!(
+            triple_geo.messages.iter().any(|m| {
+                m.loss.is_none()
+                    && m.contains("used 'Longitude' and 'Latitude' for point coordinates")
+                    && m.contains("'X' and 'Y'")
+                    && m.contains("'Easting' and 'Northing'")
+            }),
+            "geographic inference must name all unpicked candidate pairs: {:?}",
+            triple_geo.messages
+        );
+        let (_, triple_proj) = read_csv_with(triple, "triple", &proj_opts).unwrap();
+        assert!(
+            triple_proj.messages.iter().any(|m| {
+                m.loss.is_none()
+                    && m.contains("used 'X' and 'Y' for point coordinates")
+                    && m.contains("'Longitude' and 'Latitude'")
+                    && m.contains("'Easting' and 'Northing'")
+            }),
+            "projected inference must name all unpicked candidate pairs: {:?}",
+            triple_proj.messages
         );
     }
 }

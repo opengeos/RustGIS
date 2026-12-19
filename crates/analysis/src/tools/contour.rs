@@ -1567,7 +1567,7 @@ struct MaskReport {
 
 /// Projects a single ring into the raster's CRS using `to_grid`, returning `None` if any vertex
 /// fails projection or is non-finite.
-fn project_ring_to_crs(ring: &[Coord], to_grid: &ToGrid) -> Option<geo::LineString<f64>> {
+fn project_ring_to_world(ring: &[Coord], to_grid: &ToGrid) -> Option<Vec<Coord>> {
     if ring.len() < 3 {
         return None;
     }
@@ -1577,7 +1577,20 @@ fn project_ring_to_crs(ring: &[Coord], to_grid: &ToGrid) -> Option<geo::LineStri
         if !p.is_finite() {
             return None;
         }
-        pts.push(geo::Coord { x: p.x, y: p.y });
+        pts.push(p);
+    }
+    Some(pts)
+}
+
+/// Converts a projected ring in the raster's CRS into a `geo::LineString`, adding `(shift_x, shift_y)`.
+fn shifted_line_string(ring: &[Coord], shift_x: f64, shift_y: f64) -> Option<geo::LineString<f64>> {
+    let mut pts = Vec::with_capacity(ring.len());
+    for &c in ring {
+        let (x, y) = (c.x + shift_x, c.y + shift_y);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        pts.push(geo::Coord { x, y });
     }
     Some(geo::LineString::new(pts))
 }
@@ -2569,7 +2582,11 @@ fn prepare_mask<'a>(
     }
     let mask_crs = if inp.work_crs() != Crs::LonLat { inp.work_crs() } else { mask_ds.coord_crs() };
     let to_grid = ToGrid::new(mask_crs, r.crs)?;
+    let geo_span = crate::rasterops::geographic_longitude_span(to_grid.geographic_longitude_turn(), &r.transform, (r.width, r.height));
     let mut projected_polys: Vec<geo::Polygon<f64>> = Vec::new();
+    let mut first_copy_indices: Vec<usize> = Vec::new();
+    let mut any_multi_shift = false;
+    let mut projected_coords = 0u64;
     let mut report = MaskReport::default();
     for &row in &mask_rows {
         crate::control::check()?;
@@ -2577,32 +2594,58 @@ fn prepare_mask<'a>(
             Some(Geometry::Polygon(polys)) if !polys.is_empty() => match crate::rasterops::validated_polygon_parts(polys) {
                 Ok(parts) => {
                     for rings in parts {
-                        let Some((ext_ring, hole_rings)) = rings.split_first() else {
+                        if rings.is_empty() {
+                            report.failed_parts += 1;
+                            continue;
+                        }
+                        let Some(world_rings) = rings.iter().map(|ring| project_ring_to_world(ring, &to_grid)).collect::<Option<Vec<_>>>()
+                        else {
                             report.failed_parts += 1;
                             continue;
                         };
-                        let Some(ext) = project_ring_to_crs(ext_ring, &to_grid) else {
-                            report.failed_parts += 1;
-                            continue;
-                        };
-                        let mut holes = Vec::with_capacity(hole_rings.len());
+                        let shifts = crate::rasterops::geographic_longitude_shifts(geo_span, &world_rings);
+                        let part_coords: u64 = world_rings.iter().map(|r| r.len() as u64).sum();
+                        let added_coords = part_coords.saturating_mul(shifts.len() as u64);
+                        projected_coords = projected_coords.saturating_add(added_coords);
+                        if projected_coords.saturating_mul((size_of::<Coord>() * 2) as u64) > budget {
+                            return Err(too_much(name, cap, "mask vertices"));
+                        }
+                        let mut shifted_polys = Vec::with_capacity(shifts.len());
                         let mut ok = true;
-                        for hole in hole_rings {
-                            match project_ring_to_crs(hole, &to_grid) {
-                                Some(h) => holes.push(h),
-                                None => {
-                                    ok = false;
-                                    break;
+                        for (shift_x, shift_y) in shifts {
+                            let Some((ext_world, hole_worlds)) = world_rings.split_first() else {
+                                ok = false;
+                                break;
+                            };
+                            let Some(ext) = shifted_line_string(ext_world, shift_x, shift_y) else {
+                                ok = false;
+                                break;
+                            };
+                            let mut holes = Vec::with_capacity(hole_worlds.len());
+                            for hole in hole_worlds {
+                                match shifted_line_string(hole, shift_x, shift_y) {
+                                    Some(h) => holes.push(h),
+                                    None => {
+                                        ok = false;
+                                        break;
+                                    }
                                 }
                             }
+                            if !ok {
+                                break;
+                            }
+                            shifted_polys.push(geo::Polygon::new(ext, holes));
                         }
                         if ok {
-                            let part_poly = geo::Polygon::new(ext, holes);
-                            let part_area = geo::Area::unsigned_area(&part_poly);
+                            let part_area = shifted_polys.first().map_or(0.0, geo::Area::unsigned_area);
                             if !part_area.is_finite() || part_area <= 0.0 {
                                 report.zero_area_parts += 1;
                             } else {
-                                projected_polys.push(part_poly);
+                                if shifted_polys.len() > 1 {
+                                    any_multi_shift = true;
+                                }
+                                first_copy_indices.push(projected_polys.len());
+                                projected_polys.extend(shifted_polys);
                             }
                         } else {
                             report.failed_parts += 1;
@@ -2629,12 +2672,23 @@ fn prepare_mask<'a>(
         }
         return Err(format!("Mask layer '{}' has no valid polygon to clip contours to", mask_ds.name));
     }
+    let est_mask_bytes = projected_coords.saturating_mul((size_of::<Coord>() * 2) as u64).max(est_mask_bytes);
+    let single_copy_area = if any_multi_shift {
+        let single_polys: Vec<geo::Polygon<f64>> = first_copy_indices.iter().filter_map(|&i| projected_polys.get(i).cloned()).collect();
+        let single_polys = dedup_projected_polys(single_polys)?;
+        check_mask_union_complexity(&single_polys, est_mask_bytes, budget, name, cap)?;
+        crate::control::check()?;
+        let single_union = rustgis_data::overlay::union_all_fine(&single_polys);
+        Some(geo::Area::unsigned_area(&single_union))
+    } else {
+        None
+    };
     let projected_polys = dedup_projected_polys(projected_polys)?;
     check_mask_union_complexity(&projected_polys, est_mask_bytes, budget, name, cap)?;
     crate::control::check()?;
     let poly = rustgis_data::overlay::union_all_fine(&projected_polys);
     drop(projected_polys);
-    let area = geo::Area::unsigned_area(&poly);
+    let area = single_copy_area.unwrap_or_else(|| geo::Area::unsigned_area(&poly));
     if poly.0.is_empty() || !area.is_finite() || area <= 0.0 {
         return Err(format!("Mask layer '{}' covers no area in {}", mask_ds.name, r.crs.label()));
     }
@@ -5130,5 +5184,33 @@ mod tests {
         let lines = vec![vec![Coord::new(10.0, -1.0), Coord::new(10.0, 10.0)]];
         let (cut, dropped) = clip_lines_to_mask(&lines, &mask, 0, 10_000_000, "dem", 100_000).unwrap();
         assert_eq!((cut.len(), dropped), (2, 0), "thin 1 mm fragment must survive line clipping: {cut:?}");
+    }
+
+    #[test]
+    fn contour_mask_wraps_onto_0_360_geographic_raster() {
+        let width = 360u32;
+        let height = 20u32;
+        let mut data = vec![0.0_f32; (width * height) as usize];
+        for row in 0..height {
+            for col in 0..width {
+                data[(row * width + col) as usize] = col as f32;
+            }
+        }
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 50.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("dem", width, height, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut mask = Dataset::new("study", GeometryType::Polygon, vec![]);
+        mask.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(-105.0, 35.0),
+                Coord::new(-95.0, 35.0),
+                Coord::new(-95.0, 45.0),
+                Coord::new(-105.0, 45.0),
+                Coord::new(-105.0, 35.0),
+            ]]])),
+            vec![],
+        );
+        let out = contour_with_mask(&r, &mask, vec![], serde_json::json!({"interval": 2.0})).unwrap();
+        assert!(!layer(&out).features.is_empty(), "wrapped mask must clip contours on 0..360 raster");
+        assert!(out.losses.is_empty(), "fully covered wrapped mask must not emit losses: {:?}", out.losses);
     }
 }

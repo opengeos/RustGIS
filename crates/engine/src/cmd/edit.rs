@@ -1472,10 +1472,29 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
     Ok(json!({"converted": converted, "null": nulled}))
 }
 
+/// Returns a copy of `l`'s scaled diagram with categories reading field `fi` removed, when `l`
+/// has a scaled diagram that both uses `fi` and retains at least one other category.
+fn scaled_diagram_after_converting(
+    l: &rustgis_map::Layer,
+    before: &rustgis_data::Dataset,
+    fi: usize,
+) -> Option<rustgis_map::DiagramSettings> {
+    let dg = l.diagram.as_ref()?;
+    if !matches!(dg.size, rustgis_map::DiagramSize::Scaled { .. }) {
+        return None;
+    }
+    if !dg.categories.iter().any(|c| before.reads_field(fi, &c.field)) {
+        return None;
+    }
+    let mut remaining = dg.clone();
+    remaining.categories.retain(|c| !before.reads_field(fi, &c.field));
+    (!remaining.categories.is_empty()).then_some(remaining)
+}
+
 /// Field `fi` of layer `id` as dates ([`to_dates`]) and its name, unless something that reads it
 /// would stop reading it (see [`convert_field`]). Also cleans numeric-only layer references
-/// (size-by, marker rotation, extrusion, diagrams, graduated/proportional renderers, and broken
-/// feature expressions) with user-visible notices (#2643).
+/// (size-by, marker rotation, extrusion, diagrams, graduated/proportional/unique renderers, and
+/// broken feature expressions) with user-visible notices (#2643).
 fn convert_layer_field(
     s: &mut Session,
     id: u32,
@@ -1486,14 +1505,25 @@ fn convert_layer_field(
     let name = check_layer_dates(s, id, fi, ty)?;
     let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
     let before = rustgis_data::Dataset::new(l.dataset.name.clone(), l.dataset.geometry_type, l.dataset.fields.clone());
+    // Compute any scaled diagram's remaining range before mutating `l.dataset` so Cancel leaves
+    // the layer untouched. Remaining categories are other fields whose values do not change.
+    let diagram_range =
+        scaled_diagram_after_converting(l, &before, fi).map(|dg| super::diagram::sum_range_checked(&dg, &l.dataset)).transpose()?;
     let dates = to_dates(&mut l.dataset, fi, ty, reader)?;
-    let notes = clean_converted_field_refs(l, &before, fi, &name);
+    let notes = clean_converted_field_refs(l, &before, fi, &name, diagram_range);
     Ok((name, dates, notes))
 }
 
 /// Clears or resets layer references that require numeric values or expressions that no longer
-/// parse once field `fi` has been converted from text to a date/date-time (#2643).
-fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data::Dataset, fi: usize, name: &str) -> Vec<NoticeText> {
+/// parse once field `fi` has been converted from text to a date/date-time (#2643). Does not scan
+/// feature rows; callers precompute any remaining scaled diagram range with Cancel checks.
+fn clean_converted_field_refs(
+    l: &mut rustgis_map::Layer,
+    before: &rustgis_data::Dataset,
+    fi: usize,
+    name: &str,
+    precomputed_diagram_range: Option<(f64, f64)>,
+) -> Vec<NoticeText> {
     let names_converted = |f: &str| before.reads_field(fi, f);
     let broken_expr = |e: &str, numeric_slot: bool| {
         let Ok(parsed_before) = rustgis_data::query::parse_fields(e, before) else { return false };
@@ -1506,11 +1536,14 @@ fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data:
         numeric_slot && rustgis_data::query::given_field(&parsed_before, &|i| i == fi).is_some()
     };
     let mut notes = Vec::new();
-    if matches!(
+    let renderer_uses_converted = matches!(
         l.renderer,
         rustgis_map::Renderer::Graduated { .. } | rustgis_map::Renderer::Proportional { .. } | rustgis_map::Renderer::Unique { .. }
-    ) && l.renderer.field().is_some_and(names_converted)
-    {
+    ) && (l.renderer.field().is_some_and(names_converted)
+        || l.renderer.expression().is_some_and(|e| {
+            rustgis_data::query::parse_fields(e, before).is_ok_and(|parsed| rustgis_data::query::reads_field(&parsed, fi))
+        }));
+    if renderer_uses_converted {
         l.renderer = rustgis_map::Renderer::Single(l.renderer.base_symbol());
         notes.push(NoticeText::format(
             "{layer}: its symbology used '{field}', which is now a date field, so it was reset to a single symbol",
@@ -1558,8 +1591,7 @@ fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data:
                 [("layer", l.name.clone().into()), ("field", name.to_string().into())],
             ));
         } else {
-            if let rustgis_map::DiagramSize::Scaled { min_size, max_size, .. } = dg.size {
-                let (min, max) = super::diagram::sum_range(dg, &l.dataset);
+            if let (rustgis_map::DiagramSize::Scaled { min_size, max_size, .. }, Some((min, max))) = (dg.size, precomputed_diagram_range) {
                 dg.size = rustgis_map::DiagramSize::Scaled { min_size, max_size, min, max };
             }
             notes.push(NoticeText::format(
@@ -2462,13 +2494,17 @@ pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option
     })))
 }
 
+/// Prepared result of a layer field edit, including an optional worker-computed scaled diagram
+/// range `(remaining_fields, (min, max))` for `edit.convertField`.
+type LayerSchemaOutput = (Dataset, Json, Vec<crate::Notice>, Option<(Vec<String>, (f64, f64))>);
+
 /// A layer field edit installs only its rows and fields, after checking its identity and schema.
 struct LayerSchema {
     opened: u64,
     id: u32,
     instance: u64,
     input: Dataset,
-    result: Result<(Dataset, Json, Vec<crate::Notice>), String>,
+    result: Result<LayerSchemaOutput, String>,
 }
 
 /// Captures shared rows only; the worker uses an isolated table session. Layer schema
@@ -2476,11 +2512,14 @@ struct LayerSchema {
 fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::reads::ReadWork, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no layer")?;
-    if command == "edit.convertField" {
+    let diagram_after = if command == "edit.convertField" {
         let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
         let ty = parse_convert_field_type(p)?;
         check_layer_dates(s, id, fi, ty)?;
-    }
+        scaled_diagram_after_converting(layer, &layer.dataset, fi)
+    } else {
+        None
+    };
     let (command, name, handler) = table_edit(command).ok_or("not a field edit")?;
     let (opened, instance, input) = (s.opened, layer.instance_id(), layer.dataset.clone());
     let (dataset, mut p) = (input.clone(), p.clone());
@@ -2495,7 +2534,14 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
             let answer = handler(&mut copy, &p)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let output = copy.project.table(table).ok_or("no table")?.dataset.clone();
-            Ok((output, answer, copy.notices))
+            let diagram_range = diagram_after
+                .map(|dg| {
+                    let range = super::diagram::sum_range_checked(&dg, &output)?;
+                    let fields: Vec<String> = dg.categories.into_iter().map(|c| c.field).collect();
+                    Ok::<_, String>((fields, range))
+                })
+                .transpose()?;
+            Ok((output, answer, copy.notices, diagram_range))
         })();
         LayerSchema { opened, id, instance, input, result }
     }))
@@ -2521,7 +2567,7 @@ fn land_layer_schema(s: &mut Session, p: &Json, command: &str) -> Option<CmdResu
             }
             .into());
         }
-        let (output, answer, notices) = ahead.result?;
+        let (output, answer, notices, diagram_range) = ahead.result?;
         let converted = if command == "edit.convertField" {
             let fi = field_of(s, Target::Layer(id), ps(p, "field").ok_or("field is required")?)?;
             let ty = output.fields.get(fi).ok_or("no field")?.ty;
@@ -2531,12 +2577,26 @@ fn land_layer_schema(s: &mut Session, p: &Json, command: &str) -> Option<CmdResu
             None
         };
         let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
+        let precomputed_range = match converted {
+            Some((fi, _)) => {
+                if let Some(remaining) = scaled_diagram_after_converting(layer, &layer.dataset, fi) {
+                    let remaining_fields: Vec<&str> = remaining.categories.iter().map(|c| c.field.as_str()).collect();
+                    match &diagram_range {
+                        Some((computed_fields, range)) if computed_fields.iter().map(String::as_str).eq(remaining_fields) => Some(*range),
+                        _ => return Err("the layer changed while it was converted: run the conversion again".into()),
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let before = converted
             .as_ref()
             .map(|_| rustgis_data::Dataset::new(layer.dataset.name.clone(), layer.dataset.geometry_type, layer.dataset.fields.clone()));
         (layer.dataset.fields, layer.dataset.features) = (output.fields, output.features);
         let ref_notes = match (converted, before) {
-            (Some((fi, name)), Some(before)) => clean_converted_field_refs(layer, &before, fi, &name),
+            (Some((fi, name)), Some(before)) => clean_converted_field_refs(layer, &before, fi, &name, precomputed_range),
             _ => Vec::new(),
         };
         // Each with its code, as a table's edit lands.
@@ -4991,5 +5051,73 @@ mod point_tests {
         assert!(notices.iter().any(|n| n.text.contains("its symbology used 'when'")), "{notices:?}");
         assert!(notices.iter().any(|n| n.text.contains("sized by 'when'")), "{notices:?}");
         assert!(notices.iter().any(|n| n.text.contains("turned by 'when'")), "{notices:?}");
+    }
+
+    #[test]
+    fn convert_field_resets_unique_expression_and_updates_scaled_diagram_off_frame() {
+        // 1. Unique renderer keyed by an expression referencing the converted field resets,
+        // while an expression referencing an unrelated field stays intact.
+        let mut s = Session::new(crate::Project::default());
+        let mut ds = Dataset::new(
+            "Events",
+            GeometryType::Point,
+            vec![Field::new("when", FieldType::Text), Field::new("other", FieldType::Text), Field::new("amount", FieldType::Double)],
+        );
+        ds.push(
+            Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))),
+            vec![Value::Text("2025-01-15".into()), Value::Text("2025-02-01".into()), Value::Float(10.0)],
+        );
+        ds.push(
+            Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 1.0))),
+            vec![Value::Text("2025-01-16".into()), Value::Text("2025-02-02".into()), Value::Float(40.0)],
+        );
+        let id = s.map_mut().add_dataset(ds);
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::unique_by(&l.dataset, &[], "\"when\"", Default::default(), l.renderer.base_symbol()).unwrap();
+
+        // Converting an unrelated field keeps the expression-based Unique renderer and stays quiet.
+        let clean_mark = s.notice_mark();
+        s.run("edit.convertField", &json!({"layer": id, "field": "other", "type": "date"})).unwrap();
+        assert!(matches!(s.map().layer(id).unwrap().renderer, rustgis_map::Renderer::Unique { expression: Some(_), .. }));
+        assert!(s.notices_since(clean_mark).is_empty(), "{:?}", s.notices_since(clean_mark));
+
+        // Attach a scaled diagram combining "when" and "amount", then convert via background worker.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.diagram = Some(rustgis_map::DiagramSettings {
+            kind: rustgis_map::DiagramKind::Pie,
+            categories: vec![
+                rustgis_map::DiagramCategory { field: "when".into(), colour: rustgis_map::Rgba::rgb(200, 50, 50) },
+                rustgis_map::DiagramCategory { field: "amount".into(), colour: rustgis_map::Rgba::rgb(50, 50, 200) },
+            ],
+            size: rustgis_map::DiagramSize::Scaled { min_size: 8.0, max_size: 24.0, min: 0.0, max: 100.0 },
+            start_angle: 0.0,
+            background: None,
+            stroke: rustgis_map::DiagramSettings::default_stroke(),
+            stroke_width: rustgis_map::DiagramSettings::default_stroke_width(),
+            labels: rustgis_map::DiagramLabel::None,
+        });
+
+        let params = json!({"layer": id, "field": "when", "type": "date"});
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "edit.convertField", &params).unwrap();
+        assert!(ahead.reads(), "layer edit.convertField must prepare work off the UI thread");
+        let control = std::sync::Arc::new(rustgis_analysis::control::Control::new());
+        let read = ahead.run(&control).unwrap();
+        let mark = s.notice_mark();
+        s.finish_read(read).unwrap();
+
+        let l = s.map().layer(id).unwrap();
+        assert!(matches!(l.renderer, rustgis_map::Renderer::Single(_)), "expression-based Unique renderer must reset");
+        let dg = l.diagram.as_ref().expect("remaining diagram category must survive");
+        assert_eq!(dg.categories.len(), 1);
+        assert_eq!(dg.categories[0].field, "amount");
+        assert!(
+            matches!(dg.size, rustgis_map::DiagramSize::Scaled { min, max, .. } if (min - 10.0).abs() < 1e-9 && (max - 40.0).abs() < 1e-9),
+            "scaled diagram range must be updated from worker result: {:?}",
+            dg.size
+        );
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss == Some(LossCode::ChangedRepaired)), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("its symbology used 'when'")), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("its diagram drew 'when'")), "{notices:?}");
     }
 }
