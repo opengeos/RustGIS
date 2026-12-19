@@ -59,6 +59,12 @@ pub fn idle(app: &RustGisApp) -> Result<(), String> {
     Ok(())
 }
 
+/// Name of a running background export/share whose completion will append a step to the active
+/// task recording, if any.
+pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    app.export_job.as_ref().filter(|j| j.table_step.is_some()).map(|j| j.name)
+}
+
 /// Refuses a save while an export or another save runs (one at a time). A read or table edit
 /// still to land doesn't hold it: a save writes the project as it is now, and what lands after
 /// is a change not saved yet.
@@ -79,9 +85,27 @@ pub fn start(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Va
     } else {
         idle(app)?;
     }
-    // Export Table and Save used the synchronous recording path before they moved to this
-    // worker. Other background exports aren't recorded yet.
-    let table_step = if matches!(command, "share.exportTable" | "project.save" | "project.saveAs") && app.ws.recording.is_some() {
+    // Export Table, Save, and the sharing commands used the synchronous recording path before
+    // moving to this worker; capture their original parameters and target so Record Task still
+    // records them upon successful completion (never on failure or cancellation).
+    let table_step = if matches!(
+        command,
+        "share.exportTable"
+            | "project.save"
+            | "project.saveAs"
+            | "share.webMap"
+            | "share.webLayer"
+            | "share.locator"
+            | "share.geodataService"
+            | "share.webScene"
+            | "share.linkChart"
+            | "share.saveWebMap"
+            | "share.replaceWebLayer"
+            | "share.saveWebScene"
+            | "share.saveWebLinkChart"
+            | "share.upload"
+    ) && app.ws.recording.is_some()
+    {
         Some(TableStep { params: p.clone(), active: app.layer_acted_on(command, &p) })
     } else {
         None
@@ -552,6 +576,54 @@ mod tests {
         let r = rustgis_engine::data::raster::geotiff::read(std::io::Cursor::new(std::fs::read(&path).unwrap()), "map").unwrap();
         // 400 × 300 points at 192 DPI.
         assert_eq!((r.width, r.height, r.bands.len()), (800, 600, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Record Task refuses to stop while a recorded background share is running, appends the step
+    /// once it succeeds, and records nothing when a background share fails or is cancelled (#5016).
+    #[test]
+    fn background_share_refuses_stop_recording_and_records_only_on_success() {
+        let mut app = RustGisApp::with_sample();
+        let dir = std::env::temp_dir().join(format!("rustgis-export-share-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_path = dir.join("map_ok.html");
+
+        app.run("ui.taskRecord", Value::Null).unwrap();
+        start(&mut app, "share.webMap", json!({"path": ok_path.display().to_string()})).unwrap();
+        let err = app.run("ui.taskRecord", Value::Null).unwrap_err();
+        assert!(err.contains("still running"), "{err}");
+
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "share.webMap never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for background share completion
+        }
+        let recorded = app.ws.recording.as_ref().unwrap();
+        assert_eq!(recorded.len(), 1, "completed share.webMap must be recorded once");
+        assert_eq!(recorded[0].command, "share.webMap");
+
+        // A failing background share (unwritable parent directory) must not append another step.
+        let fail_path = dir.join("no_such_dir").join("map_fail.html");
+        start(&mut app, "share.webMap", json!({"path": fail_path.display().to_string()})).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "failing share.webMap never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for failing share finish
+        }
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1, "failed share must not be recorded");
+
+        // A cancelled background share must not append a step or install its output.
+        let cancel_path = dir.join("map_cancelled.html");
+        start(&mut app, "share.webMap", json!({"path": cancel_path.display().to_string()})).unwrap();
+        app.export_job.as_ref().unwrap().control.cancel();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "cancelled share.webMap never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for cancelled share finish
+        }
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1, "cancelled share must not be recorded");
+        assert!(!cancel_path.exists(), "cancelled share must not leave output file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

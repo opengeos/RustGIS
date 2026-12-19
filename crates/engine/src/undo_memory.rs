@@ -33,6 +33,7 @@ pub(crate) type Allocations = Vec<Key>;
 
 /// Row identities and the cost of large owned buffers in a snapshot. Cache the latter so
 /// trimming and publishing do not revisit the contents of saved commands and models.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct SnapshotMemory {
     rows: Allocations,
     owned_bytes: usize,
@@ -41,6 +42,13 @@ pub(crate) struct SnapshotMemory {
 impl SnapshotMemory {
     pub(crate) fn of(project: &Project) -> Self {
         Self { rows: allocations(project), owned_bytes: owned_buffer_bytes(project) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.owned_bytes == other.owned_bytes
+            && self.rows.len() == other.rows.len()
+            && self.rows.iter().zip(&other.rows).all(|(a, b)| a.id() == b.id() && a.is_held() == b.is_held())
     }
 }
 
@@ -764,9 +772,16 @@ impl Budget {
     }
 
     /// The size of `features`' rows: the most an edit of them copies while a snapshot shares
-    /// them (one that rewrites every column); an edit of some values copies only their parts.
+    /// them (one that rewrites every column, or removes rows, which rebuilds a chunk kept as
+    /// numbers as values: [`Piece::rebuilt_bytes`]); an edit of some values copies only their parts.
     pub(crate) fn rows_bytes(&mut self, features: &Features) -> u64 {
-        self.private_bytes(&features.pieces().collect(), &mut HashSet::new()) as u64
+        let mut seen = HashSet::new();
+        features.pieces().fold(0usize, |sum, key| {
+            if !seen.insert(key.id()) {
+                return sum;
+            }
+            sum.saturating_add(self.piece_bytes(&key).max(key.rebuilt_bytes()))
+        }) as u64
     }
 
     /// Cached allocation size of a shared chunk, including heap storage owned by its cells.

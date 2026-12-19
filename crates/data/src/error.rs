@@ -84,6 +84,11 @@ error_codes! {
         "The requested field is not in the resolved layer or standalone table.",
         "Check the field name in the target data. Choose an existing field or add it before retrying.",
     ),
+    RowNotFound => (
+        "error.row-not-found",
+        "The requested row number is not present in the resolved layer or standalone table.",
+        "Open the target's current rows and choose an existing row. Command row numbers start at 0 and can change after deletion or reload.",
+    ),
     TableNotFound => (
         "error.table-not-found",
         "The requested standalone table is not in the current project.",
@@ -213,6 +218,16 @@ error_codes! {
         "error.nothing-selected",
         "The operation works on the selected features or rows, and none are selected.",
         "Select the features or rows to work on, for example with Select by Attributes or by clicking them on the map, then run it again.",
+    ),
+    NetworkTimeout => (
+        "error.network-timeout",
+        "A network request reached its time limit before it finished.",
+        "Check the connection and that the service is available, then retry. If the request is large, ask for less data.",
+    ),
+    NetworkUnreachable => (
+        "error.network-unreachable",
+        "The request could not connect to or communicate with the remote service.",
+        "Check the address, the connection and that the service is available, then retry. If a secure connection was refused because of its certificate, retrying won't help: check the certificate and the computer's date and time.",
     ),
 }
 

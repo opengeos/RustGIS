@@ -190,7 +190,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -437,6 +437,14 @@ A file beside a GeoTIFF in a zip archive was not kept with the layer: its .aux.x
 Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.
 
 **What to do:** Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.
+
+### `dropped.session-commands` { #dropped.session-commands }
+
+A session script leaves out commands, or has them only as comments: the session log no longer held them (past its limit, cleared, or run while it was off), or they can't be run as they ran (they failed, their parameters were cut or had secrets taken out, or a file they read is gone).
+
+**Where you see it:** `project.sessionScript`, which writes the session as a script.
+
+**What to do:** Read the comments in the script: fill in what was taken out, or do the steps it names again by hand. Turn the session log on before work you want a script of.
 
 ### `dropped.source-details` { #dropped.source-details }
 
@@ -1000,6 +1008,14 @@ above 1) when that search had taken all the work one drawing allows, as it often
 crowded names on; the names then keep the lines they have and go on being moved apart.
 
 **What to do:** Use a point or polygon layer's upright, straight labels for the names to move apart, with Show All and Remove Duplicates off; where many are crowded, zoom in, or filter the layer so that fewer of them are drawn.
+
+### `approximated.label-obstacles` { #approximated.label-obstacles }
+
+Points, lines or polygons in view were left out of the obstacles that labels keep clear of, because a frame holds only as many obstacles as memory allows and walks only so much of its lines, outlines and fills.
+
+**Where you see it:** drawing or exporting a map (or running `labels.report`) when layers marked as label obstacles have more features, line samples or polygon rings in view than a frame's obstacle budget holds.
+
+**What to do:** Zoom in, filter the layer, or set its obstacle weight to zero if labels may overlap its features.
 
 ### `approximated.label-report` { #approximated.label-report }
 

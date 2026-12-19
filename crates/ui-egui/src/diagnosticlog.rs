@@ -265,7 +265,7 @@ pub(crate) fn fix(session: &Session, code: Option<ErrorCode>, failed: &Failed) -
             let layer = layer.filter(|layer| layer.is_streamed())?;
             runs(tl!("Load All Features"), "layer.loadAll", json!({"layer": layer.id}))
         }
-        ErrorCode::FieldNotFound => runs(tl!("Open Attribute Table"), "table.open", json!({"layer": layer?.id})),
+        ErrorCode::FieldNotFound | ErrorCode::RowNotFound => runs(tl!("Open Attribute Table"), "table.open", json!({"layer": layer?.id})),
         ErrorCode::NothingSelected => match &failed.subject {
             Some(_) => {
                 // Select By Attributes identifies its input layer by name (case-insensitively), so
@@ -747,6 +747,21 @@ pub(crate) fn expression_cause(original: &str) -> String {
 pub(crate) fn expression_details(ui: &mut Ui, original: &str) {
     if ErrorCode::from_message(original).is_some() {
         message_details(ui, original);
+    }
+}
+
+/// An error said where it happened (a pane's or a form's error line): its cause in plain words,
+/// and, for a coded message, the whole message under Technical details. Uncoded text is shown as
+/// it is.
+pub(crate) fn error_line(ui: &mut Ui, message: &str, style: impl FnOnce(RichText) -> RichText) {
+    match plain_cause(message) {
+        Some(cause) => {
+            ui.label(style(RichText::new(crate::i18n::shaped(&cause))));
+            ui.push_id("error_line", |ui| message_details(ui, message));
+        }
+        None => {
+            ui.label(style(RichText::new(message)));
+        }
     }
 }
 

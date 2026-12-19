@@ -138,7 +138,7 @@ fn fetch_items(root: &str, keys: &[(String, String)], anonymous: bool) -> Result
     // the hold never saw.
     let store = {
         use crate::render::rustgis_tiles::cache::ceiling_for;
-        ceiling_for(root).min(ceiling_for(&format!("{root}/")))
+        ceiling_for(root).narrow(ceiling_for(&format!("{root}/")))
     };
     let work = || {
         crate::render::rustgis_tiles::cache::with_optional_still(still.clone(), || {
@@ -1809,10 +1809,12 @@ impl SeriesRun {
         };
         // Said only of the system the series reads in: a longitude/latitude grid declared in a
         // projected system reads in WGS 84, which the note above says.
-        if let Some((c, Some(note))) = given
+        if let Some((c, said)) = given
             && (!lonlat || c.is_geographic())
         {
-            notes.push(note.prefixed(&var));
+            for note in said {
+                notes.push(note.prefixed(&var));
+            }
         }
         let m = crs
             .transformer()?

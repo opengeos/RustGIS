@@ -478,6 +478,10 @@ pub struct Layer {
     /// Bumped whenever geometry changes so caches rebuild.
     #[serde(default)]
     pub geometry_rev: u64,
+    /// Per-layer counter bumped by [`Layer::clear_cache`] so downstream render caches invalidate
+    /// entries for this layer without affecting other layers or temporary copies.
+    #[serde(skip)]
+    cache_gen: u64,
     /// Its fill and outline levels read with other than saved, to be said where it was read
     /// ([`fills::de_level`]); none for a layer not read from a file.
     #[serde(skip)]
@@ -644,6 +648,7 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
         } = self;
@@ -947,6 +952,7 @@ impl Layer {
             row_boxes: Default::default(),
             drawn: DrawnBy::default(),
             geometry_rev: 0,
+            cache_gen: 0,
             levels_unread: LevelsUnread::default(),
             stroke_reads: StrokeReads::default(),
             view_memory: Default::default(),
@@ -2458,6 +2464,10 @@ impl Layer {
 
     /// Drops the projected geometry cache (the feature cache).
     pub fn clear_cache(&mut self) {
+        // Monotonic token per clear: keeps invalidation per-layer while ensuring independently
+        // cleared clones of the same layer never share a cache generation.
+        static NEXT_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.cache_gen = NEXT_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.display = None;
         self.display_levels.clear();
         self.display_rejected.clear();
@@ -2594,6 +2604,13 @@ impl Layer {
     /// version of the geometry is keyed by.
     pub fn geometry_rev(&self) -> u64 {
         self.geometry_rev
+    }
+
+    /// Per-layer generation bumped by [`Layer::clear_cache`] so downstream render caches
+    /// invalidate pre-clear entries for this layer without disturbing other layers or temporary
+    /// copies.
+    pub fn cache_gen(&self) -> u64 {
+        self.cache_gen
     }
 
     /// Whether features are selected that no row read holds, parked by their ids for the next read
@@ -3077,6 +3094,53 @@ impl Layer {
         };
         *kept = Some(AreasKept { rev, shapes, len, crs, areas });
         areas
+    }
+
+    /// Pending ambiguous-area scan for this layer if its cache is cold, its source does not
+    /// already report counts for these features, and no cached non-polar extent already rules out
+    /// polar rings (#4381). Runs in O(1) without scanning rows on the window thread: a layer whose
+    /// extent cache is cold is measured on the background worker rather than boxing its rows here.
+    /// Returns `None` when [`Layer::ambiguous_areas`] can answer immediately without scanning.
+    pub fn ambiguous_areas_measure(&self) -> Option<AreasMeasure> {
+        if self.source.as_ref().and_then(|source| source.unavailable_areas(&self.dataset.features)).is_some() {
+            return None;
+        }
+        let (rev, shapes, len, crs) =
+            (self.geometry_rev, self.dataset.features.geometry_key(), self.dataset.features.len(), self.dataset.coord_crs());
+        if len == 0 {
+            return None;
+        }
+        if let Some(k) = self.areas_cache.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && k.shapes.ptr_eq(&shapes)
+            && (k.rev, k.len, k.crs) == (rev, len, crs)
+        {
+            return None;
+        }
+        let cached_extent = match self.source {
+            Some(_) => self.dataset.kept_lonlat_extent(),
+            None => self.extent_cache.peek(&self.dataset, rev).or_else(|| self.dataset.kept_lonlat_extent()),
+        };
+        if let Some(extent) = cached_extent
+            && !rustgis_geom::extent_reaches_both_poles(&extent)
+        {
+            return None;
+        }
+        // `Features::clone` shares its chunked columns by Arc (0x extra layer copy while unchanged;
+        // a concurrent edit copies only the modified 4096-row part of the touched column).
+        Some(AreasMeasure { rev, shapes, len, crs, features: self.dataset.features.clone() })
+    }
+
+    /// Installs counts produced by [`AreasMeasure::run`] if the layer's geometry has not changed
+    /// since the measure was prepared (#4381).
+    pub fn keep_ambiguous_areas(&self, measure: &AreasMeasure, areas: source::AmbiguousAreas) -> bool {
+        let (rev, shapes, len, crs) =
+            (self.geometry_rev, self.dataset.features.geometry_key(), self.dataset.features.len(), self.dataset.coord_crs());
+        if !measure.shapes.ptr_eq(&shapes) || (measure.rev, measure.len, measure.crs) != (rev, len, crs) {
+            return false;
+        }
+        let mut kept = self.areas_cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        *kept = Some(AreasKept { rev, shapes, len, crs, areas });
+        true
     }
 
     /// Extent in longitude/latitude of the features the definition query lets through (the whole
@@ -6297,6 +6361,7 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
             replacement_rev: _,
@@ -6392,6 +6457,15 @@ impl ExtentCache {
         kept.get_or_insert_with(|| ExtentKept { rev, shapes, len, crs, extent: None, placeless: None })
     }
 
+    /// Already kept [`Dataset::lonlat_extent`] of `ds` at revision `rev`, without scanning on a
+    /// cache miss.
+    fn peek(&self, ds: &Dataset, rev: u64) -> Option<Extent> {
+        let crs = ds.coord_crs();
+        let (shapes, len) = (ds.features.geometry_key(), ds.features.len());
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().filter(|k| k.shapes.ptr_eq(&shapes) && (k.rev, k.len, k.crs) == (rev, len, crs)).and_then(|k| k.extent)
+    }
+
     /// [`Dataset::lonlat_extent`] of `ds` at revision `rev`, kept until its rows, revision or
     /// system change.
     fn get(&self, ds: &Dataset, rev: u64) -> Extent {
@@ -6421,6 +6495,34 @@ fn has_place(g: &Geometry) -> bool {
         Geometry::MultiPoint(v) => v.iter().any(|c| c.is_finite()),
         Geometry::Line(parts) => parts.iter().flatten().any(|c| c.is_finite()),
         Geometry::Polygon(polys) => polys.iter().flatten().flatten().any(|c| c.is_finite()),
+    }
+}
+
+/// A pending ambiguous-area count for a pole-reaching layer whose cache is cold (#4381),
+/// prepared with O(1) `Arc`-shared features and run off the window thread with progress and Cancel.
+pub struct AreasMeasure {
+    rev: u64,
+    shapes: std::sync::Weak<()>,
+    len: usize,
+    crs: Crs,
+    features: rustgis_data::Features,
+}
+
+impl AreasMeasure {
+    /// How many features this measure scans.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no features to scan.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Counts ambiguous polygon rings across the layer's features, reporting progress and
+    /// stopping on Cancel.
+    pub fn run(&self) -> rustgis_data::Result<source::AmbiguousAreas> {
+        source::AmbiguousAreas::try_from_features_in(&self.features, self.crs)
     }
 }
 

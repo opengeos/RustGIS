@@ -75,7 +75,7 @@ fn askable(t: &rustgis_map::tiles::TileLayer, picked: bool) -> bool {
 fn reach_of(t: &rustgis_map::tiles::TileLayer) -> Reach {
     let caps = ogc::wms_layer_of(&t.url).map_or(Reach::Local, |(caps, _)| cache::ceiling_for(&caps));
     let learned = if t.feature_info.is_some() && t.feature_info_public { Reach::Public } else { Reach::Local };
-    cache::ceiling_for(&t.url).min(caps).min(learned)
+    cache::ceiling_for(&t.url).narrow(caps).narrow(learned)
 }
 
 /// What to fetch to ask a WMS tile layer about a point: the GetFeatureInfo request, or the
@@ -300,7 +300,7 @@ fn feature_info(s: &mut Session, p: &Value) -> CmdResult {
             let ceiling = if step["public"] == true { Reach::Public } else { Reach::Local };
             cache::download_blocking_with_origin_within(url, ogc::MAX_INFO_BYTES, cache::BLOCKING_TIMEOUT, &[], ceiling)
                 .map_err(cache::large_file_hint)
-                .map_err(|e| format!("{name}: {e}"))
+                .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &name))
         };
         let mut step = next(s).transpose().map_err(named)?;
         if let Some(v) = &step
