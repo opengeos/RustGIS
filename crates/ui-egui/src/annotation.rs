@@ -237,18 +237,18 @@ fn layer_frame_source(app: &RustGisApp) -> (Frame, LayerFrameSource) {
     (Frame::default(), LayerFrameSource::WebMercator)
 }
 
-/// The WGS 84 UTM zone around the centre of the map's view; `None` with no view yet, or a centre
-/// past the latitudes UTM covers.
+/// The WGS 84 UTM zone around the centre of the view of a map in Web Mercator or
+/// longitude/latitude (the camera's centre, not the middle of the places the view shows, which
+/// spans every longitude once the view holds a pole); `None` on another map, with no view yet, or
+/// with a centre past the latitudes UTM covers.
 fn view_utm_zone(app: &RustGisApp) -> Option<Crs> {
     let (w, h) = app.session.view_size;
-    if !(w > 0.0 && h > 0.0) {
+    let map = app.session.map();
+    let flat = map.projection == rustgis_engine::map::Projection::WebMercator || map.own_system().is_some_and(|c| c.is_geographic());
+    if !(flat && w > 0.0 && h > 0.0) {
         return None;
     }
-    let e = rustgis_engine::cmd::workspace::view_extent(&app.session);
-    if e.is_empty() {
-        return None;
-    }
-    let c = e.center();
+    let c = map.flat().inverse_unnoted(map.camera.center)?;
     if !c.x.is_finite() || !(-80.0..=84.0).contains(&c.y) {
         return None;
     }
@@ -771,18 +771,25 @@ mod tests {
         for [x, y] in [[719_500., 7_705_500.], [720_500., 7_705_500.], [720_500., 7_704_500.], [719_500., 7_704_500.]] {
             assert!(actual.iter().any(|c| (c.x - x).abs() < 1e-6 && (c.y - y).abs() < 1e-6), "missing corner {x}, {y}: {actual:?}");
         }
-        // North of UTM's latitudes, Web Mercator grid metres, as before.
-        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(10.0, 85.0, 11.0, 85.5)));
-        assert_eq!(layer_frame(&app), Frame::default());
-        assert_eq!(layer_grid_name(&app), "Web Mercator grid metres");
+        // North and south of UTM's latitudes, Web Mercator grid metres, as before.
+        for (south, north) in [(85.0, 85.5), (-85.5, -85.0)] {
+            assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(10.0, south, 11.0, north)));
+            assert_eq!(layer_frame(&app), Frame::default());
+            assert_eq!(layer_grid_name(&app), "Web Mercator grid metres");
+        }
     }
 
     #[test]
     fn maps_without_a_supported_non_mercator_system_keep_the_default_grid() {
-        // With no view yet there is no UTM zone to measure in (#4906).
-        for projection in [Projection::WebMercator, Projection::Globe, Projection::from_code("northPolar").unwrap()] {
+        // A globe or a polar map, even with a view, has no UTM zone to measure in; nor a Web Mercator
+        // map with no view yet (#4906).
+        for (projection, view) in [
+            (Projection::Globe, (1200.0, 720.0)),
+            (Projection::from_code("northPolar").unwrap(), (1200.0, 720.0)),
+            (Projection::WebMercator, (0.0, 0.0)),
+        ] {
             let mut app = frame_app(Crs::LonLat, projection);
-            app.session.view_size = (0.0, 0.0);
+            app.session.view_size = view;
             assert_eq!(layer_frame(&app), Frame::default());
             assert_eq!(layer_grid_name(&app), "Web Mercator grid metres");
         }

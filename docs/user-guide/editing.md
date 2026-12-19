@@ -325,10 +325,11 @@ system, with y down (a grid x is the system's x and a grid y minus its y, whiche
 point). Shapes built in it are written in the layer's own coordinates as built, with no conversion.
 A geographic layer on a supported projected map other than Web Mercator uses **Map's grid**.
 A geographic layer on a map in Web Mercator or longitude/latitude uses **Ground metres**: the WGS
-84 UTM zone (EPSG 326xx or 327xx) around the centre of the view when the shape is started, so a
-typed size is ground metres, within about 0.1% for a shape inside that zone. The zone is fixed with
-the shape; a shape drawn far from the view's zone (zoomed out over many degrees) is measured in it
-all the same, and the grid's name says which zone it is. Only with no view yet, or a view centred
+84 UTM zone (EPSG 326xx or 327xx) around the centre of the view, so a typed size is ground metres,
+within about 0.1% for a shape inside that zone. A drawn shape keeps its zone; a new shape still being
+dragged is cancelled, with a notice, if a zoom or pan moves the view's centre into another zone. A
+shape drawn far from the view's zone (zoomed out over many degrees) is measured in it all the same,
+and the grid's name says which zone it is. Only with no view yet, or a view centred
 north of 84° N or south of 80° S, it uses **Web Mercator grid metres**, which are not ground metres.
 When **Layer's own grid**, **Map's grid** or **Ground metres** applies, the grid dropdown offers
 only that non-image choice, not Web Mercator grid metres; a
