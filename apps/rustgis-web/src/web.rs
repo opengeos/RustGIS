@@ -1420,12 +1420,20 @@ fn services(
     let http_ctx = ctx.clone();
     let (pref_notes, pref_ctx) = (notes.clone(), ctx.clone());
     let (checked_notes, checked_ctx) = (notes.clone(), ctx.clone());
-    fn report_storage_err(notes: &Notes, ctx: &egui::Context, key: &str, detail: String) {
+    // Report browser storage write failures once per session (matching desktop's `settings_saved`
+    // deduplication) so repeated edits under full storage do not flood notices or repaint loops.
+    let storage_err_said = Rc::new(std::cell::Cell::new(false));
+    let checked_err_said = storage_err_said.clone();
+    fn report_storage_err(said: &std::cell::Cell<bool>, notes: &Notes, ctx: &egui::Context, key: &str, detail: String) {
         log::warn!("couldn't save preference {key} to browser storage: {detail}");
-        notes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((format!("Settings could not be saved in browser storage ({detail}). Changes apply only to this session."), false));
+        if said.replace(true) {
+            return;
+        }
+        let text = rustgis_ui_egui::i18n::fmt(
+            "Settings could not be saved in browser storage ({detail}). Changes apply only to this session.",
+            &[("detail", &detail)],
+        );
+        notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, false));
         ctx.request_repaint();
     }
     let (load_pref, save_pref) = if preview && !embedded {
@@ -1436,17 +1444,26 @@ fn services(
             |key: &str| storage().and_then(|s| s.get_item(&format!("rustgis.{key}")).ok().flatten()),
             move |key: &str, value: &str| {
                 let Some(s) = storage() else {
-                    report_storage_err(&pref_notes, &pref_ctx, key, "localStorage is unavailable".into());
+                    report_storage_err(
+                        &storage_err_said,
+                        &pref_notes,
+                        &pref_ctx,
+                        key,
+                        rustgis_ui_egui::tl!("localStorage is unavailable").to_string(),
+                    );
                     return;
                 };
                 if let Err(err) = s.set_item(&format!("rustgis.{key}"), value) {
                     let detail =
                         js_sys::Reflect::get(&err, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_else(|| format!("{err:?}"));
-                    report_storage_err(&pref_notes, &pref_ctx, key, detail);
+                    report_storage_err(&storage_err_said, &pref_notes, &pref_ctx, key, detail);
                 }
             },
         )
     };
+    // Browser `localStorage` has no cross-tab lock (HTML standard), so this adapter validates
+    // synchronously against the live `localStorage` entry immediately before writing rather than
+    // holding a cross-process lock as native desktop/mobile do.
     let update_pref_checked: Option<
         Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Result<Option<String>, ()>) -> rustgis_ui_egui::PrefUpdate>,
     > = if embedded || preview {
@@ -1455,7 +1472,13 @@ fn services(
         Some(Box::new(move |key: &str, value: &mut dyn FnMut(Option<&str>) -> Result<Option<String>, ()>| {
             use rustgis_ui_egui::PrefUpdate;
             let Some(s) = storage() else {
-                report_storage_err(&checked_notes, &checked_ctx, key, "localStorage is unavailable".into());
+                report_storage_err(
+                    &checked_err_said,
+                    &checked_notes,
+                    &checked_ctx,
+                    key,
+                    rustgis_ui_egui::tl!("localStorage is unavailable").to_string(),
+                );
                 return PrefUpdate::Failed;
             };
             let full_key = format!("rustgis.{key}");
@@ -1464,7 +1487,7 @@ fn services(
                 Err(err) => {
                     let detail =
                         js_sys::Reflect::get(&err, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_else(|| format!("{err:?}"));
-                    report_storage_err(&checked_notes, &checked_ctx, key, detail);
+                    report_storage_err(&checked_err_said, &checked_notes, &checked_ctx, key, detail);
                     return PrefUpdate::Failed;
                 }
             };
@@ -1478,7 +1501,7 @@ fn services(
                             .ok()
                             .and_then(|n| n.as_string())
                             .unwrap_or_else(|| format!("{err:?}"));
-                        report_storage_err(&checked_notes, &checked_ctx, key, detail);
+                        report_storage_err(&checked_err_said, &checked_notes, &checked_ctx, key, detail);
                         PrefUpdate::Failed
                     }
                 },

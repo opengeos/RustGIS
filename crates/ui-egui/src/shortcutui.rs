@@ -44,6 +44,17 @@ pub(crate) fn save(app: &mut RustGisApp) {
     let _ = save_checked(app);
 }
 
+fn block_for_newer(app: &mut RustGisApp) {
+    app.ui.shortcut_preferences_blocked = true;
+    app.ui.shortcut_preferences_retry = false;
+    app.ui.shortcut_preferences_retry_at = None;
+    app.ui.shortcut_preferences_reset_pending = false;
+    app.session.notify(
+        crate::tl!("Saved shortcuts are unreadable or from a newer RustGIS. Changes apply only to this session; Reset All replaces the saved shortcuts."),
+        false,
+    );
+}
+
 /// Like [`save`], returning the [`crate::PrefUpdate`] outcome so confirmed imports can roll back
 /// and report an error if another window or tab saved unreadable/newer shortcuts first.
 pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
@@ -59,10 +70,12 @@ pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
         return crate::PrefUpdate::Unchanged;
     };
     app.ui.shortcut_preferences_full = false;
+    let allow_replace = app.ui.shortcut_preferences_reset_pending;
     if let Some(update) = &app.services.update_pref_checked {
         let mut payload = Some(changes);
         let outcome = update(PREF, &mut |held| {
-            if let Some(stored) = held
+            if !allow_replace
+                && let Some(stored) = held
                 && !Keymap::preferences_readable(stored)
             {
                 return Err(());
@@ -73,20 +86,13 @@ pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
             crate::PrefUpdate::Saved | crate::PrefUpdate::Unchanged => {
                 app.ui.shortcut_preferences_retry = false;
                 app.ui.shortcut_preferences_retry_at = None;
+                app.ui.shortcut_preferences_reset_pending = false;
             }
             crate::PrefUpdate::Busy => {
                 app.ui.shortcut_preferences_retry = true;
                 app.ui.shortcut_preferences_retry_at = Some(web_time::Instant::now() + RETRY_DELAY);
             }
-            crate::PrefUpdate::Refused => {
-                app.ui.shortcut_preferences_blocked = true;
-                app.ui.shortcut_preferences_retry = false;
-                app.ui.shortcut_preferences_retry_at = None;
-                app.session.notify(
-                    crate::tl!("Saved shortcuts are unreadable or from a newer RustGIS. Changes apply only to this session; Reset All replaces the saved shortcuts."),
-                    false,
-                );
-            }
+            crate::PrefUpdate::Refused => block_for_newer(app),
             crate::PrefUpdate::Failed => {
                 app.ui.shortcut_preferences_retry = false;
                 app.ui.shortcut_preferences_retry_at = None;
@@ -96,37 +102,30 @@ pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
     }
     // Fallback when a host or test wires only `load_pref` + `save_pref`: re-check live storage
     // before writing so unreadable/newer preferences saved since startup are still preserved.
-    if let Some(stored) = app.services.load_pref.as_ref().and_then(|load| load(PREF))
+    if !allow_replace
+        && let Some(stored) = app.services.load_pref.as_ref().and_then(|load| load(PREF))
         && !Keymap::preferences_readable(&stored)
     {
-        app.ui.shortcut_preferences_blocked = true;
-        app.ui.shortcut_preferences_retry = false;
-        app.ui.shortcut_preferences_retry_at = None;
-        app.session.notify(
-            crate::tl!("Saved shortcuts are unreadable or from a newer RustGIS. Changes apply only to this session; Reset All replaces the saved shortcuts."),
-            false,
-        );
+        block_for_newer(app);
         return crate::PrefUpdate::Refused;
     }
     if let Some(save) = &app.services.save_pref {
         save(PREF, &changes);
     }
+    app.ui.shortcut_preferences_reset_pending = false;
     crate::PrefUpdate::Saved
 }
 
 /// Unconditionally saves defaults after an explicit Reset All, replacing any unreadable or newer
-/// saved shortcuts as the user requested.
+/// saved shortcuts as the user requested. If the preferences lock is busy, keeps the reset pending
+/// so subsequent edits or retries complete the replacement under the lock instead of re-blocking.
 pub(crate) fn save_reset(app: &mut RustGisApp) {
     app.ui.shortcut_preferences_blocked = false;
     app.ui.shortcut_preferences_full = false;
     app.ui.shortcut_preferences_retry = false;
     app.ui.shortcut_preferences_retry_at = None;
-    let defaults = Keymap::new(&app.session.registry);
-    if let Some(changes) = app.ui.keymap.preferences(&defaults)
-        && let Some(save) = &app.services.save_pref
-    {
-        save(PREF, &changes);
-    }
+    app.ui.shortcut_preferences_reset_pending = true;
+    let _ = save_checked(app);
 }
 
 /// Retries a checked shortcut save that previously found the preferences lock busy.

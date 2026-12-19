@@ -233,9 +233,18 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                     return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
                 }
                 let previous = std::mem::replace(&mut app.ui.keymap, merged);
-                if shortcutui::save_checked(app) == crate::PrefUpdate::Refused {
-                    app.ui.keymap = previous;
-                    return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
+                let prev_retry = (app.ui.shortcut_preferences_retry, app.ui.shortcut_preferences_retry_at);
+                match shortcutui::save_checked(app) {
+                    crate::PrefUpdate::Refused => {
+                        app.ui.keymap = previous;
+                        return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
+                    }
+                    crate::PrefUpdate::Busy => {
+                        app.ui.keymap = previous;
+                        (app.ui.shortcut_preferences_retry, app.ui.shortcut_preferences_retry_at) = prev_retry;
+                        return Err(tl!("Settings are busy in another window; try importing again.").into());
+                    }
+                    crate::PrefUpdate::Saved | crate::PrefUpdate::Unchanged | crate::PrefUpdate::Failed => {}
                 }
                 app.ui.shortcut_editor.import = None;
                 shortcutui::report_skipped(app, &skipped);

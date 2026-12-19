@@ -538,25 +538,39 @@ fn checked_shortcut_save_protects_concurrent_newer_envelope_and_retries_busy() {
     app.save_prefs_at_exit(std::time::Duration::from_millis(50));
     assert!(stored.lock().unwrap()["shortcut_changes"].contains("F8"), "busy retry must persist once lock clears");
 
-    // Another window/tab saves a newer capability envelope while this window is still open.
+    // Another window/tab saves a newer capability envelope while this window is still open and
+    // unblocked. Confirmed import hits `save_checked == Refused`, restores the previous keymap,
+    // and leaves the newer envelope untouched on disk.
     let newer = r#"{"requires":["future.shortcut-cap"],"bindings":[{"keys":"F7","command":"ui.theme"}]}"#;
     stored.lock().unwrap().insert("shortcut_changes".into(), newer.into());
-
-    // Ordinary edit applies in memory but refuses to overwrite the newer envelope on disk.
-    app.run("ui.shortcuts.set", json!({"keys":"F9","command":"ui.theme"})).unwrap();
-    assert_eq!(stored.lock().unwrap()["shortcut_changes"], newer);
-    assert!(app.session.notices.iter().any(|n| n.text.contains("Reset All")));
-
-    // Confirmed import is also refused without overwriting disk or replacing the active keymap.
     let before = app.ui.keymap.clone();
     let doc = json!({"rustgis_shortcuts":1,"bindings":[{"keys":"F6","command":"select.clear"}]}).to_string();
     assert!(app.run("ui.shortcuts.import", json!({"text":doc,"confirm":true})).is_err());
-    assert_eq!(app.ui.keymap, before);
+    assert_eq!(app.ui.keymap, before, "confirmed import must roll back on concurrent newer envelope");
+    assert_eq!(stored.lock().unwrap()["shortcut_changes"], newer);
+    assert!(app.session.notices.iter().any(|n| n.text.contains("Reset All")));
+
+    // Ordinary edit while blocked applies in memory but refuses to overwrite the newer envelope.
+    app.run("ui.shortcuts.set", json!({"keys":"F9","command":"ui.theme"})).unwrap();
     assert_eq!(stored.lock().unwrap()["shortcut_changes"], newer);
 
-    // Explicit Reset All replaces the newer envelope as requested.
+    // Explicit Reset All under a busy lock stays pending across a subsequent edit and replaces the
+    // unreadable/newer value once the lock clears.
+    busy_once.store(true, std::sync::atomic::Ordering::SeqCst);
     app.run("ui.shortcuts.reset", Value::Null).unwrap();
-    assert_ne!(stored.lock().unwrap()["shortcut_changes"], newer);
+    assert_eq!(stored.lock().unwrap()["shortcut_changes"], newer, "busy Reset All must wait for lock");
+    app.run("ui.shortcuts.set", json!({"keys":"F9","command":"ui.theme"})).unwrap();
+    assert!(stored.lock().unwrap()["shortcut_changes"].contains("F9"), "post-reset edit must supersede newer envelope");
+
+    // Confirmed import seeing a busy lock rolls back rather than leaving unvalidated bindings.
+    busy_once.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before_busy_import = app.ui.keymap.clone();
+    assert!(app.run("ui.shortcuts.import", json!({"text":doc,"confirm":true})).is_err());
+    assert_eq!(app.ui.keymap, before_busy_import, "confirmed import must roll back when lock is busy");
+
+    // Clean Reset All writes the exact empty array `[]`.
+    app.run("ui.shortcuts.reset", Value::Null).unwrap();
+    assert_eq!(stored.lock().unwrap()["shortcut_changes"], "[]");
 }
 
 /// Export/import must work even when valid saved preferences reach the exact payload limit.

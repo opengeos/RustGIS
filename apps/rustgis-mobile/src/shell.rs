@@ -1012,7 +1012,7 @@ fn services(settings: bool, secrets: Option<Arc<dyn SecretStore>>) -> rustgis_ui
                     Ok(Updated::Unchanged) => PrefUpdate::Unchanged,
                     Ok(Updated::Busy) => PrefUpdate::Busy,
                     Ok(Updated::Newer) => {
-                        log::warn!("{}", rustgis_engine::prefs::newer_notice(key));
+                        log::warn!("kept stored preference \"{key}\" because it is unreadable or from a newer RustGIS");
                         PrefUpdate::Refused
                     }
                     Err(error) => {

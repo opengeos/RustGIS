@@ -523,9 +523,10 @@ pub fn update(key: &str, value: impl FnOnce(Option<&str>) -> Option<String>) -> 
     update_file(&dir.join(FILE), key, value)
 }
 
-/// Like [`update`], but requires the cross-process file lock and lets the caller refuse to
-/// overwrite a stored value written by a newer RustGIS (`Err(Updated::Newer)`). Unlike [`update`],
-/// this never writes unlocked, and coordinates with [`PENDING`] / [`REFUSED`]:
+/// Like [`update`], letting the caller refuse to overwrite a stored value written by a newer
+/// RustGIS or an unreadable setting (`Err(Updated::Newer)`). Uses the cross-process settings lock
+/// (falling back to an unlocked write with the existing once-a-session notice on shares that
+/// cannot be locked, matching [`update`]), and coordinates with [`PENDING`] / [`REFUSED`]:
 /// - On `Saved` or `Unchanged`, or on a post-replacement directory-sync failure, any queued write
 ///   for `key` (such as an earlier busy Reset All) is cleared so it cannot later overwrite the
 ///   newly committed value.
@@ -544,10 +545,10 @@ fn update_checked_in(
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<Updated, String> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _held = match lock(path)? {
+    let (_held, unlocked) = match lock(path)? {
         Locked::Busy => return Ok(Updated::Busy),
-        Locked::Held(held) => held,
-        Locked::Unlockable(why) => return Err(format!("cannot check preferences safely without a lock: {why}")),
+        Locked::Held(held) => (Some(held), None),
+        Locked::Unlockable(why) => (None, Some(why)),
     };
     let replaced = std::cell::Cell::new(false);
     let done = write_raw(
@@ -570,6 +571,13 @@ fn update_checked_in(
             sync(p)
         },
     );
+    if let (Some(why), true) = (unlocked, replaced.get()) {
+        let mut unlocked = UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let std::collections::btree_map::Entry::Vacant(entry) = unlocked.entry(path.to_path_buf()) {
+            log::warn!("preferences saved without a lock: {why}");
+            entry.insert((why, false));
+        }
+    }
     let id = (path.to_path_buf(), key.to_string());
     // Clear any superseded queued write once the file was replaced (even if post-replace directory
     // sync failed), when the file already matches, or when a newer build's setting is present.
@@ -1962,10 +1970,16 @@ mod tests {
         );
         drop(held_lock);
 
-        // 3. A pre-replacement failure leaves PENDING intact so the queued Reset All is not lost.
-        let bad_dir_path = dir.join("missing_parent").join("subdir");
-        std::fs::write(bad_dir_path.parent().unwrap(), b"blocker").unwrap();
-        let _ = update_checked_in(&bad_dir_path, key, |_| Ok(Some("x".into())), sync_directory);
+        // 3. A pre-replacement failure on `path` itself leaves PENDING intact so the queued write
+        // is not lost. Replace `path` with a directory temporarily so `std::fs::read(&path)` fails
+        // before any file replacement happens.
+        let saved_bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(update_checked_in(&path, key, |_| Ok(Some("x".into())), sync_directory).is_err());
+        assert_eq!(pending_in(&path, key).as_deref(), Some("[]"), "pre-replace failure must preserve PENDING");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &saved_bytes).unwrap();
         // On the real path, a post-replace directory sync failure commits the new value AND clears
         // the superseded queued Reset All so retry_pending cannot clobber the committed write.
         let err = update_checked_in(

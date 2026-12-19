@@ -1021,11 +1021,12 @@ pub struct Services {
     /// waits for another copy: [`PrefUpdate::Busy`] instead. `None` where one copy of the app
     /// keeps its preferences (the browser): `save_pref` is used.
     pub update_pref: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Option<String>) -> PrefUpdate>>,
-    /// Like [`Services::update_pref`], but requires the cross-process lock (never writes unlocked)
-    /// and lets the callback refuse to overwrite a value written by a newer build (`Err(())` ->
-    /// [`PrefUpdate::Refused`]). On success (or post-replace sync failure), supersedes any queued
-    /// write for the key. Used for shortcut preferences so an older window or persistent browser
-    /// tab never overwrites a newer build's capability-bearing shortcuts (#5025).
+    /// Like [`Services::update_pref`], letting the callback refuse to overwrite an unreadable or
+    /// newer-build value (`Err(())` -> [`PrefUpdate::Refused`]). On native desktop and mobile,
+    /// validates and writes under the cross-process settings lock (falling back to unlocked writes
+    /// with a once-a-session notice on shares that cannot be locked) and supersedes any queued
+    /// write for the key once replaced. On the browser, validates synchronously against the live
+    /// `localStorage` entry because HTML `localStorage` has no cross-tab lock (#5025).
     pub update_pref_checked: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Result<Option<String>, ()>) -> PrefUpdate>>,
     /// Saves again what `save_pref` left to save while another copy of the app saved its own
     /// preferences (the desktop's), waiting up to the given time for it (none during the run,
@@ -1571,6 +1572,9 @@ pub struct UiState {
     pub(crate) shortcut_preferences_retry: bool,
     /// Earliest time to retry a busy checked shortcut save.
     pub(crate) shortcut_preferences_retry_at: Option<web_time::Instant>,
+    /// An explicit Reset All saw a busy lock and still needs to replace any unreadable/newer saved
+    /// shortcuts under the lock before ordinary refusal rules apply again.
+    pub(crate) shortcut_preferences_reset_pending: bool,
     pub tab_strip_rect: Option<egui::Rect>,
     /// Where the left and right panes were drawn on the last frame, while they show.
     pub pane_rects: [Option<egui::Rect>; 2],
@@ -1918,6 +1922,7 @@ impl Default for UiState {
             shortcut_preferences_full: false,
             shortcut_preferences_retry: false,
             shortcut_preferences_retry_at: None,
+            shortcut_preferences_reset_pending: false,
             tab_strip_rect: None,
             pane_rects: [None; 2],
             in_use: inuse::InUse::default(),
