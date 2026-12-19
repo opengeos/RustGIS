@@ -5808,7 +5808,10 @@ where
             let picked =
                 if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
             let other = match (picked, found_non_geographic_xy(headers), found_geographic_xy(headers)) {
-                (Some(p), Some(a), Some(b)) if a != b => Some(if p == a { b } else { a }),
+                (Some(p), Some(a), Some(b)) if a != b && p == a => Some(b),
+                (Some(p), Some(a), Some(b)) if a != b && p == b => Some(a),
+                (Some(p), _, Some(b)) if p != b => Some(b),
+                (Some(p), Some(a), _) if p != a => Some(a),
                 _ => None,
             };
             let (px, py) = picked.unzip();
@@ -5827,7 +5830,21 @@ where
     let coordinate_note_len = coordinate_names.as_ref().map_or(0, |(bytes, _)| {
         bytes.saturating_add(UNMATCHED_COORDINATES_PREFIX.len()).saturating_add(UNMATCHED_COORDINATES_SUFFIX.len())
     });
-    let coordinate_note_bytes = allocation_block(coordinate_note_len);
+    let ambiguity_note = match (xy, inferred_other_pair) {
+        (Some((px, py)), Some((ox, oy))) => match (headers.get(px), headers.get(py), headers.get(ox), headers.get(oy)) {
+            (Some(px_name), Some(py_name), Some(ox_name), Some(oy_name)) => Some(format!(
+                "used '{}' and '{}' for point coordinates (the file also has '{}' and '{}')",
+                quoted_value(px_name.trim()),
+                quoted_value(py_name.trim()),
+                quoted_value(ox_name.trim()),
+                quoted_value(oy_name.trim()),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    let coordinate_note_bytes = allocation_block(coordinate_note_len)
+        .saturating_add(ambiguity_note.as_ref().map_or(0, |n| allocation_block(n.len()).saturating_add(size_of::<crate::loss::Note>())));
     let mut counts: [Vec<usize>; CSV_LOSS_COUNTS] = std::array::from_fn(|_| Vec::new());
     let mut csv_fixed = if let Some(budget) = &csv_budget {
         let first_row = rows.first().map(TextRow::heap_bytes);
@@ -5913,17 +5930,8 @@ where
         let note = try_header_list(UNMATCHED_COORDINATES_PREFIX, names, UNMATCHED_COORDINATES_SUFFIX, coordinate_note_len)?;
         report.messages.push(note);
     }
-    if let (Some((px, py)), Some((ox, oy))) = (xy, inferred_other_pair)
-        && let (Some(px_name), Some(py_name), Some(ox_name), Some(oy_name)) =
-            (headers.get(px), headers.get(py), headers.get(ox), headers.get(oy))
-    {
-        report.messages.push(crate::loss::Note::plain(format!(
-            "used '{}' and '{}' for point coordinates (the file also has '{}' and '{}')",
-            px_name.trim(),
-            py_name.trim(),
-            ox_name.trim(),
-            oy_name.trim(),
-        )));
+    if let Some(note) = ambiguity_note {
+        report.messages.push(crate::loss::Note::plain(note));
     }
     if malformed > 0 {
         report
@@ -13084,7 +13092,12 @@ mod tests {
             let text = format!("X,Y,{lon},{lat}\n500000,3800000,-89.9,35.1\n");
             let (ds, report) = read_csv(&text, "mixed").unwrap();
             assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-89.9, 35.1))), "{lon}/{lat}");
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+            assert!(
+                report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'X' and 'Y'"),
+                "{:?}",
+                report.messages
+            );
             let c = csv_columns(&text, None, None).unwrap();
             assert_eq!((c.x.as_deref(), c.y.as_deref()), (Some(lon), Some(lat)));
         }
@@ -13093,7 +13106,12 @@ mod tests {
         let (ds, report) = read_csv_with(text, "projected", &opts).unwrap();
         let Some(Geometry::Point(p)) = ds.in_lonlat().unwrap().features[0].geometry else { panic!("point") };
         assert!((p.x - 0.00898315).abs() < 1e-7 && (p.y - 0.0179663).abs() < 1e-7);
-        assert!(report.messages.is_empty());
+        assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+        assert!(
+            report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'Longitude' and 'Latitude'"),
+            "{:?}",
+            report.messages
+        );
         for crs in [Crs::WebMercator, Crs::parse("EPSG:2263").unwrap(), Crs::parse("+proj=merc +datum=WGS84 +units=m").unwrap()] {
             let c = csv_columns(text, None, Some(crs)).unwrap();
             assert_eq!((c.x.as_deref(), c.y.as_deref()), (Some("X"), Some("Y")));
@@ -13106,7 +13124,12 @@ mod tests {
             let Some(Geometry::Point(p)) = ds.features[0].geometry else { panic!("point") };
             assert!((p.x + 89.9).abs() < 1e-10 && (p.y - 35.1).abs() < 1e-10);
             assert_eq!(report.skipped, 0);
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+            assert!(
+                report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'X' and 'Y'"),
+                "{:?}",
+                report.messages
+            );
         }
         let opts = CsvOptions { x: Some("X".into()), y: Some("Y".into()), ..Default::default() };
         assert_eq!(
@@ -13144,12 +13167,18 @@ mod tests {
             assert_eq!((columns.x, columns.y), (None, None));
         }
 
-        for text in
-            ["id,PROPX,PROPY,Latitude,Longtitude\n1,570000,160000,44.95,-93.10\n", "X,Latitude,Longtitude,Y\n570000,44.95,-93.10,160000\n"]
-        {
+        for (text, has_both) in [
+            ("id,PROPX,PROPY,Latitude,Longtitude\n1,570000,160000,44.95,-93.10\n", false),
+            ("X,Latitude,Longtitude,Y\n570000,44.95,-93.10,160000\n", true),
+        ] {
             let (dataset, report) = read_csv(text, "permits").unwrap();
             assert_eq!(dataset.features[0].geometry, Some(Geometry::Point(Coord::new(-93.10, 44.95))));
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            if has_both {
+                assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+                assert!(report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'X' and 'Y'"));
+            } else {
+                assert!(report.messages.is_empty(), "{:?}", report.messages);
+            }
             let columns = csv_columns(text, None, None).unwrap();
             assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("Longtitude"), Some("Latitude")));
         }
@@ -13282,9 +13311,15 @@ mod tests {
                 let Some(Geometry::Point(point)) = dataset.in_lonlat().unwrap().features[0].geometry else { panic!("point") };
                 assert!((point.x - 1.0).abs() < 1e-10 && (point.y - 2.0).abs() < 1e-10, "{point:?}");
                 assert_eq!(report.skipped, 0);
-                assert!(report.messages.is_empty(), "{:?}", report.messages);
+                assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+                assert!(
+                    report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'Longitude' and 'Latitude'"),
+                    "{:?}",
+                    report.messages
+                );
                 let opts = CsvOptions { x: Some("Longitude".into()), y: Some("Latitude".into()), ..opts };
-                let (explicit, _) = read_csv_with(&text, "explicit", &opts).unwrap();
+                let (explicit, explicit_report) = read_csv_with(&text, "explicit", &opts).unwrap();
+                assert!(explicit_report.messages.is_empty(), "explicit picks must stay quiet: {:?}", explicit_report.messages);
                 let Some(Geometry::Point(point)) = explicit.in_lonlat().unwrap().features[0].geometry else { panic!("point") };
                 assert!(point.x.abs() < 0.001 && point.y.abs() < 0.001, "explicit selection must win: {point:?}");
             }
@@ -13345,7 +13380,12 @@ mod tests {
             let points: Vec<_> = dataset.features.into_iter().map(|feature| feature.geometry).collect();
             assert_eq!(points, [Some(Geometry::Point(Coord::new(10.0, 20.0))), Some(Geometry::Point(Coord::new(11.0, 21.0)))], "{text}");
             assert_eq!(report.skipped, 0);
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+            assert!(
+                report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'Longitude' and 'Latitude'"),
+                "{:?}",
+                report.messages
+            );
         }
     }
 
@@ -13401,15 +13441,19 @@ mod tests {
                 let bytes = if name.ends_with(".gz") { gzip_csv(text.as_bytes()) } else { text.as_bytes().to_vec() };
                 let path = dir.path().join(name);
                 std::fs::write(&path, &bytes).unwrap();
-                for (ds, report) in
-                    [read_bytes(name, &bytes).unwrap(), read_path(&path).unwrap(), read_delimited_bytes(name, &bytes, &dialog).unwrap()]
-                {
+                for (explicit, (ds, report)) in [
+                    (false, read_bytes(name, &bytes).unwrap()),
+                    (false, read_path(&path).unwrap()),
+                    (true, read_delimited_bytes(name, &bytes, &dialog).unwrap()),
+                ] {
                     assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-89.9, 35.1))), "{name}");
+                    let non_pair: Vec<_> = report.messages.iter().filter(|m| !m.contains("the file also has")).collect();
+                    assert_eq!(report.messages.len() - non_pair.len(), usize::from(!explicit), "{name}: {:?}", report.messages);
                     if ds.features.len() == 2 {
-                        assert_eq!(report.messages.len(), 1, "{name}: {:?}", report.messages);
-                        assert!(report.messages[0].contains("1 row was placed at 0,0"));
+                        assert_eq!(non_pair.len(), 1, "{name}: {:?}", report.messages);
+                        assert!(non_pair[0].contains("1 row was placed at 0,0"));
                     } else {
-                        assert!(report.messages.is_empty(), "{name}: {:?}", report.messages);
+                        assert!(non_pair.is_empty(), "{name}: {:?}", report.messages);
                     }
                 }
             }

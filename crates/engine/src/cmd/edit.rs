@@ -1448,7 +1448,7 @@ fn convert_field(s: &mut Session, p: &Json) -> CmdResult {
         Target::Layer(id) => {
             let (name, dates, ref_notes) = convert_layer_field(s, id, fi, ty, &reader)?;
             for note in ref_notes {
-                s.notify_text(note, false);
+                s.notify_loss(LossCode::ChangedRepaired, note);
             }
             (name, dates)
         }
@@ -1506,28 +1506,30 @@ fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data:
         numeric_slot && rustgis_data::query::given_field(&parsed_before, &|i| i == fi).is_some()
     };
     let mut notes = Vec::new();
-    if matches!(l.renderer, rustgis_map::Renderer::Graduated { .. } | rustgis_map::Renderer::Proportional { .. })
-        && l.renderer.field().is_some_and(names_converted)
+    if matches!(
+        l.renderer,
+        rustgis_map::Renderer::Graduated { .. } | rustgis_map::Renderer::Proportional { .. } | rustgis_map::Renderer::Unique { .. }
+    ) && l.renderer.field().is_some_and(names_converted)
     {
         l.renderer = rustgis_map::Renderer::Single(l.renderer.base_symbol());
-        notes.push(NoticeText::from(format!(
-            "{}: its numeric symbology used '{name}', which is now a date field, so it was reset to a single symbol",
-            l.name
-        )));
+        notes.push(NoticeText::format(
+            "{layer}: its symbology used '{field}', which is now a date field, so it was reset to a single symbol",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
     }
     if l.size_by.as_ref().is_some_and(|b| names_converted(&b.field)) {
         l.size_by = None;
-        notes.push(NoticeText::from(format!(
-            "{}: its markers were sized by '{name}', which is now a date field, so they keep their class sizes",
-            l.name
-        )));
+        notes.push(NoticeText::format(
+            "{layer}: its markers were sized by '{field}', which is now a date field, so they keep their class sizes",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
     }
     if l.marker_rotation.as_ref().is_some_and(|r| names_converted(&r.field)) {
         l.marker_rotation = None;
-        notes.push(NoticeText::from(format!(
-            "{}: its markers turned by '{name}', which is now a date field, so they are no longer turned",
-            l.name
-        )));
+        notes.push(NoticeText::format(
+            "{layer}: its markers turned by '{field}', which is now a date field, so they are no longer turned",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
     }
     if let Some(x) = &mut l.extrusion {
         let mut what = Vec::new();
@@ -1539,10 +1541,10 @@ fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data:
         }
         if !what.is_empty() {
             let what = what.join(" and ");
-            notes.push(NoticeText::from(format!(
-                "{}: its extrusion's {what} read '{name}', which is now a date field, so it uses its constant {what}",
-                l.name
-            )));
+            notes.push(NoticeText::format(
+                "{layer}: its extrusion's {what} read '{field}', which is now a date field, so it uses its constant {what}",
+                [("layer", l.name.clone().into()), ("what", what.into()), ("field", name.to_string().into())],
+            ));
         }
     }
     if let Some(dg) = &mut l.diagram
@@ -1551,27 +1553,29 @@ fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data:
         dg.categories.retain(|c| !names_converted(&c.field));
         if dg.categories.is_empty() {
             l.diagram = None;
-            notes
-                .push(NoticeText::from(format!("{}: its diagram drew only '{name}', which is now a date field, so it is removed", l.name)));
+            notes.push(NoticeText::format(
+                "{layer}: its diagram drew only '{field}', which is now a date field, so it is removed",
+                [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+            ));
         } else {
             if let rustgis_map::DiagramSize::Scaled { min_size, max_size, .. } = dg.size {
                 let (min, max) = super::diagram::sum_range(dg, &l.dataset);
                 dg.size = rustgis_map::DiagramSize::Scaled { min_size, max_size, min, max };
             }
-            notes.push(NoticeText::from(format!(
-                "{}: its diagram drew '{name}', which is now a date field, so that slice or bar is removed",
-                l.name
-            )));
+            notes.push(NoticeText::format(
+                "{layer}: its diagram drew '{field}', which is now a date field, so that slice or bar is removed",
+                [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+            ));
         }
     }
     if let Some(h) = l.aggregation.as_mut().and_then(|a| a.heat.as_mut())
         && h.weight.as_deref().is_some_and(|w| broken_expr(w, true))
     {
         h.weight = None;
-        notes.push(NoticeText::from(format!(
-            "{}: its heat map's weight read '{name}', which is now a date field, so each point counts 1",
-            l.name
-        )));
+        notes.push(NoticeText::format(
+            "{layer}: its heat map's weight read '{field}', which is now a date field, so each point counts 1",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into())],
+        ));
     }
     let mut symbol_gone = Vec::new();
     for (slot, label, numeric) in [
@@ -1587,13 +1591,15 @@ fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data:
         }
     }
     if !symbol_gone.is_empty() {
-        let what = if symbol_gone.len() == 1 { "expression" } else { "expressions" };
-        let it = if symbol_gone.len() == 1 { "it is" } else { "they are" };
-        notes.push(NoticeText::from(format!(
-            "{}: its symbol's {} {what} could not read '{name}' as dates, so {it} removed",
-            l.name,
-            and_list(&symbol_gone)
-        )));
+        let template = if symbol_gone.len() == 1 {
+            "{layer}: its symbol's {parts} expression could not read '{field}' as dates, so it is removed"
+        } else {
+            "{layer}: its symbol's {parts} expressions could not read '{field}' as dates, so they are removed"
+        };
+        notes.push(NoticeText::format(
+            template,
+            [("layer", l.name.clone().into()), ("parts", and_list(&symbol_gone).into()), ("field", name.to_string().into())],
+        ));
     }
     let mut label_gone = Vec::new();
     for c in std::iter::once(&mut l.labels.default).chain(l.labels.classes.iter_mut()) {
@@ -1610,11 +1616,10 @@ fn clean_converted_field_refs(l: &mut rustgis_map::Layer, before: &rustgis_data:
         }
     }
     if !label_gone.is_empty() {
-        notes.push(NoticeText::from(format!(
-            "{}: its label expressions could not read '{name}' as dates, so they are removed: {}",
-            l.name,
-            label_gone.join("; ")
-        )));
+        notes.push(NoticeText::format(
+            "{layer}: its label expressions could not read '{field}' as dates, so they are removed: {parts}",
+            [("layer", l.name.clone().into()), ("field", name.to_string().into()), ("parts", label_gone.join("; ").into())],
+        ));
     }
     notes
 }
@@ -2539,7 +2544,7 @@ fn land_layer_schema(s: &mut Session, p: &Json, command: &str) -> Option<CmdResu
             s.relay_notice(notice);
         }
         for note in ref_notes {
-            s.notify_text(note, false);
+            s.notify_loss(LossCode::ChangedRepaired, note);
         }
         Ok(answer)
     })())
@@ -4947,10 +4952,18 @@ mod point_tests {
     #[test]
     fn convert_field_clears_numeric_layer_references_with_notice() {
         let mut s = Session::new(crate::Project::default());
-        let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("when", FieldType::Text)]);
-        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Text("2025-01-15".into())]);
+        let mut ds = Dataset::new(
+            "Sites",
+            GeometryType::Point,
+            vec![Field::new("when", FieldType::Text), Field::new("unused_date", FieldType::Text)],
+        );
+        ds.push(
+            Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))),
+            vec![Value::Text("2025-01-15".into()), Value::Text("2025-01-16".into())],
+        );
         let id = s.map_mut().add_dataset(ds);
         let l = s.map_mut().layer_mut(id).unwrap();
+        l.renderer = rustgis_map::Renderer::unique(&l.dataset, &[], "when", Default::default(), l.renderer.base_symbol()).unwrap();
         l.size_by = Some(rustgis_map::symbol_by::SizeBy {
             field: "when".into(),
             min: 0.0,
@@ -4961,13 +4974,22 @@ mod point_tests {
         });
         l.marker_rotation = Some(rustgis_map::MarkerRotation { field: "when".into(), counterclockwise: false });
 
+        // Clean conversion of a field no layer setting reads must emit no loss notice.
+        let clean_mark = s.notice_mark();
+        s.run("edit.convertField", &json!({"layer": id, "field": "unused_date", "type": "date"})).unwrap();
+        assert!(s.notices_since(clean_mark).is_empty(), "{:?}", s.notices_since(clean_mark));
+
+        // Lossy conversion resets Unique renderer, size_by and marker_rotation with ChangedRepaired.
         let mark = s.notice_mark();
         s.run("edit.convertField", &json!({"layer": id, "field": "when", "type": "date"})).unwrap();
         let l = s.map().layer(id).unwrap();
+        assert!(matches!(l.renderer, rustgis_map::Renderer::Single(_)), "Unique renderer on converted field must reset");
         assert!(l.size_by.is_none(), "size_by on converted field must be cleared");
         assert!(l.marker_rotation.is_none(), "marker_rotation on converted field must be cleared");
-        let notices: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
-        assert!(notices.iter().any(|t| t.contains("sized by 'when'")), "{notices:?}");
-        assert!(notices.iter().any(|t| t.contains("turned by 'when'")), "{notices:?}");
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss == Some(LossCode::ChangedRepaired)), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("its symbology used 'when'")), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("sized by 'when'")), "{notices:?}");
+        assert!(notices.iter().any(|n| n.text.contains("turned by 'when'")), "{notices:?}");
     }
 }

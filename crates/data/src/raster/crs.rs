@@ -675,11 +675,11 @@ impl Crs {
             Crs::LonLat | Crs::Engineering => false,
             Crs::Epsg(code) => Self::from_epsg(u32::from(code)) == Some(Crs::WebMercator),
             Crs::Custom(_) => {
-                let Ok(t) = self.transformer() else { return false };
+                let Ok(t) = self.transformer().map(Transformer::unnoted) else { return false };
                 if t.is_geographic() {
                     return false;
                 }
-                let Ok(wm) = Crs::WebMercator.transformer() else { return false };
+                let Ok(wm) = Crs::WebMercator.transformer().map(Transformer::unnoted) else { return false };
                 const CHECKS: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 45.0), (-120.0, -30.0), (150.0, 60.0)];
                 CHECKS.iter().all(|&(lon, lat)| {
                     let c = Coord::new(lon, lat);
@@ -2971,6 +2971,21 @@ impl Transformer {
             Kind::LonLat => true,
             Kind::Merc | Kind::Engineering => false,
             Kind::Terrio(live) => live.first.geographic,
+        }
+    }
+
+    /// For a geographic coordinate system, `(lat_first, longitude_period)` where `longitude_period`
+    /// is one full turn in the CRS's native angular units (360 for degrees, 400 for grads) and
+    /// `lat_first` is true when longitude sits on the second axis (#2643).
+    pub fn geographic_longitude_turn(&self) -> Option<(bool, f64)> {
+        match &self.kind {
+            Kind::LonLat => Some((false, 360.0)),
+            Kind::Merc | Kind::Engineering => None,
+            Kind::Terrio(live) => live.first.geographic.then(|| {
+                let unit = live.first.unit;
+                let turn = if unit.is_finite() && unit > 0.0 { 360.0 / unit } else { 360.0 };
+                (live.first.lat_first, turn)
+            }),
         }
     }
 
