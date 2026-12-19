@@ -1121,14 +1121,16 @@ fn save_web_link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Wo
 /// once the `SharedItem` is recorded.
 ///
 /// Ownership verification on drop:
-/// - On Unix, records both the created file's `(dev, ino)` and its parent directory's `(dev, ino)`,
-///   and verifies ancestor safety (`open_guard::check`), parent `(dev, ino)`, regular-file type,
-///   and file `(dev, ino)` before unlinking (skipping removal if metadata cannot be read).
-/// - On Windows, opens the staged file with `FILE_SHARE_READ` (no write or delete sharing) and
-///   retains the open handle across worker completion and landing so external processes cannot
-///   delete, rename over, or modify the file while landing is pending; on drop, releases the
-///   handle and verifies ancestor safety, regular-file type, and post-sync `(file_size,
-///   creation_time, last_write_time)` before unlinking.
+/// - On Unix, records both the created file's `(dev, ino)` and its resolved parent directory's
+///   `(dev, ino)`, and verifies ancestor safety (`open_guard::check`), parent `(dev, ino)`,
+///   regular-file type, and file `(dev, ino)` before unlinking (skipping removal if metadata
+///   cannot be read).
+/// - On Windows, opens the staged file with `FILE_SHARE_READ` (allowing readers while blocking
+///   external writes, deletes, and rename-overs) and retains the open handle across worker
+///   completion and landing; on drop, releases the handle and verifies ancestor safety,
+///   regular-file type, and post-sync `(file_size, creation_time, last_write_time)` before
+///   unlinking (skipping removal if post-sync metadata could not be read so a foreign file is
+///   never removed without ownership proof).
 #[cfg(not(target_arch = "wasm32"))]
 struct StagedUpload {
     path: Option<PathBuf>,
@@ -1151,8 +1153,9 @@ impl StagedUpload {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            // FILE_SHARE_READ (1): prevents external deletion, rename-over, or writes while staged.
-            opts.share_mode(1);
+            const FILE_SHARE_READ: u32 = 0x1;
+            // Allow concurrent reads while preventing external writes, deletes, or rename-overs.
+            opts.share_mode(FILE_SHARE_READ);
         }
         match opts.open(dest) {
             Ok(f) => {
@@ -1160,7 +1163,8 @@ impl StagedUpload {
                 let (id, parent_id) = {
                     use std::os::unix::fs::MetadataExt;
                     let id = f.metadata().ok().map(|m| (m.dev(), m.ino()));
-                    let parent_id = dest.parent().and_then(|p| std::fs::symlink_metadata(p).ok()).map(|m| (m.dev(), m.ino()));
+                    // Follow store-folder symlinks (`share.dataStore` accepts symlinked folders).
+                    let parent_id = dest.parent().and_then(|p| std::fs::metadata(p).ok()).map(|m| (m.dev(), m.ino()));
                     (id, parent_id)
                 };
                 Ok((
@@ -1183,8 +1187,8 @@ impl StagedUpload {
         }
     }
 
-    /// Captures final post-write metadata and retains the exclusive-write/delete handle on Windows
-    /// until [`Self::disarm`] or [`Drop`].
+    /// Captures final post-write metadata and retains the `FILE_SHARE_READ` handle on Windows
+    /// (blocking external writes, deletes, and rename-overs) until [`Self::disarm`] or [`Drop`].
     fn seal(&mut self, file: std::fs::File) {
         #[cfg(windows)]
         {
@@ -1221,7 +1225,7 @@ impl Drop for StagedUpload {
                 };
                 if !path
                     .parent()
-                    .and_then(|p| std::fs::symlink_metadata(p).ok())
+                    .and_then(|p| std::fs::metadata(p).ok())
                     .is_some_and(|m| m.is_dir() && (m.dev(), m.ino()) == expected_parent)
                 {
                     return;
@@ -3311,6 +3315,30 @@ mod tests {
             assert_eq!(std::fs::read(&dest).unwrap(), b"external-replacement");
             std::fs::remove_file(&dest).unwrap();
             s.project.data_stores[0].this_session = true;
+
+            // A symlinked data store folder must still clean up its staged upload on refused landing.
+            let real_store = dir.join("real_store");
+            let link_store = dir.join("link_store");
+            std::fs::create_dir_all(&real_store).unwrap();
+            std::os::unix::fs::symlink(&real_store, &link_store).unwrap();
+            s.run("share.dataStore", &json!({"name": "Linked", "path": link_store.to_string_lossy().as_ref()})).unwrap();
+            let link_run = crate::cmd::exports::export_start(
+                &mut s,
+                "share.upload",
+                &json!({"path": src.to_string_lossy().as_ref(), "store": "Linked"}),
+            )
+            .unwrap();
+            let link_started = link_run.started();
+            let link_wrote = link_run.run(&rustgis_analysis::control::Control::stoppable());
+            let linked_dest = link_store.join("Places.json");
+            assert!(linked_dest.exists());
+            if let Some(ds) = s.project.data_stores.iter_mut().find(|d| d.name == "Linked") {
+                ds.this_session = false;
+            }
+            assert!(crate::cmd::exports::export_land(&mut s, link_started, link_wrote).is_err());
+            assert!(!linked_dest.exists(), "refused landing into a symlinked data store must remove staged file");
+            assert!(std::fs::read_dir(&real_store).unwrap().next().is_none());
+            s.project.data_stores.retain(|d| d.name != "Linked");
         }
         // On Windows, the staged file keeps a FILE_SHARE_READ handle until landing succeeds or
         // drops, so another process cannot delete, overwrite, or rename over `dest` before landing.
