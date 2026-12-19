@@ -988,12 +988,15 @@ pub(crate) fn write_layer(
     let query = l.definition_query.as_deref();
     // An in-memory layer with a definition query streams through a bounded chunk adapter on
     // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
-    // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows.
+    // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows,
+    // and keep untyped CSV layers on the whole-layer path so `first_kind` never infers Point from
+    // an excluded row.
     let stream_in_memory = download.is_none()
         && !l.is_streamed()
         && chunks.is_none()
         && rustgis_data::export::streams(&ext)
         && ext != "shp"
+        && !(ext == "csv" && l.dataset.geometry_type == rustgis_data::GeometryType::None)
         && query.is_some_and(|q| !q.trim().is_empty());
     let mut query_report = if chunks.is_none() && !stream_in_memory {
         rustgis_data::export::filter_dataset(&mut whole, query).map_err(|e| e.to_string())?
@@ -1035,8 +1038,9 @@ pub(crate) fn write_layer(
         };
         query_report = e.query;
         declaration_changes = e.declaration_changes;
+        let shape_or_xml = matches!(ext.as_str(), "shp" | "kml" | "kmz" | "gpx");
         lonlat_extent = e.lonlat_extent;
-        if lonlat_extent.is_some() {
+        if shape_or_xml && lonlat_extent.is_some() {
             stream_zm_noted = e.read_notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
         }
         csv_points |= e.csv.points;
@@ -1068,7 +1072,7 @@ pub(crate) fn write_layer(
         }
         dates.extend(e.date_messages.iter().map(|n| n.clone().map_text(|t| format!("{path}: {t}"))));
         dates.extend(e.read_notes.iter().map(|n| n.clone().map_text(|t| format!("{path}: {}: {t} when read for the export", layer.name))));
-        if lonlat_extent.is_some() {
+        if shape_or_xml && lonlat_extent.is_some() {
             dates.extend(l.added_source_fields_note(&layer.fields).map(|n| n.prefixed(&format!("{path}: {}", layer.name))));
         }
         let mut format_notes: rustgis_data::loss::Notes = e.csv.notes(&ds.fields, path).into();
@@ -1328,6 +1332,30 @@ mod tests {
             "included lat=89 point must produce ChangedPosition: {:?}",
             notices.iter().map(|n| (&n.text, n.loss())).collect::<Vec<_>>()
         );
+
+        // Filtered extent check: an excluded out-of-range longitude (200, 10) must not trigger
+        // out-of-place notices on streamed formats, and all streamed in-memory formats succeed.
+        let mut pts2 = rustgis_data::Dataset::new(
+            "PtsExtent",
+            rustgis_data::GeometryType::Point,
+            vec![rustgis_data::Field::new("keep", rustgis_data::FieldType::Integer)],
+        );
+        pts2.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 10.0))), vec![rustgis_data::Value::Int(1)]);
+        pts2.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(200.0, 10.0))), vec![rustgis_data::Value::Int(0)]);
+        let id2 = s.map_mut().add_dataset(pts2);
+        s.run("layer.definitionQuery", &json!({"layer": id2, "where": "keep = 1"})).unwrap();
+        for ext in ["fgb", "geojson", "kml", "gpx", "parquet", "gpkg", "csv"] {
+            let p = dir.join(format!("filtered.{ext}"));
+            let mark = s.notice_mark();
+            let res = s.run("share.exportLayer", &json!({"layer": id2, "path": p.to_string_lossy()})).unwrap();
+            assert_eq!(res["features"].as_u64(), Some(1), "{ext}: {res}");
+            let notices = s.notices_since(mark);
+            assert!(
+                !notices.iter().any(|n| n.text.contains("outside")),
+                "{ext}: excluded out-of-range point leaked into extent notice: {:?}",
+                notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

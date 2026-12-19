@@ -369,15 +369,16 @@ pub fn export_new_table_filtered(
                 // permission error rolls back only the probe instead of aborting the replacement
                 // transaction.
                 let server_id = match t.savepoint("rustgis_server_id") {
-                    Ok(mut sp) => {
-                        let id = super::server_identity_on(&mut sp);
-                        if id.is_some() {
+                    Ok(mut sp) => match super::server_identity_on(&mut sp) {
+                        Ok(id) => {
                             let _ = sp.commit();
-                        } else {
-                            let _ = sp.rollback();
+                            id
                         }
-                        id
-                    }
+                        Err(_) => {
+                            let _ = sp.rollback();
+                            None
+                        }
+                    },
                     Err(_) => None,
                 };
                 if let Err(msg) = check(server_id.as_deref()) {

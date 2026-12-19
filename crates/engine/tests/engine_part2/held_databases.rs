@@ -8,7 +8,16 @@ use serde_json::json;
 /// Reads `RUSTGIS_TEST_POSTGIS`, stripping a `postgres:` label prefix without touching `postgres://` URIs.
 #[cfg(not(target_arch = "wasm32"))]
 fn test_postgis_url() -> Option<String> {
-    let url = std::env::var("RUSTGIS_TEST_POSTGIS").ok()?;
+    let url = match std::env::var("RUSTGIS_TEST_POSTGIS") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            assert!(
+                std::env::var_os("RUSTGIS_REQUIRE_POSTGIS").is_none(),
+                "RUSTGIS_REQUIRE_POSTGIS is set but RUSTGIS_TEST_POSTGIS is missing or empty"
+            );
+            return None;
+        }
+    };
     Some(url.strip_prefix("postgres:").filter(|r| !r.starts_with("//")).unwrap_or(&url).to_string())
 }
 
@@ -603,12 +612,12 @@ fn postgis_export_layer_cancelled_at_each_check_creates_nothing_live() {
 }
 
 /// Definition-query filtering on `pg.exportLayer` exports only kept rows without cloning the
-/// dataset, and replacing a table that was concurrently loaded into the session after export
-/// started is refused right before `DROP TABLE`, leaving the existing table intact.
+/// dataset, and replacing a table that was loaded into the session after `export_start` and before
+/// the worker runs `DROP TABLE` is refused, leaving the existing table intact.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
-fn postgis_export_layer_filters_and_guards_concurrent_loads_live() {
+fn postgis_export_layer_filters_and_guards_mid_flight_loads_live() {
     use rustgis_engine::analysis::control::Control;
     let Some(mut live) = ExportDb::open(&["export_filtered_live"]) else { return };
     let table = live.tables[0].clone();

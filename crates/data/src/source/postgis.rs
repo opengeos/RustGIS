@@ -117,11 +117,16 @@ pub fn server_identity(conn: &Conn) -> Option<String> {
 
 /// Queries the cluster system identifier and current database name on an active client or
 /// transaction. Returns `None` if `pg_control_system()` is unavailable or restricted.
-pub(super) fn server_identity_on<C: postgres::GenericClient>(c: &mut C) -> Option<String> {
-    let row = c.query_opt("SELECT system_identifier::text, current_database()::text FROM pg_control_system()", &[]).ok().flatten()?;
-    let sys: String = row.try_get(0).ok()?;
-    let db: String = row.try_get(1).ok()?;
-    Some(format!("{sys}:{db}"))
+/// Queries PostgreSQL's cluster `system_identifier` and `current_database()` on `c`.
+/// Returns `Err` on query/transport failure so callers can distinguish transient errors from
+/// absence (`Ok(None)`), and never cache a failed probe.
+pub(super) fn server_identity_on<C: postgres::GenericClient>(c: &mut C) -> std::result::Result<Option<String>, postgres::Error> {
+    let Some(row) = c.query_opt("SELECT system_identifier::text, current_database()::text FROM pg_control_system()", &[])? else {
+        return Ok(None);
+    };
+    let sys: String = row.try_get(0)?;
+    let db: String = row.try_get(1)?;
+    Ok(Some(format!("{sys}:{db}")))
 }
 
 use super::client_pool::{Lease, Pool};
@@ -334,7 +339,7 @@ impl Conn {
         if let Some(cached) = self.server_id.get() {
             return cached.as_deref();
         }
-        match self.once(("identify", "identified"), |c| Ok(server_identity_on(c))) {
+        match self.once(("identify", "identified"), server_identity_on) {
             Ok(id) => {
                 let _ = self.server_id.set(id);
                 self.server_id.get().and_then(Option::as_deref)

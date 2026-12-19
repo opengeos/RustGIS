@@ -769,32 +769,68 @@ fn resolve_origin_server_id(
     {
         return None;
     }
-    rustgis_data::source::postgis::connect(&origin.database, false)
-        .ok()
-        .and_then(|conn| rustgis_data::source::postgis::server_identity(&conn))
+    let (rustgis_data::source::duckdb::Database::Postgres(dsn), _) = rustgis_data::source::duckdb::Database::parse_secret(&origin.database)
+    else {
+        return None;
+    };
+    rustgis_data::source::postgis::connect(&dsn, false).ok().and_then(|conn| rustgis_data::source::postgis::server_identity(&conn))
 }
 
-/// Checks whether replacing `schema.table` on `(db_label, target_server_id)` would drop a table
-/// read by the exported `layer` itself or by any currently open PostGIS layer in `live_layers`.
-/// When `probe_missing` is true (background worker thread), a reopened layer lacking a cached
-/// `postgis_server_id` whose table name matches is probed live before falling back to offline
-/// [`rustgis_data::source::postgis::same_database`].
+/// Pre-resolves missing `postgis_server_id` values for restored layers whose table matches
+/// `schema.table`, before `export_new_table_filtered` acquires `LOCK TABLE ... IN ACCESS EXCLUSIVE
+/// MODE` (so network connects never run while holding the table lock).
 #[cfg(not(target_arch = "wasm32"))]
-fn check_replace_readers_with_probe(
+fn preresolve_origin_server_ids(
     layer: &rustgis_map::Layer,
     live_layers: &[crate::LivePostgisLayer],
     db_label: &str,
     target_server_id: Option<&str>,
     schema: &str,
     table: &str,
-    probe_missing: bool,
+) -> std::collections::HashMap<String, String> {
+    let mut resolved = std::collections::HashMap::new();
+    let mut resolve = |origin: &rustgis_map::source::PostgisOrigin, cached: Option<&str>| {
+        if cached.is_some() || resolved.contains_key(&origin.database) {
+            return;
+        }
+        if let Some(id) = resolve_origin_server_id(origin, None, db_label, target_server_id, schema, table, true) {
+            resolved.insert(origin.database.clone(), id);
+        }
+    };
+    let layer_origin =
+        layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
+    let layer_server_id = layer.postgis_server_id.as_deref().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
+    if let Some(origin) = layer_origin {
+        resolve(origin, layer_server_id);
+    }
+    for entry in live_layers {
+        if entry.instance_id != layer.instance_id() {
+            resolve(&entry.origin, entry.server_id.as_deref());
+        }
+    }
+    resolved
+}
+
+/// Checks whether replacing `schema.table` on `(db_label, target_server_id)` would drop a table
+/// read by the exported `layer` itself or by any currently open PostGIS layer in `live_layers`.
+/// Pre-resolved server identities from [`preresolve_origin_server_ids`] supply ids for restored
+/// layers without opening network connections while a table lock is held.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_replace_readers_with_resolved(
+    layer: &rustgis_map::Layer,
+    live_layers: &[crate::LivePostgisLayer],
+    resolved: &std::collections::HashMap<String, String>,
+    db_label: &str,
+    target_server_id: Option<&str>,
+    schema: &str,
+    table: &str,
 ) -> Result<(), String> {
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
     let layer_server_id = layer.postgis_server_id.as_deref().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
     if let Some(origin) = layer_origin {
-        let sid = resolve_origin_server_id(origin, layer_server_id, db_label, target_server_id, schema, table, probe_missing);
-        if origin_reads_table(origin, sid.as_deref(), db_label, target_server_id, schema, table) {
+        let sid = layer_server_id.or_else(|| resolved.get(&origin.database).map(String::as_str));
+        if origin_reads_table(origin, sid, db_label, target_server_id, schema, table) {
             return Err(format!(
                 "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
                 layer.name
@@ -805,9 +841,8 @@ fn check_replace_readers_with_probe(
         if entry.instance_id == layer.instance_id() {
             continue;
         }
-        let sid =
-            resolve_origin_server_id(&entry.origin, entry.server_id.as_deref(), db_label, target_server_id, schema, table, probe_missing);
-        if origin_reads_table(&entry.origin, sid.as_deref(), db_label, target_server_id, schema, table) {
+        let sid = entry.server_id.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str));
+        if origin_reads_table(&entry.origin, sid, db_label, target_server_id, schema, table) {
             return Err(format!(
                 "{}: another open layer ({}) reads {schema}.{table}, so it can't be replaced: remove that layer or export to another table name",
                 layer.name, entry.name
@@ -817,7 +852,7 @@ fn check_replace_readers_with_probe(
     Ok(())
 }
 
-/// Offline-only wrapper for [`check_replace_readers_with_probe`] (used on the UI thread and tests).
+/// Offline-only wrapper for [`check_replace_readers_with_resolved`] (used on the UI thread and tests).
 #[cfg(not(target_arch = "wasm32"))]
 fn check_replace_readers(
     layer: &rustgis_map::Layer,
@@ -827,7 +862,7 @@ fn check_replace_readers(
     schema: &str,
     table: &str,
 ) -> Result<(), String> {
-    check_replace_readers_with_probe(layer, live_layers, db_label, target_server_id, schema, table, false)
+    check_replace_readers_with_resolved(layer, live_layers, &std::collections::HashMap::new(), db_label, target_server_id, schema, table)
 }
 
 /// `pg.exportLayer`'s work, its inputs taken from the session ([`super::exports`]): writes layer
@@ -912,9 +947,18 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             require_geometry(&layer.name, &ds)?;
             let srid = srid_of(&ds)?;
             let into = postgis::ExportTarget { schema: &schema, table: &table, replace, srid };
+            // Pre-resolve missing origin identities before `export_new_table_filtered` acquires
+            // `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE`.
+            let preresolved = if replace {
+                let target_id = postgis::server_identity(&conn);
+                let live_snapshot = live_postgis.lock().map(|g| g.clone()).unwrap_or_default();
+                preresolve_origin_server_ids(&layer, &live_snapshot, &db_label, target_id.as_deref(), &schema, &table)
+            } else {
+                std::collections::HashMap::new()
+            };
             let guard = |server_id: Option<&str>| {
                 let live_snapshot = live_postgis.lock().map(|g| g.clone()).unwrap_or_default();
-                check_replace_readers_with_probe(&layer, &live_snapshot, &db_label, server_id, &schema, &table, true)
+                check_replace_readers_with_resolved(&layer, &live_snapshot, &preresolved, &db_label, server_id, &schema, &table)
             };
             let (done, query) = postgis::export_new_table_filtered(
                 &conn,

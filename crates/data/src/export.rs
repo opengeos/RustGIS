@@ -376,10 +376,11 @@ fn write_chunks_as(
     // Counts and an extent only, not the data written: not the missing-grid loss of the export.
     let to_lonlat = if held == Crs::LonLat { None } else { Some(held.to(Crs::LonLat).map_err(DataError::Format)?.unnoted()) };
     let shape_or_xml = matches!(ext, "shp" | "kml" | "kmz" | "gpx");
+    let track_extent = shape_or_xml || query.is_some();
     let count_read_places = shape_or_xml && to_lonlat.is_some() && !src.says_unplaced_at_open();
     let count_mercator = crs == Crs::WebMercator;
     // If reprojection is going to longitude/latitude, it supplies the extent below.
-    let count_extent = shape_or_xml && (t.is_none() || crs != Crs::LonLat);
+    let count_extent = track_extent && (t.is_none() || crs != Crs::LonLat);
     let mut lonlat_extent = rustgis_geom::Extent::EMPTY;
     let mut total = 0usize;
     let mut filtered = 0usize;
@@ -493,7 +494,7 @@ fn write_chunks_as(
                 // The source already counts progress. Leave out a geometry that can't be placed.
                 let (lost, placed) = project_each_leaving_out(&mut chunk, t, false)?;
                 unplaced = unplaced.saturating_add(lost);
-                if shape_or_xml && crs == Crs::LonLat {
+                if track_extent && crs == Crs::LonLat {
                     lonlat_extent = lonlat_extent.union(&placed);
                 }
             }
@@ -629,7 +630,7 @@ fn write_chunks_as(
             written_values,
             date_messages,
             format_notes,
-            lonlat_extent: shape_or_xml.then_some(lonlat_extent),
+            lonlat_extent: track_extent.then_some(lonlat_extent),
             declaration_changes,
             read_notes,
         },

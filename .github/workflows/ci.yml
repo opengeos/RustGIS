@@ -210,7 +210,7 @@ jobs:
                   fi
                   # Live PostGIS integration tests (`held_databases`) run on PRs touching PostGIS
                   # code or tests, pushes to main, ci:full, and manual runs.
-                  if ! grep -zqE '^(crates/data/src/source/(postgis|pgconn|pg_where|edits)|crates/data/src/export|crates/engine/src/cmd/(pg|layer)\.rs|crates/engine/src/lib\.rs|crates/engine/src/policy/plan\.rs|crates/map/src/lib\.rs|crates/engine/tests/engine_part2/held_databases\.rs|Cargo\.lock$|rust-toolchain|\.github/workflows/ci\.yml$)' "$changed_file"; then
+                  if ! grep -zqE '^(crates/data/src/source/(postgis|pgconn|pg_where|edits|mod\.rs)|crates/data/src/export|crates/engine/src/cmd/(pg|layer)\.rs|crates/engine/src/lib\.rs|crates/engine/src/policy/(plan|dispatch)\.rs|crates/map/src/(lib|source)\.rs|crates/engine/tests/engine_part2/held_databases\.rs|Cargo\.lock$|rust-toolchain|\.github/workflows/ci\.yml$)' "$changed_file"; then
                     postgis=false
                   fi
                   # Exhaustive slow suites that run on every push to main and nightly: skip on PRs
@@ -514,6 +514,7 @@ jobs:
           save-if: false
       - name: Run live PostGIS integration tests
         env:
+          RUSTGIS_REQUIRE_POSTGIS: "1"
           RUSTGIS_TEST_POSTGIS: postgresql://rustgis:rustgis_test_password@127.0.0.1:5432/rustgis_test
         run: cargo test --locked -p rustgis-engine --test engine_part2 held_databases -- --ignored --nocapture --test-threads=1
 
