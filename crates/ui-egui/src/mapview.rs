@@ -6490,15 +6490,19 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
 /// Names the tile layers whose labels the label lock held hides (#4607): every frame drawn with a
 /// lock leaves tile labels out, whether it placed any or not (its tiles still on their way, its
 /// tile labels crowded out by the layers'), on a flat Web Mercator map (`labelled_tile_layers`).
-/// Each is named once for the lock, however the lock was taken (a worker's frame or one drawn on
-/// the live map) and whenever the layer starts drawing labels: there as the lock is taken, or
-/// added, shown, raised from opacity 0, picked as the basemap or flattened from a tilted view
-/// while it holds, or an archive or style that has come to be read. A layer is told by its name
-/// and address, so two of one name are named apart. Looked for again when the revision or the
-/// frame shown changes (a style read, tiles drawn, the camera moved), not each paint; forgotten
-/// when the lock goes, so the next lock names them again, and when another map is made active,
-/// whose lock (taken as the second map of a side-by-side view) has named nothing. (A lock let go and taken again within
-/// one paint, by commands run between two, keeps the names already said: Lock was on throughout.)
+/// Each is named once while its map stays active and holds the lock, however the lock was taken
+/// (a worker's frame or one drawn on the live map) and whenever the layer starts drawing labels:
+/// there as the lock is taken, or added, shown, raised from opacity 0, picked as the basemap or
+/// flattened from a tilted view while it holds, or an archive or style read at last after a
+/// failed read (one still loading is named at once). A layer is told by its name and address, so
+/// two of one name are named apart, and a layer renamed, or a dated one whose address the time
+/// slider changes, is named again. Looked for again when the revision or the frame shown changes
+/// (a style read, tiles drawn, the camera moved), not each paint; forgotten when the active map
+/// holds no lock, so the next lock names them again, and when another map is made active (a map
+/// made active again names its layers again, though its lock held all along). While Pause is on,
+/// which hides tile labels itself, they are named all the same. (A lock let go and taken again
+/// within one paint, by commands run between two, keeps the names already said: Lock was on
+/// throughout.)
 fn say_locked_tile_labels(app: &mut RustGisApp) {
     use rustgis_engine::data::loss::{LossCode, Note};
     if app.session.map().label_lock.is_none() {
@@ -6532,8 +6536,9 @@ fn say_locked_tile_labels(app: &mut RustGisApp) {
 /// (`tile_draws_labels`: not a style of pictures alone, raster tiles or an archive that can't be
 /// read) and whose labels a lock hides. None unless the map is a flat Web Mercator one, the only
 /// one whose tiles are drawn with their labels (the globe and other projections draw them as a
-/// mosaic without); none while it is tilted (`render_tilted` and `gpu_turned` place its labels
-/// afresh, tile labels too, so a lock hides none); and none at opacity 0 (not drawn).
+/// mosaic without); none while it is tilted (a tilted view of a map with tile layers is drawn by
+/// `render_tilted`, which places every label afresh with the lock taken out, tile labels too, so a
+/// lock hides none); and none at opacity 0 (not drawn).
 fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<(String, String)> {
     use rustgis_engine::map::projection::Flat;
     if map.projection.is_globe() || !matches!(map.flat(), Flat::Mercator) || map.camera.pitch != 0.0 {
@@ -10271,7 +10276,8 @@ mod tests {
 
     /// #4607: the names said belong to the map that was active: another map made active while it
     /// already holds a lock (taken as the second map of a side-by-side view) names its own tile
-    /// layers, even one of the same name and address as a layer named for the first.
+    /// layers, even one of the same name and address as a layer already named for the map active
+    /// before it.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_map_made_active_with_a_lock_names_its_own_tile_layers() {
