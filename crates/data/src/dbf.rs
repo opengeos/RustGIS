@@ -407,9 +407,10 @@ pub(crate) fn has_deleted_records(dbf: &[u8]) -> bool {
         return false;
     };
     let end = count.saturating_mul(record_len);
-    // A truncated body is scanned as far as it goes: a deleted record that is there is still deleted.
+    // A truncated body is scanned as far as it goes: a deleted record that starts inside the
+    // available bytes is still deleted even if its body is cut short.
     let present = body.get(..end.min(body.len())).unwrap_or_default();
-    present.chunks_exact(record_len).any(|record| record.first() == Some(&b'*'))
+    present.chunks(record_len).any(|record| record.first() == Some(&b'*'))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
