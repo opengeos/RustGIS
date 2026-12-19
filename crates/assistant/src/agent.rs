@@ -2336,7 +2336,7 @@ mod tests {
                 Entry::Tool { result, .. } => Some(result.as_str()),
                 _ => None,
             })
-            .last()
+            .next_back()
             .expect("tool result recorded");
         assert!(recorded.contains("\"layers\"") && recorded.contains("\"unplaced\""), "{recorded}");
     }
