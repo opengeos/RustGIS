@@ -446,13 +446,20 @@ fn dash(p: &[(String, String)], width: f32, reference: Option<f64>, layer: &str,
             .unwrap_or_default()
             .split(';')
             .filter(|s| !s.trim().is_empty())
-            .take(MAX_DASH_STEPS + 2)
+            // (An odd pattern written twice over is read whole, below.)
+            .take(2 * MAX_DASH_STEPS + 2)
             .map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
             .collect();
         let mut v = parsed.unwrap_or_default();
         // An odd pattern ending in a step of no length: that step adds nothing.
         if v.len() % 2 == 1 && v.last() == Some(&0.0) {
             v.pop();
+        }
+        // An odd pattern written twice over (as RustGIS writes one, and draws it): drawn the
+        // same as the pattern once, which RustGIS doubles itself.
+        let half = v.len() / 2;
+        if v.len().is_multiple_of(2) && !half.is_multiple_of(2) && v[..half] == v[half..] {
+            v.truncate(half);
         }
         v.into_iter().map(|s| points(s, unit, reference, layer, report)).collect()
     } else {
