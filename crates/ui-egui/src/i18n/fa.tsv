@@ -6994,8 +6994,8 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {added} Its {n} photo(s) are named in its {field} field.	{added} نام {n} عکس آن در فیلد {field} نوشته شده است.
 {agent} did not finish starting. Check that it can run in a terminal, then try again.	راه‌اندازی {agent} کامل نشد. بررسی کنید که در ترمینال اجرا شود، سپس دوباره امتحان کنید.
 {agent} was stopped by you.	عامل {agent} توسط شما متوقف شد.
-{agent}: the system refused a thread to talk to it on ({error})	{agent}: سیستم رشته‌ای برای ارتباط با آن نداد ({error})
-{alias}: field {field} ({type}) · click to sort, right-click for columns	{alias}: فیلد {field} ({type}) · برای مرتب‌سازی کلیک کنید، برای ستون‌ها راست‌کلیک کنید
+{agent}: the system refused a thread to talk to it on ({error})	عامل {agent}: سیستم رشته‌ای برای ارتباط با آن نداد ({error})
+{alias}: field {field} ({type}) · click to sort, right-click for columns	ستون {alias}: فیلد {field} ({type}) · برای مرتب‌سازی کلیک کنید، برای ستون‌ها راست‌کلیک کنید
 {area} acres	{area} ایکر
 {area} ft²	{area} ft²
 {area} mi²	{area} mi²
@@ -7033,11 +7033,11 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {done} of {total} · {size}	{done} از {total} · {size}
 {dpi} dpi	{dpi} dpi
 {d} repeated results were shown once	{d} نتیجه تکراری یک بار نشان داده شد
-{error}; the file bridge couldn't start either: {why}	{error}؛ پل فایل هم آغاز نشد: {why}
-{e}: access denied (check the connection's keys, region and the bucket's name)	{e}: دسترسی رد شد (کلیدها و ناحیه اتصال و نام باکت را بررسی کنید)
-{field} ({type}) · click to sort, right-click for columns	{field} ({type}) · برای مرتب‌سازی کلیک کنید، برای ستون‌ها راست‌کلیک کنید
+{error}; the file bridge couldn't start either: {why}	خطا: {error}؛ پل فایل هم آغاز نشد: {why}
+{e}: access denied (check the connection's keys, region and the bucket's name)	خطا: {e}: دسترسی رد شد (کلیدها و ناحیه اتصال و نام باکت را بررسی کنید)
+{field} ({type}) · click to sort, right-click for columns	فیلد {field} ({type}) · برای مرتب‌سازی کلیک کنید، برای ستون‌ها راست‌کلیک کنید
 {field} has no values to list	فیلد {field} مقداری برای فهرست کردن ندارد
-{field}: total {sum}	{field}: مجموع {sum}
+{field}: total {sum}	فیلد {field}: مجموع {sum}
 {file} changed since {layer} was read from it ({parts})	فایل {file} پس از خوانده شدن {layer} از آن تغییر کرده است ({parts})
 {file} has been changed since. Saving will replace it.	فایل {file} از آن زمان تغییر کرده است. ذخیره کردن آن را جایگزین می‌کند.
 {file} is larger than 1 MB	فایل {file} از 1 MB بزرگ‌تر است
@@ -7046,33 +7046,33 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {file} isn't UTF-8 text	فایل {file} متن UTF-8 نیست
 {file} was changed since, so your changes up to the last autosave will open as a separate copy.	فایل {file} از آن زمان تغییر کرده است، پس تغییرات شما تا آخرین ذخیره خودکار به‌صورت نسخه‌ای جداگانه باز می‌شود.
 {from}–{to} of {count}	{from}–{to} از {count}
-{id} wasn't loaded: {error}	{id} بارگذاری نشد: {error}
-{id} wasn't removed: {error}	{id} حذف نشد: {error}
+{id} wasn't loaded: {error}	افزونه {id} بارگذاری نشد: {error}
+{id} wasn't removed: {error}	افزونه {id} حذف نشد: {error}
 {id}: RMSE {rmse}	{id}: RMSE {rmse}
 {key} is used by {command}.	میان‌بر {key} برای {command} به کار رفته است.
-{key}: {takes} — {label}, default {default}	{key}: {takes} — {label}، پیش‌فرض {default}
+{key}: {takes} — {label}, default {default}	پارامتر {key}: {takes} — {label}، پیش‌فرض {default}
 {kind} {title}: {count} layers	{kind} {title}: {count} لایه
 {kind} · {res} · {dims} values · {years}	{kind} · {res} · {dims} مقدار · {years}
 {label} (label without a value isn't used)	{label} (برچسب بدون مقدار استفاده نمی‌شود)
 {language} cells don't run here: open this notebook in Jupyter to run them.	سلول‌های {language} اینجا اجرا نمی‌شوند: برای اجرایشان این نوت‌بوک را در Jupyter باز کنید.
 {layers} tiles, {dates} dates from {start} to {end}: the time slider steps through them	{layers} کاشی، {dates} تاریخ از {start} تا {end}: لغزنده زمان گام‌به‌گام از آن‌ها می‌گذرد
 {layers} tiles, {dates} dates: the time slider steps through them	{layers} کاشی، {dates} تاریخ: لغزنده زمان گام‌به‌گام از آن‌ها می‌گذرد
-{layers}: at least {count} of the selected features have a place that can't be given in longitude/latitude, so their vertices can't be edited there	{layers}: دست‌کم {count} عنصر از عناصر انتخاب‌شده جایی دارد که نمی‌توان آن را با طول/عرض جغرافیایی داد، پس رأس‌هایشان در آنجا ویرایش‌پذیر نیست
-{layers}: {count} of the selected features have a place that can't be given in longitude/latitude, so their vertices can't be edited there	{layers}: {count} عنصر از عناصر انتخاب‌شده جایی دارد که نمی‌توان آن را با طول/عرض جغرافیایی داد، پس رأس‌هایشان در آنجا ویرایش‌پذیر نیست
-{layer} (first rows only)	{layer} (فقط ردیف‌های نخست)
+{layers}: at least {count} of the selected features have a place that can't be given in longitude/latitude, so their vertices can't be edited there	لایه‌های {layers}: دست‌کم {count} عنصر از عناصر انتخاب‌شده جایی دارد که نمی‌توان آن را با طول/عرض جغرافیایی داد، پس رأس‌هایشان در آنجا ویرایش‌پذیر نیست
+{layers}: {count} of the selected features have a place that can't be given in longitude/latitude, so their vertices can't be edited there	لایه‌های {layers}: {count} عنصر از عناصر انتخاب‌شده جایی دارد که نمی‌توان آن را با طول/عرض جغرافیایی داد، پس رأس‌هایشان در آنجا ویرایش‌پذیر نیست
+{layer} (first rows only)	لایه {layer} (فقط ردیف‌های نخست)
 {layer} has no fields to chart	لایه {layer} فیلدی برای نمودار ندارد
 {layer} is in step with {file}	لایه {layer} با {file} همگام است
 {layer} was edited since it was read from {file}	لایه {layer} پس از خوانده شدن از {file} ویرایش شده است
 {layer} was edited, and {file} changed, since the layer was read from it ({parts})	پس از خوانده شدن لایه از فایل، {layer} ویرایش شده و {file} تغییر کرده است ({parts})
-{layer}: count by {group}	{layer}: تعداد بر اساس {group}
-{layer}: feature {id} has a place in {system} that can't be given in longitude/latitude, so its vertices can't be edited there	{layer}: عنصر {id} در {system} جایی دارد که نمی‌توان آن را با طول/عرض جغرافیایی داد، پس رأس‌هایش در آنجا ویرایش‌پذیر نیست
-{layer}: {added} added, {modified} changed, {deleted} deleted	{layer}: {added} افزوده، {modified} تغییریافته، {deleted} حذف‌شده
-{layer}: {statistic} of {field} by {group}	{layer}: {statistic} {field} بر اساس {group}
-{layer}: {y} vs {x}	{layer}: {y} در برابر {x}
+{layer}: count by {group}	لایه {layer}: تعداد بر اساس {group}
+{layer}: feature {id} has a place in {system} that can't be given in longitude/latitude, so its vertices can't be edited there	لایه {layer}: عنصر {id} در {system} جایی دارد که نمی‌توان آن را با طول/عرض جغرافیایی داد، پس رأس‌هایش در آنجا ویرایش‌پذیر نیست
+{layer}: {added} added, {modified} changed, {deleted} deleted	لایه {layer}: {added} افزوده، {modified} تغییریافته، {deleted} حذف‌شده
+{layer}: {statistic} of {field} by {group}	لایه {layer}: {statistic} {field} بر اساس {group}
+{layer}: {y} vs {x}	لایه {layer}: {y} در برابر {x}
 {map} in map units	{map} به واحد نقشه
 {map} time.gif	{map} زمان.gif
 {ms} ms	{ms} ms
-{names} weren't attached: a message takes at most {n} pictures	{names} پیوست نشد: هر پیام حداکثر {n} تصویر می‌گیرد
+{names} weren't attached: a message takes at most {n} pictures	تصویرهای {names} پیوست نشد: هر پیام حداکثر {n} تصویر می‌گیرد
 {names}, and {n} more	{names} و {n} مورد دیگر
 {names}: needs Node.js (npx) for its ACP adapter.	افزونهٔ {names} برای آداپتور ACP خود به Node.js (npx) نیاز دارد.
 {name} (built-in fallback)	{name} (جایگزین داخلی)
@@ -7097,22 +7097,22 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {name} is a QGIS style: pick it together with its data file, or apply it to a layer with Import QGIS Style	فایل {name} یک سبک QGIS است: آن را همراه با فایل داده‌اش انتخاب کنید، یا با «درون‌بری سبک QGIS» روی یک لایه اعمال کنید
 {name} is larger than {mb} MB	حجم {name} از {mb} MB بزرگ‌تر است
 {name} is not a text file: RustGIS opens GeoJSON, CSV, GeoTIFF and .rgis here	فایل {name} متنی نیست: RustGIS اینجا GeoJSON، CSV، GeoTIFF و .rgis را باز می‌کند
-{name} is off: its buttons and commands are hidden.	{name} خاموش است: دکمه‌ها و فرمان‌هایش پنهان‌اند.
-{name} is off: its tab and commands are hidden.	{name} خاموش است: برگه و فرمان‌هایش پنهان‌اند.
-{name} is on.	{name} روشن است.
+{name} is off: its buttons and commands are hidden.	افزونه {name} خاموش است: دکمه‌ها و فرمان‌هایش پنهان‌اند.
+{name} is off: its tab and commands are hidden.	افزونه {name} خاموش است: برگه و فرمان‌هایش پنهان‌اند.
+{name} is on.	افزونه {name} روشن است.
 {name} is {value}, not a number of steps from 1 to {max} or off: the default is used.	مقدار {name} برابر {value} است، نه تعداد گام‌هایی از 1 تا {max} یا off: پیش‌فرض به کار می‌رود.
-{name} now reads {n} project sources	{name} اکنون {n} منبع پروژه را می‌خواند
-{name} now reads {n} project sources; {failed} could not be read	{name} اکنون {n} منبع پروژه را می‌خواند؛ {failed} منبع خوانده نشد
-{name} now reads {n} project sources; {reading} still being read	{name} اکنون {n} منبع پروژه را می‌خواند؛ {reading} منبع هنوز در حال خواندن است
-{name} now reads {n} project sources; {reading} still being read and {failed} could not be read	{name} اکنون {n} منبع پروژه را می‌خواند؛ {reading} منبع هنوز در حال خواندن است و {failed} منبع خوانده نشد
+{name} now reads {n} project sources	اتصال {name} اکنون {n} منبع پروژه را می‌خواند
+{name} now reads {n} project sources; {failed} could not be read	اتصال {name} اکنون {n} منبع پروژه را می‌خواند؛ {failed} منبع خوانده نشد
+{name} now reads {n} project sources; {reading} still being read	اتصال {name} اکنون {n} منبع پروژه را می‌خواند؛ {reading} منبع هنوز در حال خواندن است
+{name} now reads {n} project sources; {reading} still being read and {failed} could not be read	اتصال {name} اکنون {n} منبع پروژه را می‌خواند؛ {reading} منبع هنوز در حال خواندن است و {failed} منبع خوانده نشد
 {name} runs as a program on your computer: it needs the desktop app or rustgis-cli.	افزونهٔ {name} مثل یک برنامهٔ مستقل روی رایانهٔ شما اجرا می‌شود: به برنامهٔ دسکتاپ یا rustgis-cli نیاز دارد.
-{name} starts a column	{name} ستون تازه‌ای آغاز می‌کند
+{name} starts a column	مورد {name} ستون تازه‌ای آغاز می‌کند
 {name} was withdrawn from the plugin registry: {reason}	افزونهٔ {name} از فهرست افزونه‌ها پس گرفته شد: {reason}
-{name} {version} needs RustGIS {min} or newer; this is {this}.	{name} {version} به RustGIS {min} یا جدیدتر نیاز دارد؛ این نسخه {this} است.
-{name}: another layer has this name, and the mosaic reads the first layer with it: rename one of them	{name}: لایه دیگری همین نام را دارد و موزاییک نخستین لایه با این نام را می‌خواند: نام یکی از آن‌ها را تغییر دهید
-{name}: another layer has this name, so its profile would be read from that one: rename one of them	{name}: لایه دیگری همین نام را دارد، پس نیم‌رخش از آن لایه خوانده می‌شد: نام یکی از آن‌ها را تغییر دهید
-{name}: its request can't carry an area, so the whole layer is asked for	{name}: درخواستش نمی‌تواند محدوده را در بر گیرد، پس کل لایه درخواست می‌شود
-{name}: not in it: {said}	{name}: آنچه در فایل نیست: {said}
+{name} {version} needs RustGIS {min} or newer; this is {this}.	افزونه {name} {version} به RustGIS {min} یا جدیدتر نیاز دارد؛ این نسخه {this} است.
+{name}: another layer has this name, and the mosaic reads the first layer with it: rename one of them	لایه {name}: لایه دیگری همین نام را دارد و موزاییک نخستین لایه با این نام را می‌خواند: نام یکی از آن‌ها را تغییر دهید
+{name}: another layer has this name, so its profile would be read from that one: rename one of them	لایه {name}: لایه دیگری همین نام را دارد، پس نیم‌رخش از آن لایه خوانده می‌شد: نام یکی از آن‌ها را تغییر دهید
+{name}: its request can't carry an area, so the whole layer is asked for	لایه {name}: درخواستش نمی‌تواند محدوده را در بر گیرد، پس کل لایه درخواست می‌شود
+{name}: not in it: {said}	فایل {name}: آنچه در فایل نیست: {said}
 {name}: the download doesn't match the registry; it wasn't installed.	نصب {name} انجام نشد؛ دانلود با فهرست مطابقت ندارد.
 {name}: the download is a different plugin; it wasn't installed.	نصب {name} انجام نشد؛ دانلود افزونهٔ دیگری است.
 {newer} sets of unsaved changes need a newer version of RustGIS. One set of unsaved changes is damaged.	{newer} مجموعه تغییرات ذخیره‌نشده به نسخه جدیدتری از RustGIS نیاز دارد. یک مجموعه تغییرات ذخیره‌نشده آسیب دیده است.
