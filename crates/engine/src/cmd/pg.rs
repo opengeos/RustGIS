@@ -464,7 +464,6 @@ fn parse_connection_param(p: &Value, remember: bool) -> Result<String, String> {
     let (Database::Postgres(dsn), inline_pw) = Database::parse_secret(&spec) else {
         return Err("not a PostgreSQL connection: host=… dbname=… user=…, or a postgresql:// address".into());
     };
-    #[cfg(not(target_arch = "wasm32"))]
     if remember {
         if let Some(pw) = inline_pw {
             rustgis_data::source::duckdb::remember_password(&dsn, &pw);
@@ -473,8 +472,6 @@ fn parse_connection_param(p: &Value, remember: bool) -> Result<String, String> {
             rustgis_data::source::duckdb::remember_password(&dsn, pw);
         }
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (remember, inline_pw);
     Ok(dsn)
 }
 
@@ -825,7 +822,7 @@ fn preresolve_origin_server_ids(
     };
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    let layer_server_id = layer.postgis_server_id.clone().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
+    let layer_server_id = if let Some(src) = layer.source.as_ref() { src.postgis_server_id() } else { layer.postgis_server_id.clone() };
     if let Some(origin) = layer_origin {
         resolve(origin, layer_server_id.as_deref());
     }
@@ -858,11 +855,11 @@ fn check_replace_readers_with_resolved(
 ) -> Result<(), String> {
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    let layer_server_id = layer.postgis_server_id.clone().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
+    let layer_server_id = if let Some(src) = layer.source.as_ref() { src.postgis_server_id() } else { layer.postgis_server_id.clone() };
     if let Some(origin) = layer_origin {
         let sid = layer_server_id.as_deref().or_else(|| resolved.get(&origin.database).map(String::as_str));
         if origin_reads_table(origin, sid, db_label, target_server_id, schema, table)
-            || (strict_unverified && target_server_id.is_some() && sid.is_none() && matches_table(&origin.table, schema, table))
+            || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&origin.table, schema, table))
         {
             return Err(format!(
                 "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
@@ -876,7 +873,7 @@ fn check_replace_readers_with_resolved(
         }
         let sid = entry.server_id.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str));
         if origin_reads_table(&entry.origin, sid, db_label, target_server_id, schema, table)
-            || (strict_unverified && target_server_id.is_some() && sid.is_none() && matches_table(&entry.origin.table, schema, table))
+            || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&entry.origin.table, schema, table))
         {
             return Err(format!(
                 "{}: another open layer ({}) reads {schema}.{table}, so it can't be replaced: remove that layer or export to another table name",

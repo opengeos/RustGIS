@@ -311,6 +311,9 @@ pub struct Conn {
     /// Server-side cluster + database identity (`<system_identifier>:<datname>`), invalidated on
     /// reconnect so a failover or proxy switch cannot reuse a stale identity.
     server_id: Mutex<Option<Option<String>>>,
+    /// Bumped on every `reconnect_client` so a concurrent identity probe from an older client
+    /// cannot overwrite the cleared cache after failover.
+    reconnect_gen: std::sync::atomic::AtomicU64,
     clients: Pool<PgClient>,
 }
 
@@ -331,7 +334,15 @@ impl Conn {
     fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
         let size = if writable { 1 } else { Pool::<PgClient>::read_size() };
         let first = first.map(|client| PgClient { client, plain });
-        Conn { config, tls, plain: AtomicBool::new(plain), writable, server_id: Mutex::new(None), clients: Pool::new(size, first) }
+        Conn {
+            config,
+            tls,
+            plain: AtomicBool::new(plain),
+            writable,
+            server_id: Mutex::new(None),
+            reconnect_gen: std::sync::atomic::AtomicU64::new(0),
+            clients: Pool::new(size, first),
+        }
     }
 
     /// Server-side cluster + database identity (`<system_identifier>:<datname>`), cached on this
@@ -341,9 +352,13 @@ impl Conn {
         if let Some(cached) = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             return cached;
         }
+        let epoch = self.reconnect_gen.load(Ordering::Acquire);
         match self.once(("identify", "identified"), server_identity_on) {
             Ok(id) => {
-                *self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.clone());
+                let mut slot = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.reconnect_gen.load(Ordering::Acquire) == epoch {
+                    *slot = Some(id.clone());
+                }
                 id
             }
             Err(_) => None,
@@ -400,7 +415,9 @@ impl Conn {
         let cfg = self.reconnect_cfg();
         let (client, plain) = open_client(&cfg, &self.tls, self.writable)?;
         self.admit(plain)?;
-        *self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let mut slot = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.reconnect_gen.fetch_add(1, Ordering::Release);
+        *slot = None;
         Ok(PgClient { client, plain })
     }
 

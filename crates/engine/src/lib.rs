@@ -1813,7 +1813,11 @@ impl Session {
                         instance_id: layer.instance_id(),
                         name: layer.name.clone(),
                         origin: origin.clone(),
-                        server_id: layer.postgis_server_id.clone().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id())),
+                        server_id: if let Some(src) = layer.source.as_ref() {
+                            src.postgis_server_id()
+                        } else {
+                            layer.postgis_server_id.clone()
+                        },
                     });
                 }
             }
