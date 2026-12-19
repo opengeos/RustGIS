@@ -496,8 +496,6 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.put_aside();
     s.defer_abandoned_open_reads(outgoing_opened, outgoing_open_reads);
     s.project = p;
-    // Drop any cached network graph whose owning layer left with the replaced project.
-    rustgis_analysis::network::purge_dead_cache();
     // Its database layers open once its saved logins are in (`connections::resolve_project`).
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -591,6 +589,8 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.active_layout = s.project.saved_open_layout();
     s.tool = Tool::Explore;
     s.clear_history();
+    // Drop any cached network graph whose owning layer left with the replaced project or its undo history.
+    rustgis_analysis::network::purge_dead_cache();
     s.file_identity = s.state();
     s.history_from_file = s.project.gp_history.len();
     // Zarr layers that follow the time slider read the step it is at.

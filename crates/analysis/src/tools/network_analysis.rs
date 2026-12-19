@@ -380,11 +380,29 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
     }
     // Each line's parts in each band, from each facility, joined where they meet.
     let seg_count = graph.segments();
-    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for(seg_count, SERVICE_AREA_PARALLEL_MIN_SEGMENTS)).max(1);
+    let per_thread_scratch = 256 << 10;
+    let threads = threads
+        .unwrap_or_else(|| crate::parallel::threads_for_scratch(seg_count, SERVICE_AREA_PARALLEL_MIN_SEGMENTS, per_thread_scratch))
+        .max(1);
+    // Partition segments at feature (`sg.row`) boundaries so chunks own disjoint `(row, band,
+    // facility)` keys in ascending row order and stream directly into `out` without building a
+    // second merged `BTreeMap` copy of the output.
     let chunk_size = seg_count.div_ceil(threads).max(1);
-    let ranges: Vec<std::ops::Range<usize>> = (0..seg_count).step_by(chunk_size).map(|s| s..(s + chunk_size).min(seg_count)).collect();
-    let done = AtomicUsize::new(0);
-    crate::control::begin(seg_count);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0usize;
+    while start < seg_count {
+        let mut end = (start + chunk_size).min(seg_count);
+        if end < seg_count
+            && let Some(prev_row) = graph.segment(end - 1).map(|s| s.row)
+        {
+            while end < seg_count && graph.segment(end).is_some_and(|s| s.row == prev_row) {
+                end += 1;
+            }
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    crate::control::begin(ranges.len());
     let chunk_maps = crate::parallel::try_map_each_on(
         &ranges,
         threads,
@@ -393,10 +411,6 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             let mut local: BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>> = BTreeMap::new();
             for i in range.clone() {
                 crate::control::check()?;
-                let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
-                if completed.is_multiple_of(256) {
-                    crate::control::reached(completed);
-                }
                 let Some(sg) = graph.segment(i) else { continue };
                 let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
                 stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
@@ -422,21 +436,6 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             Ok(local)
         },
     )?;
-    let mut parts: BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>> = BTreeMap::new();
-    for local in chunk_maps {
-        for (key, chunk_lines) in local {
-            let entry = parts.entry(key).or_default();
-            for line in chunk_lines {
-                if let (Some(prev), Some(&first)) = (entry.last_mut(), line.first())
-                    && prev.last() == Some(&first)
-                {
-                    prev.extend(line.into_iter().skip(1));
-                } else {
-                    entry.push(line);
-                }
-            }
-        }
-    }
     crate::control::finish();
 
     let ds = net.ds;
@@ -466,15 +465,17 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             })
             .collect()
     };
-    for ((row, band, facility), lines) in parts {
-        crate::control::check()?;
-        let Some(f) = ds.features.row(row) else { continue };
-        reached.insert(facility);
-        let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.value(i).to_value()).collect();
-        let fid = facilities.get(facility).map_or(Value::Null, |(id, _)| Value::Int(id.cast_signed()));
-        let from = if band == 0 { 0.0 } else { breaks.get(band - 1).copied().unwrap_or(0.0) };
-        attrs.extend([fid, Value::Float(from), Value::Float(breaks.get(band).copied().unwrap_or(0.0))]);
-        out.push(Some(Geometry::Line(held(lines)?)), attrs);
+    for local in chunk_maps {
+        for ((row, band, facility), lines) in local {
+            crate::control::check()?;
+            let Some(f) = ds.features.row(row) else { continue };
+            reached.insert(facility);
+            let mut attrs: Vec<Value> = (0..ds.fields.len()).map(|i| f.value(i).to_value()).collect();
+            let fid = facilities.get(facility).map_or(Value::Null, |(id, _)| Value::Int(id.cast_signed()));
+            let from = if band == 0 { 0.0 } else { breaks.get(band - 1).copied().unwrap_or(0.0) };
+            attrs.extend([fid, Value::Float(from), Value::Float(breaks.get(band).copied().unwrap_or(0.0))]);
+            out.push(Some(Geometry::Line(held(lines)?)), attrs);
+        }
     }
     out.held_in = ds.coord_crs();
     out.crs = ds.crs;
@@ -558,6 +559,9 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
         rustgis_data::memory::planned(256 << 20, usize::MAX, 1),
         graph.bytes().saturating_add(scratch.saturating_mul(threads.max(1))),
     );
+    if max_pairs == 0 {
+        return Err(format!("{TOOL}: the network graph leaves no memory budget for the OD matrix; filter or clip the network first"));
+    }
     crate::control::begin(origins.len());
     let found = crate::parallel::try_map_each_on(
         &origins,
@@ -591,39 +595,40 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                     self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
                 }
             }
-            let want_early_count = count.is_some() && per_origin > 0;
+            // Early-stop by destination count only when no cutoff is set: with a cutoff, the
+            // cutoff already bounds Dijkstra and `unreached` must reflect destinations beyond it.
+            let want_early_count = cutoff.is_none() && count.is_some() && per_origin > 0;
             let mut best_known: HashMap<usize, f64> = HashMap::new();
-            let mut top_heap: std::collections::BinaryHeap<MaxCost> = std::collections::BinaryHeap::new();
-            let record_bound =
-                |best_known: &mut HashMap<usize, f64>, top_heap: &mut std::collections::BinaryHeap<MaxCost>, j: usize, c: f64| {
-                    if !c.is_finite() || c > limit {
-                        return;
+            // Maintains the `per_origin` smallest destination cost bounds in O(log k) with zero
+            // stale entries, so `top_k.last()` gives the exact k-th bound in O(1).
+            let mut top_k: std::collections::BTreeSet<MaxCost> = std::collections::BTreeSet::new();
+            let record_bound = |best_known: &mut HashMap<usize, f64>, top_k: &mut std::collections::BTreeSet<MaxCost>, j: usize, c: f64| {
+                if !c.is_finite() || c > limit {
+                    return;
+                }
+                let prev = match best_known.get_mut(&j) {
+                    Some(existing) if c < *existing => {
+                        let old = *existing;
+                        *existing = c;
+                        Some(old)
                     }
-                    let improved = match best_known.get_mut(&j) {
-                        Some(prev) if c < *prev => {
-                            *prev = c;
-                            true
-                        }
-                        Some(_) => false,
-                        None => {
-                            best_known.insert(j, c);
-                            true
-                        }
-                    };
-                    if improved {
-                        top_heap.push(MaxCost(c, j));
-                        // Compact heap when stale entries accumulate so peak stays bounded.
-                        if top_heap.len() > per_origin.saturating_mul(4).max(64) {
-                            let mut fresh: Vec<(f64, usize)> = best_known.iter().map(|(&idx, &val)| (val, idx)).collect();
-                            fresh.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                            fresh.truncate(per_origin);
-                            top_heap.clear();
-                            for (val, idx) in fresh {
-                                top_heap.push(MaxCost(val, idx));
-                            }
-                        }
+                    Some(_) => return,
+                    None => {
+                        best_known.insert(j, c);
+                        None
                     }
                 };
+                if let Some(old) = prev {
+                    top_k.remove(&MaxCost(old, j));
+                }
+                let item = MaxCost(c, j);
+                if top_k.len() < per_origin || top_k.last().is_some_and(|worst| item < *worst) {
+                    top_k.insert(item);
+                    while top_k.len() > per_origin {
+                        top_k.pop_last();
+                    }
+                }
+            };
             if want_early_count
                 && let Some(same_seg) = on_segment.get(&o.seg)
                 && let Some(sg) = graph.segment(o.seg)
@@ -631,25 +636,14 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                 for &j in same_seg {
                     if let Some((_, d)) = destinations.get(j) {
                         let c = rustgis_geom::wgs84_distance_m(o.at, d.at) * sg.weight;
-                        record_bound(&mut best_known, &mut top_heap, j, c);
+                        record_bound(&mut best_known, &mut top_k, j, c);
                     }
                 }
             }
-            let kth_bound = |best_known: &HashMap<usize, f64>, top_heap: &mut std::collections::BinaryHeap<MaxCost>| -> Option<f64> {
-                if best_known.len() < per_origin {
-                    return None;
-                }
-                // Evict stale entries and anything strictly above the `per_origin`-th smallest.
-                while top_heap.len() > per_origin {
-                    top_heap.pop();
-                }
-                // Recompute exact k-th best from `best_known` when stale entries may sit in top_heap.
-                let mut vals: Vec<f64> = best_known.values().copied().collect();
-                let idx = per_origin - 1;
-                let (_, nth, _) = vals.select_nth_unstable_by(idx, f64::total_cmp);
-                Some(*nth)
+            let kth_bound = |top_k: &std::collections::BTreeSet<MaxCost>| -> Option<f64> {
+                (top_k.len() >= per_origin).then(|| top_k.last().map(|m| m.0)).flatten()
             };
-            let mut kth_cached: Option<f64> = if want_early_count { kth_bound(&best_known, &mut top_heap) } else { None };
+            let mut kth_cached: Option<f64> = if want_early_count { kth_bound(&top_k) } else { None };
             let starts = graph.starts(o, 0);
             search.run(graph, &starts, limit, false, |u, d_u| {
                 if let Some(kth) = kth_cached
@@ -661,17 +655,16 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                 if let Some(dests) = at_node.get(&u) {
                     settled += 1;
                     if want_early_count {
-                        let prev_len = best_known.len();
                         let mut changed = false;
                         for &(j, along_cost) in dests {
                             let c = d_u + along_cost;
                             if c <= limit && best_known.get(&j).is_none_or(|&prev| c < prev) {
-                                record_bound(&mut best_known, &mut top_heap, j, c);
+                                record_bound(&mut best_known, &mut top_k, j, c);
                                 changed = true;
                             }
                         }
-                        if changed && (best_known.len() >= per_origin || prev_len >= per_origin) {
-                            kth_cached = kth_bound(&best_known, &mut top_heap);
+                        if changed {
+                            kth_cached = kth_bound(&top_k);
                             if let Some(kth) = kth_cached
                                 && d_u > kth
                             {
@@ -1798,6 +1791,15 @@ mod tests {
             dataset(&full).features.iter().filter(|f| field(dataset(&full), f, "rank") <= 2.0).map(|f| f.attrs.clone()).collect();
         let got: Vec<_> = dataset(&limited).features.iter().map(|f| f.attrs.clone()).collect();
         assert_eq!(got, kept);
+        // When both cutoff and count are given, `unreached` must still count destinations beyond
+        // the cutoff in the same connected component.
+        let both_limited =
+            od_cost_matrix(&inputs, &json!({"network": "roads", "origins": "pts", "destinations": "pts", "count": 1, "cutoff": 0.6}))
+                .unwrap();
+        let cutoff_only =
+            od_cost_matrix(&inputs, &json!({"network": "roads", "origins": "pts", "destinations": "pts", "cutoff": 0.6})).unwrap();
+        let unreached_msg = |r: &ToolResult| r.messages.iter().find(|m| m.contains("within")).cloned();
+        assert_eq!(unreached_msg(&both_limited), unreached_msg(&cutoff_only), "{:?} vs {:?}", both_limited.messages, cutoff_only.messages);
         // Memory-based cap scales down below MAX_PAIRS on constrained memory budgets.
         assert_eq!(od_max_pairs(1024 * OD_PAIR_BYTES, 0), 1024);
         assert_eq!(od_max_pairs(512, 1024), 0);

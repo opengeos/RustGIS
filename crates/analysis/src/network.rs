@@ -816,15 +816,14 @@ static NETWORK: Mutex<Option<CachedNetwork>> = Mutex::new(None);
 /// Drops the cached network graph if its owning layer's table has already been dropped (e.g.
 /// after a project closes or is replaced), without disturbing any graph whose layer is still live.
 pub fn purge_dead_cache() {
-    let mut cached = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
+    purge_dead_cache_in(&NETWORK);
+}
+
+fn purge_dead_cache_in(cache: &Mutex<Option<CachedNetwork>>) {
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
     if cached.as_ref().is_some_and(|c| c.features.strong_count() == 0) {
         *cached = None;
     }
-}
-
-/// Unconditionally clears the cached network graph.
-pub fn clear_cache() {
-    *NETWORK.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Reuses one bounded graph across calls and workers, without retaining the source features.
@@ -3126,18 +3125,19 @@ mod tests {
         assert_eq!(builds, 2);
         assert!(!Arc::ptr_eq(&first, &second));
 
-        // Within cap, the cached graph is dropped by purge_dead_cache once its owning dataset drops.
+        // Within cap, the cached graph is dropped by purge_dead_cache_in once its owning dataset drops.
+        let local_cache = Mutex::new(None);
         let weak_graph = {
             let mut owned = Dataset::new("owned", GeometryType::Polyline, vec![]);
             owned.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.01, 0.0)]])), vec![]);
-            let g = network_for(&NETWORK, &owned, &[0], None).unwrap();
+            let g = network_for(&local_cache, &owned, &[0], None).unwrap();
             let weak = Arc::downgrade(&g);
             drop(g);
-            purge_dead_cache();
+            purge_dead_cache_in(&local_cache);
             assert!(weak.upgrade().is_some(), "cache stays live while dataset still exists");
             weak
         };
-        purge_dead_cache();
+        purge_dead_cache_in(&local_cache);
         assert!(weak_graph.upgrade().is_none(), "cache must drop once its owning dataset drops");
     }
 
