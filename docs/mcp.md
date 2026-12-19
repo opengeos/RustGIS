@@ -83,9 +83,9 @@ Then ask, for example:
 
 ### From the MCP Registry, in Docker
 
-RustGIS is listed in the [MCP Registry](https://registry.modelcontextprotocol.io) as
-`io.github.opengeos/rustgis`, so clients that browse the registry can install it without
-`rustgis-cli` on your machine. The listing runs the
+From the release after 0.11.0, RustGIS is listed in the
+[MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.opengeos/rustgis`, so
+clients that browse the registry can install it without `rustgis-cli` on your machine. The listing runs the
 [command line image](installation.md#the-command-line-in-docker) with
 [Docker](https://docs.docker.com/get-docker/), and the client asks for two settings:
 

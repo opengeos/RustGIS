@@ -9,6 +9,7 @@
 #   release's version on server.json and its image, then publishes. The registry keeps every
 #   version, and a version can't be changed once published.
 # - Run by hand on main with a version whose image has the label, to publish that version again.
+#   It reads server.json from that release's tag, so the listing matches the image it starts.
 #
 # Signing in uses GitHub's OIDC token, which proves the run belongs to opengeos/RustGIS: no secret
 # is stored. Only the publish job can ask for that token.
@@ -74,9 +75,12 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # The release's own server.json: called from docker.yml, the release's tag is already the
+      # ref; run by hand, check that tag out rather than main.
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/v{0}', inputs.version) || '' }}
           persist-credentials: false
 
       - name: Install mcp-publisher
