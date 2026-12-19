@@ -40,7 +40,7 @@ const INSTRUCTIONS: &str = "RustGIS is a desktop GIS. This server holds one Rust
 - Commands by namespace: ";
 const INSTRUCTIONS_END: &str = "\n\
 - Geoprocessing: search_tools, then run_tool; the output is a new layer or a standalone table.\n\
-- Read every result's notices and losses. A successful call that ignores a key ran without it: apply only what remains. For an assumed.* loss code, ask the user rather than guess. After a failed call, check the project state before retrying a change.\n\
+- Read every result's notices and losses. A notice that something was ignored means the call ran without it: apply only what remains. For an assumed.* loss code, ask the user rather than guess. After a failed call, check the project state before retrying a change.\n\
 - File paths: a command's path may start with ~ (the home folder) or be relative to the saved project's folder; with the project not saved yet, in other file parameters and in plugin commands, give a full path.\n\
 - Reproducible work: gp.historyScript gives the geoprocessing run so far as a Python script.\n\
 - Skills are step-by-step guides for kinds of task. search_docs finds them with the documentation; read_doc reads one as page skills/<name> (also MCP resources rustgis://skills/<name> and prompts).\n\

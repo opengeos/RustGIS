@@ -1845,7 +1845,7 @@ fn mcp_instructions_steer_without_forcing_lookups() {
         "Run a command you know",
         "An unknown id is refused with the closest ids",
         "refused with the keys it reads",
-        "ignores a key ran without it: apply only what remains",
+        "ignored means the call ran without it: apply only what remains",
         "For an assumed.* loss code, ask the user",
         "After a failed call, check the project state",
         "~ (the home folder)",
