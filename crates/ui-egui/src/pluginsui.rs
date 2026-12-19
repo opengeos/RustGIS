@@ -130,15 +130,9 @@ fn prepare_env(app: &mut RustGisApp, id: &str) {
         set(&mut |j| j.done = Some(r.clone().map(|p| p.display().to_string())));
     });
     if let Err(e) = spawned {
-        let why = env_thread_refused_reason(&e);
+        let why = crate::thread_refused_raw(&e);
         job.lock().unwrap_or_else(|e| e.into_inner()).done = Some(Err(why));
     }
-}
-
-/// Thread-spawn refusal kept in logical order so [`env_status`] shapes it once inside `i18n::fmt`.
-#[cfg(not(target_arch = "wasm32"))]
-fn env_thread_refused_reason(e: &std::io::Error) -> String {
-    crate::i18n::fmt_raw("The system refused a thread to do this on ({error}); try again", &[("error", &e.to_string())])
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -269,7 +263,7 @@ pub(crate) fn fetch(app: &RustGisApp, url: &str, limit: usize, ctx: Option<egui:
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (url, out) = (url.to_string(), slot.clone());
-        let spawned = std::thread::Builder::new().name("rustgis-plugin-registry".into()).spawn(move || {
+        crate::work_off_frame_raw("rustgis-plugin-registry", &slot, move || {
             let r = rp::registry::fetch(&url, limit);
             if let Ok(mut s) = out.lock() {
                 *s = Some(r);
@@ -278,9 +272,6 @@ pub(crate) fn fetch(app: &RustGisApp, url: &str, limit: usize, ctx: Option<egui:
                 ctx.request_repaint();
             }
         });
-        if let Err(e) = spawned {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(env_thread_refused_reason(&e)));
-        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1641,23 +1632,22 @@ mod tests {
         crate::i18n::set_current(fa);
 
         // `platform_label(None)` feeds `i18n::fmt("Not available for {platform}", ...)` and
-        // `why_not_here`: it returns logical order (`tl_raw!`), not pre-shaped display text.
-        assert_eq!(platform_label(None), tl_raw!("the web app"));
+        // `why_not_here`: it returns logical Persian text, not pre-shaped display text.
+        assert_eq!(platform_label(None), "برنامهٔ وب");
 
         // `fetch` refusal for plain HTTP feeds `i18n::fmt` in Registry/Blocklist/Restore paths.
+        // Its logical string must not be pre-shaped by `i18n::fmt`.
         let slot = fetch(&app, "http://example.com/registry.json", 1024, None);
         let err = slot.lock().unwrap().take().unwrap().unwrap_err();
-        assert_eq!(err, crate::i18n::fmt_raw("{url}: only HTTPS addresses are allowed", &[("url", "http://example.com/registry.json")]));
+        assert_eq!(err, "http://example.com/registry.json: only HTTPS addresses are allowed");
 
-        // `env_thread_refused_reason` feeds `i18n::fmt("Python environment failed: {error}", ...)`.
-        // The Persian template starts with RTL text and embeds a Latin `{error}`, so `fmt` reorders
-        // it while `fmt_raw` keeps logical order.
+        // `thread_refused_raw` feeds `i18n::fmt("Python environment failed: {error}", ...)` and
+        // `fetch`'s error slot. The Persian template starts with RTL text and embeds a Latin
+        // `{error}`, so logical order keeps the Persian prefix before `({error})` instead of
+        // BiDi-reordering it as `i18n::fmt` does.
         let io_err = std::io::Error::other("no threads left");
-        let why = env_thread_refused_reason(&io_err);
-        assert_eq!(
-            why,
-            crate::i18n::fmt_raw("The system refused a thread to do this on ({error}); try again", &[("error", "no threads left")])
-        );
+        let why = crate::thread_refused_raw(&io_err);
+        assert_eq!(why, "سیستم از دادن یک رشته پردازشی برای انجام این کار خودداری کرد (no threads left)؛ دوباره تلاش کنید");
         assert_ne!(
             why,
             crate::i18n::fmt("The system refused a thread to do this on ({error}); try again", &[("error", "no threads left")])
