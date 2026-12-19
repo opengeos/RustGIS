@@ -31,7 +31,8 @@ pub struct Exif {
     pub model: Option<String>,
     /// How the picture is turned (EXIF orientation 1–8).
     pub orientation: u16,
-    /// Its EXIF holds a GPS position that can't be read: coordinates that give none (out of range, or malformed), or a GPS pointer that can't be followed. A 0, 0 fix (a camera with no fix) is not one.
+    /// Its EXIF holds a GPS position that can't be read: coordinates that give none (out of range, or malformed), or a GPS
+    /// pointer that can't be followed. A 0, 0 fix (a camera with no fix) is not one.
     pub gps_unreadable: bool,
 }
 
@@ -46,19 +47,19 @@ pub fn has_position(bytes: &[u8]) -> bool {
     read_exif(bytes).is_some_and(|x| x.position.is_some())
 }
 
-/// Whether `bytes` are a JPEG (by its start, not its name; a world file is not one's to see) that holds no GPS position: a picture to
-/// place. Anything else, a GeoTIFF under a `.jpg` name for one, is not said to lack one, so it keeps
-/// the route it had, where it is refused by name.
+/// Whether `bytes` are a JPEG (by its start, not its name; a world file is not one's to see) that holds no GPS position: a
+/// picture to place. Anything else, a GeoTIFF under a `.jpg` name for one, is not said to lack one, so it keeps the route it
+/// had, where it is refused by name.
 pub fn jpeg_lacks_position(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8]) && !has_position(bytes)
 }
 
-/// [`jpeg_lacks_position`] for the file at `path`; the name and a world file beside it are the caller's to check. A file that can't be read, isn't a regular file
-/// (a FIFO would block the open) or is one the run isn't admitted to ([`crate::open_guard::check`])
-/// is not said to lack one either, so it fails as it always has, where the guarded read refuses it.
-/// It walks the segments as [`read_exif`] does and stops at the EXIF, so it reads a few KB wherever
-/// the EXIF lies, plus any run of fill bytes before a marker (up to [`MAX_BYTES`], a buffer at a
-/// time). The regular-file test and the open are two steps, as in `world::places`.
+/// [`jpeg_lacks_position`] for the file at `path`; the name and a world file beside it are the caller's to check. A file
+/// that can't be read, isn't a regular file (a FIFO would block the open) or is one the run isn't admitted to
+/// ([`crate::open_guard::check`]) is not said to lack one either, so it fails as it always has, where the guarded read
+/// refuses it. It walks the segments as [`read_exif`] does and stops at the EXIF, so it reads a few KB wherever the EXIF
+/// lies, plus any run of fill bytes before a marker (up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
+/// open are two steps, as in `world::places`.
 pub fn file_lacks_position(path: &str) -> bool {
     let path = std::path::Path::new(path);
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) || crate::open_guard::check(path).is_err() {
@@ -181,7 +182,8 @@ impl<'a> Tiff<'a> {
         Some(if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
     }
 
-    /// Whether the IFD at `offset` can be read in full: its count, and the entries it counts (up to [`MAX_ENTRIES`]), lie in the block.
+    /// Whether the IFD at `offset` can be read in full: its count, and the entries it counts (up to [`MAX_ENTRIES`]), lie in
+    /// the block.
     fn complete(&self, offset: usize) -> bool {
         let Some(n) = self.u16(offset) else { return false };
         offset.checked_add(2).and_then(|e| e.checked_add(usize::from(n).min(MAX_ENTRIES) * 12)).is_some_and(|end| end <= self.b.len())
