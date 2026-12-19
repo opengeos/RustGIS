@@ -351,6 +351,7 @@ fn run_presented(
                 | "style.apply"
                 | "style.importQgis"
                 | "raster.georeference"
+                | "edit.calculateGeometry"
         )
         || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
@@ -605,6 +606,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
         (true, "service.layers") => tl_raw!("List Service Layers"),
+        (true, "info.fileLayers") => tl_raw!("List Layers in File"),
         (true, "edit.previewShapeConversion") => tl_raw!("Preview Shape Conversion"),
         (true, "raster.imageGrid") => tl_raw!("Original Image Grid"),
         (true, "source.syncState") => tl_raw!("Source File State"),
@@ -1447,7 +1449,8 @@ mod tests {
     }
 
     /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
-    /// on the frame; other databases are added where the command runs.
+    /// on the frame, and a DuckDB file's tables are converted there (#4605); MySQL, MariaDB and
+    /// SQL Server are added where the command runs.
     #[test]
     fn a_postgis_database_is_added_off_the_frame() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -1457,6 +1460,15 @@ mod tests {
         assert!(app.reads.job.is_some(), "read on a thread of its own");
         landed(&mut app, 60);
         assert!(app.session.map().layers.is_empty());
+        // A DuckDB file that isn't there: converted on the read thread, so it fails after the
+        // command has returned, as the PostGIS read above does.
+        let missing = std::env::temp_dir().join(format!("rustgis-missing-{}.duckdb", std::process::id()));
+        app.run("layer.addDatabase", json!({"database": missing})).unwrap();
+        assert!(app.reads.job.is_some(), "converted on a thread of its own");
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty());
+        let named = missing.display().to_string();
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(&named)), "said: {:?}", app.session.notices.last());
         assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
         assert!(app.reads.job.is_none());
         // A read whose thread can't start isn't made on the frame instead: refused, to retry,
@@ -4359,6 +4371,64 @@ mod tests {
         landed(&mut app, 60);
         assert_eq!(app.session.undo_depth(), depth);
         assert!(app.session.notices.iter().any(|n| n.text.contains("layer changed")));
+    }
+    /// Calculate Geometry measures on the desktop worker (#4568): the window gets "started" at once,
+    /// the values, one undo step and the count come as it lands, and a layer changed meanwhile is
+    /// refused, with nothing written.
+    #[test]
+    fn calculate_geometry_runs_off_frame_and_refuses_changed_input() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let p = json!({"layer":"Countries", "field":"km2", "create":true, "property":"area", "unit":"km2", "scope":"all"});
+        let depth = app.session.undo_depth();
+        app.ws.recording = Some(Vec::new());
+        let mark = app.session.notice_mark();
+        assert_eq!(app.run_by_user("edit.calculateGeometry", p.clone()).unwrap()["started"], "Calculate Geometry");
+        assert_eq!(app.session.undo_depth(), depth);
+        assert!(app.session.map().layer_by_name("Countries").unwrap().dataset.field_index("km2").is_none(), "written before it lands");
+        landed(&mut app, 60);
+        let ds = &app.session.map().layer_by_name("Countries").unwrap().dataset;
+        let fi = ds.field_index("km2").unwrap();
+        assert!(ds.value(0, fi).to_string().parse::<f64>().is_ok_and(|v| v > 0.0), "{}", ds.value(0, fi));
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        let said = format!("Calculated {} features", ds.features.len());
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.text == said).count(), 1, "{:?}", app.session.notices_since(mark));
+        let steps = app.ws.recording.take().unwrap();
+        assert_eq!(
+            steps.iter().find(|s| s.command == "edit.calculateGeometry").map(|s| s.params["layer"].clone()),
+            Some(json!("Countries"))
+        );
+        app.run("edit.undo", json!({})).unwrap();
+        // A field added before the measures land: nothing is written, and it is said.
+        app.run_by_user("edit.calculateGeometry", p).unwrap();
+        app.session.run("edit.addField", &json!({"layer":"Countries", "name":"other", "type":"double"})).unwrap();
+        let depth = app.session.undo_depth();
+        landed(&mut app, 60);
+        assert_eq!(app.session.undo_depth(), depth);
+        assert!(app.session.map().layer_by_name("Countries").unwrap().dataset.field_index("km2").is_none());
+        assert!(app.session.notices.iter().any(|n| n.text.contains("the layer changed while its geometry was calculated")));
+        // Nor after Define Projection, which may keep the rows and change their system.
+        app.session.run("edit.deleteField", &json!({"layer":"Countries", "field":"other"})).unwrap();
+        app.run_by_user(
+            "edit.calculateGeometry",
+            json!({"layer":"Countries", "field":"km2", "create":true, "property":"area", "unit":"km2", "scope":"all"}),
+        )
+        .unwrap();
+        app.session.run("layer.defineProjection", &json!({"layer":"Countries", "crs":"EPSG:3857"})).unwrap();
+        let mark = app.session.notice_mark();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Countries").unwrap().dataset.field_index("km2").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("the layer changed while its geometry was calculated")));
+    }
+    /// Run here, with no worker (as in the browser), Calculate Geometry says its count once too (#4568).
+    #[test]
+    fn calculate_geometry_says_its_count_once_where_it_runs_here() {
+        let mut app = RustGisApp::with_sample();
+        let mark = app.session.notice_mark();
+        let p = json!({"layer":"Countries", "field":"km2", "create":true, "property":"area", "unit":"km2", "scope":"all"});
+        let rows = app.run_by_user("edit.calculateGeometry", p).unwrap()["rows"].clone();
+        let said = format!("Calculated {rows} features");
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.text == said).count(), 1, "{:?}", app.session.notices_since(mark));
     }
     /// A queued preview cannot silently read rows edited after the user's format choice.
     #[test]
