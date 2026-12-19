@@ -3827,6 +3827,17 @@ impl Session {
             self.touch_all_geometry();
         }
         cmd::terrain_blocks::landed(self);
+        // A layer not drawn takes here a conversion made again for it off the frame, so what it
+        // lost or why it failed is said, and saved, without it being drawn (#4605). A failure is
+        // kept on its source, which says it below.
+        #[cfg(not(target_arch = "wasm32"))]
+        for layer in self.project.maps.iter_mut().flat_map(|map| &mut map.layers) {
+            if layer.source.as_ref().is_some_and(rustgis_map::source::SourceLayer::reconversion_landed)
+                && let Err(e) = layer.open_saved_source()
+            {
+                log::warn!("{}: {e}", layer.name);
+            }
+        }
         self.notice_landed_pixels();
         // The frame that installed a raster a project's open read after it showed adds its files to
         // that open's log entry.

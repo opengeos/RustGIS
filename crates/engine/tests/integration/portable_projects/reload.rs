@@ -1248,29 +1248,9 @@ fn window() -> Session {
 /// too), said once with the same words.
 #[test]
 fn a_window_converts_a_duckdb_table_whose_conversion_is_gone_off_the_frame() {
-    use rustgis_engine::{
-        data::source::Family,
-        map::source::{DuckdbOrigin, SourceLayer},
-    };
     let f = Fixture::new("reconvert-off-frame");
-    let database = f.file("gone.duckdb");
-    let mut source = SourceLayer::default();
-    source.path = Some(f.file("gone.parquet").to_str().unwrap().into());
-    source.duckdb = Some(DuckdbOrigin {
-        sql: None,
-        database: Some(database.to_str().unwrap().into()),
-        table: Some("survey".into()),
-        crs: None,
-        family: Family::Points,
-    });
-    let mut saved = session();
-    saved.map_mut().add_streamed("Survey", source);
-    let project = f.file("gone.rgis");
-    saved.run("project.saveAs", &json!({"path": project})).unwrap();
-    drop(saved);
-    let failures = |s: &Session, mark: u64| -> Vec<String> {
-        s.notices_since(mark).iter().filter(|n| n.error && n.text.contains("gone.duckdb")).map(|n| n.text.to_string()).collect()
-    };
+    let (project, database) = gone_duckdb_project(&f, true);
+    let failures = gone_failures;
 
     // The command line converts as the project opens, and fails there, as before.
     let mut cli = session();
@@ -1299,6 +1279,65 @@ fn a_window_converts_a_duckdb_table_whose_conversion_is_gone_off_the_frame() {
     w.notice_landed_rasters();
     w.notice_landed_rasters();
     assert_eq!(failures(&w, mark), said);
+}
+
+/// A layer a window doesn't draw (hidden here) takes its DuckDB table's conversion made again
+/// off the frame as the window's frames go by: its failure is said once, in the command line's
+/// words, without it being drawn (#4605).
+#[test]
+fn a_hidden_layer_takes_its_duckdb_reconversion_without_being_drawn() {
+    let f = Fixture::new("reconvert-hidden");
+    let (project, _) = gone_duckdb_project(&f, false);
+    let mut cli = session();
+    let cli_mark = cli.notice_mark();
+    cli.run("project.open", &json!({"path": project})).unwrap();
+    let said = gone_failures(&cli, cli_mark);
+    assert_eq!(said.len(), 1, "{:?}", cli.notices_since(cli_mark));
+
+    let mut w = window();
+    let mark = w.notice_mark();
+    w.run("project.open", &json!({"path": project})).unwrap();
+    assert!(!w.map().layers[0].visible);
+    let pending = |w: &Session| w.map().layers[0].source.as_ref().unwrap().is_pending();
+    assert!(pending(&w));
+    let deadline = web_time::Instant::now() + std::time::Duration::from_secs(30);
+    while pending(&w) {
+        assert!(web_time::Instant::now() < deadline, "the hidden layer never took its conversion");
+        w.notice_landed_rasters();
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: a frame of the window, 10 ms on; the conversion runs on its own thread
+    }
+    w.notice_landed_rasters();
+    assert_eq!(gone_failures(&w, mark), said);
+}
+
+/// A project of one layer, `Survey`, of a DuckDB table whose database (returned) and saved
+/// conversion are both gone.
+fn gone_duckdb_project(f: &Fixture, visible: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+    use rustgis_engine::{
+        data::source::Family,
+        map::source::{DuckdbOrigin, SourceLayer},
+    };
+    let database = f.file("gone.duckdb");
+    let mut source = SourceLayer::default();
+    source.path = Some(f.file("gone.parquet").to_str().unwrap().into());
+    source.duckdb = Some(DuckdbOrigin {
+        sql: None,
+        database: Some(database.to_str().unwrap().into()),
+        table: Some("survey".into()),
+        crs: None,
+        family: Family::Points,
+    });
+    let mut saved = session();
+    let id = saved.map_mut().add_streamed("Survey", source);
+    saved.map_mut().layer_mut(id).unwrap().visible = visible;
+    let project = f.file("gone.rgis");
+    saved.run("project.saveAs", &json!({"path": project})).unwrap();
+    (project, database)
+}
+
+/// The failures said since `mark` of the layer [`gone_duckdb_project`] saves.
+fn gone_failures(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().filter(|n| n.error && n.text.contains("gone.duckdb")).map(|n| n.text.to_string()).collect()
 }
 
 /// A window converts a DuckDB table again off the frame when the project's saved conversion is

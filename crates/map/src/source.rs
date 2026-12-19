@@ -969,7 +969,18 @@ struct OpeningState {
 
 /// Where a conversion made again off the frame leaves its layer, or why it failed.
 #[cfg(not(target_arch = "wasm32"))]
-type Reconverted = Arc<Mutex<Option<Result<SourceLayer, String>>>>;
+type Reconverted = Arc<Mutex<Reconversion>>;
+
+/// What a conversion made again off the frame gave ([`SourceLayer::reconvert_off_frame`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Reconversion {
+    /// The layer it made, or why it failed.
+    made: Option<Result<SourceLayer, String>>,
+    /// Whether a copy of the layer took its notes: only the first to land says them, so a copy
+    /// landing later (an Undo step, a map duplicated while it ran) doesn't say them again.
+    noted: bool,
+}
 
 impl OpeningState {
     /// Owns the initiating carrier before an asynchronous source open can leave this thread.
@@ -2300,12 +2311,24 @@ impl SourceLayer {
                 Err(e) => Err(rustgis_data::DataError::Format(e.clone())),
             };
             if let Ok(mut slot) = landing.lock() {
-                *slot = Some(made);
+                slot.made = Some(made);
             }
             opened
         });
         let open = self.begin_local_with(work, Some(reconverted));
         self.run_local(open)
+    }
+
+    /// Whether a conversion made again off the frame ([`SourceLayer::reconvert_off_frame`]) has
+    /// landed for this layer, or was cancelled, and waits to be taken by its next open
+    /// ([`SourceLayer::open_saved`]): a layer not drawn takes it so too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reconversion_landed(&self) -> bool {
+        let Some(slot) = self.opening.as_ref().filter(|slot| slot.reconverted.is_some() && self.handle.is_none()) else {
+            return false;
+        };
+        let cancelled = slot.progress.as_ref().is_some_and(|p| p.cancelled.load(Ordering::Relaxed));
+        cancelled || slot.lock().ok().is_some_and(|r| r.is_some())
     }
 
     /// Whether opening the saved source starts a native local LAS or LAZ read.
@@ -2339,10 +2362,22 @@ impl SourceLayer {
                 Some(result) => {
                     self.opening = None;
                     // A conversion made again lands as one made in place: its path and notes too.
-                    // Cloned, not taken: every copy of the layer waiting for it takes it.
-                    let reconverted = slot.reconverted.as_ref().and_then(|r| r.lock().ok()?.clone());
+                    // Cloned, not taken: every copy of the layer waiting for it takes it, and the
+                    // first to land its notes.
+                    let reconverted = slot.reconverted.as_ref().and_then(|r| r.lock().ok()?.made.clone());
                     let r = match (result, reconverted) {
-                        (Ok(_), Some(Ok(new))) => self.restored_conversion(Ok(new)),
+                        (Ok(_), Some(Ok(new))) => {
+                            let first = slot
+                                .reconverted
+                                .as_ref()
+                                .and_then(|r| r.lock().ok())
+                                .is_some_and(|mut r| !std::mem::replace(&mut r.noted, true));
+                            let r = self.restored_conversion(Ok(new));
+                            if !first {
+                                self.conversion_notes_unsaid.clear();
+                            }
+                            r
+                        }
                         (Err(_), Some(Err(e))) => self.restored_conversion(Err(e)),
                         (result, _) => self.opened(result.map_err(|e| e.message())),
                     };
@@ -4644,6 +4679,58 @@ mod tests {
         assert!(restored.take_conversion_notes().is_empty());
         assert_eq!(source.take_conversion_notes(), vec![note]);
         assert!(source.take_conversion_notes().is_empty());
+    }
+
+    /// A conversion made again off the frame ([`super::SourceLayer::reconvert_off_frame`]) lands
+    /// on every copy of its layer with its path and reader, and its notes on the first to land
+    /// only: a copy landing later (an Undo step, a map duplicated while it ran) doesn't say them
+    /// again (#4605).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_reconversion_gives_its_notes_to_the_first_copy_to_land_only() {
+        use std::sync::{Arc, atomic::AtomicU8};
+        let note = "DuckDB: 1 rows without a geometry were left out";
+        let info = rustgis_data::source::SourceInfo {
+            name: "Survey".into(),
+            format: "test",
+            geometry_type: rustgis_data::GeometryType::Point,
+            fields: Vec::new(),
+            extent: rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0),
+            count: Some(1),
+            crs: "EPSG:4326".into(),
+            indexed: false,
+            notes: [note].into_iter().collect(),
+            zm_dropped: false,
+        };
+        let handle: Arc<dyn rustgis_data::source::FeatureSource> =
+            Arc::new(ReadFailure { info: info.clone(), outcome: Arc::new(AtomicU8::new(0)) });
+        let made = super::SourceLayer {
+            path: Some("/fresh/survey.parquet".into()),
+            handle: Some(handle.clone()),
+            conversion_info: Some(info),
+            ..Default::default()
+        };
+        let reconverted = super::Reconverted::default();
+        let landing = reconverted.clone();
+        let mut live = super::SourceLayer { path: Some("/gone/survey.parquet".into()), ..Default::default() };
+        let open = live.begin_local_with(
+            Box::new(move || {
+                landing.lock().unwrap().made = Some(Ok(made));
+                Ok(handle)
+            }),
+            Some(reconverted),
+        );
+        let mut copy = live.clone();
+        assert!(!live.reconversion_landed());
+        open.run();
+        assert!(live.reconversion_landed() && copy.reconversion_landed());
+        for (source, notes) in [(&mut live, vec![note]), (&mut copy, Vec::new())] {
+            source.open().unwrap();
+            assert_eq!(source.path.as_deref(), Some("/fresh/survey.parquet"));
+            assert!(source.is_open() && !source.is_pending() && !source.reconversion_landed());
+            assert_eq!(source.info().map(|info| info.count), Some(Some(1)));
+            assert_eq!(source.take_conversion_notes(), notes);
+        }
     }
 
     /// A later frame's whole-file fallback owns the opening's carrier through send and landing.
