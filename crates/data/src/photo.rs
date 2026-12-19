@@ -182,11 +182,22 @@ impl<'a> Tiff<'a> {
         Some(if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
     }
 
-    /// Whether the IFD at `offset` can be read in full: its count, and the entries it counts (up to [`MAX_ENTRIES`]), lie in
-    /// the block.
-    fn complete(&self, offset: usize) -> bool {
+    /// Whether the IFD at `offset` can be read in full: its count and the entries it counts (up to [`MAX_ENTRIES`])
+    /// lie in the block, and so do the values of those with a tag in `tags`, which [`Tiff::entries`] would drop unsaid.
+    fn complete(&self, offset: usize, tags: &[u16]) -> bool {
         let Some(n) = self.u16(offset) else { return false };
-        offset.checked_add(2).and_then(|e| e.checked_add(usize::from(n).min(MAX_ENTRIES) * 12)).is_some_and(|end| end <= self.b.len())
+        let n = usize::from(n).min(MAX_ENTRIES);
+        let fits = offset.checked_add(2).and_then(|e| e.checked_add(n * 12)).is_some_and(|end| end <= self.b.len());
+        fits && (0..n).all(|i| {
+            let e = offset + 2 + i * 12;
+            let value = || {
+                let (ty, count) = (self.u16(e + 2)?, usize::try_from(self.u32(e + 4)?).ok()?);
+                let size = type_size(ty)?.checked_mul(count)?;
+                let at = if size <= 4 { e + 8 } else { usize::try_from(self.u32(e + 8)?).ok()? };
+                self.b.get(at..at.checked_add(size)?).map(|_| ())
+            };
+            !self.u16(e).is_some_and(|tag| tags.contains(&tag)) || value().is_some()
+        })
     }
 
     /// An IFD's entries at `offset`: (tag, type, count, where the value is).
@@ -290,10 +301,10 @@ pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
         x.time = find(&ifd0, 0x0132).and_then(|e| t.ascii(e)).and_then(tidy);
     }
     // An IFD0 that can't be read in full, or a pointer to the GPS block that can't be followed, leaves a position that may be there unread.
-    x.gps_unreadable = !t.complete(ifd0_at) || (find(&ifd0, 0x8825).is_some() && t.pointer(&ifd0, 0x8825).is_none());
+    x.gps_unreadable = !t.complete(ifd0_at, &[0x8825]) || (find(&ifd0, 0x8825).is_some() && t.pointer(&ifd0, 0x8825).is_none());
     if let Some(gps) = t.pointer(&ifd0, 0x8825) {
         let es = t.entries(gps);
-        x.gps_unreadable |= !t.complete(gps);
+        x.gps_unreadable |= !t.complete(gps, &[0x0001, 0x0002, 0x0003, 0x0004]);
         let dms = |tag: u16| {
             let e = find(&es, tag)?;
             let (d, m, s) = (t.rational(e, 0)?, t.rational(e, 1).unwrap_or(0.0), t.rational(e, 2).unwrap_or(0.0));
@@ -603,6 +614,25 @@ mod tests {
         let x = read_exif(&example(true, (33.9, "S"), (151.2, "W"))).unwrap();
         let (lon, lat) = x.position.unwrap();
         assert!(lat < 0.0 && lon < 0.0);
+    }
+
+    /// #4857: cut an EXIF block anywhere and its GPS position is either still read or said unreadable, never dropped unsaid
+    /// (a value past the block's end, an IFD past it, a count that doesn't fit).
+    #[test]
+    fn a_cut_exif_block_never_loses_its_position_unsaid() {
+        let jpeg = example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let at = jpeg.windows(6).position(|w| w == b"Exif\0\0").unwrap();
+        let end = at - 2 + usize::from(u16::from_be_bytes([jpeg[at - 2], jpeg[at - 1]]));
+        let block = &jpeg[at + 6..end];
+        assert!(read_exif_block(block).is_some_and(|x| x.position.is_some() && !x.gps_unreadable));
+        let mut said = 0;
+        for cut in 8..block.len() {
+            // Under 8 bytes there is no TIFF header: the whole block fails to parse, which the walk says too.
+            let x = read_exif_block(&block[..cut]).unwrap_or_else(|| panic!("a header and an offset parse at {cut}"));
+            assert!(x.position.is_some() || x.gps_unreadable, "dropped unsaid at {cut} of {}", block.len());
+            said += usize::from(x.gps_unreadable);
+        }
+        assert!(said > 0, "some cut leaves a value past the end");
     }
 
     /// #4857: a GPS position that can't be read is told from one that isn't there.
