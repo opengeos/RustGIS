@@ -82,11 +82,9 @@ struct SegIndex {
 struct SegNode {
     /// `[min_x, max_x, min_y, max_y]` rounded outward to `f32`.
     bbox: [f32; 4],
-    /// When `count > 0`, leaf covering `order[first..first + count]`.
-    /// When `count == 0`, internal node with children `left = first` and `right = first + 1`?
-    /// Stored directly via `left` and `right_or_count`.
+    /// Leaf (high bit of `right_or_count` clear): covers `order[first..first + right_or_count]`.
+    /// Internal (high bit set): left child is `first`, right child is `right_or_count & !SEG_INTERNAL_BIT`.
     first: u32,
-    /// High bit 0 => leaf count (`> 0`); high bit 1 => internal node with right child `right_or_count & !INTERNAL_BIT`.
     right_or_count: u32,
 }
 
@@ -777,6 +775,33 @@ impl Network {
                     *slot = AdjEdge { to: seg.a, seg: si_u32, cost };
                 }
             }
+        }
+        drop(cursor);
+        // Budget the component traversal and spatial index buffers while the CSR remains allocated
+        // so a very large network refuses cleanly instead of exhausting memory mid-build.
+        let csr_bytes = nodes
+            .capacity()
+            .saturating_mul(size_of::<Coord>())
+            .saturating_add(adj_offsets.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(adj_edges.capacity().saturating_mul(size_of::<AdjEdge>()))
+            .saturating_add(segs.capacity().saturating_mul(size_of::<Segment>()))
+            .saturating_add(lines.capacity().saturating_mul(size_of::<(usize, f64)>()));
+        let comp_retained = nodes.len().saturating_mul(size_of::<u32>());
+        let comp_peak = comp_retained.saturating_add(nodes.len().saturating_mul(size_of::<usize>()));
+        let index_nodes = (segs.len() / SEG_LEAF_MAX).saturating_mul(2).saturating_add(4);
+        let index_peak = segs
+            .len()
+            .saturating_mul(size_of::<(u32, [f32; 4])>())
+            .saturating_add(index_nodes.saturating_mul(size_of::<SegNode>()))
+            .saturating_add(segs.len().saturating_mul(size_of::<u32>()));
+        let build_peak = csr_bytes.saturating_add(comp_peak.max(comp_retained.saturating_add(index_peak)));
+        let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
+        if build_peak > budget {
+            return Err(route_error(
+                "the network exceeds the memory budget while building its routing index; filter or clip the network first".into(),
+                skipped_segments,
+                overflowing,
+            ));
         }
         let components = compute_components(nodes.len(), &adj_offsets, &adj_edges)?;
         let seg_index = SegIndex::build(&segs, &nodes)?;

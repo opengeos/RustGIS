@@ -548,17 +548,30 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
         }
         on_segment.entry(d.seg).or_default().push(j);
     }
+    let dest_index_bytes = at_node
+        .capacity()
+        .saturating_mul(size_of::<(usize, Vec<(usize, f64)>)>() + 8)
+        .saturating_add(at_node.values().map(|v| v.capacity().saturating_mul(size_of::<(usize, f64)>())).sum::<usize>())
+        .saturating_add(on_segment.capacity().saturating_mul(size_of::<(usize, Vec<usize>)>() + 8))
+        .saturating_add(on_segment.values().map(|v| v.capacity().saturating_mul(size_of::<usize>())).sum::<usize>())
+        .saturating_add(comp_dest_count.capacity().saturating_mul(size_of::<(u32, usize)>() + 8))
+        .saturating_add(comp_target_nodes.capacity().saturating_mul(size_of::<(u32, usize)>() + 8));
     let rows = AtomicUsize::new(0);
     // Each thread's search, and at most its rows, candidates and marks over every destination:
     // twice the rows and candidates for the room a growing vector takes, and half the rows again
     // for the sort's scratch.
-    let per_destination = 5 * size_of::<(usize, f64, f64)>() / 2 + 2 * size_of::<usize>() + 1;
+    let per_destination = 5 * size_of::<(usize, f64, f64)>() / 2
+        + 2 * size_of::<usize>()
+        + 1
+        // `count` without `cutoff` adds per-origin `best_known` HashMap and `top_k` BTreeSet state.
+        + if cutoff.is_none() && count.is_some() { 64 } else { 0 };
     let scratch = Search::bytes(graph).saturating_add(destinations.len().saturating_mul(per_destination));
-    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_each(origins.len(), 2, scratch));
-    let max_pairs = od_max_pairs(
-        rustgis_data::memory::planned(256 << 20, usize::MAX, 1),
-        graph.bytes().saturating_add(scratch.saturating_mul(threads.max(1))),
-    );
+    let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
+    let fixed = graph.bytes().saturating_add(dest_index_bytes);
+    let room = budget.saturating_sub(fixed);
+    let fits = (room / scratch.max(1)).max(1);
+    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_each(origins.len(), 2, scratch)).min(fits).max(1);
+    let max_pairs = od_max_pairs(budget, fixed.saturating_add(scratch.saturating_mul(threads)));
     if max_pairs == 0 {
         return Err(format!("{TOOL}: the network graph leaves no memory budget for the OD matrix; filter or clip the network first"));
     }
