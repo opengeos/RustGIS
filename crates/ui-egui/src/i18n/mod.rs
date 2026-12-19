@@ -705,10 +705,10 @@ fn fill_placeholders(template: &str, args: &[(&str, &str)]) -> String {
 }
 
 thread_local! {
-    /// Paragraph rows fitted by [`paragraph`], keyed by (text, width bucket, font):
-    /// a redrawing frame hands the same text, width and font back, and measuring
-    /// every row again would be work for nothing. Bounded: a handful of long
-    /// paragraphs are on screen at a time.
+    /// Rows fitted by [`paragraph`] and [`fit_display_cached`], keyed by (text, width bucket,
+    /// font): a redrawing frame hands the same text, width and font back, and measuring every row
+    /// again would be work for nothing. Bounded: a handful of long paragraphs and toasts are on
+    /// screen at a time.
     static FITTED: std::cell::RefCell<HashMap<(String, u64, u32), String>> = Default::default();
 }
 
@@ -724,15 +724,59 @@ fn font_key(font_id: &egui::FontId) -> u32 {
     font_id.size.to_bits() ^ family
 }
 
-/// `text`, a line already in display form, broken in logical order into rows no wider than
+/// `text`, a line in display or logical form, broken in logical order into rows no wider than
 /// `max_width` ([`rtl::fit`]) and given back in display form, for a label whose own wrapping
-/// would fill the rows from the end of the sentence. `width` measures a row. Text with no
-/// right-to-left letters comes back unchanged.
+/// would fill the rows from the end of the sentence. `width` measures a row. Outside an
+/// Arabic-script interface, or for text with no right-to-left characters, `text` comes back
+/// unchanged (matching [`shaped`]).
 pub(crate) fn fit_display(text: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
-    if !rtl::has_rtl(text) {
+    if current().script() != Script::Arabic || !rtl::has_rtl(text) {
         return text.to_owned();
     }
     rtl::fit(&outgoing(text), max_width, width)
+}
+
+/// Fits logical right-to-left text into rows for `wrap`, reusing [`FITTED`] across frames.
+fn fit_cached(ui: &egui::Ui, logical: &str, wrap: f32, font_id: &egui::FontId, color: egui::Color32) -> String {
+    if !wrap.is_finite() || wrap <= 0.0 {
+        return rtl::visual(logical);
+    }
+    // Rows are fitted to a width bucket, never to a fraction of a pixel, so the
+    // next redraw of the same width reuses them. Below the width of a single
+    // word a row overflows anyway, and the toolkit's wrapping takes over.
+    let bucket = (((wrap / 8.0).floor()).max(1.0) as u64).saturating_mul(8);
+    let font = font_key(font_id);
+    let key = (logical.to_owned(), bucket, font);
+    FITTED.with_borrow_mut(|fitted| {
+        if fitted.len() > 64 {
+            fitted.clear();
+        }
+        if let Some(rows) = fitted.get(&key) {
+            return rows.clone();
+        }
+        let width = |t: &str| -> f32 {
+            let job = egui::text::LayoutJob::simple(t.to_owned(), font_id.clone(), color, f32::INFINITY);
+            ui.painter().layout_job(job).rect.width()
+        };
+        let rows = fit_display(logical, (bucket as f32 - 2.0).max(50.0), &width);
+        fitted.insert(key, rows.clone());
+        rows
+    })
+}
+
+/// Fits `text` (in display or logical form) to `ui.available_width()` using `font_id`, reusing
+/// [`FITTED`] across redraws so repeated frames do not re-measure every row. Outside an
+/// Arabic-script interface, or for text with no right-to-left characters, `text` comes back
+/// unchanged.
+pub(crate) fn fit_display_cached(ui: &egui::Ui, text: &str, font_id: &egui::FontId) -> String {
+    if current().script() != Script::Arabic || !rtl::has_rtl(text) {
+        return text.to_owned();
+    }
+    let wrap = ui.available_width();
+    if !wrap.is_finite() || wrap <= 0.0 {
+        return text.to_owned();
+    }
+    fit_cached(ui, &outgoing(text), wrap, font_id, egui::Color32::WHITE)
 }
 
 /// Shows `s` in the current language as a wrapped paragraph. For a language laid
@@ -745,29 +789,9 @@ pub fn paragraph(ui: &mut egui::Ui, s: &str, font_id: egui::FontId, color: egui:
     let text = tr_raw(current(), s).to_owned();
     let wrap = ui.available_width();
     let mut halign = egui::Align::LEFT;
-    let text = if rtl::has_rtl(&text) {
+    let text = if current().script() == Script::Arabic && rtl::has_rtl(&text) {
         halign = egui::Align::RIGHT;
-        // Rows are fitted to a width bucket, never to a fraction of a pixel, so the
-        // next redraw of the same width reuses them. Below the width of a single
-        // word a row overflows anyway, and the toolkit's wrapping takes over.
-        let bucket = (((wrap / 8.0).floor()).max(1.0) as u64) * 8;
-        let font = font_key(&font_id);
-        let key = (text.clone(), bucket, font);
-        FITTED.with_borrow_mut(|fitted| {
-            if fitted.len() > 64 {
-                fitted.clear();
-            }
-            if let Some(rows) = fitted.get(&key) {
-                return rows.clone();
-            }
-            let width = |t: &str| -> f32 {
-                let job = egui::text::LayoutJob::simple(t.to_owned(), font_id.clone(), color, f32::INFINITY);
-                ui.painter().layout_job(job).rect.width()
-            };
-            let rows = rtl::fit(&text, (bucket as f32 - 2.0).max(50.0), &width);
-            fitted.insert(key, rows.clone());
-            rows
-        })
+        fit_cached(ui, &text, wrap, &font_id, color)
     } else {
         text
     };

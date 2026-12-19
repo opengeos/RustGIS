@@ -2660,15 +2660,10 @@ struct ToastClicks {
 
 /// A toast's line for `ui`'s width. The toolkit's own wrapping fills a back-to-front line's rows
 /// from the end of the sentence, so a right-to-left notice that wraps would show its last words
-/// first: it is broken in logical order ahead of time ([`crate::i18n::rtl::fit`]). Left-to-right
-/// text comes back as it was.
+/// first: it is broken in logical order ahead of time ([`crate::i18n::fit_display_cached`]).
+/// Left-to-right text and non-Arabic interfaces come back as they were.
 fn toast_rows(ui: &Ui, text: &str, size: f32) -> String {
-    let font = egui::FontId::proportional(size);
-    let width = |row: &str| -> f32 {
-        let job = egui::text::LayoutJob::simple(row.to_owned(), font.clone(), egui::Color32::WHITE, f32::INFINITY);
-        ui.painter().layout_job(job).rect.width()
-    };
-    crate::i18n::fit_display(text, (ui.available_width() - 2.0).max(50.0), &width)
+    crate::i18n::fit_display_cached(ui, text, &egui::FontId::proportional(size))
 }
 
 /// The desktop's and browser's toast: what failed (the command that said it), the cause in plain
@@ -2683,21 +2678,34 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fi
                 // A sentence that names the command and its layer: on two lines in a narrow window
                 // rather than cut before the layer.
                 let format = egui::TextFormat::simple(egui::FontId::proportional(12.5), t.text);
-                let mut job = egui::text::LayoutJob::single_section(toast_rows(ui, title, 12.5), format);
-                job.wrap.max_rows = 2;
-                job.wrap.overflow_character = Some('…');
-                ui.add(egui::Label::new(job).wrap());
+                let text = toast_rows(ui, title, 12.5);
+                let id = egui::IdSalt::new(("toast_title", text.as_str()));
+                ui.push_id(id, |ui| {
+                    let mut job = egui::text::LayoutJob::single_section(text, format);
+                    job.wrap.max_rows = 2;
+                    job.wrap.overflow_character = Some('…');
+                    ui.add(egui::Label::new(job).wrap());
+                });
             }
             let Some(details) = &toast.details else {
                 let text = toast_rows(ui, &toast.text, 12.0);
-                ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
+                let id = egui::IdSalt::new(("toast_text", text.as_str()));
+                // Key the label on its fitted text so a resize that changes line breaks drops any
+                // prior selection instead of shifting its character offsets.
+                ui.push_id(id, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
+                });
                 return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix: false };
             };
             let format = egui::TextFormat::simple(egui::FontId::proportional(12.0), t.text);
-            let mut job = egui::text::LayoutJob::single_section(toast_rows(ui, &toast.text, 12.0), format);
-            job.wrap.max_rows = 2;
-            job.wrap.overflow_character = Some('…');
-            ui.add(egui::Label::new(job).wrap()).on_hover_text(crate::i18n::shaped(details));
+            let text = toast_rows(ui, &toast.text, 12.0);
+            let id = egui::IdSalt::new(("toast_text", text.as_str()));
+            ui.push_id(id, |ui| {
+                let mut job = egui::text::LayoutJob::single_section(text, format);
+                job.wrap.max_rows = 2;
+                job.wrap.overflow_character = Some('…');
+                ui.add(egui::Label::new(job).wrap()).on_hover_text(crate::i18n::shaped(details));
+            });
             if let Some(outcome) = toast.failed.as_ref().and_then(|failed| crate::diagnosticlog::outcome_line(failed.outcome)) {
                 ui.label(egui::RichText::new(outcome).size(11.5).color(t.text_dim));
             }
@@ -2751,7 +2759,10 @@ fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
     ui.horizontal(|ui| {
         toast_mark(ui, toast, t);
         let text = toast_rows(ui, &toast.text, 12.0);
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
+        let id = egui::IdSalt::new(("toast_text", text.as_str()));
+        ui.push_id(id, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
+        });
     });
     let Some(details) = &toast.details else { return false };
     ui.scope(|ui| {
@@ -3533,6 +3544,122 @@ mod tests {
         let texts: Vec<&str> = app.map.toasts.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, ["batch 0", "batch 1", "batch 2"]);
         assert!(app.map.toasts.iter().all(|t| t.error));
+    }
+
+    #[test]
+    fn rtl_toasts_wrap_in_reading_order_and_english_ui_leaves_persian_names_alone() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        struct ResetLang;
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::set_current(crate::i18n::Lang::EN);
+            }
+        }
+        let _reset = ResetLang;
+
+        // In English UI, a notice starting with a Persian layer name stays untouched (not reversed
+        // or marked), matching `i18n::shaped`.
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mixed = "تهران (1) could not be exported";
+        let mut app = RustGisApp::with_sample();
+        app.session.notify(mixed, true);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(520.0, 400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                super::notices(app, ui.ctx());
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label(mixed);
+
+        // In Persian UI, a wrapped toast breaks in logical reading order on both desktop and phone
+        // (`toast_brief` and `toast_with_details`), and changing width clears any prior selection.
+        let fa = crate::i18n::Lang::from_code("fa").unwrap();
+        crate::i18n::set_current(fa);
+        let logical = "لایه انتخاب شده هیچ ویژگی ندارد و خروجی خالی است و باید بررسی شود";
+        let mut fa_app = RustGisApp::with_sample();
+        fa_app.session.notify(logical, false);
+        let mut fh = egui_kittest::Harness::builder().with_size(vec2(300.0, 400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                super::notices(app, ui.ctx());
+            },
+            fa_app,
+        );
+        fh.run();
+        let node = fh.get_by_label_contains("لایه انتخاب");
+        let label = node.accesskit_node().value().or_else(|| node.accesskit_node().label()).unwrap_or_default().to_string();
+        let rows: Vec<&str> = label.split('\n').collect();
+        assert!(rows.len() >= 2, "expected wrapped rows, got: {label:?}");
+        assert!(rows[0].starts_with("لایه انتخاب"), "row 1 should start with first words: {rows:?}");
+        assert_eq!(rows.join(" "), logical);
+
+        // Selecting text in the toast works while the width stays put, and resizing to a width
+        // with different wraps drops the stale selection so Copy does not slice shifted offsets.
+        let rect = node.rect();
+        let start = pos2(rect.left() + 4.0, rect.top() + 6.0);
+        let end = pos2(rect.right() - 4.0, rect.top() + 6.0);
+        fh.input_mut().events.push(egui::Event::PointerMoved(start));
+        fh.input_mut().events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        fh.step();
+        fh.input_mut().events.push(egui::Event::PointerMoved(end));
+        fh.step();
+        fh.input_mut().events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        fh.step();
+        fh.input_mut().events.push(egui::Event::Copy);
+        fh.step();
+        let copied_before: Vec<String> = fh
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!copied_before.is_empty(), "expected text selection to copy before resize");
+
+        fh.set_size(vec2(520.0, 400.0));
+        fh.step();
+        fh.input_mut().events.push(egui::Event::Copy);
+        fh.step();
+        let copied_after: Vec<String> = fh
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(copied_after.is_empty(), "resize that changes wrapping should clear stale selection: {copied_after:?}");
+
+        // Phone toast (`toast_with_details`) wraps in reading order too.
+        fh.state_mut().chrome = Some(|_, _| {});
+        fh.state_mut().map.toasts.clear();
+        fh.state_mut().session.notify(logical, false);
+        fh.set_size(vec2(300.0, 400.0));
+        fh.run();
+        let phone_node = fh.get_by_label_contains("لایه انتخاب");
+        let phone_label =
+            phone_node.accesskit_node().value().or_else(|| phone_node.accesskit_node().label()).unwrap_or_default().to_string();
+        let phone_rows: Vec<&str> = phone_label.split('\n').collect();
+        assert!(phone_rows.len() >= 2, "expected phone wrapped rows, got: {phone_label:?}");
+        assert!(phone_rows[0].starts_with("لایه انتخاب"), "phone row 1 should start with first words: {phone_rows:?}");
+        assert_eq!(phone_rows.join(" "), logical);
     }
 
     #[test]
