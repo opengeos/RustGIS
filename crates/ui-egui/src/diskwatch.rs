@@ -257,6 +257,11 @@ impl Monitor {
         }
     }
 
+    /// Whether any target is currently watched.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
     /// Watched keys matching `key` or referring to the same underlying file as `before` (through
     /// symlinks, `..`, or alternate case spellings on case-insensitive volumes) (#2643).
     pub(crate) fn matching_keys(&self, key: &str, before: &Seen) -> Vec<String> {
@@ -784,7 +789,9 @@ pub(crate) fn plan_write(app: &RustGisApp, command: &str, params: &Value) -> Opt
         _ => return None,
     };
     let key = key(&path);
-    if !app.diskwatch.monitor.watches(&key) {
+    // Keep going whenever any file is watched: `path` may be an alias (symlink, hard link, `..`,
+    // or alternate case spelling) of a watched key resolved once `before` is observed (#2643).
+    if app.diskwatch.monitor.is_empty() {
         return None;
     }
     let kind = match command {
@@ -897,6 +904,9 @@ pub(crate) fn wrote(app: &mut RustGisApp, mut write: Write, answer: &Value) {
     // spellings) before computing stale and failed-reader targets so an alias whose data was not
     // refreshed stays marked Changed (#2643).
     let matched_keys = app.diskwatch.monitor.matching_keys(&write.key, &before);
+    if matched_keys.is_empty() {
+        return;
+    }
     if table_renamed {
         write.stale.clear();
         for k in &matched_keys {
@@ -1929,6 +1939,43 @@ mod tests {
             app.diskwatch.status(&alias_target),
             Status::Changed,
             "symlink alias was not refreshed by data.convert and must stay Changed"
+        );
+    }
+
+    /// When only a symlink alias is watched (not the real target path itself), writing to another
+    /// table of the real GeoPackage still matches the alias via `Observation::same_file` so the
+    /// untouched alias table stays `Unchanged`, while overwriting the alias's own file marks it
+    /// `Changed` (#2643).
+    #[cfg(unix)]
+    #[test]
+    fn unwatched_real_path_write_matches_watched_symlink_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let pts = dir.path().join("pts.geojson");
+        std::fs::write(
+            &pts,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
+        )
+        .unwrap();
+        let real_gpkg = dir.path().join("real.gpkg");
+        let alias_gpkg = dir.path().join("alias.gpkg");
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let src_id = layer_id(app.run("layer.addData", json!({"path": pts})).unwrap());
+        app.run("share.exportLayer", json!({"layer": src_id, "path": real_gpkg, "mode": "newFile", "tableName": "keep"})).unwrap();
+        std::os::unix::fs::symlink(&real_gpkg, &alias_gpkg).unwrap();
+        // Watch ONLY the symlink alias (never load real.gpkg directly).
+        let alias_id = app.run("gpkg.addLayer", json!({"path": alias_gpkg, "table": "keep"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let alias_target = target_of_layer(&app, alias_id);
+        app.watch_files = true;
+        let ctx = egui::Context::default();
+        scan(&mut app, &ctx, 2);
+        assert_eq!(app.diskwatch.status(&alias_target), Status::Unchanged);
+        // Writing to the watched table via the unwatched real path leaves the alias marked Changed.
+        app.run("share.exportLayer", json!({"layer": src_id, "path": real_gpkg, "mode": "replaceTable", "tableName": "keep"})).unwrap();
+        scan(&mut app, &ctx, 3);
+        assert_eq!(
+            app.diskwatch.status(&alias_target),
+            Status::Changed,
+            "replacing the alias's table via the unwatched real path must mark the alias Changed"
         );
     }
 }

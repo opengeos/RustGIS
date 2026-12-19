@@ -8181,59 +8181,62 @@ impl SizeByDraft {
     }
 }
 
-fn scan_numeric_range(
-    features: &rustgis_engine::data::Features,
-    fi: usize,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Option<(f64, f64)> {
+fn scan_numeric_range(column: &rustgis_engine::data::ColumnSnapshot, cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<(f64, f64)> {
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for (i, v) in features.column(fi).enumerate() {
+    let mut cancelled = false;
+    column.for_each_while(|i, v| {
         if i.is_multiple_of(4096) && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            return None;
+            cancelled = true;
+            return false;
         }
         if let Some(v) = v.as_f64().filter(|v| v.is_finite()) {
             lo = lo.min(v);
             hi = hi.max(v);
         }
-    }
-    (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
+        true
+    });
+    (!cancelled && lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
 }
 
 type SizeByScan = (std::sync::Arc<std::sync::Mutex<Option<Option<(f64, f64)>>>>, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
 
-fn start_size_by_scan(l: &rustgis_engine::map::Layer, field: &str, ctx: &egui::Context) -> Option<SizeByScan> {
+fn start_size_by_scan(l: &rustgis_engine::map::Layer, field: &str, ctx: &egui::Context) -> Result<Option<SizeByScan>, String> {
     if l.is_streamed() {
-        return None;
+        return Ok(None);
     }
-    let fi = l.dataset.field_index(field)?;
+    let Some(fi) = l.dataset.field_index(field) else {
+        return Ok(None);
+    };
     let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let features = l.dataset.features.clone();
+    // Snapshot only the single scanned column's chunks (no strong Arc<Table>, geometries, or
+    // other fields) so concurrent edits do not copy unrelated data (#2643).
+    let column = l.dataset.features.column_snapshot(fi);
     #[cfg(not(target_arch = "wasm32"))]
     {
         let out = slot.clone();
         let ctx = ctx.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = cancel.clone();
-        let started = std::thread::Builder::new().name("size-by-range".into()).spawn(move || {
-            let range = scan_numeric_range(&features, fi, Some(&stop));
-            if !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(range);
-                ctx.request_repaint();
-            }
-        });
-        if started.is_err() {
-            return None;
-        }
-        Some((slot, Some(cancel)))
+        std::thread::Builder::new()
+            .name("size-by-range".into())
+            .spawn(move || {
+                let range = scan_numeric_range(&column, Some(&stop));
+                if !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(range);
+                    ctx.request_repaint();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Some((slot, Some(cancel))))
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        if features.len() <= 8_192 {
-            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scan_numeric_range(&features, fi, None));
-            Some((slot, None))
+        if column.len() <= 8_192 {
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scan_numeric_range(&column, None));
+            Ok(Some((slot, None)))
         } else {
-            None
+            Ok(None)
         }
     }
 }
@@ -8257,15 +8260,24 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
         pending = None;
     }
     // Land a finished background range scan unless the layer's features changed or the user
-    // already edited the endpoints. If the features changed, drop the stale scan and rescan.
+    // already edited the endpoints. If the features changed, drop the stale scan, invalidate
+    // automatic bounds, and rescan.
     if let Some(draft) = &mut pending {
         if !draft.rows.ptr_eq(&current_rows) {
             draft.cancel_scan();
             draft.rows = current_rows.clone();
             if !draft.touched {
-                let started = start_size_by_scan(l, &draft.by.field, ui.ctx());
-                draft.scan = started.as_ref().map(|(s, _)| s.clone());
-                draft.cancel = started.and_then(|(_, c)| c);
+                draft.by.min = 0.0;
+                draft.by.max = 100.0;
+                match start_size_by_scan(l, &draft.by.field, ui.ctx()) {
+                    Ok(started) => {
+                        draft.scan = started.as_ref().map(|(s, _)| s.clone());
+                        draft.cancel = started.and_then(|(_, c)| c);
+                    }
+                    Err(e) => {
+                        app.session.notify(crate::i18n::fmt("Couldn't scan the field range: {e}", &[("e", &e)]), true);
+                    }
+                }
             }
         } else {
             let found = draft.scan.as_ref().and_then(|slot| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
@@ -8306,7 +8318,13 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
                         pending = if cur.is_some_and(|by| by.field == f.name) {
                             None
                         } else {
-                            let started = start_size_by_scan(l, &f.name, ui.ctx());
+                            let started = match start_size_by_scan(l, &f.name, ui.ctx()) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    app.session.notify(crate::i18n::fmt("Couldn't scan the field range: {e}", &[("e", &e)]), true);
+                                    None
+                                }
+                            };
                             let scan = started.as_ref().map(|(s, _)| s.clone());
                             let cancel = started.and_then(|(_, c)| c);
                             Some(SizeByDraft {
@@ -8437,7 +8455,11 @@ fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Laye
             {
                 keep_pending = false;
             }
-            if ui.add_enabled(by.min.is_finite() && by.max.is_finite() && by.max > by.min, egui::Button::new(tl!("Apply"))).clicked() {
+            let scan_pending = !touched && pending.as_ref().is_some_and(|d| d.scan.is_some());
+            if ui
+                .add_enabled(!scan_pending && by.min.is_finite() && by.max.is_finite() && by.max > by.min, egui::Button::new(tl!("Apply")))
+                .clicked()
+            {
                 let _ = app.run(
                     "layer.sizeBy",
                     json!({"layer": l.id, "field": by.field, "min": by.min, "max": by.max,
@@ -15846,11 +15868,12 @@ mod install_completion_tests {
         let cities_id = cities.id;
         let pop_field = cities.dataset.fields.iter().find(|f| f.ty.is_numeric()).unwrap().name.clone();
         let pop_fi = cities.dataset.field_index(&pop_field).unwrap();
-        let expected = scan_numeric_range(&cities.dataset.features, pop_fi, None).expect("Cities numeric field has a range");
+        let snap = cities.dataset.features.column_snapshot(pop_fi);
+        let expected = scan_numeric_range(&snap, None).expect("Cities numeric field has a range");
         assert!(expected.1 > expected.0, "expected real numeric range, got {expected:?}");
         // Cancelled scan returns None cleanly.
         let cancel = std::sync::atomic::AtomicBool::new(true);
-        assert!(scan_numeric_range(&cities.dataset.features, pop_fi, Some(&cancel)).is_none());
+        assert!(scan_numeric_range(&snap, Some(&cancel)).is_none());
         // A pending SizeByDraft drops a stale scan result if the layer's features changed.
         let stale_rows = app.session.map().layer(cities_id).unwrap().dataset.features.allocation_key();
         let stale_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(Some((1.0, 2.0)))));

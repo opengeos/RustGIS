@@ -5175,7 +5175,25 @@ fn follow_popup(app: &mut RustGisApp) {
     {
         pp.capture_layers(app.session.map());
     }
-    if app.map.popup_rev == app.session.revision {
+    // Check owner-layer stamps before the revision-only return so a streamed read that replaces a
+    // layer's features via `sync_source_with` (without bumping `session.revision`) refreshes the
+    // popup immediately, while unrelated background `source::wake()` calls leave it open (#2643).
+    let stamps_changed = app.map.popup.as_ref().is_some_and(|pp| {
+        if pp.map != app.session.project.active_map || pp.opened != app.session.opened {
+            return true;
+        }
+        let map = app.session.map();
+        pp.layer_stamps.as_ref().is_some_and(|stamps| {
+            stamps.iter().any(|s| {
+                map.layer(s.id).is_none_or(|l| {
+                    l.instance_id() != s.instance
+                        || l.replacement_revision() != s.replacement
+                        || !l.dataset.features.allocation_key().ptr_eq(&s.rows)
+                })
+            })
+        })
+    });
+    if app.map.popup_rev == app.session.revision && !stamps_changed {
         return;
     }
     app.map.popup_rev = app.session.revision;
@@ -10626,6 +10644,16 @@ mod tests {
         let pp = app.map.popup.as_ref().expect("popup stays open with refreshed attributes");
         assert_eq!(pp.info["attributes"]["name"], json!("Renamed City"));
         assert_eq!(pp.info["results"][0]["attributes"]["name"], json!("Renamed City"));
+        // A direct feature update without bumping `session.revision` (as a streamed window install
+        // does) still refreshes the popup because `follow_popup` checks owner-layer stamps first.
+        app.session.map_mut().layer_mut(layer_id).unwrap().dataset.features.set_value(
+            0,
+            name_idx,
+            rustgis_engine::data::Value::Text("Streamed City".into()),
+        );
+        follow_popup(&mut app);
+        let pp = app.map.popup.as_ref().expect("popup stays open after streamed update");
+        assert_eq!(pp.info["attributes"]["name"], json!("Streamed City"));
         // Reloading a windowed (streamed) layer closes its stale popup entry.
         {
             let l = app.session.map_mut().layer_mut(layer_id).unwrap();
