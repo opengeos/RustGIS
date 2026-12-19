@@ -6,6 +6,7 @@
 //! one of another ring (a border or corner two rings share) is kept, so it stays on both sides.
 //! Everything is in the analysis plane; what is kept is said as a mask over each ring's vertices.
 
+use geo::kernels::{Kernel, Orientation, RobustKernel};
 use geo::{Coord, MultiPolygon};
 use std::collections::HashMap;
 
@@ -49,10 +50,20 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(at: Vec<Coord<f64>>, keep: Vec<bool>) -> Ring {
-        let kept = keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect();
+    fn new(at: Vec<Coord<f64>>, keep: Vec<bool>) -> Result<Ring, Halt> {
         let bbox = bbox_of(&at);
-        Ring { at, keep, kept, bbox }
+        let mut ring = Ring { at, keep, kept: Vec::new(), bbox };
+        ring.rebuild_kept()?;
+        Ok(ring)
+    }
+
+    /// Lists the indices kept again, from the mask, in one pass.
+    fn rebuild_kept(&mut self) -> Result<(), Halt> {
+        let count = self.keep.iter().filter(|k| **k).count();
+        self.kept.clear();
+        self.kept.try_reserve_exact(count).map_err(|_| Halt::Memory)?;
+        self.kept.extend(self.keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i));
+        Ok(())
     }
 
     fn put_back(&mut self, k: usize) {
@@ -75,6 +86,22 @@ pub(crate) struct Shape {
     parts: Vec<usize>,
     /// The box around its vertices: min x, min y, max x, max y.
     pub(crate) bbox: [f64; 4],
+}
+
+/// A copy of `src`, or [`Halt::Memory`] when there isn't room for it.
+fn try_copy<T: Clone>(src: &[T]) -> Result<Vec<T>, Halt> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(src.len()).map_err(|_| Halt::Memory)?;
+    v.extend_from_slice(src);
+    Ok(v)
+}
+
+/// `n` copies of `value`, or [`Halt::Memory`] when there isn't room for them.
+fn try_filled(n: usize, value: bool) -> Result<Vec<bool>, Halt> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Halt::Memory)?;
+    v.resize(n, value);
+    Ok(v)
 }
 
 /// The same coordinate but for its round trip through longitude/latitude and back (about 1e-9 of
@@ -106,30 +133,42 @@ fn parts_of(m: &MultiPolygon<f64>) -> Vec<usize> {
 }
 
 impl Shape {
-    /// `before` with every vertex kept.
-    pub(crate) fn whole(before: &MultiPolygon<f64>) -> Shape {
-        let rings = rings_of(before).map(|r| Ring::new(r.0.clone(), vec![true; r.0.len()])).collect();
-        Shape::from_rings(rings, parts_of(before))
+    /// `before` with every vertex kept; [`Halt::Memory`] when there isn't room for its copy.
+    pub(crate) fn whole(before: &MultiPolygon<f64>) -> Result<Shape, Halt> {
+        let mut rings = Vec::new();
+        rings.try_reserve_exact(rings_of(before).count()).map_err(|_| Halt::Memory)?;
+        for r in rings_of(before) {
+            rings.push(Ring::new(try_copy(&r.0)?, try_filled(r.0.len(), true)?)?);
+        }
+        Ok(Shape::from_rings(rings, parts_of(before)))
     }
 
     /// `after` as `before` with vertices taken away, ring by ring; `None` when it isn't (a part or
-    /// ring more or less, or a vertex not among its ring's before, in order).
-    pub(crate) fn new(before: &MultiPolygon<f64>, after: &MultiPolygon<f64>) -> Option<Shape> {
+    /// ring more or less, or a vertex not among its ring's before, in order). Each vertex of
+    /// `after` is its ring's vertex at the same place, the exact one where a vertex a hair away
+    /// comes first (a closing vertex after one 1e-7 from it). [`Halt::Memory`] when there isn't
+    /// room for its copy.
+    pub(crate) fn new(before: &MultiPolygon<f64>, after: &MultiPolygon<f64>) -> Result<Option<Shape>, Halt> {
         if before.0.len() != after.0.len() || before.0.iter().zip(&after.0).any(|(b, a)| b.interiors().len() != a.interiors().len()) {
-            return None;
+            return Ok(None);
         }
         let mut rings = Vec::new();
+        rings.try_reserve_exact(rings_of(before).count()).map_err(|_| Halt::Memory)?;
         for (rb, ra) in rings_of(before).zip(rings_of(after)) {
-            let mut keep = vec![false; rb.0.len()];
+            let mut keep = try_filled(rb.0.len(), false)?;
             let mut next = 0;
             for c in &ra.0 {
-                let i = (next..rb.0.len()).find(|&i| rb.0.get(i).is_some_and(|b| same(*b, *c)))?;
-                keep[i] = true;
+                let near = |i: &usize| rb.0.get(*i).is_some_and(|b| same(*b, *c));
+                let Some(first) = (next..rb.0.len()).find(near) else { return Ok(None) };
+                let i = (first..rb.0.len()).take_while(near).find(|&i| rb.0.get(i) == Some(c)).unwrap_or(first);
+                if let Some(k) = keep.get_mut(i) {
+                    *k = true;
+                }
                 next = i + 1;
             }
-            rings.push(Ring::new(rb.0.clone(), keep));
+            rings.push(Ring::new(try_copy(&rb.0)?, keep)?);
         }
-        Some(Shape::from_rings(rings, parts_of(before)))
+        Ok(Some(Shape::from_rings(rings, parts_of(before))))
     }
 
     fn from_rings(rings: Vec<Ring>, parts: Vec<usize>) -> Shape {
@@ -196,20 +235,28 @@ pub(crate) fn keep_shared(shapes: &mut [Option<Shape>], budget: &mut Budget) -> 
         let Some(shape) = shape else { continue };
         for ring in &mut shape.rings {
             budget.spend(ring.at.len())?;
-            let shared: Vec<usize> = (0..ring.at.len())
-                .filter(|&i| {
-                    !ring.keep.get(i).copied().unwrap_or(true) && ring.at.get(i).is_some_and(|c| owners.get(&key(*c)) == Some(&SHARED))
-                })
-                .collect();
-            *count += shared.len();
-            shared.into_iter().for_each(|i| ring.put_back(i));
+            let mut put_back = 0;
+            for (k, c) in ring.keep.iter_mut().zip(&ring.at) {
+                if !*k && owners.get(&key(*c)) == Some(&SHARED) {
+                    *k = true;
+                    put_back += 1;
+                }
+            }
+            if put_back > 0 {
+                // One pass over the ring, not an insertion each (a long shared border).
+                ring.rebuild_kept()?;
+                *count += put_back;
+            }
         }
     }
     Ok(kept)
 }
 
-fn orient(a: Coord<f64>, b: Coord<f64>, c: Coord<f64>) -> f64 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+/// Which side of the line through `a` and `b` `c` is on, exactly (`RobustKernel::orient2d`: J. R.
+/// Shewchuk's adaptive precision predicate), where a plain determinant rounds to 0 for large
+/// coordinates.
+fn orient(a: Coord<f64>, b: Coord<f64>, c: Coord<f64>) -> Orientation {
+    RobustKernel::orient2d(a, b, c)
 }
 
 /// Whether `c`, on the line through `a` and `b`, is between them.
@@ -221,10 +268,13 @@ fn between(a: Coord<f64>, b: Coord<f64>, c: Coord<f64>) -> bool {
 /// or `q` lies on `rs`, it was there before simplifying (they are kept vertices): not counted.
 fn meets(p: Coord<f64>, q: Coord<f64>, r: Coord<f64>, s: Coord<f64>) -> bool {
     let (d1, d2, d3, d4) = (orient(r, s, p), orient(r, s, q), orient(p, q, r), orient(p, q, s));
-    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+    let opposite = |a: Orientation, b: Orientation| {
+        matches!((a, b), (Orientation::Clockwise, Orientation::CounterClockwise) | (Orientation::CounterClockwise, Orientation::Clockwise))
+    };
+    if opposite(d1, d2) && opposite(d3, d4) {
         return true;
     }
-    let on = |d: f64, c: Coord<f64>| d == 0.0 && c != p && c != q && between(p, q, c);
+    let on = |d: Orientation, c: Coord<f64>| d == Orientation::Collinear && c != p && c != q && between(p, q, c);
     on(d3, r) || on(d4, s)
 }
 
@@ -233,7 +283,7 @@ fn inside_or_on(poly: &[Coord<f64>], c: Coord<f64>) -> bool {
     let mut inside = false;
     for (i, &p) in poly.iter().enumerate() {
         let q = poly[(i + 1) % poly.len()];
-        if orient(p, q, c) == 0.0 && between(p, q, c) {
+        if orient(p, q, c) == Orientation::Collinear && between(p, q, c) {
             return true;
         }
         if (p.y > c.y) != (q.y > c.y) && c.x < p.x + (c.y - p.y) * (q.x - p.x) / (q.y - p.y) {
@@ -367,8 +417,8 @@ mod tests {
         let square = polygon(&[&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 6.0), (0.0, 10.0), (0.0, 0.0)]]);
         let flat = polygon(&[&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]]);
         let triangle = polygon(&[&[(4.0, 7.5), (6.0, 7.5), (5.0, 9.5), (4.0, 7.5)]]);
-        let simplified = || Shape::new(&square, &flat).unwrap();
-        let b = Shape::whole(&triangle);
+        let simplified = || Shape::new(&square, &flat).unwrap().unwrap();
+        let b = Shape::whole(&triangle).unwrap();
         let mut a = simplified();
         assert_eq!(keep_apart(&mut a, &[&b], &mut Budget::new(1_000)), Ok(1));
         assert_eq!(kept(&a), [vec![true; 6]]);
@@ -378,7 +428,7 @@ mod tests {
         assert_eq!(keep_apart(&mut simplified(), &[&b], &mut Budget::new(3)), Err(Halt::Work));
         // Both as parts of one feature: the same.
         let both = MultiPolygon::new(vec![square.0[0].clone(), triangle.0[0].clone()]);
-        let mut one = Shape::new(&both, &MultiPolygon::new(vec![flat.0[0].clone(), triangle.0[0].clone()])).unwrap();
+        let mut one = Shape::new(&both, &MultiPolygon::new(vec![flat.0[0].clone(), triangle.0[0].clone()])).unwrap().unwrap();
         assert_eq!(keep_apart(&mut one, &[], &mut Budget::new(1_000)), Ok(1));
         assert_eq!(kept(&one), [vec![true; 6], vec![true; 4]]);
     }
@@ -395,7 +445,7 @@ mod tests {
             &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)],
             &[(4.0, 10.5), (5.0, 12.5), (6.0, 10.5), (4.0, 10.5)],
         ]);
-        let mut a = Shape::new(&peak, &flat).unwrap();
+        let mut a = Shape::new(&peak, &flat).unwrap().unwrap();
         assert_eq!(keep_apart(&mut a, &[], &mut Budget::new(1_000)), Ok(1));
         assert_eq!(kept(&a), [vec![true; 6], vec![true; 4]]);
         assert_eq!(a.kept_plane(), peak);
@@ -403,13 +453,37 @@ mod tests {
 
     /// A square whose bottom runs along a neighbour's edge, its corners on that edge where the
     /// neighbour has no vertex (a T junction): its simplified bottom is no crossing.
+    /// A closing vertex after one a hair from it is matched to itself, not to that one (CodeRabbit
+    /// on #4987): the ring stays closed.
+    #[test]
+    fn the_exact_vertex_is_matched_where_one_a_hair_away_comes_first() {
+        let ring = |c: &[(f64, f64)]| MultiPolygon::new(vec![Polygon::new(LineString::from(c.to_vec()), vec![])]);
+        let before = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 1e-7), (0.0, 0.0)]);
+        let after = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
+        let shape = Shape::new(&before, &after).unwrap().unwrap();
+        assert_eq!(shape.masks().next().unwrap(), &[true, true, true, true, false, true]);
+    }
+
+    /// Segments whose plain determinants round to 0 at large coordinates still cross (CodeRabbit on
+    /// #4987).
+    #[test]
+    fn segments_crossing_at_large_coordinates_meet() {
+        let c = |x: f64, y: f64| Coord { x, y };
+        assert!(meets(
+            c(0.0, 0.0),
+            c(1_000_000_000.0, 999_999_999.0),
+            c(-999_999_999.0, -999_999_998.0),
+            c(1_999_999_999.0, 1_999_999_997.0)
+        ));
+    }
+
     #[test]
     fn a_kept_vertex_on_a_neighbours_edge_is_no_crossing() {
         let square = polygon(&[&[(0.0, 0.0), (2.5, 0.2), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (0.0, 0.0)]]);
         let flat = polygon(&[&[(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (0.0, 0.0)]]);
         let below = polygon(&[&[(-5.0, 0.0), (10.0, 0.0), (10.0, -5.0), (-5.0, -5.0), (-5.0, 0.0)]]);
-        let mut a = Shape::new(&square, &flat).unwrap();
-        assert_eq!(keep_apart(&mut a, &[&Shape::whole(&below)], &mut Budget::new(1_000)), Ok(0));
+        let mut a = Shape::new(&square, &flat).unwrap().unwrap();
+        assert_eq!(keep_apart(&mut a, &[&Shape::whole(&below).unwrap()], &mut Budget::new(1_000)), Ok(0));
     }
 
     /// A place two rings share is kept on both; `after` that isn't `before` with vertices taken
@@ -419,12 +493,12 @@ mod tests {
         let left = polygon(&[&[(0.0, 0.0), (5.0, 0.0), (5.2, 5.0), (5.0, 10.0), (0.0, 10.0), (0.0, 0.0)]]);
         let left_flat = polygon(&[&[(0.0, 0.0), (5.0, 0.0), (5.0, 10.0), (0.0, 10.0), (0.0, 0.0)]]);
         let right = polygon(&[&[(5.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 10.0), (5.2, 5.0), (5.0, 0.0)]]);
-        let mut shapes = vec![Shape::new(&left, &left_flat), Some(Shape::whole(&right)), None];
+        let mut shapes = vec![Shape::new(&left, &left_flat).unwrap(), Some(Shape::whole(&right).unwrap()), None];
         assert_eq!(keep_shared(&mut shapes, &mut Budget::new(1_000)), Ok(vec![1, 0, 0]));
         assert_eq!(kept(shapes[0].as_ref().unwrap()), [vec![true; 6]]);
         assert_eq!(shapes[0].as_ref().unwrap().vertices(), 6);
         let moved = polygon(&[&[(0.0, 0.0), (5.0, 0.0), (6.0, 6.0), (0.0, 10.0), (0.0, 0.0)]]);
-        assert!(Shape::new(&left, &moved).is_none());
-        assert!(Shape::new(&left, &MultiPolygon::new(vec![left.0[0].clone(), left.0[0].clone()])).is_none());
+        assert!(Shape::new(&left, &moved).unwrap().is_none());
+        assert!(Shape::new(&left, &MultiPolygon::new(vec![left.0[0].clone(), left.0[0].clone()])).unwrap().is_none());
     }
 }

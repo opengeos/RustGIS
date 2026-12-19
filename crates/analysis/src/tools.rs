@@ -6829,11 +6829,20 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<(usize, 
                     continue;
                 };
                 // Left exactly as it was (a coordinate the plane can't hold): all its vertices kept.
-                let matched =
-                    if said.broken > 0 { Some(Shape::whole(&before)) } else { to_multipolygon(s).and_then(|a| Shape::new(&before, &a)) };
+                let matched = if said.broken > 0 {
+                    Some(Shape::whole(&before).map_err(halted)?)
+                } else {
+                    match to_multipolygon(s) {
+                        Some(a) => Shape::new(&before, &a).map_err(halted)?,
+                        None => None,
+                    }
+                };
                 // Not matched to its own vertices: left as it was, and in the way of its neighbours.
                 unmatched[n] = matched.is_none();
-                let shape = matched.unwrap_or_else(|| Shape::whole(&before));
+                let shape = match matched {
+                    Some(shape) => shape,
+                    None => Shape::whole(&before).map_err(halted)?,
+                };
                 budget.spend(shape.vertices()).map_err(halted)?;
                 Some(shape)
             }
