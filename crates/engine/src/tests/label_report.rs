@@ -382,6 +382,7 @@ fn render_notices_keep_label_layout_losses_and_drop_discarded_styling() {
             Note::loss(LossCode::ApproximatedLabelRepel, "crowded labels fell back"),
             Note::plain("Roads: 5 points, lines or polygons in view aren't kept off by labels"),
             Note::loss(LossCode::ChangedGridStep, "grid step widened"),
+            Note::loss(LossCode::ApproximatedGrouping, "Cities: 4 points weren't grouped"),
             Note::loss(LossCode::ApproximatedGrouping, "Points: 4 points weren't grouped"),
             Note::loss(LossCode::DroppedGlyph, "Cities: 1 character couldn't be drawn"),
             Note::loss(LossCode::DroppedGlyph, "Text outside any layer: 1 character couldn't be drawn"),
@@ -399,6 +400,7 @@ fn render_notices_keep_label_layout_losses_and_drop_discarded_styling() {
             "approximated\0repel_bounded".into(),
             "approximated\0Roads\0obstacles".into(),
             "approximated\0\0graticule step widened false ".into(),
+            "approximated\0Cities\0grouping".into(),
             "approximated\0Points\0grouping".into(),
             "approximated\0\0layer\0Cities\0missing-glyphs".into(),
             "approximated\0\0missing-glyphs".into(),
@@ -415,23 +417,37 @@ fn render_notices_keep_label_layout_losses_and_drop_discarded_styling() {
         ..Default::default()
     };
     let relevant: std::collections::HashSet<String> = ["Cities".to_string()].into_iter().collect();
-    let kept = crate::cmd::label_report::label_notices_for(said, Some(&relevant));
+    let kept = crate::cmd::label_report::label_notices_for(said, &relevant);
     assert_eq!(kept.len(), 6, "{kept:?}");
     assert!(kept[0].loss == Some(LossCode::ApproximatedLabelRepel) && kept[0].text.starts_with("The labels: "));
     assert!(kept[1].loss.is_none() && kept[1].text.contains("aren't kept off by labels") && kept[1].text.starts_with("The labels: "));
     assert!(kept[2].loss == Some(LossCode::ChangedGridStep) && kept[2].text.starts_with("The labels: "));
-    assert!(kept[3].loss == Some(LossCode::ApproximatedGrouping) && kept[3].text.starts_with("The labels: "));
+    assert!(
+        kept[3].loss == Some(LossCode::ApproximatedGrouping)
+            && kept[3].text.contains("Cities:")
+            && kept[3].text.starts_with("The labels: ")
+    );
     assert!(kept[4].loss == Some(LossCode::DroppedGlyph) && kept[4].text.contains("Cities:") && kept[4].text.starts_with("The labels: "));
     assert!(kept[5].loss == Some(LossCode::AssumedTimeZone) && kept[5].text.starts_with("The labels: "));
 }
 
 #[test]
 fn missing_glyph_in_placed_frame_label_emits_dropped_glyph_notice() {
-    // Clean label text in a frame emits no DroppedGlyph notice.
+    // Clean label text in a frame (with clustering enabled below cap and a character marker that
+    // lacks a glyph) emits no DroppedGlyph, ApproximatedGrouping, or AssumedTimeZone notice.
     let mut clean = Dataset::new("towns", GeometryType::Point, vec![Field::new("nome", FieldType::Text)]);
     clean.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro".into())]);
     let mut s = Session::new(Project::default());
-    s.map_mut().add_dataset(clean);
+    let id = s.map_mut().add_dataset(clean);
+    {
+        let layer = s.map_mut().layer_mut(id).unwrap();
+        let mut agg = rustgis_map::effects::Aggregation::bins(false, 24.0);
+        agg.cluster = Some(Default::default());
+        layer.aggregation = Some(agg);
+        if let rustgis_map::symbology::Renderer::Single(symbol) = &mut layer.renderer {
+            symbol.marker = rustgis_map::symbology::Marker::Char(rustgis_map::symbology::Glyph::new('\u{10fffe}', ""));
+        }
+    }
     s.run("labels.field", &json!({"layer": "towns", "field": "nome"})).unwrap();
     s.run("map.zoomToExtent", &json!({"extent": [-0.1, -0.1, 0.1, 0.1]})).unwrap();
     let frame = framed(&mut s, 500_000.0);
@@ -439,7 +455,14 @@ fn missing_glyph_in_placed_frame_label_emits_dropped_glyph_notice() {
     let report = s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
     assert_eq!(counts(&report), (1, 0), "{report}");
     assert!(
-        s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedGlyph)),
+        s.notices_since(mark).iter().all(|n| !matches!(
+            n.loss(),
+            Some(
+                rustgis_data::loss::LossCode::DroppedGlyph
+                    | rustgis_data::loss::LossCode::ApproximatedGrouping
+                    | rustgis_data::loss::LossCode::AssumedTimeZone
+            )
+        )),
         "{:?}",
         s.notices_since(mark)
     );

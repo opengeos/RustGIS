@@ -1657,7 +1657,9 @@ impl Ctx<'_> {
             }
         });
         if let Some(Some(sprite)) = sprites.get(&key) {
-            if let Some(ch) = sprite.missing {
+            if let Some(ch) = sprite.missing
+                && !label_census::active()
+            {
                 approximations::missing_glyphs([ch]);
             }
             pm.pixel_op(bands::PixelOp::Sprite { pixmap: sprite.pixmap.clone(), x: ix - reach, y: iy - reach });
@@ -2318,7 +2320,9 @@ fn marker_path_report(x: f32, y: f32, r: f32, marker: Marker) -> (Option<tiny_sk
             // point still shows.
             None if g.ch.is_whitespace() => return (None, None),
             None => {
-                approximations::missing_glyphs([g.ch]);
+                if !label_census::active() {
+                    approximations::missing_glyphs([g.ch]);
+                }
                 missing = Some(g.ch);
                 pb.push_circle(x, y, r);
             }

@@ -9,7 +9,7 @@
 //! answer is the map as it was when the command was asked, whatever changes while it is drawn:
 //! the command has nothing to apply that could go stale.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rustgis_data::loss::{LossCode, Note};
 use rustgis_map::{LabelKey, Layer, Map};
@@ -240,6 +240,16 @@ fn prepare_report(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> R
     Ok(super::reads::Preparation { work: Some(super::reads::ahead("Label Report", KEY.into(), move || made(job))), ..Default::default() })
 }
 
+/// Extracts the layer name from a layer-scoped missing-glyph key (`…\0layer\0<name>\0missing-glyphs`).
+fn glyph_layer(key: &str) -> Option<&str> {
+    key.split_once("\0layer\0")?.1.strip_suffix("\0missing-glyphs")
+}
+
+/// Extracts the layer name from a grouping-approximation key (`approximated\0<name>\0grouping`).
+fn grouping_layer(key: &str) -> Option<&str> {
+    key.strip_prefix("approximated\0")?.strip_suffix("\0grouping")
+}
+
 /// Keeps the rendering notices that affect label placement or label text and drops notices about
 /// styling details of the discarded picture.
 ///
@@ -249,12 +259,14 @@ fn prepare_report(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> R
 /// - [`LossCode::ChangedGridStep`]: a layout frame's grid step widened, shifting the interior grid
 ///   labels that block map labels.
 /// - [`LossCode::ApproximatedGrouping`]: point clustering or displacement left points ungrouped at
-///   its memory cap, changing the symbols that enter the label obstacle index.
+///   its memory cap for a visible layer participating in labeling or obstacles, changing the
+///   symbols that enter the label obstacle index; grouping notices from picture-only layers are
+///   excluded.
 /// - [`LossCode::DroppedGlyph`]: layer-scoped missing-glyph notices (`\0layer\0<name>\0missing-glyphs`)
 ///   for visible vector layers participating in labeling or obstacles (labels enabled,
-///   `obstacle_weight > 0`, or graphics text); layer-less notices (`\0missing-glyphs`, such as
-///   credits/attribution) and picture-only layers with labels disabled and `obstacle_weight == 0`
-///   are excluded.
+///   `obstacle_weight > 0`, or graphics text); character-marker glyph notices are suppressed during
+///   the label census, and layer-less notices (`\0missing-glyphs`, such as credits/attribution) and
+///   picture-only layers are excluded.
 /// - [`LossCode::AssumedTimeZone`]: the local time zone could not be read when expanding clock
 ///   tokens in fixed graphics-layer labels that map labels keep clear of.
 /// - Obstacle-budget notices (`\0obstacles`): feature symbols past the obstacle cap did not enter
@@ -265,8 +277,8 @@ fn prepare_report(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> R
 ///   [`LossCode::ApproximatedLevels`], [`LossCode::ApproximatedPolygonsInverted`],
 ///   [`LossCode::ApproximatedMergedFeatures`], [`LossCode::ApproximatedTextHatch`],
 ///   [`LossCode::DroppedEffect`], [`LossCode::DroppedCopyright`], layer-less or picture-only
-///   [`LossCode::DroppedGlyph`], and plain styling notices (dashed lines drawn solid, capped
-///   stroke marks, plain walls/bands).
+///   [`LossCode::DroppedGlyph`] and [`LossCode::ApproximatedGrouping`], and plain styling notices
+///   (dashed lines drawn solid, capped stroke marks, plain walls/bands).
 /// - Unreachable under [`drawn_alone`] and `frame_labels`: [`LossCode::ApproximatedFeatureSample`]
 ///   (all layer sources are cleared and streamed counted layers are refused),
 ///   [`LossCode::ApproximatedTerrainTiles`] and tile [`LossCode::ChangedRepaired`] (tiles and
@@ -275,25 +287,14 @@ fn prepare_report(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> R
 ///   `DroppedFeature`, `DroppedLegendSwatch`, `DroppedNorthSvg`, `DroppedOffPage`,
 ///   `DroppedPicture`); shaped map frames are reported directly in [`Job::of`] as
 ///   [`LossCode::ApproximatedLabelReport`].
-fn glyph_layer(key: &str) -> Option<&str> {
-    key.split_once("\0layer\0")?.1.strip_suffix("\0missing-glyphs")
-}
-
-pub(crate) fn label_notices_for(said: rustgis_render::ShadowsSaid, relevant: Option<&std::collections::HashSet<String>>) -> Vec<Note> {
+pub(crate) fn label_notices_for(said: rustgis_render::ShadowsSaid, relevant: &HashSet<String>) -> Vec<Note> {
     said.notices
         .into_iter()
         .zip(said.keys)
         .filter(|(n, key)| {
-            matches!(
-                n.loss,
-                Some(
-                    LossCode::ApproximatedLabelRepel
-                        | LossCode::ChangedGridStep
-                        | LossCode::ApproximatedGrouping
-                        | LossCode::AssumedTimeZone
-                )
-            ) || (n.loss == Some(LossCode::DroppedGlyph)
-                && glyph_layer(key).is_some_and(|name| relevant.is_none_or(|layers| layers.contains(name))))
+            matches!(n.loss, Some(LossCode::ApproximatedLabelRepel | LossCode::ChangedGridStep | LossCode::AssumedTimeZone))
+                || (n.loss == Some(LossCode::ApproximatedGrouping) && grouping_layer(key).is_some_and(|name| relevant.contains(name)))
+                || (n.loss == Some(LossCode::DroppedGlyph) && glyph_layer(key).is_some_and(|name| relevant.contains(name)))
                 || key.ends_with("\0obstacles")
         })
         .map(|(n, _)| n.prefixed("The labels"))
@@ -302,7 +303,7 @@ pub(crate) fn label_notices_for(said: rustgis_render::ShadowsSaid, relevant: Opt
 
 fn made(mut job: Job) -> ReportAhead {
     let notes = std::mem::take(&mut job.notes);
-    let relevant: std::collections::HashSet<String> = job
+    let relevant: HashSet<String> = job
         .map
         .layers
         .iter()
@@ -312,7 +313,7 @@ fn made(mut job: Job) -> ReportAhead {
     let (result, said) = rustgis_render::shadows_said(|| count(job));
     match result {
         Ok((answer, cut_names, off_map)) => {
-            let mut all: Vec<Note> = notes.into_iter().chain(label_notices_for(said, Some(&relevant))).collect();
+            let mut all: Vec<Note> = notes.into_iter().chain(label_notices_for(said, &relevant)).collect();
             if cut_names > 0 {
                 all.push(Note::loss(
                     LossCode::ChangedCut,
