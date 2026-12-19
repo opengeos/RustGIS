@@ -2672,15 +2672,23 @@ fn toast_label(
     ui.push_id(id, |ui| add(ui, fitted)).inner
 }
 
-/// Adds a wrapped toast label capped to two rows with an ellipsis.
+/// Adds a wrapped toast label capped to two rows with an ellipsis. In an Arabic-script interface,
+/// right-to-left text is capped in logical order before display conversion so the ellipsis sits at
+/// the logical end (visual left) instead of popping the logical start of row 2.
 fn toast_two_row_label(ui: &mut Ui, slot: &'static str, text: &str, size: f32, color: egui::Color32) -> egui::Response {
     let font = egui::FontId::proportional(size);
-    toast_label(ui, slot, text, font.clone(), |ui, fitted| {
+    let rtl = crate::i18n::current().script() == crate::i18n::Script::Arabic && crate::i18n::has_rtl(text);
+    let fitted = if rtl { crate::i18n::fit_display_max_rows(ui, text, &font, 2) } else { text.to_owned() };
+    let id = egui::IdSalt::new((slot, fitted.as_str()));
+    ui.push_id(id, |ui| {
         let mut job = egui::text::LayoutJob::single_section(fitted, egui::TextFormat::simple(font, color));
-        job.wrap.max_rows = 2;
-        job.wrap.overflow_character = Some('…');
+        if !rtl {
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('…');
+        }
         ui.add(egui::Label::new(job).wrap())
     })
+    .inner
 }
 
 /// The desktop's and browser's toast: what failed (the command that said it), the cause in plain
@@ -2702,10 +2710,9 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fi
                 });
                 return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix: false };
             };
-            toast_two_row_label(ui, "toast_text", &toast.text, 12.0, t.text).on_hover_ui(|ui| {
-                let font = egui::TextStyle::Body.resolve(ui.style());
-                ui.label(crate::i18n::fit_display_cached(ui, details, &font));
-            });
+            let tooltip_font = egui::TextStyle::Body.resolve(ui.style());
+            let hover = crate::i18n::fit_display_to(ui, details, ui.spacing().tooltip_width, &tooltip_font);
+            toast_two_row_label(ui, "toast_text", &toast.text, 12.0, t.text).on_hover_text(hover);
             if let Some(outcome) = toast.failed.as_ref().and_then(|failed| crate::diagnosticlog::outcome_line(failed.outcome)) {
                 ui.label(egui::RichText::new(outcome).size(11.5).color(t.text_dim));
             }
@@ -3646,7 +3653,8 @@ mod tests {
             .collect();
         assert!(copied_after.is_empty(), "resize that changes wrapping should clear stale selection: {copied_after:?}");
 
-        // Phone toast (`toast_with_details`) wraps in reading order too.
+        // Phone toast (`toast_with_details`) wraps in reading order too (`has_messages` reads
+        // `chrome.is_none()`, so installing a shell callback switches to the phone path).
         fh.state_mut().chrome = Some(|_, _| {});
         fh.state_mut().map.toasts.clear();
         fh.state_mut().session.notify(logical, false);

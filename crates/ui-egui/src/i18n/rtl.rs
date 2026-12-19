@@ -61,6 +61,64 @@ pub fn fit(s: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
     rows.join("\n")
 }
 
+/// Like [`fit`], capped to at most `max_rows` rows. When more rows are needed, the last kept row
+/// ends with `…` at its logical end so the toolkit's back-to-front shaper paints the ellipsis at
+/// the visual left rather than popping the logical start of the row.
+#[must_use]
+pub fn fit_max_rows(s: &str, max_width: f32, max_rows: usize, width: &dyn Fn(&str) -> f32) -> String {
+    if max_rows == 0 || !has_rtl(s) || !max_width.is_finite() || max_width <= 0.0 {
+        return fit(s, max_width, width);
+    }
+    let mut rows = Vec::new();
+    for line in s.split('\n') {
+        if back_to_front(line) {
+            fit_line(line, max_width, width, &mut rows);
+        } else {
+            rows.push(line.to_owned());
+        }
+    }
+    if rows.len() <= max_rows {
+        return rows.join("\n");
+    }
+    rows.truncate(max_rows);
+    if let Some(last) = rows.last_mut() {
+        let logical = rustgis_engine::data::display_marks::logical(last).unwrap_or_else(|| last.clone());
+        *last = ellipsize_row(&logical, max_width, width);
+    }
+    rows.join("\n")
+}
+
+/// Appends `…` at the logical end of `logical` and trims from the logical end until the display
+/// form fits `max_width`.
+fn ellipsize_row(logical: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
+    let shape = |candidate: String| {
+        if back_to_front(&candidate) { visual_line(&candidate) } else { candidate }
+    };
+    let full = shape(format!("{logical}…"));
+    if width(&full) <= max_width {
+        return full;
+    }
+    let words: Vec<&str> = logical.split(' ').collect();
+    for end in (1..words.len()).rev() {
+        let candidate = shape(format!("{}…", words[..end].join(" ")));
+        if width(&candidate) <= max_width {
+            return candidate;
+        }
+    }
+    if let Some(first) = words.first() {
+        for (byte_idx, _) in first.char_indices().rev() {
+            if byte_idx == 0 {
+                break;
+            }
+            let candidate = shape(format!("{}…", &first[..byte_idx]));
+            if width(&candidate) <= max_width {
+                return candidate;
+            }
+        }
+    }
+    "…".to_owned()
+}
+
 /// One line of [`fit`]: rows of whole words that fit, each in display form.
 fn fit_line(line: &str, max_width: f32, width: &dyn Fn(&str) -> f32, rows: &mut Vec<String>) {
     let words: Vec<&str> = line.split(' ').collect();
@@ -143,6 +201,24 @@ mod tests {
         }
         // Left-to-right text is left to the label.
         assert_eq!(english, "A long English notice");
+    }
+
+    #[test]
+    fn a_three_row_persian_toast_caps_to_two_rows_with_ellipsis_at_logical_end() {
+        let logical = "لایه انتخاب شده هیچ ویژگی ندارد و خروجی خالی است و باید بررسی شود";
+        let chars = |row: &str| painted(row).chars().count() as f32;
+        let full = painted(&super::fit(logical, 20.0, &chars));
+        let full_rows: Vec<&str> = full.split('\n').collect();
+        assert!(full_rows.len() >= 3, "{full_rows:?}");
+        let fitted = painted(&super::fit_max_rows(logical, 20.0, 2, &chars));
+        let rows: Vec<&str> = fitted.split('\n').collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|row| chars(row) <= 20.0), "{rows:?}");
+        assert_eq!(rows[0], full_rows[0]);
+        // Row 2 keeps its logical first word and puts the ellipsis at its logical end.
+        let row2_first_word = full_rows[1].split(' ').next().unwrap();
+        assert!(rows[1].starts_with(row2_first_word), "{rows:?}");
+        assert!(rows[1].ends_with('…'), "{rows:?}");
     }
 
     #[test]
