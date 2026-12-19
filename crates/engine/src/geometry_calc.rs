@@ -428,6 +428,7 @@ fn land(s: &mut Session, plan: Plan, measured: Measured) -> CmdResult {
         };
         changes.push(crate::cmd::design::Change { before: Some(before), row: Some(row) });
     }
+    // Only added rows take subtype defaults (`new_defaults`); every change here edits an existing row.
     crate::cmd::design::apply_with(s, id, changes, false)?;
     if unplaced > 0 {
         let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();

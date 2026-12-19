@@ -5899,6 +5899,9 @@ impl RustGisApp {
     /// Keep aligned with the skip rules in [`Self::record_step`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn records_command(&self, id: &str, params: &Value) -> bool {
+        if self.ws.recording.as_ref().is_some_and(|steps| steps.len() >= 200) {
+            return false;
+        }
         if id.starts_with("ui.")
             || id.starts_with("task.")
             || id.starts_with("project.")
@@ -5934,7 +5937,7 @@ impl RustGisApp {
     /// Record Task: adds a command that changed the project or exported a table as a step. Not
     /// panes and dialogs (`ui.*`), tasks themselves, or what only moves the view. A colour, outline
     /// or transparency set again on the same layer (dragged in its picker) updates the step it just
-    /// made.
+    /// made. Keep the skip rules aligned with `records_command` (desktop Stop Recording guard).
     /// `active` is the active layer's name from [`Self::layer_acted_on`], read before it ran.
     fn record_step(&mut self, id: &str, params: &Value, active: Option<(String, bool)>) {
         if self.ws.recording.is_none() {

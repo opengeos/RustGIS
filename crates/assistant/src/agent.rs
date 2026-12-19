@@ -1281,6 +1281,7 @@ impl Agent {
         let area_read = cfg!(not(target_arch = "wasm32"))
             && command.is_some_and(|c| rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, params));
         if allow && call.name == "run_command" && (raster_read || background_read || area_read) {
+            self.turn_touched_files = self.turn_touched_files || tools::may_touch_files(s, &call);
             let mut completion = tools::CommandCompletion::capture(s);
             let ahead = tools::policy_call(&call)
                 .and_then(|c| c.ok_or_else(|| "missing point read call".to_string()))
@@ -2548,19 +2549,25 @@ mod tests {
         assert!(s.map().layer(id).unwrap().dataset.field_index("lat_y").is_none(), "renamed original must stay untouched");
         assert!(s.map().layer(id2).unwrap().dataset.field_index("lat_y").is_none(), "shadowing layer must stay untouched");
 
-        // A file-effect background read (`layer.addPhotos`) still requires approval before
-        // entering `Step::Read`.
-        let photos_reply = json!({
+        // A file-effect background read (`map.reloadTiles`) still requires approval before
+        // entering `Step::Read`, and once approved records file access on the turn.
+        s.map_mut().tiles.push(rustgis_engine::map::TileLayer::new(
+            "Local",
+            rustgis_engine::map::TileKind::PmTiles,
+            "/tmp/nonexistent-reload-tiles.pmtiles",
+        ));
+        assert!(!a.turn_touched_files(), "non-file reads must not mark turn_touched_files");
+        let reload_reply = json!({
             "choices": [{
                 "message": {
                     "role": "assistant",
                     "content": null,
                     "tool_calls": [{
-                        "id": "ph1",
+                        "id": "rt1",
                         "type": "function",
                         "function": {
                             "name": "run_command",
-                            "arguments": json!({"command": "layer.addPhotos", "params": {"folder": "/tmp"}}).to_string()
+                            "arguments": json!({"command": "map.reloadTiles", "params": {"index": 0}}).to_string()
                         }
                     }]
                 }
@@ -2569,11 +2576,21 @@ mod tests {
         assert_eq!(
             a.receive(
                 a.generation(),
-                Ok(HttpResponse { status: 200, body: photos_reply.to_string().into_bytes(), headers: vec![] }),
+                Ok(HttpResponse { status: 200, body: reload_reply.to_string().into_bytes(), headers: vec![] }),
                 &mut s
             ),
             Step::Confirm,
-            "layer.addPhotos must still require approval before background dispatch"
+            "map.reloadTiles must require approval before background dispatch"
         );
+        assert!(!a.turn_touched_files(), "unapproved call must not mark turn_touched_files");
+        let asked = a.asking().expect("pending approval for map.reloadTiles");
+        let step3 = a.decide(&asked, true, false, &mut s).expect("approval handled");
+        assert_eq!(step3, Step::Read, "approved map.reloadTiles must enter Step::Read");
+        assert!(a.turn_touched_files(), "approved map.reloadTiles must mark turn_touched_files on the background path");
+        let ahead3 = a.take_read().expect("pending reloadTiles read");
+        let done3 = ahead3.run(&rustgis_engine::analysis::control::Control::stoppable());
+        let step4 = a.finish_read(a.generation(), done3, &mut s);
+        assert!(matches!(step4, Step::Send(_)), "{step4:?}");
+        assert!(a.turn_touched_files(), "turn_touched_files must remain set after finish_read");
     }
 }

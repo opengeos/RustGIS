@@ -4506,5 +4506,22 @@ mod tests {
         assert_eq!(done["recording"], false);
         let task = app.session.project.tasks.iter().find(|t| t.name == "Recorded Field").expect("task created");
         assert!(task.steps.iter().any(|s| s.command == "edit.addField"), "{:?}", task.steps);
+
+        // Once a recording already holds the 200-step limit, a pending edit cannot append a step
+        // and must not block stopping.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let dummy = rustgis_engine::project::TaskStep {
+            title: "Step".into(),
+            instructions: String::new(),
+            command: "layer.color".into(),
+            params: json!({}),
+        };
+        app.ws.recording.as_mut().unwrap().resize(200, dummy);
+        let add2 = json!({"layer":"Countries", "name":"note2", "type":"text"});
+        assert_eq!(run(&mut app, "edit.addField", add2).unwrap()["started"], "Add Field");
+        assert!(recorded_running_name(&app).is_none(), "full 200-step recording must not block stopping");
+        let done = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap();
+        assert_eq!(done["recording"], false);
+        landed(&mut app, 60);
     }
 }
