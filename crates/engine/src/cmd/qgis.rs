@@ -3659,7 +3659,10 @@ pub(crate) fn style_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWo
 }
 
 /// `style.exportQgis`: a feature layer's look written as a QGIS layer style (`.qml`), saying
-/// what the style couldn't hold, each with its loss code (#882 piece 14a).
+/// what the style couldn't hold, each with its loss code (#882 piece 14a). It runs on the thread
+/// that runs it, without Cancel: its work is one pass over the renderer's classes (not the
+/// layer's features), stopped at the room it may take and at the 64 MiB ([`MAX_XML`]) a style is
+/// read back at, so it is as short as writing a style file (`style.save`).
 fn export_style(s: &mut Session, p: &Value) -> CmdResult {
     super::exports::file_command(s, "style.exportQgis", p, |s, out| {
         let (_, bytes, notes) = style_file(s, p, out)?;

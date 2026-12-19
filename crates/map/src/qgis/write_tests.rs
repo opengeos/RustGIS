@@ -251,6 +251,7 @@ fn every_setting_left_out_or_approximated_is_said() {
     l.display_filters = vec![crate::effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: "1 = 1".into() }];
     l.mask = Some("Areas".into());
     l.priority = 2;
+    l.definition_query = Some("kind <> 'sea'".into());
     l.renderer = Renderer::Unique {
         field: String::new(),
         classes: vec![
@@ -274,7 +275,15 @@ fn every_setting_left_out_or_approximated_is_said() {
     let written = write_style(&l).unwrap();
     let said = codes(&written);
     let has = |code: LossCode, start: &str| said.iter().any(|(c, t)| *c == Some(code) && t.starts_with(start));
-    for start in ["its merged features", "its extrusion", "its reference scale", "its display filters", "its mask", "its draw priority"] {
+    for start in [
+        "its merged features",
+        "its extrusion",
+        "its reference scale",
+        "its display filters",
+        "its mask",
+        "its draw priority",
+        "its definition query",
+    ] {
         assert!(has(LossCode::DroppedQgisExport, start), "{start}: {said:?}");
     }
     assert!(has(LossCode::ApproximatedQgisExport, "class values or labels with control characters"), "{said:?}");
@@ -282,6 +291,30 @@ fn every_setting_left_out_or_approximated_is_said() {
     // A class of the empty value would be QGIS's rest: left out, said.
     assert!(has(LossCode::DroppedQgisExport, "its class of the value \"\""), "{said:?}");
     assert_eq!(written.text.matches("<category value=\"\"").count(), 1, "the rest only: {}", written.text);
+
+    // A field whose name holds a character XML can't hold.
+    let mut f = layer(GeometryType::Point);
+    f.renderer = Renderer::Graduated {
+        field: "v\u{2}".into(),
+        breaks: vec![1.0],
+        symbols: vec![Symbol::default_for(GeometryType::Point, 0)],
+        ramp: Default::default(),
+        method: Default::default(),
+        min: 0.0,
+        classes: 1,
+        class_labels: Default::default(),
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+        off: Default::default(),
+    };
+    let written = write_style(&f).unwrap();
+    assert!(
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("characters XML can't hold")),
+        "{:?}",
+        codes(&written)
+    );
+    // A clean layer says nothing.
+    assert!(write_style(&layer(GeometryType::Point)).unwrap().notes.is_empty());
 
     // An image marker is written as a circle.
     let mut p = layer(GeometryType::Point);
@@ -295,16 +328,25 @@ fn every_setting_left_out_or_approximated_is_said() {
     assert!(written.text.contains("<Option name=\"name\" type=\"QString\" value=\"circle\"/>"), "{}", written.text);
 }
 
-/// A dash pattern of an odd count of steps is drawn twice over: written so, it reads back as drawn.
+/// Odd dash patterns (drawn twice over, as QGIS draws them too) are written twice over: three
+/// steps as six, five and seven as ten and fourteen (past the eight a pattern holds). They read
+/// back as the pattern once, which RustGIS doubles and draws the same.
 #[test]
-fn an_odd_dash_pattern_is_written_as_drawn() {
-    let mut l = layer(GeometryType::Polyline);
-    let dash = Dash::new(&[6.0, 3.0, 1.5]).unwrap();
-    l.line_strokes = vec![LineStroke { dash: Some(dash), ..LineStroke::default() }];
-    let (back, _) = round_trip(&l);
-    let steps: Vec<f32> = back.line_strokes.iter().find_map(|s| s.dash).map(|d| d.steps().to_vec()).unwrap_or_default();
-    assert_eq!(steps.len(), 6, "{steps:?}");
-    assert!(steps.iter().zip(dash.even_steps()).all(|(a, b)| close(*a, b)), "{steps:?}");
+fn odd_dash_patterns_are_written_as_drawn() {
+    for steps in [&[6.0, 3.0, 1.5][..], &[6.0, 3.0, 2.0, 3.0, 1.0], &[6.0, 3.0, 2.0, 3.0, 1.0, 2.0, 4.0]] {
+        let mut l = layer(GeometryType::Polyline);
+        let dash = Dash::new(steps).unwrap();
+        l.line_strokes = vec![LineStroke { dash: Some(dash), ..LineStroke::default() }];
+        let written = write_style(&l).unwrap();
+        let at = written.text.find("name=\"customdash\"").expect("a custom dash");
+        let value = written.text[at..].split("value=\"").nth(1).and_then(|v| v.split('"').next()).unwrap_or_default();
+        assert_eq!(value.split(';').count(), 2 * steps.len(), "{value}");
+        let (back, report) = round_trip(&l);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        let read: Vec<f32> = back.line_strokes.iter().find_map(|s| s.dash).map(|d| d.steps().to_vec()).unwrap_or_default();
+        assert_eq!(read.len(), steps.len(), "{read:?}");
+        assert!(read.iter().zip(steps).all(|(a, b)| close(*a, *b)), "{read:?}");
+    }
 }
 
 /// A style past the room it may take is stopped, not written whole.

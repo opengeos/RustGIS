@@ -338,7 +338,7 @@ loss_codes! {
     DroppedQgisExport => (
         "dropped.qgis-export",
         Dropped,
-        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, classes of an empty value, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, points' stacked marks, lines of markers, arrow lines, gradient and shapeburst fills), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).",
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, classes of an empty value, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, definition queries and time windows, points' stacked marks, lines of markers, arrow lines, gradient and shapeburst fills), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).",
         "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.",
     ),
     DroppedArrowLine => (
@@ -740,7 +740,7 @@ loss_codes! {
     ApproximatedQgisExport => (
         "approximated.qgis-export",
         Approximated,
-        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, or class values and labels written without the characters XML can't hold.",
+        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, or class values, labels and field names written without the characters XML can't hold.",
         "Check the layer in QGIS after loading the style, and set the part the notice names by hand there.",
     ),
     ApproximatedServiceStyle => (

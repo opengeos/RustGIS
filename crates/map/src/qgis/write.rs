@@ -142,6 +142,9 @@ fn left_out(layer: &Layer, said: &mut Said) {
     if layer.mask.is_some() || layer.raster_mask.is_some() {
         said.dropped("its mask, which a QGIS style written by RustGIS doesn't hold yet");
     }
+    if layer.definition_query.is_some() || layer.time.is_some() {
+        said.dropped("its definition query or time window, which filter the features drawn, and which a QGIS style doesn't hold");
+    }
     if layer.priority != 0 {
         said.dropped("its draw priority above other layers, which a QGIS style has no setting for");
     }
@@ -317,6 +320,9 @@ fn draws(g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer
 fn quoted_field(field: &str, said: &mut Said) -> String {
     if field.contains('"') {
         said.approximated(format!("its classes by the field {field}, whose name QGIS can't read with its double quote"));
+    }
+    if field.chars().any(|c| !xml_char(c)) {
+        said.approximated("its classes by a field whose name holds characters XML can't hold, written without them");
     }
     format!("\"{field}\"")
 }
