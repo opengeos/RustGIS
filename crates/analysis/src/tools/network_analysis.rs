@@ -543,8 +543,11 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
     let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
     // Conservative pre-allocation + running budget check for the destination index (`at_node`,
     // `on_segment`, and component maps) so millions of destinations refuse before allocating past
-    // `budget`.
-    let dest_index_est = destinations.len().saturating_mul(2 * size_of::<(usize, f64)>() + size_of::<usize>() + 48);
+    // `budget`, accounting for minimum 4-element `Vec` allocations and 2x `HashMap` resize peaks.
+    let per_dest_worst = 2 * (2 * (size_of::<(usize, Vec<(usize, f64)>)>() + 8) + 4 * size_of::<(usize, f64)>())
+        + (2 * (size_of::<(usize, Vec<usize>)>() + 8) + 4 * size_of::<usize>())
+        + 2 * (2 * (size_of::<(u32, usize)>() + 8));
+    let dest_index_est = destinations.len().saturating_mul(per_dest_worst);
     if graph.bytes().saturating_add(dest_index_est) >= budget {
         return Err(format!(
             "{TOOL}: the destinations exceed the memory budget for the OD matrix; filter destinations or clip the network first"
@@ -589,15 +592,15 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
         let before_cap = vs.capacity();
         vs.push(j);
         on_seg_vec_cap = on_seg_vec_cap.saturating_add(vs.capacity().saturating_sub(before_cap));
-        if (j & 1023) == 1023 {
+        if (j & 63) == 63 {
             let running = at_node
                 .capacity()
-                .saturating_mul(size_of::<(usize, Vec<(usize, f64)>)>() + 8)
+                .saturating_mul(2 * (size_of::<(usize, Vec<(usize, f64)>)>() + 8))
                 .saturating_add(at_node_vec_cap.saturating_mul(size_of::<(usize, f64)>()))
-                .saturating_add(on_segment.capacity().saturating_mul(size_of::<(usize, Vec<usize>)>() + 8))
+                .saturating_add(on_segment.capacity().saturating_mul(2 * (size_of::<(usize, Vec<usize>)>() + 8)))
                 .saturating_add(on_seg_vec_cap.saturating_mul(size_of::<usize>()))
-                .saturating_add(comp_dest_count.capacity().saturating_mul(size_of::<(u32, usize)>() + 8))
-                .saturating_add(comp_target_nodes.capacity().saturating_mul(size_of::<(u32, usize)>() + 8));
+                .saturating_add(comp_dest_count.capacity().saturating_mul(2 * (size_of::<(u32, usize)>() + 8)))
+                .saturating_add(comp_target_nodes.capacity().saturating_mul(2 * (size_of::<(u32, usize)>() + 8)));
             if graph.bytes().saturating_add(running) >= budget {
                 return Err(format!(
                     "{TOOL}: the destinations exceed the memory budget for the OD matrix; filter destinations or clip the network first"
