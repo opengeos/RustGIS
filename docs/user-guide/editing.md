@@ -316,16 +316,22 @@ New box widths/heights and circle radii are then expressed in source-image pixel
 image coordinates may appear elliptical on the map; a rectangle may appear skewed. The image is
 not resampled by this choice, and shapes are not clipped to its boundary.
 
-Choose a non-image grid to draw in map coordinates instead; its units are not ground-distance
-metres. Choosing **No image** uses the first supported grid in this order: the target layer's
-supported projected EPSG grid; for a geographic layer, the map's supported projected EPSG grid
-other than Web Mercator; Web Mercator grid metres. The first two must be supported construction
+Choose a non-image grid to draw in map coordinates instead. Choosing **No image** uses the first
+supported grid in this order: the target layer's supported projected EPSG grid; for a geographic
+layer, the map's supported projected EPSG grid other than Web Mercator; for a geographic layer on
+any other map, the WGS 84 UTM zone around the centre of the view; Web Mercator grid metres. The first two must be supported construction
 grids. A projected layer held in a supported EPSG system uses **Layer's own grid**. It has one grid unit per unit of the layer's
 system, with y down (a grid x is the system's x and a grid y minus its y, whichever way its axes
 point). Shapes built in it are written in the layer's own coordinates as built, with no conversion.
 A geographic layer on a supported projected map other than Web Mercator uses **Map's grid**.
-Otherwise it uses **Web Mercator grid metres**. When either **Layer's own grid** or **Map's grid**
-applies, the grid dropdown offers only that non-image choice, not Web Mercator grid metres; a
+A geographic layer on a map in Web Mercator or longitude/latitude uses **Ground metres**: the WGS
+84 UTM zone (EPSG 326xx or 327xx) around the centre of the view when the shape is started, so a
+typed size is ground metres, within about 0.1% for a shape inside that zone. The zone is fixed with
+the shape; a shape drawn far from the view's zone (zoomed out over many degrees) is measured in it
+all the same, and the grid's name says which zone it is. Only with no view yet, or a view centred
+north of 84° N or south of 80° S, it uses **Web Mercator grid metres**, which are not ground metres.
+When **Layer's own grid**, **Map's grid** or **Ground metres** applies, the grid dropdown offers
+only that non-image choice, not Web Mercator grid metres; a
 command can still request Web Mercator with `"frame": {"epsg": 3857}`. Under Edit, the same choices
 are in Editing → New shape grid when a circle or rotated box tool is active. Grid changes affect new
 shapes; existing shapes retain their own construction grid when moved, resized or rotated.
@@ -545,7 +551,8 @@ The existing **Editing** pane opens with centre X/Y, radius and polygon toleranc
 
 The interactive tool uses the same flat Earth view and frozen construction grids as Rotated Box. It
 uses the first supported grid in this order: the layer's projected grid; for a geographic layer, the
-map's projected EPSG grid other than Web Mercator; Web Mercator grid metres. These are **not ground
+map's projected EPSG grid other than Web Mercator, else the WGS 84 UTM zone around the centre of
+the view (ground metres, as for Rotated Box); Web Mercator grid metres, which are **not ground
 metres**. A direct `edit.addCircle` call without `circle.frame` uses Web Mercator grid metres.
 Scripts may supply `circle.frame` from an original GeoTIFF grid via `box_edit::Frame::from_grid`;
 centre, radius and tolerance then use original image pixels, including rotated or skewed grids. A
