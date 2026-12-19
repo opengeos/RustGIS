@@ -2404,10 +2404,21 @@ fn and_text(mut parts: Vec<NoticeText>) -> NoticeText {
     }
 }
 
-/// Joins independently translatable phrases, naming at most [`NoticeText::list_capped`]'s cap
-/// and counting the rest so a layer with many label classes stays bounded in recursion depth.
+/// Joins independently translatable phrases with `; `, naming at most 5 and counting the rest
+/// so a layer with many label classes stays bounded in recursion depth.
 fn semi_text(items: impl IntoIterator<Item = NoticeText>) -> NoticeText {
-    NoticeText::list_capped(items.into_iter().collect())
+    const CAP: usize = 5;
+    let items: Vec<NoticeText> = items.into_iter().collect();
+    let total = items.len();
+    let list = items
+        .into_iter()
+        .take(CAP)
+        .reduce(|acc, item| NoticeText::format("{a}; {b}", [("a", acc), ("b", item)]))
+        .unwrap_or_else(|| String::new().into());
+    match total.saturating_sub(CAP) {
+        0 => list,
+        more => NoticeText::format("{list}; {count} more", [("list", list), ("count", more.to_string().into())]),
+    }
 }
 
 pub(crate) type TableHandler = fn(&mut Session, &Json) -> CmdResult;
