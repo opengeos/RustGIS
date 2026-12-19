@@ -27,9 +27,10 @@ pub struct Reads {
     /// Scoped cancellations deliver their callbacks on the next landing pass, after the UI
     /// has replaced the old request, rather than dropping waiting completions silently.
     cancelled: VecDeque<Asked>,
-    /// Add Data asked for while a project is read to open, by its parameters: asked for once the
-    /// project opens, in it ([`follow_open`]), or said not added if it doesn't.
-    after_open: Vec<(String, Value)>,
+    /// Add Data asked for while a project is read to open, by its parameters and optional
+    /// completion: asked for once the project opens, in it ([`follow_open`]), or said not added if
+    /// it doesn't.
+    after_open: Vec<(String, Value, Option<Completion>)>,
     /// The start-up view (a shell's projection and extent) for the start-up project being read:
     /// set once it opens, as the start sets it, and dropped without a word if it doesn't.
     start_view: Vec<(String, Value)>,
@@ -298,8 +299,9 @@ fn run_presented(
     }
     // Data asked for while a project opens is for that project: asked for there once it opens, as
     // what is asked for in one project may not land in another ([`follow_open`]).
-    if command == "layer.addData" && then.is_none() && presentation.is_none() && opening(app) {
-        return hold_for_open(app, command, p);
+    let holds_after_open = then.is_none() || matches!(then, Some(Completion::DelimitedText(_)));
+    if command == "layer.addData" && holds_after_open && presentation.is_none() && opening(app) {
+        return hold_for_open_with(app, command, p, then);
     }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
@@ -1138,17 +1140,21 @@ fn follow_open(app: &mut RustGisApp, was: u64) {
         }
         app.session.clear_history();
     }
-    for (command, p) in std::mem::take(&mut app.reads.after_open) {
+    for (command, p, then) in std::mem::take(&mut app.reads.after_open) {
         // Asked for as it was, now in the opened project: Add Data read on its thread, as the
         // interface asks for it, the others by the route `run` gives them. A refusal says why itself.
-        let _ = if command == "layer.addData" { run(app, "layer.addData", p) } else { app.run(&command, p) };
+        let _ = if command == "layer.addData" { run_presented(app, "layer.addData", p, then, None, None) } else { app.run(&command, p) };
     }
 }
 
 /// Data asked for while a project opens: held, and asked for in the project once it opens
 /// ([`follow_open`]), as what is asked for in one project may not land in another.
 pub(crate) fn hold_for_open(app: &mut RustGisApp, command: &str, p: Value) -> Result<Value, String> {
-    app.reads.after_open.push((command.to_string(), p));
+    hold_for_open_with(app, command, p, None)
+}
+
+fn hold_for_open_with(app: &mut RustGisApp, command: &str, p: Value, then: Option<Completion>) -> Result<Value, String> {
+    app.reads.after_open.push((command.to_string(), p, then));
     Ok(json!({"waiting": app.reads.after_open.len(), "afterOpen": true}))
 }
 
@@ -1169,7 +1175,8 @@ fn left_after_open(app: &mut RustGisApp) {
 /// says how much.
 fn drop_after_open(app: &mut RustGisApp) {
     app.reads.start_view.clear();
-    let n = std::mem::take(&mut app.reads.after_open).len() + crate::layerchooser::open_not_landed(app);
+    let dropped = std::mem::take(&mut app.reads.after_open);
+    let n = dropped.len() + crate::layerchooser::open_not_landed(app);
     if n == 0 {
         return;
     }
@@ -1181,7 +1188,10 @@ fn drop_after_open(app: &mut RustGisApp) {
             &[("n", &n.to_string())],
         )
     };
-    app.session.notify(text, false);
+    app.session.notify(text.clone(), false);
+    for (_, _, then) in dropped {
+        not_run(app, then, text.clone());
+    }
 }
 
 /// Whether a project is being read to open, or waits to be.
