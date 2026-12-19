@@ -177,7 +177,7 @@ mod desktop {
         }
     }
 
-    /// The outcome of handling one requested item in [`one`].
+    /// Outcome of handling one requested item in [`one`].
     enum ItemOutcome {
         /// Another item in this same run already resolved to the same destination file.
         Duplicate,
@@ -185,6 +185,43 @@ mod desktop {
         Reused { path: PathBuf, cut: bool, entry: Value },
         /// Downloaded into a private temporary file beside its destination, awaiting commit.
         Staged { staged: rustgis_data::io::StagedWrite, cut: bool, entry: Value },
+    }
+
+    /// Error from [`one`]: either one item failed or the destination folder/volume itself cannot
+    /// support atomic downloads (aborting the whole run before fetching missing tiles).
+    enum OneError {
+        Item(Option<String>, String),
+        Fatal(String),
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static ATOMIC_PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Probes once per run that `folder` supports atomic no-clobber file creation before writing a
+    /// new list or fetching the first missing tile, leaving reuse-only runs free to succeed even
+    /// in a read-only folder (#4795).
+    fn ensure_atomic_folder(folder: &Path, checked: &mut bool) -> Result<(), String> {
+        if *checked {
+            return Ok(());
+        }
+        #[cfg(test)]
+        ATOMIC_PROBE_CALLS.with(|c| c.set(c.get() + 1));
+        rustgis_data::io::check_atomic_new_file(folder).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Unsupported {
+                format!(
+                    "cannot save STAC downloads to {}: this volume does not support atomic no-clobber file creation (such as FAT32, exFAT, or some network shares); choose a folder on a local NTFS, APFS, or Linux filesystem instead ({e})",
+                    folder.display()
+                )
+            } else if rustgis_data::open_guard::refusal(&e) {
+                e.to_string()
+            } else {
+                format!("{}: {e}", folder.display())
+            }
+        })?;
+        *checked = true;
+        Ok(())
     }
 
     fn download(
@@ -216,26 +253,18 @@ mod desktop {
                 Err(e) => return Err(format!("{}: {e}", dir.display())),
             }
         }
-        // Verify before fetching any tile that the destination volume supports atomic no-clobber
-        // file creation so unsupported volumes (FAT32/exFAT, some network shares) fail fast with
-        // an actionable message instead of failing after downloading (#4795).
-        rustgis_data::io::check_atomic_new_file(folder).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::Unsupported {
-                format!(
-                    "cannot save STAC downloads to {}: this volume does not support atomic no-clobber file creation (such as FAT32, exFAT, or some network shares); choose a folder on a local NTFS, APFS, or Linux filesystem instead ({e})",
-                    folder.display()
-                )
-            } else if rustgis_data::open_guard::refusal(&e) {
-                e.to_string()
-            } else {
-                format!("{}: {e}", folder.display())
-            }
-        })?;
+        // Probe upfront only when a new list file will definitely be installed via no-clobber
+        // commit; otherwise defer until the first missing tile is about to be downloaded so a
+        // reuse-only run without a list still succeeds in a read-only folder (#4795).
+        let mut atomic_checked = false;
+        if matches!(initial_list_target, Some(ListTarget::New)) {
+            ensure_atomic_folder(folder, &mut atomic_checked)?;
+        }
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
         let (mut reused_existing, mut shortened) = (0usize, 0usize);
         for (n, given) in items.iter().enumerate() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            match one(given, asset, folder, anonymous, login, &files) {
+            match one(given, asset, folder, anonymous, login, &files, &mut atomic_checked) {
                 Ok(ItemOutcome::Duplicate) => {}
                 Ok(ItemOutcome::Reused { path, cut, entry }) => {
                     reused_existing += 1;
@@ -249,7 +278,8 @@ mod desktop {
                     entries.push(entry);
                     shortened += usize::from(cut);
                 }
-                Err((name, why)) => failed.push(format!("{}: {why}", name.unwrap_or_else(|| format!("item {}", n + 1)))),
+                Err(OneError::Fatal(why)) => return Err(why),
+                Err(OneError::Item(name, why)) => failed.push(format!("{}: {why}", name.unwrap_or_else(|| format!("item {}", n + 1)))),
             }
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         }
@@ -373,7 +403,8 @@ mod desktop {
         anonymous: bool,
         login: Option<&Carried>,
         seen: &[String],
-    ) -> Result<ItemOutcome, (Option<String>, String)> {
+        atomic_checked: &mut bool,
+    ) -> Result<ItemOutcome, OneError> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
         let mut wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
         // An item's address at the connection's own origin is read with its login, normalized as `stac::item` trims it.
@@ -381,11 +412,11 @@ mod desktop {
             && let Some(slot) = wrapped.get_mut("url")
             && let Some(url) = slot.as_str().map(str::trim).filter(|u| !u.is_empty())
         {
-            let bound = login.bind(url).map_err(|e| (None, e))?;
+            let bound = login.bind(url).map_err(|e| OneError::Item(None, e))?;
             *slot = json!(bound);
         }
-        let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| (None, e))?;
-        let fail = |e: String| (Some(item.id.clone()), e);
+        let item = crate::cmd::stac::item(&wrapped, anonymous).map_err(|e| OneError::Item(None, e))?;
+        let fail = |e: String| OneError::Item(Some(item.id.clone()), e);
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
         let item_asset = parse_asset_key(given).map_err(fail)?.or(asset);
         let (key, href) = item.asset_href(item_asset).map_err(fail)?;
@@ -411,6 +442,9 @@ mod desktop {
             }
             Err(error) => return Err(fail(format!("{}: {error}", path.display()))),
         }
+        // Only now that a missing tile must be written: verify the folder/volume supports atomic
+        // no-clobber installation before signing or fetching the tile from the network (#4795).
+        ensure_atomic_folder(folder, atomic_checked).map_err(OneError::Fatal)?;
         rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
         let signed = match login {
@@ -1287,6 +1321,94 @@ mod desktop {
             let done = download_work(&s, &json!({"items": [u.clone(), u], "folder": folder})).unwrap()().unwrap();
             assert_eq!((done.answer["downloaded"].as_u64(), done.answer["reused"].as_u64()), (Some(1), Some(0)));
             assert_eq!(tif_requests.load(Ordering::Relaxed), 1, "duplicate asset was fetched twice");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// A reuse-only run with no `list` does not probe or write into the destination folder, so
+        /// it succeeds even when the folder is read-only; new lists and missing tiles probe once
+        /// before downloading, while replacing an existing list with all tiles reused skips the
+        /// no-clobber probe (#4795).
+        #[test]
+        fn reuse_only_run_succeeds_without_writing_to_read_only_folder() {
+            let reset_probes = || ATOMIC_PROBE_CALLS.with(|c| c.set(0));
+            let probe_count = || ATOMIC_PROBE_CALLS.with(std::cell::Cell::get);
+
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-readonly-reuse-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let (reached, _) = mpsc::channel();
+            let (_, go) = mpsc::channel();
+            let tif_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server = serve_with(&["first", "second"], "", 2 << 20, reached, go, None, Some(tif_requests.clone()));
+            let s = Session::new(crate::Project::default());
+            let first = json!({"url": format!("{}/first.json", server.base)});
+            let second = json!({"url": format!("{}/second.json", server.base)});
+
+            // 1. Initial download of a missing tile probes once before fetching.
+            reset_probes();
+            let initial = download_work(&s, &json!({"items": [first.clone()], "folder": folder})).unwrap()().unwrap();
+            assert_eq!((initial.answer["downloaded"].as_u64(), initial.answer["reused"].as_u64()), (Some(1), Some(0)));
+            assert_eq!(tif_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(probe_count(), 1, "missing tile must trigger exactly one capability probe");
+
+            // 2. Writing a brand-new list (`ListTarget::New`) with all tiles reused probes upfront once.
+            reset_probes();
+            let new_list =
+                download_work(&s, &json!({"items": [first.clone()], "folder": folder, "list": "mosaic.json"})).unwrap()().unwrap();
+            assert_eq!((new_list.answer["downloaded"].as_u64(), new_list.answer["reused"].as_u64()), (Some(0), Some(1)));
+            assert_eq!(probe_count(), 1, "new list must probe upfront once");
+
+            // 3. Replacing an existing list (`ListTarget::Existing`) with all tiles reused skips the no-clobber probe.
+            reset_probes();
+            let existing_list =
+                download_work(&s, &json!({"items": [first.clone()], "folder": folder, "list": "mosaic.json"})).unwrap()().unwrap();
+            assert_eq!((existing_list.answer["downloaded"].as_u64(), existing_list.answer["reused"].as_u64()), (Some(0), Some(1)));
+            assert_eq!(probe_count(), 0, "replacing an existing list with all tiles reused needs no no-clobber probe");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
+
+            // 4. Re-running with only the already-present tile and no list performs 0 probes and succeeds even read-only.
+            reset_probes();
+            let reused = download_work(&s, &json!({"items": [first.clone()], "folder": folder})).unwrap()().unwrap();
+            assert_eq!((reused.answer["downloaded"].as_u64(), reused.answer["reused"].as_u64()), (Some(0), Some(1)));
+            assert_eq!(tif_requests.load(Ordering::Relaxed), 1, "reuse-only run should not re-fetch");
+            assert_eq!(probe_count(), 0, "reuse-only run with no list must not probe the folder");
+
+            // 5. On Unix (when not running as root), requesting a missing tile in the read-only folder
+            //    fails fast at the capability probe before fetching `second.tif`.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let probe = folder.join(".ro-check");
+                let enforces_readonly = match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&probe);
+                        false
+                    }
+                    Err(_) => true,
+                };
+                if enforces_readonly {
+                    reset_probes();
+                    let Err(err) = download_work(&s, &json!({"items": [first.clone(), second.clone()], "folder": folder})).unwrap()()
+                    else {
+                        panic!("expected read-only folder refusal for missing tile");
+                    };
+                    assert!(err.contains(&folder.display().to_string()), "{err}");
+                    assert_eq!(probe_count(), 1);
+                    assert_eq!(tif_requests.load(Ordering::Relaxed), 1, "missing tile should not be fetched when folder is read-only");
+                }
+                let _ = std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755));
+            }
+
+            // 6. When writable again, downloading a second missing tile probes once (not per item).
+            reset_probes();
+            let added = download_work(&s, &json!({"items": [first, second], "folder": folder})).unwrap()().unwrap();
+            assert_eq!((added.answer["downloaded"].as_u64(), added.answer["reused"].as_u64()), (Some(1), Some(1)));
+            assert_eq!(probe_count(), 1);
+            assert_eq!(tif_requests.load(Ordering::Relaxed), 2);
             let _ = std::fs::remove_dir_all(&folder);
         }
     }

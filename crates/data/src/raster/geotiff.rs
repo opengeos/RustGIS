@@ -1869,6 +1869,16 @@ fn decimate<R: Read + Seek>(
     Ok((bands, data_type, rounded))
 }
 
+/// Records a parallel worker error, allowing an open-guard refusal to supersede an earlier
+/// non-refusal error while never overwriting an existing open-guard refusal (#4795).
+#[cfg(not(target_arch = "wasm32"))]
+fn record_parallel_failure(slot: &mut Option<DataError>, error: DataError) {
+    let is_refusal = |e: &DataError| matches!(e, DataError::Io(io) if crate::open_guard::refusal(io));
+    if slot.as_ref().is_none_or(|prev| !is_refusal(prev) && is_refusal(&error)) {
+        *slot = Some(error);
+    }
+}
+
 /// [`decimate`] on `threads` threads, each with its own decoder taking the next chunk in turn.
 #[cfg(not(target_arch = "wasm32"))]
 fn decimate_parallel(
@@ -1900,7 +1910,7 @@ fn decimate_parallel(
     let fail = |e: DataError| {
         failed.store(true, Ordering::Relaxed);
         if let Ok(mut f) = failure.lock() {
-            f.get_or_insert(e);
+            record_parallel_failure(&mut f, e);
         }
     };
     let open_guard = crate::open_guard::current();
@@ -2337,6 +2347,13 @@ fn read_file_revision_part(
         reader(std::io::BufReader::new(file))
     };
     let decoded = reader(std::io::BufReader::new(file)).map_err(err).and_then(|r| read_image(r, name, max, Some(&open), pam, asked, part));
+    // Preserve an open-guard refusal as a typed I/O error rather than masking it behind the
+    // post-read revision check if the path changed to a protected target mid-read (#4795).
+    if let Err(DataError::Io(io)) = &decoded
+        && crate::open_guard::refusal(io)
+    {
+        return decoded;
+    }
     // A file cut short while it is read fails to decode: the revision says whether that was a
     // change to wait out (Cancel is said as itself).
     if let Ok(original) = &revision
@@ -8150,6 +8167,112 @@ mod tests {
                     let (x, y) = ((i % w as usize) as i64, (i / w as usize) as i64);
                     assert_eq!(mback.value(b, x, y), multi.is_valid(v).then_some(v), "multi {dt:?} band {b} at ({x}, {y})");
                 }
+            }
+        }
+    }
+
+    /// Parallel GeoTIFF workers inherit the active open guard, a guard refusal supersedes any
+    /// non-refusal worker error in either insertion order, and `read_file_revision_part` preserves
+    /// that refusal even when the on-disk file's revision also changed (#4795).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_open_guard_refusal_supersedes_decode_and_revision_errors() {
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        // Build a 16x16 GeoTIFF with 16 single-row strips so multi-chunk parallel decimation runs.
+        let mut encoded = Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut encoded).unwrap();
+            let mut img = enc.new_image::<colortype::Gray8>(16, 16).unwrap();
+            img.rows_per_strip(1).unwrap();
+            img.encoder().write_tag(Tag::ModelPixelScaleTag, &[1.0, 1.0, 0.0][..]).unwrap();
+            img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 0.0, 16.0, 0.0][..]).unwrap();
+            let pixels: Vec<u8> = (0u8..=255).collect();
+            img.write_data(&pixels).unwrap();
+        }
+        let bytes = encoded.into_inner();
+
+        let dir = tempfile::Builder::new().prefix("rustgis-geotiff-guard-").tempdir().unwrap();
+        let protected = dir.path().join("protected");
+        std::fs::create_dir_all(&protected).unwrap();
+        let secret = protected.join("tile.tif");
+        std::fs::write(&secret, b"different-revision-bytes").unwrap();
+        let roots = vec![protected.clone(), std::fs::canonicalize(&protected).unwrap()];
+        let guard = crate::open_guard::Guard::new(roots.clone(), std::slice::from_ref(&secret), "run it yourself");
+
+        // 1. Deterministic insertion-order check on `record_parallel_failure`: a refusal replaces
+        //    an earlier non-refusal error, and a later non-refusal error never replaces a refusal.
+        let refusal_err = || {
+            let io_err = crate::open_guard::with_guard(Some(guard.clone()), || crate::open_guard::check(&secret)).unwrap_err();
+            assert!(crate::open_guard::refusal(&io_err));
+            DataError::Io(io_err)
+        };
+        let mut slot = None;
+        record_parallel_failure(&mut slot, err("ordinary decode error"));
+        record_parallel_failure(&mut slot, refusal_err());
+        assert!(matches!(slot, Some(DataError::Io(ref io_err)) if crate::open_guard::refusal(io_err)));
+        record_parallel_failure(&mut slot, err("later ordinary error"));
+        assert!(matches!(slot, Some(DataError::Io(ref io_err)) if crate::open_guard::refusal(io_err)));
+
+        // 2. Worker thread inherits the calling thread's open guard inside `decimate_parallel`
+        //    and returns the refusal as `DataError::Io` (zero sleeps: caller waits on worker flag).
+        let mut dec = Decoder::new(Cursor::new(&bytes)).unwrap();
+        let chunks = Chunks::new(&mut dec, 16, 16, 1, false);
+        let caller = std::thread::current().id();
+        let worker_checked = AtomicBool::new(false);
+        let got = crate::open_guard::with_guard(Some(guard.clone()), || {
+            let open = || -> std::io::Result<Reader<'static>> {
+                if std::thread::current().id() == caller {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !worker_checked.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    return Err(std::io::Error::other("ordinary caller error"));
+                }
+                let res = crate::open_guard::check(&secret);
+                worker_checked.store(true, Ordering::Release);
+                res?;
+                reader(Cursor::new(bytes.clone()))
+            };
+            decimate_parallel(
+                chunks,
+                vec![vec![f32::NAN; 16]],
+                "UInt8",
+                4,
+                Span::whole(4, 4),
+                Uncounted::new(None, None),
+                2,
+                &open,
+                0,
+                Limits::default(),
+                &super::super::lerc::Table::default(),
+                &[0.0],
+            )
+        });
+        assert!(worker_checked.load(Ordering::Acquire), "worker thread should have executed open()");
+        match got {
+            Err(DataError::Io(io_err)) => assert!(crate::open_guard::refusal(&io_err), "expected open_guard refusal, got: {io_err}"),
+            other => panic!("expected open_guard Io refusal, got: {other:?}"),
+        }
+
+        // 3. `read_file_revision_part` preserves a worker open-guard refusal instead of masking it
+        //    with a post-read revision error when `path` points at a protected file whose revision
+        //    differs from the already-opened handle.
+        if crate::threads::max() > 1 {
+            let original = dir.path().join("original.tif");
+            std::fs::write(&original, &bytes).unwrap();
+            let file = std::fs::File::open(&original).unwrap();
+            let revision = super::super::file_revision::FileRevision::capture(&file.metadata().unwrap()).unwrap();
+            let part = super::super::Part::new(0.0, 0.0, 1.0, 1.0).unwrap();
+            let res = crate::open_guard::with_guard(Some(guard), || {
+                read_file_revision_part(&secret, "tile", None, file, Ok(revision), Some(part), 16, None)
+            });
+            match res {
+                Err(DataError::Io(io_err)) => assert!(crate::open_guard::refusal(&io_err), "expected open_guard refusal, got: {io_err}"),
+                Ok(_) => panic!("expected open_guard Io refusal, got Ok"),
+                Err(other) => panic!("expected open_guard Io refusal, got: {other}"),
             }
         }
     }
