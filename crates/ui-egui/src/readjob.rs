@@ -159,6 +159,7 @@ enum Completion {
     WorkflowGeoref(u64),
     ImageGrid(u64),
     InfoChart(u64),
+    DelimitedText(Box<crate::dialogs::CsvRetry>),
 }
 impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
@@ -175,6 +176,7 @@ impl Completion {
             Self::WorkflowGeoref(request) => crate::analysispane::georef_ran(app, request, result),
             Self::InfoChart(request) => crate::infocharts::landed(app, request, result),
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
+            Self::DelimitedText(retry) => crate::dialogs::csv_add_landed(app, *retry, result),
         }
     }
 }
@@ -257,6 +259,12 @@ pub(crate) fn run_info_chart(app: &mut RustGisApp, p: Value, request: Option<u64
 /// Original grid lookup shares the read queue and carries its request through every outcome.
 pub(crate) fn run_image_grid(app: &mut RustGisApp, p: Value, request: u64) -> Result<Value, String> {
     run_presented(app, "raster.imageGrid", p, Some(Completion::ImageGrid(request)), None, None)
+}
+
+/// Runs Add Delimited Text's `layer.addData` through the read queue and restores the dialog's
+/// file, explicit column picks, CRS, and separator if the background read fails.
+pub(crate) fn run_delimited_text(app: &mut RustGisApp, p: Value, retry: crate::dialogs::CsvRetry) -> Result<Value, String> {
+    run_presented(app, "layer.addData", p, Some(Completion::DelimitedText(Box::new(retry))), None, None)
 }
 
 /// Keeps a service layer's title and connection display name outside recorded parameters
