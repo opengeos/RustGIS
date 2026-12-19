@@ -27315,6 +27315,50 @@ fn lidar_point_clouds() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A virtual point cloud opens as one point cloud layer, kept in a project by the list's path; a
+/// tile that isn't there is said, and an upload of the list alone is refused.
+#[test]
+fn lidar_virtual_point_cloud() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-vpc-engine-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.las"), las_bytes(&[(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)])).unwrap();
+    std::fs::write(dir.join("b.las"), las_bytes(&[(10.5, 50.5, 320.0, 2)])).unwrap();
+    let list = |hrefs: &[&str]| {
+        let features: Vec<_> = hrefs.iter().map(|h| json!({"type": "Feature", "assets": {"data": {"href": h}}})).collect();
+        json!({"type": "FeatureCollection", "features": features}).to_string()
+    };
+    let path = dir.join("county.vpc");
+    std::fs::write(&path, list(&["./a.las", "./b.las"])).unwrap();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(r["streamed"], true, "{r}");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
+    let layer = s.map().layer_by_name("county").unwrap();
+    assert!(matches!(&layer.renderer, rustgis_map::Renderer::Unique { field, .. } if field == "classification"), "{:?}", layer.renderer);
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert!(text.contains("county.vpc") && text.len() < 20_000, "{}", text.len());
+    let mut t = Session::new(Project::default());
+    t.run("project.openText", &json!({"text": text})).unwrap();
+    t.run("layer.zoomTo", &json!({"layer": "county"})).unwrap();
+    let info = t.run("info.project", &json!({"nameFilter": "county"})).unwrap();
+    assert_eq!(info["layers"][0]["features"], 3, "{info}");
+    // A tile that isn't there: the others are shown, and it is said.
+    std::fs::write(&path, list(&["./a.las", "./gone.las"])).unwrap();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let notices = s.notices_since(mark);
+    let left: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+    assert!(left.len() == 1 && left[0].text.contains("gone.las"), "{notices:?}");
+    let data = base64::engine::general_purpose::STANDARD.encode(list(&["./a.las"]));
+    let why = s.run("layer.addDataBytes", &json!({"fileName": "county.vpc", "data": data})).unwrap_err();
+    assert!(why.contains("by its path"), "{why}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn crs_identifier_error_codes_reach_command_results() {
     use rustgis_data::error::ErrorCode;
