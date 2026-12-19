@@ -759,8 +759,9 @@ keep their current selection when opening the map menu.
 1. Choose Circle or Rotated Box and a construction grid. The shape defaults to the active Circle or
    Rotated Box tool when opening conversion; other tools default to Circle. The app uses the first
    supported grid in this order: the layer's projected grid; for a geographic layer, the map's
-   projected EPSG grid other than Web Mercator; Web Mercator grid metres. These are not ground
-   metres. A direct `edit.previewShapeConversion` call without `frame` uses the layer's supported
+   projected EPSG grid other than Web Mercator, else, on a Web Mercator or longitude/latitude map,
+   the WGS 84 UTM zone around the centre of the view (ground metres, as for Rotated Box); Web
+   Mercator grid metres, which are not ground metres. A direct `edit.previewShapeConversion` call without `frame` uses the layer's supported
    projected grid, then Web Mercator. `"frame": {"epsg": 3857}` requests Web Mercator. Choose an open
    GeoTIFF to fit in its **original image pixels**,
    preserving the source affine transform, including rotation and shear, rather than using a display
@@ -781,7 +782,8 @@ keep their current selection when opening the map menu.
    finishes leaves the geometry and history unchanged. **Close** abandons an uncommitted
    preview; **Cancel Fitting** stops an active fit. After applying, use the regular **Undo**
    action to restore the original polygon. Drag the map to pan while fitting or
-   reviewing a preview.
+   reviewing a preview; if a pan moves the view's centre into another UTM zone, the pending fit or
+   preview is cleared with a notice so you can preview again.
 
 Conversion is not captured by **Record Task**: the proposal belongs to the current session and
 cannot safely be replayed after reopening a project. A notice explains when a conversion is

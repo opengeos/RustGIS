@@ -162,9 +162,9 @@ The exceptions:
 - another body, such as the Moon or Mars, is measured on its sphere;
 - radius selections and the Neighborhood Explorer use a local Mercator distance;
 - the drawing tools' boxes and circles use the layer's supported projected grid, or for a
-  geographic layer the map's supported projected EPSG grid when it is not Web Mercator, before
-  falling back to Web Mercator grid metres; traverses use Web Mercator grid metres
-  ([Editing](editing.md));
+  geographic layer the map's supported projected EPSG grid when it is not Web Mercator, or the WGS
+  84 UTM zone around the view's centre on a Web Mercator or longitude/latitude map, before falling
+  back to Web Mercator grid metres; traverses use Web Mercator grid metres ([Editing](editing.md));
 - Tabulate Intersection's percentages and shares compare areas as the map draws them.
 
 ## Distances and tolerances

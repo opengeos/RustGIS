@@ -260,6 +260,7 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
     }
     if !grid_current(app, &f) {
         let was_pending = f.pending;
+        let had_proposal = f.proposal.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         if was_pending {
             app.reads.cancel_shape_conversion(f.request);
@@ -268,7 +269,7 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         f.apply_after_fit = false;
         f.proposal = None;
         f.frame = None;
-        f.error = was_pending.then(|| tl!("The construction grid changed. Preview the conversion again.").into());
+        f.error = (was_pending || had_proposal).then(|| tl!("The construction grid changed. Preview the conversion again.").into());
     }
     ui.heading(tl!("Convert to Shape"));
     ui.small(tl!("Replaces only this polygon. Its ID and attributes are preserved. Apply is undoable."));
@@ -334,12 +335,37 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
             .and_then(|id| app.session.map().layer(id))
             .map(|l| l.name.clone())
             .unwrap_or_else(|| crate::annotation::layer_grid_name(app));
-        egui::ComboBox::from_label(tl!("Construction Grid")).selected_text(crate::i18n::shaped(&title)).show_ui(ui, |ui| {
-            changed |= ui.selectable_value(&mut f.image, None, crate::annotation::layer_grid_name(app)).changed();
-            for l in app.session.map().layers.iter().filter(|l| l.raster.is_some()) {
-                changed |= ui.selectable_value(&mut f.image, Some(l.id), crate::i18n::shaped(&l.name)).changed();
-            }
-        });
+        let grid_label = tl!("Construction Grid");
+        let label_w =
+            ui.painter().layout_no_wrap(grid_label.into(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color()).size().x;
+        let combo_max = ui.available_width() - label_w - ui.spacing().item_spacing.x;
+        let show_combo = |ui: &mut egui::Ui, max_w: f32, image: &mut Option<u32>, changed: &mut bool| {
+            ui.scope(|ui| {
+                ui.set_max_width(max_w);
+                egui::ComboBox::from_id_salt("shape-conversion-grid")
+                    .width(max_w.min(ui.spacing().combo_width))
+                    .wrap()
+                    .selected_text(crate::i18n::shaped(&title))
+                    .show_ui(ui, |ui| {
+                        *changed |= ui.selectable_value(image, None, crate::annotation::layer_grid_name(app)).changed();
+                        for l in app.session.map().layers.iter().filter(|l| l.raster.is_some()) {
+                            *changed |= ui.selectable_value(image, Some(l.id), crate::i18n::shaped(&l.name)).changed();
+                        }
+                    })
+            })
+            .inner
+        };
+        if combo_max >= 120.0 {
+            ui.horizontal(|ui| {
+                let combo = show_combo(ui, combo_max, &mut f.image, &mut changed);
+                let label = ui.add(egui::Label::new(grid_label).wrap_mode(egui::TextWrapMode::Extend));
+                combo.response.labelled_by(label.id);
+            });
+        } else {
+            let label = ui.label(grid_label);
+            let combo = show_combo(ui, ui.available_width().max(80.0), &mut f.image, &mut changed);
+            combo.response.labelled_by(label.id);
+        }
     });
     if changed {
         f.proposal = None;
@@ -659,6 +685,7 @@ mod tests {
         h.state_mut().session.map_mut().projection = rustgis_engine::map::Projection::WebMercator;
         h.run();
         assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_none());
+        assert!(h.state().conversion.form.as_ref().unwrap().error.is_some());
         assert!(h.query_by_label("Apply Conversion").is_none());
         h.get_by_label("Convert Now").click();
         h.run();

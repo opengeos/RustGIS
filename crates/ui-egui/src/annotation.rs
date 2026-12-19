@@ -459,12 +459,36 @@ pub(crate) fn grid_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.annotationImage", json!({"image":image}));
     }
     let mut pixels = app.annotation.pixels;
-    egui::ComboBox::new("annotation-construction-grid", tl!("Grid"))
-        .selected_text(if pixels { tl!("Original image pixels").to_string() } else { layer_grid_name(app) })
-        .show_ui(ui, |ui| {
-            ui.add_enabled_ui(available, |ui| ui.selectable_value(&mut pixels, true, tl!("Original image pixels")));
-            ui.selectable_value(&mut pixels, false, layer_grid_name(app));
+    let grid_label = tl!("Grid");
+    let label_w =
+        ui.painter().layout_no_wrap(grid_label.into(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color()).size().x;
+    let combo_max = ui.available_width() - label_w - ui.spacing().item_spacing.x;
+    let selected = if pixels { tl!("Original image pixels").to_string() } else { layer_grid_name(app) };
+    let show_combo = |ui: &mut egui::Ui, max_w: f32, pixels: &mut bool| {
+        ui.scope(|ui| {
+            ui.set_max_width(max_w);
+            egui::ComboBox::from_id_salt("annotation-construction-grid")
+                .width(max_w.min(ui.spacing().combo_width))
+                .wrap()
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.add_enabled_ui(available, |ui| ui.selectable_value(pixels, true, tl!("Original image pixels")));
+                    ui.selectable_value(pixels, false, layer_grid_name(app));
+                })
+        })
+        .inner
+    };
+    if combo_max >= 120.0 {
+        ui.horizontal(|ui| {
+            let combo = show_combo(ui, combo_max, &mut pixels);
+            let label = ui.add(egui::Label::new(grid_label).wrap_mode(egui::TextWrapMode::Extend));
+            combo.response.labelled_by(label.id);
         });
+    } else {
+        let label = ui.label(grid_label);
+        let combo = show_combo(ui, ui.available_width().max(80.0), &mut pixels);
+        combo.response.labelled_by(label.id);
+    }
     if pixels != app.annotation.pixels {
         let _ = app.run("ui.annotationGrid", json!({"pixels":pixels}));
     }
