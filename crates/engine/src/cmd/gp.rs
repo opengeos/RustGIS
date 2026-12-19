@@ -1924,6 +1924,19 @@ fn gather_inputs(snap: &Snapshot<'_>, spec: Option<&rustgis_analysis::ToolSpec>,
     Ok(Gathered { stale_area, full, messages, losses, left_out_whole, work, unread, pieced, engineering })
 }
 
+/// Check Geometry with `"selectedOnly": false` (Needs attention's Check again): its input's
+/// selection set aside in the run's copy of the map, so the run reads every feature the layer's
+/// definition query keeps, as with nothing selected. The layer's own selection stays as it is.
+fn without_selection<'a>(mut snap: Snapshot<'a>, spec: Option<&rustgis_analysis::ToolSpec>, params: &Value) -> Snapshot<'a> {
+    let whole = spec.is_some_and(|t| t.id == "checkGeometry") && params.get("selectedOnly").and_then(Value::as_bool) == Some(false);
+    let Some(name) = params.get("input").and_then(Value::as_str).filter(|_| whole) else { return snap };
+    let Some(id) = snap.map.layer_by_name(name).filter(|l| !l.selection.is_empty()).map(|l| l.id) else { return snap };
+    if let Some(layer) = snap.map.to_mut().layer_mut(id) {
+        layer.selection.clear();
+    }
+    snap
+}
+
 /// A tool's inputs from what it read of the session: the streamed layers and files it names read
 /// whole, and the rows of each layer it runs on. It reads, so a background run does this on its
 /// thread. `tiled` says how the raster layers it reads that are read in place from a file on this
@@ -1934,6 +1947,7 @@ fn inputs_of<'a>(
     params: &Value,
     tiled: Tiled,
 ) -> Result<MapInputs<'a>, String> {
+    let snap = without_selection(snap, spec, params);
     // An input read for another's area alone was read for the system the run plans to work in:
     // when the run falls back to longitude/latitude, where its edges run otherwise, the inputs
     // are read again, that one whole.

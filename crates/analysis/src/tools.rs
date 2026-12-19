@@ -111,6 +111,14 @@ pub static TOOLS: &[ToolSpec] = &[
         summary: "Writes the features with invalid geometry, such as self-intersecting or unclosed rings, holes outside their shell or overlapping parts, and says what is wrong with each.",
         params: &[
             P { name: "input", label: "Input Features", kind: K::VectorLayer, required: true, default: "", help: "" },
+            P {
+                name: "selectedOnly",
+                label: "Selected Features Only",
+                kind: K::Bool,
+                required: false,
+                default: "true",
+                help: "Check only the selected features when the layer has a selection. Off: every feature its definition query keeps, whatever is selected.",
+            },
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: check_geometry::run,

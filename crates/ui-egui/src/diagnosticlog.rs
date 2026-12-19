@@ -298,23 +298,32 @@ fn geometry_row(
     } else {
         fmt("Invalid geometry in {layer}.", &[("layer", name)])
     };
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(heading).strong());
-        if row.status == Status::NeedsRechecking {
+    // The chip keeps to one line beside the heading, which wraps in what is left.
+    let chip = (row.status == Status::NeedsRechecking).then(|| tl!("Needs rechecking"));
+    ui.horizontal_top(|ui| {
+        let chip_width = chip.map_or(0.0, |chip| {
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            ui.painter().layout_no_wrap(chip.to_string(), font, t.text).size().x + 10.0 + ui.spacing().item_spacing.x
+        });
+        let width = (ui.available_width() - chip_width).max(80.0);
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.add(egui::Label::new(RichText::new(heading).strong()).wrap());
+        });
+        if let Some(chip) = chip {
             egui::Frame::NONE
                 .fill(t.amber.gamma_multiply(0.15))
                 .stroke(egui::Stroke::new(1.0, t.amber))
                 .corner_radius(3.0)
                 .inner_margin(egui::Margin::symmetric(4, 0))
-                .show(ui, |ui| ui.label(RichText::new(tl!("Needs rechecking")).small().strong()));
+                .show(ui, |ui| ui.add(egui::Label::new(RichText::new(chip).small().strong()).extend()));
         }
     });
-    let count = row.count().to_string();
+    let count = thousands(row.count());
     let cause = match row.partial() {
         None if row.count() == 1 => tl!("1 feature has invalid geometry.").to_string(),
         None => fmt("{count} features have invalid geometry.", &[("count", &count)]),
         Some((checked, of)) => {
-            let (checked, of) = (checked.to_string(), of.to_string());
+            let (checked, of) = (thousands(checked), thousands(of));
             let args = [("count", count.as_str()), ("checked", checked.as_str()), ("of", of.as_str())];
             if row.checked_selection() {
                 fmt(
@@ -333,7 +342,7 @@ fn geometry_row(
     let problems: Vec<String> = row
         .problems()
         .into_iter()
-        .map(|(_, words, n)| fmt("{problem}: {count}", &[("problem", crate::i18n::t(words)), ("count", &n.to_string())]))
+        .map(|(_, words, n)| fmt("{problem}: {count}", &[("problem", crate::i18n::t(words)), ("count", &thousands(n))]))
         .collect();
     ui.label(RichText::new(problems.join(" · ")).color(t.text_dim));
     if row.status == Status::NeedsRechecking {
@@ -378,20 +387,23 @@ fn geometry_row(
             state.geometry_pages.insert(instance, ListedPage { generation: row.generation(), offset, replacement, geometry, page });
         }
         let Some(listed) = state.geometry_pages.get(&instance) else { return };
+        // A problem's name is said by its row only when the features have more than one kind.
+        let kinds = row.problems().len();
+        // The buttons go on the feature's row while they leave its text room for a few words.
+        let buttons_width: f32 = [tl!("Zoom to"), tl!("Select")]
+            .iter()
+            .map(|label| {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                ui.painter().layout_no_wrap(label.to_string(), font, t.text).size().x
+                    + 2.0 * ui.spacing().button_padding.x
+                    + ui.spacing().item_spacing.x
+            })
+            .sum();
+        let narrow = ui.available_width() - buttons_width < 140.0;
         for feature in &listed.page.features {
             ui.push_id(feature.flagged.id, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let problem: Vec<&str> = feature.flagged.problems.words().map(crate::i18n::t).collect();
-                    ui.label(RichText::new(fmt("Feature {id}", &[("id", &feature.flagged.id.to_string())])).strong());
-                    ui.label(problem.join("; "));
-                    let now = match feature.now {
-                        Now::AsChecked => None,
-                        Now::Changed => Some(tl!("changed since the check")),
-                        Now::NotFound => Some(tl!("no longer in the layer")),
-                    };
-                    if let Some(now) = now {
-                        ui.label(RichText::new(now).italics().color(t.text_dim));
-                    }
+                let text = feature_text(ui, t, feature, kinds > 1);
+                let mut buttons = |ui: &mut Ui| {
                     for action in row.feature_actions(feature) {
                         let label = match action {
                             FeatureAction::ZoomTo { .. } => tl!("Zoom to"),
@@ -401,16 +413,28 @@ fn geometry_row(
                             clicked = Some(GeometryClick::Feature(action));
                         }
                     }
-                });
-                if let Some(detail) = &feature.detail {
-                    ui.label(RichText::new(crate::i18n::shaped(detail)).small().color(t.text_dim));
+                };
+                if narrow {
+                    ui.add(egui::Label::new(text).wrap());
+                    ui.horizontal(|ui| buttons(ui));
+                } else {
+                    // One row: the feature and what is wrong on the left, wrapping in the room the
+                    // buttons on the right leave it.
+                    ui.horizontal_top(|ui| {
+                        let width = (ui.available_width() - buttons_width - 1.0).max(0.0);
+                        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_min_width(width);
+                            ui.add(egui::Label::new(text).wrap());
+                        });
+                        buttons(ui);
+                    });
                 }
             });
         }
         let shown = listed.page.features.len();
         if row.count() > shown {
             ui.horizontal_wrapped(|ui| {
-                let (from, to) = ((offset + 1).to_string(), (offset + shown).to_string());
+                let (from, to) = (thousands(offset + 1), thousands(offset + shown));
                 ui.label(fmt("{from}–{to} of {count}", &[("from", &from), ("to", &to), ("count", &count)]));
                 if ui.add_enabled(offset > 0, egui::Button::new(tl!("Previous page")).small()).clicked() {
                     state.geometry_offset.insert(instance, offset.saturating_sub(GEOMETRY_PAGE));
@@ -429,6 +453,37 @@ fn geometry_row(
         }
     }
     clicked
+}
+
+/// A count with its thousands set apart with commas (`22,447`).
+fn thousands(n: usize) -> String {
+    crate::ribbon::fmt_thousands(n as f64)
+}
+
+/// A listed feature's line: "Feature 11 · exterior ring of part 1 crosses itself", what is wrong
+/// with it as the check found it, and whether it changed since. Without that description (it
+/// changed, or is gone), the names of its problems when `kinds`: the row's features have more
+/// than one kind, so the row's summary doesn't say which this one has.
+fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geometry::FeatureRow, kinds: bool) -> egui::text::LayoutJob {
+    use crate::i18n::fmt;
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: RichText| text.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Min);
+    add(RichText::new(fmt("Feature {id}", &[("id", &feature.flagged.id.to_string())])).strong());
+    let words: Vec<&str> = feature.flagged.problems.words().map(crate::i18n::t).collect();
+    match &feature.detail {
+        Some(detail) => add(RichText::new(format!(" · {}", crate::i18n::shaped(detail)))),
+        None if kinds => add(RichText::new(format!(" · {}", words.join("; ")))),
+        None => {}
+    }
+    let now = match feature.now {
+        Now::AsChecked => None,
+        Now::Changed => Some(tl!("changed since the check")),
+        Now::NotFound => Some(tl!("no longer in the layer")),
+    };
+    if let Some(now) = now {
+        add(RichText::new(format!(" · {now}")).italics().color(t.text_dim));
+    }
+    job
 }
 
 /// Adds a layer "Parcels" of `n` polygons whose rings cross themselves and one valid square, and
@@ -464,7 +519,10 @@ fn run_geometry_action(app: &mut RustGisApp, ctx: &egui::Context, layer: u64, cl
             GeometryAction::Repair { name } => {
                 let _ = app.run("ui.gp.open", json!({"tool": "repairGeometry", "values": {"input": name}}));
             }
-            GeometryAction::CheckAgain { name } => crate::panes::run_tool_now(app, "checkGeometry", json!({"input": name}), ctx),
+            GeometryAction::CheckAgain { name } => {
+                // The whole layer, as the row's action says ([`GeometryAction::params`]).
+                crate::panes::run_tool_now(app, "checkGeometry", json!({"input": name, "selectedOnly": false}), ctx);
+            }
             GeometryAction::Select { .. } => {}
         },
         GeometryClick::Feature(action) => {

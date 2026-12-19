@@ -17,6 +17,11 @@ use rustgis_map::{Layer, Map};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+/// A count with its thousands set apart with commas (`22,447`).
+fn thousands(n: usize) -> String {
+    rustgis_map::graphics::commas(&n.to_string())
+}
+
 /// The most features one request lists (`attention.features`).
 pub const MAX_LISTED: usize = 500;
 /// The features a request lists when it doesn't say how many.
@@ -173,7 +178,9 @@ pub enum GeometryAction {
     Select { layer: u32 },
     /// Repair Geometry on the layer, by its name (`gp.run`).
     Repair { name: String },
-    /// Run Check Geometry on it again, by its name (`gp.run`).
+    /// Run Check Geometry on it again, by its name (`gp.run`): on the whole layer, whatever is
+    /// selected (`"selectedOnly": false`), so Select flagged then Check again doesn't check only
+    /// the features it selected.
     CheckAgain { name: String },
 }
 
@@ -189,7 +196,7 @@ impl GeometryAction {
         match self {
             Self::Select { layer } => json!({"layer": layer, "kind": KIND_ID}),
             Self::Repair { name } => json!({"tool": "repairGeometry", "params": {"input": name}}),
-            Self::CheckAgain { name } => json!({"tool": "checkGeometry", "params": {"input": name}}),
+            Self::CheckAgain { name } => json!({"tool": "checkGeometry", "params": {"input": name, "selectedOnly": false}}),
         }
     }
 }
@@ -258,10 +265,11 @@ impl GeometryAttention<'_> {
     /// the check read only some of them.
     pub fn cause(&self) -> String {
         let n = self.count();
-        let features = if n == 1 { "1 feature has".to_string() } else { format!("{n} features have") };
+        let features = if n == 1 { "1 feature has".to_string() } else { format!("{} features have", thousands(n)) };
         match self.partial() {
             None => format!("{features} invalid geometry."),
             Some((checked, of)) => {
+                let (checked, of) = (thousands(checked), thousands(of));
                 let which = if self.checked_selection() { "selected" } else { "kept by its definition query" };
                 format!("Checked only the {checked} of its {of} features {which}: {features} invalid geometry. The rest weren't checked.")
             }
@@ -546,7 +554,11 @@ fn say_missing(s: &mut Session, layer: u32, missing: usize) {
         return;
     }
     let (name, streamed) = s.map().layer(layer).map_or((String::new(), false), |l| (l.name.clone(), l.is_streamed()));
-    let they = if missing == 1 { "1 of the flagged features is".to_string() } else { format!("{missing} of the flagged features are") };
+    let they = if missing == 1 {
+        "1 of the flagged features is".to_string()
+    } else {
+        format!("{} of the flagged features are", thousands(missing))
+    };
     let place = if streamed { "outside the part of it read for the view" } else { "no longer in it (deleted since the check)" };
     s.notify(format!("{they} {place}: {name}"), false);
 }
@@ -657,7 +669,7 @@ mod tests {
             json!([
                 {"cmd": "attention.select", "params": {"layer": id, "kind": "geometry-invalid"}},
                 {"cmd": "gp.run", "params": {"tool": "repairGeometry", "params": {"input": "Parcels"}}},
-                {"cmd": "gp.run", "params": {"tool": "checkGeometry", "params": {"input": "Parcels"}}},
+                {"cmd": "gp.run", "params": {"tool": "checkGeometry", "params": {"input": "Parcels", "selectedOnly": false}}},
             ])
         );
         // Its actions run as given: Select takes the two flagged features.
@@ -782,6 +794,41 @@ mod tests {
             row["cause"],
             "Checked only the 2 of its 3 features selected: 1 feature has invalid geometry. The rest weren't checked."
         );
+    }
+
+    #[test]
+    fn check_again_checks_the_whole_layer_whatever_is_selected() {
+        let mut s = session_with("Parcels", vec![bowtie(0.0), bowtie(2.0), square(4.0), bowtie(6.0)]);
+        check(&mut s, "Parcels");
+        let row = rows(&mut s)[0].clone();
+        let actions = row["actions"].as_array().unwrap();
+        let run = |s: &mut Session, cmd: &str| {
+            let action = actions.iter().find(|a| a["cmd"] == cmd && a["params"]["tool"] != "repairGeometry").unwrap();
+            s.run(action["cmd"].as_str().unwrap(), &action["params"]).unwrap();
+        };
+        // Select flagged, then one of them only: Check again still reads all four features.
+        run(&mut s, "attention.select");
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [1]})).unwrap();
+        run(&mut s, "gp.run");
+        let row = &rows(&mut s)[0];
+        assert_eq!(row["count"], 3);
+        assert_eq!(row["details"]["checked"], 4);
+        assert_eq!(row["cause"], "3 features have invalid geometry.");
+        assert_eq!(s.map().layer_by_name("Parcels").unwrap().selection, vec![1], "the selection stays as it was");
+        // The same on its own thread, as the pane runs it.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::cmd::gp::{tool_complete, tool_start};
+            let params = actions.iter().find(|a| a["params"]["tool"] == "checkGeometry").unwrap()["params"]["params"].clone();
+            let run = tool_start(&mut s, "checkGeometry", &params).unwrap();
+            let (id, done) = (run.id, run.run(&rustgis_analysis::control::Control::new()));
+            tool_complete(&mut s, id, done).unwrap();
+            s.run("gp.finish", &json!({"id": id})).unwrap();
+            assert_eq!(rows(&mut s)[0]["details"]["checked"], 4);
+        }
+        // Check Geometry itself still checks only the selection.
+        check(&mut s, "Parcels");
+        assert_eq!(rows(&mut s)[0]["details"]["checked"], 1);
     }
 
     #[test]
