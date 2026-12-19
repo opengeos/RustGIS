@@ -212,7 +212,7 @@ pub fn search(query: &str, limit: usize) -> Result<Value, String> {
     search_with(query, limit, &[])
 }
 
-/// A skill as a documentation page: `skills/<name>`, which [`read_with_skills`] reads.
+/// The prefix of a skill's page path, `skills/<name>`.
 const SKILLS: &str = "skills/";
 
 /// [`search`] over the documentation and `skills`, the enabled skills, as pages `skills/<name>`.
@@ -337,7 +337,8 @@ pub fn read_with_skills(
                 let hs: Vec<&str> = headings(page_text).into_iter().map(|h| h.1).collect();
                 format!("{path} has no section '{want}' (its sections: {})", hs.join("; "))
             })?;
-            (text, format!("{page_url}#{}", slug(heading)))
+            // A skill's resource has no sections: its address is the skill's, and the request names the section.
+            (text, if path.starts_with(SKILLS) { page_url } else { format!("{page_url}#{}", slug(heading)) })
         }
     };
     let lines: Vec<&str> = text.trim().split_inclusive('\n').collect();

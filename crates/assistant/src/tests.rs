@@ -1970,6 +1970,11 @@ fn mcp_docs_tools_reach_the_enabled_skills() {
     );
     let (err, text) = call_tool(&server, &mut s, "read_doc", json!({"page": "rustgis://skills/mine", "section": "Steps"}));
     assert!(!err && text.contains("zanzibarish") && !text.contains("# Mine"), "{text}");
+    // A section's address is the skill's, which reads back.
+    let section: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(section["url"], "rustgis://skills/mine", "{text}");
+    let (err, again) = call_tool(&server, &mut s, "read_doc", json!({"page": section["url"]}));
+    assert!(!err && again.contains("zanzibarish"), "{again}");
     let (err, text) = call_tool(&server, &mut s, "search_docs", json!({"query": "zanzibarish"}));
     assert!(!err, "{text}");
     let found: Value = serde_json::from_str(&text).unwrap();
