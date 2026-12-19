@@ -898,12 +898,15 @@ impl FeatureSource for ParquetSource {
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
-        _workspace_left: &dyn Fn() -> usize,
-        mixed: &std::cell::Cell<usize>,
+        workspace_left: &dyn Fn() -> usize,
+        split: &super::split::SplitProgress,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         self.attribute();
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) }))
+        Some(self.visit_rows(
+            None,
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: Some(workspace_left), visit, split: Some(split) },
+        ))
     }
 
     fn visit_whole_rows(
@@ -915,7 +918,7 @@ impl FeatureSource for ParquetSource {
             return None;
         }
         self.attribute();
-        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: None }))
+        Some(self.visit_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None }))
     }
 }
 
@@ -1622,7 +1625,7 @@ impl ParquetSource {
                     let decoded = wkb::decode(&encoded).and_then(|geom| self.reproject.place(geom, &req));
                     part = decoded.as_ref().is_some_and(|g| wkb::drops_members(&encoded, &g.geometry));
                     // Kept only for a read that takes the other types too.
-                    lossy = (part && sink.mixed().is_some()).then_some(encoded);
+                    lossy = (part && sink.split().is_some()).then_some(encoded);
                     let Some(placed) = decoded else {
                         out.skipped += 1;
                         continue;

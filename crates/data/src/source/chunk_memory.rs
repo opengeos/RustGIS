@@ -126,10 +126,11 @@ pub(crate) enum ReadRows<'a> {
     Chunks(Chunker<'a>),
     Whole {
         check_workspace: &'a dyn Fn(usize) -> crate::Result<()>,
+        workspace_left: Option<&'a dyn Fn() -> usize>,
         visit: &'a mut dyn FnMut(Feature, usize) -> crate::Result<()>,
-        /// Given to take a feature whose geometry mixes types as a row for each type, counting the
-        /// feature here ([`super::FeatureSource::visit_every_kind`]).
-        mixed: Option<&'a std::cell::Cell<usize>>,
+        /// Given to take a feature whose geometry mixes types as a row for each type, tracking
+        /// mixed features and budget refusals here ([`super::FeatureSource::visit_every_kind`]).
+        split: Option<&'a super::split::SplitProgress>,
     },
 }
 
@@ -138,9 +139,15 @@ impl<'a> ReadRows<'a> {
         matches!(self, ReadRows::Whole { .. })
     }
 
-    /// The count of features whose geometry mixes types, for a read that takes their every type.
-    pub(crate) fn mixed(&self) -> Option<&'a std::cell::Cell<usize>> {
-        if let ReadRows::Whole { mixed, .. } = self { *mixed } else { None }
+    /// Progress of a read that takes every geometry type of mixed features.
+    pub(crate) fn split(&self) -> Option<&'a super::split::SplitProgress> {
+        if let ReadRows::Whole { split, .. } = self { *split } else { None }
+    }
+
+    /// Bytes left in the read budget beside rows already kept, when the caller provides it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn workspace_left(&self) -> Option<usize> {
+        if let ReadRows::Whole { workspace_left, .. } = self { workspace_left.map(|left| left()) } else { None }
     }
 
     pub(crate) fn check_workspace(&self, bytes: usize) -> crate::Result<()> {
