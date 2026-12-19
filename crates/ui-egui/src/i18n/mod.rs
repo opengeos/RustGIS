@@ -724,11 +724,17 @@ fn font_key(font_id: &egui::FontId) -> u32 {
     font_id.size.to_bits() ^ family
 }
 
+/// Clears cached fitted rows after interface fonts change (e.g. a downloaded script face loads).
+pub(crate) fn clear_fitted() {
+    FITTED.with_borrow_mut(HashMap::clear);
+}
+
 /// `text`, a line in display or logical form, broken in logical order into rows no wider than
 /// `max_width` ([`rtl::fit`]) and given back in display form, for a label whose own wrapping
 /// would fill the rows from the end of the sentence. `width` measures a row. Outside an
 /// Arabic-script interface, or for text with no right-to-left characters, `text` comes back
 /// unchanged (matching [`shaped`]).
+#[cfg(test)]
 pub(crate) fn fit_display(text: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
     if current().script() != Script::Arabic || !rtl::has_rtl(text) {
         return text.to_owned();
@@ -738,6 +744,8 @@ pub(crate) fn fit_display(text: &str, max_width: f32, width: &dyn Fn(&str) -> f3
 
 /// Fits logical right-to-left text into rows for `wrap`, reusing [`FITTED`] across frames.
 fn fit_cached(ui: &egui::Ui, logical: &str, wrap: f32, font_id: &egui::FontId, color: egui::Color32) -> String {
+    // `logical` has not been put in display form yet, so a non-finite width falls back to
+    // `rtl::visual` (unlike `fit_display_cached`, whose caller already holds display/shaped text).
     if !wrap.is_finite() || wrap <= 0.0 {
         return rtl::visual(logical);
     }
@@ -758,7 +766,7 @@ fn fit_cached(ui: &egui::Ui, logical: &str, wrap: f32, font_id: &egui::FontId, c
             let job = egui::text::LayoutJob::simple(t.to_owned(), font_id.clone(), color, f32::INFINITY);
             ui.painter().layout_job(job).rect.width()
         };
-        let rows = fit_display(logical, (bucket as f32 - 2.0).max(50.0), &width);
+        let rows = rtl::fit(logical, (bucket as f32 - 2.0).max(50.0), &width);
         fitted.insert(key, rows.clone());
         rows
     })
@@ -789,7 +797,7 @@ pub fn paragraph(ui: &mut egui::Ui, s: &str, font_id: egui::FontId, color: egui:
     let text = tr_raw(current(), s).to_owned();
     let wrap = ui.available_width();
     let mut halign = egui::Align::LEFT;
-    let text = if current().script() == Script::Arabic && rtl::has_rtl(&text) {
+    let text = if rtl::has_rtl(&text) {
         halign = egui::Align::RIGHT;
         fit_cached(ui, &text, wrap, &font_id, color)
     } else {

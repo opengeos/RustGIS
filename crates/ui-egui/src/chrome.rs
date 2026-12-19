@@ -2658,12 +2658,29 @@ struct ToastClicks {
     fix: bool,
 }
 
-/// A toast's line for `ui`'s width. The toolkit's own wrapping fills a back-to-front line's rows
-/// from the end of the sentence, so a right-to-left notice that wraps would show its last words
-/// first: it is broken in logical order ahead of time ([`crate::i18n::fit_display_cached`]).
-/// Left-to-right text and non-Arabic interfaces come back as they were.
-fn toast_rows(ui: &Ui, text: &str, size: f32) -> String {
-    crate::i18n::fit_display_cached(ui, text, &egui::FontId::proportional(size))
+/// Adds a wrapped toast label keyed on its fitted text so a resize that changes line breaks drops
+/// any prior selection instead of shifting its character offsets.
+fn toast_label(
+    ui: &mut Ui,
+    slot: &'static str,
+    text: &str,
+    font: egui::FontId,
+    add: impl FnOnce(&mut Ui, String) -> egui::Response,
+) -> egui::Response {
+    let fitted = crate::i18n::fit_display_cached(ui, text, &font);
+    let id = egui::IdSalt::new((slot, fitted.as_str()));
+    ui.push_id(id, |ui| add(ui, fitted)).inner
+}
+
+/// Adds a wrapped toast label capped to two rows with an ellipsis.
+fn toast_two_row_label(ui: &mut Ui, slot: &'static str, text: &str, size: f32, color: egui::Color32) -> egui::Response {
+    let font = egui::FontId::proportional(size);
+    toast_label(ui, slot, text, font.clone(), |ui, fitted| {
+        let mut job = egui::text::LayoutJob::single_section(fitted, egui::TextFormat::simple(font, color));
+        job.wrap.max_rows = 2;
+        job.wrap.overflow_character = Some('…');
+        ui.add(egui::Label::new(job).wrap())
+    })
 }
 
 /// The desktop's and browser's toast: what failed (the command that said it), the cause in plain
@@ -2677,34 +2694,17 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fi
             if let Some(title) = &toast.title {
                 // A sentence that names the command and its layer: on two lines in a narrow window
                 // rather than cut before the layer.
-                let format = egui::TextFormat::simple(egui::FontId::proportional(12.5), t.text);
-                let text = toast_rows(ui, title, 12.5);
-                let id = egui::IdSalt::new(("toast_title", text.as_str()));
-                ui.push_id(id, |ui| {
-                    let mut job = egui::text::LayoutJob::single_section(text, format);
-                    job.wrap.max_rows = 2;
-                    job.wrap.overflow_character = Some('…');
-                    ui.add(egui::Label::new(job).wrap());
-                });
+                toast_two_row_label(ui, "toast_title", title, 12.5, t.text);
             }
             let Some(details) = &toast.details else {
-                let text = toast_rows(ui, &toast.text, 12.0);
-                let id = egui::IdSalt::new(("toast_text", text.as_str()));
-                // Key the label on its fitted text so a resize that changes line breaks drops any
-                // prior selection instead of shifting its character offsets.
-                ui.push_id(id, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
+                toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
+                    ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
                 });
                 return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix: false };
             };
-            let format = egui::TextFormat::simple(egui::FontId::proportional(12.0), t.text);
-            let text = toast_rows(ui, &toast.text, 12.0);
-            let id = egui::IdSalt::new(("toast_text", text.as_str()));
-            ui.push_id(id, |ui| {
-                let mut job = egui::text::LayoutJob::single_section(text, format);
-                job.wrap.max_rows = 2;
-                job.wrap.overflow_character = Some('…');
-                ui.add(egui::Label::new(job).wrap()).on_hover_text(crate::i18n::shaped(details));
+            toast_two_row_label(ui, "toast_text", &toast.text, 12.0, t.text).on_hover_ui(|ui| {
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                ui.label(crate::i18n::fit_display_cached(ui, details, &font));
             });
             if let Some(outcome) = toast.failed.as_ref().and_then(|failed| crate::diagnosticlog::outcome_line(failed.outcome)) {
                 ui.label(egui::RichText::new(outcome).size(11.5).color(t.text_dim));
@@ -2758,10 +2758,8 @@ fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
     }
     ui.horizontal(|ui| {
         toast_mark(ui, toast, t);
-        let text = toast_rows(ui, &toast.text, 12.0);
-        let id = egui::IdSalt::new(("toast_text", text.as_str()));
-        ui.push_id(id, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
+        toast_label(ui, "toast_text", &toast.text, egui::FontId::proportional(12.0), |ui, fitted| {
+            ui.add(egui::Label::new(egui::RichText::new(fitted).size(12.0)).wrap().selectable(true))
         });
     });
     let Some(details) = &toast.details else { return false };
@@ -2771,9 +2769,10 @@ fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
             if ui.button(tl!("Copy diagnostics")).clicked() {
                 ui.ctx().copy_text(details.clone());
             }
-            let kept = egui::RichText::new(tl!("Only the three newest expanded messages stay available.")).small().color(t.text_dim);
-            ui.add(egui::Label::new(kept).wrap());
-            ui.add(egui::Label::new(crate::i18n::shaped(details)).wrap().selectable(true));
+            let small = egui::TextStyle::Small.resolve(ui.style());
+            crate::i18n::paragraph(ui, "Only the three newest expanded messages stay available.", small, t.text_dim);
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            toast_label(ui, "toast_details", details, body, |ui, fitted| ui.add(egui::Label::new(fitted).wrap().selectable(true)));
         });
         shown.body_returned.is_some()
     })
