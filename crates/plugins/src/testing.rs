@@ -20,6 +20,8 @@
 //!   Imagery plugin's would look.
 //! - `q` (echo): returns the request itself, so a test sees what the plugin was sent; its
 //!   `panel` (the panel's values) is then the answer's, and is taken in again.
+//! - `u` (show panel): returns `{"panel": {"open": true}}`, a command asking for its panel to
+//!   open ([`panel_opening_package`] declares it).
 //! - `t` (tool host request): what `f` does for a tool request with no layers, whose params start
 //!   at byte 65 (`{"abi":1,"id":"t","kind":"tool","lang":"en","layers":{},"params":…}`): it sends
 //!   its params to RustGIS as a host request and returns the reply as the tool's reply, so a test
@@ -45,6 +47,7 @@ const WAT: &str = r#"
   (data (i32.const 2048) "PANEL_DATA")
   (data (i32.const 256) "{\22ok\22:{\22layers\22:[{\22name\22:\22Made\22,\22geojson\22:{\22type\22:\22FeatureCollection\22,\22features\22:[{\22type\22:\22Feature\22,\22properties\22:{\22n\22:1},\22geometry\22:{\22type\22:\22Point\22,\22coordinates\22:[1,2]}}]}}],\22messages\22:[\22made\22]}}")
   (data (i32.const 1024) "{\22ok\22:{\22selection\22:{\22layer\22:\22Cities\22,\22rows\22:[0,2]}}}")
+  (data (i32.const 1536) "{\22ok\22:{\22panel\22:{\22open\22:true}}}")
   (func $alloc (export "rustgis_alloc") (param $n i32) (result i32)
     (local $p i32)
     (local.set $p (global.get $heap))
@@ -86,6 +89,7 @@ const WAT: &str = r#"
       (then (return (call $reply (i32.const 256) (i32.const 195)))))
     (if (i32.eq (local.get $c) (i32.const 120)) (then (return (call $reply (i32.const 1024) (i32.const 52)))))
     (if (i32.eq (local.get $c) (i32.const 112)) (then (return (call $reply (i32.const 2048) (i32.const PANEL_LEN)))))
+    (if (i32.eq (local.get $c) (i32.const 117)) (then (return (call $reply (i32.const 1536) (i32.const 30)))))
     (if (i32.eq (local.get $c) (i32.const 113)) (then
       (local.set $buf (call $alloc (i32.add (local.get $n) (i32.const 7))))
       (call $copy (local.get $buf) (i32.const 192) (i32.const 6))
@@ -368,6 +372,16 @@ pub fn pick_package(id: &str) -> Vec<u8> {
 /// A `.rgplugin` package of the test module with [`panel_manifest`].
 pub fn panel_package(id: &str) -> Vec<u8> {
     zip_of(&[("plugin.json", panel_manifest(id).as_bytes()), ("plugin.wasm", &wasm())])
+}
+
+/// A `.rgplugin` package of the test module with [`panel_manifest`]'s panel and the command `u`,
+/// whose answer asks for that panel to open.
+pub fn panel_opening_package(id: &str) -> Vec<u8> {
+    let mut m: serde_json::Value = serde_json::from_str(&panel_manifest(id)).unwrap_or_default();
+    if let Some(c) = m["commands"].as_array_mut() {
+        c.push(serde_json::json!({"id": "u", "label": "Show Panel"}));
+    }
+    zip_of(&[("plugin.json", m.to_string().as_bytes()), ("plugin.wasm", &wasm())])
 }
 
 /// A `.rgplugin` package of the test module.

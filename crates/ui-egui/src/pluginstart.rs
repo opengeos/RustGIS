@@ -101,6 +101,7 @@ pub(crate) fn run_next(app: &mut RustGisApp, ctx: &egui::Context) {
     if dialog {
         crate::plugindialog::answered(app, &start.id, &answer);
     }
+    crate::pluginpanel::open_if_asked(app, &start.id, &answer);
     app.ui.plugin_start.clicks_stale = !held && began.elapsed() >= STALE_AFTER;
 }
 
@@ -119,6 +120,7 @@ pub(crate) fn run_again(app: &mut RustGisApp, ctx: &egui::Context) {
     let ran = app.session.poll_plugin_retries();
     for (id, answer) in &ran {
         crate::plugindialog::answered(app, id, answer);
+        crate::pluginpanel::not_opened_after_waiting(app, id, answer);
     }
     if !ran.is_empty() && !held && began.elapsed() >= STALE_AFTER {
         app.ui.plugin_start.clicks_stale = true;
