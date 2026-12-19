@@ -83,7 +83,9 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
     let builder = crate::columns::ReadBuilder::new(&info.fields);
     let Some(read) = super::read_whole_rows(src, builder, budget, too_large, Some(&mixed)) else { return Ok(None) };
     let (mut batch, held) = match read {
-        // Without copies, the ordinary read holds as much and is refused too.
+        // Only the read by type pays for a feature's other types, even its first such feature's.
+        Err(DataError::Format(m)) if m == SPLIT_REFUSED => return Ok(None),
+        // Without copies held, the ordinary read holds as much and is refused too.
         Err(_) if refused.get() && first && mixed.get() == 0 => return Err(refusal()),
         Err(_) if refused.get() => return Ok(None),
         read => read?,
@@ -214,6 +216,18 @@ pub(crate) fn check_server_wkb(rows: &ReadRows<'_>, body: Option<&[u8]>) -> Resu
     Ok(0)
 }
 
+/// What [`push`] gives when the cost of a feature's other types is refused: [`read_split`] then
+/// leaves the source to the ordinary read, which doesn't pay it.
+const SPLIT_REFUSED: &str = "the other geometry types of a feature pass the read budget";
+
+/// [`SPLIT_REFUSED`] for a refusal of what only the read by type holds; Cancel stays Cancel.
+fn split_cost(e: DataError) -> DataError {
+    match e {
+        DataError::Cancelled => e,
+        _ => DataError::Format(SPLIT_REFUSED.to_string()),
+    }
+}
+
 /// Gives `rows` the feature `row`, read from the WKB `body` with only some of its parts kept when
 /// `part` is set; a sink that takes every type ([`FeatureSource::visit_every_kind`]) gets a row for
 /// each other type first. `decoder` is what the reader holds beside the row. Returns whether the
@@ -223,14 +237,14 @@ pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Opti
     if part && let (Some(mixed), Some(body), Some(kept)) = (rows.mixed(), body, row.geometry.as_ref()) {
         let (attrs, held) = (attr_bytes(&row), decoder.saturating_add(feature_bytes(&row)));
         // Its members decoded again, then gathered by type.
-        rows.check_workspace(held.saturating_add(crate::wkb::decode_workspace(body).saturating_mul(2)))?;
+        rows.check_workspace(held.saturating_add(crate::wkb::decode_workspace(body).saturating_mul(2))).map_err(split_cost)?;
         if let Some((others, left_out)) = crate::wkb::other_kinds(body, kept) {
             lost = left_out;
             mixed.set(mixed.get() + usize::from(!others.is_empty()));
             let held = others.iter().fold(held, |n, g| n.saturating_add(g.heap_bytes(&block)));
             for geometry in others {
-                rows.check_workspace(held.saturating_add(attrs))?;
-                rows.push(Feature { id: row.id, geometry: Some(geometry), attrs: row.attrs.clone() }, || held)?;
+                rows.check_workspace(held.saturating_add(attrs)).map_err(split_cost)?;
+                rows.push(Feature { id: row.id, geometry: Some(geometry), attrs: row.attrs.clone() }, || held).map_err(split_cost)?;
             }
         }
     }
@@ -311,6 +325,7 @@ mod tests {
         one_read: bool,
         reads: AtomicUsize,
         by_type: AtomicUsize,
+        error: &'static str,
     }
 
     impl Failing {
@@ -327,7 +342,7 @@ mod tests {
                 notes: Default::default(),
                 zm_dropped: false,
             };
-            Failing { info, one_read, reads: AtomicUsize::new(0), by_type: AtomicUsize::new(0) }
+            Failing { info, one_read, reads: AtomicUsize::new(0), by_type: AtomicUsize::new(0), error: "t: the connection dropped" }
         }
     }
 
@@ -360,7 +375,7 @@ mod tests {
             _: &mut dyn FnMut(Feature, usize) -> Result<()>,
         ) -> Option<Result<super::super::Batch>> {
             self.by_type.fetch_add(1, Relaxed);
-            Some(Err(DataError::Format("t: the connection dropped".into())))
+            Some(Err(DataError::Format(self.error.into())))
         }
     }
 
@@ -379,6 +394,36 @@ mod tests {
         let error = materialize(&table).unwrap_err().to_string();
         assert!(error.contains("the connection dropped"), "{error}");
         assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (0, 1));
+    }
+
+    /// A table whose first collection's other types don't fit is read the ordinary way, with the
+    /// notice of the parts lost, rather than refused: only the read by type pays for them.
+    #[test]
+    fn a_table_whose_first_collection_does_not_fit_by_type_loads_its_first_type() {
+        let at = |x: f64| Coord::new(x, 0.0);
+        let mut body = vec![1u8];
+        body.extend(7u32.to_le_bytes());
+        body.extend(2u32.to_le_bytes());
+        body.extend(crate::wkb::encode(&Geometry::Point(at(1.0))));
+        body.extend(crate::wkb::encode(&Geometry::Line(vec![vec![at(0.0), at(1.0)]])));
+        let (geometry, part) = crate::wkb::decode_parts(&body).unwrap();
+        let row = Feature { id: 1, geometry: Some(geometry), attrs: Vec::new() };
+        let (mixed, first) = (Cell::new(0), crate::wkb::decode_workspace(&body) + block(body.len()));
+        // Room for the row's own decode, not for its other types.
+        let check = |n: usize| -> Result<()> { if n > first { Err(DataError::Format("t: past the read budget".into())) } else { Ok(()) } };
+        let mut visit = |_: Feature, _: usize| -> Result<()> { Ok(()) };
+        let mut sink = ReadRows::Whole { check_workspace: &check, visit: &mut visit, mixed: Some(&mixed) };
+        let held = check_server_wkb(&sink, Some(&body)).unwrap();
+        let error = push(&mut sink, row, part, Some(&body), held).unwrap_err().to_string();
+        assert!(error.contains(SPLIT_REFUSED), "{error}");
+        assert_eq!(mixed.get(), 0);
+
+        let mut table = Failing::new(true);
+        table.error = SPLIT_REFUSED;
+        let (ds, report) = materialize(&table).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
+        assert_eq!(table.by_type.load(Relaxed), 1);
     }
 
     /// Rows whose copies don't fit the budget stay where they are.
