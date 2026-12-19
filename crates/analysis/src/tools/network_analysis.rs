@@ -409,8 +409,8 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
         ranges.push(start..end);
         start = end;
     }
-    crate::control::begin(ranges.len());
-    let chunk_maps = crate::parallel::try_map_each_on(
+    crate::control::begin(seg_count);
+    let chunk_maps = crate::parallel::try_map_chunks_on(
         &ranges,
         threads,
         || (),
@@ -418,27 +418,31 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
             let mut local: BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>> = BTreeMap::new();
             for i in range.clone() {
                 crate::control::check()?;
-                let Some(sg) = graph.segment(i) else { continue };
-                let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
-                stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
-                // Facilities at one place: the first of them (in layer order, which the sort keeps) has it.
-                stops.dedup_by(|later, kept| later.0 == kept.0 && later.2.is_some() && kept.2.is_some() && later.1 == 0.0 && kept.1 == 0.0);
-                stops.push((sg.to, search.cost(sg.b), search.source(sg.b)));
-                for w in stops.windows(2) {
-                    let &[(a, ca, la), (b, cb, lb)] = w else { continue };
-                    let c = rustgis_geom::wgs84_distance_m(a, b) * sg.weight;
-                    if c.is_nan() || c <= 0.0 {
-                        continue;
-                    }
-                    for (band, facility, from, to) in bands(ca, cb, c, la, lb, &limits) {
-                        let (start, end) = (along(a, b, from), along(a, b, to));
-                        let lines = local.entry((sg.row, band, facility)).or_default();
-                        match lines.last_mut() {
-                            Some(line) if line.last() == Some(&start) => line.push(end),
-                            _ => lines.push(vec![start, end]),
+                if let Some(sg) = graph.segment(i) {
+                    let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
+                    stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
+                    // Facilities at one place: the first of them (in layer order, which the sort keeps) has it.
+                    stops.dedup_by(|later, kept| {
+                        later.0 == kept.0 && later.2.is_some() && kept.2.is_some() && later.1 == 0.0 && kept.1 == 0.0
+                    });
+                    stops.push((sg.to, search.cost(sg.b), search.source(sg.b)));
+                    for w in stops.windows(2) {
+                        let &[(a, ca, la), (b, cb, lb)] = w else { continue };
+                        let c = rustgis_geom::wgs84_distance_m(a, b) * sg.weight;
+                        if c.is_nan() || c <= 0.0 {
+                            continue;
+                        }
+                        for (band, facility, from, to) in bands(ca, cb, c, la, lb, &limits) {
+                            let (start, end) = (along(a, b, from), along(a, b, to));
+                            let lines = local.entry((sg.row, band, facility)).or_default();
+                            match lines.last_mut() {
+                                Some(line) if line.last() == Some(&start) => line.push(end),
+                                _ => lines.push(vec![start, end]),
+                            }
                         }
                     }
                 }
+                crate::control::advance(1);
             }
             Ok(local)
         },
@@ -528,8 +532,9 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
     let (graph, unit_m) = (&net.graph, net.unit_m);
     let limit = cutoff.map_or(f64::INFINITY, |c| c * unit_m);
     let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
-    // Conservative pre-allocation check for the destination index (`at_node`, `on_segment`, and
-    // component maps) so millions of destinations refuse cleanly before allocating past `budget`.
+    // Conservative pre-allocation + running budget check for the destination index (`at_node`,
+    // `on_segment`, and component maps) so millions of destinations refuse before allocating past
+    // `budget`.
     let dest_index_est = destinations.len().saturating_mul(2 * size_of::<(usize, f64)>() + size_of::<usize>() + 48);
     if graph.bytes().saturating_add(dest_index_est) >= budget {
         return Err(format!(
@@ -544,6 +549,8 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
     let mut on_segment: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut comp_dest_count: HashMap<u32, usize> = HashMap::new();
     let mut comp_target_nodes: HashMap<u32, usize> = HashMap::new();
+    let mut at_node_vec_cap = 0usize;
+    let mut on_seg_vec_cap = 0usize;
     for (j, (_, d)) in destinations.iter().enumerate() {
         crate::control::check()?;
         let Some(sg) = graph.segment(d.seg) else { continue };
@@ -552,18 +559,42 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
         let to_a_cost = d.to_a * sg.weight;
         let to_b_cost = rustgis_geom::wgs84_distance_m(d.at, sg.to) * sg.weight;
         let first_a = !at_node.contains_key(&sg.a);
-        at_node.entry(sg.a).or_default().push((j, to_a_cost));
+        let va = at_node.entry(sg.a).or_default();
+        let before_cap = va.capacity();
+        va.push((j, to_a_cost));
+        at_node_vec_cap = at_node_vec_cap.saturating_add(va.capacity().saturating_sub(before_cap));
         if first_a {
             *comp_target_nodes.entry(comp).or_insert(0) += 1;
         }
         if sg.b != sg.a {
             let first_b = !at_node.contains_key(&sg.b);
-            at_node.entry(sg.b).or_default().push((j, to_b_cost));
+            let vb = at_node.entry(sg.b).or_default();
+            let before_cap = vb.capacity();
+            vb.push((j, to_b_cost));
+            at_node_vec_cap = at_node_vec_cap.saturating_add(vb.capacity().saturating_sub(before_cap));
             if first_b {
                 *comp_target_nodes.entry(comp).or_insert(0) += 1;
             }
         }
-        on_segment.entry(d.seg).or_default().push(j);
+        let vs = on_segment.entry(d.seg).or_default();
+        let before_cap = vs.capacity();
+        vs.push(j);
+        on_seg_vec_cap = on_seg_vec_cap.saturating_add(vs.capacity().saturating_sub(before_cap));
+        if (j & 1023) == 1023 {
+            let running = at_node
+                .capacity()
+                .saturating_mul(size_of::<(usize, Vec<(usize, f64)>)>() + 8)
+                .saturating_add(at_node_vec_cap.saturating_mul(size_of::<(usize, f64)>()))
+                .saturating_add(on_segment.capacity().saturating_mul(size_of::<(usize, Vec<usize>)>() + 8))
+                .saturating_add(on_seg_vec_cap.saturating_mul(size_of::<usize>()))
+                .saturating_add(comp_dest_count.capacity().saturating_mul(size_of::<(u32, usize)>() + 8))
+                .saturating_add(comp_target_nodes.capacity().saturating_mul(size_of::<(u32, usize)>() + 8));
+            if graph.bytes().saturating_add(running) >= budget {
+                return Err(format!(
+                    "{TOOL}: the destinations exceed the memory budget for the OD matrix; filter destinations or clip the network first"
+                ));
+            }
+        }
     }
     let dest_index_bytes = at_node
         .capacity()
@@ -668,6 +699,7 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                 && let Some(sg) = graph.segment(o.seg)
             {
                 for &j in same_seg {
+                    crate::control::check()?;
                     if let Some((_, d)) = destinations.get(j) {
                         let c = rustgis_geom::wgs84_distance_m(o.at, d.at) * sg.weight;
                         record_bound(&mut best_known, &mut top_k, j, c);
@@ -678,6 +710,7 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                 (top_k.len() >= per_origin).then(|| top_k.last().map(|m| m.0)).flatten()
             };
             let mut kth_cached: Option<f64> = if want_early_count { kth_bound(&top_k) } else { None };
+            let mut cancelled = false;
             let starts = graph.starts(o, 0);
             search.run(graph, &starts, limit, false, |u, d_u| {
                 if let Some(kth) = kth_cached
@@ -691,6 +724,10 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                     if want_early_count {
                         let mut changed = false;
                         for &(j, along_cost) in dests {
+                            if crate::control::check().is_err() {
+                                cancelled = true;
+                                return true;
+                            }
                             let c = d_u + along_cost;
                             if c <= limit && best_known.get(&j).is_none_or(|&prev| c < prev) {
                                 record_bound(&mut best_known, &mut top_k, j, c);
@@ -710,6 +747,9 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                 }
                 settled == targets
             })?;
+            if cancelled {
+                return Err(crate::control::Cancelled.into());
+            }
             // A destination within the limit is reached through an end of its segment that costs
             // no more, or lies on the origin's own segment.
             let near = search.reached().filter(|&n| search.cost(n) <= limit).filter_map(|n| at_node.get(&n));

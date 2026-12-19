@@ -146,6 +146,9 @@ impl SegIndex {
             let slice = items.get_mut(task.start..task.end).unwrap_or(&mut []);
             let mut bbox = [f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY];
             for &(_, b) in slice.iter() {
+                if pace.stop(4096) {
+                    return Err(crate::control::Cancelled.into());
+                }
                 bbox[0] = bbox[0].min(b[0]);
                 bbox[1] = bbox[1].max(b[1]);
                 bbox[2] = bbox[2].min(b[2]);
@@ -257,6 +260,9 @@ fn compute_components(node_count: usize, adj_offsets: &[u32], adj_edges: &[AdjEd
             }
             let (Some(&s), Some(&e)) = (adj_offsets.get(u), adj_offsets.get(u + 1)) else { continue };
             for edge in adj_edges.get(s as usize..e as usize).unwrap_or(&[]) {
+                if pace.stop(4096) {
+                    return Err(crate::control::Cancelled.into());
+                }
                 let v = edge.to as usize;
                 if let Some(slot) = comp.get_mut(v)
                     && *slot == u32::MAX

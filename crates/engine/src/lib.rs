@@ -3462,11 +3462,17 @@ impl Session {
         }
         // The command, and those it ran, are done: a replaced project stays replaced.
         if self.depth == 0 {
-            if let Some(replaced) = self.put_aside.take() {
+            let had_replaced = if let Some(replaced) = self.put_aside.take() {
                 self.say_dropped_downloads(&replaced.file_outputs, "as another project replaced theirs first");
                 // Its summaries being read for plugin commands stop: their project won't come back.
                 replaced.url_waits.stop_every_summary();
                 self.finalize_abandoned_open_reads(replaced.opened, replaced.abandoned_open_reads);
+                true
+            } else {
+                false
+            };
+            if had_replaced {
+                rustgis_analysis::network::purge_dead_cache();
             }
             self.published_syncs.clear();
             // Frame maintenance and some policy adapters run a guard without command dispatch.
