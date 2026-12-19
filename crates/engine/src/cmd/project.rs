@@ -452,6 +452,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
         // read here, waited for, as before #4383. Only the user's own open shows first.
         let in_steps = s.task_running || s.notebook_running || s.steps_running > 0 || !s.policy_user();
         if defer_point_clouds(s) && in_steps {
+            let mut converted = false;
             for layer in p.maps.iter_mut().flat_map(|m| &mut m.layers) {
                 if raster_needs_open(layer)
                     && let Some(rl) = layer.raster.as_mut()
@@ -464,11 +465,18 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                 }
                 // Its DuckDB tables whose conversion is gone are converted in place too, as
                 // before #4605; a failure stays with the layer, which the session says.
-                if reconversion_needs_open(layer)
-                    && let Err(e) = layer.open_saved_source()
-                {
-                    log::warn!("{}: {e}", layer.name);
+                if reconversion_needs_open(layer) {
+                    converted = true;
+                    if let Err(e) = layer.open_saved_source() {
+                        log::warn!("{}: {e}", layer.name);
+                    }
                 }
+            }
+            // Converted where the project's read used to convert them, before its last look at
+            // Cancel: one cancelled meanwhile cancels the open, which keeps the project open now.
+            if converted && let Err(e) = rustgis_data::progress::check() {
+                give_back(s);
+                return Err(e.to_string());
             }
         }
         (in_steps, unread)

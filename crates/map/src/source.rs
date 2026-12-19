@@ -2289,6 +2289,13 @@ impl SourceLayer {
             return Ok(());
         };
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
+        // The database (and its write-ahead log) is an input of what opens the layer, as when it
+        // is converted in place: recorded here, where that command's capture is (the thread that
+        // converts has none). Its metadata only, not a hash.
+        let full = std::path::absolute(&database).unwrap_or_else(|_| std::path::PathBuf::from(&database));
+        if full.is_file() {
+            rustgis_data::provenance::duckdb(&full);
+        }
         self.conversion_fallback = None;
         self.conversion_notes_unsaid.clear();
         // What making the conversion again reads of the layer ([`SourceLayer::relinked`]).
@@ -2363,8 +2370,9 @@ impl SourceLayer {
                     self.opening = None;
                     // A conversion made again lands as one made in place: its path and notes too.
                     // Cloned, not taken: every copy of the layer waiting for it takes it, and the
-                    // first to land its notes.
-                    let reconverted = slot.reconverted.as_ref().and_then(|r| r.lock().ok()?.made.clone());
+                    // first to land its notes. Cancelled, it is the cancel that lands, whatever the
+                    // conversion had come to.
+                    let reconverted = slot.reconverted.as_ref().filter(|_| !cancelled).and_then(|r| r.lock().ok()?.made.clone());
                     let r = match (result, reconverted) {
                         (Ok(_), Some(Ok(new))) => {
                             let first = slot
@@ -4731,6 +4739,66 @@ mod tests {
             assert_eq!(source.info().map(|info| info.count), Some(Some(1)));
             assert_eq!(source.take_conversion_notes(), notes);
         }
+    }
+
+    /// A conversion made again off the frame that is cancelled lands as cancelled, whatever the
+    /// conversion had come to; one that failed and wasn't cancelled lands its own failure (#4605).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_reconversion_lands_as_cancelled_and_a_failed_one_as_its_failure() {
+        let failure = "survey.duckdb: no such database";
+        for (cancel, expected) in [(true, "opening the layer was cancelled"), (false, failure)] {
+            let reconverted = super::Reconverted::default();
+            let landing = reconverted.clone();
+            let mut source = super::SourceLayer::default();
+            let open = source.begin_local_with(
+                Box::new(move || {
+                    landing.lock().unwrap().made = Some(Err(failure.into()));
+                    Err(rustgis_data::DataError::Format(failure.into()))
+                }),
+                Some(reconverted),
+            );
+            open.run();
+            if cancel {
+                source.cancel_opening();
+            }
+            assert_eq!(source.open().unwrap_err(), expected);
+            assert_eq!(source.error.as_deref(), Some(expected));
+        }
+    }
+
+    /// Making a DuckDB table's conversion again off the frame records its database and write-ahead
+    /// log as inputs of the command that opened the layer, as converting it in place does: the
+    /// thread that converts has no capture of its own (#4605).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_reconversion_records_its_database_as_an_input_where_it_is_scheduled() {
+        let dir = std::env::temp_dir().join(format!("rustgis-4605-inputs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("survey.duckdb");
+        std::fs::write(&database, b"only its metadata is read here").unwrap();
+        std::fs::write(dir.join("survey.duckdb.wal"), b"").unwrap();
+        let mut source = super::SourceLayer {
+            path: Some(dir.join("gone.parquet").display().to_string()),
+            duckdb: Some(super::DuckdbOrigin {
+                sql: None,
+                database: Some(database.display().to_string()),
+                table: Some("survey".into()),
+                crs: None,
+                family: rustgis_data::source::Family::Points,
+            }),
+            ..Default::default()
+        };
+        assert!(source.reconverts_at_open());
+        let capture = rustgis_data::provenance::Capture::start();
+        source.reconvert_off_frame().unwrap();
+        let inputs: Vec<String> = capture.inputs().into_iter().map(|input| input.path).collect();
+        drop(capture);
+        source.cancel_opening();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(source.is_pending());
+        assert!(inputs.iter().any(|path| path.ends_with("survey.duckdb")), "{inputs:?}");
+        assert!(inputs.iter().any(|path| path.ends_with("survey.duckdb.wal")), "{inputs:?}");
     }
 
     /// A later frame's whole-file fallback owns the opening's carrier through send and landing.
