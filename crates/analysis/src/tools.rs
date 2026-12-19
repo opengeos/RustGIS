@@ -7294,9 +7294,21 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         .filter(|(_, v)| v.is_some())
         .map(|(k, _)| k)
         .collect();
+    let fit_on = p.get("fit").and_then(Json::as_bool).unwrap_or(true);
+    // The lags shape only a fitted variogram: given with none fitted, they are said to be ignored
+    // (the number of lags is always there, its default filled in: said when it isn't the default).
+    let lags_given: Vec<&str> = [("lagSize", given("lagSize")), ("lags", lags != crate::kriging::DEFAULT_LAGS)]
+        .into_iter()
+        .filter(|(_, g)| *g)
+        .map(|(k, _)| k)
+        .collect();
+    let lags_note = (!lags_given.is_empty() && (as_given.len() == 3 || !fit_on)).then(|| {
+        let reason = if as_given.len() == 3 { "the nugget, sill and range are all given" } else { "fit is off" };
+        format!("Ordinary Kriging: {} ignored: the lags shape only a fitted variogram, and {reason}", lags_given.join(" and "))
+    });
     let (params, how) = if as_given.len() == 3 {
         (by_rule, "as given".to_string())
-    } else if !p.get("fit").and_then(Json::as_bool).unwrap_or(true) {
+    } else if !fit_on {
         (by_rule, "by the fixed rules: fit is off".to_string())
     } else {
         let kx = if geographic { extent.center().y.to_radians().cos().abs().max(1e-6) } else { 1.0 };
@@ -7408,7 +7420,13 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             .chain(cut_loss(extent_note))
             .collect(),
         output: Output::Layers(layers),
-        messages: [msg, model_message].into_iter().chain(cross).chain(neighbours_note).chain(note_message(crs_note)).collect(),
+        messages: [msg, model_message]
+            .into_iter()
+            .chain(lags_note)
+            .chain(cross)
+            .chain(neighbours_note)
+            .chain(note_message(crs_note))
+            .collect(),
     })
 }
 
@@ -17296,6 +17314,18 @@ mod tests {
         // The fixed rules, with fit off or nothing to fit (the three points' pairs are in one lag).
         let rules = "Ordinary Kriging: Spherical, nugget 0, sill 1, range 0.943°";
         assert_eq!(run(serde_json::json!({"fit": false})).messages[1], format!("{rules} (by the fixed rules: fit is off)"));
+        // Lags given with no variogram fitted are said to be ignored; fitted, nothing is said of them.
+        let ignored = |p: serde_json::Value| run(p).messages.into_iter().filter(|m| m.contains("ignored")).collect::<Vec<_>>();
+        assert_eq!(
+            ignored(serde_json::json!({"fit": false, "lags": 6, "lagSize": 0.1})),
+            ["Ordinary Kriging: lagSize and lags ignored: the lags shape only a fitted variogram, and fit is off"]
+        );
+        assert_eq!(
+            ignored(serde_json::json!({"nugget": 0, "sill": 1, "range": 1, "lags": 6})),
+            ["Ordinary Kriging: lags ignored: the lags shape only a fitted variogram, and the nugget, sill and range are all given"]
+        );
+        assert!(ignored(serde_json::json!({"fit": false})).is_empty());
+        assert!(ignored(serde_json::json!({"lags": 6, "lagSize": 0.1})).is_empty());
         assert_eq!(
             run(serde_json::json!({})).messages[1],
             format!(
