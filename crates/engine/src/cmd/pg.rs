@@ -562,6 +562,30 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         let server_id = postgis::server_identity(&conn);
         let mixed = families.len() > 1;
         let empty_before = super::map_is_empty(s);
+        // Reserve the table in `live_postgis` before `read_editable` so a concurrent background
+        // `pg.exportLayer` (`replace: true`) sees this reader if it acquires `LOCK TABLE` before
+        // `add_layer` returns and runs `sync_live_postgis`.
+        struct LiveReservation {
+            slot: std::sync::Arc<std::sync::Mutex<Vec<crate::LivePostgisLayer>>>,
+            active: bool,
+        }
+        impl Drop for LiveReservation {
+            fn drop(&mut self) {
+                if self.active {
+                    self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|e| e.instance_id != u64::MAX);
+                }
+            }
+        }
+        {
+            let mut slot = s.live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.push(crate::LivePostgisLayer {
+                instance_id: u64::MAX,
+                name: table.label(),
+                origin: PostgisOrigin { database: db.label(), table: table.label(), family: None, crs: crs.map(str::to_string) },
+                server_id: server_id.clone(),
+            });
+        }
+        let mut reservation = LiveReservation { slot: s.live_postgis.clone(), active: true };
         let (mut ids, mut loaded, mut matched, mut skipped, mut writable) = (Vec::new(), 0u64, 0u64, 0u64, true);
         for family in families {
             let src = postgis::PostgisSource::open(conn.clone(), table.clone(), Some(family), crs).map_err(err)?;
@@ -613,6 +637,8 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             skipped += editable.skipped;
             writable &= editable.writable;
         }
+        s.sync_live_postgis();
+        reservation.active = false;
         if empty_before {
             let e = ids.iter().filter_map(|id| s.map().layer(*id)).fold(rustgis_geom::Extent::EMPTY, |e, l| e.union(&l.extent()));
             if !e.is_empty() {
@@ -799,9 +825,9 @@ fn preresolve_origin_server_ids(
     };
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    let layer_server_id = layer.postgis_server_id.as_deref().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
+    let layer_server_id = layer.postgis_server_id.clone().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
     if let Some(origin) = layer_origin {
-        resolve(origin, layer_server_id);
+        resolve(origin, layer_server_id.as_deref());
     }
     for entry in live_layers {
         if entry.instance_id != layer.instance_id() {
@@ -814,8 +840,12 @@ fn preresolve_origin_server_ids(
 /// Checks whether replacing `schema.table` on `(db_label, target_server_id)` would drop a table
 /// read by the exported `layer` itself or by any currently open PostGIS layer in `live_layers`.
 /// Pre-resolved server identities from [`preresolve_origin_server_ids`] supply ids for restored
-/// layers without opening network connections while a table lock is held.
+/// layers without opening network connections while a table lock is held. When `strict_unverified`
+/// is true (on the background worker right before `DROP TABLE`), a matching-table reader whose
+/// server identity could not be verified is refused conservatively so an unauthenticated DNS alias
+/// cannot bypass the guard.
 #[cfg(not(target_arch = "wasm32"))]
+#[expect(clippy::too_many_arguments, reason = "replace guard needs layer, live readers, pre-resolved ids, target, and mode")]
 fn check_replace_readers_with_resolved(
     layer: &rustgis_map::Layer,
     live_layers: &[crate::LivePostgisLayer],
@@ -824,13 +854,16 @@ fn check_replace_readers_with_resolved(
     target_server_id: Option<&str>,
     schema: &str,
     table: &str,
+    strict_unverified: bool,
 ) -> Result<(), String> {
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
-    let layer_server_id = layer.postgis_server_id.as_deref().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
+    let layer_server_id = layer.postgis_server_id.clone().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
     if let Some(origin) = layer_origin {
-        let sid = layer_server_id.or_else(|| resolved.get(&origin.database).map(String::as_str));
-        if origin_reads_table(origin, sid, db_label, target_server_id, schema, table) {
+        let sid = layer_server_id.as_deref().or_else(|| resolved.get(&origin.database).map(String::as_str));
+        if origin_reads_table(origin, sid, db_label, target_server_id, schema, table)
+            || (strict_unverified && target_server_id.is_some() && sid.is_none() && matches_table(&origin.table, schema, table))
+        {
             return Err(format!(
                 "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
                 layer.name
@@ -842,7 +875,9 @@ fn check_replace_readers_with_resolved(
             continue;
         }
         let sid = entry.server_id.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str));
-        if origin_reads_table(&entry.origin, sid, db_label, target_server_id, schema, table) {
+        if origin_reads_table(&entry.origin, sid, db_label, target_server_id, schema, table)
+            || (strict_unverified && target_server_id.is_some() && sid.is_none() && matches_table(&entry.origin.table, schema, table))
+        {
             return Err(format!(
                 "{}: another open layer ({}) reads {schema}.{table}, so it can't be replaced: remove that layer or export to another table name",
                 layer.name, entry.name
@@ -862,7 +897,16 @@ fn check_replace_readers(
     schema: &str,
     table: &str,
 ) -> Result<(), String> {
-    check_replace_readers_with_resolved(layer, live_layers, &std::collections::HashMap::new(), db_label, target_server_id, schema, table)
+    check_replace_readers_with_resolved(
+        layer,
+        live_layers,
+        &std::collections::HashMap::new(),
+        db_label,
+        target_server_id,
+        schema,
+        table,
+        false,
+    )
 }
 
 /// `pg.exportLayer`'s work, its inputs taken from the session ([`super::exports`]): writes layer
@@ -904,7 +948,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
         s.sync_live_postgis();
         let live_postgis = s.live_postgis.clone();
         if replace {
-            let live_snapshot = live_postgis.lock().map(|g| g.clone()).unwrap_or_default();
+            let live_snapshot = live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             check_replace_readers(&layer, &live_snapshot, &db_label, s.postgis_server_id.as_deref(), &schema, &table)?;
         }
         Ok(Box::new(move || {
@@ -951,14 +995,14 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             // `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE`.
             let preresolved = if replace {
                 let target_id = postgis::server_identity(&conn);
-                let live_snapshot = live_postgis.lock().map(|g| g.clone()).unwrap_or_default();
+                let live_snapshot = live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 preresolve_origin_server_ids(&layer, &live_snapshot, &db_label, target_id.as_deref(), &schema, &table)
             } else {
                 std::collections::HashMap::new()
             };
             let guard = |server_id: Option<&str>| {
-                let live_snapshot = live_postgis.lock().map(|g| g.clone()).unwrap_or_default();
-                check_replace_readers_with_resolved(&layer, &live_snapshot, &preresolved, &db_label, server_id, &schema, &table)
+                let live_snapshot = live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                check_replace_readers_with_resolved(&layer, &live_snapshot, &preresolved, &db_label, server_id, &schema, &table, true)
             };
             let (done, query) = postgis::export_new_table_filtered(
                 &conn,

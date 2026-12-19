@@ -1813,17 +1813,12 @@ impl Session {
                         instance_id: layer.instance_id(),
                         name: layer.name.clone(),
                         origin: origin.clone(),
-                        server_id: layer
-                            .postgis_server_id
-                            .clone()
-                            .or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()).map(str::to_string)),
+                        server_id: layer.postgis_server_id.clone().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id())),
                     });
                 }
             }
         }
-        if let Ok(mut slot) = self.live_postgis.lock() {
-            *slot = live;
-        }
+        *self.live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = live;
     }
     /// Attributes replayed selection effects to their initiating script/model. Ordinary
     /// synchronous actions take a fresh admission, so later user intent wins over queued work.

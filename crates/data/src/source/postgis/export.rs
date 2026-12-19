@@ -314,6 +314,7 @@ pub fn export_new_table_filtered(
     let (geometry, multi) = geometry_column(ds, mask.as_ref());
     let kept_total = mask.as_ref().map_or(ds.features.len(), |m| m.kept);
     let (schema, table, srid) = (target.schema, target.table, target.srid);
+    let target_identity = before_replace.and_then(|_| conn.server_identity());
     let exported = conn.once(("export", "exported"), |c| {
         let mut t = c.build_transaction().start()?;
         if t.query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&schema])?.is_none() {
@@ -372,14 +373,14 @@ pub fn export_new_table_filtered(
                     Ok(mut sp) => match super::server_identity_on(&mut sp) {
                         Ok(id) => {
                             let _ = sp.commit();
-                            id
+                            id.or_else(|| target_identity.clone())
                         }
                         Err(_) => {
                             let _ = sp.rollback();
-                            None
+                            target_identity.clone()
                         }
                     },
-                    Err(_) => None,
+                    Err(_) => target_identity.clone(),
                 };
                 if let Err(msg) = check(server_id.as_deref()) {
                     return Ok(Err(DataError::Format(msg)));

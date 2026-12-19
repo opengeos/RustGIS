@@ -1983,7 +1983,7 @@ impl SourceLayer {
     }
 
     /// Cached server identity of a live PostGIS source, non-blocking (safe on the UI thread).
-    pub fn postgis_server_id(&self) -> Option<&str> {
+    pub fn postgis_server_id(&self) -> Option<String> {
         self.handle.as_deref().and_then(FeatureSource::postgis_server_id)
     }
 

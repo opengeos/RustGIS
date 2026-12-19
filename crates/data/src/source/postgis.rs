@@ -112,7 +112,7 @@ pub fn same_database(a: &str, b: &str) -> bool {
 /// Two distinct connection strings (DNS aliases, LAN IP vs localhost) that reach the same
 /// PostgreSQL cluster and database return the same identity.
 pub fn server_identity(conn: &Conn) -> Option<String> {
-    conn.server_identity().map(str::to_string)
+    conn.server_identity()
 }
 
 /// Queries the cluster system identifier and current database name on an active client or
@@ -308,8 +308,9 @@ pub struct Conn {
     plain: AtomicBool,
     /// A connection that saves edits ([`connect_writable`]); every other one is read only.
     writable: bool,
-    /// Server-side cluster + database identity (`<system_identifier>:<datname>`), fetched once.
-    server_id: OnceLock<Option<String>>,
+    /// Server-side cluster + database identity (`<system_identifier>:<datname>`), invalidated on
+    /// reconnect so a failover or proxy switch cannot reuse a stale identity.
+    server_id: Mutex<Option<Option<String>>>,
     clients: Pool<PgClient>,
 }
 
@@ -330,27 +331,28 @@ impl Conn {
     fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
         let size = if writable { 1 } else { Pool::<PgClient>::read_size() };
         let first = first.map(|client| PgClient { client, plain });
-        Conn { config, tls, plain: AtomicBool::new(plain), writable, server_id: OnceLock::new(), clients: Pool::new(size, first) }
+        Conn { config, tls, plain: AtomicBool::new(plain), writable, server_id: Mutex::new(None), clients: Pool::new(size, first) }
     }
 
     /// Server-side cluster + database identity (`<system_identifier>:<datname>`), cached on this
-    /// connection only when the probe succeeds; a transient error is never cached as `None`.
-    pub fn server_identity(&self) -> Option<&str> {
-        if let Some(cached) = self.server_id.get() {
-            return cached.as_deref();
+    /// connection only when the probe succeeds and cleared on reconnect; a transient error is
+    /// never cached as `None`.
+    pub fn server_identity(&self) -> Option<String> {
+        if let Some(cached) = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+            return cached;
         }
         match self.once(("identify", "identified"), server_identity_on) {
             Ok(id) => {
-                let _ = self.server_id.set(id);
-                self.server_id.get().and_then(Option::as_deref)
+                *self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.clone());
+                id
             }
             Err(_) => None,
         }
     }
 
     /// Non-blocking accessor for an already-probed [`Conn::server_identity`] (safe on the UI thread).
-    pub fn cached_server_identity(&self) -> Option<&str> {
-        self.server_id.get().and_then(Option::as_deref)
+    pub fn cached_server_identity(&self) -> Option<String> {
+        self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().flatten()
     }
 
     fn is_plain(&self) -> bool {
@@ -398,6 +400,7 @@ impl Conn {
         let cfg = self.reconnect_cfg();
         let (client, plain) = open_client(&cfg, &self.tls, self.writable)?;
         self.admit(plain)?;
+        *self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(PgClient { client, plain })
     }
 
@@ -2357,7 +2360,7 @@ impl FeatureSource for PostgisSource {
         self.numbered
     }
 
-    fn postgis_server_id(&self) -> Option<&str> {
+    fn postgis_server_id(&self) -> Option<String> {
         self.conn.cached_server_identity()
     }
 
