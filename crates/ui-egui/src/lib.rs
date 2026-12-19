@@ -5334,10 +5334,27 @@ impl RustGisApp {
             if id == "map.exportBlock" {
                 return self.dispatch_background_start("map.exportBlock", params, exportjob::start);
             }
-            // Table exports, field packages and STAC downloads can all work on large inputs; an
-            // animation draws up to 3,000 frames (#4600).
-            if let Some(command) =
-                ["share.exportTable", "offline.package", "stac.download", "animation.export"].into_iter().find(|c| *c == id)
+            // Table exports, field packages, Share As / Manage shares and STAC downloads can all
+            // work on large inputs; an animation draws up to 3,000 frames (#4600, #2922).
+            if let Some(command) = [
+                "share.exportTable",
+                "offline.package",
+                "stac.download",
+                "animation.export",
+                "share.webMap",
+                "share.webLayer",
+                "share.locator",
+                "share.geodataService",
+                "share.webScene",
+                "share.linkChart",
+                "share.saveWebMap",
+                "share.replaceWebLayer",
+                "share.saveWebScene",
+                "share.saveWebLinkChart",
+                "share.upload",
+            ]
+            .into_iter()
+            .find(|c| *c == id)
             {
                 return self.dispatch_background_start(command, params, exportjob::start);
             }
