@@ -2584,7 +2584,8 @@ fn prepare_mask<'a>(
     let to_grid = ToGrid::new(mask_crs, r.crs)?;
     let geo_span = crate::rasterops::geographic_longitude_span(to_grid.geographic_longitude_turn(), &r.transform, (r.width, r.height));
     let mut projected_polys: Vec<geo::Polygon<f64>> = Vec::new();
-    let mut first_copy_indices: Vec<usize> = Vec::new();
+    let mut first_copies: Vec<(usize, f64, f64)> = Vec::new();
+    let mut single_copy_coords = 0u64;
     let mut any_multi_shift = false;
     let mut projected_coords = 0u64;
     let mut report = MaskReport::default();
@@ -2610,6 +2611,7 @@ fn prepare_mask<'a>(
                         if projected_coords.saturating_mul((size_of::<Coord>() * 2) as u64) > budget {
                             return Err(too_much(name, cap, "mask vertices"));
                         }
+                        let first_shift = shifts.first().copied().unwrap_or((0.0, 0.0));
                         let mut shifted_polys = Vec::with_capacity(shifts.len());
                         let mut ok = true;
                         for (shift_x, shift_y) in shifts {
@@ -2644,7 +2646,8 @@ fn prepare_mask<'a>(
                                 if shifted_polys.len() > 1 {
                                     any_multi_shift = true;
                                 }
-                                first_copy_indices.push(projected_polys.len());
+                                single_copy_coords = single_copy_coords.saturating_add(part_coords);
+                                first_copies.push((projected_polys.len(), first_shift.0, first_shift.1));
                                 projected_polys.extend(shifted_polys);
                             }
                         } else {
@@ -2674,9 +2677,28 @@ fn prepare_mask<'a>(
     }
     let est_mask_bytes = projected_coords.saturating_mul((size_of::<Coord>() * 2) as u64).max(est_mask_bytes);
     let single_copy_area = if any_multi_shift {
-        let single_polys: Vec<geo::Polygon<f64>> = first_copy_indices.iter().filter_map(|&i| projected_polys.get(i).cloned()).collect();
+        // Charge the unshifted single-copy clone + union against the mask budget before cloning,
+        // and shift every part back to the unshifted CRS frame so overlapping features keep their
+        // overlaps when measuring total mask area.
+        let single_bytes = single_copy_coords.saturating_mul((size_of::<Coord>() * 2) as u64);
+        let held_with_single = est_mask_bytes.saturating_add(single_bytes);
+        if held_with_single > budget {
+            return Err(too_much(name, cap, "mask vertices"));
+        }
+        let unshift_ring = |ring: &geo::LineString<f64>, sx: f64, sy: f64| {
+            geo::LineString::new(ring.0.iter().map(|c| geo::Coord { x: c.x - sx, y: c.y - sy }).collect())
+        };
+        let single_polys: Vec<geo::Polygon<f64>> = first_copies
+            .iter()
+            .filter_map(|&(i, sx, sy)| {
+                let p = projected_polys.get(i)?;
+                let ext = unshift_ring(p.exterior(), sx, sy);
+                let holes = p.interiors().iter().map(|h| unshift_ring(h, sx, sy)).collect();
+                Some(geo::Polygon::new(ext, holes))
+            })
+            .collect();
         let single_polys = dedup_projected_polys(single_polys)?;
-        check_mask_union_complexity(&single_polys, est_mask_bytes, budget, name, cap)?;
+        check_mask_union_complexity(&single_polys, held_with_single, budget, name, cap)?;
         crate::control::check()?;
         let single_union = rustgis_data::overlay::union_all_fine(&single_polys);
         Some(geo::Area::unsigned_area(&single_union))
@@ -5212,5 +5234,31 @@ mod tests {
         let out = contour_with_mask(&r, &mask, vec![], serde_json::json!({"interval": 2.0})).unwrap();
         assert!(!layer(&out).features.is_empty(), "wrapped mask must clip contours on 0..360 raster");
         assert!(out.losses.is_empty(), "fully covered wrapped mask must not emit losses: {:?}", out.losses);
+
+        // Overlapping masks across the 0/360 seam must preserve overlaps in single-copy mask area.
+        let mut seam_mask = Dataset::new("seam", GeometryType::Polygon, vec![]);
+        seam_mask.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(-10.0, 35.0),
+                Coord::new(10.0, 35.0),
+                Coord::new(10.0, 45.0),
+                Coord::new(-10.0, 45.0),
+                Coord::new(-10.0, 35.0),
+            ]]])),
+            vec![],
+        );
+        seam_mask.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(-5.0, 36.0),
+                Coord::new(-1.0, 36.0),
+                Coord::new(-1.0, 44.0),
+                Coord::new(-5.0, 44.0),
+                Coord::new(-5.0, 36.0),
+            ]]])),
+            vec![],
+        );
+        let inp = WithMask { raster: &r, layer: &seam_mask, sel: vec![] };
+        let (prepared, _) = prepare_mask(&inp, &serde_json::json!({"mask": "seam"}), &r, 10_000_000, "dem", 100_000).unwrap().unwrap();
+        assert!((prepared.area - 200.0).abs() < 1e-6, "contained feature must not inflate mask area: {}", prepared.area);
     }
 }

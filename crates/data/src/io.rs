@@ -4957,13 +4957,34 @@ fn inferred_other_xy_pairs(headers: &[String], picked: (usize, usize)) -> Vec<(u
     let find = |name: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
     let alias = |names: &[&str]| headers.iter().position(|h| names.iter().any(|name| h.trim().eq_ignore_ascii_case(name)));
     let exact_xy = find("x").zip(find("y"));
-    let alias_xy = alias(X_NAMES).zip(alias(Y_NAMES));
-    let mixed_planar = if exact_xy.is_none() && alias_xy.is_none() { found_planar_xy(headers) } else { None };
     let mut others = Vec::new();
-    for pair in [found_geographic_xy(headers), exact_xy, alias_xy, mixed_planar].into_iter().flatten() {
+    let mut push_pair = |pair: (usize, usize)| {
         if pair != picked && !others.contains(&pair) {
             others.push(pair);
         }
+    };
+    if let Some(geo) = found_geographic_xy(headers) {
+        push_pair(geo);
+    }
+    if let Some(xy) = exact_xy {
+        push_pair(xy);
+    }
+    let mut any_alias = false;
+    for (&xn, &yn) in X_NAMES.iter().zip(Y_NAMES.iter()) {
+        if let Some(pair) = find(xn).zip(find(yn)) {
+            any_alias = true;
+            push_pair(pair);
+        }
+    }
+    if !any_alias && let Some(pair) = alias(X_NAMES).zip(alias(Y_NAMES)) {
+        any_alias = true;
+        push_pair(pair);
+    }
+    if exact_xy.is_none()
+        && !any_alias
+        && let Some(pair) = found_planar_xy(headers)
+    {
+        push_pair(pair);
     }
     others
 }
@@ -16948,6 +16969,19 @@ mod tests {
             }),
             "projected inference must name all unpicked candidate pairs: {:?}",
             triple_proj.messages
+        );
+
+        let multi_alias = "Longitude,Latitude,Easting,Northing,point_x,point_y\n-83.9,35.9,10,20,11,21\n";
+        let (_, alias_report) = read_csv_with(multi_alias, "multi_alias", &CsvOptions::default()).unwrap();
+        assert!(
+            alias_report.messages.iter().any(|m| {
+                m.loss.is_none()
+                    && m.contains("used 'Longitude' and 'Latitude' for point coordinates")
+                    && m.contains("'Easting' and 'Northing'")
+                    && m.contains("'point_x' and 'point_y'")
+            }),
+            "geographic inference must list every complete planar alias pair: {:?}",
+            alias_report.messages
         );
     }
 }

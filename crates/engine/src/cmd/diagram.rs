@@ -294,14 +294,15 @@ pub(crate) fn sum_range(d: &DiagramSettings, ds: &rustgis_data::Dataset) -> (f64
     if max >= min && min.is_finite() && max.is_finite() { (min, max) } else { (0.0, 1.0) }
 }
 
-/// Like [`sum_range`], checking Cancel between features so callers on worker threads or live
-/// commands can stop cleanly on large layers.
+/// Like [`sum_range`], starting a progress stage and checking Cancel between features so callers
+/// on worker threads or live commands report progress and stop cleanly on large layers.
 pub(crate) fn sum_range_checked(d: &DiagramSettings, ds: &rustgis_data::Dataset) -> Result<(f64, f64), String> {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     let fields = d.field_indices(ds);
+    rustgis_data::progress::begin(ds.features.len());
     for row in 0..ds.features.len() {
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         if let Some((_, total)) = d.values_at(ds, row, &fields) {
             min = min.min(total);
             max = max.max(total);

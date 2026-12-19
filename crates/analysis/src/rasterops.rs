@@ -2839,16 +2839,6 @@ impl std::fmt::Display for PolygonTransformError {
 impl std::error::Error for PolygonTransformError {}
 
 #[derive(Clone, Copy)]
-struct ExtEdge {
-    a: Coord,
-    b: Coord,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
-}
-
-#[derive(Clone, Copy)]
 struct BandEntry {
     min_x: f64,
     prefix_max_x: f64,
@@ -2862,32 +2852,39 @@ struct EdgeBand {
     non_horiz_by_max_x: Vec<usize>,
 }
 
+/// Returns `(a, b)` for exterior edge `edge_idx`, borrowing `exterior` directly with no edge copy.
+#[inline]
+fn ring_edge(exterior: &[Coord], edge_idx: usize) -> Option<(Coord, Coord)> {
+    let prev_idx = if edge_idx == 0 { exterior.len().checked_sub(1)? } else { edge_idx - 1 };
+    Some((*exterior.get(prev_idx)?, *exterior.get(edge_idx)?))
+}
+
 impl EdgeBand {
-    fn finish(&mut self, edges: &[ExtEdge]) {
+    fn finish(&mut self, exterior: &[Coord]) {
         self.by_min_x.sort_by(|x, y| x.min_x.total_cmp(&y.min_x));
         let mut running_max = f64::NEG_INFINITY;
         for entry in &mut self.by_min_x {
-            if let Some(edge) = edges.get(entry.edge) {
-                running_max = running_max.max(edge.max_x);
+            if let Some((a, b)) = ring_edge(exterior, entry.edge) {
+                running_max = running_max.max(a.x.max(b.x));
             }
             entry.prefix_max_x = running_max;
         }
         self.non_horiz_by_max_x.sort_by(|&x, &y| {
-            let mx = edges.get(x).map_or(f64::NEG_INFINITY, |e| e.max_x);
-            let my = edges.get(y).map_or(f64::NEG_INFINITY, |e| e.max_x);
+            let mx = ring_edge(exterior, x).map_or(f64::NEG_INFINITY, |(a, b)| a.x.max(b.x));
+            let my = ring_edge(exterior, y).map_or(f64::NEG_INFINITY, |(a, b)| a.x.max(b.x));
             my.total_cmp(&mx)
         });
     }
 
-    fn for_each_overlapping_x(&self, edges: &[ExtEdge], min_x: f64, max_x: f64, mut visit: impl FnMut(&ExtEdge) -> bool) -> bool {
+    fn for_each_overlapping_x(&self, exterior: &[Coord], min_x: f64, max_x: f64, mut visit: impl FnMut(Coord, Coord) -> bool) -> bool {
         let upper = self.by_min_x.partition_point(|e| e.min_x <= max_x);
         for entry in self.by_min_x.get(..upper).unwrap_or_default().iter().rev() {
             if entry.prefix_max_x < min_x {
                 break;
             }
-            if let Some(edge) = edges.get(entry.edge)
-                && edge.max_x >= min_x
-                && !visit(edge)
+            if let Some((a, b)) = ring_edge(exterior, entry.edge)
+                && a.x.max(b.x) >= min_x
+                && !visit(a, b)
             {
                 return false;
             }
@@ -2896,9 +2893,11 @@ impl EdgeBand {
     }
 }
 
-/// Spatial index over one exterior ring's edges, built once per polygon that has holes (#2643).
-struct ExteriorIndex {
-    edges: Vec<ExtEdge>,
+/// Spatial index over one exterior ring's edges, borrowing the ring directly (no edge copies) and
+/// built once per polygon that has holes (#2643). Small rings (`<= 32` vertices) scan inline with
+/// zero heap allocation.
+struct ExteriorIndex<'a> {
+    exterior: &'a [Coord],
     bands: Vec<EdgeBand>,
     tall: EdgeBand,
     ext_min_x: f64,
@@ -2909,8 +2908,8 @@ struct ExteriorIndex {
     eps: f64,
 }
 
-impl ExteriorIndex {
-    fn new(exterior: &[Coord]) -> Option<Self> {
+impl<'a> ExteriorIndex<'a> {
+    fn new(exterior: &'a [Coord]) -> Option<Self> {
         let n = exterior.len();
         if n < 3 {
             return None;
@@ -2928,24 +2927,25 @@ impl ExteriorIndex {
             scale = scale.max(c.x.abs()).max(c.y.abs());
         }
         let eps = (1e-11_f64).max(scale * 1e-11);
+        const DIRECT_SCAN_LIMIT: usize = 32;
+        if n <= DIRECT_SCAN_LIMIT {
+            return Some(Self {
+                exterior,
+                bands: Vec::new(),
+                tall: EdgeBand::default(),
+                ext_min_x,
+                ext_max_x,
+                ext_min_y,
+                ext_max_y,
+                band_span: 0.0,
+                eps,
+            });
+        }
         let y_range = ext_max_y - ext_min_y;
         let num_bands = if y_range > 0.0 { (n / 8).clamp(1, 512) } else { 1 };
         let band_span = if num_bands > 1 { y_range / num_bands as f64 } else { 0.0 };
-        let mut edges = Vec::with_capacity(n);
-        let mut prev = *exterior.last()?;
-        for &cur in exterior {
-            edges.push(ExtEdge {
-                a: prev,
-                b: cur,
-                min_x: prev.x.min(cur.x),
-                max_x: prev.x.max(cur.x),
-                min_y: prev.y.min(cur.y),
-                max_y: prev.y.max(cur.y),
-            });
-            prev = cur;
-        }
         let mut index = Self {
-            edges,
+            exterior,
             bands: (0..num_bands).map(|_| EdgeBand::default()).collect(),
             tall: EdgeBand::default(),
             ext_min_x,
@@ -2956,20 +2956,24 @@ impl ExteriorIndex {
             eps,
         };
         const MAX_BANDS_PER_EDGE: usize = 8;
-        for edge_idx in 0..index.edges.len() {
-            let Some(&edge) = index.edges.get(edge_idx) else { continue };
-            let b0 = index.band_index(edge.min_y - eps);
-            let b1 = index.band_index(edge.max_y + eps);
-            let non_horiz = edge.a.y != edge.b.y;
-            let entry = BandEntry { min_x: edge.min_x, prefix_max_x: edge.max_x, edge: edge_idx };
+        for edge_idx in 0..n {
+            let Some((a, b)) = ring_edge(exterior, edge_idx) else { continue };
+            let min_x = a.x.min(b.x);
+            let max_x = a.x.max(b.x);
+            let min_y = a.y.min(b.y);
+            let max_y = a.y.max(b.y);
+            let b0 = index.band_index(min_y - eps);
+            let b1 = index.band_index(max_y + eps);
+            let non_horiz = a.y != b.y;
+            let entry = BandEntry { min_x, prefix_max_x: max_x, edge: edge_idx };
             if b1.saturating_sub(b0) + 1 > MAX_BANDS_PER_EDGE {
                 index.tall.by_min_x.push(entry);
                 if non_horiz {
                     index.tall.non_horiz_by_max_x.push(edge_idx);
                 }
             } else {
-                for b in b0..=b1 {
-                    if let Some(band) = index.bands.get_mut(b) {
+                for band_i in b0..=b1 {
+                    if let Some(band) = index.bands.get_mut(band_i) {
                         band.by_min_x.push(entry);
                         if non_horiz {
                             band.non_horiz_by_max_x.push(edge_idx);
@@ -2979,9 +2983,9 @@ impl ExteriorIndex {
             }
         }
         for band in &mut index.bands {
-            band.finish(&index.edges);
+            band.finish(exterior);
         }
-        index.tall.finish(&index.edges);
+        index.tall.finish(exterior);
         Some(index)
     }
 
@@ -3000,21 +3004,39 @@ impl ExteriorIndex {
         if p.x < self.ext_min_x - eps || p.x > self.ext_max_x + eps || p.y < self.ext_min_y - eps || p.y > self.ext_max_y + eps {
             return false;
         }
-        let b = self.band_index(p.y);
-        let check_on = |edge: &ExtEdge| -> bool {
-            if edge.max_y + eps < p.y || edge.min_y - eps > p.y {
+        let check_on = |ea: Coord, eb: Coord| -> bool {
+            let (min_y, max_y) = (ea.y.min(eb.y), ea.y.max(eb.y));
+            if max_y + eps < p.y || min_y - eps > p.y {
                 return true;
             }
-            let (dx, dy) = (edge.b.x - edge.a.x, edge.b.y - edge.a.y);
+            let (dx, dy) = (eb.x - ea.x, eb.y - ea.y);
             let len2 = dx * dx + dy * dy;
-            let t = if len2 > 0.0 { ((p.x - edge.a.x) * dx + (p.y - edge.a.y) * dy) / len2 } else { 0.0 }.clamp(0.0, 1.0);
-            let (px, py) = (edge.a.x + t * dx, edge.a.y + t * dy);
+            let t = if len2 > 0.0 { ((p.x - ea.x) * dx + (p.y - ea.y) * dy) / len2 } else { 0.0 }.clamp(0.0, 1.0);
+            let (px, py) = (ea.x + t * dx, ea.y + t * dy);
             (p.x - px).hypot(p.y - py) > eps
         };
-        if self.bands.get(b).is_some_and(|band| !band.for_each_overlapping_x(&self.edges, p.x - eps, p.x + eps, check_on)) {
+        if self.bands.is_empty() {
+            let Some(mut prev) = self.exterior.last().copied() else { return false };
+            let mut inside = false;
+            for &cur in self.exterior {
+                if !check_on(prev, cur) {
+                    return true;
+                }
+                if (cur.y > p.y) != (prev.y > p.y) {
+                    let x_cross = prev.x + (p.y - prev.y) * (cur.x - prev.x) / (cur.y - prev.y);
+                    if p.x < x_cross {
+                        inside = !inside;
+                    }
+                }
+                prev = cur;
+            }
+            return inside;
+        }
+        let b = self.band_index(p.y);
+        if self.bands.get(b).is_some_and(|band| !band.for_each_overlapping_x(self.exterior, p.x - eps, p.x + eps, check_on)) {
             return true;
         }
-        if !self.tall.for_each_overlapping_x(&self.edges, p.x - eps, p.x + eps, check_on) {
+        if !self.tall.for_each_overlapping_x(self.exterior, p.x - eps, p.x + eps, check_on) {
             return true;
         }
         // Standard ray-casting parity check; every exterior edge appears in at most one of
@@ -3022,12 +3044,12 @@ impl ExteriorIndex {
         let mut inside = false;
         let mut cast = |band: &EdgeBand| {
             for &edge_idx in &band.non_horiz_by_max_x {
-                let Some(edge) = self.edges.get(edge_idx) else { continue };
-                if edge.max_x < p.x {
+                let Some((ea, eb)) = ring_edge(self.exterior, edge_idx) else { continue };
+                if ea.x.max(eb.x) < p.x {
                     break;
                 }
-                if (edge.b.y > p.y) != (edge.a.y > p.y) {
-                    let x_cross = edge.a.x + (p.y - edge.a.y) * (edge.b.x - edge.a.x) / (edge.b.y - edge.a.y);
+                if (eb.y > p.y) != (ea.y > p.y) {
+                    let x_cross = ea.x + (p.y - ea.y) * (eb.x - ea.x) / (eb.y - ea.y);
                     if p.x < x_cross {
                         inside = !inside;
                     }
@@ -3054,15 +3076,14 @@ impl ExteriorIndex {
         let t_tol = eps / seg_len;
         let (smin_x, smax_x) = (a.x.min(b.x) - eps, a.x.max(b.x) + eps);
         let (smin_y, smax_y) = (a.y.min(b.y) - eps, a.y.max(b.y) + eps);
-        let b0 = self.band_index(smin_y);
-        let b1 = self.band_index(smax_y);
         let mut splits: Vec<f64> = vec![0.0, 1.0];
         let mut covered: Vec<(f64, f64)> = Vec::new();
-        let mut inspect_edge = |edge: &ExtEdge| -> bool {
-            if edge.max_y < smin_y || edge.min_y > smax_y {
+        let mut inspect_edge = |ea: Coord, eb: Coord| -> bool {
+            let (min_y, max_y) = (ea.y.min(eb.y), ea.y.max(eb.y));
+            if max_y < smin_y || min_y > smax_y {
                 return true;
             }
-            let (ex, ey) = (edge.b.x - edge.a.x, edge.b.y - edge.a.y);
+            let (ex, ey) = (eb.x - ea.x, eb.y - ea.y);
             let edge_len = ex.hypot(ey);
             let denom = dx * ey - dy * ex;
             // `denom` and `seg_len * edge_len` share area units, so comparing their ratio against
@@ -3070,7 +3091,7 @@ impl ExteriorIndex {
             let scale = seg_len * edge_len;
             let non_parallel = edge_len > eps && denom.abs() > 1e-12 * scale;
             if non_parallel {
-                let (rx, ry) = (edge.a.x - a.x, edge.a.y - a.y);
+                let (rx, ry) = (ea.x - a.x, ea.y - a.y);
                 let t = (rx * ey - ry * ex) / denom;
                 let u = (rx * dy - ry * dx) / denom;
                 let u_tol = eps / edge_len;
@@ -3085,10 +3106,10 @@ impl ExteriorIndex {
             if !non_parallel || denom.abs() <= 2.0 * eps * seg_len.max(edge_len) {
                 // Collinear or near-collinear exterior edge: record covered boundary intervals so
                 // shared collinear boundaries skip midpoint rescans, and record touching endpoints.
-                let da = ((edge.a.x - a.x) * dy - (edge.a.y - a.y) * dx).abs() / seg_len;
-                let db = ((edge.b.x - a.x) * dy - (edge.b.y - a.y) * dx).abs() / seg_len;
-                let ta = ((edge.a.x - a.x) * dx + (edge.a.y - a.y) * dy) / len2;
-                let tb = ((edge.b.x - a.x) * dx + (edge.b.y - a.y) * dy) / len2;
+                let da = ((ea.x - a.x) * dy - (ea.y - a.y) * dx).abs() / seg_len;
+                let db = ((eb.x - a.x) * dy - (eb.y - a.y) * dx).abs() / seg_len;
+                let ta = ((ea.x - a.x) * dx + (ea.y - a.y) * dy) / len2;
+                let tb = ((eb.x - a.x) * dx + (eb.y - a.y) * dy) / len2;
                 if da <= eps && db <= eps {
                     let lo = ta.min(tb).max(0.0);
                     let hi = ta.max(tb).min(1.0);
@@ -3111,15 +3132,28 @@ impl ExteriorIndex {
             }
             true
         };
-        for b in b0..=b1 {
-            if let Some(band) = self.bands.get(b)
-                && !band.for_each_overlapping_x(&self.edges, smin_x, smax_x, &mut inspect_edge)
-            {
+        if self.bands.is_empty() {
+            let Some(mut prev) = self.exterior.last().copied() else { return false };
+            for &cur in self.exterior {
+                let (min_x, max_x) = (prev.x.min(cur.x), prev.x.max(cur.x));
+                if max_x >= smin_x && min_x <= smax_x && !inspect_edge(prev, cur) {
+                    return false;
+                }
+                prev = cur;
+            }
+        } else {
+            let b0 = self.band_index(smin_y);
+            let b1 = self.band_index(smax_y);
+            for b in b0..=b1 {
+                if let Some(band) = self.bands.get(b)
+                    && !band.for_each_overlapping_x(self.exterior, smin_x, smax_x, &mut inspect_edge)
+                {
+                    return false;
+                }
+            }
+            if !self.tall.for_each_overlapping_x(self.exterior, smin_x, smax_x, &mut inspect_edge) {
                 return false;
             }
-        }
-        if !self.tall.for_each_overlapping_x(&self.edges, smin_x, smax_x, &mut inspect_edge) {
-            return false;
         }
         covered.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut merged: Vec<(f64, f64)> = Vec::new();
@@ -3206,35 +3240,49 @@ pub fn transform_polygon_to_lonlat(rings: &[Vec<Coord>], tr: Option<&Transformer
         return Err(PolygonTransformError::InvalidExterior("fewer than 3 vertices".into()));
     }
 
-    let exterior_index = (rings.len() > 1).then(|| ExteriorIndex::new(&ext_lonlat)).flatten();
-    let mut out_rings = vec![ext_lonlat];
-    for (idx, hole) in rings.iter().skip(1).enumerate() {
-        let hole_num = idx + 1;
-        let mut hole_lonlat = Vec::with_capacity(hole.len());
-        for &c in hole {
-            if !c.is_finite() {
-                return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "non-finite coordinate".into() });
-            }
-            let ll = match tr {
-                Some(t) => t.to_lonlat(c).ok_or_else(|| PolygonTransformError::InvalidHole {
-                    index: hole_num,
-                    reason: "coordinate transformation failed".into(),
-                })?,
-                None => c,
-            };
-            if !ll.is_finite() {
-                return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "transformed coordinate is non-finite".into() });
-            }
-            hole_lonlat.push(ll);
-        }
-        if hole_lonlat.len() < 3 {
-            return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "fewer than 3 vertices".into() });
-        }
-        if exterior_index.as_ref().is_none_or(|ext| !ext.contains_hole(&hole_lonlat)) {
-            return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "hole extends outside its exterior ring".into() });
-        }
-        out_rings.push(hole_lonlat);
+    if rings.len() == 1 {
+        return Ok(vec![ext_lonlat]);
     }
+    let mut hole_rings = Vec::with_capacity(rings.len() - 1);
+    {
+        let exterior_index = ExteriorIndex::new(&ext_lonlat);
+        for (idx, hole) in rings.iter().skip(1).enumerate() {
+            let hole_num = idx + 1;
+            let mut hole_lonlat = Vec::with_capacity(hole.len());
+            for &c in hole {
+                if !c.is_finite() {
+                    return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "non-finite coordinate".into() });
+                }
+                let ll = match tr {
+                    Some(t) => t.to_lonlat(c).ok_or_else(|| PolygonTransformError::InvalidHole {
+                        index: hole_num,
+                        reason: "coordinate transformation failed".into(),
+                    })?,
+                    None => c,
+                };
+                if !ll.is_finite() {
+                    return Err(PolygonTransformError::InvalidHole {
+                        index: hole_num,
+                        reason: "transformed coordinate is non-finite".into(),
+                    });
+                }
+                hole_lonlat.push(ll);
+            }
+            if hole_lonlat.len() < 3 {
+                return Err(PolygonTransformError::InvalidHole { index: hole_num, reason: "fewer than 3 vertices".into() });
+            }
+            if exterior_index.as_ref().is_none_or(|ext| !ext.contains_hole(&hole_lonlat)) {
+                return Err(PolygonTransformError::InvalidHole {
+                    index: hole_num,
+                    reason: "hole extends outside its exterior ring".into(),
+                });
+            }
+            hole_rings.push(hole_lonlat);
+        }
+    }
+    let mut out_rings = Vec::with_capacity(1 + hole_rings.len());
+    out_rings.push(ext_lonlat);
+    out_rings.extend(hole_rings);
 
     Ok(out_rings)
 }
@@ -3505,21 +3553,35 @@ pub(crate) fn geographic_longitude_span(
     })
 }
 
-/// Full-turn `(shift_x, shift_y)` offsets along the longitude axis whose shifted polygon overlaps
-/// the raster's longitude span, or `[(0.0, 0.0)]` when non-geographic or disjoint (#2643).
+/// Full-turn `(shift_x, shift_y)` offsets along the longitude axis whose shifted polygon has
+/// positive overlap with the raster's longitude span, or `[(0.0, 0.0)]` when non-geographic or
+/// disjoint (#2643).
 pub(crate) fn geographic_longitude_shifts(geo_span: Option<(bool, f64, f64, f64)>, world_rings: &[Vec<Coord>]) -> Vec<(f64, f64)> {
     let Some((lat_first, turn, lo, hi)) = geo_span else {
         return vec![(0.0, 0.0)];
     };
+    if !turn.is_finite() || turn <= 0.0 || !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return vec![(0.0, 0.0)];
+    }
     let (mut min_lon, mut max_lon) = (f64::INFINITY, f64::NEG_INFINITY);
     for c in world_rings.iter().flatten() {
         let lon = if lat_first { c.y } else { c.x };
         min_lon = min_lon.min(lon);
         max_lon = max_lon.max(lon);
     }
+    if !min_lon.is_finite() || !max_lon.is_finite() {
+        return vec![(0.0, 0.0)];
+    }
+    let k_lo_f = ((lo - max_lon) / turn).floor();
+    let k_hi_f = ((hi - min_lon) / turn).ceil();
+    if !k_lo_f.is_finite() || !k_hi_f.is_finite() || k_lo_f.abs() > 1e9 || k_hi_f.abs() > 1e9 || (k_hi_f - k_lo_f) > 16.0 {
+        return vec![(0.0, 0.0)];
+    }
+    let (k_lo, k_hi) = (k_lo_f as i64, k_hi_f as i64);
     let mut chosen = Vec::new();
-    for shift in [-turn, 0.0, turn] {
-        if max_lon + shift >= lo - 1e-9 && min_lon + shift <= hi + 1e-9 {
+    for k in k_lo..=k_hi {
+        let shift = (k as f64) * turn;
+        if max_lon + shift > lo && min_lon + shift < hi {
             chosen.push(if lat_first { (0.0, shift) } else { (shift, 0.0) });
         }
     }
@@ -6961,6 +7023,18 @@ mod tests {
         assert_eq!(cols, 255..265);
         assert_eq!(rows, 5..15);
         assert_eq!(mask.iter().filter(|&&b| b).count(), 100);
+        // A zone at 0..1 on a 0..360 raster must not emit a redundant edge-touching +360 copy.
+        let edge_zone = vec![vec![vec![Coord::new(0.0, 35.0), Coord::new(1.0, 35.0), Coord::new(1.0, 45.0), Coord::new(0.0, 45.0)]]];
+        let placed = Placed::new(ToWorld::LonLat(r.transformer()), &gt, (360, 100), &edge_zone, &mut Vec::new()).unwrap();
+        assert_eq!(placed.cols, 0..1);
+        // Arbitrary integer full-turn offsets (e.g. 720..730 raster with 0..10 zone) also wrap.
+        let gt720 = GeoTransform { origin_x: 720.0, origin_y: 50.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r720 = Raster::new("g720", 10, 20, vec![vec![1.0; 200]], gt720, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let zone0 = vec![vec![vec![Coord::new(0.0, 35.0), Coord::new(10.0, 35.0), Coord::new(10.0, 45.0), Coord::new(0.0, 45.0)]]];
+        let (cols720, rows720, mask720) = polygon_mask(&r720, &zone0).unwrap().expect("zone must wrap onto 720..730 raster");
+        assert_eq!(cols720, 0..10);
+        assert_eq!(rows720, 5..15);
+        assert_eq!(mask720.iter().filter(|&&b| b).count(), 100);
 
         // 3. Custom PROJ definition equivalent to Web Mercator is recognised (#2643).
         let custom_wm = Crs::parse("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +no_defs").unwrap();
