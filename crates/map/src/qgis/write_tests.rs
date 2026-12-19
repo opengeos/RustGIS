@@ -465,13 +465,23 @@ fn points_stacked_marks_read_back_as_written() {
     assert!(written.text.contains("<category value=\"\""), "the rest, drawn by its marks: {}", written.text);
 }
 
-/// A size by field is kept, unused, under a single symbol: nothing is lost, nothing said.
+/// A size by field is kept, unused, on a point layer of a single symbol: nothing is lost, nothing
+/// said. On a line of a single symbol it sets the widths, which the style doesn't hold: said.
 #[test]
 fn a_size_by_field_unused_is_not_said() {
     let mut l = layer(GeometryType::Point);
     l.size_by =
         Some(serde_json::from_value(serde_json::json!({"field": "v", "min": 0.0, "max": 1.0, "min_size": 4.0, "max_size": 20.0})).unwrap());
     assert!(write_style(&l).unwrap().notes.is_empty(), "{:?}", codes(&write_style(&l).unwrap()));
+    // On a line of a single symbol it sets the widths: said.
+    let mut line = layer(GeometryType::Polyline);
+    line.size_by = l.size_by.clone();
+    let written = write_style(&line).unwrap();
+    assert!(
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.starts_with("its sizes")),
+        "{:?}",
+        codes(&written)
+    );
 }
 
 /// The rest switched off is still drawn by RustGIS when its symbol draws (it's left out of point

@@ -130,8 +130,8 @@ fn left_out(layer: &Layer, said: &mut Said) {
     if layer.diagram.is_some() {
         said.dropped("its diagrams, which a QGIS style written by RustGIS doesn't hold yet");
     }
-    // (A size by field is kept, unused, under another renderer than classes.)
-    let size_by = layer.size_by.is_some() && matches!(layer.renderer, Renderer::Unique { .. } | Renderer::Graduated { .. });
+    // (A size by field is kept, unused, where it doesn't apply.)
+    let size_by = layer.size_by.is_some() && crate::symbol_by::SizeBy::applies_to(layer);
     if !layer.symbol_by.is_empty() || size_by || layer.marker_rotation.is_some() {
         said.dropped("its sizes, colours and angles from fields or expressions, which a QGIS style written by RustGIS doesn't hold yet");
     }
