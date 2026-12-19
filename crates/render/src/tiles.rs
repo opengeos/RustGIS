@@ -209,23 +209,29 @@ pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
     }
 }
 
-/// Whether a tile layer can draw labels of its own (#4607): vector tiles, an archive holding vector
-/// tiles or whose header is still on its way, and a style with a shown symbol layer, or still
-/// loading. Not raster tiles, a GeoTIFF, a raster archive, a style of pictures alone (a satellite
-/// basemap's), or one that can't be read (it draws nothing). A style is asked for, which starts
-/// loading it.
+/// Whether a tile layer can draw labels of its own (#4607): a style, vector tiles or an archive of
+/// vector tiles whose resolved style has a shown symbol layer (the built-in style's place names, a
+/// style's or the layer's own), or is still loading, as is an archive whose header is on its way.
+/// Not raster tiles, a GeoTIFF, a raster archive, vector tiles drawn in shapes alone (the named
+/// layers' colours, own style layers without a symbol layer), a style of pictures alone (a
+/// satellite basemap's), or one that can't be read (it draws nothing). The style is asked for,
+/// which starts loading it.
 pub fn draws_labels(t: &TileLayer) -> bool {
     match t.kind {
-        TileKind::Raster | TileKind::Cog => false,
-        TileKind::Vector => true,
-        TileKind::Style => match rustgis_tiles::source::resolve(&spec(t)) {
-            rustgis_tiles::source::Resolve::Ready(r) => {
-                r.style.layers.iter().any(|l| l.visible && l.kind == rustgis_tiles::style::LayerKind::Symbol)
-            }
-            rustgis_tiles::source::Resolve::Pending => true,
-            rustgis_tiles::source::Resolve::Failed(_) => false,
+        TileKind::Raster | TileKind::Cog => return false,
+        TileKind::PmTiles | TileKind::MbTiles => match draws_pictures(t) {
+            Ok(Some(true)) | Err(_) => return false,
+            Ok(None) => return true,
+            Ok(Some(false)) => {}
         },
-        TileKind::PmTiles | TileKind::MbTiles => matches!(draws_pictures(t), Ok(Some(false) | None)),
+        TileKind::Vector | TileKind::Style => {}
+    }
+    match rustgis_tiles::source::resolve(&spec(t)) {
+        rustgis_tiles::source::Resolve::Ready(r) => {
+            r.style.layers.iter().any(|l| l.visible && l.kind == rustgis_tiles::style::LayerKind::Symbol)
+        }
+        rustgis_tiles::source::Resolve::Pending => true,
+        rustgis_tiles::source::Resolve::Failed(_) => false,
     }
 }
 
@@ -2368,5 +2374,29 @@ pub(crate) mod tests {
         assert!(!resolved(&TileLayer::new("Broken", TileKind::Style, broken.to_string_lossy())), "a style that can't be read");
         assert!(super::draws_labels(&TileLayer::new("Places", TileKind::Vector, "https://tiles.test/{z}/{x}/{y}.pbf")));
         assert!(!super::draws_labels(&TileLayer::new("Photo", TileKind::Raster, "https://tiles.test/{z}/{x}/{y}.png")));
+    }
+
+    /// Vector tiles are judged by the style they are drawn with (#4607): the built-in one has
+    /// place names, but layers named by a service are drawn in colours alone, and the layer's own
+    /// style layers draw labels only with a symbol layer.
+    #[test]
+    fn vector_tiles_drawn_in_shapes_alone_draw_no_labels() {
+        let vector = |name: &str, layers: &[&str], own: &str| {
+            let mut t = TileLayer::new(name, TileKind::Vector, format!("https://{name}.test/{{z}}/{{x}}/{{y}}.pbf"));
+            t.layers = layers.iter().map(|l| l.to_string()).collect();
+            t.style_layers = own.into();
+            // A template needs no document fetched: its style is made at once.
+            assert!(
+                matches!(rustgis_tiles::source::resolve(&super::spec(&t)), rustgis_tiles::source::Resolve::Ready(_)),
+                "{name}'s style is made at once"
+            );
+            super::draws_labels(&t)
+        };
+        assert!(vector("basemap", &[], ""), "the built-in style's place names");
+        assert!(!vector("parcels", &["parcels"], ""), "named layers, each in a colour of its own");
+        let fill = r##"[{"id":"p","type":"fill","source-layer":"parcels","paint":{"fill-color":"#888"}}]"##;
+        assert!(!vector("owned", &["parcels"], fill), "own style layers without a symbol layer");
+        let names = r#"[{"id":"n","type":"symbol","source-layer":"parcels","layout":{"text-field":"{id}"}}]"#;
+        assert!(vector("named", &["parcels"], names), "own style layers with a symbol layer");
     }
 }
