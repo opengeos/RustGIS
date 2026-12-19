@@ -405,8 +405,9 @@ fn stroke_repair_counts_stay_with_their_layer_and_renderer() {
         "{notes:?}"
     );
     assert!(
-        notes.iter().all(|n| !n.text.contains("line stroke(s) past")),
-        "the layer's own strokes are not imported as a style: {notes:?}"
+        notes.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)
+            && n.text.contains("2 line stroke(s) past the limit of 16")),
+        "the style keeps the layer's own stacked strokes and reports the two dropped entries: {notes:?}"
     );
     let mut imported_map = Session::new(Project::default());
     let mark = imported_map.notice_mark();

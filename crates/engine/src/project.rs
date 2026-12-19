@@ -104,6 +104,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-background",
     SIZE_BY_CAPABILITY,
     "picture-markers",
+    "style-symbol-layers",
     crate::cmd::group_file::LAYER_GROUP,
     "graticule-mgrs",
     "graticule-on-top",
@@ -1280,12 +1281,25 @@ pub struct StyleItem {
     pub labels: rustgis_map::Labeling,
     #[serde(default)]
     pub transparency: f32,
+    /// The polygon's stacked fills, or the line's stacked strokes, kept with the style.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::Open>"))]
+    pub fill_layers: Vec<rustgis_map::fills::FillLayer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::Open>"))]
+    pub line_strokes: Vec<rustgis_map::symbology::LineStroke>,
+    /// Whether the layer draws stacked fills and strokes by level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stroke_levels: bool,
+    /// The level at which a polygon's outlines draw relative to its fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_outline_level: Option<u8>,
     /// How many of its fill levels it was read with other than saved, to be said where it was
     /// read ([`rustgis_map::fills::de_level`]); 0 for a style not read from a file. Not part of
     /// the style: two styles alike but for it are equal.
     #[serde(skip)]
     pub levels_unread: u32,
-    /// Runtime counts of repaired renderer strokes; excluded from saved styles and equality.
+    /// Runtime counts of repaired renderer and stacked strokes; excluded from saved styles and equality.
     #[serde(skip)]
     pub stroke_repairs: rustgis_map::symbology::StrokeRepairs,
 }
@@ -1300,12 +1314,28 @@ impl StyleItem {
 
 impl PartialEq for StyleItem {
     fn eq(&self, other: &Self) -> bool {
-        let Self { name, geometry, renderer, labels, transparency, levels_unread: _, stroke_repairs: _ } = self;
+        let Self {
+            name,
+            geometry,
+            renderer,
+            labels,
+            transparency,
+            fill_layers,
+            line_strokes,
+            stroke_levels,
+            fill_outline_level,
+            levels_unread: _,
+            stroke_repairs: _,
+        } = self;
         *name == other.name
             && *geometry == other.geometry
             && *renderer == other.renderer
             && *labels == other.labels
             && *transparency == other.transparency
+            && *fill_layers == other.fill_layers
+            && *line_strokes == other.line_strokes
+            && *stroke_levels == other.stroke_levels
+            && *fill_outline_level == other.fill_outline_level
     }
 }
 
@@ -1853,11 +1883,8 @@ impl Project {
         if parts.contains(&ReadPart::Maps) {
             // Offline snapshots are saved with the project too.
             let layers = self.maps.iter().chain(self.offline_areas.iter().map(|a| &a.data)).flat_map(|map| map.layers.iter());
-            notices.extend(
-                picture_notices(layers.clone(), self.styles.iter().map(|s| (s.name.as_str(), &s.renderer)))
-                    .into_iter()
-                    .map(ReadNotice::from),
-            );
+            notices.extend(picture_notices(layers.clone(), []).into_iter().map(ReadNotice::from));
+            notices.extend(style_picture_notices(&self.styles).into_iter().map(ReadNotice::from));
             for (code, text) in crate::style_read_notices(layers.clone(), &self.styles) {
                 notices.push(ReadNotice::loss(code, text));
             }
@@ -2975,6 +3002,23 @@ pub(crate) fn picture_notices<'a>(
     styles: impl IntoIterator<Item = (&'a str, &'a rustgis_map::Renderer)>,
 ) -> Vec<NoticeText> {
     picture_notices_by(layers, styles, &|p| rustgis_render::picture_marker_kept_check(p).err())
+}
+
+/// Picture-marker notices for saved styles, including their stacked polygon fills and line strokes.
+pub(crate) fn style_picture_notices(styles: &[StyleItem]) -> Vec<NoticeText> {
+    let layers: Vec<rustgis_map::Layer> = styles
+        .iter()
+        .map(|style| {
+            let mut layer = rustgis_map::Layer::new(0, Dataset::new(style.name.clone(), style.geometry, Vec::new()));
+            layer.renderer = style.renderer.clone();
+            layer.fill_layers = style.fill_layers.clone();
+            layer.line_strokes = style.line_strokes.clone();
+            layer.stroke_levels = style.stroke_levels;
+            layer.fill_outline_level = style.fill_outline_level;
+            layer
+        })
+        .collect();
+    picture_notices(layers.iter(), [])
 }
 
 /// [`picture_notices`], each kept image's refusal given by `check` (the renderer's; a test's own,

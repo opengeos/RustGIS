@@ -203,17 +203,53 @@ pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> 
 fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
     let labels = || styles.iter().flat_map(|s| s.labels.in_order());
     [
+        // Stacked fills and strokes are saved style symbology, not optional decoration.
+        (
+            styles
+                .iter()
+                .any(|s| !s.fill_layers.is_empty() || !s.line_strokes.is_empty() || s.stroke_levels || s.fill_outline_level.is_some()),
+            "style-symbol-layers",
+        ),
         // Saved symbology keeps its images too.
-        (styles.iter().any(|s| s.renderer.has_picture_markers()), "picture-markers"),
-        (styles.iter().any(|s| s.renderer.any_picture(svg_picture)), "svg-markers"),
+        (
+            styles.iter().any(|s| {
+                s.renderer.has_picture_markers()
+                    || rustgis_map::fills::fills_have_pictures(&s.fill_layers, |_| true)
+                    || rustgis_map::symbology::strokes_have_pictures(&s.line_strokes, |_| true)
+            }),
+            "picture-markers",
+        ),
+        (
+            styles.iter().any(|s| {
+                s.renderer.any_picture(svg_picture)
+                    || rustgis_map::fills::fills_have_pictures(&s.fill_layers, svg_picture)
+                    || rustgis_map::symbology::strokes_have_pictures(&s.line_strokes, svg_picture)
+            }),
+            "svg-markers",
+        ),
         // And its class order (#3319): an older reader would apply the style with the classes sorted.
         (styles.iter().any(|s| keeps_class_order(&s.renderer)), UNIQUE_KEEP_ORDER),
         // And its classes switched off: an older reader would apply the style with them grouped.
         (styles.iter().any(|s| s.renderer.has_off()), super::CLASSES_OFF),
         // And its classes' fill levels: an older reader would apply the style without them.
-        (styles.iter().any(|s| s.renderer.any_class_fills(sets_fill_level)), super::FILL_LEVELS),
+        (
+            styles.iter().any(|s| {
+                s.renderer.any_class_fills(sets_fill_level)
+                    || s.fill_layers.iter().any(|f| f.level.is_some())
+                    || s.line_strokes.iter().any(|stroke| stroke.level.is_some())
+                    || s.fill_outline_level.is_some()
+                    || s.stroke_levels
+            }),
+            super::FILL_LEVELS,
+        ),
         // And its classes' arrows: an older reader would apply the style with plain lines.
-        (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_arrows)), super::LINE_ARROWS),
+        (
+            styles.iter().any(|s| {
+                s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_arrows)
+                    || rustgis_map::symbology::strokes_have_arrows(&s.line_strokes)
+            }),
+            super::LINE_ARROWS,
+        ),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -6017,6 +6053,10 @@ mod tests {
             renderer: l.renderer.clone(),
             labels: l.labels.clone(),
             transparency: 0.0,
+            fill_layers: Vec::new(),
+            line_strokes: Vec::new(),
+            stroke_levels: false,
+            fill_outline_level: None,
             stroke_repairs: Default::default(),
             levels_unread: 0,
         };

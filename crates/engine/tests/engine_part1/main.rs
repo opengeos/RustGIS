@@ -7184,6 +7184,10 @@ fn opening_projects_reports_moved_label_and_callout_adjustments() {
         renderer: project.maps[0].layers[0].renderer.clone(),
         labels: project.maps[0].layers[0].labels.clone(),
         transparency: 0.0,
+        fill_layers: Vec::new(),
+        line_strokes: Vec::new(),
+        stroke_levels: false,
+        fill_outline_level: None,
         stroke_repairs: Default::default(),
         levels_unread: 0,
     });

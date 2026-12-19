@@ -1887,7 +1887,7 @@ impl Layer {
     /// Whether its polygons draw in levels: symbol levels on, with stacked fills (each at its level)
     /// or an outline level; a polygon of one fill and its outline is otherwise drawn whole at level 0.
     pub fn draws_fill_levels(&self) -> bool {
-        self.stroke_levels && (self.has_fills() || self.fill_outline_level.is_some())
+        self.stroke_levels && (self.has_fills() || self.has_strokes() || self.fill_outline_level.is_some())
     }
 
     /// A polygon's stacked `fills` ([`Layer::style_and_fills`]) in the order they lie over one

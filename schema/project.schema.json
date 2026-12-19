@@ -11,7 +11,7 @@
         "feature": {
           "description": "The feature, by its id in the map.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 18446744073709552000,
           "minimum": 0,
           "type": "integer"
         },
@@ -245,7 +245,7 @@
         },
         "id": {
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 18446744073709552000,
           "minimum": 0,
           "type": "integer"
         }
@@ -295,7 +295,7 @@
           "patternProperties": {
             "^\\d+$": {
               "format": "uint64",
-              "maximum": 9223372036854775806,
+              "maximum": 9223372036854776000,
               "minimum": 0,
               "type": "integer"
             }
@@ -471,7 +471,7 @@
         "at": {
           "description": "When it ran, in seconds since 1970 (UTC); 0 in projects saved before it.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 18446744073709552000,
           "minimum": 0,
           "type": "integer"
         },
@@ -502,7 +502,7 @@
         },
         "millis": {
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 18446744073709552000,
           "minimum": 0,
           "type": "integer"
         },
@@ -574,7 +574,7 @@
           "type": "string"
         },
         "updated": {
-          "default": 0.0,
+          "default": 0,
           "format": "double",
           "type": "number"
         }
@@ -693,13 +693,13 @@
           ]
         },
         "x": {
-          "default": 0.0,
+          "default": 0,
           "description": "Where the node sits on the canvas (its top-left corner).",
           "format": "float",
           "type": "number"
         },
         "y": {
-          "default": 0.0,
+          "default": 0,
           "format": "float",
           "type": "number"
         }
@@ -777,7 +777,7 @@
           "patternProperties": {
             "^\\d+$": {
               "format": "uint64",
-              "maximum": 9223372036854775806,
+              "maximum": 9223372036854776000,
               "minimum": 0,
               "type": "integer"
             }
@@ -799,7 +799,7 @@
           "type": "array"
         },
         "synced": {
-          "default": 0.0,
+          "default": 0,
           "format": "double",
           "type": "number"
         }
@@ -857,11 +857,41 @@
     "StyleItem": {
       "description": "A saved style: a layer's symbology and labels.",
       "properties": {
+        "fill_layers": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Open"
+          },
+          "type": "array",
+          "description": "The polygon's stacked fills, or the line's stacked strokes, kept with the style."
+        },
+        "fill_outline_level": {
+          "anyOf": [
+            {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The level at which a polygon's outlines draw relative to its fills."
+        },
         "geometry": {
           "$ref": "#/$defs/GeometryType"
         },
         "labels": {
           "$ref": "#/$defs/Open"
+        },
+        "line_strokes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Open"
+          },
+          "type": "array"
         },
         "name": {
           "type": "string"
@@ -869,8 +899,13 @@
         "renderer": {
           "$ref": "#/$defs/Open"
         },
+        "stroke_levels": {
+          "default": false,
+          "type": "boolean",
+          "description": "Whether the layer draws stacked fills and strokes by level."
+        },
         "transparency": {
-          "default": 0.0,
+          "default": 0,
           "format": "float",
           "type": "number"
         }
@@ -1052,8 +1087,8 @@
           "properties": {
             "Int": {
               "format": "int64",
-              "maximum": 9223372036854775807,
-              "minimum": -9223372036854775808,
+              "maximum": 9223372036854776000,
+              "minimum": -9223372036854776000,
               "type": "integer"
             }
           },
@@ -1132,7 +1167,7 @@
   "properties": {
     "active_map": {
       "format": "uint",
-      "maximum": 18446744073709551615,
+      "maximum": 18446744073709552000,
       "minimum": 0,
       "type": "integer"
     },
@@ -1272,7 +1307,7 @@
     "open_layout": {
       "description": "The layout shown when the project was saved, an index into `layouts`; none is the map\nview. Kept as the session's open layout after each command, and opened with the project.",
       "format": "uint",
-      "maximum": 18446744073709551615,
+      "maximum": 18446744073709552000,
       "minimum": 0,
       "type": [
         "integer",
@@ -1333,6 +1368,7 @@
           "layout-element-background",
           "classified-point-size",
           "picture-markers",
+          "style-symbol-layers",
           "layer-group",
           "graticule-mgrs",
           "graticule-on-top",
@@ -1562,6 +1598,7 @@
     "layout-element-background",
     "classified-point-size",
     "picture-markers",
+    "style-symbol-layers",
     "layer-group",
     "graticule-mgrs",
     "graticule-on-top",

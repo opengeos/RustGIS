@@ -110,7 +110,19 @@ pub fn commands() -> Vec<C> {
             let name = given.map(String::from).unwrap_or_else(|| l.name.clone());
             let (renderer, left_out) = super::layer::renderer_with_fills(l);
             let layer = l.name.clone();
-            let item = StyleItem { name, geometry: l.geometry_type(), renderer, labels: l.labels.clone(), transparency: l.transparency, stroke_repairs: Default::default(), levels_unread: 0 };
+            let item = StyleItem {
+                name,
+                geometry: l.geometry_type(),
+                renderer,
+                labels: l.labels.clone(),
+                transparency: l.transparency,
+                fill_layers: l.fill_layers.clone(),
+                line_strokes: l.line_strokes.clone(),
+                stroke_levels: l.stroke_levels,
+                fill_outline_level: l.fill_outline_level,
+                stroke_repairs: Default::default(),
+                levels_unread: 0,
+            };
             let (name, cut) = add_style(s, item);
             if cut {
                 s.notify(format!("New Style: the style takes the first {MAX_STYLE_NAME} characters of the layer's name"), false);
@@ -131,7 +143,7 @@ pub fn commands() -> Vec<C> {
             for notice in crate::project::label_losses::style_file_notices(&text, &items, &added, "Add Style") {
                 s.say_read(notice);
             }
-            for notice in crate::project::picture_notices([], items.iter().map(|i| (i.name.as_str(), &i.renderer))) {
+            for notice in crate::project::style_picture_notices(&items) {
                 s.notify_text(notice, false);
             }
             Ok(json!({"added": add_file_styles(s, "Add Style", items)}))
@@ -159,6 +171,10 @@ pub fn commands() -> Vec<C> {
             l.renderer = st.renderer;
             // The style's fills are drawn, as with a new symbology (#1301).
             let no_fill_dropped = super::layer::end_no_fill_for_new_renderer(l);
+            l.fill_layers = st.fill_layers;
+            l.line_strokes = st.line_strokes;
+            l.stroke_levels = st.stroke_levels;
+            l.fill_outline_level = st.fill_outline_level;
             // Saved moves name features by id: the style's belong to the layer it was made from,
             // so this layer keeps its own, in the class of the same name (Default in Default).
             let put = put_labels(l, st.labels, false);
@@ -897,9 +913,13 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
             renderer: l.renderer,
             labels: l.labels,
             transparency: l.transparency,
-            // A style keeps the layer's renderer: its levels, not the layer's own fills' or outlines'.
-            levels_unread: l.levels_unread.in_renderer,
-            stroke_repairs: l.stroke_reads.renderer,
+            fill_layers: l.fill_layers,
+            line_strokes: l.line_strokes,
+            stroke_levels: l.stroke_levels,
+            fill_outline_level: l.fill_outline_level,
+            // The style now keeps the layer's own fill and stroke stacks as well as its renderer.
+            levels_unread: l.levels_unread.all,
+            stroke_repairs: l.stroke_reads.all,
         })
         .collect();
     if items.is_empty() {

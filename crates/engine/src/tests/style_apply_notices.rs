@@ -5,6 +5,9 @@ use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
 use serde_json::json;
 
 use crate::Session;
+use rustgis_map::Picture;
+use rustgis_map::fills::{FillLayer, FillPattern};
+use rustgis_map::symbology::{LineMark, LineMarkers, LineStroke, Marker};
 
 fn coded(s: &Session, mark: u64, code: LossCode) -> Vec<String> {
     s.notices_since(mark).iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect()
@@ -335,4 +338,51 @@ fn a_style_moving_many_label_classes_says_them_in_a_bounded_notice() {
     assert!(note.contains("Blank labels '") && note.contains("in place of no field"), "{note}");
     assert!(note.starts_with("62 label class(es) in style many name a field the layer doesn't have, or none: Default labels '"), "{note}");
     assert!(note.len() < 4096, "{}", note.len());
+}
+
+/// Applying a saved style restores its stacked picture fills and strokes, including their levels.
+#[test]
+fn style_apply_restores_stacked_picture_fills_and_strokes() {
+    let mut s = super::world();
+    let picture = Picture::new("aGVsbG8=");
+    let fills = vec![FillLayer {
+        pattern: FillPattern::Dots {
+            marker: Marker::Picture(picture),
+            size: 4.0,
+            outline: None,
+            outline_width: 0.0,
+            spacing: [8.0, 8.0],
+            displacement: [0.0, 0.0],
+            offset: [0.0, 0.0],
+        },
+        ..Default::default()
+    }];
+    let strokes = vec![LineStroke {
+        markers: Some(LineMarkers { mark: LineMark::Marker(Marker::Picture(picture)), ..Default::default() }),
+        ..Default::default()
+    }];
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    {
+        let layer = s.map_mut().layer_mut(id).unwrap();
+        layer.fill_layers = fills.clone();
+        layer.line_strokes = strokes.clone();
+        layer.stroke_levels = true;
+        layer.fill_outline_level = Some(2);
+    }
+
+    s.run("style.new", &json!({"layer": id, "name": "Watercolor stacks"})).unwrap();
+    {
+        let layer = s.map_mut().layer_mut(id).unwrap();
+        layer.fill_layers.clear();
+        layer.line_strokes.clear();
+        layer.stroke_levels = false;
+        layer.fill_outline_level = None;
+    }
+
+    s.run("style.apply", &json!({"layer": id, "name": "Watercolor stacks"})).unwrap();
+    let layer = s.map().layer_by_name("Countries").unwrap();
+    assert_eq!(layer.fill_layers, fills);
+    assert_eq!(layer.line_strokes, strokes);
+    assert!(layer.stroke_levels);
+    assert_eq!(layer.fill_outline_level, Some(2));
 }
