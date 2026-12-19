@@ -577,11 +577,12 @@ pub struct MapView {
     /// The frame `motion_frame` is drawing is no longer wanted (the map came to rest, or changed):
     /// it is dropped when it lands, even if it finished before it saw the stop.
     motion_dropped: bool,
-    /// The tile layers the label lock held hides the labels of, already named (#4607), until the
-    /// lock goes ([`say_locked_tile_labels`]).
-    lock_tiles_said: Vec<String>,
-    /// The revision they were last looked for at while a lock was held, so they aren't each frame.
-    lock_tiles_seen: Option<u64>,
+    /// The tile layers (name and address) the label lock held hides the labels of, already named
+    /// (#4607), until the lock goes ([`say_locked_tile_labels`]).
+    lock_tiles_said: Vec<(String, String)>,
+    /// The revision and frame shown they were last looked for at while a lock was held, so they
+    /// aren't looked for again until one changes.
+    lock_tiles_seen: Option<(u64, Option<Key>)>,
     /// The change (revision, camera and size) whose frame waits for streamed reads still on their
     /// way, and since when ([`STREAM_WAIT_S`]).
     stream_wait: Option<(StreamWait, f64)>,
@@ -6491,8 +6492,12 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
 /// tile labels crowded out by the layers'), on a flat Web Mercator map (`labelled_tile_layers`).
 /// Each is named once for the lock, however the lock was taken (a worker's frame or one drawn on
 /// the live map) and whenever the layer starts drawing labels: there as the lock is taken, or
-/// added, shown, raised from opacity 0 or picked as the basemap while it holds. Looked for once a
-/// revision while a lock is held; forgotten when the lock goes, so the next lock names them again.
+/// added, shown, raised from opacity 0, picked as the basemap or flattened from a tilted view
+/// while it holds, or an archive or style that has come to be read. A layer is told by its name
+/// and address, so two of one name are named apart. Looked for again when the revision or the
+/// frame shown changes (a style read, tiles drawn, the camera moved), not each paint; forgotten
+/// when the lock goes, so the next lock names them again. (A lock let go and taken again within
+/// one paint, by commands run between two, keeps the names already said: Lock was on throughout.)
 fn say_locked_tile_labels(app: &mut RustGisApp) {
     use rustgis_engine::data::loss::{LossCode, Note};
     if app.session.map().label_lock.is_none() {
@@ -6500,36 +6505,40 @@ fn say_locked_tile_labels(app: &mut RustGisApp) {
         app.map.lock_tiles_seen = None;
         return;
     }
-    if app.map.lock_tiles_seen == Some(app.session.revision) {
+    let seen = (app.session.revision, app.map.key);
+    if app.map.lock_tiles_seen == Some(seen) {
         return;
     }
-    app.map.lock_tiles_seen = Some(app.session.revision);
+    app.map.lock_tiles_seen = Some(seen);
     let said = &app.map.lock_tiles_said;
-    let new: Vec<String> = labelled_tile_layers(app.session.map()).into_iter().filter(|n| !said.contains(n)).collect();
+    let new: Vec<(String, String)> = labelled_tile_layers(app.session.map()).into_iter().filter(|l| !said.contains(l)).collect();
     if new.is_empty() {
         return;
     }
+    let names = new.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
     let text = crate::i18n::fmt(
         "While Lock is on, a flat Web Mercator map draws no labels from these tile layers ({count}): {layers}. Turn Lock off to see them again.",
-        &[("count", &new.len().to_string()), ("layers", &new.join(", "))],
+        &[("count", &new.len().to_string()), ("layers", &names)],
     );
     app.session.say(Note::loss(LossCode::DroppedLockedTileLabel, text));
     app.map.lock_tiles_said.extend(new);
 }
 
-/// The tile layers of `map` that are drawn and can draw labels of their own (`tile_draws_labels`:
-/// not a style of pictures alone, raster tiles or an archive that can't be read). None unless
-/// the map is a flat Web Mercator one, the only one whose tiles are drawn with their labels (the
-/// globe and other projections draw them as a mosaic without), and none at opacity 0 (not drawn).
-fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<String> {
+/// The tile layers of `map` (name and address) that are drawn and can draw labels of their own
+/// (`tile_draws_labels`: not a style of pictures alone, raster tiles or an archive that can't be
+/// read) and whose labels a lock hides. None unless the map is a flat Web Mercator one, the only
+/// one whose tiles are drawn with their labels (the globe and other projections draw them as a
+/// mosaic without); none while it is tilted (`render_tilted` and `gpu_turned` place its labels
+/// afresh, tile labels too, so a lock hides none); and none at opacity 0 (not drawn).
+fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<(String, String)> {
     use rustgis_engine::map::projection::Flat;
-    if map.projection.is_globe() || !matches!(map.flat(), Flat::Mercator) {
+    if map.projection.is_globe() || !matches!(map.flat(), Flat::Mercator) || map.camera.pitch != 0.0 {
         return Vec::new();
     }
     map.tiles
         .iter()
         .filter(|t| t.draws() && t.opacity > 0.0 && rustgis_engine::render::tile_draws_labels(t))
-        .map(|t| t.name.clone())
+        .map(|t| (t.name.clone(), t.url.clone()))
         .collect()
 }
 
@@ -10175,7 +10184,8 @@ mod tests {
 
     /// #4607: the tile labels a held lock hides are named whenever they start drawing, however the
     /// lock was taken: here a frame drawn on the live map takes it with no tile layer, then a vector
-    /// tile layer is added while it holds. Named once for the lock; Lock off and on names it again.
+    /// tile layer is added while it holds, and another of the same name from another address. Each
+    /// is named once for the lock; Lock off and on names them again.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn tile_labels_a_held_lock_hides_are_named_as_they_start() {
@@ -10210,6 +10220,12 @@ mod tests {
             land(&mut h);
         }
         assert_eq!(said_with(h.state(), mark, LossCode::DroppedLockedTileLabel).len(), 1, "named once for the lock");
+        h.state_mut()
+            .run("map.addTiles", json!({"url": "https://held-lock-2.test/{z}/{x}/{y}.pbf", "kind": "vector", "name": "Places"}))
+            .expect("more vector tiles");
+        h.step();
+        let said = said_with(h.state(), mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 2 && said[1].contains("Places") && said[1].contains("(1)"), "another layer of the name: {said:?}");
         h.state_mut().run("labels.lock", json!({"on": false})).expect("unlock");
         h.step();
         h.state_mut().run("labels.lock", json!({"on": true})).expect("lock again");
@@ -10217,7 +10233,75 @@ mod tests {
         land(&mut h);
         assert!(h.state().session.map().label_lock.is_some(), "Lock took a lock again");
         let said = said_with(h.state(), mark, LossCode::DroppedLockedTileLabel);
-        assert!(said.len() == 2 && said[1].contains("Places"), "the new lock names it again: {said:?}");
+        assert!(said.len() == 3 && said[2].contains("(2)"), "the new lock names both again: {said:?}");
+    }
+
+    /// #4607: the tile layers a held lock hides are looked for again when the frame shown changes,
+    /// not only the revision: a layer that comes to draw labels with no command run (an archive
+    /// or style read at last, its tiles drawn) is named with the next frame shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_tile_notice_looks_again_when_the_frame_shown_changes() {
+        use rustgis_engine::map::tiles::{TileKind, TileLayer};
+        let mut app = RustGisApp::with_sample();
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        let mut h = app_harness(app);
+        h.step();
+        land(&mut h);
+        assert!(h.state().map.key.is_some(), "a frame is shown");
+        let mark = h.state().session.notice_mark();
+        let app = h.state_mut();
+        app.session.map_mut().label_lock = Some(Vec::new());
+        say_locked_tile_labels(app);
+        // As a layer comes to draw labels with no command run.
+        app.session.map_mut().tiles.push(TileLayer::new("Places", TileKind::Vector, "https://looked-again.test/{z}/{x}/{y}.pbf"));
+        say_locked_tile_labels(app);
+        assert_eq!(said_with(app, mark, LossCode::DroppedLockedTileLabel), Vec::<String>::new(), "not looked for again yet");
+        if let Some(k) = app.map.key.as_mut() {
+            k.tiles += 1;
+        }
+        say_locked_tile_labels(app);
+        let said = said_with(app, mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 1 && said[0].contains("Places"), "named with the next frame shown: {said:?}");
+    }
+
+    /// #4607: a tilted view places its labels afresh, tile labels too, so a lock held there hides
+    /// none and none is named: a vector tile layer added while the view is tilted is named once it
+    /// is flattened, when frames drawn with the lock leave its labels out.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tile_layer_added_to_a_tilted_view_is_named_once_flattened() {
+        use rustgis_engine::render::rustgis_tiles::{cache, mvt};
+        let _turn = crate::fetching::turn();
+        let empty = mvt::encode(&mvt::Tile { layers: Vec::new() });
+        cache::set_fetcher(move |_, done| done(Ok(empty.clone())));
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = false;
+        app.run("labels.enable", json!({"layer": "Cities", "on": true})).expect("labels");
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        let mut h = app_harness(app);
+        h.step();
+        land(&mut h);
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        land(&mut h);
+        assert!(h.state().session.map().label_lock.is_some(), "Lock took a lock on the flat map");
+        let mark = h.state().session.notice_mark();
+        h.state_mut().run("map.setPitch", json!({"pitch": 30})).expect("tilt");
+        h.step();
+        land(&mut h);
+        h.state_mut()
+            .run("map.addTiles", json!({"url": "https://tilted-lock.test/{z}/{x}/{y}.pbf", "kind": "vector", "name": "Places"}))
+            .expect("vector tiles");
+        h.step();
+        land(&mut h);
+        assert!(h.state().session.map().label_lock.is_some(), "the lock holds while tilted");
+        assert_eq!(said_with(h.state(), mark, LossCode::DroppedLockedTileLabel), Vec::<String>::new(), "a tilted view hides no tile label");
+        h.state_mut().run("map.setPitch", json!({"pitch": 0})).expect("flatten");
+        h.step();
+        land(&mut h);
+        let said = said_with(h.state(), mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 1 && said[0].contains("Places"), "named once flattened: {said:?}");
     }
 
     /// #4607: Lock turned on in a pitched view drawn without a graphics card takes no lock (a tilted
