@@ -702,8 +702,16 @@ mod tests {
     /// #4857: the check by path, which reads only up to the EXIF, answers as `has_position` does on the whole file.
     #[test]
     fn the_check_by_path_agrees_with_the_whole_file() {
-        let dir = std::env::temp_dir().join(format!("rustgis-photo-check-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        /// Removes the folder when the test ends, passing or not.
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let gone = Gone(std::env::temp_dir().join(format!("rustgis-photo-check-{}", std::process::id())));
+        let dir = &gone.0;
+        std::fs::create_dir_all(dir).unwrap();
         let tagged = example(true, (43.467_157, "N"), (11.885_126, "E"));
         let nofix = example(true, (0.0, "N"), (0.0, "E"));
         let after = |lead: Vec<u8>| [&tagged[..2], &lead, &tagged[2..]].concat();
@@ -731,7 +739,6 @@ mod tests {
         let lacks = |name: &str| jpeg_lacks_position(&cases.iter().find(|(n, _)| *n == name).unwrap().1);
         assert!(lacks("nofix") && lacks("segments") && lacks("cut") && lacks("no-exif"));
         assert!(!lacks("tagged") && !lacks("far") && !lacks("empty") && !lacks("not-a-jpeg"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
