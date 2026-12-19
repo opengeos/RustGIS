@@ -29,7 +29,9 @@ pub fn commands() -> Vec<C> {
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .read_ahead("Add Data", false, add_data_prepare)
             .params(r#"{"path": "string; an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; not in the browser) is unpacked to the packages folder (RustGIS/Packages among the documents, or RUSTGIS_PACKAGES_DIR), or the folder an earlier open unpacked it to is reused, and the data in its commondata/ and its newest version folder (p30, v107) is added, what isn't data said; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for an ArcGIS package, a dataset by its path inside it (p30/chile.gdb) or one of its layers (p30/chile.gdb/roads), as info.fileLayers lists them (every dataset when left out); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "layers"?: "[strings]: for an ArcGIS package, several of its datasets or layers by those names (as \"layer\" takes them), added in one request, so one Undo step takes them all away: the package is looked through once and the datasets named are sized together (each file once, as every dataset of a package is; one dataset named by itself isn't); one that isn't found or fails is said and the others are added; not together with \"layer\", and for no other file", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF (whatever its GeoTIFF tags say, one whose system can't be placed too) or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT, or ENGINEERING for a local engineering drawing in metres, which goes in a map of its own) for Shapefile coordinates (overrides .prj), an ESRI ASCII grid (.asc: overrides its .prj, said when that names another system; kept when the project reopens), LAS or LAZ coordinates (overrides the file's CRS), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), a GeoTIFF (.tif, also uploaded) that names no coordinate system or only a local one (LOCAL_CS) that can't be placed (read in it, said; a file naming its own usable system keeps it, and the one given is said set aside; kept when the project reopens; not with \"as\": \"scan\"), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "columns"?: "[paths]: of a GeoParquet, nested columns read as fields too, kept with the layer: a struct's field by its dotted path (names.primary), and a list, map or struct by its path (address_levels) as one Text field holding the value's JSON text; a path the file hasn't, or a column that can't be read, is said", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs"}"#),
-        C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("Add Photos", true, prepare_add_photos)
+            .params(
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
         C::new("info.fileLayers", "List Layers in File", "Home › Add › Add Data", file_layers).inputs(file_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -2400,13 +2402,27 @@ pub(crate) const PHOTOS: &str = "Photos";
 /// and named in a notice. The map zooms to the photos added when it was empty, or when `zoom` is
 /// `Some(true)`; `Some(false)` keeps the view.
 pub(crate) fn add_photos_to(s: &mut Session, name: &str, zoom: Option<bool>, feed: impl FnOnce(&mut photo::Reader)) -> CmdResult {
-    let empty_before = super::map_is_empty(s);
     let existing = s.map().layers.iter().find(|l| l.name == name && photo::is_photo_layer(&l.dataset)).map(|l| l.id);
     let held = existing.and_then(|id| s.map().layer(id)).map_or(0, |l| l.dataset.features.len());
     let room = photo::MAX_PHOTOS.saturating_sub(held);
     let mut reader = photo::Reader::new(name, room);
     feed(&mut reader);
     let (ds, report) = reader.finish();
+    install_photos(s, name, zoom, ds, report)
+}
+
+/// Installs already-read photo features and notices into a new or existing photo layer.
+fn install_photos(
+    s: &mut Session,
+    name: &str,
+    zoom: Option<bool>,
+    ds: rustgis_data::Dataset,
+    report: rustgis_data::ReadReport,
+) -> CmdResult {
+    let empty_before = super::map_is_empty(s);
+    let existing = s.map().layers.iter().find(|l| l.name == name && photo::is_photo_layer(&l.dataset)).map(|l| l.id);
+    let held = existing.and_then(|id| s.map().layer(id)).map_or(0, |l| l.dataset.features.len());
+    let room = photo::MAX_PHOTOS.saturating_sub(held);
     for m in &report.messages {
         s.say(m.clone());
     }
@@ -2458,6 +2474,98 @@ pub(crate) fn add_photos_to(s: &mut Session, name: &str, zoom: Option<bool>, fee
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_LISTED: usize = 100_000;
 
+/// Key storing pre-read photos prepared off the desktop UI thread for `layer.addPhotos`.
+#[cfg(not(target_arch = "wasm32"))]
+const PHOTOS_KEY: &str = "layer.addPhotos";
+
+/// Background result of [`read_photos_work`], installed by [`add_photos`] on landing.
+#[cfg(not(target_arch = "wasm32"))]
+struct PhotosAhead {
+    ds: rustgis_data::Dataset,
+    report: rustgis_data::ReadReport,
+}
+
+/// Lists any folder entries and reads, parses and thumbnails each photo file, reporting progress
+/// and honouring Cancel between folder entries and between every photo.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_photos_work(name: &str, mut paths: Vec<std::path::PathBuf>, folder: Option<String>, room: usize) -> Result<PhotosAhead, String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    if let Some(folder) = folder {
+        let entries = std::fs::read_dir(&folder).map_err(|e| format!("{folder}: {e}"))?;
+        // Sorted by name before the reader takes the first photos, so which ones are kept
+        // doesn't depend on the order the folder lists them in.
+        let mut found: Vec<std::path::PathBuf> = Vec::new();
+        for entry in entries {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            if let Ok(entry) = entry {
+                let p = entry.path();
+                if photo::is_photo_name(&p.to_string_lossy()) && p.is_file() {
+                    found.push(p);
+                    if found.len() >= MAX_LISTED {
+                        break;
+                    }
+                }
+            }
+        }
+        found.sort();
+        paths.extend(found);
+    }
+    if paths.is_empty() {
+        return Err("give \"paths\" (photo files) or a \"folder\" of photos".into());
+    }
+    rustgis_data::progress::begin(paths.len());
+    let mut reader = photo::Reader::new(name, room);
+    for (i, path) in paths.iter().enumerate() {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        if reader.is_full() {
+            reader.left_over(paths.len() - i);
+            break;
+        }
+        let shown = path.display().to_string();
+        match std::fs::metadata(path) {
+            Ok(m) if m.len() > photo::MAX_BYTES as u64 => reader.leave_out(format!("{shown}: larger than {} MB", photo::MAX_BYTES >> 20)),
+            // Read, parsed and thumbnailed, then the bytes are dropped before the next.
+            Ok(_) => match rustgis_data::provenance::read(path) {
+                Ok(bytes) => reader.add(&shown, &bytes),
+                Err(e) => reader.leave_out(format!("{shown}: {e}")),
+            },
+            Err(e) => reader.leave_out(format!("{shown}: {e}")),
+        }
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+    }
+    let (ds, report) = reader.finish();
+    Ok(PhotosAhead { ds, report })
+}
+
+/// Extracts `layer.addPhotos` inputs from `p`: target layer name, explicit paths, and optional folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn photo_inputs(p: &Value) -> (String, Vec<std::path::PathBuf>, Option<String>) {
+    let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(PHOTOS).to_string();
+    let paths: Vec<std::path::PathBuf> =
+        p.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(std::path::PathBuf::from).collect();
+    let folder = ps(p, "folder").map(str::trim).filter(|f| !f.is_empty()).map(str::to_string);
+    (name, paths, folder)
+}
+
+/// Prepares `layer.addPhotos` to list folder entries, hash/read photo bytes and decode EXIF/thumbnails
+/// off the desktop UI thread with progress and Cancel.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_add_photos(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    let (name, paths, folder) = photo_inputs(p);
+    if paths.is_empty() && folder.is_none() {
+        return Err("give \"paths\" (photo files) or a \"folder\" of photos".into());
+    }
+    let existing = s.map().layers.iter().find(|l| l.name == name && photo::is_photo_layer(&l.dataset)).map(|l| l.id);
+    let held = existing.and_then(|id| s.map().layer(id)).map_or(0, |l| l.dataset.features.len());
+    let room = photo::MAX_PHOTOS.saturating_sub(held);
+    Ok(Some(super::reads::ahead("Add Photos", PHOTOS_KEY.into(), move || read_photos_work(&name, paths, folder, room))).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prepare_add_photos(_: &mut Session, _: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    Ok(None.into())
+}
+
 /// `layer.addPhotos`: photo files (or every JPEG in a folder) as points.
 fn add_photos(s: &mut Session, p: &Value) -> CmdResult {
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(PHOTOS).to_string();
@@ -2468,49 +2576,18 @@ fn add_photos(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut paths: Vec<std::path::PathBuf> = p
-            .get("paths")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(std::path::PathBuf::from)
-            .collect();
-        if let Some(folder) = ps(p, "folder").map(str::trim).filter(|f| !f.is_empty()) {
-            let entries = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
-            // Sorted by name before the reader takes the first photos, so which ones are kept
-            // doesn't depend on the order the folder lists them in.
-            let mut found: Vec<std::path::PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| photo::is_photo_name(&p.to_string_lossy()) && p.is_file())
-                .take(MAX_LISTED)
-                .collect();
-            found.sort();
-            paths.extend(found);
-        }
-        if paths.is_empty() {
-            return Err("give \"paths\" (photo files) or a \"folder\" of photos".into());
-        }
-        add_photos_to(s, &name, None, |reader| {
-            for (i, path) in paths.iter().enumerate() {
-                if reader.is_full() {
-                    reader.left_over(paths.len() - i);
-                    break;
-                }
-                let shown = path.display().to_string();
-                match std::fs::metadata(path) {
-                    Ok(m) if m.len() > photo::MAX_BYTES as u64 => {
-                        reader.leave_out(format!("{shown}: larger than {} MB", photo::MAX_BYTES >> 20))
-                    }
-                    // Read, parsed and thumbnailed, then the bytes are dropped before the next.
-                    Ok(_) => match rustgis_data::provenance::read(path) {
-                        Ok(bytes) => reader.add(&shown, &bytes),
-                        Err(e) => reader.leave_out(format!("{shown}: {e}")),
-                    },
-                    Err(e) => reader.leave_out(format!("{shown}: {e}")),
-                }
+        let prepared = super::reads::take::<PhotosAhead>(s, PHOTOS_KEY);
+        let ahead = match prepared {
+            Some(ahead) => ahead,
+            None => {
+                let (name, paths, folder) = photo_inputs(p);
+                let existing = s.map().layers.iter().find(|l| l.name == name && photo::is_photo_layer(&l.dataset)).map(|l| l.id);
+                let held = existing.and_then(|id| s.map().layer(id)).map_or(0, |l| l.dataset.features.len());
+                let room = photo::MAX_PHOTOS.saturating_sub(held);
+                read_photos_work(&name, paths, folder, room)?
             }
-        })
+        };
+        install_photos(s, &name, None, ahead.ds, ahead.report)
     }
 }
 
