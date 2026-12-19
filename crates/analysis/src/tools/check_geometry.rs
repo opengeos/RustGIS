@@ -171,11 +171,24 @@ fn run_with_room(
     let (mut messages, losses) = notices(&tally, &problem_field);
     messages.extend(notes);
     flagged.shrink_to_fit();
+    // Which features a partial check read, so a later look keeps what it didn't cover of an
+    // earlier result: 8 bytes each, for as long as the result is kept.
+    let covered = if rows.len() < ds.features.len() {
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(rows.len()).map_err(|e| format!("{TOOL}: not enough memory to note which features were checked: {e}"))?;
+        ids.extend(rows.iter().filter_map(|row| ds.features.row(*row)).map(|f| f.id()));
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids)
+    } else {
+        None
+    };
     let findings = crate::findings::GeometryFindings {
         input: s(p, "input").to_string(),
         checked: tally.checked,
         of: ds.features.len(),
         flagged,
+        covered,
         layer: None,
     };
     Ok(ToolResult { findings: Some(Box::new(findings)), losses, output: Output::Layer(out), messages })

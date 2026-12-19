@@ -10,6 +10,9 @@ use rustgis_data::{Geometry, subject::Fingerprint};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Problems(u16);
 
+// One bit for each code.
+const _: () = assert!(Code::ALL.len() <= u16::BITS as usize);
+
 /// Each kind of problem: its stable id (data, never translated) and its plain words, in the order
 /// a feature's problems are listed.
 pub const PROBLEMS: [(&str, &str); Code::ALL.len()] = {
@@ -46,6 +49,10 @@ impl Problems {
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    pub(crate) fn contains(self, code: Code) -> bool {
+        Code::ALL.iter().position(|c| *c == code).is_some_and(|i| self.0 & (1 << i) != 0)
     }
 
     /// The positions in [`PROBLEMS`] of its problems, in order.
@@ -89,6 +96,10 @@ pub struct GeometryFindings {
     pub of: usize,
     /// The features with problems, in the order they were checked.
     pub flagged: Vec<Flagged>,
+    /// The ids of the features it checked, sorted, when it checked only some (`checked < of`):
+    /// what a later partial check of the same layer leaves of this one is what it didn't cover.
+    /// `None` when it checked them all.
+    pub covered: Option<Vec<u64>>,
     /// The layer it ran on, as it was then: set by whoever gave the run its inputs.
     pub layer: Option<LayerStamp>,
 }
@@ -104,19 +115,49 @@ pub struct LayerStamp {
     /// The identity of the geometry it held (`Features::geometry_key`), for a layer held whole;
     /// `None` for one read in place from its file, whose rows follow the view.
     pub geometry: Option<std::sync::Weak<()>>,
-    /// Whether features of it were selected, so the check read only those.
-    pub selected: bool,
+    /// Which features a check that read only some of them read.
+    pub scope: Scope,
+}
+
+/// Which of a layer's features a partial check read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The selected ones.
+    Selection,
+    /// Those its definition query keeps.
+    Query,
+    /// Some by one and some by the other, over several checks.
+    Several,
 }
 
 impl GeometryFindings {
     /// The memory it holds, for measuring: the list at its capacity and the struct.
     pub fn held_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.input.capacity() + self.flagged.capacity() * std::mem::size_of::<Flagged>()
+        std::mem::size_of::<Self>()
+            + self.input.capacity()
+            + self.flagged.capacity() * std::mem::size_of::<Flagged>()
+            + self.covered.as_ref().map_or(0, |ids| ids.capacity() * std::mem::size_of::<u64>())
     }
 }
 
+/// The most vertices a flagged feature may have for [`describe`] to be asked of it when it is
+/// listed. Listing runs on the window's thread, and describing checks the geometry again: a ring
+/// of 2,000 vertices that crosses itself took 0.8 ms (a page of 20, 16 ms: a whole frame), so the
+/// cap is 500, a page of them a few milliseconds. Most parcels and blocks are far below it. Larger
+/// features (a coastline, a county boundary, up to 50 million units of work each) are listed with
+/// their problems' names from the codes kept instead.
+pub const DESCRIBED_VERTICES: usize = 500;
+
+/// Whether a listed feature's problems are described ([`describe`]): not one too complex to
+/// check fully, which costs the check's whole work limit by definition, nor one past
+/// [`DESCRIBED_VERTICES`].
+pub fn describable(geometry: Option<&Geometry>, problems: Problems) -> bool {
+    !problems.contains(Code::TooComplex) && geometry.is_none_or(|g| g.coord_count() <= DESCRIBED_VERTICES)
+}
+
 /// What is wrong with a geometry, described as Check Geometry's `detail` field says it: made again
-/// for a feature when asked, rather than kept for every one.
+/// for a feature when asked, rather than kept for every one. It checks the geometry again: see
+/// [`describable`] for when it may be asked on the window's thread.
 pub fn describe(geometry: Option<&Geometry>) -> String {
     let checked = validity::check(geometry, validity::MAX_WORK);
     crate::tools::check_geometry_details(&checked.problems).unwrap_or_default()

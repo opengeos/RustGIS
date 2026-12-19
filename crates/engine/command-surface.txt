@@ -14,8 +14,8 @@ arcgis.signOut portal?
 arcgis.status
 arcgis.token url token
 attention.features layer kind offset? limit?
-attention.select layer kind fingerprint?
-attention.zoomTo layer kind fingerprint
+attention.select layer kind fingerprint? id?
+attention.zoomTo layer kind fingerprint id?
 bookmark.add name? description? map?
 bookmark.describe name description map?
 bookmark.go name map? pan?

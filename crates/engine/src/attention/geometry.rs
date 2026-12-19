@@ -10,7 +10,7 @@
 
 use super::{AttentionKind, name_taken};
 use crate::{Project, Session};
-use rustgis_analysis::findings::{self, Flagged, GeometryFindings, LayerStamp, PROBLEMS};
+use rustgis_analysis::findings::{self, Flagged, GeometryFindings, LayerStamp, PROBLEMS, Scope};
 use rustgis_data::error::ErrorCode;
 use rustgis_data::subject::{Fingerprint, Subject};
 use rustgis_map::{Layer, Map};
@@ -44,20 +44,36 @@ struct Held {
     findings: Box<GeometryFindings>,
     /// The features with each problem, in [`PROBLEMS`] order.
     counts: [u32; PROBLEMS.len()],
-    /// An earlier check of the same layer this session flagged features: a check that now
-    /// flags none fixed them.
+    /// An earlier check of the same layer this session flagged features.
     earlier_flagged: bool,
+    /// The latest check covered everything the earlier result did and found nothing: what was
+    /// flagged was fixed.
+    fixed: bool,
     generation: u64,
 }
 
 impl GeometryChecks {
-    /// Keeps what a run found as its layer's result, in place of the layer's earlier one. A
-    /// result whose layer isn't known (no stamp, as for a file given by its path) isn't kept, nor
-    /// one whose layer is no longer in the project.
-    pub(crate) fn land(&mut self, findings: Box<GeometryFindings>, project: &Project) {
-        let Some(instance) = findings.layer.as_ref().map(|stamp| stamp.instance) else { return };
+    /// Keeps what a run found as its layer's result. A check of the whole layer replaces the
+    /// earlier result; one of only some features (a selection, or what a definition query keeps)
+    /// updates it for those alone ([`merge`]). A result whose layer isn't known (no stamp, as for a
+    /// file given by its path) isn't kept, nor one whose layer is no longer in the project.
+    pub(crate) fn land(&mut self, mut findings: Box<GeometryFindings>, project: &Project) {
+        let Some(stamp) = findings.layer.as_ref() else { return };
+        let instance = stamp.instance;
         if !project.maps.iter().flat_map(|map| &map.layers).any(|layer| layer.instance_id() == instance) {
             return;
+        }
+        let mut earlier_flagged = false;
+        // Whether this check read every feature the earlier result covered.
+        let mut covers_earlier = true;
+        if let Some(earlier) = self.by_layer.remove(&instance) {
+            earlier_flagged = earlier.earlier_flagged || !earlier.findings.flagged.is_empty();
+            covers_earlier = match (&findings.covered, &earlier.findings.covered) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(now), Some(before)) => before.iter().all(|id| now.binary_search(id).is_ok()),
+            };
+            merge(&mut findings, *earlier.findings);
         }
         let mut counts = [0u32; PROBLEMS.len()];
         for flagged in &findings.flagged {
@@ -67,9 +83,9 @@ impl GeometryChecks {
                 }
             }
         }
-        let earlier_flagged = self.by_layer.get(&instance).is_some_and(|held| held.earlier_flagged || !held.findings.flagged.is_empty());
+        let fixed = earlier_flagged && covers_earlier && findings.flagged.is_empty();
         self.landed = self.landed.wrapping_add(1);
-        self.by_layer.insert(instance, Held { findings, counts, earlier_flagged, generation: self.landed });
+        self.by_layer.insert(instance, Held { findings, counts, earlier_flagged, fixed, generation: self.landed });
     }
 
     /// Lets the results go when the session's project is another one than they were made in.
@@ -90,10 +106,54 @@ impl GeometryChecks {
         self.by_layer.get(&layer.instance_id())
     }
 
-    /// Whether the layer's latest check this session found nothing, after an earlier one found
-    /// something: what was flagged was fixed.
+    /// Whether the layer's latest check this session found nothing where an earlier one found
+    /// something, having read every feature the earlier result covered: what was flagged was fixed.
     pub fn fixed(&self, layer: &Layer) -> bool {
-        self.of(layer).is_some_and(|held| held.findings.flagged.is_empty() && held.earlier_flagged)
+        self.of(layer).is_some_and(|held| held.fixed)
+    }
+}
+
+/// Folds an earlier result of the same layer into a partial check's (`new.covered` set): the
+/// features the check read are as it found them (those now clean drop out, new ones are added),
+/// and the earlier result's flagged features it didn't read keep their earlier state. What the
+/// two cover together is what the result covers. A check of the whole layer, or of data that
+/// replaced what the earlier one read, keeps nothing of it. When the layer's geometry changed
+/// between the two, the features kept from the earlier one may no longer be as it found them, so
+/// the result needs rechecking until a check of the whole layer.
+fn merge(new: &mut GeometryFindings, earlier: GeometryFindings) {
+    let (Some(covered), Some(now), Some(then)) = (new.covered.as_ref(), new.layer.as_mut(), earlier.layer.as_ref()) else { return };
+    if then.replacement != now.replacement {
+        return;
+    }
+    let kept = earlier.flagged.into_iter().filter(|f| covered.binary_search(&f.id).is_err());
+    new.flagged.extend(kept);
+    new.flagged.shrink_to_fit();
+    let same_geometry = match (&now.geometry, &then.geometry) {
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_geometry {
+        now.geometry.clone_from(&then.geometry);
+    }
+    match earlier.covered {
+        // The earlier check read them all: together, they still have.
+        None => {
+            new.covered = None;
+            new.checked = new.of;
+        }
+        Some(before) => {
+            if then.scope != now.scope {
+                now.scope = Scope::Several;
+            }
+            let mut ids = before;
+            ids.extend_from_slice(covered);
+            ids.sort_unstable();
+            ids.dedup();
+            ids.shrink_to_fit();
+            new.checked = ids.len().min(new.of);
+            new.covered = (new.checked < new.of).then_some(ids);
+        }
     }
 }
 
@@ -138,7 +198,7 @@ pub(crate) fn stamp(findings: &mut GeometryFindings, layer: Option<&Layer>, conv
         instance: layer.instance_id(),
         replacement: layer.replacement_revision(),
         geometry: (!layer.is_streamed()).then(|| layer.dataset.features.geometry_key()),
-        selected: !layer.selection.is_empty(),
+        scope: if layer.selection.is_empty() { Scope::Query } else { Scope::Selection },
     });
 }
 
@@ -224,10 +284,10 @@ impl GeometryAttention<'_> {
         (self.findings.checked < self.findings.of).then_some((self.findings.checked, self.findings.of))
     }
 
-    /// Whether a partial check ([`GeometryAttention::partial`]) read the layer's selected
-    /// features; else it read those its definition query keeps.
-    pub fn checked_selection(&self) -> bool {
-        self.findings.layer.as_ref().is_some_and(|stamp| stamp.selected)
+    /// Which features a partial result ([`GeometryAttention::partial`]) covers: the selected ones,
+    /// those the definition query keeps, or, over several checks, some of each.
+    pub fn scope(&self) -> Scope {
+        self.findings.layer.as_ref().map_or(Scope::Query, |stamp| stamp.scope)
     }
 
     /// The flagged features with each kind of problem, by its id and plain words, most first.
@@ -270,8 +330,17 @@ impl GeometryAttention<'_> {
             None => format!("{features} invalid geometry."),
             Some((checked, of)) => {
                 let (checked, of) = (thousands(checked), thousands(of));
-                let which = if self.checked_selection() { "selected" } else { "kept by its definition query" };
-                format!("Checked only the {checked} of its {of} features {which}: {features} invalid geometry. The rest weren't checked.")
+                match self.scope() {
+                    Scope::Selection => format!(
+                        "Checked only the {checked} of its {of} features selected: {features} invalid geometry. The rest weren't checked."
+                    ),
+                    Scope::Query => format!(
+                        "Checked only the {checked} of its {of} features kept by its definition query: {features} invalid geometry. The rest weren't checked."
+                    ),
+                    Scope::Several => {
+                        format!("Checked only {checked} of its {of} features: {features} invalid geometry. The rest weren't checked.")
+                    }
+                }
             }
         }
     }
@@ -294,55 +363,65 @@ impl GeometryAttention<'_> {
         })
     }
 
-    /// The layer's row now of a flagged feature: its row at the check when that still holds it,
-    /// else found in `by_id` (built by [`GeometryAttention::rows_by_id`] when any is needed).
-    fn row_of(&self, flagged: &Flagged, by_id: Option<&HashMap<u64, usize>>) -> Option<usize> {
+    /// Where each flagged feature `wanted` keeps is in the layer now, and whether its geometry is
+    /// still what was checked. While the layer is as checked ([`Status::Open`]) each is at its row
+    /// then. After an edit, a feature at its row with its id and fingerprint is as checked;
+    /// otherwise one pass over the layer finds the rows with its id, taking the one whose geometry
+    /// still has its fingerprint (feature ids needn't be unique), else the first, changed. A layer
+    /// read in place holds its rows for the view, perhaps in another system than the check read:
+    /// found by id is all that can be told of it.
+    fn locate<'b>(&self, wanted: impl Iterator<Item = &'b Flagged>) -> Vec<(&'b Flagged, Option<usize>, Now)> {
         if self.replaced {
-            return None;
+            return wanted.map(|f| (f, None, Now::NotFound)).collect();
         }
         let features = &self.layer.dataset.features;
-        let hint = usize::try_from(flagged.row).ok().filter(|row| features.row(*row).is_some_and(|f| f.id() == flagged.id));
-        hint.or_else(|| by_id?.get(&flagged.id).copied())
-    }
-
-    /// The rows of the features with these ids, in one pass over the layer.
-    fn rows_by_id(&self, ids: &HashSet<u64>) -> HashMap<u64, usize> {
-        let mut rows = HashMap::with_capacity(ids.len());
-        for (row, feature) in self.layer.dataset.features.rows().enumerate() {
-            if ids.contains(&feature.id()) {
-                rows.entry(feature.id()).or_insert(row);
+        let (open, streamed) = (self.status == Status::Open, self.layer.is_streamed());
+        let mut scratch = Vec::new();
+        let mut same =
+            |row: usize, f: &Flagged| streamed || Fingerprint::of_geometry(features.geometry(row), &mut scratch) == f.fingerprint;
+        let mut located = Vec::new();
+        let mut unsure = HashSet::new();
+        for f in wanted {
+            let hint = usize::try_from(f.row).ok().filter(|row| features.row(*row).is_some_and(|feature| feature.id() == f.id));
+            match hint {
+                Some(row) if open || same(row, f) => located.push((f, Some(row), Now::AsChecked)),
+                _ => {
+                    unsure.insert(f.id);
+                    located.push((f, None, Now::NotFound));
+                }
             }
         }
-        rows
-    }
-
-    /// The rows of the flagged features `wanted` keeps, as the layer holds them now: looked up at
-    /// the row each had, and found by id in one pass over the layer only for those that moved.
-    fn rows_now<'b>(&self, wanted: impl Iterator<Item = &'b Flagged> + Clone) -> Vec<(&'b Flagged, Option<usize>)> {
-        let moved: HashSet<u64> = wanted.clone().filter(|f| self.row_of(f, None).is_none()).map(|f| f.id).collect();
-        let by_id = (!moved.is_empty() && !self.replaced).then(|| self.rows_by_id(&moved));
-        wanted.map(|f| (f, self.row_of(f, by_id.as_ref()))).collect()
+        if unsure.is_empty() {
+            return located;
+        }
+        let mut by_id: HashMap<u64, Vec<usize>> = HashMap::with_capacity(unsure.len());
+        for (row, feature) in features.rows().enumerate() {
+            if unsure.contains(&feature.id()) {
+                by_id.entry(feature.id()).or_default().push(row);
+            }
+        }
+        for entry in located.iter_mut().filter(|entry| entry.1.is_none()) {
+            let Some(rows) = by_id.get(&entry.0.id) else { continue };
+            (entry.1, entry.2) = match rows.iter().find(|row| same(**row, entry.0)) {
+                Some(row) => (Some(*row), Now::AsChecked),
+                None => (rows.first().copied(), Now::Changed),
+            };
+        }
+        located
     }
 
     /// The flagged features from `offset`, at most `limit` of them (see [`FeaturePage`]).
     pub fn features(&self, offset: usize, limit: usize) -> FeaturePage {
         let flagged = &self.findings.flagged;
         let page = flagged.iter().skip(offset).take(limit.min(MAX_LISTED));
-        let mut scratch = Vec::new();
         let features: Vec<FeatureRow> = self
-            .rows_now(page)
+            .locate(page)
             .into_iter()
-            .map(|(flagged, row)| {
+            .map(|(flagged, row, now)| {
                 let geometry = row.and_then(|row| self.layer.dataset.features.geometry(row));
-                let now = match row {
-                    None => Now::NotFound,
-                    // A layer read in place holds its rows for the view, perhaps in another system
-                    // than the check read: found is all that can be told of it.
-                    Some(_) if self.layer.is_streamed() => Now::AsChecked,
-                    Some(_) if Fingerprint::of_geometry(geometry, &mut scratch) == flagged.fingerprint => Now::AsChecked,
-                    Some(_) => Now::Changed,
-                };
-                let detail = (now == Now::AsChecked).then(|| findings::describe(geometry)).filter(|d| !d.is_empty());
+                let detail = (now == Now::AsChecked && findings::describable(geometry, flagged.problems))
+                    .then(|| findings::describe(geometry))
+                    .filter(|d| !d.is_empty());
                 FeatureRow { flagged: *flagged, row, now, detail }
             })
             .collect();
@@ -351,13 +430,14 @@ impl GeometryAttention<'_> {
         FeaturePage { offset, features, before: offset, after }
     }
 
-    /// The commands a listed feature offers: zoom to it and select it, bound to its fingerprint.
+    /// The commands a listed feature offers: zoom to it and select it, bound to its id and
+    /// fingerprint, so another flagged feature of the same shape isn't taken with it.
     pub fn feature_actions(&self, feature: &FeatureRow) -> Vec<FeatureAction> {
         if self.map_name_taken || self.replaced || feature.now == Now::NotFound {
             return Vec::new();
         }
-        let (layer, fingerprint) = (self.layer.id, feature.flagged.fingerprint);
-        vec![FeatureAction::ZoomTo { layer, fingerprint }, FeatureAction::Select { layer, fingerprint }]
+        let (layer, id, fingerprint) = (self.layer.id, feature.flagged.id, feature.flagged.fingerprint);
+        vec![FeatureAction::ZoomTo { layer, id, fingerprint }, FeatureAction::Select { layer, id, fingerprint }]
     }
 
     pub(crate) fn page(&self, offset: usize, limit: usize) -> Value {
@@ -410,7 +490,9 @@ pub struct FeatureRow {
     /// Its row in the layer now, when it is there.
     pub row: Option<usize>,
     pub now: Now,
-    /// What is wrong with it, made again from its geometry when that is still what was checked.
+    /// What is wrong with it, made again from its geometry when that is still what was checked
+    /// and small enough to check again on the window's thread ([`findings::describable`]);
+    /// otherwise its problems' names stand for it.
     pub detail: Option<String>,
 }
 
@@ -436,11 +518,11 @@ impl Now {
     }
 }
 
-/// A command a listed feature offers, bound to its fingerprint.
+/// A command a listed feature offers, bound to its id and fingerprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
-    ZoomTo { layer: u32, fingerprint: Fingerprint },
-    Select { layer: u32, fingerprint: Fingerprint },
+    ZoomTo { layer: u32, id: u64, fingerprint: Fingerprint },
+    Select { layer: u32, id: u64, fingerprint: Fingerprint },
 }
 
 impl FeatureAction {
@@ -452,8 +534,8 @@ impl FeatureAction {
     }
 
     pub fn params(&self) -> Value {
-        let (Self::ZoomTo { layer, fingerprint } | Self::Select { layer, fingerprint }) = self;
-        json!({"layer": layer, "kind": KIND_ID, "fingerprint": fingerprint})
+        let (Self::ZoomTo { layer, id, fingerprint } | Self::Select { layer, id, fingerprint }) = self;
+        json!({"layer": layer, "kind": KIND_ID, "fingerprint": fingerprint, "id": id})
     }
 }
 
@@ -517,7 +599,7 @@ pub(crate) fn listed(s: &mut Session, p: &Value) -> crate::CmdResult {
 }
 
 /// The rows of the layer that hold the flagged features `p` names: all of them, or those with its
-/// `fingerprint`. Also how many of them no row holds.
+/// `fingerprint` (and its feature `id`, when given). Also how many of them no row holds.
 fn flagged_rows(s: &Session, p: &Value) -> Result<(u32, Vec<usize>, usize), String> {
     let row = row_of(s, p)?;
     if row.replaced {
@@ -535,13 +617,20 @@ fn flagged_rows(s: &Session, p: &Value) -> Result<(u32, Vec<usize>, usize), Stri
                 .map_err(|e| ErrorCode::InvalidParameter.message(e))?,
         ),
     };
-    let wanted = row.findings.flagged.iter().filter(|f| fingerprint.is_none_or(|fp| f.fingerprint == fp));
-    let found = row.rows_now(wanted);
+    let id = match p.get("id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| ErrorCode::InvalidParameter.message("id must be a feature id: a whole number"))?),
+    };
+    if id.is_some() && fingerprint.is_none() {
+        return Err(ErrorCode::InvalidParameter.message("id needs fingerprint: the feature's, from its subject"));
+    }
+    let wanted = row.findings.flagged.iter().filter(|f| fingerprint.is_none_or(|fp| f.fingerprint == fp) && id.is_none_or(|id| f.id == id));
+    let found = row.locate(wanted);
     if found.is_empty() {
         return Err(format!("Check Geometry flagged no feature of {} with that fingerprint", row.layer.name));
     }
-    let missing = found.iter().filter(|(_, at)| at.is_none()).count();
-    let mut rows: Vec<usize> = found.into_iter().filter_map(|(_, at)| at).collect();
+    let missing = found.iter().filter(|(_, at, _)| at.is_none()).count();
+    let mut rows: Vec<usize> = found.into_iter().filter_map(|(_, at, _)| at).collect();
     rows.sort_unstable();
     rows.dedup();
     Ok((row.layer.id, rows, missing))
@@ -600,7 +689,7 @@ pub(crate) fn zoom_to(s: &mut Session, p: &Value) -> crate::CmdResult {
 #[cfg(test)]
 mod tests {
     use crate::{Project, Session};
-    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as V};
     use rustgis_geom::Coord;
     use serde_json::{Value, json};
 
@@ -826,9 +915,126 @@ mod tests {
             s.run("gp.finish", &json!({"id": id})).unwrap();
             assert_eq!(rows(&mut s)[0]["details"]["checked"], 4);
         }
-        // Check Geometry itself still checks only the selection.
+        // Check Geometry itself still checks only the selection: its output has the one feature,
+        // and the row keeps what the whole-layer check found of the rest.
         check(&mut s, "Parcels");
-        assert_eq!(rows(&mut s)[0]["details"]["checked"], 1);
+        assert_eq!(s.map().layers[0].dataset.features.len(), 1);
+        assert_eq!(rows(&mut s)[0]["details"]["checked"], 4);
+        assert_eq!(rows(&mut s)[0]["count"], 3);
+    }
+
+    fn set_geometry(s: &mut Session, row: usize, shape: &Geometry) {
+        let Geometry::Polygon(parts) = shape else { unreachable!("a polygon") };
+        let rings: Vec<Vec<[f64; 2]>> = parts[0].iter().map(|ring| ring.iter().map(|c| [c.x, c.y]).collect()).collect();
+        let geometry = json!({"type": "Polygon", "coordinates": rings});
+        s.run("edit.setGeometry", &json!({"layer": "Parcels", "row": row, "geometry": geometry})).unwrap();
+    }
+
+    /// The review's case: a check of a selection after one of the whole layer updates the result
+    /// for the features it read and keeps the rest; only a check covering everything the result
+    /// covered can say they were fixed.
+    #[test]
+    fn a_partial_check_updates_only_the_features_it_read() {
+        let mut s = session_with("Parcels", vec![bowtie(0.0), bowtie(2.0), square(4.0), square(6.0)]);
+        check(&mut s, "Parcels");
+        let parcels = |s: &Session| s.map().layer_by_name("Parcels").unwrap().instance_id();
+        let fixed = |s: &Session| s.geometry_checks.fixed(s.map().layer_by_name("Parcels").unwrap());
+        // One clean feature checked: the two bowties are still listed, not fixed.
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [2]})).unwrap();
+        check(&mut s, "Parcels");
+        let row = rows(&mut s)[0].clone();
+        assert_eq!(row["count"], 2);
+        assert_eq!(row["status"], "open");
+        assert_eq!(row["cause"], "2 features have invalid geometry.", "together the two checks covered every feature");
+        assert!(!fixed(&s));
+        // The first bowtie fixed and a square made a bowtie, those two checked: one drops out, one
+        // is added, and the second bowtie, not read, keeps its earlier state.
+        s.run("select.clear", &json!({})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        set_geometry(&mut s, 0, &square(0.0));
+        set_geometry(&mut s, 3, &bowtie(6.0));
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0, 3]})).unwrap();
+        check(&mut s, "Parcels");
+        let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        let ids: Vec<u64> = page["features"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect();
+        let id = |row: usize| s.map().layer_by_name("Parcels").unwrap().dataset.features.row(row).unwrap().id();
+        assert_eq!(ids, [id(3), id(1)]);
+        // The layer changed after the first check, so what is kept of it may be out of date.
+        assert_eq!(page["status"], "needs-rechecking");
+        // Both bowties fixed, checked by a selection: the row goes, but not as fixed, since the
+        // check read only two of the four features the result covered.
+        set_geometry(&mut s, 1, &square(2.0));
+        set_geometry(&mut s, 3, &square(6.0));
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [1, 3]})).unwrap();
+        check(&mut s, "Parcels");
+        assert!(rows(&mut s).is_empty());
+        assert!(!fixed(&s));
+        // A check of the whole layer that finds nothing: fixed.
+        s.run("select.clear", &json!({})).unwrap();
+        check(&mut s, "Parcels");
+        assert!(fixed(&s), "{}", parcels(&s));
+    }
+
+    #[test]
+    fn two_partial_checks_cover_what_they_read_together() {
+        let mut s = session_with("Parcels", vec![bowtie(0.0), bowtie(2.0), square(4.0), square(6.0)]);
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0, 2]})).unwrap();
+        check(&mut s, "Parcels");
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [1]})).unwrap();
+        check(&mut s, "Parcels");
+        let row = &rows(&mut s)[0];
+        assert_eq!(row["count"], 2);
+        assert_eq!(row["details"]["checked"], 3);
+        assert_eq!(
+            row["cause"],
+            "Checked only the 3 of its 4 features selected: 2 features have invalid geometry. The rest weren't checked."
+        );
+    }
+
+    /// Feature ids needn't be unique: a flagged feature is found by its id and its fingerprint.
+    #[test]
+    fn a_flagged_feature_sharing_its_id_is_told_apart_by_its_shape() {
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Parcels", GeometryType::Polygon, vec![]);
+        ds.features = vec![
+            Feature::new(5, Some(square(0.0)), vec![]),
+            Feature::new(7, Some(square(2.0)), vec![]),
+            Feature::new(7, Some(bowtie(4.0)), vec![]),
+        ]
+        .into();
+        crate::cmd::layer::add_dataset(&mut s, ds);
+        let ids: Vec<u64> = s.map().layer_by_name("Parcels").unwrap().dataset.features.rows().map(|f| f.id()).collect();
+        assert_eq!(ids, [5, 7, 7]);
+        check(&mut s, "Parcels");
+        // The first row deleted: the flagged feature's row hint fails, and id 7 has two rows.
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0]})).unwrap();
+        s.run("edit.delete", &Value::Null).unwrap();
+        s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        assert_eq!(s.map().layer_by_name("Parcels").unwrap().selection, vec![1], "the bowtie, not the square with its id");
+        let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        assert_eq!(page["features"][0]["now"], "asChecked");
+    }
+
+    /// Stacked copies of one shape: a listed feature's actions take that feature, the row's Select
+    /// takes them all.
+    #[test]
+    fn a_listed_features_actions_take_it_alone_among_copies_of_its_shape() {
+        let mut s = session_with("Parcels", vec![bowtie(0.0), bowtie(0.0), square(4.0)]);
+        check(&mut s, "Parcels");
+        let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        let features = page["features"].as_array().unwrap();
+        assert_eq!(features[0]["subject"], features[1]["subject"], "the same shape, the same fingerprint");
+        let select = &features[1]["actions"][1];
+        assert_eq!(select["cmd"], "attention.select");
+        s.run("attention.select", &select["params"]).unwrap();
+        assert_eq!(s.map().layer_by_name("Parcels").unwrap().selection, vec![1]);
+        let zoom = s.run("attention.zoomTo", &features[1]["actions"][0]["params"]).unwrap();
+        assert_eq!(zoom["features"], 1);
+        s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        assert_eq!(s.map().layer_by_name("Parcels").unwrap().selection.len(), 2);
+        let refused = s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid", "id": 1}));
+        assert!(refused.unwrap_err().contains("fingerprint"));
     }
 
     #[test]

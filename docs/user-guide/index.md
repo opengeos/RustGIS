@@ -184,7 +184,10 @@ layer, with how many features it flagged and of what kinds. **Select flagged** s
 the whole layer, whatever is selected.
 **Show features** lists them a page at a time, each with what is wrong in plain words and
 **Zoom to** and **Select** for that feature. When the check ran on a selection, the row says how
-many of the layer's features it covered; the others weren't checked. An edit to the layer's
+many of the layer's features it covered; the others weren't checked. A later check of only some
+features updates the row for those features alone: the others keep what the earlier check found.
+A very large feature (more than 500 vertices) is listed with the names of its problems rather
+than a description of where they are. An edit to the layer's
 shapes after the check marks the row **Needs rechecking**: run Check Geometry again to update
 it (Undo of the edit makes it current again). Check results last for the session: after the
 project is opened again, nothing is listed until the check runs again. Scripts and agents list

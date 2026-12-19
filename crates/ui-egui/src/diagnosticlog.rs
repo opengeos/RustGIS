@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use egui::{RichText, Ui};
 use rustgis_engine::Session;
+use rustgis_engine::analysis::findings::Scope;
 use rustgis_engine::attention::geometry::{FeatureAction, GeometryAction, GeometryAttention, Now, Status};
 use rustgis_engine::attention::{self, SourceAction};
 use rustgis_engine::data::cmd_error::{Failed, Outcome};
@@ -325,16 +326,18 @@ fn geometry_row(
         Some((checked, of)) => {
             let (checked, of) = (thousands(checked), thousands(of));
             let args = [("count", count.as_str()), ("checked", checked.as_str()), ("of", of.as_str())];
-            if row.checked_selection() {
-                fmt(
+            match row.scope() {
+                Scope::Selection => fmt(
                     "Checked only the {checked} selected of its {of} features: {count} have invalid geometry. The rest weren't checked.",
                     &args,
-                )
-            } else {
-                fmt(
+                ),
+                Scope::Query => fmt(
                     "Checked only the {checked} of its {of} features its definition query keeps: {count} have invalid geometry. The rest weren't checked.",
                     &args,
-                )
+                ),
+                Scope::Several => {
+                    fmt("Checked only {checked} of its {of} features: {count} have invalid geometry. The rest weren't checked.", &args)
+                }
             }
         }
     };
@@ -400,8 +403,9 @@ fn geometry_row(
             })
             .sum();
         let narrow = ui.available_width() - buttons_width < 140.0;
-        for feature in &listed.page.features {
-            ui.push_id(feature.flagged.id, |ui| {
+        for (i, feature) in listed.page.features.iter().enumerate() {
+            // By its place in the list: feature ids needn't be unique.
+            ui.push_id(listed.page.offset + i, |ui| {
                 let text = feature_text(ui, t, feature, kinds > 1);
                 let mut buttons = |ui: &mut Ui| {
                     for action in row.feature_actions(feature) {
@@ -461,9 +465,10 @@ fn thousands(n: usize) -> String {
 }
 
 /// A listed feature's line: "Feature 11 · exterior ring of part 1 crosses itself", what is wrong
-/// with it as the check found it, and whether it changed since. Without that description (it
-/// changed, or is gone), the names of its problems when `kinds`: the row's features have more
-/// than one kind, so the row's summary doesn't say which this one has.
+/// with it as the check found it, and whether it changed since. Without that description, the
+/// names of its problems: for a feature as checked but too large to describe here, and for one
+/// that changed or is gone when `kinds` (the row's features have more than one kind, so the
+/// row's summary doesn't say which this one has).
 fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geometry::FeatureRow, kinds: bool) -> egui::text::LayoutJob {
     use crate::i18n::fmt;
     let mut job = egui::text::LayoutJob::default();
@@ -472,7 +477,8 @@ fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geomet
     let words: Vec<&str> = feature.flagged.problems.words().map(crate::i18n::t).collect();
     match &feature.detail {
         Some(detail) => add(RichText::new(format!(" · {}", crate::i18n::shaped(detail)))),
-        None if kinds => add(RichText::new(format!(" · {}", words.join("; ")))),
+        // As checked but not described (too large to check again here): its problems' names.
+        None if kinds || feature.now == Now::AsChecked => add(RichText::new(format!(" · {}", words.join("; ")))),
         None => {}
     }
     let now = match feature.now {
