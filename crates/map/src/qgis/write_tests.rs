@@ -674,6 +674,30 @@ fn fills_under_no_fill_and_small_dots_are_written_as_drawn() {
     assert!(write_style(&d).unwrap().notes.is_empty());
 }
 
+/// A marker line's mark offset past the farthest RustGIS puts one is held there and said; one
+/// within is read as is, unsaid.
+#[test]
+fn a_marker_lines_offset_past_the_farthest_is_said() {
+    let read = |offset: &str| {
+        let qml = format!(
+            r#"<qgis version="3.40.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="line" name="0" alpha="1"><layer class="MarkerLine" enabled="1"><Option type="Map"><Option name="interval" type="QString" value="10"/><Option name="placements" type="QString" value="Interval"/><Option name="rotate" type="QString" value="1"/></Option><symbol type="marker" name="@0@0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" type="QString" value="circle"/><Option name="color" type="QString" value="200,0,0,255"/><Option name="size" type="QString" value="2"/><Option name="offset" type="QString" value="{offset}"/><Option name="offset_unit" type="QString" value="Pixel"/></Option></layer></symbol></layer></symbol></symbols></renderer-v2></qgis>"#
+        );
+        let mut report = Report::default();
+        let style = super::read_style(&qml, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+        let mut back = layer(GeometryType::Polyline);
+        style.apply(&mut back);
+        let cut = report.notes.iter().any(|n| n.text.starts_with("markers' offsets past"));
+        let across: Vec<f32> = back.line_strokes.iter().map(|st| st.offset).collect();
+        (cut, across)
+    };
+    let (cut, across) = read("0,1500");
+    assert!(cut && across.iter().any(|y| close(*y, crate::symbology::MAX_STROKE_OFFSET)), "{across:?}");
+    let (cut, across) = read("0,5");
+    assert!(!cut && across.iter().any(|y| close(*y, 5.0)), "{across:?}");
+    let (cut, _) = read("20000,0");
+    assert!(cut);
+}
+
 /// A size by field is kept, unused, on a point layer of a single symbol: nothing is lost, nothing
 /// said. On a line of a single symbol it sets the widths, which the style doesn't hold: said.
 #[test]

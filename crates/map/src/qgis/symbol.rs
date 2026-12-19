@@ -11,8 +11,8 @@ use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread,
 use crate::symbol_by::SymbolBy;
 use crate::symbology::{
     ArrowHalf, ArrowHeads, Dash, Glyph, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_ARROW_SIZE, MAX_DASH_STEPS,
-    MAX_PICTURES, MAX_PICTURES_BYTES, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, Marker, MarkerRotation, Picture, Placements,
-    Symbol,
+    MAX_MARKER_INTERVAL, MAX_PICTURES, MAX_PICTURES_BYTES, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, Marker, MarkerRotation,
+    Picture, Placements, Symbol,
 };
 use rustgis_data::loss::LossCode;
 
@@ -1344,7 +1344,7 @@ fn marker_mark(
     let markers = LineMarkers {
         mark: LineMark::Marker(shape),
         size: size(p, "size", reference, layer, report).unwrap_or(2.0 * 96.0 / 25.4),
-        offset_along: base.offset_along + along_x,
+        offset_along: held_offset(f64::from(base.offset_along) + f64::from(along_x), MAX_MARKER_INTERVAL, layer, report),
         angle: prop(p, "angle").and_then(|a| a.trim().parse::<f32>().ok()).unwrap_or(0.0),
         outline,
         ..base
@@ -1399,7 +1399,10 @@ fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, l
         report.approximated(layer, "offsets of upright markers along lines, taken along and across the line");
     }
     let unit = prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT));
-    (signed_points(x, unit, reference, layer, report), signed_points(y, unit, reference, layer, report))
+    (
+        super::in_points(x, unit, reference, layer, report) as f32,
+        held_offset(super::in_points(y, unit, reference, layer, report), MAX_STROKE_OFFSET, layer, report),
+    )
 }
 
 /// `still`: the layer's markers turn by a field, but this symbol's don't.
@@ -1744,14 +1747,20 @@ fn point_offset(
     }
     // As far as a mark may be put, once anchored: along (x) as a marker line's offset, across (y)
     // as a stroke's.
-    let mut within = |v: f64, most: f32| {
-        let kept = if v.is_finite() { (v as f32).clamp(-most, most) } else { 0.0 };
-        if !v.is_finite() || (f64::from(kept) - v).abs() > 1e-3 {
-            report.approximated(layer, "markers' offsets past the farthest RustGIS puts a mark, drawn at it");
-        }
-        kept
-    };
-    (within(x, crate::symbology::MAX_MARKER_INTERVAL), within(y, crate::symbology::MAX_STROKE_OFFSET))
+    (
+        held_offset(x, crate::symbology::MAX_MARKER_INTERVAL, layer, report),
+        held_offset(y, crate::symbology::MAX_STROKE_OFFSET, layer, report),
+    )
+}
+
+/// A mark's offset `v` (points) held to `most` either way, as RustGIS puts a mark no farther;
+/// one cut (or not a number, drawn at none) is said.
+fn held_offset(v: f64, most: f32, layer: &str, report: &mut Report) -> f32 {
+    let kept = if v.is_finite() { (v as f32).clamp(-most, most) } else { 0.0 };
+    if !v.is_finite() || (f64::from(kept) - v).abs() > 1e-3 {
+        report.approximated(layer, "markers' offsets past the farthest RustGIS puts a mark, drawn at it");
+    }
+    kept
 }
 
 /// Whether `node`'s image path (`name`) is set by a field or an expression.
