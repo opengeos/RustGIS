@@ -1575,6 +1575,9 @@ pub struct UiState {
     /// An explicit Reset All saw a busy lock and still needs to replace any unreadable/newer saved
     /// shortcuts under the lock before ordinary refusal rules apply again.
     pub(crate) shortcut_preferences_reset_pending: bool,
+    /// Last `shortcut_changes` preference payload this window loaded or persisted, so a concurrent
+    /// readable write by another window is not silently overwritten (#5025).
+    pub(crate) shortcut_preferences_base: Option<String>,
     pub tab_strip_rect: Option<egui::Rect>,
     /// Where the left and right panes were drawn on the last frame, while they show.
     pub pane_rects: [Option<egui::Rect>; 2],
@@ -1923,6 +1926,7 @@ impl Default for UiState {
             shortcut_preferences_retry: false,
             shortcut_preferences_retry_at: None,
             shortcut_preferences_reset_pending: false,
+            shortcut_preferences_base: None,
             tab_strip_rect: None,
             pane_rects: [None; 2],
             in_use: inuse::InUse::default(),

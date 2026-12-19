@@ -44,6 +44,16 @@ pub(crate) fn save(app: &mut RustGisApp) {
     let _ = save_checked(app);
 }
 
+fn same_stored(held: Option<&str>, base: Option<&str>) -> bool {
+    fn norm(s: Option<&str>) -> &str {
+        match s.map(str::trim) {
+            None | Some("") | Some("[]") => "[]",
+            Some(other) => other,
+        }
+    }
+    norm(held) == norm(base)
+}
+
 fn block_for_newer(app: &mut RustGisApp) {
     app.ui.shortcut_preferences_blocked = true;
     app.ui.shortcut_preferences_retry = false;
@@ -55,8 +65,20 @@ fn block_for_newer(app: &mut RustGisApp) {
     );
 }
 
+fn notify_overtaken(app: &mut RustGisApp) {
+    app.ui.shortcut_preferences_retry = false;
+    app.ui.shortcut_preferences_retry_at = None;
+    app.ui.shortcut_preferences_reset_pending = false;
+    app.session.notify(
+        crate::tl!(
+            "Another copy of RustGIS changed saved shortcuts. Changes apply only to this session; Reset All replaces the saved shortcuts."
+        ),
+        false,
+    );
+}
+
 /// Like [`save`], returning the [`crate::PrefUpdate`] outcome so confirmed imports can roll back
-/// and report an error if another window or tab saved unreadable/newer shortcuts first.
+/// and report an error if another window or tab saved unreadable/newer or concurrent shortcuts first.
 pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
     if app.ui.shortcut_preferences_blocked {
         return crate::PrefUpdate::Refused;
@@ -71,14 +93,22 @@ pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
     };
     app.ui.shortcut_preferences_full = false;
     let allow_replace = app.ui.shortcut_preferences_reset_pending;
+    let base = app.ui.shortcut_preferences_base.clone();
+    let written = changes.clone();
     if let Some(update) = &app.services.update_pref_checked {
         let mut payload = Some(changes);
+        let mut overtaken = false;
         let outcome = update(PREF, &mut |held| {
-            if !allow_replace
-                && let Some(stored) = held
-                && !Keymap::preferences_readable(stored)
-            {
-                return Err(());
+            if !allow_replace {
+                if let Some(stored) = held
+                    && !Keymap::preferences_readable(stored)
+                {
+                    return Err(());
+                }
+                if !same_stored(held, base.as_deref()) {
+                    overtaken = true;
+                    return Err(());
+                }
             }
             Ok(payload.take())
         });
@@ -87,32 +117,46 @@ pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
                 app.ui.shortcut_preferences_retry = false;
                 app.ui.shortcut_preferences_retry_at = None;
                 app.ui.shortcut_preferences_reset_pending = false;
+                app.ui.shortcut_preferences_base = Some(written);
             }
             crate::PrefUpdate::Busy => {
                 app.ui.shortcut_preferences_retry = true;
                 app.ui.shortcut_preferences_retry_at = Some(web_time::Instant::now() + RETRY_DELAY);
             }
+            crate::PrefUpdate::Refused if overtaken => notify_overtaken(app),
             crate::PrefUpdate::Refused => block_for_newer(app),
             crate::PrefUpdate::Failed => {
                 app.ui.shortcut_preferences_retry = false;
                 app.ui.shortcut_preferences_retry_at = None;
+                // Consume Reset All authorization on failure too (including post-replacement
+                // directory-sync failure) so a later ordinary edit cannot overwrite a newer file.
+                app.ui.shortcut_preferences_reset_pending = false;
             }
         }
         return outcome;
     }
     // Fallback when a host or test wires only `load_pref` + `save_pref`: re-check live storage
-    // before writing so unreadable/newer preferences saved since startup are still preserved.
-    if !allow_replace
-        && let Some(stored) = app.services.load_pref.as_ref().and_then(|load| load(PREF))
-        && !Keymap::preferences_readable(&stored)
-    {
-        block_for_newer(app);
-        return crate::PrefUpdate::Refused;
+    // before writing so unreadable/newer or concurrent preferences saved since startup are kept.
+    let Some(save) = &app.services.save_pref else {
+        app.ui.shortcut_preferences_reset_pending = false;
+        return crate::PrefUpdate::Saved;
+    };
+    if !allow_replace {
+        let held = app.services.load_pref.as_ref().and_then(|load| load(PREF));
+        if let Some(stored) = held.as_deref()
+            && !Keymap::preferences_readable(stored)
+        {
+            block_for_newer(app);
+            return crate::PrefUpdate::Refused;
+        }
+        if !same_stored(held.as_deref(), base.as_deref()) {
+            notify_overtaken(app);
+            return crate::PrefUpdate::Refused;
+        }
     }
-    if let Some(save) = &app.services.save_pref {
-        save(PREF, &changes);
-    }
+    save(PREF, &changes);
     app.ui.shortcut_preferences_reset_pending = false;
+    app.ui.shortcut_preferences_base = Some(changes);
     crate::PrefUpdate::Saved
 }
 
@@ -169,7 +213,9 @@ pub(crate) fn save_at_exit(app: &mut RustGisApp, deadline: web_time::Instant) ->
 /// Load saved overrides, leaving native menu conflicts out while retaining permitted defaults.
 /// Explicit removals still apply; only a rejected assignment restores its displaced default.
 pub fn load(app: &mut RustGisApp) {
-    if let Some(changes) = app.services.load_pref.as_ref().and_then(|load| load(PREF)) {
+    let loaded = app.services.load_pref.as_ref().and_then(|load| load(PREF));
+    app.ui.shortcut_preferences_base = loaded.clone();
+    if let Some(changes) = loaded {
         app.ui.shortcut_preferences_blocked = !app.ui.keymap.apply_preferences(&changes);
     }
     // A forwarded menu key reaches its own command; other bindings on menu keys cannot run.

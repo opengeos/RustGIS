@@ -237,7 +237,12 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 match shortcutui::save_checked(app) {
                     crate::PrefUpdate::Refused => {
                         app.ui.keymap = previous;
-                        return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
+                        let msg = if app.ui.shortcut_preferences_blocked {
+                            tl!("Reset unreadable saved shortcuts before importing.")
+                        } else {
+                            tl!("Another copy of RustGIS changed saved shortcuts; Reset All before importing.")
+                        };
+                        return Err(msg.into());
                     }
                     crate::PrefUpdate::Busy => {
                         app.ui.keymap = previous;

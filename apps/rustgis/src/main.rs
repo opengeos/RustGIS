@@ -257,7 +257,9 @@ mod prefs {
                     Ok(Updated::Unchanged) => PrefUpdate::Unchanged,
                     Ok(Updated::Busy) => PrefUpdate::Busy,
                     Ok(Updated::Newer) => {
-                        log::warn!("kept stored preference \"{key}\" because it is unreadable or from a newer RustGIS");
+                        log::warn!(
+                            "kept stored preference \"{key}\" because it changed concurrently, is unreadable, or is from a newer RustGIS"
+                        );
                         PrefUpdate::Refused
                     }
                     Err(error) => {

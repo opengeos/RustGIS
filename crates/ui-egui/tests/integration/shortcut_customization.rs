@@ -571,6 +571,46 @@ fn checked_shortcut_save_protects_concurrent_newer_envelope_and_retries_busy() {
     // Clean Reset All writes the exact empty array `[]`.
     app.run("ui.shortcuts.reset", Value::Null).unwrap();
     assert_eq!(stored.lock().unwrap()["shortcut_changes"], "[]");
+
+    // Another copy saving a readable shortcut change while this window is open must not be
+    // silently overwritten by an ordinary edit or confirmed import.
+    let other_copy = r#"[{"keys":"F5","command":"ui.theme"}]"#;
+    stored.lock().unwrap().insert("shortcut_changes".into(), other_copy.into());
+    app.run("ui.shortcuts.set", json!({"keys":"F10","command":"select.clear"})).unwrap();
+    assert_eq!(stored.lock().unwrap()["shortcut_changes"], other_copy, "concurrent readable save must not be overwritten");
+    assert!(app.session.notices.iter().any(|n| n.text.contains("Another copy of RustGIS")));
+    let before_overtaken_import = app.ui.keymap.clone();
+    assert!(app.run("ui.shortcuts.import", json!({"text":doc,"confirm":true})).is_err());
+    assert_eq!(app.ui.keymap, before_overtaken_import);
+    assert_eq!(stored.lock().unwrap()["shortcut_changes"], other_copy);
+
+    // A failed Reset All (e.g. post-replacement directory-sync failure) consumes reset authorization
+    // so a subsequent ordinary edit cannot bypass readability protection for a newer envelope.
+    let stored_fail = Arc::new(Mutex::new(HashMap::<String, String>::from([("shortcut_changes".into(), newer.into())])));
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (sf_load, sf_upd, ff_upd) = (stored_fail.clone(), stored_fail.clone(), fail_once.clone());
+    let mut app_fail = RustGisApp::new(Session::new(Project::default())).with_services(Services {
+        load_pref: Some(Box::new(move |k| sf_load.lock().unwrap().get(k).cloned())),
+        update_pref_checked: Some(Box::new(move |k, f| {
+            if ff_upd.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return PrefUpdate::Failed;
+            }
+            let mut guard = sf_upd.lock().unwrap();
+            let held = guard.get(k).cloned();
+            match f(held.as_deref()) {
+                Err(()) => PrefUpdate::Refused,
+                Ok(None) => PrefUpdate::Unchanged,
+                Ok(Some(v)) => {
+                    guard.insert(k.into(), v);
+                    PrefUpdate::Saved
+                }
+            }
+        })),
+        ..Default::default()
+    });
+    app_fail.run("ui.shortcuts.reset", Value::Null).unwrap();
+    app_fail.run("ui.shortcuts.set", json!({"keys":"F9","command":"ui.theme"})).unwrap();
+    assert_eq!(stored_fail.lock().unwrap()["shortcut_changes"], newer, "failed Reset All must not authorize later overwrites");
 }
 
 /// Export/import must work even when valid saved preferences reach the exact payload limit.
