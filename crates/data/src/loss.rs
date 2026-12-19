@@ -335,6 +335,12 @@ loss_codes! {
         "Draw effects of an imported style were left out: the drop shadows and outer glows of annotations', layout items', marker lines' markers, pattern fills', arrow lines', point clusters' and point displacements' own symbols, a group's draw effects where its layers are drawn as one, a second shadow or glow where one is already read (in one effect stack, a renderer inside another, or symbol layers beside the renderer's), shadows and glows that only change the next effect (QGIS's modifier draw mode), and effects RustGIS has none of (inner shadows and glows, blurs, colour effects, transforms, stacks inside a stack and the like).",
         "To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.",
     ),
+    DroppedQgisExport => (
+        "dropped.qgis-export",
+        Dropped,
+        "A layer's look was exported as a QGIS style (.qml) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, points' stacked marks, lines of markers, arrow lines, gradient and shapeburst fills), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).",
+        "Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project or style file (.rgisstyle), which holds all of it.",
+    ),
     DroppedArrowLine => (
         "dropped.arrow-line",
         Dropped,
@@ -730,6 +736,12 @@ loss_codes! {
         Approximated,
         "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, or labels whose priority the style leaves out.",
         "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
+    ),
+    ApproximatedQgisExport => (
+        "approximated.qgis-export",
+        Approximated,
+        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, or class values and labels written without the control characters XML can't hold.",
+        "Check the layer in QGIS after loading the style, and set the part the notice names by hand there.",
     ),
     ApproximatedServiceStyle => (
         "approximated.service-style",

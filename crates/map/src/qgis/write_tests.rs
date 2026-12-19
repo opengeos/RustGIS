@@ -1,0 +1,367 @@
+//! A layer's look written as a QGIS style and read back (#882 piece 14a).
+
+use super::*;
+use crate::Symbol;
+use crate::fills::{FillLayer, FillPattern};
+use crate::symbology::{Dash, Glyph, LineCap, LineJoin, LineStroke, Marker};
+use rustgis_data::GeometryType;
+use rustgis_data::loss::LossCode;
+
+fn layer(g: GeometryType) -> crate::Layer {
+    crate::Layer::new(1, rustgis_data::Dataset::new("l", g, vec![]))
+}
+
+/// `l`'s style written and read back onto a new layer of its kind, with what reading it said.
+fn round_trip(l: &crate::Layer) -> (crate::Layer, Report) {
+    let written = write_style(l).unwrap();
+    let mut report = Report::default();
+    let style = super::read_style(&written.text, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report)
+        .unwrap_or_else(|e| panic!("{e}\n{}", written.text));
+    let mut back = layer(l.geometry_type());
+    style.apply(&mut back);
+    (back, report)
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4 * a.abs().max(1.0)
+}
+
+fn same_symbol(a: &Symbol, b: &Symbol) -> bool {
+    a.fill == b.fill && a.stroke == b.stroke && close(a.stroke_width, b.stroke_width) && close(a.size, b.size) && a.marker == b.marker
+}
+
+fn same_stroke(a: &LineStroke, b: &LineStroke) -> bool {
+    a.color == b.color
+        && a.width.zip(b.width).is_some_and(|(x, y)| close(x, y))
+        && close(a.offset, b.offset)
+        && a.cap == b.cap
+        && a.join == b.join
+        && a.level == b.level
+        && match (a.dash, b.dash) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.steps().len() == y.steps().len() && x.steps().iter().zip(y.steps()).all(|(p, q)| close(*p, *q)),
+            _ => false,
+        }
+}
+
+fn codes(w: &Written) -> Vec<(Option<LossCode>, &str)> {
+    w.notes.iter().map(|n| (n.loss, n.text.as_str())).collect()
+}
+
+/// Points by class: each class's marker (a shape or a font's character), its label, a class
+/// switched off, the rest with its own label; the layer's opacity, blending and scale range.
+#[test]
+fn unique_values_on_points_read_back_as_written() {
+    let mut l = layer(GeometryType::Point);
+    let a = Symbol { fill: Rgba::rgb(200, 10, 10), stroke: Rgba::rgb(0, 0, 0), stroke_width: 1.5, size: 9.0, marker: Marker::Square };
+    let b = Symbol {
+        fill: Rgba::new(10, 200, 10, 128),
+        stroke: Rgba::TRANSPARENT,
+        stroke_width: 0.0,
+        size: 14.0,
+        marker: Marker::Char(Glyph::new('★', "DejaVu Sans")),
+    };
+    let c = Symbol { marker: Marker::Star, ..a };
+    // Switched off, as a QGIS category read: drawing nothing.
+    let hidden = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..a };
+    let other = Symbol { fill: Rgba::rgb(90, 90, 90), marker: Marker::Diamond, ..a };
+    l.renderer = Renderer::Unique {
+        field: "kind name".into(),
+        classes: vec![("A & B".into(), a), ("b".into(), b), ("c".into(), c), ("d".into(), hidden)],
+        other,
+        ramp: Default::default(),
+        class_labels: [("b".to_string(), "Bees <2>".to_string())].into(),
+        other_label: Some("the rest".into()),
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: ["c".to_string(), "d".to_string()].into(),
+        other_off: false,
+    };
+    l.transparency = 25.0;
+    l.blend = crate::effects::Blend::Multiply;
+    (l.min_scale, l.max_scale) = (Some(250_000.0), Some(5_000.0));
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let Renderer::Unique { field, classes, other: o, class_labels, other_label, off, other_off, .. } = &back.renderer else {
+        panic!("{:?}", back.renderer)
+    };
+    assert_eq!(field, "kind name");
+    assert_eq!(classes.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["A & B", "b", "c", "d"]);
+    assert!(same_symbol(&classes[0].1, &a) && same_symbol(&classes[1].1, &b), "{classes:?}");
+    // Switched off but drawn (RustGIS leaves it out of groups only): drawn in QGIS too. One that
+    // draws nothing is switched off in QGIS, and reads back drawing nothing.
+    assert!(same_symbol(&classes[2].1, &c), "{classes:?}");
+    assert!(!classes[3].1.draws(GeometryType::Point), "{classes:?}");
+    assert!(same_symbol(o, &other), "{o:?}");
+    assert_eq!(class_labels.get("b").map(String::as_str), Some("Bees <2>"));
+    assert_eq!((other_label.as_deref(), *other_off), (Some("the rest"), false));
+    // (Classes switched off are kept only on a layer drawn in groups.)
+    assert!(off.is_empty(), "{off:?}");
+    assert_eq!((back.transparency, back.blend), (25.0, crate::effects::Blend::Multiply));
+    let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6 * b);
+    assert!(near(back.min_scale, 250_000.0) && near(back.max_scale, 5_000.0), "{:?} {:?}", back.min_scale, back.max_scale);
+}
+
+/// A line of stacked strokes in levels: a casing under a dashed, shifted core, each with its cap,
+/// join and level; one taking the class's colour and width.
+#[test]
+fn stacked_strokes_in_levels_read_back_as_written() {
+    let mut l = layer(GeometryType::Polyline);
+    let s = Symbol { fill: Rgba::rgb(250, 200, 0), stroke: Rgba::rgb(250, 200, 0), stroke_width: 3.0, size: 0.0, marker: Marker::Circle };
+    l.renderer = Renderer::Single(s);
+    l.stroke_levels = true;
+    l.line_strokes = vec![
+        LineStroke {
+            color: Some(Rgba::rgb(40, 40, 40)),
+            width: Some(6.0),
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            level: Some(0),
+            ..LineStroke::default()
+        },
+        LineStroke {
+            color: None,
+            width: None,
+            offset: -1.5,
+            cap: LineCap::Square,
+            join: LineJoin::Bevel,
+            level: Some(3),
+            dash: Dash::new(&[6.0, 3.0, 1.0, 3.0]),
+            ..LineStroke::default()
+        },
+    ];
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert!(back.stroke_levels);
+    // The core takes the symbol's colour and width, as written.
+    let core = LineStroke { color: Some(s.stroke), width: Some(s.stroke_width), ..l.line_strokes[1] };
+    assert_eq!(back.line_strokes.len(), 2, "{:?}", back.line_strokes);
+    assert!(same_stroke(&back.line_strokes[0], &l.line_strokes[0]), "{:?}", back.line_strokes[0]);
+    assert!(same_stroke(&back.line_strokes[1], &core), "{:?}", back.line_strokes[1]);
+}
+
+/// Polygons by range: a class with stacked fills (a colour, hatch lines, dots), the outline at a
+/// level of its own; the ranges open at both ends, as RustGIS draws values outside them.
+#[test]
+fn graduated_polygons_with_stacked_fills_read_back_as_written() {
+    let mut l = layer(GeometryType::Polygon);
+    let sym = |c: Rgba| Symbol { fill: c, stroke: Rgba::rgb(20, 20, 20), stroke_width: 1.0, size: 0.0, marker: Marker::Circle };
+    let fills = vec![
+        FillLayer { color: Some(Rgba::rgb(230, 230, 200)), pattern: FillPattern::Solid, level: Some(0) },
+        FillLayer { color: Some(Rgba::rgb(0, 0, 200)), level: Some(1), ..FillLayer::hatch(30.0, 8.0, 1.5) },
+        FillLayer {
+            color: Some(Rgba::rgb(200, 0, 0)),
+            level: Some(2),
+            pattern: FillPattern::Dots {
+                marker: Marker::Triangle,
+                size: 5.0,
+                outline: None,
+                outline_width: 0.0,
+                spacing: [20.0, 24.0],
+                displacement: [10.0, 0.0],
+                offset: [0.0, 0.0],
+            },
+        },
+    ];
+    l.renderer = Renderer::Graduated {
+        field: "pop".into(),
+        breaks: vec![10.0, 100.0, 1000.0],
+        symbols: vec![sym(Rgba::rgb(255, 240, 220)), sym(Rgba::rgb(250, 170, 120)), sym(Rgba::rgb(200, 60, 40))],
+        ramp: Default::default(),
+        method: Default::default(),
+        min: 0.0,
+        classes: 3,
+        class_labels: [(2usize, "most".to_string())].into(),
+        class_strokes: Default::default(),
+        class_fills: [(1usize, fills.clone())].into(),
+        off: [0usize].into(),
+    };
+    l.stroke_levels = true;
+    if let Renderer::Graduated { symbols, .. } = &mut l.renderer {
+        symbols[0] = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..symbols[0] };
+    }
+    l.fill_outline_level = Some(5);
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    assert!(written.text.contains("lower=\"-1.7976931348623157e308\"") && written.text.contains("upper=\"1.7976931348623157e308\""));
+    let (back, _) = round_trip(&l);
+    let Renderer::Graduated { field, breaks, symbols, class_labels, class_fills, off, .. } = &back.renderer else {
+        panic!("{:?}", back.renderer)
+    };
+    assert_eq!((field.as_str(), breaks.len()), ("pop", 3));
+    assert!(off.is_empty(), "kept only on a layer drawn in groups: {off:?}");
+    assert_eq!(&breaks[..2], &[10.0, 100.0]);
+    assert!(!symbols[0].draws(GeometryType::Polygon), "switched off: {:?}", symbols[0]);
+    // (A class of stacked fills shows its top fill's tint in the legend, as QGIS's pattern does.)
+    assert_eq!((symbols[1].stroke, symbols[2].fill), (Rgba::rgb(20, 20, 20), Rgba::rgb(200, 60, 40)));
+    assert!(same_symbol(&symbols[2], &sym(Rgba::rgb(200, 60, 40))));
+    // Its legend reads as RustGIS's: the classes' ranges, the label set by hand.
+    assert_eq!(class_labels.values().map(String::as_str).collect::<Vec<_>>(), ["0 – 10", "10 – 100", "most"]);
+    let got = class_fills.get(&1).unwrap_or_else(|| panic!("{class_fills:?}"));
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!((got[0].color, got[0].pattern, got[0].level), (fills[0].color, FillPattern::Solid, Some(0)));
+    let FillPattern::Hatch { angle, spacing, width, .. } = got[1].pattern else { panic!("{got:?}") };
+    assert!(close(angle, 30.0) && close(spacing, 8.0) && close(width, 1.5) && got[1].color == fills[1].color && got[1].level == Some(1));
+    let FillPattern::Dots { marker, size, spacing, displacement, .. } = got[2].pattern else { panic!("{got:?}") };
+    assert!(marker == Marker::Triangle && close(size, 5.0) && close(spacing[1], 24.0) && close(displacement[0], 10.0), "{got:?}");
+    assert_eq!((back.stroke_levels, back.fill_outline_level), (true, Some(5)));
+}
+
+/// What a style can't hold yet is said, each with its code; a raster's style isn't written.
+#[test]
+fn what_a_style_cant_hold_is_said_with_its_code() {
+    let mut l = layer(GeometryType::Point);
+    l.labels.enabled = true;
+    l.shadow = Some(Default::default());
+    l.aggregation = Some(crate::effects::Aggregation { hexagons: true, size: 20.0, heat: None, cluster: None, displacement: None });
+    l.renderer = Renderer::Proportional {
+        field: "v".into(),
+        base: Symbol::default_for(GeometryType::Point, 0),
+        min_size: 4.0,
+        max_size: 20.0,
+        min: 0.0,
+        max: 1.0,
+    };
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    let has = |code: LossCode, start: &str| said.iter().any(|(c, t)| *c == Some(code) && t.starts_with(start));
+    assert!(has(LossCode::DroppedQgisExport, "its labels"), "{said:?}");
+    assert!(has(LossCode::DroppedQgisExport, "its drop shadow"), "{said:?}");
+    assert!(has(LossCode::DroppedQgisExport, "its hexagon or square bins"), "{said:?}");
+    assert!(has(LossCode::ApproximatedQgisExport, "its proportional symbols"), "{said:?}");
+    assert!(said.iter().all(|(c, _)| c.is_some()), "every note has its code: {said:?}");
+}
+
+/// The rest of the settings a style can't hold, each said with its code; and what it holds
+/// otherwise than RustGIS draws it.
+#[test]
+fn every_setting_left_out_or_approximated_is_said() {
+    let mut l = layer(GeometryType::Polygon);
+    l.merged = true;
+    l.extrusion = Some(serde_json::from_str("{}").unwrap());
+    l.reference_scale = Some(10_000.0);
+    l.display_filters = vec![crate::effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: "1 = 1".into() }];
+    l.mask = Some("Areas".into());
+    l.priority = 2;
+    l.renderer = Renderer::Unique {
+        field: String::new(),
+        classes: vec![("a\u{1}b".into(), Symbol::default_for(GeometryType::Polygon, 0))],
+        other: Symbol::default_for(GeometryType::Polygon, 1),
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: Some("upper(\"k\") || 'x'".into()),
+        keep_order: false,
+        off: Default::default(),
+        other_off: false,
+    };
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    let has = |code: LossCode, start: &str| said.iter().any(|(c, t)| *c == Some(code) && t.starts_with(start));
+    for start in ["its merged features", "its extrusion", "its reference scale", "its display filters", "its mask", "its draw priority"] {
+        assert!(has(LossCode::DroppedQgisExport, start), "{start}: {said:?}");
+    }
+    assert!(has(LossCode::ApproximatedQgisExport, "class values or labels with control characters"), "{said:?}");
+    assert!(!written.text.contains('\u{1}'), "XML 1.0 can't hold it");
+
+    // An image marker is written as a circle.
+    let mut p = layer(GeometryType::Point);
+    p.renderer = Renderer::Single(Symbol { marker: Marker::Picture(Default::default()), ..Symbol::default_for(GeometryType::Point, 0) });
+    let written = write_style(&p).unwrap();
+    assert!(
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("its image markers")),
+        "{:?}",
+        codes(&written)
+    );
+    assert!(
+        written.text.contains("<Option name=\"name\" type=\"QString\" value=\"circle\"/>") || written.text.contains("value=\"circle\""),
+        "{}",
+        written.text
+    );
+}
+
+/// The rest switched off is still drawn by RustGIS when its symbol draws (it's left out of point
+/// groups only): written for QGIS to draw it. One that draws nothing is left out, as QGIS's style
+/// with no category for the rest.
+#[test]
+fn the_rest_switched_off_is_written_when_it_draws() {
+    let mut l = layer(GeometryType::Point);
+    let a = Symbol::default_for(GeometryType::Point, 0);
+    let other = Symbol { fill: Rgba::rgb(90, 90, 90), ..a };
+    let unique = |other: Symbol| Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), a)],
+        other,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: true,
+    };
+    l.renderer = unique(other);
+    let (back, _) = round_trip(&l);
+    let Renderer::Unique { other: o, .. } = &back.renderer else { panic!("{:?}", back.renderer) };
+    assert!(same_symbol(o, &other), "{o:?}");
+
+    l.renderer = unique(Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..a });
+    let written = write_style(&l).unwrap();
+    assert!(!written.text.contains("<category value=\"\""), "{}", written.text);
+    let (back, _) = round_trip(&l);
+    let Renderer::Unique { other: o, .. } = &back.renderer else { panic!("{:?}", back.renderer) };
+    assert!(!o.draws(GeometryType::Point), "{o:?}");
+}
+
+/// Every style of the corpus, read and written, writes the same again when read back: what the
+/// writer holds, it holds as the reader reads it.
+#[test]
+fn corpus_styles_write_back_the_same() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let mut paths: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+    paths.sort();
+    let (mut checked, mut skipped) = (0, Vec::new());
+    for path in paths {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Its geometry, as the file says it (rasters have none).
+        let Some(code) = text.split("<layerGeometryType>").nth(1).and_then(|t| t.split('<').next()) else { continue };
+        let g = match code.trim() {
+            "0" => GeometryType::Point,
+            "1" => GeometryType::Polyline,
+            "2" => GeometryType::Polygon,
+            _ => continue,
+        };
+        let style = super::read_style(&text, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut Report::default()).unwrap();
+        let mut first = layer(g);
+        style.apply(&mut first);
+        let once = write_style(&first).unwrap();
+        // What the style can't hold yet is said, and reads back otherwise: only a style written
+        // whole must read back the same.
+        if !once.notes.is_empty() {
+            skipped.push(name);
+            continue;
+        }
+        let (again, _) = round_trip(&first);
+        let twice = write_style(&again).unwrap();
+        assert_eq!(once.text, twice.text, "{name}");
+        checked += 1;
+    }
+    assert!(checked >= 66, "{checked} corpus styles checked, {} said something left out: {skipped:?}", skipped.len());
+}
