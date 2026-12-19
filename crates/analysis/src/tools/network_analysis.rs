@@ -727,22 +727,21 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
             }
             // Millions of destinations may be reached: Cancel is looked at between them.
             let mut row: Vec<(usize, f64, f64)> = Vec::new();
-            let mut non_finite = 0usize;
             for j in candidates {
                 crate::control::check()?;
                 let Some((_, d)) = destinations.get(j) else { continue };
                 let (cost, length) = graph.reach(search, o, d);
                 if cost.is_finite() && cost <= limit {
                     row.push((j, cost, length));
-                } else if !cost.is_finite() {
-                    non_finite += 1;
                 }
             }
-            // Counted before the cheapest few are kept: those beyond them are reached. When `cutoff`
-            // is absent or early-stop halted before `limit`, connected component counts plus any
-            // non-finite route costs give the unreachable count without settling every destination.
-            let unreached = if cutoff.is_none() || stopped_for_count {
-                destinations.len().saturating_sub(comp_dests).saturating_add(non_finite)
+            // Counted before the cheapest few are kept: those beyond them are reached. When
+            // early-stop halted before settling the whole component, count only destinations in
+            // disconnected components (unvisited/tentative costs in this component are not proven
+            // unreachable); when the search ran to completion, every finite reachable destination
+            // within `limit` is already in `row`, so `destinations.len() - row.len()` is exact.
+            let unreached = if stopped_for_count {
+                destinations.len().saturating_sub(comp_dests)
             } else {
                 destinations.len().saturating_sub(row.len())
             };
