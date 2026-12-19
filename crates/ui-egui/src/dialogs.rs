@@ -1081,8 +1081,12 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             }
         }
         if let Some(e) = &app.dialogs.error {
-            let translated = i18n::file_size_error(e, i18n::fmt);
-            ui.label(egui::RichText::new(translated.as_deref().unwrap_or(e)).color(t.red));
+            match i18n::file_size_error(e, i18n::fmt) {
+                Some(translated) => {
+                    ui.label(egui::RichText::new(translated).color(t.red));
+                }
+                None => crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)),
+            }
         }
         if let Some(i) = &app.dialogs.info {
             ui.label(egui::RichText::new(i).color(t.green));
