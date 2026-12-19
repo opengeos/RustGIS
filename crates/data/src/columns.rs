@@ -661,6 +661,14 @@ impl Col {
         })
     }
 
+    /// What a copy of row `i`'s value allocates for its text, measured where it is kept.
+    pub(crate) fn heap_bytes_at(&self, i: usize, block: &impl Fn(usize) -> usize) -> usize {
+        match self.value(i) {
+            Some(ValueRef::Text(s)) if self.typed.is_some() => block(s.len()),
+            _ => self.stored(i).map_or(0, |v| v.heap_bytes(block)),
+        }
+    }
+
     /// A copy of row `i`'s value.
     pub(crate) fn cloned(&self, i: usize) -> Option<Value> {
         self.stored(i).map(Cow::into_owned)

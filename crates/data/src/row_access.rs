@@ -82,15 +82,23 @@ impl<'a> RowRef<'a> {
     }
 
     /// Field `field` as a [`Value`], or `None` past the row's last field: borrowed where it is
-    /// kept as one, made for a number kept typed (nothing is allocated). For the expression
-    /// evaluator, which hands field values on as `Cow<Value>` without copying their text, and for
-    /// the memory estimate of a split into layers, which counts text capacity. Everything else
-    /// reads [`RowRef::value`].
+    /// kept as one, made for a number kept typed (nothing is allocated) and for packed text (a
+    /// copy). For the expression evaluator, which hands field values on as `Cow<Value>`.
+    /// Everything else reads [`RowRef::value`].
     #[inline]
     pub(crate) fn stored_value(self, field: usize) -> Option<std::borrow::Cow<'a, Value>> {
         match self.at {
             At::Row(f) => f.attrs.get(field).map(std::borrow::Cow::Borrowed),
             At::Part(p, i) => p.cols.get(field).and_then(|c| c.stored(i)),
+        }
+    }
+
+    /// What a copy of field `field`'s value allocates for its text (0 past the row's last field),
+    /// measured without making one.
+    pub(crate) fn heap_bytes(self, field: usize, block: &impl Fn(usize) -> usize) -> usize {
+        match self.at {
+            At::Row(f) => f.attrs.get(field).map_or(0, |v| crate::columns::CellBytes::heap_bytes(v, block)),
+            At::Part(p, i) => p.cols.get(field).map_or(0, |c| c.heap_bytes_at(i, block)),
         }
     }
 
