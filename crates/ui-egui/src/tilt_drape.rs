@@ -262,6 +262,9 @@ pub(crate) struct TiltDrape {
     /// Tests: no worker can be started for a mesh.
     #[cfg(test)]
     no_threads: bool,
+    /// Tests: each extrusion mesh built in the frame or with a drape counts itself here and panics.
+    #[cfg(test)]
+    mesh_panics: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl TiltDrape {
@@ -387,17 +390,25 @@ impl TiltDrape {
         // none starts until it lands (see `extrusions`).
         self.stop_mesh_job();
         let slot = self.slot.clone();
+        #[cfg(test)]
+        let panics = self.mesh_panics.clone();
         self.start_with(ctx, key, move |stop| {
             let mut drawn = draw(&mut map, &view, max_side, key, tiles, time, &relay);
             // Its extruded features' mesh, for the view it is drawn for: the last drape's may
             // hold other features, so it isn't placed over this one. Built once the process's
-            // last build off the UI thread has ended.
+            // last build off the UI thread has ended. A panic in it, caught, leaves the drape
+            // without a mesh: the frame builds one (see `extrusions`).
             if !drawn.shapes.is_empty()
                 && let Some(_held) = slot.hold(stop)
             {
                 let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(view.width as f32, view.height as f32));
                 let (_, fog) = render::tilt_sky(&map);
-                drawn.extruded = extrusion_mesh(&drawn.shapes, rect, &view.camera, fog, stop).map(|r| (rect, fog, r));
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    tests::mesh_panics(panics.as_ref());
+                    extrusion_mesh(&drawn.shapes, rect, &view.camera, fog, stop, true)
+                }));
+                drawn.extruded = built.ok().flatten().map(|r| (rect, fog, r));
             }
             (drawn, map)
         })
@@ -712,16 +723,21 @@ impl TiltDrape {
         // Built here, it is this view's: one being built for another isn't wanted.
         #[cfg(not(target_arch = "wasm32"))]
         self.stop_mesh_job();
-        // A panic here, caught, isn't met again each frame (as the drape's `broken`).
-        let built =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extrusion_mesh(&shapes, rect, cam, fog, &AtomicBool::new(false))));
+        // A panic here, caught, isn't met again each frame (as the drape's `broken`). Past the
+        // drape's planned limit the mesh isn't kept, so it is built without what placing it takes.
+        let placing = self.too_big != Some(of.serial);
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            tests::mesh_panics(self.mesh_panics.as_ref());
+            extrusion_mesh(&shapes, rect, cam, fog, &AtomicBool::new(false), placing)
+        }));
         let Ok(built) = built else {
             self.mesh_broken = Some(of.serial);
             return None;
         };
         let r = built?;
         let mesh = Arc::new(r.mesh);
-        if self.too_big != Some(of.serial) {
+        if placing {
             self.keep(Extruded { of, mesh: Arc::clone(&mesh), ground: r.ground, up: r.up });
         }
         (!mesh.indices.is_empty()).then_some(mesh)
@@ -769,7 +785,7 @@ impl TiltDrape {
     #[cfg(not(target_arch = "wasm32"))]
     fn start_mesh(&mut self, ctx: &egui::Context, shapes: Arc<Vec<ExtrudedShape>>, of: MeshOf) -> bool {
         self.start_mesh_with(ctx, of, move |stop| {
-            extrusion_mesh(&shapes, of.rect, &of.cam, of.fog, stop).map(|r| Extruded {
+            extrusion_mesh(&shapes, of.rect, &of.cam, of.fog, stop, true).map(|r| Extruded {
                 of,
                 mesh: Arc::new(r.mesh),
                 ground: r.ground,
@@ -891,20 +907,23 @@ const STOP_EVERY: usize = 512;
 const MESH_FLOOR: usize = 64 << 20;
 
 /// A mesh with each vertex's ground point (ground px) and height above it (logical px at the
-/// camera's resolution), as [`Extruded`] keeps it.
+/// camera's resolution), as [`Extruded`] keeps it; only the mesh when it isn't `placing`.
 #[derive(Default)]
 struct Placeable {
     mesh: Mesh,
     ground: Vec<[f32; 2]>,
     up: Vec<f32>,
+    placing: bool,
 }
 
 impl Placeable {
     /// Adds a vertex seen `at` on screen, standing `up` px above `ground`.
     fn vertex(&mut self, at: egui::Pos2, ground: (f64, f64), up: f64, color: Color32) {
         self.mesh.colored_vertex(at, color);
-        self.ground.push([ground.0 as f32, ground.1 as f32]);
-        self.up.push(up as f32);
+        if self.placing {
+            self.ground.push([ground.0 as f32, ground.1 as f32]);
+            self.up.push(up as f32);
+        }
     }
 
     /// Adds a convex polygon of ground points `up` px above the ground, seen on screen through
@@ -927,14 +946,16 @@ impl Placeable {
 /// features far to near, each one's walls (facing the eye, lit by their facing and darker toward
 /// their foot, far first) then its roof; fading into `fog` with distance. Heights are each
 /// feature's own, in the camera's units at its place. Each vertex's ground point and height come
-/// with it, to place it again. `None` once `stop` is set: it looks every [`STOP_EVERY`] features, not within one, so
-/// a feature with a very large outline is built whole before the next look.
+/// with it, to place it again, when `placing` (a mesh not kept needs neither). `None` once `stop` is set: it looks
+/// every [`STOP_EVERY`] features, not within one, so a feature with a very large outline is built whole before the
+/// next look. The depth sort is one step without a look at `stop`.
 fn extrusion_mesh(
     shapes: &[ExtrudedShape],
     rect: Rect,
     cam: &Camera,
     fog: rustgis_engine::map::Rgba,
     stop: &AtomicBool,
+    placing: bool,
 ) -> Option<Placeable> {
     let stopped = |i: usize| i.is_multiple_of(STOP_EVERY) && stop.load(Ordering::Relaxed);
     let (w, h) = (rect.width() as f64, rect.height() as f64);
@@ -966,7 +987,7 @@ fn extrusion_mesh(
         let up = (s.height / cam.res.max(1e-9)).clamp(0.0, 1e7 - foot);
         placed.push((s, depth, foot, up, to_ground(&s.rings), to_ground(&s.holes)));
     }
-    let mut out = Placeable::default();
+    let mut out = Placeable { placing, ..Default::default() };
     // Shadows on the ground first, under every feature.
     for (n, (s, _, foot, up, rings, holes)) in placed.iter().filter(|x| x.0.shadows).enumerate() {
         if stopped(n) {
@@ -1843,7 +1864,7 @@ mod tests {
     /// The mesh of the drape's shapes built at once for `cam` in `rect`.
     fn at_once(d: &TiltDrape, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba) -> Mesh {
         let shapes = d.drape.as_ref().map(|d| Arc::clone(&d.shapes)).expect("a drape");
-        extrusion_mesh(&shapes, rect, cam, fog, &AtomicBool::new(false)).expect("not stopped").mesh
+        extrusion_mesh(&shapes, rect, cam, fog, &AtomicBool::new(false), true).expect("not stopped").mesh
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1958,7 +1979,7 @@ mod tests {
         assert!(d.mesh_job.is_none());
         // A build told to stop gives nothing.
         let shapes = d.drape.as_ref().map(|d| Arc::clone(&d.shapes)).expect("a drape");
-        assert!(extrusion_mesh(&shapes, rect, &m.camera, fog(), &AtomicBool::new(true)).is_none());
+        assert!(extrusion_mesh(&shapes, rect, &m.camera, fog(), &AtomicBool::new(true), true).is_none());
     }
 
     /// Waits for the build holding the process's slot (a mesh job stopped) to end.
@@ -2145,6 +2166,42 @@ mod tests {
         let stop = building(&mut d, &mut m);
         drop(d);
         assert!(stop.load(Ordering::Relaxed), "dropped, it stops");
+    }
+
+    /// Counts an extrusion mesh built and panics, when `switch` is on (see `TiltDrape::mesh_panics`).
+    pub(super) fn mesh_panics(switch: Option<&Arc<std::sync::atomic::AtomicUsize>>) {
+        if let Some(n) = switch {
+            n.fetch_add(1, Ordering::Relaxed);
+            panic!("the mesh failed");
+        }
+    }
+
+    /// A mesh that panics when built in the frame leaves the drape standing without its extruded
+    /// features, and isn't built again for that drape; one that panics in the drape's worker leaves
+    /// the drawn drape shown, without a mesh, for the frame to build. A new drape builds again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_extrusion_mesh_that_panics_leaves_the_drape_without_it_until_the_next() {
+        let ctx = egui::Context::default();
+        let (mut m, mut d) = blocks(&ctx);
+        let (key, rect, fog) = (DrapeKey::new(0, 0), Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0)), render::tilt_sky(&m).1);
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        d.mesh_panics = Some(Arc::clone(&builds));
+        let first = d.drape.as_ref().map(|d| d.serial);
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog).is_none(), "the drape stands without them");
+        assert!(d.mesh_broken.is_some() && d.mesh_broken == first);
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog).is_none());
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "not built again");
+        // Tiles came: the drape is drawn again off the UI thread, and its mesh panics.
+        assert!(d.prepare(&ctx, &mut m, key, 1, 800.0, 600.0, 1.0, 1.0));
+        wait(&mut d, &ctx, &mut m, key, 1.0);
+        assert_eq!(builds.load(Ordering::Relaxed), 2, "the worker built it");
+        let serial = d.drape.as_ref().map(|d| d.serial);
+        assert!(serial.is_some() && serial != first, "the drawn drape is shown");
+        assert!(d.failed.is_none() && d.extruded.is_none(), "without a mesh, the drape not failed");
+        d.mesh_panics = None;
+        let built = d.extrusions(&ctx, rect, &m.camera, fog).expect("built in the frame for the new drape");
+        assert_eq!(*built, at_once(&d, rect, &m.camera, fog));
     }
 
     /// Prepares `d` until the drape being drawn is shown.
