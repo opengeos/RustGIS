@@ -240,15 +240,53 @@ fn prepare_report(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> R
     Ok(super::reads::Preparation { work: Some(super::reads::ahead("Label Report", KEY.into(), move || made(job))), ..Default::default() })
 }
 
-/// Keeps the rendering notices that affect label placement (repel approximations, obstacle-budget
-/// warnings, and widened grid steps that shift a layout frame's grid labels) and drops notices
-/// about styling details of the discarded picture (such as dashed lines drawn solid).
+/// Keeps the rendering notices that affect label placement or label text and drops notices about
+/// styling details of the discarded picture.
+///
+/// Forwarded:
+/// - [`LossCode::ApproximatedLabelRepel`]: the repel solver fell back to one-at-a-time placement
+///   or hit its iteration/break cap, changing placed positions.
+/// - [`LossCode::ChangedGridStep`]: a layout frame's grid step widened, shifting the interior grid
+///   labels that block map labels.
+/// - [`LossCode::ApproximatedGrouping`]: point clustering or displacement left points ungrouped at
+///   its memory cap, changing the symbols that enter the label obstacle index.
+/// - [`LossCode::DroppedGlyph`]: characters missing from the font were omitted when drawing placed
+///   labels (for example in a layout frame via `frame_labels`) or fell back on character-marker
+///   obstacles.
+/// - [`LossCode::AssumedTimeZone`]: the local time zone could not be read when expanding clock
+///   tokens in fixed graphics-layer labels that map labels keep clear of.
+/// - Obstacle-budget notices (`\0obstacles`): feature symbols past the obstacle cap did not enter
+///   the obstacle index.
+///
+/// Intentionally excluded:
+/// - Styling approximations of the discarded pixel buffer that do not change label placement:
+///   [`LossCode::ApproximatedLevels`], [`LossCode::ApproximatedPolygonsInverted`],
+///   [`LossCode::ApproximatedMergedFeatures`], [`LossCode::ApproximatedTextHatch`],
+///   [`LossCode::DroppedEffect`], [`LossCode::DroppedCopyright`], and plain styling notices
+///   (dashed lines drawn solid, capped stroke marks, plain walls/bands).
+/// - Unreachable under [`drawn_alone`] and `frame_labels`: [`LossCode::ApproximatedFeatureSample`]
+///   (all layer sources are cleared and streamed counted layers are refused),
+///   [`LossCode::ApproximatedTerrainTiles`] and tile [`LossCode::ChangedRepaired`] (tiles and
+///   terrain are cleared), and layout-page element codes (`ApproximatedNorthSvg`,
+///   `ApproximatedFrameShape`, `ChangedFrameShape`, `ChangedCut`, table `ChangedRepaired`,
+///   `DroppedFeature`, `DroppedLegendSwatch`, `DroppedNorthSvg`, `DroppedOffPage`,
+///   `DroppedPicture`); shaped map frames are reported directly in [`Job::of`] as
+///   [`LossCode::ApproximatedLabelReport`].
 pub(crate) fn label_notices(said: rustgis_render::ShadowsSaid) -> Vec<Note> {
     said.notices
         .into_iter()
         .zip(said.keys)
         .filter(|(n, key)| {
-            matches!(n.loss, Some(LossCode::ApproximatedLabelRepel | LossCode::ChangedGridStep)) || key.ends_with("\0obstacles")
+            matches!(
+                n.loss,
+                Some(
+                    LossCode::ApproximatedLabelRepel
+                        | LossCode::ChangedGridStep
+                        | LossCode::ApproximatedGrouping
+                        | LossCode::DroppedGlyph
+                        | LossCode::AssumedTimeZone
+                )
+            ) || key.ends_with("\0obstacles")
         })
         .map(|(n, _)| n.prefixed("The labels"))
         .collect()

@@ -375,28 +375,68 @@ fn a_named_hidden_layer_emits_a_notice() {
 }
 
 #[test]
-fn render_notices_keep_obstacles_repel_and_grid_step_but_drop_other_styling() {
+fn render_notices_keep_label_layout_losses_and_drop_discarded_styling() {
     use rustgis_data::loss::{LossCode, Note};
     let said = rustgis_render::ShadowsSaid {
         notices: vec![
             Note::loss(LossCode::ApproximatedLabelRepel, "crowded labels fell back"),
             Note::plain("Roads: 5 points, lines or polygons in view aren't kept off by labels"),
             Note::loss(LossCode::ChangedGridStep, "grid step widened"),
+            Note::loss(LossCode::ApproximatedGrouping, "Points: 4 points weren't grouped"),
+            Note::loss(LossCode::DroppedGlyph, "Cities: 1 character couldn't be drawn"),
+            Note::loss(LossCode::AssumedTimeZone, "Date and time shown in UTC"),
             Note::plain("Roads: dashed lines drawn solid"),
+            Note::loss(LossCode::ApproximatedLevels, "Roads: symbol levels skipped"),
+            Note::loss(LossCode::ApproximatedPolygonsInverted, "Parks: inverted polygon simplified"),
+            Note::loss(LossCode::ApproximatedMergedFeatures, "Water: merged features simplified"),
+            Note::loss(LossCode::ApproximatedTextHatch, "Hatched text drawn filled"),
+            Note::loss(LossCode::DroppedEffect, "Cities: shadow left out"),
+            Note::loss(LossCode::DroppedCopyright, "1 credit left out"),
         ],
         keys: vec![
             "approximated\0repel_bounded".into(),
             "approximated\0Roads\0obstacles".into(),
             "approximated\0\0graticule step widened false ".into(),
+            "approximated\0Points\0grouping".into(),
+            "approximated\0\0layer\0Cities\0missing-glyphs".into(),
+            "approximated\0\0clock in UTC".into(),
             "approximated\0Roads\0dashes".into(),
+            "approximated\0Roads\0levels".into(),
+            "approximated\0Parks\0inverted".into(),
+            "approximated\0Water\0merged".into(),
+            "approximated\0\0text hatch filled".into(),
+            "approximated\0Cities\0shadow".into(),
+            "approximated\0\0credits left out".into(),
         ],
         ..Default::default()
     };
     let kept = crate::cmd::label_report::label_notices(said);
-    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert_eq!(kept.len(), 6, "{kept:?}");
     assert!(kept[0].loss == Some(LossCode::ApproximatedLabelRepel) && kept[0].text.starts_with("The labels: "));
     assert!(kept[1].loss.is_none() && kept[1].text.contains("aren't kept off by labels") && kept[1].text.starts_with("The labels: "));
     assert!(kept[2].loss == Some(LossCode::ChangedGridStep) && kept[2].text.starts_with("The labels: "));
+    assert!(kept[3].loss == Some(LossCode::ApproximatedGrouping) && kept[3].text.starts_with("The labels: "));
+    assert!(kept[4].loss == Some(LossCode::DroppedGlyph) && kept[4].text.starts_with("The labels: "));
+    assert!(kept[5].loss == Some(LossCode::AssumedTimeZone) && kept[5].text.starts_with("The labels: "));
+}
+
+#[test]
+fn missing_glyph_in_placed_frame_label_emits_dropped_glyph_notice() {
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("nome", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Cell::Text("Ouro\u{10fffe}".into())]);
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_dataset(ds);
+    s.run("labels.field", &json!({"layer": "towns", "field": "nome"})).unwrap();
+    s.run("map.zoomToExtent", &json!({"extent": [-0.1, -0.1, 0.1, 0.1]})).unwrap();
+    let frame = framed(&mut s, 500_000.0);
+    let mark = s.notice_mark();
+    let report = s.run("labels.report", &json!({"layout": "Page", "frame": frame})).unwrap();
+    assert_eq!(counts(&report), (1, 0), "{report}");
+    let said = s.notices_since(mark);
+    assert!(
+        said.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedGlyph) && n.text.starts_with("The labels: ")),
+        "{said:?}"
+    );
 }
 
 #[test]
