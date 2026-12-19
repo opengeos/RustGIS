@@ -334,7 +334,7 @@ static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static SIGNED_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum per-resource archive epochs kept before reclaiming the oldest half into `floor`.
-const MAX_ARCHIVE_EPOCHS: usize = 4096;
+pub(crate) const MAX_ARCHIVE_EPOCHS: usize = 4096;
 
 #[derive(Default)]
 struct ArchiveEpochs {
@@ -364,6 +364,11 @@ impl ArchiveEpochs {
         None
     }
 
+    /// Bounds epoch memory to `MAX_ARCHIVE_EPOCHS` entries by raising `floor` to the median
+    /// revision and retaining only newer entries. Untracked archives and evicted entries then
+    /// observe the higher `floor`, so in-flight or cached reads from before the floor advance are
+    /// discarded and re-read on next use; this only occurs after more than `MAX_ARCHIVE_EPOCHS`
+    /// distinct reloaded resources in one session, trading rare re-reads for bounded memory.
     fn reclaim(&mut self) {
         let keep = MAX_ARCHIVE_EPOCHS / 2;
         if self.entries.len() <= keep {
@@ -517,6 +522,16 @@ impl PublicTemplate {
             && glob_matches(&authority.to_ascii_lowercase(), &self.authority_parts)
             && glob_matches(tail, &self.tail_parts)
     }
+
+    fn could_overlap(&self, other: &Self) -> bool {
+        if self.scheme != other.scheme {
+            return false;
+        }
+        if let ([a], [b]) = (self.authority_parts.as_slice(), other.authority_parts.as_slice()) {
+            return a == b;
+        }
+        true
+    }
 }
 
 fn split_url_parts(url: &str) -> Option<(String, &str, &str)> {
@@ -650,12 +665,14 @@ impl<const WORDS: usize> Bloom<WORDS> {
 
 #[derive(Default)]
 struct PublicOnly {
+    seq: u64,
     exact: std::collections::HashSet<String>,
-    templates: Vec<PublicTemplate>,
+    templates: Vec<(PublicTemplate, u64)>,
     named_order: std::collections::VecDeque<String>,
     named_local: std::collections::HashSet<String>,
-    /// User-named tile templates (`allow_named`) so expanded LAN tile URLs keep `Reach::Local`.
-    named_templates: std::collections::VecDeque<PublicTemplate>,
+    /// User-named tile templates (`allow_named`) with insertion sequence so relative precedence
+    /// against public templates is preserved (#2642).
+    named_templates: std::collections::VecDeque<(PublicTemplate, u64)>,
     /// Overflow Bloom filter for exact URLs once `exact` reaches [`MAX_PUBLIC_ONLY`].
     overflow_exact: Option<Box<Bloom<8192>>>,
     /// Overflow Bloom filter for concrete-authority templates (`scheme\0authority`) once
@@ -664,14 +681,19 @@ struct PublicOnly {
     /// Overflow Bloom filter for wildcard-authority template domain suffixes (`scheme\0.suffix`).
     overflow_suffixes: Option<Box<Bloom<2048>>>,
     /// Ultimate fail-closed backstop: only engaged if an overflow filter itself exceeds 50% bit
-    /// density or more than [`MAX_PUBLIC_TEMPLATES`] degenerate wildcard-authority templates
-    /// without a domain suffix accumulate.
+    /// density or more than [`MAX_PUBLIC_ONLY`] / [`MAX_PUBLIC_TEMPLATES`] entries that cannot
+    /// safely spill into the overflow filters accumulate. Reported via [`take_public_only_full`].
     saturated: bool,
     /// Whether [`take_public_only_full`] has said that capacity was reached.
     said_full: bool,
 }
 
 impl PublicOnly {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
     fn flush_exact_to_overflow(&mut self) -> bool {
         let bloom = self.overflow_exact.get_or_insert_with(|| Box::new(Bloom::new()));
         let named_templates = &self.named_templates;
@@ -679,7 +701,7 @@ impl PublicOnly {
         self.exact.retain(|url| {
             // Entries that override a user-named template stay in `exact` (checked before
             // `named_templates`); every other entry moves into the overflow Bloom filter.
-            if named_templates.iter().any(|tpl| tpl.matches(url)) {
+            if named_templates.iter().any(|(tpl, _)| tpl.matches(url)) {
                 true
             } else {
                 bloom.insert(url.as_bytes());
@@ -693,11 +715,32 @@ impl PublicOnly {
         shed
     }
 
+    fn template_in_overflow(&self, tpl: &PublicTemplate) -> bool {
+        if let [only] = tpl.authority_parts.as_slice() {
+            let key = format!("{}\0{only}", tpl.scheme);
+            self.overflow_origins.as_deref().is_some_and(|b| b.contains(key.as_bytes()))
+        } else if let Some(last) = tpl.authority_parts.last()
+            && last.contains('.')
+            && last != "."
+        {
+            let key = format!("{}\0{last}", tpl.scheme);
+            self.overflow_suffixes.as_deref().is_some_and(|b| b.contains(key.as_bytes()))
+        } else {
+            false
+        }
+    }
+
     fn flush_templates_to_overflow(&mut self) -> bool {
         let origins = &mut self.overflow_origins;
         let suffixes = &mut self.overflow_suffixes;
+        let named_templates = &self.named_templates;
         let mut shed = false;
-        self.templates.retain(|tpl| {
+        self.templates.retain(|(tpl, seq)| {
+            // Keep templates that must override an older overlapping user-named template so
+            // relative precedence stays exact.
+            if named_templates.iter().any(|(nt, ns)| *ns < *seq && tpl.could_overlap(nt)) {
+                return true;
+            }
             if let [only] = tpl.authority_parts.as_slice() {
                 let bloom = origins.get_or_insert_with(|| Box::new(Bloom::new()));
                 let key = format!("{}\0{only}", tpl.scheme);
@@ -814,14 +857,28 @@ fn record_public(base: &str) -> bool {
     let mut changed = removed_named;
     if let Some(tpl) = PublicTemplate::parse(base) {
         let before = p.named_templates.len();
-        p.named_templates.retain(|existing| existing != &tpl);
+        p.named_templates.retain(|(existing, _)| existing != &tpl);
         changed |= p.named_templates.len() != before;
-        if !p.templates.contains(&tpl) {
+        let max_overlapping_named = p.named_templates.iter().filter(|(nt, _)| tpl.could_overlap(nt)).map(|(_, s)| *s).max();
+        if let Some(pos) = p.templates.iter().position(|(existing, _)| existing == &tpl) {
+            if let Some(ns) = max_overlapping_named
+                && p.templates.get(pos).is_some_and(|(_, existing_seq)| *existing_seq <= ns)
+            {
+                let next = p.next_seq();
+                if let Some((_, existing_seq)) = p.templates.get_mut(pos) {
+                    *existing_seq = next;
+                    changed = true;
+                }
+            }
+        } else if max_overlapping_named.is_none() && p.template_in_overflow(&tpl) {
+            // Already represented in the template overflow Bloom filter; avoid re-flushing.
+        } else {
             if p.templates.len() >= MAX_PUBLIC_TEMPLATES {
                 let _ = p.flush_templates_to_overflow();
             }
             if p.templates.len() < MAX_PUBLIC_TEMPLATES {
-                p.templates.push(tpl);
+                let seq = p.next_seq();
+                p.templates.push((tpl, seq));
                 changed = true;
             } else if !p.saturated {
                 p.saturated = true;
@@ -829,8 +886,8 @@ fn record_public(base: &str) -> bool {
             }
         }
     }
-    let already_overflow =
-        p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes())) && !p.named_templates.iter().any(|tpl| tpl.matches(base));
+    let overrides_named = p.named_templates.iter().any(|(tpl, _)| tpl.matches(base));
+    let already_overflow = !overrides_named && p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes()));
     if !p.exact.contains(base) && !already_overflow {
         if p.exact.len() >= MAX_PUBLIC_ONLY {
             let _ = p.flush_exact_to_overflow();
@@ -838,15 +895,14 @@ fn record_public(base: &str) -> bool {
         if p.exact.len() < MAX_PUBLIC_ONLY {
             p.exact.insert(base.to_string());
             changed = true;
-        } else {
-            // If `exact` stayed full because every entry overrides a named template, fail closed
-            // for any named template matching `base` so exact restrictions never lose precedence
-            // to a named template once spilled into `overflow_exact`.
-            let before_named = p.named_templates.len();
-            p.named_templates.retain(|tpl| !tpl.matches(base));
-            if p.named_templates.len() != before_named {
+        } else if overrides_named {
+            // `exact` is full of entries overriding named templates; engage the reported fail-closed
+            // backstop (`take_public_only_full`) instead of silently dropping user-named templates.
+            if !p.saturated {
+                p.saturated = true;
                 changed = true;
             }
+        } else {
             let bloom = p.overflow_exact.get_or_insert_with(|| Box::new(Bloom::new()));
             if !bloom.contains(base.as_bytes()) {
                 bloom.insert(base.as_bytes());
@@ -880,12 +936,13 @@ pub fn allow_named(url: &str) {
     let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
     p.exact.remove(base);
     if let Some(tpl) = PublicTemplate::parse(base) {
-        p.templates.retain(|existing| existing != &tpl);
-        p.named_templates.retain(|existing| existing != &tpl);
+        p.templates.retain(|(existing, _)| existing != &tpl);
+        p.named_templates.retain(|(existing, _)| existing != &tpl);
         if p.named_templates.len() >= MAX_NAMED_LOCAL {
             p.named_templates.pop_front();
         }
-        p.named_templates.push_back(tpl);
+        let seq = p.next_seq();
+        p.named_templates.push_back((tpl, seq));
     }
     if p.named_local.insert(base.to_string()) {
         if p.named_order.len() >= MAX_NAMED_LOCAL
@@ -973,12 +1030,31 @@ pub fn ceiling_for(url: &str) -> crate::address::Reach {
     let p = public_only().lock().unwrap_or_else(|e| e.into_inner());
     if p.exact.contains(base) {
         crate::address::Reach::Public
-    } else if p.named_local.contains(base) || p.named_templates.iter().any(|tpl| tpl.matches(base)) {
+    } else if p.named_local.contains(base) {
         crate::address::Reach::Local
-    } else if p.templates.iter().any(|tpl| tpl.matches(base)) || p.overflow_matches(base) || p.saturated {
+    } else if p.saturated {
         crate::address::Reach::Public
     } else {
-        crate::address::Reach::Local
+        let pub_seq = p.templates.iter().filter(|(tpl, _)| tpl.matches(base)).map(|(_, s)| *s).max();
+        let named_seq = p.named_templates.iter().filter(|(tpl, _)| tpl.matches(base)).map(|(_, s)| *s).max();
+        match (pub_seq, named_seq) {
+            (Some(ps), Some(ns)) => {
+                if ps > ns {
+                    crate::address::Reach::Public
+                } else {
+                    crate::address::Reach::Local
+                }
+            }
+            (Some(_), None) => crate::address::Reach::Public,
+            (None, Some(_)) => crate::address::Reach::Local,
+            (None, None) => {
+                if p.overflow_matches(base) {
+                    crate::address::Reach::Public
+                } else {
+                    crate::address::Reach::Local
+                }
+            }
+        }
     }
 }
 
@@ -1588,7 +1664,7 @@ pub fn reload_archive(url: &str) {
         }
     }
     let abandoned = crate::pmtiles::reload_archive(resource);
-    let abandoned_untracked = floor_advanced.map(|_| crate::pmtiles::forget_untracked_loading(&epochs.entries));
+    let abandoned_untracked = floor_advanced.map(|_| crate::pmtiles::forget_untracked(&epochs.entries));
     crate::mbtiles::reload_archive(resource);
     crate::source::forget_archive(resource);
     crate::status::retain_urls(|u| resource_of(u) != resource);
@@ -1626,7 +1702,7 @@ pub(crate) fn change_cog_header<T>(url: &str, change: impl FnOnce() -> (T, bool)
                 c.forget_stale_pending(floor);
             }
         }
-        floor_advanced.map(|_| crate::pmtiles::forget_untracked_loading(&epochs.entries))
+        floor_advanced.map(|_| crate::pmtiles::forget_untracked(&epochs.entries))
     } else {
         None
     };
@@ -10657,13 +10733,32 @@ Connection: close
         for i in 0..MAX_PUBLIC_ONLY {
             let _ = record_public(&format!("http://127.0.0.1/0/0/{i}.png"));
         }
-        // One more concrete URL matching the named template overflows into overflow_exact and must
-        // fail closed for the matching named template rather than returning Local.
+        // One more concrete URL matching the named template engages the reported fail-closed
+        // backstop (`take_public_only_full`) rather than silently removing the named template.
         let extra = format!("http://127.0.0.1/0/0/{MAX_PUBLIC_ONLY}.png");
         assert!(record_public(&extra));
+        assert!(take_public_only_full());
         assert_eq!(ceiling_for(&extra), crate::address::Reach::Public);
-        // Re-recording the same overflowed URL must not claim a change again.
+        // Re-recording the same URL must not claim a change again.
         assert!(!record_public(&extra));
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn later_public_template_overrides_broader_named_template_and_overflow_template_rerecord_is_idempotent() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        allow_named("http://127.0.0.1/{z}/{x}/{y}.png");
+        restrict_to_public("http://127.0.0.1/0/{x}/{y}.png");
+        assert_eq!(ceiling_for("http://127.0.0.1/0/1/2.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://127.0.0.1/5/1/2.png"), crate::address::Reach::Local);
+        // Flush unrelated public templates into overflow and ensure re-recording them is idempotent.
+        for i in 0..=MAX_PUBLIC_TEMPLATES {
+            let _ = record_public(&format!("https://t{i}.example.org/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert!(!record_public("https://t0.example.org/{z}/{x}/{y}.png"));
+        assert_eq!(ceiling_for("http://127.0.0.1/0/1/2.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://127.0.0.1/5/1/2.png"), crate::address::Reach::Local);
         *public_only().lock().unwrap() = PublicOnly::default();
     }
 
