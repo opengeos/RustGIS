@@ -2401,8 +2401,9 @@ pub(crate) const PHOTOS: &str = "Photos";
 /// The decision for a path: a photo name, no world file, and [`rustgis_data::photo::file_lacks_position`].
 fn jpeg_without_position(path: &str) -> bool {
     rustgis_data::photo::is_photo_name(path)
-        && rustgis_data::raster::world::beside(Path::new(path)).is_none()
+        // The EXIF first: a few KB, and a photo with a position never lists its folder for a world file here.
         && rustgis_data::photo::file_lacks_position(path)
+        && rustgis_data::raster::world::beside(Path::new(path)).is_none()
 }
 
 /// Adds photos as points: to the photo layer named `name` when there is one, else to a new one.
