@@ -1078,6 +1078,30 @@ pub(crate) struct LivePostgisReservation {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl LivePostgisReservation {
+    /// Reserves a PostGIS table directly against a shared `live_postgis` slot (e.g. from a
+    /// background `add_database_ahead` worker before probing begins).
+    pub(crate) fn new(
+        slot: std::sync::Arc<std::sync::Mutex<Vec<LivePostgisLayer>>>,
+        name: String,
+        origin: rustgis_map::source::PostgisOrigin,
+        server_id: Option<String>,
+    ) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(LivePostgisLayer {
+            instance_id: u64::MAX,
+            name,
+            origin,
+            server_id,
+            live_source: None,
+            reservation_id: Some(id),
+        });
+        Self { slot, id }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for LivePostgisReservation {
     fn drop(&mut self) {
         self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|e| e.reservation_id != Some(self.id));
@@ -1838,17 +1862,7 @@ impl Session {
         origin: rustgis_map::source::PostgisOrigin,
         server_id: Option<String>,
     ) -> LivePostgisReservation {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(LivePostgisLayer {
-            instance_id: u64::MAX,
-            name,
-            origin,
-            server_id,
-            live_source: None,
-            reservation_id: Some(id),
-        });
-        LivePostgisReservation { slot: self.live_postgis.clone(), id }
+        LivePostgisReservation::new(self.live_postgis.clone(), name, origin, server_id)
     }
 
     /// Refreshes the shared snapshot of open PostGIS layers across every map in this session, for

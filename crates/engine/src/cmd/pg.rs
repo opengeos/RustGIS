@@ -554,16 +554,15 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         if families.is_empty() {
             return Err(format!("{label}: {}: the table has no rows with a geometry", table.label()));
         }
-        let server_id = postgis::server_identity(&conn);
         let mixed = families.len() > 1;
         let empty_before = super::map_is_empty(s);
-        // Reserve the table in `live_postgis` before `read_editable` so a concurrent background
-        // `pg.exportLayer` (`replace: true`) sees this reader if it acquires `LOCK TABLE` before
-        // `add_layer` returns and runs `sync_live_postgis`.
+        // Reserve the table in `live_postgis` with `server_id: None` (fail-closed) before
+        // `read_editable` so a concurrent background `pg.exportLayer` (`replace: true`) refuses to
+        // drop the table even if this connection reconnects while reading.
         let reservation = s.reserve_live_postgis(
             table.label(),
             PostgisOrigin { database: db.label(), table: table.label(), family: None, crs: crs.map(str::to_string) },
-            server_id.clone(),
+            None,
         );
         let (mut ids, mut loaded, mut matched, mut skipped, mut writable) = (Vec::new(), 0u64, 0u64, 0u64, true);
         for family in families {
@@ -608,7 +607,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
                     limit,
                     versions,
                 });
-                l.postgis_server_id = server_id.clone();
+                l.postgis_server_id = postgis::server_identity(&conn);
             }
             ids.push(id);
             loaded += n;
@@ -838,9 +837,16 @@ fn check_replace_readers_with_resolved(
 ) -> Result<(), String> {
     let layer_origin =
         layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
+    let layer_has_live_source = layer.source.as_ref().and_then(rustgis_map::source::SourceLayer::source_handle).is_some();
     let layer_server_id = if let Some(src) = layer.source.as_ref() { src.postgis_server_id() } else { layer.postgis_server_id.clone() };
     if let Some(origin) = layer_origin {
-        let sid = layer_server_id.as_deref().or_else(|| resolved.get(&origin.database).map(String::as_str));
+        // For a live source handle, never fall back to pre-resolved identity when live identity is
+        // `None` (cleared on reconnect), preserving fail-closed behavior.
+        let sid = if layer_has_live_source {
+            layer_server_id.as_deref()
+        } else {
+            layer_server_id.as_deref().or_else(|| resolved.get(&origin.database).map(String::as_str))
+        };
         if origin_reads_table(origin, sid, db_label, target_server_id, schema, table)
             || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&origin.table, schema, table))
         {
@@ -855,7 +861,11 @@ fn check_replace_readers_with_resolved(
             continue;
         }
         let entry_sid = entry.current_server_id();
-        let sid = entry_sid.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str));
+        let sid = if entry.live_source.is_some() {
+            entry_sid.as_deref()
+        } else {
+            entry_sid.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str))
+        };
         if origin_reads_table(&entry.origin, sid, db_label, target_server_id, schema, table)
             || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&entry.origin.table, schema, table))
         {

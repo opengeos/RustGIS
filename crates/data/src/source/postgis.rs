@@ -416,11 +416,21 @@ impl Conn {
 
     fn reconnect_client(&self) -> Result<PgClient> {
         let cfg = self.reconnect_cfg();
-        let (client, plain) = open_client(&cfg, &self.tls, self.writable)?;
+        let (mut client, plain) = open_client(&cfg, &self.tls, self.writable)?;
         self.admit(plain)?;
+        let new_id = server_identity_on(&mut client).ok().flatten();
         let mut slot = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let epoch = self.reconnect_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        *slot = None;
+        let same_server = new_id.as_deref().is_some_and(|id| slot.as_ref().and_then(|s| s.as_deref()) == Some(id));
+        let epoch = if same_server {
+            // Healthy pool expansion to the same server: keep existing pooled clients valid.
+            self.reconnect_gen.load(Ordering::Acquire)
+        } else {
+            // Reconnected to a different server or identity probe failed: invalidate pre-reconnect
+            // pooled clients and update/clear cached identity.
+            let next = self.reconnect_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            *slot = new_id.map(Some);
+            next
+        };
         Ok(PgClient { client, plain, epoch })
     }
 
