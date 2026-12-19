@@ -2893,7 +2893,13 @@ fn panel_open_is_taken_and_a_wrong_value_reported() {
     }
     for open in [json!("true"), json!(1), json!({"now": true})] {
         let update = json!({"open": open});
-        assert_eq!(state.apply(&decl, &update).values, ["panel.open"], "{update}");
+        let report = state.apply(&decl, &update);
+        assert_eq!(report.fields, ["panel.open"], "{update}");
+        assert_eq!(
+            report.notice().as_deref(),
+            Some("1 field(s) not taken (unknown, inapplicable, wrong type or invalid bounds): panel.open"),
+            "{update}"
+        );
         assert!(!crate::panel::asks_to_open(&update), "{update}");
     }
     assert!(!crate::panel::asks_to_open(&json!({"values": {}})), "left out");

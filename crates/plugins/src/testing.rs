@@ -202,6 +202,40 @@ pub fn wasm_with_host_call(request: &serde_json::Value) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+/// A test module whose every call makes one fixed host call and then, whatever it replied,
+/// answers `answer`: a command that adds data and answers in its own way.
+pub fn wasm_calling_then_answering(request: &serde_json::Value, answer: &serde_json::Value) -> Vec<u8> {
+    let request = request.to_string();
+    let answer = serde_json::json!({ "ok": answer }).to_string();
+    let encode = |text: &str| -> String { text.bytes().map(|byte| format!("\\{byte:02x}")).collect() };
+    let at = request.len().div_ceil(16) * 16;
+    wat::parse_str(format!(
+        r#"
+        (module
+            (import "rustgis" "call" (func $call (param i32 i32) (result i32)))
+            (import "rustgis" "result" (func $result (param i32)))
+            (memory (export "memory") 4)
+            (global $heap (mut i32) (i32.const 32768))
+            (data (i32.const 0) "{request_data}")
+            (data (i32.const {at}) "{answer_data}")
+            (func (export "rustgis_alloc") (param $n i32) (result i32)
+                (local $p i32)
+                (local.set $p (global.get $heap))
+                (global.set $heap (i32.add (global.get $heap) (local.get $n)))
+                (local.get $p))
+            (func (export "rustgis_call") (param i32 i32) (result i64)
+                (drop (call $call (i32.const 0) (i32.const {request_len})))
+                (call $result (i32.const 131072))
+                (i64.or (i64.shl (i64.const {at}) (i64.const 32)) (i64.const {answer_len}))))
+    "#,
+        request_data = encode(&request),
+        answer_data = encode(&answer),
+        request_len = request.len(),
+        answer_len = answer.len(),
+    ))
+    .unwrap_or_default()
+}
+
 /// A test module that makes fixed host calls one after another, in one call of its own, and
 /// answers what the last one replied: a command that asks for several things at once.
 pub fn wasm_with_host_calls(requests: &[serde_json::Value]) -> Vec<u8> {

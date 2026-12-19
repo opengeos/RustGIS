@@ -1163,7 +1163,7 @@ impl PanelState {
             }
             // `open` is `true` or `false` (`null` is no answer): anything else isn't taken.
             if fields.get("open").is_some_and(|open| !open.is_boolean() && !open.is_null()) {
-                dropped.rejected_value("panel.open");
+                dropped.field("panel.open".to_string());
             }
         }
         if update.get("items").is_some_and(|items| !items.is_null() && !items.is_object()) {

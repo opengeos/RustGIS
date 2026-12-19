@@ -114,8 +114,9 @@ pub(crate) fn open_if_asked(app: &mut RustGisApp, id: &str, answer: &Result<Valu
     if !answer.get("panel").is_some_and(rustgis_engine::plugins::panel::asks_to_open) {
         return;
     }
-    // The command has just run, so its plugin is there; one removed meanwhile has no panel to open.
-    let Some(command) = rustgis_engine::plugins::command(id) else { return };
+    // The command has just run, so its plugin is there; one removed meanwhile, or one without a
+    // panel (whose panel answers are not taken), has no panel to open.
+    let Some(command) = rustgis_engine::plugins::command(id).filter(|c| c.plugin.manifest.panel.is_some()) else { return };
     let plugin = command.plugin.manifest.id.clone();
     if app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.as_str()) {
         return;
@@ -132,7 +133,9 @@ pub(crate) fn not_opened_after_waiting(app: &mut RustGisApp, id: &str, answer: &
     if !answer.get("panel").is_some_and(rustgis_engine::plugins::panel::asks_to_open) {
         return;
     }
-    let name = rustgis_engine::plugins::command(id).map(|c| c.plugin.manifest.name.clone()).unwrap_or_else(|| id.to_string());
+    // A plugin without a panel has none to open: its panel answers are not taken.
+    let Some(command) = rustgis_engine::plugins::command(id).filter(|c| c.plugin.manifest.panel.is_some()) else { return };
+    let name = command.plugin.manifest.name.clone();
     let text = crate::i18n::fmt(
         "{plugin} asked to open its panel after waiting for the web, which doesn't open it: open it from its ribbon button.",
         &[("plugin", &name)],
@@ -1566,6 +1569,7 @@ mod tests {
     /// says so, naming the plugin; an answer that doesn't ask, or a failure, says nothing.
     #[test]
     fn an_answer_after_waiting_says_the_panel_did_not_open() {
+        let _turn = crate::fetching::turn();
         use rustgis_engine::plugins;
         let id = "ui-waited";
         plugins::load(plugins::Package::from_zip(&plugins::testing::panel_opening_package(id)).unwrap(), "test").unwrap();
@@ -1585,6 +1589,15 @@ mod tests {
         assert!(said(&mut app, Ok(json!({"panel": {"open": false}}))).is_empty());
         assert!(said(&mut app, Ok(json!({"layer": "Made"}))).is_empty());
         assert!(said(&mut app, Err("nope".into())).is_empty());
+        // A plugin without a panel has none to open, and is told nothing about one.
+        let bare = "ui-waited-bare";
+        plugins::load(plugins::Package::from_zip(&plugins::testing::package(bare, &[])).unwrap(), "test").unwrap();
+        let mark = app.session.notice_mark();
+        not_opened_after_waiting(&mut app, &plugins::command_id(bare, "h"), &Ok(json!({"panel": {"open": true}})));
+        open_if_asked(&mut app, &plugins::command_id(bare, "h"), &Ok(json!({"panel": {"open": true}})));
+        assert!(app.session.notices_since(mark).is_empty(), "{:?}", app.session.notices_since(mark));
+        assert_ne!(app.ui.right, Some(RightPane::Plugin));
+        plugins::unload(bare);
         plugins::unload(id);
     }
 

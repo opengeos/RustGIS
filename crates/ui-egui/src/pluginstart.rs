@@ -677,6 +677,47 @@ mod tests {
         plugins::unload("ui-again");
     }
 
+    /// A command that adds data by address answers once its download lands, run again: an answer
+    /// asking for its panel then opens nothing (the run may not be the user's), and says so.
+    #[test]
+    fn a_command_run_again_asking_for_its_panel_says_it_did_not_open() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("pluginstart::tests::a_command_run_again_asking_for_its_panel_says_it_did_not_open") {
+            return;
+        }
+        let mut h = launch("ui-again-open-host");
+        let id = "ui-again-open";
+        let url = "https://x.org/open.csv";
+        let mut m: Value = serde_json::from_str(&plugins::testing::panel_manifest(id)).unwrap();
+        m["permissions"] = json!(["edit", "network"]);
+        m["commands"].as_array_mut().unwrap().push(json!({"id": "u", "label": "Show Panel"}));
+        let module = plugins::testing::wasm_calling_then_answering(
+            &json!({"op": "layer.addUrl", "params": {"url": url}}),
+            &json!({"panel": {"open": true}}),
+        );
+        let zip = plugins::testing::zip_of(&[("plugin.json", m.to_string().as_bytes()), ("plugin.wasm", &module)]);
+        plugins::load(plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
+        let first = h.state_mut().run(&plugins::command_id(id, "u"), json!({})).unwrap();
+        assert_eq!(first["pending"], true, "{first}");
+        // Taken before a frame would: it would start the download.
+        let taken = h.state_mut().session.take_url_requests();
+        assert_eq!(taken.len(), 1);
+        let download = h.state_mut().session.download_started_for(&taken[0]).unwrap();
+        h.step();
+        let mark = h.state().session.notice_mark();
+        let landed = crate::serviceui::Landed { id: download, url: url.into(), params: taken[0].params().clone(), origin: None };
+        h.state_mut().add_landed(landed, b"name,lon,lat\nA,10,50\n".to_vec());
+        h.step();
+        assert!(!h.state().session.plugin_retries_waiting(), "it ran again");
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        let text =
+            "Test ui-again-open asked to open its panel after waiting for the web, which doesn't open it: open it from its ribbon button.";
+        assert_eq!(said.iter().filter(|t| t.as_str() == text).count(), 1, "{said:?}");
+        assert_ne!(h.state().ui.right, Some(crate::RightPane::Plugin), "nothing opened");
+        plugins::unload(id);
+        plugins::unload("ui-again-open-host");
+    }
+
     /// The frame that runs a command drops the clicks held for it in the next one, which has to
     /// come whatever the user does. It does with no other command waiting: `frame_drawn` asked for
     /// the frame that runs it, and egui answers such a request with one frame more.
