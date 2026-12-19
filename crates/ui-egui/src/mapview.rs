@@ -578,11 +578,11 @@ pub struct MapView {
     /// it is dropped when it lands, even if it finished before it saw the stop.
     motion_dropped: bool,
     /// The tile layers (name and address) the label lock held hides the labels of, already named
-    /// (#4607), until the lock goes ([`say_locked_tile_labels`]).
+    /// (#4607), until the lock goes or another map is made active ([`say_locked_tile_labels`]).
     lock_tiles_said: Vec<(String, String)>,
-    /// The revision and frame shown they were last looked for at while a lock was held, so they
-    /// aren't looked for again until one changes.
-    lock_tiles_seen: Option<(u64, Option<Key>)>,
+    /// The map (its instance id), revision and frame shown they were last looked for at while a
+    /// lock was held, so they aren't looked for again until one changes.
+    lock_tiles_seen: Option<(u64, u64, Option<Key>)>,
     /// The change (revision, camera and size) whose frame waits for streamed reads still on their
     /// way, and since when ([`STREAM_WAIT_S`]).
     stream_wait: Option<(StreamWait, f64)>,
@@ -6496,7 +6496,8 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
 /// while it holds, or an archive or style that has come to be read. A layer is told by its name
 /// and address, so two of one name are named apart. Looked for again when the revision or the
 /// frame shown changes (a style read, tiles drawn, the camera moved), not each paint; forgotten
-/// when the lock goes, so the next lock names them again. (A lock let go and taken again within
+/// when the lock goes, so the next lock names them again, and when another map is made active,
+/// whose lock (taken as the second map of a side-by-side view) has named nothing. (A lock let go and taken again within
 /// one paint, by commands run between two, keeps the names already said: Lock was on throughout.)
 fn say_locked_tile_labels(app: &mut RustGisApp) {
     use rustgis_engine::data::loss::{LossCode, Note};
@@ -6505,9 +6506,12 @@ fn say_locked_tile_labels(app: &mut RustGisApp) {
         app.map.lock_tiles_seen = None;
         return;
     }
-    let seen = (app.session.revision, app.map.key);
+    let seen = (app.session.map().instance_id(), app.session.revision, app.map.key);
     if app.map.lock_tiles_seen == Some(seen) {
         return;
+    }
+    if app.map.lock_tiles_seen.is_some_and(|(map, _, _)| map != seen.0) {
+        app.map.lock_tiles_said.clear();
     }
     app.map.lock_tiles_seen = Some(seen);
     let said = &app.map.lock_tiles_said;
@@ -10263,6 +10267,35 @@ mod tests {
         say_locked_tile_labels(app);
         let said = said_with(app, mark, LossCode::DroppedLockedTileLabel);
         assert!(said.len() == 1 && said[0].contains("Places"), "named with the next frame shown: {said:?}");
+    }
+
+    /// #4607: the names said belong to the map that was active: another map made active while it
+    /// already holds a lock (taken as the second map of a side-by-side view) names its own tile
+    /// layers, even one of the same name and address as a layer named for the first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_map_made_active_with_a_lock_names_its_own_tile_layers() {
+        use rustgis_engine::map::tiles::{TileKind, TileLayer};
+        let places = || TileLayer::new("Places", TileKind::Vector, "https://two-maps.test/{z}/{x}/{y}.pbf");
+        let mut app = RustGisApp::with_sample();
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        let first = app.session.project.active_map;
+        app.run("map.new", json!({"name": "Second"})).expect("a second map");
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        let mark = app.session.notice_mark();
+        app.session.map_mut().tiles.push(places());
+        app.session.map_mut().label_lock = Some(Vec::new());
+        say_locked_tile_labels(&mut app);
+        assert_eq!(said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(), 1, "named for the second map");
+        // The first map holds a lock of its own, as a side-by-side map drawn in place takes one.
+        let Some(m) = app.session.project.maps.get_mut(first) else { panic!("the first map") };
+        m.tiles.push(places());
+        m.label_lock = Some(Vec::new());
+        let name = app.session.project.maps.get(first).map(|m| m.name.clone()).unwrap_or_default();
+        app.run("map.activate", json!({"name": name})).expect("activate the first map");
+        say_locked_tile_labels(&mut app);
+        let said = said_with(&app, mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 2 && said[1].contains("Places"), "named for the first map too: {said:?}");
     }
 
     /// #4607: a tilted view places its labels afresh, tile labels too, so a lock held there hides
