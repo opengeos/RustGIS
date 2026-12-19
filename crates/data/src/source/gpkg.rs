@@ -1190,7 +1190,7 @@ impl FeatureSource for GpkgSource {
     ) -> Option<Result<Batch>> {
         Some(self.visit_rows(
             None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: Some(workspace_left), visit, split: None },
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None },
             Some(workspace_left),
             None,
         ))
@@ -1219,7 +1219,7 @@ impl FeatureSource for GpkgSource {
         let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
         Some(self.visit_rows(
             None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: Some(workspace_left), visit, split: None },
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None },
             Some(workspace_left),
             Some(&fields),
         ))

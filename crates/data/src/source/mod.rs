@@ -783,7 +783,7 @@ pub trait FeatureSource: Send + Sync {
     /// For [`split::materialize`], where [`FeatureSource::splits_kinds`] says so: like
     /// `visit_whole_rows_with_workspace`, but a feature whose geometry mixes types (a collection of
     /// a point and a polygon) is given as a row for each type, next to each other, with its id and
-    /// attributes in each, and tracked in `split`.
+    /// attributes in each. Count each such feature once with [`split::SplitProgress::add_mixed`].
     #[doc(hidden)]
     fn visit_every_kind(
         &self,

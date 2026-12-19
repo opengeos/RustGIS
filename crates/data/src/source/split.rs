@@ -15,18 +15,21 @@ pub(crate) const KINDS: [GeometryType; 3] = [GeometryType::Point, GeometryType::
 
 /// Shared progress of one read by type ([`FeatureSource::visit_every_kind`]): how many features
 /// mixed geometry types, whether the read budget itself refused space, and whether that refusal
-/// happened while paying for a feature's other geometry types.
+/// happened while paying for a feature's other geometry types. A server read also records
+/// whether stopping the statement failed.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct SplitProgress {
     mixed: Cell<usize>,
     budget_refused: Cell<bool>,
     split_refused: Cell<bool>,
+    stop_failed: Cell<bool>,
 }
 
 impl SplitProgress {
     /// Adds `count` features that produced rows for additional geometry types.
-    pub(crate) fn add_mixed(&self, count: usize) {
+    #[doc(hidden)]
+    pub fn add_mixed(&self, count: usize) {
         self.mixed.set(self.mixed.get().saturating_add(count));
     }
 
@@ -57,6 +60,16 @@ impl SplitProgress {
     /// Whether a budget refusal occurred while paying for a feature's other geometry types.
     pub(crate) fn split_refused(&self) -> bool {
         self.split_refused.get()
+    }
+
+    /// The server statement could not be stopped, so the reader drained its result.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn note_stop_failed(&self) {
+        self.stop_failed.set(true);
+    }
+
+    fn stop_failed(&self) -> bool {
+        self.stop_failed.get()
     }
 }
 
@@ -130,8 +143,8 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
     let Some(read) = super::read_whole_rows(src, builder, budget, too_large, Some(&progress)) else { return Ok(None) };
     let (mut batch, held) = match read {
         Err(DataError::Cancelled) => return Err(DataError::Cancelled),
-        // Only the read by type pays for a feature's other types, even its first such feature's.
-        Err(_) if progress.split_refused() => return Ok(None),
+        // Retry even for the first mixed feature's extra cost, unless the statement already drained.
+        Err(_) if progress.split_refused() && !progress.stop_failed() => return Ok(None),
         // Without copies held, the ordinary read holds as much and is refused too.
         Err(_) if progress.budget_refused() && first && progress.mixed() == 0 => return Err(refusal()),
         Err(_) if progress.budget_refused() => return Ok(None),
@@ -380,7 +393,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum FailureMode {
         DriverError,
-        SplitBudgetRefusedRedacted,
+        SplitBudgetRefusedRedacted { stop_failed: bool },
         SplitAllocFailed,
     }
 
@@ -443,12 +456,15 @@ mod tests {
             self.by_type.fetch_add(1, Relaxed);
             match self.mode {
                 FailureMode::DriverError => Some(Err(DataError::Format("t: the connection dropped".into()))),
-                FailureMode::SplitBudgetRefusedRedacted => {
+                FailureMode::SplitBudgetRefusedRedacted { stop_failed } => {
                     // Simulate a budget refusal during split followed by driver credential redaction
                     // that completely alters the error text.
                     let _ = check_workspace(usize::MAX);
                     let err = DataError::Format("t: [redacted]".into());
                     split.note_split_refusal(&err);
+                    if stop_failed {
+                        split.note_stop_failed();
+                    }
                     Some(Err(err))
                 }
                 FailureMode::SplitAllocFailed => {
@@ -524,11 +540,21 @@ mod tests {
         assert_eq!(progress.mixed(), 0);
 
         let mut table = Failing::new(true);
-        table.mode = FailureMode::SplitBudgetRefusedRedacted;
+        table.mode = FailureMode::SplitBudgetRefusedRedacted { stop_failed: false };
         let (ds, report) = materialize(&table).unwrap();
         assert_eq!(ds.features.len(), 1);
         assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
         assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (1, 1));
+    }
+
+    /// A refusal before the first mixed feature is counted must not repeat a drained statement.
+    #[test]
+    fn a_failed_stop_on_the_first_split_refusal_does_not_repeat_the_query() {
+        let mut table = Failing::new(true);
+        table.mode = FailureMode::SplitBudgetRefusedRedacted { stop_failed: true };
+        let error = materialize(&table).unwrap_err().to_string();
+        assert!(error.contains("the whole-read budget"), "{error}");
+        assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (0, 1));
     }
 
     /// A non-budget allocation failure while pushing a collection's other types is reported

@@ -2611,6 +2611,9 @@ impl PostgisSource {
         });
         let (tried, sent, why) = sends.into_inner().unwrap_or_else(|e| e.into_inner());
         let unsent = if tried && !sent {
+            if let Some(split) = sink.split() {
+                split.note_stop_failed();
+            }
             format!(", and the server couldn't be asked to stop the statement ({}), so it ran to its end", why.unwrap_or_default())
         } else {
             String::new()

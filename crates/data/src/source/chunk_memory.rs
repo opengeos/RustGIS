@@ -129,8 +129,8 @@ pub(crate) enum ReadRows<'a> {
         #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "only native server-row admission reads the budget"))]
         workspace_left: Option<&'a dyn Fn() -> usize>,
         visit: &'a mut dyn FnMut(Feature, usize) -> crate::Result<()>,
-        /// Given to take a feature whose geometry mixes types as a row for each type, tracking
-        /// mixed features and budget refusals here ([`super::FeatureSource::visit_every_kind`]).
+        /// Tracks mixed features and budget refusals when a read takes one row per geometry
+        /// type for each mixed feature ([`super::FeatureSource::visit_every_kind`]).
         split: Option<&'a super::split::SplitProgress>,
     },
 }
