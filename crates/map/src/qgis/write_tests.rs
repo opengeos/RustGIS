@@ -388,6 +388,92 @@ fn a_style_past_its_room_is_stopped() {
     assert_eq!(write_style_within(&l, whole).unwrap().map(|w| w.text.len()), Some(whole));
 }
 
+/// A point's stacked marks are written as a marker of their layers, each with its colour, size,
+/// outline, angle, offset and level, and read back as the same marks; marks with no marker draw
+/// nothing, as in RustGIS; a class switched off whose marks draw is still written drawn.
+#[test]
+fn points_stacked_marks_read_back_as_written() {
+    use crate::symbology::{LineMark, LineMarkers};
+    let mark = |shape: Marker, color: Rgba, size: f32, along: f32, across: f32, angle: f32, level: u8| LineStroke {
+        color: Some(color),
+        width: Some(1.5),
+        offset: across,
+        level: Some(level),
+        markers: Some(LineMarkers {
+            mark: LineMark::Marker(shape),
+            size,
+            offset_along: along,
+            angle,
+            outline: Some(Rgba::rgb(0, 0, 0)),
+            ..LineMarkers::default()
+        }),
+        ..LineStroke::default()
+    };
+    let mut l = layer(GeometryType::Point);
+    l.stroke_levels = true;
+    l.line_strokes = vec![
+        mark(Marker::Circle, Rgba::rgb(200, 0, 0), 16.0, 0.0, 0.0, 0.0, 0),
+        mark(Marker::Triangle, Rgba::rgb(0, 0, 200), 8.0, 3.0, -2.0, 45.0, 1),
+    ];
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.line_strokes.len(), 2, "{:?}", back.line_strokes);
+    for (a, b) in back.line_strokes.iter().zip(&l.line_strokes) {
+        let (ma, mb) = (a.markers.unwrap(), b.markers.unwrap());
+        assert_eq!((ma.mark, a.color, a.level), (mb.mark, b.color, b.level), "{a:?}");
+        assert!(
+            close(ma.size, mb.size) && close(ma.offset_along, mb.offset_along) && close(a.offset, b.offset) && close(ma.angle, mb.angle),
+            "{a:?}"
+        );
+        assert!(close(a.width.unwrap_or(0.0), 1.5) && ma.outline == mb.outline, "{a:?}");
+    }
+
+    // Strokes with no marker: RustGIS draws no mark, nor the symbol's marker.
+    l.line_strokes = vec![LineStroke::default()];
+    let (back, _) = round_trip(&l);
+    let Renderer::Single(sym) = &back.renderer else { panic!("{:?}", back.renderer) };
+    let drawn = if back.line_strokes.is_empty() {
+        sym.draws(GeometryType::Point)
+    } else {
+        back.line_strokes.iter().any(|st| st.markers.is_some() && st.color.is_some_and(|c| c.a() > 0))
+    };
+    assert!(!drawn, "{sym:?} {:?}", back.line_strokes);
+
+    // A class switched off drawing nothing of its own symbol but its marks: still written drawn.
+    let none = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..Symbol::default_for(GeometryType::Point, 0) };
+    l.line_strokes = vec![mark(Marker::Circle, Rgba::rgb(200, 0, 0), 16.0, 0.0, 0.0, 0.0, 0)];
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), none)],
+        other: none,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: ["a".to_string()].into(),
+        other_off: true,
+    };
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("<category value=\"a\" label=\"a\" symbol=\"0\" render=\"true\""), "{}", written.text);
+    assert!(written.text.contains("<category value=\"\""), "the rest, drawn by its marks: {}", written.text);
+}
+
+/// A size by field is kept, unused, under a single symbol: nothing is lost, nothing said.
+#[test]
+fn a_size_by_field_unused_is_not_said() {
+    let mut l = layer(GeometryType::Point);
+    l.size_by =
+        Some(serde_json::from_value(serde_json::json!({"field": "v", "min": 0.0, "max": 1.0, "min_size": 4.0, "max_size": 20.0})).unwrap());
+    assert!(write_style(&l).unwrap().notes.is_empty(), "{:?}", codes(&write_style(&l).unwrap()));
+}
+
 /// The rest switched off is still drawn by RustGIS when its symbol draws (it's left out of point
 /// groups only): written for QGIS to draw it. One that draws nothing is left out, as QGIS's style
 /// with no category for the rest.

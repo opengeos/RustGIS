@@ -14,7 +14,7 @@ use rustgis_data::loss::{LossCode, Note, Notes};
 use super::QGIS_SCALE;
 use crate::effects::Blend;
 use crate::fills::{FillLayer, FillPattern};
-use crate::symbology::{LineCap, LineJoin, LineStroke, Marker, OTHER_VALUES, range_label};
+use crate::symbology::{LineCap, LineJoin, LineMark, LineStroke, Marker, OTHER_VALUES, range_label};
 use crate::{Layer, Renderer, Rgba, Symbol};
 
 /// The QGIS version a written style says it is from: one every QGIS since 3.40 reads.
@@ -130,7 +130,9 @@ fn left_out(layer: &Layer, said: &mut Said) {
     if layer.diagram.is_some() {
         said.dropped("its diagrams, which a QGIS style written by RustGIS doesn't hold yet");
     }
-    if !layer.symbol_by.is_empty() || layer.size_by.is_some() || layer.marker_rotation.is_some() {
+    // (A size by field is kept, unused, under another renderer than classes.)
+    let size_by = layer.size_by.is_some() && matches!(layer.renderer, Renderer::Unique { .. } | Renderer::Graduated { .. });
+    if !layer.symbol_by.is_empty() || size_by || layer.marker_rotation.is_some() {
         said.dropped("its sizes, colours and angles from fields or expressions, which a QGIS style written by RustGIS doesn't hold yet");
     }
     if layer.reference_scale.is_some() {
@@ -142,7 +144,10 @@ fn left_out(layer: &Layer, said: &mut Said) {
     if layer.mask.is_some() || layer.raster_mask.is_some() {
         said.dropped("its mask, which a QGIS style written by RustGIS doesn't hold yet");
     }
-    if layer.definition_query.is_some() || layer.time.is_some() {
+    // A time binding filters only while the slider applies a window.
+    let query = layer.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let time = layer.time.as_ref().is_some_and(|t| t.window.is_some());
+    if query || time {
         said.dropped("its definition query or time window, which filter the features drawn, and which a QGIS style doesn't hold");
     }
     if layer.priority != 0 {
@@ -155,7 +160,7 @@ fn xml_char(c: char) -> bool {
     !((c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t')) && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
 }
 
-/// Says `text` (a class value or label, an expression, a font character) loses the characters
+/// Says `text` (a class value or label, an expression, a font character or name) loses the characters
 /// XML can't hold.
 fn say_control(text: &str, said: &mut Said) {
     if text.chars().any(|c| !xml_char(c)) {
@@ -314,7 +319,13 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
 /// category switched off reads: RustGIS draws one with its symbol, and leaves it out of clusters
 /// and displacement only.
 fn draws(g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer]) -> bool {
-    s.draws(g) || (g == GeometryType::Polyline && !strokes.is_empty()) || (g == GeometryType::Polygon && !fills.is_empty())
+    match g {
+        // A point's marks are drawn in place of its marker.
+        GeometryType::Point if !strokes.is_empty() => strokes.iter().any(|st| st.markers.is_some()),
+        GeometryType::Polyline => s.draws(g) || !strokes.is_empty(),
+        GeometryType::Polygon => s.draws(g) || !fills.is_empty(),
+        _ => s.draws(g),
+    }
 }
 
 /// A field named in a renderer's `attr`: quoted, as QGIS reads a name with spaces. One with a
@@ -342,7 +353,7 @@ struct SymbolLayer {
 /// renderer numbers.
 fn symbol(layer: &Layer, g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer], said: &mut Said) -> String {
     let (kind, layers) = match g {
-        GeometryType::Point => ("marker", marker_layers(s, strokes, said)),
+        GeometryType::Point => ("marker", marker_layers(layer.stroke_levels, s, strokes, said)),
         GeometryType::Polyline => ("line", line_layers(layer.stroke_levels, s, strokes, said)),
         _ => ("fill", fill_layers(layer, s, fills, said)),
     };
@@ -369,12 +380,45 @@ fn symbol_xml(kind: &str, layers: &[SymbolLayer], indent: usize) -> String {
     out
 }
 
-/// A point's marker.
-fn marker_layers(s: &Symbol, marks: &[LineStroke], said: &mut Said) -> Vec<SymbolLayer> {
-    if !marks.is_empty() {
-        said.dropped("its points' stacked marks, written as their single marker (a QGIS style written by RustGIS doesn't hold them yet)");
+/// A point's marker, or its stacked marks (`marks`, a point layer's strokes of markers), bottom
+/// first, each a marker layer of its own as Import QGIS Style reads them back: drawn in place of
+/// the marker, as RustGIS draws them. Marks with no marker draw nothing (written as a marker of no
+/// ink, as RustGIS draws such a point); hash marks are said.
+fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said) -> Vec<SymbolLayer> {
+    if marks.is_empty() {
+        return vec![marker_layer(s, said)];
     }
-    vec![marker_layer(s, said)]
+    let mut out = Vec::new();
+    for (i, st) in marks.iter().enumerate() {
+        let Some(m) = st.markers else { continue };
+        let LineMark::Marker(shape) = m.mark else {
+            said.dropped("its points' hash marks, which a QGIS style written by RustGIS doesn't hold yet");
+            continue;
+        };
+        let width = st.width.unwrap_or(s.stroke_width).max(0.0);
+        let outline = m.outline.filter(|c| c.a() > 0 && width > 0.0);
+        let mark = Symbol {
+            fill: st.color.unwrap_or(s.fill),
+            stroke: outline.unwrap_or(Rgba::TRANSPARENT),
+            stroke_width: if outline.is_some() { width } else { 0.0 },
+            size: m.size.max(0.0),
+            marker: shape,
+        };
+        let mut l = marker_layer(&mark, said);
+        for (name, value) in &mut l.props {
+            match *name {
+                "angle" => *value = num(f64::from(m.angle)),
+                "offset" => *value = format!("{},{}", mm(m.offset_along), mm(st.offset)),
+                _ => {}
+            }
+        }
+        l.pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
+        out.push(l);
+    }
+    if out.is_empty() {
+        out.push(marker_layer(&Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..*s }, said));
+    }
+    out
 }
 
 fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
@@ -397,6 +441,7 @@ fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
         Marker::Char(glyph) => {
             say_control(&glyph.ch.to_string(), said);
             props.push(("chr", glyph.ch.to_string()));
+            say_control(glyph.font.as_str(), said);
             props.push(("font", glyph.font.as_str().to_string()));
             "FontMarker"
         }
@@ -542,7 +587,7 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
                 ("PointPatternFill", props, Some(symbol_xml("marker", &[marker_layer(&dot, said)], 8)))
             }
             FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. } => {
-                said.dropped("its gradient and shapeburst fills, written as their first colour (a QGIS style written by RustGIS doesn't hold them yet)");
+                said.approximated("its gradient and shapeburst fills, written as their first colour (a QGIS style written by RustGIS doesn't hold them yet)");
                 ("SimpleFill", plain(c), None)
             }
         };
