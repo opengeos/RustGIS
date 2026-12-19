@@ -811,6 +811,38 @@ mod tests {
     }
 
     #[test]
+    fn packed_text_round_trips_through_a_saved_project_and_undo() {
+        let n = crate::columns::PART * 2 + 70;
+        let text = |i: usize| match i % 6 {
+            0 => Value::Null,
+            1 => Value::Text(String::new()),
+            _ => Value::Text(format!("{i} rue de l’Église, 札幌")),
+        };
+        let row = |i: usize| Feature::new(i as u64 + 1, None, vec![text(i)]);
+        let features = Features::from((0..n).map(row).collect::<Vec<_>>());
+        let packed = |f: &Features| f.table.parts().iter().all(|p| p.cols.iter().all(|c| c.is_typed()));
+        assert!(packed(&features));
+        let back: Features = serde_json::from_str(&serde_json::to_string(&features).unwrap()).unwrap();
+        assert_eq!(back, features);
+        assert!(packed(&back), "an opened project keeps its text packed");
+        assert_eq!((back.value(6, 0), back.value(7, 0)), (ValueRef::Null, ValueRef::Text("")));
+        assert_eq!(back.value(8, 0), ValueRef::Text("8 rue de l’Église, 札幌"));
+
+        // What an Undo step holds is the layer before the edit, unchanged by it.
+        let before = features.clone();
+        let mut edited = features;
+        assert_eq!(edited.set_value(3, 0, Value::Int(3)), Some(text(3)));
+        assert_eq!(edited.set_value(n - 1, 0, Value::Null), Some(text(n - 1)));
+        assert_eq!(edited.set_value(n - 2, 0, Value::Text("new".into())), Some(text(n - 2)));
+        assert_eq!(
+            (edited.value(3, 0), edited.value(n - 1, 0), edited.value(n - 2, 0)),
+            (ValueRef::Int(3), ValueRef::Null, ValueRef::Text("new"))
+        );
+        assert!(packed(&before));
+        assert_eq!(before.rows().map(RowRef::to_feature).collect::<Vec<_>>(), (0..n).map(row).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_subset_and_its_source_change_apart() {
         let point = |x: f64| Some(Geometry::Point(rustgis_geom::Coord::new(x, 0.0)));
         let n = crate::columns::PART + 10;
