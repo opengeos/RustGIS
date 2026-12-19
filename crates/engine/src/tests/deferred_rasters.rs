@@ -1342,3 +1342,63 @@ fn a_login_wrapped_raster_does_not_get_the_deferred_open_mark() {
         open.inputs
     );
 }
+
+/// Two distinct raster files (`z_scene.tif` and `z_scene.tiff`) sharing a sidecar (`z_scene.wld`)
+/// that sorts past the 100-item input limit count the shared sidecar once in `inputs_omitted`,
+/// matching a waiting open (#4872).
+#[test]
+fn distinct_rasters_sharing_an_omitted_sidecar_count_it_once() {
+    let dir = dir("log-limit-shared-sidecar");
+    let mut builder = Session::new(Project::default());
+    for i in 0..100 {
+        let tif = dir.0.join(format!("r{i:03}.tif"));
+        std::fs::write(&tif, geotiff::write(&dem(), 0).unwrap()).unwrap();
+        builder.run("layer.addData", &json!({"path": tif})).unwrap();
+    }
+    // Two distinct GeoTIFF files (`z_scene.tif` and `z_scene.tiff`) sharing a world-file sidecar
+    // (`z_scene.wld`), all sorting past the 100-item limit after `r000.tif`..`r099.tif`.
+    let raw_tif = geotiff::write(&dem(), 0).unwrap();
+    let tif = dir.0.join("z_scene.tif");
+    let tiff = dir.0.join("z_scene.tiff");
+    let wld = dir.0.join("z_scene.wld");
+    std::fs::write(&tif, &raw_tif).unwrap();
+    std::fs::write(&tiff, &raw_tif).unwrap();
+    std::fs::write(&wld, "1.0\n0.0\n0.0\n-1.0\n0.5\n3.5\n").unwrap();
+    builder.run("layer.addData", &json!({"path": tif})).unwrap();
+    builder.run("layer.addData", &json!({"path": tiff})).unwrap();
+    let path = dir.0.join("project.rgis");
+    builder.run("project.save", &json!({"path": path})).unwrap();
+
+    let mut waiting = Session::new(Project::default());
+    waiting.run("project.open", &json!({"path": path})).unwrap();
+    let omitted = waiting.log.entries().filter(|e| e.command == "project.open").last().unwrap().inputs_omitted;
+    // 1 project + 100 r*.tif + z_scene.tif + z_scene.tiff + z_scene.wld = 104 distinct inputs -> 4 omitted.
+    assert_eq!(omitted, 4, "premise: z_scene.wld is counted once in synchronous open");
+
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    release.send(()).unwrap();
+    frames_until_all_landed(&mut s);
+    let open = s.log.entries().filter(|e| e.command == "project.open").last().unwrap();
+    assert_eq!(open.inputs_omitted, omitted);
+    assert!(open.inputs.iter().all(|i| i.incomplete.is_none()));
+}
+
+/// Reloading a pending deferred raster via `layer.reloadData` (which installs a freshly `relinked`
+/// `RasterLayer`) settles the outgoing layer's pending `read_inputs` with `reloaded before it landed`
+/// so the open's log mark records why it did not land (#4872).
+#[test]
+fn reloading_a_pending_raster_via_relinked_records_reason_in_open_log() {
+    let dir = dir("log-reload-relinked");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    let id = s.map().layers.iter().find(|l| l.raster.is_some()).unwrap().id;
+    s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    let named = logged_dem(&s);
+    let marks: Vec<_> = named.iter().filter_map(|i| i.incomplete.as_deref()).collect();
+    assert_eq!(marks, ["read after the project showed: not listed (reloaded before it landed)"], "{named:?}");
+    assert!(s.open_reads.is_empty() && s.open_read_seen.is_empty(), "settled open read leaves nothing pending");
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+}
