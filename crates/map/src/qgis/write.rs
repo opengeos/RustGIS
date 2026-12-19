@@ -155,10 +155,11 @@ fn xml_char(c: char) -> bool {
     !((c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t')) && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
 }
 
-/// Says `text` (a class value or label) loses the characters XML can't hold.
+/// Says `text` (a class value or label, an expression, a font character) loses the characters
+/// XML can't hold.
 fn say_control(text: &str, said: &mut Said) {
     if text.chars().any(|c| !xml_char(c)) {
-        said.approximated("class values or labels with control characters, which a QGIS style can't hold, written without them");
+        said.approximated("class values, labels, expressions or font characters with characters XML can't hold, written without them");
     }
 }
 
@@ -212,6 +213,7 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
                             super::quoted_expression(e)
                         ));
                     }
+                    say_control(e, said);
                     e.clone()
                 }
                 None => quoted_field(field, said),
@@ -393,6 +395,7 @@ fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
     ];
     let class = match s.marker {
         Marker::Char(glyph) => {
+            say_control(&glyph.ch.to_string(), said);
             props.push(("chr", glyph.ch.to_string()));
             props.push(("font", glyph.font.as_str().to_string()));
             "FontMarker"

@@ -286,7 +286,7 @@ fn every_setting_left_out_or_approximated_is_said() {
     ] {
         assert!(has(LossCode::DroppedQgisExport, start), "{start}: {said:?}");
     }
-    assert!(has(LossCode::ApproximatedQgisExport, "class values or labels with control characters"), "{said:?}");
+    assert!(has(LossCode::ApproximatedQgisExport, "class values, labels, expressions or font characters"), "{said:?}");
     assert!(!written.text.contains('\u{1}') && !written.text.contains('\u{FFFF}'), "XML 1.0 can't hold them");
     // A class of the empty value would be QGIS's rest: left out, said.
     assert!(has(LossCode::DroppedQgisExport, "its class of the value \"\""), "{said:?}");
@@ -310,6 +310,18 @@ fn every_setting_left_out_or_approximated_is_said() {
     let written = write_style(&f).unwrap();
     assert!(
         codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("characters XML can't hold")),
+        "{:?}",
+        codes(&written)
+    );
+    // A font marker's character XML can't hold.
+    let mut c = layer(GeometryType::Point);
+    c.renderer = Renderer::Single(Symbol {
+        marker: Marker::Char(Glyph::new('\u{1}', "DejaVu Sans")),
+        ..Symbol::default_for(GeometryType::Point, 0)
+    });
+    let written = write_style(&c).unwrap();
+    assert!(
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("font characters")),
         "{:?}",
         codes(&written)
     );
