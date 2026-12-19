@@ -291,7 +291,9 @@ fn the_reading_loss_table_is_checked() {
                         failures.push(format!("{row}: no new notice with {code:?}; said {said:?}"));
                     }
                 }
-                (Refuses, Ok(Err(_))) => {}
+                // A refusal says why; a reader that failed or stopped unexpectedly is a bug, as in
+                // `never_silent_reading.rs`.
+                (Refuses, Ok(Err(e))) if !e.contains("failed unexpectedly") && !e.contains("stopped unexpectedly") => {}
                 (Keeps, Ok(Ok((said, true)))) => {
                     let new: Vec<_> = said.iter().filter(|n| !clean.contains(n)).collect();
                     if c.expect != Expect::Kept || !new.is_empty() {

@@ -9,8 +9,8 @@
 //! Each pinned loss is imported with a notice or refused with an explanation. The roadmap
 //! lists other known losses and coverage gaps; this corpus does not certify completeness.
 //! `reading_loss_table.rs` declares, for five readers, what their formats hold that reading loses
-//! and which of these cases checks each. Exports have
-//! their own test, `never_silent_roundtrip.rs`; `read_routes.rs` reads these files by every route.
+//! and which of these cases checks each. Exports have their own test, `never_silent_roundtrip.rs`;
+//! `read_routes.rs` reads these files by every route.
 //!
 //! The table includes text, CityJSON, CityGML, KMZ, GeoPackage, FlatGeobuf, GeoParquet, FileGDB,
 //! Shapefile, XLSX, ODS, XLS, XLSB, OSM PBF and feature-service PBF. More formats and loss kinds remain to add (ROADMAP.md); one loss

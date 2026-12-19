@@ -28,7 +28,8 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
   losses are bugs.
 - For the readers in `crates/engine/tests/integration/reading_loss_table.rs`, a loss code their
   read path names needs a row there, with a case in `never_silent_reading.rs` or a reason it has
-  none; `UNCHECKED` counts the rows without a case and only goes down.
+  none; `UNCHECKED` counts the rows without a case: a new case lowers it, and a row added without
+  one raises it, which the pull request shows.
 - A file or setting from a newer RustGIS is refused or kept unchanged, never saved again without
   what this version couldn't read; a reader checks the version it is given
   ([saved files](docs/maintaining.md#saved-files-and-settings)).
