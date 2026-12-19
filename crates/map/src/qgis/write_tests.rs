@@ -686,24 +686,32 @@ fn a_marker_lines_offset_past_the_farthest_is_said() {
         let style = super::read_style(&qml, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
         let mut back = layer(GeometryType::Polyline);
         style.apply(&mut back);
-        let cut =
-            report.notes.iter().any(|n| n.text.starts_with("markers' offsets past") && n.loss == Some(LossCode::ApproximatedMarkOffset));
+        let said = |start: &str| report.notes.iter().any(|n| n.text.starts_with(start) && n.loss == Some(LossCode::ApproximatedMarkOffset));
+        let (cut, not_number) = (said("markers' offsets past"), said("markers' offsets that aren't numbers"));
         let across: Vec<f32> = back.line_strokes.iter().map(|st| st.offset).collect();
         let along: Vec<f32> = back.line_strokes.iter().filter_map(|st| st.markers.map(|m| m.offset_along)).collect();
-        (cut, across, along)
+        (cut, across, along, not_number)
     };
     let most = crate::symbology::MAX_STROKE_OFFSET;
-    let (cut, across, _) = read("0,1500", "0");
+    let (cut, across, _, _) = read("0,1500", "0");
     assert!(cut && across.iter().any(|y| close(*y, most)), "{across:?}");
-    let (cut, across, _) = read("0,5", "0");
-    assert!(!cut && across.iter().any(|y| close(*y, 5.0)), "{across:?}");
+    let (cut, across, _, not_number) = read("0,5", "0");
+    assert!(!cut && !not_number && across.iter().any(|y| close(*y, 5.0)), "{across:?}");
     // The line's own offset and its mark's add up past the farthest: held there and said; one
     // past it with a mark's taking it back is read as is.
-    let (cut, across, _) = read("0,60", "60");
+    let (cut, across, _, _) = read("0,60", "60");
     assert!(cut && across.iter().any(|y| close(*y, most)), "{across:?}");
-    let (cut, across, _) = read("0,-1100", "1150");
+    let (cut, across, _, _) = read("0,-1100", "1150");
     assert!(!cut && across.iter().any(|y| close(*y, 50.0)), "{across:?}");
-    let (cut, _, along) = read("20000,0", "0");
+    // An offset that isn't a number is none, said.
+    for (mark, line) in [("abc,2", "0"), ("NaN,0", "0"), ("abc", "0"), ("0,0", "abc")] {
+        let (_, across, along, not_number) = read(mark, line);
+        assert!(
+            not_number && across.iter().all(|y| y.abs() < 3.0) && along.iter().all(|x| x.abs() < 1e-6),
+            "{mark} {line}: {across:?} {along:?}"
+        );
+    }
+    let (cut, _, along, _) = read("20000,0", "0");
     assert!(cut && along.iter().any(|x| close(*x, crate::symbology::MAX_MARKER_INTERVAL)), "{along:?}");
 }
 

@@ -1390,9 +1390,7 @@ fn hash_mark(
 /// turns with the line its x runs along it and its y to the right of it; when it doesn't, taken
 /// the same way (noted).
 fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, layer: &str, report: &mut Report) -> (f64, f64) {
-    let Some((x, y)) = prop(p, "offset").and_then(|o| o.split_once(',')) else { return (0.0, 0.0) };
-    let parse = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
-    let (x, y) = (parse(x), parse(y));
+    let (x, y) = offset_pair(p, layer, report);
     if x == 0.0 && y == 0.0 {
         return (0.0, 0.0);
     }
@@ -1725,8 +1723,7 @@ fn point_offset(
     layer: &str,
     report: &mut Report,
 ) -> (f32, f32) {
-    let parse = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
-    let (x, y) = prop(p, "offset").and_then(|o| o.split_once(',')).map_or((0.0, 0.0), |(x, y)| (parse(x), parse(y)));
+    let (x, y) = offset_pair(p, layer, report);
     let unit = prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT));
     let (mut x, mut y) = if x == 0.0 && y == 0.0 {
         (0.0, 0.0)
@@ -1771,10 +1768,35 @@ fn held_offset(v: f64, most: f32, layer: &str, report: &mut Report) -> f32 {
     kept
 }
 
+/// A mark's offset number `v` as written, or none (0) for one that isn't a number (said); one not
+/// written is none, unsaid.
+fn offset_number(v: &str, layer: &str, report: &mut Report) -> f64 {
+    let v = v.trim();
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or_else(|| held_offset(f64::NAN, 0.0, layer, report).into())
+}
+
+/// A mark's `offset` ("x,y" in its unit, not converted), each part as [`offset_number`]; a value
+/// that isn't a pair is none, said.
+fn offset_pair(p: &[(String, String)], layer: &str, report: &mut Report) -> (f64, f64) {
+    match prop(p, "offset").map(str::trim) {
+        None | Some("") => (0.0, 0.0),
+        Some(o) => match o.split_once(',') {
+            Some((x, y)) => (offset_number(x, layer, report), offset_number(y, layer, report)),
+            None => (held_offset(f64::NAN, 0.0, layer, report).into(), 0.0),
+        },
+    }
+}
+
 /// An offset setting `k` (with its `k_unit`) of a symbol layer in points, not held: a mark's is
 /// held with the rest of its offset ([`held_offset`]).
 fn whole_offset(p: &[(String, String)], k: &str, reference: Option<f64>, layer: &str, report: &mut Report) -> f64 {
-    let Some(v) = prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) else { return 0.0 };
+    let v = offset_number(prop(p, k).unwrap_or_default(), layer, report);
+    if v == 0.0 {
+        return 0.0;
+    }
     let unit = prop(p, &format!("{k}_unit")).or(prop(p, SYMBOL_UNIT));
     super::in_points(v, unit, reference, layer, report)
 }
