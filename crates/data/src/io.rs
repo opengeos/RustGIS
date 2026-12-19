@@ -2078,9 +2078,10 @@ pub fn stage_streamed_new<T, E: From<std::io::Error>>(
 
 /// [`stage_streamed`] for a brand-new destination that must never overwrite an existing file or
 /// symbolic link, even if another writer installs one before commit: refuses an existing
-/// destination up front before streaming (without creating a placeholder there) and pairs with
-/// [`StagedWrite::commit_new`], which links or creates the destination atomically without
-/// replacing anything already there.
+/// destination up front before streaming (without creating a placeholder there), verifies on the
+/// caller's thread that the destination folder supports hard links, and pairs with
+/// [`StagedWrite::commit_new`], which links the staged file into place in O(1) without replacing
+/// anything already there.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stage_streamed_exclusive<T, E: From<std::io::Error>>(
     path: &Path,
@@ -2092,7 +2093,17 @@ pub fn stage_streamed_exclusive<T, E: From<std::io::Error>>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    stage_at(path.to_path_buf(), 1 << 20, write)
+    let (staged, mut out) = open_staged(path.to_path_buf(), 1 << 20)?;
+    // Probe hard-link support on the worker thread before streaming so `commit_new` never has to
+    // fall back to copying file contents on the desktop UI thread.
+    if let Some(tmp) = staged.tmp.as_deref() {
+        let probe = temp_beside(path)?;
+        std::fs::hard_link(tmp, &probe)?;
+        std::fs::remove_file(&probe)?;
+    }
+    let value = write(&mut out)?;
+    sync_staged(out)?;
+    Ok((staged, value))
 }
 
 /// A destination reserved for a write ([`stage_streamed_new`]), and a folder made for it, removed
@@ -2332,85 +2343,29 @@ impl StagedWrite {
 
     /// Installs the staged file only when nothing exists at its destination (atomically refusing
     /// to overwrite a file or symbolic link installed meanwhile), checking Cancel before
-    /// installation. Dropping the write or an error discards the temporary file without touching
-    /// the destination.
+    /// installation. Always runs in O(1) via `hard_link` with no fallback file copy. Dropping the
+    /// write or an error discards the temporary file without touching the destination. Returns the
+    /// temporary file's path if installation succeeded but removing the temporary link failed, so
+    /// the caller can notify the user.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn commit_new(mut self) -> std::io::Result<()> {
+    pub fn commit_new(mut self) -> std::io::Result<Option<std::path::PathBuf>> {
         if crate::progress::check().is_err() {
             return Err(std::io::Error::other(DataError::Cancelled));
         }
+        let mut leftover = None;
         if let Some(tmp) = self.tmp.take() {
-            match std::fs::hard_link(&tmp, &self.path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    (self.reserved, self.folder) = (None, None);
-                    sync_folder(&self.path);
-                }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound) => {
-                    self.tmp = Some(tmp);
-                    return Err(e);
-                }
-                Err(link_err) => {
-                    // Filesystems without hard-link support (e.g. FAT32/exFAT/some mounts) fall
-                    // back to atomic `create_new(true)` so an existing destination is still never
-                    // overwritten; a read-only folder or concurrent file still fails safely.
-                    match copy_staged_to_new(&tmp, &self.path) {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(&tmp);
-                            (self.reserved, self.folder) = (None, None);
-                            sync_folder(&self.path);
-                        }
-                        Err(copy_err) if copy_err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            self.tmp = Some(tmp);
-                            return Err(copy_err);
-                        }
-                        Err(copy_err) => {
-                            self.tmp = Some(tmp);
-                            return Err(if matches!(
-                                link_err.kind(),
-                                std::io::ErrorKind::Unsupported
-                                    | std::io::ErrorKind::CrossesDevices
-                                    | std::io::ErrorKind::PermissionDenied
-                            ) {
-                                copy_err
-                            } else {
-                                link_err
-                            });
-                        }
-                    }
-                }
+            if let Err(e) = std::fs::hard_link(&tmp, &self.path) {
+                self.tmp = Some(tmp);
+                return Err(e);
             }
+            if std::fs::remove_file(&tmp).is_err() {
+                leftover = Some(tmp);
+            }
+            (self.reserved, self.folder) = (None, None);
+            sync_folder(&self.path);
         }
-        Ok(())
+        Ok(leftover)
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn copy_staged_to_new(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::io::{Read, Write};
-    let mut from = std::fs::File::open(tmp)?;
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
-    let mut buf = [0u8; 64 * 1024];
-    let copy = (|| -> std::io::Result<()> {
-        loop {
-            if crate::progress::check().is_err() {
-                return Err(std::io::Error::other(DataError::Cancelled));
-            }
-            match from.read(&mut buf)? {
-                0 => break,
-                n => to.write_all(&buf[..n])?,
-            }
-        }
-        to.flush()?;
-        to.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = copy {
-        drop(to);
-        let _ = std::fs::remove_file(dest);
-        return Err(e);
-    }
-    Ok(())
 }
 
 /// Installs a staged regular file at `to`. On Windows, renaming a file over an existing directory
@@ -11146,7 +11101,7 @@ mod tests {
         // Removing the destination lets a fresh exclusive stage + commit_new succeed cleanly.
         std::fs::remove_file(&dest).unwrap();
         let (staged, ()) = stage_streamed_exclusive::<_, std::io::Error>(&dest, |w| w.write_all(b"uploaded")).unwrap();
-        staged.commit_new().unwrap();
+        assert!(staged.commit_new().unwrap().is_none());
         assert_eq!(std::fs::read(&dest).unwrap(), b"uploaded");
         let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("upload.json")]);

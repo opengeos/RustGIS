@@ -610,7 +610,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
     let path = target(s, p, &name, ext)?;
     #[cfg(not(target_arch = "wasm32"))]
-    reject_if_upload_active(&path)?;
+    reject_if_upload_active(&path, canonical_parent_key(Path::new(&path)))?;
     // A share of another kind (or an uploaded file) at that path isn't replaced.
     if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
         return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
@@ -733,11 +733,46 @@ fn revalidate_store(s: &Session, expected: Option<&(String, String)>) -> Result<
     }
 }
 
-/// Process-wide set of lexically normalized destination paths with an active `share.upload`,
-/// guarded so concurrent uploads and shares to the same destination are refused without blocking
-/// filesystem resolution on the desktop window thread.
+/// Process-wide set of normalized destination paths (lexical and, when known, canonical parent)
+/// with an active `share.upload`, guarded so concurrent uploads and shares to the same destination
+/// (including `..` and symlinked folder aliases) are refused without blocking filesystem
+/// resolution on the desktop window thread.
 #[cfg(not(target_arch = "wasm32"))]
 static ACTIVE_UPLOADS: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+
+/// Canonical folder paths cached when `share.dataStore` registers a store, so background upload
+/// preparation can reserve the canonical destination without probing the filesystem on the
+/// desktop window thread.
+#[cfg(not(target_arch = "wasm32"))]
+static STORE_CANONICAL: std::sync::Mutex<Option<HashMap<String, PathBuf>>> = std::sync::Mutex::new(None);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cache_store_canonical(store_path: &str) {
+    if let Ok(canon) = std::fs::canonicalize(store_path) {
+        let mut guard = STORE_CANONICAL.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= MAX_ITEMS && !map.contains_key(store_path) {
+            map.clear();
+        }
+        map.insert(store_path.to_string(), canon);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_store_canonical_key(store_path: &str, dest: &Path) -> Option<PathBuf> {
+    let name = dest.file_name()?;
+    let guard = STORE_CANONICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let canon = guard.as_ref()?.get(store_path)?;
+    Some(upload_lock_key(&canon.join(name)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn canonical_parent_key(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let canon = std::fs::canonicalize(parent).ok()?;
+    Some(upload_lock_key(&canon.join(name)))
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn upload_lock_key(path: &Path) -> PathBuf {
@@ -780,42 +815,65 @@ fn upload_lock_key(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_upload_active(path: &Path) -> bool {
-    let key = upload_lock_key(path);
-    ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&key))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn reject_if_upload_active(path: &str) -> Result<(), String> {
-    if is_upload_active(Path::new(path)) {
+fn reject_if_upload_active(path: &str, extra_key: Option<PathBuf>) -> Result<(), String> {
+    let key = upload_lock_key(Path::new(path));
+    let active = ACTIVE_UPLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&key) || extra_key.as_ref().is_some_and(|k| set.contains(k)));
+    if active {
         return Err(format!("{path} has an upload in progress; wait for it, or cancel it, before sharing there"));
     }
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct UploadReservation(Option<PathBuf>);
+struct UploadReservation(Vec<PathBuf>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UploadReservation {
-    fn reserve(path: &Path, store: &str, file: &str) -> Result<Self, String> {
-        let key = upload_lock_key(path);
+    fn reserve(path: &Path, extra_key: Option<PathBuf>, store: &str, file: &str) -> Result<Self, String> {
+        let mut keys = vec![upload_lock_key(path)];
+        if let Some(extra) = extra_key
+            && !keys.contains(&extra)
+        {
+            keys.push(extra);
+        }
+        let mut guard = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(std::collections::HashSet::new);
+        if keys.iter().any(|k| set.contains(k)) {
+            return Err(format!("{store} already has an upload in progress for {file}"));
+        }
+        for k in &keys {
+            set.insert(k.clone());
+        }
+        Ok(Self(keys))
+    }
+
+    fn add_key(&mut self, key: PathBuf, store: &str, file: &str) -> Result<(), String> {
+        if self.0.contains(&key) {
+            return Ok(());
+        }
         let mut guard = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
         let set = guard.get_or_insert_with(std::collections::HashSet::new);
         if !set.insert(key.clone()) {
             return Err(format!("{store} already has an upload in progress for {file}"));
         }
-        Ok(Self(Some(key)))
+        self.0.push(key);
+        Ok(())
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for UploadReservation {
     fn drop(&mut self) {
-        if let Some(key) = self.0.take() {
+        if !self.0.is_empty() {
             let mut guard = ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(set) = guard.as_mut() {
-                set.remove(&key);
+                for key in self.0.drain(..) {
+                    set.remove(&key);
+                }
             }
         }
     }
@@ -836,7 +894,8 @@ fn share_work(
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
     let path = target(s, p, &name_hint, ext)?;
     let store_snapshot = selected_store(s, p);
-    reject_if_upload_active(&path)?;
+    let cached_canon = store_snapshot.as_ref().and_then(|(_, sp)| cached_store_canonical_key(sp, Path::new(&path)));
+    reject_if_upload_active(&path, cached_canon)?;
     if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
         return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
     }
@@ -882,6 +941,8 @@ fn share_work(
             ((name, bytes, source), None)
         };
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let canonical_key = canonical_parent_key(Path::new(&path));
+        reject_if_upload_active(&path, canonical_key.clone())?;
         let byte_len = bytes.len();
         let file = rustgis_data::io::stage_atomic(Path::new(&path), &bytes).map_err(|e| super::exports::io_error(&e, &path))?;
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -908,7 +969,7 @@ fn share_work(
                 return Err(format!("shared item {expected_id} was removed or replaced before the update finished"));
             }
             revalidate_store(s, store_snapshot.as_ref())?;
-            reject_if_upload_active(&path)?;
+            reject_if_upload_active(&path, canonical_key)?;
             if let Some(other_item) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
                 return Err(format!(
                     "{path} already holds the shared {} '{}'; choose another name or path",
@@ -1043,14 +1104,18 @@ fn save_web_link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Wo
 #[cfg(not(target_arch = "wasm32"))]
 fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
     let UploadTarget { dest, store, store_path } = upload_target(&s.input_context(), p)?;
+    let cached_canon = cached_store_canonical_key(&store_path, &dest);
     let store_snapshot = (store.clone(), store_path);
     let src = ps(p, "path").ok_or("path is required")?.to_string();
     let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
     check_shared_room(s)?;
-    let reservation = UploadReservation::reserve(&dest, &store, &file)?;
+    let mut reservation = UploadReservation::reserve(&dest, cached_canon, &store, &file)?;
     Ok(Box::new(move || {
         use std::io::{Read, Write};
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        if let Some(canon_key) = canonical_parent_key(&dest) {
+            reservation.add_key(canon_key, &store, &file)?;
+        }
         let from = rustgis_data::provenance::open(&src).map_err(|e| rustgis_data::DataError::Io(e).with_context(&src))?;
         let len = from.metadata().map_err(|e| rustgis_data::DataError::Io(e).with_context(&src))?.len();
         if len > MAX_UPLOAD {
@@ -1118,7 +1183,7 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
             let mut recorded_id = 0u32;
             let path_for_edit = path.clone();
             check_shared_room(s)?;
-            {
+            let leftover_tmp = {
                 let _probe = rustgis_analysis::control::install_progress(control);
                 staged.commit_new().map_err(|e| {
                     if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -1126,8 +1191,8 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
                     } else {
                         super::exports::io_error(&e, dest.display())
                     }
-                })?;
-            }
+                })?
+            };
             if let Err(e) = share_edit(s, "Upload File", |s| {
                 make_room(s)?;
                 recorded_id = s.project.shared.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
@@ -1147,6 +1212,12 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
             }) {
                 let _ = std::fs::remove_file(&dest);
                 return Err(e);
+            }
+            if let Some(leftover) = leftover_tmp {
+                s.notify(
+                    format!("Uploaded to {path}, but temporary file {} could not be removed; remove it by hand", leftover.display()),
+                    false,
+                );
             }
             *answer = json!({"item": recorded_id, "path": path, "bytes": bytes});
             Ok(())
@@ -1219,6 +1290,8 @@ fn data_store(s: &mut Session, p: &Value) -> CmdResult {
         if s.project.data_stores.len() >= MAX_ITEMS {
             return Err("too many data stores".into());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        cache_store_canonical(path);
         s.project.data_stores.push(DataStore { name, path: path.to_string(), this_session: true });
     }
     Ok(json!({"stores": s.project.data_stores}))
@@ -1269,7 +1342,7 @@ fn upload(s: &mut Session, p: &Value) -> CmdResult {
     let src = ps(p, "path").ok_or("path is required")?;
     let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
     #[cfg(not(target_arch = "wasm32"))]
-    let _reservation = UploadReservation::reserve(&dest, &store, &file)?;
+    let _reservation = UploadReservation::reserve(&dest, canonical_parent_key(&dest), &store, &file)?;
     // A file of that name in the store (another upload, or a share) is never overwritten.
     if dest.exists() {
         return Err(format!("{store} already has a file named {file}"));
@@ -3049,10 +3122,19 @@ mod tests {
         let equiv_conflict =
             s.run("share.webStyle", &json!({"layer": "Places", "path": equiv_dest.to_string_lossy().as_ref()})).unwrap_err();
         assert!(equiv_conflict.contains("upload in progress"), "{equiv_conflict}");
-        let sync_upload_conflict =
-            s.run("share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"})).unwrap_err();
+        let sync_upload_conflict = s.run("share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"})).unwrap_err();
         assert!(sync_upload_conflict.contains("upload in progress"), "{sync_upload_conflict}");
         let _ = std::fs::remove_dir(&sub);
+        #[cfg(unix)]
+        {
+            let alias = dir.join("store_alias");
+            std::os::unix::fs::symlink(&store_dir, &alias).unwrap();
+            let alias_dest = alias.join("Places.json");
+            let alias_conflict =
+                s.run("share.webStyle", &json!({"layer": "Places", "path": alias_dest.to_string_lossy().as_ref()})).unwrap_err();
+            assert!(alias_conflict.contains("upload in progress"), "{alias_conflict}");
+            let _ = std::fs::remove_file(&alias);
+        }
 
         // Complete the worker, then unregister the data store before landing: commit must refuse
         // and clean up the staged file.
