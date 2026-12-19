@@ -128,7 +128,8 @@ impl SegIndex {
         if items.is_empty() {
             return Ok(Self { nodes: Vec::new(), order: Vec::new(), wrapped });
         }
-        let mut tree_nodes = Vec::with_capacity((items.len() / SEG_LEAF_MAX).saturating_mul(2).saturating_add(4));
+        let max_nodes = (items.len() / (SEG_LEAF_MAX / 2).max(1)).saturating_mul(2).saturating_add(4);
+        let mut tree_nodes = Vec::with_capacity(max_nodes);
         // Iterative top-down build with median split on the widest axis (zero recursion).
         let mut order = Vec::with_capacity(items.len());
         struct Task {
@@ -236,7 +237,7 @@ impl SegIndex {
 /// Computes connected component labels for every node in `adj_offsets`/`adj_edges` in O(V + E).
 fn compute_components(node_count: usize, adj_offsets: &[u32], adj_edges: &[AdjEdge]) -> Result<Vec<u32>, String> {
     let mut comp = vec![u32::MAX; node_count];
-    let mut queue = Vec::new();
+    let mut queue = Vec::with_capacity(node_count);
     let mut next_id = 0u32;
     let mut pace = crate::control::Pace::default();
     for start in 0..node_count {
@@ -787,12 +788,15 @@ impl Network {
             .saturating_add(segs.capacity().saturating_mul(size_of::<Segment>()))
             .saturating_add(lines.capacity().saturating_mul(size_of::<(usize, f64)>()));
         let comp_retained = nodes.len().saturating_mul(size_of::<u32>());
+        // `compute_components` pre-reserves `queue` to `nodes.len()`, so no growth slack occurs.
         let comp_peak = comp_retained.saturating_add(nodes.len().saturating_mul(size_of::<usize>()));
-        let index_nodes = (segs.len() / SEG_LEAF_MAX).saturating_mul(2).saturating_add(4);
+        // Median splits produce leaves of at least `SEG_LEAF_MAX / 2` items; reserve the exact
+        // upper bound and budget 2x for worst-case Vec growth slack if unbalanced.
+        let index_nodes_cap = (segs.len() / (SEG_LEAF_MAX / 2).max(1)).saturating_mul(2).saturating_add(4);
         let index_peak = segs
             .len()
             .saturating_mul(size_of::<(u32, [f32; 4])>())
-            .saturating_add(index_nodes.saturating_mul(size_of::<SegNode>()))
+            .saturating_add(index_nodes_cap.saturating_mul(2).saturating_mul(size_of::<SegNode>()))
             .saturating_add(segs.len().saturating_mul(size_of::<u32>()));
         let build_peak = csr_bytes.saturating_add(comp_peak.max(comp_retained.saturating_add(index_peak)));
         let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);

@@ -390,12 +390,19 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
     let chunk_size = seg_count.div_ceil(threads).max(1);
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0usize;
+    let mut pace = crate::control::Pace::default();
     while start < seg_count {
+        if pace.stop(4096) {
+            return Err(crate::control::Cancelled.into());
+        }
         let mut end = (start + chunk_size).min(seg_count);
         if end < seg_count
             && let Some(prev_row) = graph.segment(end - 1).map(|s| s.row)
         {
             while end < seg_count && graph.segment(end).is_some_and(|s| s.row == prev_row) {
+                if pace.stop(4096) {
+                    return Err(crate::control::Cancelled.into());
+                }
                 end += 1;
             }
         }
@@ -520,6 +527,15 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
     let per_origin = count.map_or(destinations.len(), |n| n.min(destinations.len()));
     let (graph, unit_m) = (&net.graph, net.unit_m);
     let limit = cutoff.map_or(f64::INFINITY, |c| c * unit_m);
+    let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
+    // Conservative pre-allocation check for the destination index (`at_node`, `on_segment`, and
+    // component maps) so millions of destinations refuse cleanly before allocating past `budget`.
+    let dest_index_est = destinations.len().saturating_mul(2 * size_of::<(usize, f64)>() + size_of::<usize>() + 48);
+    if graph.bytes().saturating_add(dest_index_est) >= budget {
+        return Err(format!(
+            "{TOOL}: the destinations exceed the memory budget for the OD matrix; filter destinations or clip the network first"
+        ));
+    }
     // The destinations at each end of their segments, on each segment, and grouped by connected
     // component: a search skips disconnected components outright, stops as soon as every target
     // node in the origin's component is settled, and stops early for `count` once `per_origin`
@@ -566,10 +582,14 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
         // `count` without `cutoff` adds per-origin `best_known` HashMap and `top_k` BTreeSet state.
         + if cutoff.is_none() && count.is_some() { 64 } else { 0 };
     let scratch = Search::bytes(graph).saturating_add(destinations.len().saturating_mul(per_destination));
-    let budget = rustgis_data::memory::planned(256 << 20, usize::MAX, 1);
     let fixed = graph.bytes().saturating_add(dest_index_bytes);
     let room = budget.saturating_sub(fixed);
-    let fits = (room / scratch.max(1)).max(1);
+    // Admit extra worker threads only while room for the output rows (or at least one row when
+    // single-threaded fits) remains, so multi-threading never fails a request that fits on 1 thread.
+    let single_pairs = od_max_pairs(budget, fixed.saturating_add(scratch));
+    let reserve_rows = origins.len().saturating_mul(per_origin).min(single_pairs).saturating_mul(OD_PAIR_BYTES);
+    let thread_room = room.saturating_sub(reserve_rows);
+    let fits = (thread_room / scratch.max(1)).max(1);
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_each(origins.len(), 2, scratch)).min(fits).max(1);
     let max_pairs = od_max_pairs(budget, fixed.saturating_add(scratch.saturating_mul(threads)));
     if max_pairs == 0 {
@@ -706,19 +726,22 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
             }
             // Millions of destinations may be reached: Cancel is looked at between them.
             let mut row: Vec<(usize, f64, f64)> = Vec::new();
+            let mut non_finite = 0usize;
             for j in candidates {
                 crate::control::check()?;
                 let Some((_, d)) = destinations.get(j) else { continue };
                 let (cost, length) = graph.reach(search, o, d);
                 if cost.is_finite() && cost <= limit {
                     row.push((j, cost, length));
+                } else if !cost.is_finite() {
+                    non_finite += 1;
                 }
             }
             // Counted before the cheapest few are kept: those beyond them are reached. When `cutoff`
-            // is absent or early-stop halted before `limit`, connected component counts give the
-            // exact unreachable pair count without needing to settle every reachable destination.
+            // is absent or early-stop halted before `limit`, connected component counts plus any
+            // non-finite route costs give the unreachable count without settling every destination.
             let unreached = if cutoff.is_none() || stopped_for_count {
-                destinations.len().saturating_sub(comp_dests)
+                destinations.len().saturating_sub(comp_dests).saturating_add(non_finite)
             } else {
                 destinations.len().saturating_sub(row.len())
             };
@@ -1811,7 +1834,8 @@ mod tests {
                 .unwrap();
         let cutoff_only =
             od_cost_matrix(&inputs, &json!({"network": "roads", "origins": "pts", "destinations": "pts", "cutoff": 0.6})).unwrap();
-        let unreached_msg = |r: &ToolResult| r.messages.iter().find(|m| m.contains("within")).cloned();
+        let unreached_msg = |r: &ToolResult| r.messages.iter().find(|m| m.contains("cost more than")).cloned();
+        assert!(unreached_msg(&both_limited).is_some(), "expected cutoff unreached notice: {:?}", both_limited.messages);
         assert_eq!(unreached_msg(&both_limited), unreached_msg(&cutoff_only), "{:?} vs {:?}", both_limited.messages, cutoff_only.messages);
         // Memory-based cap scales down below MAX_PAIRS on constrained memory budgets.
         assert_eq!(od_max_pairs(1024 * OD_PAIR_BYTES, 0), 1024);
