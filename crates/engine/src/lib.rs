@@ -865,6 +865,7 @@ const MAX_LOSS_NOTICE_KINDS: usize = 32;
 
 /// The file a project belongs to, which undo restores with it.
 #[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 struct ProjectFiles {
     identity: u64,
     path: Option<PathBuf>,
@@ -4563,7 +4564,7 @@ impl Session {
             );
         } else if render::rustgis_tiles::cache::take_public_only_spilled() {
             self.warn(
-                "web addresses: RustGIS moved older internet-only restrictions into a compact filter to keep memory bounded; until restart, an unrelated local address could rarely be treated as internet-only",
+                "web addresses: RustGIS moved older internet-only restrictions into a compact filter to keep memory bounded; until restart, other paths on hosts with spilled templates (and rarely an unrelated local address) are held to the internet",
             );
         }
         let dropped_named = render::rustgis_tiles::cache::take_named_templates_dropped();
