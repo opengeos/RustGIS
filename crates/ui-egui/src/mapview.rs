@@ -723,8 +723,8 @@ impl MapView {
             self.tile_errors.clear();
             self.drape = Default::default();
             // With their relays: what the old project's frames approximated on workers isn't the
-            // new one's.
-            self.tilt_drape = Default::default();
+            // new one's. The drape's mesh builds still take turns with the old project's.
+            self.tilt_drape = self.tilt_drape.for_another_project();
             self.tilt_settle.relay = Default::default();
             self.motion_frame.relay = Default::default();
             self.filling = false;

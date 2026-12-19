@@ -2,8 +2,8 @@
 //! once in bands (`render::render_tilt_drape`) is laid over the tilted ground as textured meshes,
 //! so a frame only moves vertices, as the globe's drape does; the sky above the horizon is a
 //! gradient. Extruded layers stand up over it in perspective as MapLibre's fill extrusions do:
-//! tessellated once, then projected, lit and ordered far to near for each view off the UI thread,
-//! the last mesh of the same drape placed for the camera meanwhile (see `Extruded`). Point markers stand
+//! tessellated once, then projected, lit and ordered far to near for each view; while the map
+//! pans or zooms that is done off the UI thread, the last mesh placed meanwhile (see `Extruded`). Point markers stand
 //! upright over it, facing the viewer, as in the settled frame. The exact frame is drawn again
 //! once the map settles. When the map moves past the drape, or tiles arrive, the next one is drawn
 //! off the UI thread from a copy of the map (it shares the features and caches) while the last one
@@ -56,15 +56,20 @@ struct Drape {
     markers: Vec<UprightMarker>,
     /// Which drape this is (counted up as each is shown): a mesh of its shapes says so.
     serial: u64,
+    /// The bytes its extrusion mesh may take while kept (see [`TiltDrape::keeps`]).
+    mesh_limit: usize,
 }
 
 /// The extruded features' mesh, kept between frames: built from one drape's shapes for one
-/// camera, place on screen and fog. A frame for that view paints it as it is; one for another
-/// view of the same drape places its vertices again for the new camera while the next mesh is
-/// built off the UI thread, as projecting, ordering and meshing every feature held the window
-/// for a second or more on a city's buildings. A mesh is placed only over the drape it was built
-/// from: another drape of the same map change may hold other features (zoomed past a layer's
-/// scale limit), so a drape drawn off the UI thread comes with its own (`Drawn::extruded`).
+/// camera, place on screen and fog. A frame for that view paints it as it is. One for the same
+/// drape panned or zoomed (the same pitch, bearing and size) places its vertices again for the
+/// new camera while the next mesh is built off the UI thread, as projecting, ordering and meshing
+/// every feature held the window for a second or more on a city's buildings. Any other change of
+/// view (tilting, turning, resizing) builds the mesh in the frame, as before: placed, the walls'
+/// light and the shadows would turn with the map. A mesh is placed only over the drape it was
+/// built from: another drape of the same map change may hold other features (zoomed past a
+/// layer's scale limit), so a drape drawn off the UI thread comes with its own
+/// (`Drawn::extruded`). One past its drape's planned limit isn't kept at all.
 struct Extruded {
     of: MeshOf,
     mesh: Arc<Mesh>,
@@ -94,12 +99,71 @@ impl PartialEq for MeshOf {
 }
 
 /// The extrusion mesh being built off the UI thread: for which view, its stop flag, and where it
-/// comes back (nothing when stopped).
+/// comes back (nothing when stopped). Dropped, its worker stops and what it sent goes with it.
 #[cfg(not(target_arch = "wasm32"))]
 struct MeshJob {
     of: MeshOf,
     stop: Stop,
     rx: std::sync::mpsc::Receiver<Option<Extruded>>,
+}
+
+/// The one extrusion mesh a process builds off the UI thread at a time, a mesh job's or a drape
+/// worker's: a build starts once the last has ended, one stopped included. The map view hands it
+/// from project to project ([`TiltDrape::for_another_project`]), so the old project's build ends
+/// before the new one's starts.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct MeshSlot(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MeshSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a build holds it.
+    fn busy(&self) -> bool {
+        *self.lock()
+    }
+
+    /// The slot, when no build holds it.
+    fn try_hold(&self) -> Option<MeshHeld> {
+        let mut busy = self.lock();
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(MeshHeld(self.clone()))
+    }
+
+    /// The slot, once the build holding it ends; `None` once `stop` is set first.
+    fn hold(&self, stop: &AtomicBool) -> Option<MeshHeld> {
+        let mut busy = self.lock();
+        while *busy {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            // A stop isn't signalled here: looked at a few times a second.
+            busy = match self.0.1.wait_timeout(busy, std::time::Duration::from_millis(20)) {
+                Ok((b, _)) => b,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        *busy = true;
+        Some(MeshHeld(self.clone()))
+    }
+}
+
+/// A build's hold on the [`MeshSlot`], given back when dropped (the build ended, or panicked).
+#[cfg(not(target_arch = "wasm32"))]
+struct MeshHeld(MeshSlot);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for MeshHeld {
+    fn drop(&mut self) {
+        *self.0.lock() = false;
+        self.0.0.1.notify_all();
+    }
 }
 
 /// A worker's stop flag, set when it is let go: a worker whose work nobody will take (its job
@@ -142,7 +206,7 @@ struct Drawn {
     archives: render::ArchiveRevision,
     /// The mesh of its extruded features for the view it was drawn for (at the origin, in that
     /// fog), built with it off the UI thread.
-    extruded: Option<(Rect, rustgis_engine::map::Rgba, Raised)>,
+    extruded: Option<(Rect, rustgis_engine::map::Rgba, Placeable)>,
 }
 
 /// The drape of the moving tilted map, kept between frames while the map doesn't change.
@@ -179,10 +243,15 @@ pub(crate) struct TiltDrape {
     /// The next one, being built.
     #[cfg(not(target_arch = "wasm32"))]
     mesh_job: Option<MeshJob>,
-    /// A mesh job stopped whose worker may still be building: no other starts until it ends, so
-    /// one worker builds at a time.
+    /// Taken by each build off the UI thread: one at a time in the process.
     #[cfg(not(target_arch = "wasm32"))]
-    mesh_let_go: Option<MeshJob>,
+    slot: MeshSlot,
+    /// The drape whose mesh went past its planned limit: built in each frame, as before, and not
+    /// kept.
+    too_big: Option<u64>,
+    /// Tests: the planned limit in place of the memory's.
+    #[cfg(test)]
+    mesh_limit: Option<usize>,
     /// The drape whose mesh a worker couldn't build (it panicked or wasn't started): built on the
     /// UI thread instead.
     #[cfg(not(target_arch = "wasm32"))]
@@ -196,6 +265,17 @@ pub(crate) struct TiltDrape {
 }
 
 impl TiltDrape {
+    /// The drape for another project, with its own relay. Its builds off the UI thread take turns
+    /// with this one's: dropped, this one's stops at its next look and ends before the new
+    /// project's starts.
+    pub fn for_another_project(&self) -> Self {
+        TiltDrape {
+            #[cfg(not(target_arch = "wasm32"))]
+            slot: self.slot.clone(),
+            ..Default::default()
+        }
+    }
+
     /// Lets go of the textures (the map no longer tilts), and of the drape being drawn.
     pub fn clear(&mut self) {
         self.drape = None;
@@ -205,7 +285,6 @@ impl TiltDrape {
             self.let_job_go();
             // A let-go worker already done needn't hold its map copy until the map tilts again.
             self.let_go_running();
-            self.mesh_let_go_running();
         }
     }
 
@@ -214,6 +293,30 @@ impl TiltDrape {
         self.extruded = None;
         #[cfg(not(target_arch = "wasm32"))]
         self.stop_mesh_job();
+    }
+
+    /// Whether `mesh` may be kept over the drape: what keeping it costs while the map moves (it,
+    /// a placed copy each frame and the next one being built, each about its size, with each
+    /// vertex's ground point and height) within the drape's planned limit.
+    fn keeps(&self, mesh: &Mesh) -> bool {
+        let vertex = std::mem::size_of::<Vertex>() + std::mem::size_of::<[f32; 2]>() + std::mem::size_of::<f32>();
+        let bytes = mesh.vertices.len().saturating_mul(vertex).saturating_add(mesh.indices.len().saturating_mul(4));
+        #[cfg(test)]
+        if let Some(limit) = self.mesh_limit {
+            return bytes.saturating_mul(3) <= limit;
+        }
+        self.drape.as_ref().is_some_and(|d| bytes.saturating_mul(3) <= d.mesh_limit)
+    }
+
+    /// Keeps `e` as the drape's mesh, unless it is past the drape's planned limit: then none is
+    /// kept, and each frame builds its own (`too_big`).
+    fn keep(&mut self, e: Extruded) {
+        if self.keeps(&e.mesh) {
+            self.extruded = Some(e);
+        } else {
+            self.too_big = Some(e.of.serial);
+            self.let_mesh_go();
+        }
     }
 
     /// Lets go of the drape being drawn; its worker draws on to the end (see the `let_go` field),
@@ -280,13 +383,22 @@ impl TiltDrape {
         map.leave_reads();
         // What the drape approximates goes to the relay of the project it is started for.
         let relay = self.relay.clone();
+        // The next drape comes with its own mesh: one being built for this one is stopped, and
+        // none starts until it lands (see `extrusions`).
+        self.stop_mesh_job();
+        let slot = self.slot.clone();
         self.start_with(ctx, key, move |stop| {
             let mut drawn = draw(&mut map, &view, max_side, key, tiles, time, &relay);
             // Its extruded features' mesh, for the view it is drawn for: the last drape's may
-            // hold other features, so it isn't placed over this one.
-            let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(view.width as f32, view.height as f32));
-            let (_, fog) = render::tilt_sky(&map);
-            drawn.extruded = extrusion_mesh(&drawn.shapes, rect, &view.camera, fog, stop).map(|r| (rect, fog, r));
+            // hold other features, so it isn't placed over this one. Built once the process's
+            // last build off the UI thread has ended.
+            if !drawn.shapes.is_empty()
+                && let Some(_held) = slot.hold(stop)
+            {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(view.width as f32, view.height as f32));
+                let (_, fog) = render::tilt_sky(&map);
+                drawn.extruded = extrusion_mesh(&drawn.shapes, rect, &view.camera, fog, stop).map(|r| (rect, fog, r));
+            }
             (drawn, map)
         })
     }
@@ -351,10 +463,13 @@ impl TiltDrape {
         let Drawn { key, ppp, camera, tiles, built, relief, shapes, markers, extruded, .. } = drawn;
         self.serials += 1;
         let serial = self.serials;
-        self.drape = Some(Drape { key, ppp, res: camera.res, tiles, built, bands, relief, shapes: Arc::new(shapes), markers, serial });
+        // Planned once a drape: it reads what the computer has free.
+        let mesh_limit = rustgis_engine::data::memory::planned(MESH_FLOOR, usize::MAX, 1);
+        let shapes = Arc::new(shapes);
+        self.drape = Some(Drape { key, ppp, res: camera.res, tiles, built, bands, relief, shapes, markers, serial, mesh_limit });
         if let Some((rect, fog, r)) = extruded {
             let of = MeshOf { serial, key, cam: camera, rect, fog };
-            self.extruded = Some(Extruded { of, mesh: Arc::new(r.mesh), ground: r.ground, up: r.up });
+            self.keep(Extruded { of, mesh: Arc::new(r.mesh), ground: r.ground, up: r.up });
         }
     }
 
@@ -362,6 +477,8 @@ impl TiltDrape {
     /// go of a job for an earlier one (an edit while it ran): its drape would be thrown away.
     #[cfg(not(target_arch = "wasm32"))]
     fn adopt(&mut self, ctx: &egui::Context, map: &mut Map, key: DrapeKey, drape_ppp: f32) {
+        // A drape let go that has come back (its map copy, perhaps its mesh) isn't kept.
+        self.let_go_running();
         // One begun before the drape shown was drawn (by `prepare`, on the UI thread) is older.
         if let Some(drawn) = self.take(map)
             && drawn.key == key
@@ -551,11 +668,13 @@ impl TiltDrape {
     }
 
     /// The extruded features standing on the drape in perspective, as one mesh (see
-    /// [`extrusion_mesh`]): the one kept for this view, or the last one of this drape placed for
-    /// it while the next is built off the UI thread. Placed, it holds what the last build held: a
-    /// feature that was past the view's reach or behind the eye then is missing until the next
-    /// lands. The browser, the first mesh of a drape drawn on the UI thread and one a worker
-    /// couldn't build are built here.
+    /// [`extrusion_mesh`]): the one kept for this view, or, when the map only panned or zoomed,
+    /// the last one of this drape placed for it while the next is built off the UI thread.
+    /// Placed, it holds what the last build held: a feature that was past the view's reach or
+    /// behind the eye then is missing until the next lands. Built here: the browser's, the first
+    /// mesh of a drape drawn on the UI thread, one for a view tilted, turned or resized (placed,
+    /// the walls' light and the shadows would turn with it), one past the drape's planned limit
+    /// (not kept) and one a worker couldn't build.
     fn extrusions(&mut self, ctx: &egui::Context, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba) -> Option<Arc<Mesh>> {
         let d = self.drape.as_ref()?;
         let of = MeshOf { serial: d.serial, key: d.key, cam: *cam, rect, fog };
@@ -574,9 +693,12 @@ impl TiltDrape {
             return (!e.mesh.indices.is_empty()).then(|| Arc::clone(&e.mesh));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.mesh_failed != Some(of.serial) && self.extruded.as_ref().is_some_and(|e| e.of.serial == of.serial && e.of.fog == of.fog) {
-            // One worker builds at a time. One that can't be started leaves the mesh to this frame.
-            if self.mesh_job.is_some() || self.mesh_let_go_running() || self.start_mesh(ctx, Arc::clone(&shapes), of) {
+        if self.mesh_failed != Some(of.serial)
+            && self.extruded.as_ref().is_some_and(|e| e.of.serial == of.serial && e.of.fog == of.fog && panned_or_zoomed(&e.of, &of))
+        {
+            // One build off the UI thread at a time; a drape being drawn comes with its own. One
+            // that can't be started leaves the mesh to this frame.
+            if self.mesh_job.is_some() || self.busy() || self.slot.busy() || self.start_mesh(ctx, Arc::clone(&shapes), of) {
                 let placed = self.extruded.as_ref().map(|last| place(last, rect, cam))?;
                 return (!placed.indices.is_empty()).then(|| Arc::new(placed));
             }
@@ -587,6 +709,9 @@ impl TiltDrape {
         if self.mesh_broken == Some(of.serial) {
             return None;
         }
+        // Built here, it is this view's: one being built for another isn't wanted.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stop_mesh_job();
         // A panic here, caught, isn't met again each frame (as the drape's `broken`).
         let built =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extrusion_mesh(&shapes, rect, cam, fog, &AtomicBool::new(false))));
@@ -596,7 +721,9 @@ impl TiltDrape {
         };
         let r = built?;
         let mesh = Arc::new(r.mesh);
-        self.extruded = Some(Extruded { of, mesh: Arc::clone(&mesh), ground: r.ground, up: r.up });
+        if self.too_big != Some(of.serial) {
+            self.keep(Extruded { of, mesh: Arc::clone(&mesh), ground: r.ground, up: r.up });
+        }
         (!mesh.indices.is_empty()).then_some(mesh)
     }
 
@@ -614,7 +741,7 @@ impl TiltDrape {
             Ok(built) => {
                 self.mesh_job = None;
                 if let Some(built) = built.filter(|_| self.extruded.as_ref().is_none_or(|e| e.of != *of)) {
-                    self.extruded = Some(built);
+                    self.keep(built);
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -626,28 +753,19 @@ impl TiltDrape {
         }
     }
 
-    /// Stops the mesh being built and lets go of it: its worker ends at its next look, and no
-    /// other starts until it has (see the `mesh_let_go` field).
+    /// Stops the mesh being built and lets go of it, with any mesh it has sent: its worker ends
+    /// at its next look, and no other build starts until it has (see [`MeshSlot`]).
     #[cfg(not(target_arch = "wasm32"))]
     fn stop_mesh_job(&mut self) {
+        // Dropped with it: the result's receiver, and whatever was sent to it.
         if let Some(job) = self.mesh_job.take() {
             job.stop.set();
-            self.mesh_let_go = Some(job);
         }
-    }
-
-    /// Whether the worker of a mesh job stopped is still building.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn mesh_let_go_running(&mut self) -> bool {
-        let running = self.mesh_let_go.as_ref().is_some_and(|j| matches!(j.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-        if !running {
-            self.mesh_let_go = None;
-        }
-        running
     }
 
     /// Starts building the mesh of `shapes` (those of the drape `of` names) for its view on a
-    /// worker, waking `ctx` when it is done. False when no thread could be started.
+    /// worker, waking `ctx` when it is done. False when no thread could be started; true too when
+    /// another build took the process's slot first (a later frame starts it).
     #[cfg(not(target_arch = "wasm32"))]
     fn start_mesh(&mut self, ctx: &egui::Context, shapes: Arc<Vec<ExtrudedShape>>, of: MeshOf) -> bool {
         self.start_mesh_with(ctx, of, move |stop| {
@@ -673,13 +791,17 @@ impl TiltDrape {
         if self.no_threads {
             return false;
         }
+        let Some(held) = self.slot.try_hold() else { return true };
         let (tx, rx) = std::sync::mpsc::channel();
         let (stop, flag) = Stop::new();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("rustgis-tilt-extrusions".into()).spawn(move || {
             // Without an answer (a panic) `take_mesh` finds the channel closed, before the frame
             // it wakes looks.
-            if let Ok(built) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&flag))) {
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&flag)));
+            // Given back before the frame wakes, so it can start the next.
+            drop(held);
+            if let Ok(built) = built {
                 let _ = tx.send(built);
             }
             drop(tx);
@@ -764,16 +886,20 @@ impl TiltDrape {
 /// How many features an extrusion mesh is built for between looks at its stop flag.
 const STOP_EVERY: usize = 512;
 
+/// The bytes a kept extrusion mesh plans for at least (in the browser, all it may take): see
+/// [`TiltDrape::keeps`].
+const MESH_FLOOR: usize = 64 << 20;
+
 /// A mesh with each vertex's ground point (ground px) and height above it (logical px at the
 /// camera's resolution), as [`Extruded`] keeps it.
 #[derive(Default)]
-struct Raised {
+struct Placeable {
     mesh: Mesh,
     ground: Vec<[f32; 2]>,
     up: Vec<f32>,
 }
 
-impl Raised {
+impl Placeable {
     /// Adds a vertex seen `at` on screen, standing `up` px above `ground`.
     fn vertex(&mut self, at: egui::Pos2, ground: (f64, f64), up: f64, color: Color32) {
         self.mesh.colored_vertex(at, color);
@@ -800,10 +926,16 @@ impl Raised {
 /// The extruded `shapes` standing on the drape in perspective for `cam` in `rect`, as one mesh:
 /// features far to near, each one's walls (facing the eye, lit by their facing and darker toward
 /// their foot, far first) then its roof; fading into `fog` with distance. Heights are each
-/// feature's own, in the camera's units at its place. With it, each vertex's ground point and
-/// height. `None` once `stop` is set: it looks every [`STOP_EVERY`] features, not within one, so
+/// feature's own, in the camera's units at its place. Each vertex's ground point and height come
+/// with it, to place it again. `None` once `stop` is set: it looks every [`STOP_EVERY`] features, not within one, so
 /// a feature with a very large outline is built whole before the next look.
-fn extrusion_mesh(shapes: &[ExtrudedShape], rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba, stop: &AtomicBool) -> Option<Raised> {
+fn extrusion_mesh(
+    shapes: &[ExtrudedShape],
+    rect: Rect,
+    cam: &Camera,
+    fog: rustgis_engine::map::Rgba,
+    stop: &AtomicBool,
+) -> Option<Placeable> {
     let stopped = |i: usize| i.is_multiple_of(STOP_EVERY) && stop.load(Ordering::Relaxed);
     let (w, h) = (rect.width() as f64, rect.height() as f64);
     let pos = |p: (f64, f64)| pos2(rect.min.x + p.0 as f32, rect.min.y + p.1 as f32);
@@ -834,7 +966,7 @@ fn extrusion_mesh(shapes: &[ExtrudedShape], rect: Rect, cam: &Camera, fog: rustg
         let up = (s.height / cam.res.max(1e-9)).clamp(0.0, 1e7 - foot);
         placed.push((s, depth, foot, up, to_ground(&s.rings), to_ground(&s.holes)));
     }
-    let mut out = Raised::default();
+    let mut out = Placeable::default();
     // Shadows on the ground first, under every feature.
     for (n, (s, _, foot, up, rings, holes)) in placed.iter().filter(|x| x.0.shadows).enumerate() {
         if stopped(n) {
@@ -909,12 +1041,19 @@ impl Eye {
     }
 }
 
-/// `last`'s mesh placed for `cam` in `rect`: each vertex's ground point, kept with the mesh, moved
-/// to `cam`'s frame and seen again in perspective at its height. The order of features and walls,
-/// the walls facing away, the cuts near the eye and, as the map turns, the direction shadows fall
-/// and the walls' light (both fixed to the screen) stay as they were built, until the mesh for
-/// this view lands; a triangle with a point now behind the eye is left out. A mesh whose ground
-/// points don't match its vertices (it shouldn't happen) places as nothing.
+/// Whether the view `to` is the view `from` panned or zoomed: the same pitch and bearing, and the
+/// same size on screen. Only then is a kept mesh placed (see [`place`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn panned_or_zoomed(from: &MeshOf, to: &MeshOf) -> bool {
+    from.rect.size() == to.rect.size() && Camera { center: to.cam.center, res: to.cam.res, ..from.cam } == to.cam
+}
+
+/// `last`'s mesh placed for `cam` in `rect`, the view it was built for panned or zoomed
+/// ([`panned_or_zoomed`]): each vertex's ground point, kept with the mesh, moved to `cam`'s frame
+/// and seen again in perspective at its height. The order of features and walls, the walls facing
+/// away and the cuts near the eye stay as they were built, until the mesh for this view lands; a
+/// triangle with a point now behind the eye is left out. A mesh whose ground points don't match
+/// its vertices (it shouldn't happen) places as nothing.
 #[cfg(not(target_arch = "wasm32"))]
 fn place(last: &Extruded, rect: Rect, cam: &Camera) -> Mesh {
     let n = last.mesh.vertices.len();
@@ -1662,6 +1801,11 @@ mod tests {
 
     /// A tilted map of a few raised blocks casting shadows, and its drape.
     fn blocks(ctx: &egui::Context) -> (Map, TiltDrape) {
+        blocks_in(ctx, TiltDrape::default())
+    }
+
+    /// [`blocks`], draped by `d`.
+    fn blocks_in(ctx: &egui::Context, mut d: TiltDrape) -> (Map, TiltDrape) {
         use rustgis_engine::data::{Dataset, Geometry, GeometryType};
         let mut m = tilted(55.0);
         let mut ds = Dataset::new("blocks", GeometryType::Polygon, vec![]);
@@ -1679,20 +1823,21 @@ mod tests {
         if let Some(l) = m.layer_mut(id) {
             l.extrusion = Some(rustgis_engine::map::effects::Extrusion { height: 60_000.0, shadows: true, ..Default::default() });
         }
-        let mut d = TiltDrape::default();
         assert!(d.prepare(ctx, &mut m, DrapeKey::new(0, 0), 0, 800.0, 600.0, 1.0, 0.0));
         (m, d)
     }
 
     /// Waits for the extrusion mesh being built to come back (the worker's own answer), leaving
-    /// it for the next frame to take.
+    /// it for the next frame to take; what it sent, to see whether it is kept.
     #[cfg(not(target_arch = "wasm32"))]
-    fn landed(d: &mut TiltDrape) {
+    fn landed(d: &mut TiltDrape) -> Option<std::sync::Weak<Mesh>> {
         let job = d.mesh_job.take().expect("a mesh is being built");
         let built = job.rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the mesh came back");
+        let sent = built.as_ref().map(|e| Arc::downgrade(&e.mesh));
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(built).expect("kept");
         d.mesh_job = Some(MeshJob { rx, ..job });
+        sent
     }
 
     /// The mesh of the drape's shapes built at once for `cam` in `rect`.
@@ -1712,69 +1857,57 @@ mod tests {
         // A frame that only paints again builds nothing.
         let again = d.extrusions(&ctx, rect, &m.camera, fog()).expect("kept");
         assert!(Arc::ptr_eq(&first, &again) && d.mesh_job.is_none());
-        // A small move of each kind: the last mesh, placed for the new view, stands where the new
+        // Panned or zoomed a little: the last mesh, placed for the new view, stands where the new
         // one will.
         let base = m.camera;
-        let nudges: [(&str, fn(&mut Camera), Rect); 5] = [
-            ("pan", |c| c.pan_px(12.0, -7.0), rect),
-            ("zoom", |c| c.res /= 1.05, rect),
-            ("pitch", |c| c.pitch += 1.0, rect),
-            ("bearing", |c| c.bearing += 1.5, rect),
-            ("size", |_| {}, Rect::from_min_size(pos2(3.0, 4.0), egui::vec2(790.0, 610.0))),
-        ];
-        for (what, nudge, at) in nudges {
+        let nudges: [(&str, fn(&mut Camera)); 2] = [("pan", |c| c.pan_px(12.0, -7.0)), ("zoom", |c| c.res /= 1.05)];
+        for (what, nudge) in nudges {
             let mut cam = base;
             nudge(&mut cam);
-            let placed = d.extrusions(&ctx, at, &cam, fog()).expect("placed");
+            let placed = d.extrusions(&ctx, rect, &cam, fog()).expect("placed");
             // Placed from the first view's mesh: the build it starts isn't taken.
             assert!(d.extruded.as_ref().is_some_and(|e| e.of.cam == base && e.of.rect == rect), "{what}");
             d.stop_mesh_job();
-            let exact = at_once(&d, at, &cam, fog());
+            let exact = at_once(&d, rect, &cam, fog());
             assert_eq!((placed.vertices.len(), placed.indices.len()), (exact.vertices.len(), exact.indices.len()), "{what}");
-            // Shadows fall away from a light fixed to the screen: turned, the placed ones keep the
-            // direction they were cast in.
-            let shadow = |v: &Vertex| what == "bearing" && (v.color.r(), v.color.g(), v.color.b()) == (0, 0, 0);
-            let off = placed
-                .vertices
-                .iter()
-                .zip(&exact.vertices)
-                .filter(|(a, _)| !shadow(a))
-                .map(|(a, b)| (a.pos - b.pos).length())
-                .fold(0.0_f32, f32::max);
+            let off = placed.vertices.iter().zip(&exact.vertices).map(|(a, b)| (a.pos - b.pos).length()).fold(0.0_f32, f32::max);
             assert!(off < 0.05, "{what}: placed {off} px from where it is built");
+            slot_free(&d);
         }
-        stopped_ended(&mut d);
-        // Each change of view: placed at once, built off the UI thread, and once that lands, the
-        // same mesh as one built at once.
-        let changes: [(&str, fn(&mut Camera), Rect); 5] = [
-            ("pan", |c| c.pan_px(200.0, 90.0), rect),
-            ("zoom", |c| c.res /= 1.6, rect),
-            ("pitch", |c| c.pitch = 40.0, rect),
-            ("bearing", |c| c.bearing = 75.0, rect),
-            ("size", |_| {}, Rect::from_min_size(pos2(10.0, 20.0), egui::vec2(640.0, 700.0))),
+        // Each change of view. Panned or zoomed: placed at once, built off the UI thread, and once
+        // that lands, the same mesh as one built at once. Tilted, turned or resized: built in the
+        // frame (placed, the walls' light and the shadows would turn with the map).
+        let changes: [(&str, fn(&mut Camera), Rect, bool); 5] = [
+            ("pan", |c| c.pan_px(200.0, 90.0), rect, true),
+            ("zoom", |c| c.res /= 1.6, rect, true),
+            ("pitch", |c| c.pitch = 40.0, rect, false),
+            ("bearing", |c| c.bearing = 75.0, rect, false),
+            ("size", |_| {}, Rect::from_min_size(pos2(10.0, 20.0), egui::vec2(640.0, 700.0)), false),
         ];
         let mut at = rect;
-        for (what, change, next) in changes {
-            // The last view's mesh is built first.
-            if d.mesh_job.is_some() {
-                landed(&mut d);
-            }
+        for (what, change, next, placed) in changes {
             let _ = d.extrusions(&ctx, at, &m.camera, fog());
-            assert!(d.mesh_job.is_none() && d.extruded.as_ref().is_some_and(|e| e.of.cam == m.camera && e.of.rect == at));
+            assert!(d.mesh_job.is_none() && d.extruded.as_ref().is_some_and(|e| e.of.cam == m.camera && e.of.rect == at), "{what}");
             change(&mut m.camera);
             at = next;
             let before = d.extruded.as_ref().map(|e| Arc::clone(&e.mesh));
-            assert!(d.extrusions(&ctx, at, &m.camera, fog()).is_some(), "{what}: placed");
-            assert!(d.mesh_job.is_some(), "{what}: built off the UI thread");
-            assert!(before.is_some_and(|b| d.extruded.as_ref().is_some_and(|e| Arc::ptr_eq(&b, &e.mesh))), "{what}: kept meanwhile");
-            landed(&mut d);
-            let built = d.extrusions(&ctx, at, &m.camera, fog()).expect("built");
-            assert!(d.mesh_job.is_none(), "{what}: nothing more to build");
-            assert_eq!(*built, at_once(&d, at, &m.camera, fog()), "{what}: the same mesh as one built at once");
+            let shown = d.extrusions(&ctx, at, &m.camera, fog()).expect("shown");
+            if placed {
+                assert!(d.mesh_job.is_some(), "{what}: built off the UI thread");
+                assert!(before.is_some_and(|b| d.extruded.as_ref().is_some_and(|e| Arc::ptr_eq(&b, &e.mesh))), "{what}: kept meanwhile");
+                let _ = landed(&mut d);
+                let built = d.extrusions(&ctx, at, &m.camera, fog()).expect("built");
+                assert!(d.mesh_job.is_none(), "{what}: nothing more to build");
+                assert_eq!(*built, at_once(&d, at, &m.camera, fog()), "{what}: the same mesh as one built at once");
+            } else {
+                assert!(d.mesh_job.is_none(), "{what}: built in the frame");
+                assert_eq!(*shown, at_once(&d, at, &m.camera, fog()), "{what}: the mesh for this view");
+                assert!(d.extruded.as_ref().is_some_and(|e| e.of.cam == m.camera && e.of.rect == at), "{what}: kept");
+            }
         }
         // Letting go of the drape lets go of the mesh and stops the one being built.
         m.camera.pan_px(40.0, 0.0);
-        let _ = d.extrusions(&ctx, rect, &m.camera, fog());
+        let _ = d.extrusions(&ctx, at, &m.camera, fog());
         let stop = d.mesh_job.as_ref().map(|j| Arc::clone(&j.stop.0)).expect("being built");
         d.clear();
         assert!(stop.load(Ordering::Relaxed) && d.extruded.is_none() && d.mesh_job.is_none());
@@ -1828,11 +1961,11 @@ mod tests {
         assert!(extrusion_mesh(&shapes, rect, &m.camera, fog(), &AtomicBool::new(true)).is_none());
     }
 
-    /// Waits for the worker of a mesh job stopped to end.
+    /// Waits for the build holding the process's slot (a mesh job stopped) to end.
     #[cfg(not(target_arch = "wasm32"))]
-    fn stopped_ended(d: &mut TiltDrape) {
+    fn slot_free(d: &TiltDrape) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while d.mesh_let_go_running() {
+        while d.slot.busy() {
             assert!(std::time::Instant::now() < end, "the stopped worker never ended");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for a stopped mesh worker to end
         }
@@ -1886,8 +2019,10 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &back) && d.mesh_job.is_none(), "its own mesh, nothing built");
     }
 
-    /// One mesh worker at a time: while a stopped one still builds, the view moving places the last
-    /// mesh and starts none; once it ends, the next starts.
+    /// One mesh build off the UI thread at a time in the process: while a stopped one still
+    /// builds, the view moving places the last mesh and starts none, in this project's drape or the
+    /// next project's, and a drape drawn off the UI thread waits for it to build its own; once it
+    /// ends, the next starts.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn one_extrusion_mesh_is_built_at_a_time() {
@@ -1905,9 +2040,46 @@ mod tests {
         m.camera.pan_px(30.0, 0.0);
         assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some(), "placed");
         assert!(d.mesh_job.is_none(), "none starts while the stopped one builds");
+        // Another project opened: its drape's builds wait for the old one's too.
+        let (mut m, mut d) = blocks_in(&ctx, d.for_another_project());
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        m.camera.pan_px(30.0, 0.0);
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some() && d.mesh_job.is_none(), "placed, none started");
+        let key = DrapeKey::new(0, 0);
+        assert!(d.prepare(&ctx, &mut m, key, 1, 800.0, 600.0, 1.0, 1.0) && d.busy());
+        std::thread::sleep(std::time::Duration::from_millis(100)); // test-wait: room for a drape worker that didn't wait to finish
+        let _ = d.take(&mut m);
+        assert!(d.busy(), "the drape worker waits to build its mesh");
         drop(release);
-        stopped_ended(&mut d);
-        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some() && d.mesh_job.is_some(), "the next starts once it ended");
+        let shown = d.drape.as_ref().map(|d| d.serial);
+        wait(&mut d, &ctx, &mut m, key, 1.0);
+        let serial = d.drape.as_ref().map(|d| d.serial);
+        assert!(serial != shown && d.extruded.as_ref().is_some_and(|e| Some(e.of.serial) == serial), "then builds its own");
+        // In the map's own fog, as the drape worker built it.
+        let sky = render::tilt_sky(&m).1;
+        m.camera.pan_px(30.0, 0.0);
+        assert!(d.extrusions(&ctx, rect, &m.camera, sky).is_some() && d.mesh_job.is_some(), "the next starts once it ended");
+    }
+
+    /// A mesh past its drape's planned limit isn't kept: each frame builds its own, as when no mesh
+    /// was kept.
+    #[test]
+    fn an_extrusion_mesh_past_its_planned_limit_is_built_each_frame_and_not_kept() {
+        let ctx = egui::Context::default();
+        let (mut m, mut d) = blocks(&ctx);
+        d.mesh_limit = Some(0);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let first = d.extrusions(&ctx, rect, &m.camera, fog()).expect("the blocks stand up");
+        assert_eq!(*first, at_once(&d, rect, &m.camera, fog()));
+        assert!(d.extruded.is_none(), "not kept");
+        let again = d.extrusions(&ctx, rect, &m.camera, fog()).expect("built again");
+        assert!(!Arc::ptr_eq(&first, &again));
+        m.camera.pan_px(30.0, 0.0);
+        let panned = d.extrusions(&ctx, rect, &m.camera, fog()).expect("built");
+        assert_eq!(*panned, at_once(&d, rect, &m.camera, fog()), "built for the view, not placed");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(d.mesh_job.is_none(), "in the frame");
+        assert!(d.extruded.is_none());
     }
 
     /// A mesh whose worker panicked, or couldn't be started, is built in the frame, for that drape
@@ -1942,8 +2114,8 @@ mod tests {
         assert_eq!(*built, at_once(&d, rect, &m.camera, fog()), "the mesh for this view, not the last placed");
     }
 
-    /// A drape with nothing in it lets go of the extrusion mesh and stops the one being built; so
-    /// does dropping the drape (another project opened).
+    /// A drape with nothing in it lets go of the extrusion mesh and stops the one being built, with
+    /// a mesh it has sent; so does dropping the drape (another project opened).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_drape_let_go_stops_its_extrusion_mesh() {
@@ -1958,6 +2130,7 @@ mod tests {
         };
         let (mut m, mut d) = blocks(&ctx);
         let stop = building(&mut d, &mut m);
+        let sent = landed(&mut d).expect("a mesh sent");
         let (copy, cam) = (m.clone(), m.camera);
         assert!(d.start_with(&ctx, key, move |_| (nothing(key, cam), copy)));
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1967,6 +2140,7 @@ mod tests {
             d.warm(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.1);
         }
         assert!(d.drape.is_none() && d.extruded.is_none() && d.mesh_job.is_none() && stop.load(Ordering::Relaxed));
+        assert!(sent.upgrade().is_none(), "the mesh it sent isn't kept");
         let (mut m, mut d) = blocks(&ctx);
         let stop = building(&mut d, &mut m);
         drop(d);
