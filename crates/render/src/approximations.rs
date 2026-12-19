@@ -552,8 +552,6 @@ fn flush_stray_lines() {
     }
 }
 
-/// Counts distinct unavailable glyphs actually omitted from text or replaced by a marker's
-/// fallback shape. Deduplication also prevents halos and repeated painting from inflating counts.
 /// Formats a [`LossCode::DroppedGlyph`] notice for `subject` with the same wording and
 /// 256-character cap as renderer-recorded glyph notices, or `None` if `chars` is empty (#4992).
 pub fn missing_glyphs_note(subject: &str, chars: impl IntoIterator<Item = char>) -> Option<Note> {
@@ -565,6 +563,8 @@ pub fn missing_glyphs_note(subject: &str, chars: impl IntoIterator<Item = char>)
     Some(Detail::Glyphs { subject: subject.to_string(), missing }.into_note())
 }
 
+/// Counts distinct unavailable glyphs actually omitted from text or replaced by a marker's
+/// fallback shape. Deduplication also prevents halos and repeated painting from inflating counts.
 pub(crate) fn missing_glyphs(chars: impl IntoIterator<Item = char>) {
     MISSING_GLYPHS.with(|pending| {
         if let Some(missing) = pending.borrow_mut().as_mut() {

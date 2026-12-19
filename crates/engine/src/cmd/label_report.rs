@@ -356,7 +356,7 @@ fn count(job: Job) -> Result<(Value, usize, usize, Vec<Note>), String> {
     let wanted: Vec<&Layer> = map.layers.iter().filter(|l| layers.contains(&l.id)).collect();
     let wanted_at: HashMap<u32, usize> = wanted.iter().enumerate().map(|(at, l)| (l.id, at)).collect();
     let mut names: BTreeMap<(usize, usize, u64), Name> = BTreeMap::new();
-    let mut missing_by_layer: Vec<Vec<char>> = vec![Vec::new(); wanted.len()];
+    let mut missing_by_layer: Vec<std::collections::BTreeSet<char>> = vec![std::collections::BTreeSet::new(); wanted.len()];
     let place_of = |key: LabelKey| wanted_at.get(&key.0).map(|&at| (at, key.2, key.1));
     for (i, p) in census.placed.iter().enumerate() {
         if i.is_multiple_of(1024) {
