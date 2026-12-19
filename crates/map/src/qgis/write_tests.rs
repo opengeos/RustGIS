@@ -656,7 +656,8 @@ fn fills_under_no_fill_and_small_dots_are_written_as_drawn() {
     // A class switched off drawing nothing under No Fill is written switched off.
     if let Renderer::Unique { off, classes, .. } = &mut l.renderer {
         off.insert("a".into());
-        classes[0].1 = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..a };
+        // (Its own fill opaque: No Fill's transparent fill takes its place.)
+        classes[0].1 = Symbol { fill: Rgba::rgb(200, 0, 0), stroke: Rgba::TRANSPARENT, ..a };
     }
     assert!(write_style(&l).unwrap().text.contains("<category value=\"a\" label=\"a\" symbol=\"0\" render=\"false\""));
     assert!(written.notes.is_empty(), "{:?}", codes(&written));
