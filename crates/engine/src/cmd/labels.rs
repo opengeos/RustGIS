@@ -2127,24 +2127,26 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     };
     #[cfg(not(target_arch = "wasm32"))]
     let recorded_built = recording.then(|| built.clone());
-    let (out, new_id) = land(s, id, built)?;
+    let (out, _new_id) = land(s, id, built)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let (Some((worker_id, worker_instance)), Some(live_instance)) =
-        (worker_created, s.map().layer(new_id).map(rustgis_map::Layer::instance_id))
     {
-        super::gp::bind_replayed_layer(s, map_instance, worker_id, worker_instance, new_id, live_instance);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let (Some(stamp), Some(built)) = (stamp, recorded_built) {
-        let created_layer = s.map().layer(new_id).map(|l| (new_id, l.instance_id()));
-        let created = created_layer.map(|(lid, inst)| (map_instance, lid, inst)).into_iter().collect();
-        super::gp::record_read_with_layers(
-            s,
-            "labels.convert",
-            p,
-            ConvertAhead { stamp, asked: given.name, built: Ok(built), approximated, created_layer },
-            created,
-        );
+        let new_id = _new_id;
+        if let (Some((worker_id, worker_instance)), Some(live_instance)) =
+            (worker_created, s.map().layer(new_id).map(rustgis_map::Layer::instance_id))
+        {
+            super::gp::bind_replayed_layer(s, map_instance, worker_id, worker_instance, new_id, live_instance);
+        }
+        if let (Some(stamp), Some(built)) = (stamp, recorded_built) {
+            let created_layer = s.map().layer(new_id).map(|l| (new_id, l.instance_id()));
+            let created = created_layer.map(|(lid, inst)| (map_instance, lid, inst)).into_iter().collect();
+            super::gp::record_read_with_layers(
+                s,
+                "labels.convert",
+                p,
+                ConvertAhead { stamp, asked: given.name, built: Ok(built), approximated, created_layer },
+                created,
+            );
+        }
     }
     Ok(out)
 }
