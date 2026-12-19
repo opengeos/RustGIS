@@ -337,3 +337,43 @@ fn a_large_hidden_extent_fills_between_limb_samples() {
     let pm = canvas.into_pixmap();
     assert!(pm.pixel(x, y).unwrap().blue() > 0, "pixel {inside} px inside the limb is clear");
 }
+
+/// An extent outline on a globe overview bisects visible/invisible transitions right up to the
+/// globe rim and draws a flat-source chord whose endpoints both lie behind the horizon (#2643).
+#[test]
+fn globe_outline_bisects_horizon_crossings_and_flat_chords() {
+    let mut map = Map::new("overview");
+    map.set_projection(rustgis_map::Projection::Globe);
+    let camera = rustgis_map::layout::frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0);
+    let view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+    let g = rustgis_map::globe::Globe::new(&view.camera, view.width, view.height);
+    let (cx, cy) = g.center();
+    let radius = g.disc_radius();
+
+    // 1. Coarse two-sample edge crossing from centre (0,0) to behind horizon (120,0) must reach
+    //    within 2 px of the right rim rather than stopping at the centre.
+    let crossing = [Some(Coord::new(0.0, 0.0)), Some(Coord::new(120.0, 0.0))];
+    let mut canvas = Canvas::new(600, 600).unwrap();
+    super::super::frame::outline_lonlat(&mut canvas, &map, &view, &crossing, false, Rgba::rgb(255, 0, 0), 2.0);
+    let pm = canvas.into_pixmap();
+    let max_r = (0..600u32)
+        .flat_map(|y| (0..600u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| pm.pixel(x, y).is_some_and(|p| p.red() > 0))
+        .map(|(x, y)| (f64::from(x) + 0.5 - cx).hypot(f64::from(y) + 0.5 - cy))
+        .fold(0.0f64, f64::max);
+    assert!(radius - max_r <= 2.5, "stroke stopped too far from globe rim: max_r={max_r}, radius={radius}");
+
+    // 2. Chord across the globe: both endpoints (-85, 20) and (85, 20) lie behind the globe
+    //    horizon (horizon = 1/6, cos(20)*cos(85) = 0.082), while their short arc crosses the
+    //    visible side at (0, 20).
+    let chord = [Some(Coord::new(-85.0, 20.0)), Some(Coord::new(85.0, 20.0))];
+    assert!(g.forward(Coord::new(-85.0, 20.0)).is_none());
+    assert!(g.forward(Coord::new(85.0, 20.0)).is_none());
+    let (mx, my) = g.forward(Coord::new(0.0, 20.0)).expect("midpoint is visible");
+    let mut canvas = Canvas::new(600, 600).unwrap();
+    super::super::frame::outline_lonlat(&mut canvas, &map, &view, &chord, false, Rgba::rgb(255, 0, 0), 2.0);
+    let pm = canvas.into_pixmap();
+    let hit_mid =
+        (-2..=2).any(|dy| (-2..=2).any(|dx| pm.pixel((mx as i32 + dx) as u32, (my as i32 + dy) as u32).is_some_and(|p| p.red() > 0)));
+    assert!(hit_mid, "visible chord between two behind-horizon samples must be drawn through ({mx}, {my})");
+}

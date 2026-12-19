@@ -1447,28 +1447,50 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
             pb.line_to(x, y);
         }
     };
+    let short_lerp = |a: Coord, b: Coord, t: f64| {
+        let d = (b.x - a.x + 540.0).rem_euclid(360.0) - 180.0;
+        Coord::new(a.x + d * t, a.y + (b.y - a.y) * t)
+    };
+    let bisect = |mut inside: Coord, mut outside: Coord, mut found: Option<(f64, f64)>| {
+        for _ in 0..24 {
+            let mid = short_lerp(inside, outside, 0.5);
+            match project(mid) {
+                Some(point) => (inside, found) = (mid, Some(point)),
+                None => outside = mid,
+            }
+        }
+        found
+    };
     let mut previous: Option<(Coord, Option<(f64, f64)>)> = None;
     for &c in ring {
         let at = c.and_then(project);
-        if globe.is_none()
-            && let (Some((last, last_at)), Some(c)) = (previous, c)
-            && last_at.is_some() != at.is_some()
-        {
-            // Reach the overview's projection boundary, rather than stop at the last sample
-            // inside it (#2433). Keep the valid side of 24 halvings, as frame_outline_lonlat
-            // does for the source frame's boundary. An explicit gap never enters this search.
-            let (mut inside, mut outside, mut found) = if last_at.is_some() { (last, c, last_at) } else { (c, last, at) };
-            for _ in 0..24 {
-                // Samples can straddle ±180° on a regional projection without a wrapping edge:
-                // follow their short arc rather than bisect across the other side of the map.
-                let lon = inside.x + ((outside.x - inside.x + 540.0).rem_euclid(360.0) - 180.0) / 2.0;
-                let mid = Coord::new(lon, (inside.y + outside.y) / 2.0);
-                match project(mid) {
-                    Some(point) => (inside, found) = (mid, Some(point)),
-                    None => outside = mid,
+        if let (Some((last, last_at)), Some(c)) = (previous, c) {
+            if last_at.is_some() != at.is_some() {
+                // Reach the overview's projection boundary or globe rim, rather than stop at the
+                // last sample inside it (#2433, #2643). Keep the valid side of 24 halvings.
+                let (inside, outside, found) = if last_at.is_some() { (last, c, last_at) } else { (c, last, at) };
+                push(bisect(inside, outside, found));
+            } else if globe.is_some() && last_at.is_none() && at.is_none() {
+                // Chord case (#2643): two consecutive samples behind a zoomed globe's horizon can
+                // still span a visible arc across the disc; sample interior points and bisect both
+                // rim crossings.
+                let probes = [0.25, 0.5, 0.75];
+                let visible: Vec<(Coord, (f64, f64))> = probes
+                    .into_iter()
+                    .filter_map(|t| {
+                        let p = short_lerp(last, c, t);
+                        project(p).map(|pt| (p, pt))
+                    })
+                    .collect();
+                if let (Some(&(first_c, first_at)), Some(&(last_c, end_at))) = (visible.first(), visible.last()) {
+                    push(bisect(first_c, last, Some(first_at)));
+                    for &(_, pt) in &visible {
+                        push(Some(pt));
+                    }
+                    push(bisect(last_c, c, Some(end_at)));
+                    push(None);
                 }
             }
-            push(found);
         }
         push(at);
         previous = c.map(|c| (c, at));
