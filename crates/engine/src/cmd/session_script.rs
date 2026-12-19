@@ -131,11 +131,12 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
     }
     // The script starts from nothing when the first command it runs replaces the project (new,
     // open, a template); else it starts in the project open before the log's first command.
-    let first_run = s.log.entries().zip(&steps).find_map(|(e, step)| match step {
-        Step::Run { cmd, .. } => Some((e, cmd)),
-        _ => None,
+    let first_run = steps.iter().find_map(|step| match step {
+        Step::Run { cmd, .. } => Some(cmd.clone()),
+        Step::Lines(script) => script.lines().filter_map(crate::parameters::script_line).find_map(Result::ok).map(|(id, _)| id),
+        Step::Comment { .. } | Step::Note(_) => None,
     });
-    let starts_new = first_run.is_none_or(|(_, cmd)| super::spec(cmd).is_some_and(|c| c.effects.contains(crate::policy::Effect::Replaces)));
+    let starts_new = first_run.is_none_or(|cmd| super::spec(&cmd).is_some_and(|c| c.effects.contains(crate::policy::Effect::Replaces)));
     let first = s.log.entries().find(|e| !matches!(e.command.as_str(), "project.logCommands" | "project.clearLog"));
     // That project's file, when it is known: the open one's, when no command since replaced the
     // project or saved it to another file (else the file it started from isn't known).
@@ -161,8 +162,10 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
                 commands += 1;
             }
             None => {
-                let open = written(format, "project.open", &json!({"path": "…"}));
-                body.push_str(&format!("# {open}\n# (fill in the file it was saved as then, or run the script in that project)"));
+                for l in written(format, "project.open", &json!({"path": "…"})).lines() {
+                    body.push_str(&format!("# {l}\n"));
+                }
+                body.push_str("# (fill in the file it was saved as then, or run the script in that project)");
             }
         }
         body.push('\n');

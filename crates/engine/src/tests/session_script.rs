@@ -120,6 +120,20 @@ fn a_session_script_says_what_it_leaves_out() {
     s.log.push(LogEntry { command: "project.saveAs".into(), params: json!({"path": "/data/Copy.rgis"}), ..entry(0) });
     let text = s.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
     assert!(text.lines().any(|l| l == "# project.open {\"path\":\"…\"}") && text.contains("its file isn't known"), "{text}");
+    // In Python, every line of the call is commented out.
+    let python = s.run("project.sessionScript", &json!({})).unwrap()["text"].as_str().unwrap().to_string();
+    let open = python.lines().position(|l| l.contains("\"project.open\"")).unwrap();
+    assert!(python.lines().skip(open).take_while(|l| !l.contains("fill in")).all(|l| l.starts_with('#')), "{python}");
+    // A script the session ran first is its lines: the first of them decides where it starts.
+    let mut lines = Session::new(Project::default());
+    lines.path = Some(std::path::PathBuf::from("/data/Survey.rgis"));
+    lines.log.push(LogEntry {
+        command: "script.run".into(),
+        params: json!({"script": "# first\nlayer.transparency {\"layer\":\"Cities\",\"value\":50}"}),
+        ..entry(0)
+    });
+    let text = lines.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.lines().any(|l| l == "project.open {\"path\":\"/data/Survey.rgis\"}"), "{text}");
     // A log whose first command replaces the project (a template too) starts from nothing.
     let mut template = Session::new(Project::default());
     template.log.push(LogEntry { command: "project.fromTemplate".into(), params: json!({"path": "/t/a.rgistemplate"}), ..entry(0) });
@@ -205,7 +219,7 @@ fn a_session_script_keeps_undo_to_the_steps_it_makes() {
     assert!(text.contains("# 2. script.run (") && text.contains("a script can't run it"), "{text}");
 }
 
-/// Only a file that isn't there is "no longer there": one that can't be looked at (here, a path
+/// Only a file that isn't there is "no longer there": one that can't be looked at (on Unix, a path
 /// under a file) isn't said to be gone.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -234,6 +248,8 @@ fn a_session_script_says_gone_only_of_a_file_that_is_gone() {
     s.log.push(read(&file.join("x")));
     s.log.push(read(&dir.join("gone.geojson")));
     let text = s.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    // Windows answers "not found" for a path under a file, so only Unix can tell the two apart.
+    #[cfg(unix)]
     assert!(!text.contains("x, which is no longer there"), "{text}");
     assert!(text.contains("gone.geojson, which is no longer there"), "{text}");
     std::fs::remove_dir_all(dir).unwrap();
