@@ -554,7 +554,14 @@ fn read_with_path(path: &Path) -> Result<(Option<Pam>, Option<PathBuf>), String>
             Err(e) => Err(format!("it can't be read ({e})")),
             Ok(meta) if !meta.is_file() => return None,
             Ok(meta) => match crate::open_guard::check(&p) {
-                Ok(()) => read_candidate(&p, meta.len()),
+                Ok(()) => match read_candidate(&p, meta.len()) {
+                    Ok(pam) => Ok(pam),
+                    Err(CandidateError::Refused(msg)) => {
+                        refused.get_or_insert(msg);
+                        return None;
+                    }
+                    Err(CandidateError::Failed(msg)) => Err(msg),
+                },
                 Err(e) => {
                     refused.get_or_insert(e.to_string());
                     return None;
@@ -616,20 +623,30 @@ pub(crate) fn read_archived(candidates: impl Iterator<Item = (String, Result<Vec
     }))
 }
 
-fn read_candidate(path: &Path, size: u64) -> Result<Pam, String> {
-    let too_large = || format!("it is over {} MiB", MAX_BYTES >> 20);
+enum CandidateError {
+    Refused(String),
+    Failed(String),
+}
+
+fn read_candidate(path: &Path, size: u64) -> Result<Pam, CandidateError> {
+    let too_large = || CandidateError::Failed(format!("it is over {} MiB", MAX_BYTES >> 20));
     if size > MAX_BYTES {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
-    let size = crate::provenance::open(path)
-        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("it can't be read ({e})"))?;
+    let file = crate::provenance::open(path).map_err(|e| {
+        if crate::open_guard::refusal(&e) {
+            CandidateError::Refused(e.to_string())
+        } else {
+            CandidateError::Failed(format!("it can't be read ({e})"))
+        }
+    })?;
+    let size = file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| CandidateError::Failed(format!("it can't be read ({e})")))?;
     if size as u64 > MAX_BYTES {
         return Err(too_large());
     }
-    let text = std::str::from_utf8(&bytes).map_err(|e| format!("it isn't UTF-8 text ({e})"))?;
-    parse_sidecar(text)
+    let text = std::str::from_utf8(&bytes).map_err(|e| CandidateError::Failed(format!("it isn't UTF-8 text ({e})")))?;
+    parse_sidecar(text).map_err(CandidateError::Failed)
 }
 
 /// Parses a sidecar's text. One that doesn't read as XML, or isn't a PAM document, names nothing:

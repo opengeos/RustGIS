@@ -93,6 +93,43 @@ fn check_for(path: &Path, named: &Path) -> std::io::Result<()> {
     })
 }
 
+/// Checks `path` under the current thread's guard when that guard binds `named`, and runs `f`
+/// with `path` bound too so sidecars named after `path` (such as a GeoTIFF's `.tfw` or
+/// `.aux.xml`) are checked as it is opened. Without a guard, or when the guard does not bind
+/// `named`, runs `f` unchanged.
+pub fn with_bound_for<T, E: From<std::io::Error>>(
+    named: &Path,
+    path: &Path,
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let extended = GUARD.with(|g| -> std::io::Result<Option<Guard>> {
+        let g = g.borrow();
+        let Some(guard) = g.as_ref() else { return Ok(None) };
+        if std::path::absolute(named).is_ok_and(|absolute| !guard.binds(&absolute)) {
+            return Ok(None);
+        }
+        match in_root(path, &guard.roots) {
+            Some(false) => {}
+            Some(true) => return Err(std::io::Error::other(Refused(protected(path, false, &guard.yourself)))),
+            None => return Err(std::io::Error::other(Refused(unresolved(path, false, &guard.yourself)))),
+        }
+        let Ok(absolute) = std::path::absolute(path) else {
+            return Err(std::io::Error::other(Refused(unresolved(path, false, &guard.yourself))));
+        };
+        if guard.binds(&absolute) {
+            return Ok(None);
+        }
+        let mut bound = Vec::with_capacity(guard.bound.len().saturating_add(1));
+        bound.extend(guard.bound.iter().cloned());
+        bound.push(absolute);
+        Ok(Some(Guard { roots: guard.roots.clone(), bound: bound.into(), yourself: guard.yourself.clone() }))
+    })?;
+    match extended {
+        Some(guard) => with_guard(Some(guard), f),
+        None => f(),
+    }
+}
+
 /// [`check`] for an SQLite database (a GeoPackage), and for the files SQLite opens beside it by
 /// itself, by path, and reads or writes: its rollback journal, write-ahead log and shared-memory
 /// index (`-journal`, `-wal`, `-shm`), whether they are there yet or SQLite would make them. Each

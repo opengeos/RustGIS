@@ -1326,13 +1326,17 @@ impl RasterRun {
         continuation.check()?;
         let current = continuation.clone();
         let still = std::sync::Arc::new(move || current.check().is_ok()) as crate::render::rustgis_tiles::cache::Still;
+        // Its files are read on this thread under the open guard its admission fixed (#4005, #4795).
+        let guard = continuation.open_guard();
         // A bug in the work, as one in a tool, must not take the app down.
         let _ = rustgis_data::raster::crs::take_used();
         let _ = rustgis_data::raster::crs::take_approximated();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rustgis_data::raster::crs::on_worker(|| {
-                crate::render::rustgis_tiles::cache::with_still(still, || {
-                    rustgis_analysis::run_under(name, control, || reading_files(name, work))
+            rustgis_data::open_guard::with_guard(guard, || {
+                rustgis_data::raster::crs::on_worker(|| {
+                    crate::render::rustgis_tiles::cache::with_still(still, || {
+                        rustgis_analysis::run_under(name, control, || reading_files(name, work))
+                    })
                 })
             })
         }))

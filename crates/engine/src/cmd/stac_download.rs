@@ -154,25 +154,37 @@ mod desktop {
         }
     }
 
-    /// The files and folders one run made, taken away again unless it finishes: a cancelled export
-    /// leaves nothing behind.
+    /// The files and folders one run staged, taken away again if it fails or is cancelled before
+    /// reaching its commit barrier: a cancelled export leaves nothing behind, another run sharing
+    /// the folder never sees or reuses an unfinished tile, and once tiles are committed to their
+    /// shared names they are never deleted so concurrent runs that reuse them cannot lose a tile
+    /// (#4795).
     #[derive(Default)]
     struct Made {
-        files: Vec<PathBuf>,
+        staged: Vec<rustgis_data::io::StagedWrite>,
         /// Deepest first.
         folders: Vec<PathBuf>,
     }
 
     impl Drop for Made {
         fn drop(&mut self) {
-            for file in &self.files {
-                let _ = std::fs::remove_file(file);
-            }
+            // Remove private staged files before trying to delete newly created empty folders.
+            self.staged.clear();
             // Only an empty folder is removed.
             for folder in &self.folders {
                 let _ = std::fs::remove_dir(folder);
             }
         }
+    }
+
+    /// The outcome of handling one requested item in [`one`].
+    enum ItemOutcome {
+        /// Another item in this same run already resolved to the same destination file.
+        Duplicate,
+        /// A committed regular file already existed in the folder and was reused.
+        Reused { path: PathBuf, cut: bool, entry: Value },
+        /// Downloaded into a private temporary file beside its destination, awaiting commit.
+        Staged { staged: rustgis_data::io::StagedWrite, cut: bool, entry: Value },
     }
 
     fn download(
@@ -186,31 +198,56 @@ mod desktop {
         rustgis_data::progress::begin(items.len());
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        // Before anything is fetched: a name that will be refused costs no download.
-        if let Some(name) = list {
-            replaces_a_list(&folder.join(name))?;
-        }
+        // Before anything is fetched: capture the initial list destination state so a bad name
+        // costs no download, an initially vacant path stays no-clobber, and an existing list is
+        // validated once against this initial revision/digest (#4795).
+        let initial_list_target = list.map(|name| inspect_list_destination(&folder.join(name))).transpose()?;
         let mut made = Made::default();
-        made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
-        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        // Create missing ancestors shallowest first and record only those this run actually
+        // creates (deepest first), so cleanup never removes a folder a concurrent run created.
+        let ancestors: Vec<&Path> = folder.ancestors().take_while(|a| !a.as_os_str().is_empty()).collect();
+        for dir in ancestors.into_iter().rev() {
+            if dir.is_dir() {
+                continue;
+            }
+            match std::fs::create_dir(dir) {
+                Ok(()) => made.folders.insert(0, dir.to_path_buf()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        // Verify before fetching any tile that the destination volume supports atomic no-clobber
+        // file creation so unsupported volumes (FAT32/exFAT, some network shares) fail fast with
+        // an actionable message instead of failing after downloading (#4795).
+        rustgis_data::io::check_atomic_new_file(folder).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Unsupported {
+                format!(
+                    "cannot save STAC downloads to {}: this volume does not support atomic no-clobber file creation (such as FAT32, exFAT, or some network shares); choose a folder on a local NTFS, APFS, or Linux filesystem instead ({e})",
+                    folder.display()
+                )
+            } else if rustgis_data::open_guard::refusal(&e) {
+                e.to_string()
+            } else {
+                format!("{}: {e}", folder.display())
+            }
+        })?;
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut reused, mut shortened) = (0usize, 0usize);
+        let (mut reused_existing, mut shortened) = (0usize, 0usize);
         for (n, given) in items.iter().enumerate() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            match one(given, asset, folder, anonymous, login) {
-                Ok((path, had, cut, entry)) => {
-                    let saved = path.display().to_string();
-                    // Two ticked items may name one address: one file, counted once.
-                    if !files.contains(&saved) {
-                        if had {
-                            reused += 1;
-                        } else {
-                            made.files.push(path);
-                        }
-                        files.push(saved);
-                        entries.push(entry);
-                        shortened += usize::from(cut);
-                    }
+            match one(given, asset, folder, anonymous, login, &files) {
+                Ok(ItemOutcome::Duplicate) => {}
+                Ok(ItemOutcome::Reused { path, cut, entry }) => {
+                    reused_existing += 1;
+                    files.push(path.display().to_string());
+                    entries.push(entry);
+                    shortened += usize::from(cut);
+                }
+                Ok(ItemOutcome::Staged { staged, cut, entry }) => {
+                    files.push(staged.destination().display().to_string());
+                    made.staged.push(staged);
+                    entries.push(entry);
+                    shortened += usize::from(cut);
                 }
                 Err((name, why)) => failed.push(format!("{}: {why}", name.unwrap_or_else(|| format!("item {}", n + 1)))),
             }
@@ -219,18 +256,27 @@ mod desktop {
         if files.is_empty() {
             return Err(format!("nothing was downloaded: {}", named(&failed)));
         }
-        let downloaded = files.len() - reused;
-        // Written while the run can still take its files away: a list that can't be saved fails it.
-        let listed = list.map(|name| write_list(folder, name, &files, entries)).transpose()?;
-        // Finished: what it made stays.
-        made.files.clear();
+        // Stage the list while every downloaded tile is still private, keeping the initial target
+        // so a file created during download cannot convert a vacant path into a replacement.
+        let prepared_list =
+            list.zip(initial_list_target).map(|(name, target)| prepare_list(folder, name, &files, entries, target)).transpose()?;
+        // Final cancellation and open-guard barrier before any staged tile is made visible.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut reused_at_commit = 0usize;
+        let published_any = commit_staged_tiles(&mut made, &mut reused_at_commit)?;
         made.folders.clear();
+        let listed = prepared_list.map(|prepared| commit_list_with(prepared, published_any, || {})).transpose()?;
+        let reused = reused_existing.saturating_add(reused_at_commit);
+        let downloaded = files.len().saturating_sub(reused);
         let mut notes = Notes::new();
         if reused > 0 {
-            notes.push(Note::plain(format!(
-                "{reused} file(s) had already been downloaded to {}: kept, not fetched again",
-                folder.display()
-            )));
+            let notice = if reused_at_commit == 0 {
+                format!("{reused} file(s) had already been downloaded to {}: kept, not fetched again", folder.display())
+            } else {
+                format!("{reused} file(s) were already present in {}: kept existing file(s)", folder.display())
+            };
+            notes.push(Note::plain(notice));
         }
         if shortened > 0 {
             notes.push(Note::loss(
@@ -286,15 +332,48 @@ mod desktop {
         text
     }
 
-    /// Saves one item's asset, saying where it is, whether it was there already and whether its
-    /// name was cut short; a failure gives the item's id when it was read.
+    /// Publishes each staged tile with atomic no-clobber install. If another run sharing the
+    /// folder already published the same address as a non-empty regular file, that committed file
+    /// is reused and our redundant staging copy is discarded. Returns whether this run published
+    /// any new tile; already-published tiles are never unlinked on a subsequent error so another
+    /// run cannot lose a tile it reused (#4795).
+    fn commit_staged_tiles(made: &mut Made, reused: &mut usize) -> Result<bool, String> {
+        let mut published_any = false;
+        for staged in std::mem::take(&mut made.staged) {
+            let dest = staged.destination().to_path_buf();
+            match staged.commit_new_unchecked() {
+                Ok(()) => {
+                    made.folders.clear();
+                    published_any = true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match rustgis_data::io::open_regular_no_follow(&dest) {
+                    Ok(Some(file)) if file.metadata().is_ok_and(|m| m.len() > 0) => {
+                        made.folders.clear();
+                        *reused += 1;
+                    }
+                    Ok(Some(_)) => return Err(format!("{} already exists and is empty", dest.display())),
+                    Ok(None) => return Err(format!("{}: {error}", dest.display())),
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                        return Err(format!("{} already exists and is not a regular file", dest.display()));
+                    }
+                    Err(e) => return Err(format!("{}: {e}", dest.display())),
+                },
+                Err(error) => return Err(format!("{}: {error}", dest.display())),
+            }
+        }
+        Ok(published_any)
+    }
+
+    /// Stages one item's asset privately beside its destination (or reuses an already-committed
+    /// regular file); a failure gives the item's id when it was read.
     fn one(
         given: &Value,
         asset: Option<&str>,
         folder: &Path,
         anonymous: bool,
         login: Option<&Carried>,
-    ) -> Result<(PathBuf, bool, bool, Value), (Option<String>, String)> {
+        seen: &[String],
+    ) -> Result<ItemOutcome, (Option<String>, String)> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
         let mut wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
         // An item's address at the connection's own origin is read with its login, normalized as `stac::item` trims it.
@@ -316,13 +395,21 @@ mod desktop {
         let media = item.pick(Some(&key)).map(|a| a.media_type.clone()).unwrap_or_default();
         let (name, cut) = file_name(&item.id, &href, &media);
         let path = folder.join(&name);
-        let entry = list_entry(&item, &key, &media, &name);
-        if path.is_file() {
-            return Ok((path, true, cut, entry));
+        let saved = path.display().to_string();
+        // Two ticked items may name one address: one file, fetched and counted once.
+        if seen.contains(&saved) {
+            return Ok(ItemOutcome::Duplicate);
         }
-        // Refuse a dangling symlink or directory rather than writing through or removing it on cancel.
-        if path.symlink_metadata().is_ok() {
-            return Err(fail(format!("{} already exists and is not a regular file", path.display())));
+        let entry = list_entry(&item, &key, &media, &name);
+        match rustgis_data::io::open_regular_no_follow(&path) {
+            Ok(Some(file)) if file.metadata().is_ok_and(|m| m.len() > 0) => return Ok(ItemOutcome::Reused { path, cut, entry }),
+            Ok(Some(_)) => return Err(fail(format!("{} already exists and is empty", path.display()))),
+            Ok(None) => {}
+            // Refuse a symlink (dangling or not) or directory rather than writing through or removing it.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(fail(format!("{} already exists and is not a regular file", path.display())));
+            }
+            Err(error) => return Err(fail(format!("{}: {error}", path.display()))),
         }
         rustgis_data::open_guard::check(folder).map_err(|e| fail(e.to_string()))?;
         let signed = stac::sign_blocking(&href, item.signs_with_planetary_computer()).map_err(fail)?;
@@ -332,8 +419,10 @@ mod desktop {
         };
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = if item.origin_reach == Reach::Public { Reach::Public } else { cache::ceiling_for(&url) };
-        // Written through an owner-only temporary file, renamed into place when whole: a failure or a Cancel leaves none.
-        rustgis_data::io::write_atomic_private_with(&path, |out| {
+        // Staged in an owner-only temporary file and installed only once the run reaches its
+        // commit barrier: a failure or Cancel leaves none, and another run cannot reuse an
+        // unfinished download (#4795).
+        let (staged, ()) = rustgis_data::io::stage_private_with(&path, |out| {
             match cache::download_blocking_into(&url, MAX_FILE, FILE_WAIT, ceiling, out) {
                 // Kept, an empty file would count as downloaded on every later run.
                 Ok(0) => Err(Refused(format!("the server sent no bytes for its {key} asset"))),
@@ -346,7 +435,7 @@ mod desktop {
             }
         })
         .map_err(|e| fail(e.0))?;
-        Ok((path, false, cut, entry))
+        Ok(ItemOutcome::Staged { staged, cut, entry })
     }
 
     /// The item as a list gives it: a STAC item whose one asset is the file saved, by its name in
@@ -383,35 +472,176 @@ mod desktop {
                 .is_some_and(|f| !f.is_empty() && f.iter().all(|i| i.get("assets").is_some_and(Value::is_object)))
     }
 
-    /// Whether a list saved at `path` replaces an earlier one, refusing anything else already there.
-    fn replaces_a_list(path: &Path) -> Result<bool, String> {
-        match std::fs::metadata(path) {
-            Ok(m) if m.is_file() => {
-                let earlier = (m.len() <= 64 << 20).then(|| std::fs::read(path).ok()).flatten();
-                let ours = earlier.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| is_a_list(&v));
-                if !ours {
-                    return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
-                }
-                Ok(true)
+    /// The most bytes an existing list file may have when inspected for replacement.
+    const MAX_LIST_BYTES: u64 = 64 << 20;
+
+    /// Validated metadata and content digest of an existing regular list file (#4795).
+    struct ValidatedList {
+        revision: rustgis_data::raster::FileRevision,
+        digest: [u8; 32],
+    }
+
+    impl ValidatedList {
+        /// Confirms `path` is still the exact regular file validated before staging (neither
+        /// removed, swapped for a link or directory, nor modified).
+        fn confirm_unchanged(&self, path: &Path) -> Result<(), String> {
+            let changed = || format!("{} changed while the list was being written: not replaced", path.display());
+            let Some(file) = rustgis_data::io::open_regular_no_follow(path).map_err(|_| changed())? else {
+                return Err(changed());
+            };
+            let meta = file.metadata().map_err(|_| changed())?;
+            if meta.len() > MAX_LIST_BYTES {
+                return Err(changed());
             }
-            Ok(_) => Err(format!("{} already exists and isn't a file: give list another name", path.display())),
-            Err(_) => Ok(false),
+            let current = rustgis_data::raster::FileRevision::capture(&meta).map_err(|_| changed())?;
+            if current != self.revision {
+                return Err(changed());
+            }
+            let digest = sha256_of_file(file).map_err(|_| changed())?;
+            if digest != self.digest {
+                return Err(changed());
+            }
+            Ok(())
         }
     }
 
-    /// Saves the list of `entries` as `name` in `folder`, and says whether it replaced one. A file of that
-    /// name that is not a list (a STAC item, a notes file) is never replaced, nor is one named as a tile.
-    fn write_list(folder: &Path, name: &str, files: &[String], entries: Vec<Value>) -> Result<(String, bool), String> {
+    /// Streams `file` into SHA-256 within [`MAX_LIST_BYTES`] without buffering the whole file,
+    /// closing the handle before returning so Windows can replace the path immediately afterward.
+    fn sha256_of_file(file: std::fs::File) -> std::io::Result<[u8; 32]> {
+        use std::io::Read;
+        let mut reader = file.take(MAX_LIST_BYTES + 1);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 8192];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_LIST_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "list exceeds maximum size"));
+            }
+            if let Some(chunk) = buf.get(..n) {
+                hasher.update(chunk);
+            }
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    /// What sits at the list's destination when inspected before staging.
+    enum ListTarget {
+        /// Nothing exists there yet: install with no-clobber so a concurrent creation is never overwritten.
+        New,
+        /// An existing regular list file validated by [`inspect_list_destination`].
+        Existing(ValidatedList),
+    }
+
+    /// A list serialized and staged beside its destination, ready to install without overwriting
+    /// any file that was not validated as a list (#4795).
+    struct PreparedList {
+        folder: PathBuf,
+        path: PathBuf,
+        target: ListTarget,
+        staged: rustgis_data::io::StagedWrite,
+    }
+
+    /// Whether a list saved at `path` creates a new file or replaces a validated regular list,
+    /// refusing symbolic links, directories and non-list files without following symlinks.
+    fn inspect_list_destination(path: &Path) -> Result<ListTarget, String> {
+        use std::io::Read;
+        let file = match rustgis_data::io::open_regular_no_follow(path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(ListTarget::New),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(format!("{} already exists and isn't a regular file: give list another name", path.display()));
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() > MAX_LIST_BYTES {
+            return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
+        }
+        let revision = rustgis_data::raster::FileRevision::capture(&meta).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_LIST_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.len() as u64 > MAX_LIST_BYTES || !serde_json::from_slice::<Value>(&bytes).ok().is_some_and(|v| is_a_list(&v)) {
+            return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
+        }
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        Ok(ListTarget::Existing(ValidatedList { revision, digest }))
+    }
+
+    /// Stages the serialized list beside `name` in `folder`, using the initial [`ListTarget`]
+    /// captured before downloads started so a file created during download cannot turn a vacant
+    /// destination into a replacement (#4795).
+    fn prepare_list(folder: &Path, name: &str, files: &[String], entries: Vec<Value>, target: ListTarget) -> Result<PreparedList, String> {
         let path = folder.join(name);
         if files.iter().any(|f| Path::new(f).file_name().is_some_and(|n| n == name)) {
             return Err(format!("{name} is the name of a downloaded file: give list another name"));
         }
         // Looked at again: the folder may have changed while the files were fetched.
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let replaced = replaces_a_list(&path)?;
+        rustgis_data::open_guard::check(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let text = serde_json::to_vec_pretty(&json!({"type": "FeatureCollection", "features": entries})).map_err(|e| e.to_string())?;
-        rustgis_data::io::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok((path.display().to_string(), replaced))
+        let staged = rustgis_data::io::stage_no_follow(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(PreparedList { folder: folder.to_path_buf(), path, target, staged })
+    }
+
+    /// Failure while installing a staged list: distinguishes a destination conflict from I/O.
+    enum ListCommitError {
+        Conflict(String),
+        Io(std::io::Error),
+    }
+
+    impl From<std::io::Error> for ListCommitError {
+        fn from(error: std::io::Error) -> Self {
+            Self::Io(error)
+        }
+    }
+
+    /// Installs `prepared` without overwriting an unvalidated destination, running `before_commit`
+    /// just before the final check/install (for deterministic race tests). When `published_any` is
+    /// false (every tile was reused), honors Cancel right after `confirm_unchanged` finishes its
+    /// digest check so replacing the list can still be cancelled cleanly (#4795).
+    fn commit_list_with(prepared: PreparedList, published_any: bool, before_commit: impl FnOnce()) -> Result<(String, bool), String> {
+        let PreparedList { folder, path, target, staged } = prepared;
+        before_commit();
+        rustgis_data::open_guard::check(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let kept_suffix = if published_any { format!(" (downloaded tiles were kept in {})", folder.display()) } else { String::new() };
+        match target {
+            ListTarget::New => {
+                if !published_any {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                }
+                staged.commit_new_unchecked().map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!("{} was created while the list was being written: give list another name{kept_suffix}", path.display())
+                    } else if rustgis_data::open_guard::refusal(&error) {
+                        error.to_string()
+                    } else {
+                        format!("{}: {error}", path.display())
+                    }
+                })?;
+                Ok((path.display().to_string(), false))
+            }
+            ListTarget::Existing(validated) => {
+                staged
+                    .commit_if(|dest| {
+                        validated.confirm_unchanged(dest).map_err(|msg| ListCommitError::Conflict(format!("{msg}{kept_suffix}")))?;
+                        if !published_any {
+                            rustgis_data::progress::check().map_err(|e| ListCommitError::Conflict(e.to_string()))?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|error| match error {
+                        ListCommitError::Conflict(msg) => msg,
+                        ListCommitError::Io(io_err) if rustgis_data::open_guard::refusal(&io_err) => io_err.to_string(),
+                        ListCommitError::Io(io_err) => format!("{}: {io_err}", path.display()),
+                    })?;
+                Ok((path.display().to_string(), true))
+            }
+        }
     }
 
     /// Reads an optional `"asset"` key name, refusing non-string, non-null values rather than
@@ -513,13 +743,26 @@ mod desktop {
         /// MiB, of which it sends the first MiB, says so on `reached`, waits on `go`, then sends the rest in
         /// chunks until the reader goes away. What it sent in all is said on `sent`.
         fn serve(ids: &[&str], slow: &str, reached: mpsc::Sender<()>, go: mpsc::Receiver<()>, sent: mpsc::Sender<usize>) -> Server {
-            const BIG: usize = 64 << 20;
+            serve_with(ids, slow, 64 << 20, reached, go, Some(sent), None)
+        }
+
+        fn serve_with(
+            ids: &[&str],
+            slow: &str,
+            big: usize,
+            reached: mpsc::Sender<()>,
+            go: mpsc::Receiver<()>,
+            sent: Option<mpsc::Sender<usize>>,
+            tif_requests: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        ) -> Server {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let done = Arc::new(AtomicBool::new(false));
             let stopped = done.clone();
-            let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-            let slow = slow.to_string();
+            let ids: Arc<Vec<String>> = Arc::new(ids.iter().map(|i| i.to_string()).collect());
+            let slow = Arc::new(slow.to_string());
+            let gate = Arc::new(std::sync::Mutex::new(Some((reached, go))));
+            let sent = Arc::new(std::sync::Mutex::new(sent));
             std::thread::Builder::new()
                 .spawn(move || {
                     for stream in listener.incoming() {
@@ -527,38 +770,52 @@ mod desktop {
                         if stopped.load(Ordering::Relaxed) {
                             return;
                         }
-                        let mut buf = [0u8; 4096];
-                        let read = s.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..read]).to_string();
-                        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                        let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
-                        if !ids.contains(&id) {
-                            let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                        } else if path.ends_with(".json") {
-                            let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
-                            "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
-                            "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
-                            let body = item.to_string();
-                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                        } else if id == "huge" {
-                            // Says it has a byte past the most one file takes, and sends none.
-                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 17179869185\r\nConnection: close\r\n\r\n");
-                        } else if id != slow {
-                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
-                            let _ = s.write_all(&[7u8; 1024]);
-                        } else {
-                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {BIG}\r\nConnection: close\r\n\r\n");
-                            let chunk = vec![7u8; 64 << 10];
-                            let mut total = 0;
-                            while total < BIG && s.write_all(&chunk).is_ok() {
-                                total += chunk.len();
-                                if total == 1 << 20 {
-                                    let _ = reached.send(());
-                                    let _ = go.recv_timeout(PATIENCE); // test-wait: the test releases it; the timeout only ends a failed test
+                        let (ids, slow, gate, sent, tif_requests) =
+                            (ids.clone(), slow.clone(), gate.clone(), sent.clone(), tif_requests.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+                            if !ids.contains(&id) {
+                                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            } else if path.ends_with(".json") {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if id == "huge" {
+                                // Says it has a byte past the most one file takes, and sends none.
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 17179869185\r\nConnection: close\r\n\r\n");
+                            } else if id != *slow {
+                                if let Some(n) = &tif_requests {
+                                    n.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                let _ = s.write_all(&[7u8; 1024]);
+                            } else {
+                                if let Some(n) = &tif_requests {
+                                    n.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {big}\r\nConnection: close\r\n\r\n");
+                                let chunk = vec![7u8; 64 << 10];
+                                let mut total = 0;
+                                while total < big && s.write_all(&chunk).is_ok() {
+                                    total += chunk.len();
+                                    if total == 1 << 20
+                                        && let Some((reached, go)) = gate.lock().unwrap().take()
+                                    {
+                                        let _ = reached.send(());
+                                        let _ = go.recv_timeout(PATIENCE); // test-wait: the test releases it; the timeout only ends a failed test
+                                    }
+                                }
+                                if let Some(sent) = sent.lock().unwrap().as_ref() {
+                                    let _ = sent.send(total);
                                 }
                             }
-                            let _ = sent.send(total);
-                        }
+                        });
                     }
                 })
                 .unwrap();
@@ -753,6 +1010,284 @@ mod desktop {
             assert!(is_web_href(&bound));
             assert!(!is_web_href("s3://bucket/a.tif"));
             assert!(!is_web_href("rustgis-login:0123456789abcdef:19:https://example.org:s3://bucket/a.tif"));
+        }
+
+        /// Minimal valid STAC FeatureCollection list entry for list-replacement tests.
+        fn sample_entry(id: &str, file: &str) -> Value {
+            json!({
+                "type": "Feature",
+                "stac_version": "1.0.0",
+                "id": id,
+                "geometry": null,
+                "properties": {"datetime": null},
+                "links": [],
+                "assets": {"data": {"href": file}}
+            })
+        }
+
+        /// A new list destination never clobbers a file created after the initial check — even if
+        /// another run created a valid list at that path before commit (#4795).
+        #[test]
+        fn list_commit_new_destination_refuses_file_created_before_commit() {
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-list-race-new-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let list_path = folder.join("mosaic.json");
+            let files = vec![folder.join("a.tif").display().to_string()];
+            let initial = inspect_list_destination(&list_path).unwrap();
+            let prepared = prepare_list(&folder, "mosaic.json", &files, vec![sample_entry("a", "a.tif")], initial).unwrap();
+            let user_file = r#"{"remember": "do not overwrite"}"#;
+            let err = commit_list_with(prepared, true, || {
+                std::fs::write(&list_path, user_file).unwrap();
+            })
+            .unwrap_err();
+            assert!(err.contains("was created while the list was being written"), "{err}");
+            assert!(err.contains("downloaded tiles were kept"), "{err}");
+            assert_eq!(std::fs::read_to_string(&list_path).unwrap(), user_file);
+            assert_eq!(left(&folder), vec!["mosaic.json".to_string()], "no temporary files left behind");
+
+            // Even if a peer writes a valid list while tiles are downloading, an initially vacant
+            // destination keeps its no-clobber target and refuses to overwrite the peer's list.
+            std::fs::remove_file(&list_path).unwrap();
+            let initial = inspect_list_destination(&list_path).unwrap();
+            let peer_list =
+                serde_json::to_vec_pretty(&json!({"type": "FeatureCollection", "features": [sample_entry("peer", "peer.tif")]})).unwrap();
+            std::fs::write(&list_path, &peer_list).unwrap();
+            let prepared = prepare_list(&folder, "mosaic.json", &files, vec![sample_entry("a", "a.tif")], initial).unwrap();
+            let err = commit_list_with(prepared, false, || {}).unwrap_err();
+            assert!(err.contains("was created while the list was being written"), "{err}");
+            assert_eq!(std::fs::read(&list_path).unwrap(), peer_list);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// Replacing an existing validated list confirms the destination is still that exact file:
+        /// replacing it with another file, modifying it in place (even with identical length), or
+        /// deleting it before commit fails with a conflict, cancelling when no tiles were published
+        /// aborts replacement, and an unchanged validated list is replaced cleanly (#4795).
+        #[test]
+        fn list_commit_existing_destination_confirms_validated_file_before_replace() {
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-list-race-replace-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let list_path = folder.join("mosaic.json");
+            let earlier =
+                serde_json::to_vec_pretty(&json!({"type": "FeatureCollection", "features": [sample_entry("old", "old.tif")]})).unwrap();
+            let files = vec![folder.join("new.tif").display().to_string()];
+
+            // Case 1: destination swapped for a non-list user file before commit.
+            std::fs::write(&list_path, &earlier).unwrap();
+            let initial = inspect_list_destination(&list_path).unwrap();
+            let prepared = prepare_list(&folder, "mosaic.json", &files, vec![sample_entry("new", "new.tif")], initial).unwrap();
+            let user_file = r#"{"notes": "important"}"#;
+            let err = commit_list_with(prepared, true, || {
+                std::fs::write(&list_path, user_file).unwrap();
+            })
+            .unwrap_err();
+            assert!(err.contains("changed while the list was being written"), "{err}");
+            assert_eq!(std::fs::read_to_string(&list_path).unwrap(), user_file);
+            assert_eq!(left(&folder), vec!["mosaic.json".to_string()]);
+
+            // Case 2: destination overwritten in place with the exact same byte length.
+            std::fs::write(&list_path, &earlier).unwrap();
+            let initial = inspect_list_destination(&list_path).unwrap();
+            let prepared = prepare_list(&folder, "mosaic.json", &files, vec![sample_entry("new", "new.tif")], initial).unwrap();
+            let same_len = vec![b' '; earlier.len()];
+            let err = commit_list_with(prepared, true, || {
+                std::fs::write(&list_path, &same_len).unwrap();
+            })
+            .unwrap_err();
+            assert!(err.contains("changed while the list was being written"), "{err}");
+            assert_eq!(std::fs::read(&list_path).unwrap(), same_len);
+            assert_eq!(left(&folder), vec!["mosaic.json".to_string()]);
+
+            // Case 3: destination removed before commit.
+            std::fs::write(&list_path, &earlier).unwrap();
+            let initial = inspect_list_destination(&list_path).unwrap();
+            let prepared = prepare_list(&folder, "mosaic.json", &files, vec![sample_entry("new", "new.tif")], initial).unwrap();
+            let err = commit_list_with(prepared, false, || {
+                std::fs::remove_file(&list_path).unwrap();
+            })
+            .unwrap_err();
+            assert!(err.contains("changed while the list was being written"), "{err}");
+            assert!(!list_path.exists());
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+
+            // Case 4: when every tile was reused (`published_any = false`), Cancel stops replacement.
+            std::fs::write(&list_path, &earlier).unwrap();
+            let initial = inspect_list_destination(&list_path).unwrap();
+            let prepared = prepare_list(&folder, "mosaic.json", &files, vec![sample_entry("new", "new.tif")], initial).unwrap();
+            let stop = Arc::new(Stop(AtomicBool::new(true)));
+            let _installed = rustgis_data::progress::install(Some(stop));
+            let err = commit_list_with(prepared, false, || {}).unwrap_err();
+            drop(_installed);
+            assert_eq!(err, "cancelled");
+            assert_eq!(std::fs::read(&list_path).unwrap(), earlier);
+
+            // Case 5: unchanged validated earlier list is replaced cleanly.
+            std::fs::write(&list_path, &earlier).unwrap();
+            let initial = inspect_list_destination(&list_path).unwrap();
+            let prepared = prepare_list(&folder, "mosaic.json", &files, vec![sample_entry("new", "new.tif")], initial).unwrap();
+            let (written, replaced) = commit_list_with(prepared, false, || {}).unwrap();
+            assert!(replaced);
+            assert_eq!(Path::new(&written), list_path.as_path());
+            let doc: Value = serde_json::from_slice(&std::fs::read(&list_path).unwrap()).unwrap();
+            assert_eq!(doc["features"][0]["id"], "new");
+            assert_eq!(left(&folder), vec!["mosaic.json".to_string()]);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// `inspect_list_destination` refuses directories and links without following them (#4795).
+        #[test]
+        fn list_destination_refuses_directory_and_link() {
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-list-link-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+
+            let as_dir = folder.join("dir.json");
+            std::fs::create_dir(&as_dir).unwrap();
+            assert!(inspect_list_destination(&as_dir).is_err());
+
+            let target = folder.join("real.json");
+            let valid = serde_json::to_vec(&json!({"type": "FeatureCollection", "features": [sample_entry("a", "a.tif")]})).unwrap();
+            std::fs::write(&target, &valid).unwrap();
+            let linked = folder.join("linked.json");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &linked).unwrap();
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&linked).arg(&as_dir).output().unwrap();
+                assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            }
+            let err = inspect_list_destination(&linked).err().expect("linked list destination must be refused");
+            #[cfg(windows)]
+            let _ = std::fs::remove_dir(&linked);
+            assert!(err.contains("isn't a regular file"), "{err}");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// When two runs share a folder, the second run does not reuse a tile from an unfinished
+        /// first run, and cancelling the first run never deletes the tile published by the second
+        /// run (#4795).
+        #[test]
+        fn cancelled_run_does_not_expose_or_remove_tile_published_by_concurrent_run() {
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-shared-cancel-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let (reached, seen) = mpsc::channel();
+            let (release, go) = mpsc::channel();
+            let server = serve_with(&["first", "slow"], "slow", 2 << 20, reached, go, None, None);
+            let base = server.base.clone();
+
+            let stop = Arc::new(Stop::default());
+            let flag = stop.clone();
+            let folder_a = folder.clone();
+            let base_a = base.clone();
+            let run_a = std::thread::Builder::new()
+                .spawn(move || {
+                    let s = Session::new(crate::Project::default());
+                    let items = json!([
+                        {"url": format!("{base_a}/first.json")},
+                        {"url": format!("{base_a}/slow.json")}
+                    ]);
+                    let work = download_work(&s, &json!({"items": items, "folder": folder_a, "list": "a.json"})).unwrap();
+                    let _installed = rustgis_data::progress::install(Some(flag));
+                    work()
+                })
+                .unwrap();
+
+            // test-wait: server signals once Run A finished staging `first` and reached `slow`; timeout only stops a failed test
+            seen.recv_timeout(PATIENCE).expect("Run A did not reach slow item");
+
+            // While Run A is still running, `first`'s final path must not exist yet (staged privately).
+            let (first_name, _) = file_name("first", &format!("{base}/first.tif"), "image/tiff");
+            let first_path = folder.join(&first_name);
+            assert!(!first_path.exists(), "unfinished run exposed {} before commit", first_path.display());
+
+            // Run B downloads `first` and publishes `b.json` in the same folder.
+            let s = Session::new(crate::Project::default());
+            let run_b = download_work(&s, &json!({"items": [{"url": format!("{base}/first.json")}], "folder": folder, "list": "b.json"}))
+                .unwrap()()
+            .unwrap();
+            assert_eq!((run_b.answer["downloaded"].as_u64(), run_b.answer["reused"].as_u64()), (Some(1), Some(0)));
+            assert!(first_path.is_file());
+            assert!(folder.join("b.json").is_file());
+
+            // Cancel Run A and let it unwind: Run B's published tile and list must survive intact,
+            // and Run A's private temp files must be cleaned up.
+            stop.0.store(true, Ordering::Relaxed);
+            let _ = release.send(());
+            let res_a = run_a.join().unwrap();
+            assert_eq!(res_a.err().as_deref(), Some("cancelled"));
+            assert_eq!(std::fs::read(&first_path).unwrap(), vec![7u8; 1024]);
+            assert!(folder.join("b.json").is_file());
+            assert!(!folder.join("a.json").exists());
+            let mut entries = left(&folder);
+            entries.sort();
+            let mut expected = vec![first_name, "b.json".to_string()];
+            expected.sort();
+            assert_eq!(entries, expected, "leftover staging files after cancel");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// Two concurrent runs downloading the same tile into a shared folder both finish cleanly:
+        /// the second to commit sees `AlreadyExists`, keeps the already-published regular file as
+        /// reused, and discards its own staging copy without clobbering (#4795).
+        #[test]
+        fn concurrent_runs_sharing_a_folder_both_succeed_without_clobber() {
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-shared-both-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let (reached, seen) = mpsc::channel();
+            let (release, go) = mpsc::channel();
+            let server = serve_with(&["first", "slow"], "slow", 2 << 20, reached, go, None, None);
+            let base = server.base.clone();
+
+            let folder_a = folder.clone();
+            let base_a = base.clone();
+            let run_a = std::thread::Builder::new()
+                .spawn(move || {
+                    let s = Session::new(crate::Project::default());
+                    let items = json!([
+                        {"url": format!("{base_a}/first.json")},
+                        {"url": format!("{base_a}/slow.json")}
+                    ]);
+                    download_work(&s, &json!({"items": items, "folder": folder_a, "list": "a.json"})).unwrap()()
+                })
+                .unwrap();
+
+            // test-wait: server signals once Run A finished staging `first` and reached `slow`; timeout only stops a failed test
+            seen.recv_timeout(PATIENCE).expect("Run A did not reach slow item");
+
+            let s = Session::new(crate::Project::default());
+            let run_b = download_work(&s, &json!({"items": [{"url": format!("{base}/first.json")}], "folder": folder, "list": "b.json"}))
+                .unwrap()()
+            .unwrap();
+            assert_eq!((run_b.answer["downloaded"].as_u64(), run_b.answer["reused"].as_u64()), (Some(1), Some(0)));
+
+            // Release Run A to complete without cancellation.
+            let _ = release.send(());
+            let res_a = run_a.join().unwrap().unwrap();
+            assert_eq!((res_a.answer["downloaded"].as_u64(), res_a.answer["reused"].as_u64()), (Some(1), Some(1)));
+            assert!(folder.join("a.json").is_file());
+            assert!(folder.join("b.json").is_file());
+            let entries = left(&folder);
+            assert_eq!(entries.len(), 4, "two tiles + two lists, no temp files: {entries:?}");
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// Two items naming the same asset in one run only fetch and stage it once (#4795).
+        #[test]
+        fn duplicate_items_in_one_run_fetch_only_once() {
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-dup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            let (reached, _) = mpsc::channel();
+            let (_, go) = mpsc::channel();
+            let tif_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server = serve_with(&["first"], "", 2 << 20, reached, go, None, Some(tif_requests.clone()));
+            let s = Session::new(crate::Project::default());
+            let u = json!({"url": format!("{}/first.json", server.base)});
+            let done = download_work(&s, &json!({"items": [u.clone(), u], "folder": folder})).unwrap()().unwrap();
+            assert_eq!((done.answer["downloaded"].as_u64(), done.answer["reused"].as_u64()), (Some(1), Some(0)));
+            assert_eq!(tif_requests.load(Ordering::Relaxed), 1, "duplicate asset was fetched twice");
+            let _ = std::fs::remove_dir_all(&folder);
         }
     }
 }
