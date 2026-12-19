@@ -17,6 +17,8 @@ pub struct CensusPlaced {
     pub x: f32,
     pub y: f32,
     pub text: String,
+    /// Distinct characters in this label that had no glyph in its font or fallbacks (#4992).
+    pub missing_glyphs: Vec<char>,
 }
 
 /// A label left out: for want of room, past the labels a placement reads, or under a frame's grid
@@ -104,7 +106,8 @@ pub(crate) fn record(
             .filter(|(l, (key, _))| key.0 != u32::MAX && !l.text.is_empty())
             .map(|(l, (key, moved))| {
                 let (x, y) = middle(l);
-                CensusPlaced { key, moved, x, y, text: one_line(&l.text) }
+                let missing_glyphs = crate::text::missing_glyphs_for_label(l);
+                CensusPlaced { key, moved, x, y, text: one_line(&l.text), missing_glyphs }
             })
             .collect();
         census.left_out = left_out
