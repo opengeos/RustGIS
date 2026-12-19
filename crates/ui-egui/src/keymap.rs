@@ -241,6 +241,14 @@ impl Default for Keymap {
     }
 }
 
+/// Preferences envelope used when saved shortcut params require newer RustGIS capabilities, so
+/// older builds expecting a plain array refuse instead of misinterpreting the params (#2642).
+#[derive(Serialize)]
+struct StoredPreferences<'a> {
+    requires: Vec<String>,
+    bindings: &'a [Change],
+}
+
 impl Keymap {
     /// The defaults, with the shortcut a command declares itself ([`CommandSpec::key`]) where
     /// its key is free.
@@ -265,7 +273,29 @@ impl Keymap {
         if text.len() > MAX_PREF_BYTES {
             return false;
         }
-        let Ok(changes) = serde_json::from_str::<Vec<Value>>(text) else { return false };
+        let Ok(parsed) = serde_json::from_str::<Value>(text) else { return false };
+        let changes = match parsed {
+            Value::Array(changes) => changes,
+            Value::Object(mut obj) => {
+                if obj.keys().any(|k| !matches!(k.as_str(), "requires" | "bindings")) {
+                    return false;
+                }
+                if let Some(req) = obj.remove("requires") {
+                    let Some(list) = req.as_array() else { return false };
+                    let mut caps = Vec::with_capacity(list.len());
+                    for v in list {
+                        let Some(s) = v.as_str() else { return false };
+                        caps.push(s);
+                    }
+                    if !rustgis_engine::unknown_capabilities(caps).is_empty() {
+                        return false;
+                    }
+                }
+                let Some(Value::Array(changes)) = obj.remove("bindings") else { return false };
+                changes
+            }
+            _ => return false,
+        };
         if changes.len() > MAX_PREF_CHANGES {
             return false;
         }
@@ -294,8 +324,8 @@ impl Keymap {
         readable
     }
 
-    /// Store differences only; return None if they would exceed the load limits.
-    pub fn preferences(&self, defaults: &Keymap) -> Option<String> {
+    /// The differences from `defaults`, checked against the preference limits.
+    pub(crate) fn changes_against(&self, defaults: &Keymap) -> Option<Vec<Change>> {
         let mut changes = Vec::new();
         for b in &defaults.bindings {
             if !self.bindings.contains(b) {
@@ -310,7 +340,23 @@ impl Keymap {
         if changes.len() > MAX_PREF_CHANGES || changes.iter().any(|c| c.command.is_empty() || c.command.len() > MAX_COMMAND_LEN) {
             return None;
         }
-        serde_json::to_string(&changes).ok().filter(|text| text.len() <= MAX_PREF_BYTES)
+        Some(changes)
+    }
+
+    /// Store differences only; return None if they would exceed the load limits.
+    pub fn preferences(&self, defaults: &Keymap) -> Option<String> {
+        let changes = self.changes_against(defaults)?;
+        let requires: Vec<String> =
+            rustgis_engine::commands_capabilities(changes.iter().filter(|c| !c.remove).map(|c| (c.command.as_str(), &c.params)))
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        let encoded = if requires.is_empty() {
+            serde_json::to_string(&changes).ok()?
+        } else {
+            serde_json::to_string(&StoredPreferences { requires, bindings: &changes }).ok()?
+        };
+        (encoded.len() <= MAX_PREF_BYTES).then_some(encoded)
     }
 
     /// Assign a chord, replacing its previous assignment. Clipboard chords are reserved.
@@ -621,5 +667,52 @@ mod tests {
         assert_eq!(map.keys_for("tool.set", &serde_json::json!({"tool": "select"})).count(), 0);
         // `{}` and `null` are both no parameters.
         assert_eq!(map.keys_for("table.open", &serde_json::json!({})).count(), 1);
+    }
+
+    #[test]
+    fn preferences_and_shortcut_files_track_requires_and_refuse_unknown_capabilities() {
+        let mut app = RustGisApp::with_sample();
+        let defaults = Keymap::new(&app.session.registry);
+        let chord = Chord::parse("Alt+Shift+P").unwrap();
+
+        // A plain binding without capability-bearing params stays a bare array and omits `requires`.
+        app.ui.keymap.assign(chord, "table.open", Value::Null);
+        let plain_prefs = app.ui.keymap.preferences(&defaults).unwrap();
+        assert!(plain_prefs.starts_with('['), "plain prefs stay an array: {plain_prefs}");
+        let exported = crate::shortcutfile::run(&mut app, "ui.shortcuts.export", &serde_json::json!({"text": true})).unwrap();
+        let plain_doc: Value = serde_json::from_str(exported["text"].as_str().unwrap()).unwrap();
+        assert!(plain_doc.get("requires").is_none(), "no requires for plain binding: {plain_doc}");
+
+        // A binding whose params need `slope-percent` writes `requires` in both preferences and shortcut files.
+        app.ui.keymap.assign(chord, "raster.function", serde_json::json!({"function": "slope", "units": "percent"}));
+        let cap_prefs = app.ui.keymap.preferences(&defaults).unwrap();
+        let cap_prefs_val: Value = serde_json::from_str(&cap_prefs).unwrap();
+        assert_eq!(cap_prefs_val["requires"], serde_json::json!(["slope-percent"]), "{cap_prefs}");
+        let mut loaded = defaults.clone();
+        assert!(loaded.apply_preferences(&cap_prefs), "known capability loads cleanly");
+        assert_eq!(loaded.command_for(chord).unwrap().command, "raster.function");
+
+        // Unknown capability in preferences is refused.
+        let future_prefs = serde_json::json!({
+            "requires": ["future-shortcut-capability"],
+            "bindings": [{"keys": "Alt+Shift+P", "command": "table.open", "params": null, "remove": false}]
+        })
+        .to_string();
+        assert!(!defaults.clone().apply_preferences(&future_prefs), "unknown capability must be refused");
+
+        // Exported shortcut file lists `requires`, imports cleanly when known, and refuses unknown capabilities.
+        let exported = crate::shortcutfile::run(&mut app, "ui.shortcuts.export", &serde_json::json!({"text": true})).unwrap();
+        let cap_doc: Value = serde_json::from_str(exported["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cap_doc["requires"], serde_json::json!(["slope-percent"]), "{cap_doc}");
+        assert!(crate::shortcutfile::run(&mut app, "ui.shortcuts.import", &serde_json::json!({"text": exported["text"]})).is_ok());
+
+        let future_doc = serde_json::json!({
+            "rustgis_shortcuts": 1,
+            "requires": ["future-shortcut-capability"],
+            "bindings": [{"keys": "Alt+Shift+P", "command": "table.open", "params": null, "remove": false}]
+        })
+        .to_string();
+        let err = crate::shortcutfile::run(&mut app, "ui.shortcuts.import", &serde_json::json!({"text": future_doc})).unwrap_err();
+        assert!(err.contains("future-shortcut-capability"), "{err}");
     }
 }

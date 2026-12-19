@@ -169,6 +169,37 @@ impl Project {
     }
 }
 
+/// Capabilities required to run `steps` (command + params pairs), such as keyboard shortcut
+/// bindings saved to a shortcut file or preferences (#2642).
+pub fn commands_capabilities<'a>(steps: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Vec<&'static str> {
+    let steps: Vec<(&str, &Value)> = steps.into_iter().collect();
+    let mut required: Vec<&'static str> = COMMAND_CAPABILITIES
+        .iter()
+        .filter_map(|&(name, uses)| steps.iter().any(|&(cmd, params)| command_uses(&uses, cmd, params)).then_some(name))
+        .collect();
+    if steps.iter().any(|&(cmd, params)| command_uses(&command_uses_table_export_order, cmd, params)) {
+        required.push("table-export-order");
+    }
+    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
+    for &(cmd, params) in &steps {
+        command_uses(
+            &|id: &str, params: &Value| {
+                collect_opened_project(&opened, &reads, 0, id, params);
+                false
+            },
+            cmd,
+            params,
+        );
+    }
+    merge_opened(&mut required, opened);
+    required
+}
+
+/// Capabilities in `requires` that this build of RustGIS does not know (#2642).
+pub fn unknown_capabilities<'a>(requires: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    requires.into_iter().filter(|cap| !super::CAPABILITIES.contains(cap)).collect()
+}
+
 /// What a task saved on its own needs: what a project saves for its tasks' steps (a `model.run`
 /// given its graph inline, and a script line, included), in the order its list has them.
 pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> {
@@ -313,13 +344,13 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
         Opened::Model => serde_json::from_str::<Value>(text)
             .ok()
             .filter(|file| crate::model::check_file(file).is_ok())
-            .map(|file| commands_capabilities(std::iter::once(("model.new".to_string(), file)), depth, reads))
+            .map(|file| owned_commands_capabilities(std::iter::once(("model.new".to_string(), file)), depth, reads))
             .unwrap_or_default(),
         Opened::Task => crate::project::check_format(text, "task")
             .and_then(|()| serde_json::from_str::<super::Task>(text).map_err(|e| e.to_string()))
             .map(|task| {
                 let steps = task.steps.into_iter().filter(|step| read_as_task_step(&step.command));
-                commands_capabilities(steps.map(|step| (step.command, step.params)), depth, reads)
+                owned_commands_capabilities(steps.map(|step| (step.command, step.params)), depth, reads)
             })
             .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
@@ -332,7 +363,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
                     .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
                     .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
                     .filter_map(|line| crate::script_line(line)?.ok());
-                commands_capabilities(lines, depth, reads)
+                owned_commands_capabilities(lines, depth, reads)
             })
             .unwrap_or_default(),
         Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
@@ -372,7 +403,7 @@ fn map_text_requires(text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'sta
 /// What `commands` require, with what the documents they open require, `depth` levels down. One
 /// command is held at a time and parsed once, not once for each check, and a capability already
 /// found isn't asked for again.
-fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
+fn owned_commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
     let mut required: Vec<&'static str> = Vec::new();
     let opened = RefCell::new(Vec::new());
     for (id, params) in commands {

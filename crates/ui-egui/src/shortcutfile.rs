@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 #[serde(deny_unknown_fields)]
 struct Document {
     rustgis_shortcuts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requires: Vec<String>,
     #[serde(deserialize_with = "import_bindings")]
     bindings: Vec<Change>,
 }
@@ -102,6 +104,10 @@ fn merge(app: &RustGisApp, text: &str) -> Result<(Keymap, Value, Vec<Chord>), St
     if doc.rustgis_shortcuts != 1 {
         return Err(tl!("Unsupported shortcut file version.").into());
     }
+    let unknown_caps = rustgis_engine::unknown_capabilities(doc.requires.iter().map(String::as_str));
+    if !unknown_caps.is_empty() {
+        return Err(crate::i18n::fmt("This shortcut file needs a newer RustGIS ({caps}).", &[("caps", &unknown_caps.join(", "))]));
+    }
     let changes = serde_json::to_string(&doc.bindings).map_err(|e| e.to_string())?;
     {
         let mut checked = app.ui.keymap.clone();
@@ -169,9 +175,13 @@ fn known(app: &RustGisApp, id: &str) -> bool {
 
 /// Export just the overrides, leaving future defaults free to arrive on another device.
 fn document(app: &RustGisApp) -> Result<String, String> {
-    let changes = app.ui.keymap.preferences(&Keymap::new(&app.session.registry)).ok_or(tl!("Too many shortcut changes to save."))?;
-    let bindings = serde_json::from_str(&changes).map_err(|e| e.to_string())?;
-    let text = serde_json::to_string(&Document { rustgis_shortcuts: 1, bindings }).map_err(|e| e.to_string())?;
+    let bindings = app.ui.keymap.changes_against(&Keymap::new(&app.session.registry)).ok_or(tl!("Too many shortcut changes to save."))?;
+    let requires: Vec<String> =
+        rustgis_engine::commands_capabilities(bindings.iter().filter(|c| !c.remove).map(|c| (c.command.as_str(), &c.params)))
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    let text = serde_json::to_string(&Document { rustgis_shortcuts: 1, requires, bindings }).map_err(|e| e.to_string())?;
     // Compact output and the metadata allowance let every valid saved configuration export.
     if text.len() > MAX_FILE_BYTES {
         return Err(tl!("Shortcut file exceeds the size limit.").into());
