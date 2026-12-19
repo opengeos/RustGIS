@@ -365,9 +365,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
             pg.versions = baseline;
             pg.writable = editable.writable;
         }
-        if let Some(server_id) = postgis::server_identity(&conn) {
-            l.postgis_server_id = Some(server_id);
-        }
+        l.postgis_server_id = postgis::server_identity(&conn);
         let schema_notes = schema_change_notes(l, &old_fields, partial);
         s.notify(format!("{name}: edits discarded; {n} rows loaded again from {}", edit.origin.table), false);
         emit_load_limit_notice(s, &name, n as u64, editable.matched, limit);
@@ -562,27 +560,11 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         // Reserve the table in `live_postgis` before `read_editable` so a concurrent background
         // `pg.exportLayer` (`replace: true`) sees this reader if it acquires `LOCK TABLE` before
         // `add_layer` returns and runs `sync_live_postgis`.
-        struct LiveReservation {
-            slot: std::sync::Arc<std::sync::Mutex<Vec<crate::LivePostgisLayer>>>,
-            active: bool,
-        }
-        impl Drop for LiveReservation {
-            fn drop(&mut self) {
-                if self.active {
-                    self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|e| e.instance_id != u64::MAX);
-                }
-            }
-        }
-        {
-            let mut slot = s.live_postgis.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.push(crate::LivePostgisLayer {
-                instance_id: u64::MAX,
-                name: table.label(),
-                origin: PostgisOrigin { database: db.label(), table: table.label(), family: None, crs: crs.map(str::to_string) },
-                server_id: server_id.clone(),
-            });
-        }
-        let mut reservation = LiveReservation { slot: s.live_postgis.clone(), active: true };
+        let reservation = s.reserve_live_postgis(
+            table.label(),
+            PostgisOrigin { database: db.label(), table: table.label(), family: None, crs: crs.map(str::to_string) },
+            server_id.clone(),
+        );
         let (mut ids, mut loaded, mut matched, mut skipped, mut writable) = (Vec::new(), 0u64, 0u64, 0u64, true);
         for family in families {
             let src = postgis::PostgisSource::open(conn.clone(), table.clone(), Some(family), crs).map_err(err)?;
@@ -635,7 +617,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             writable &= editable.writable;
         }
         s.sync_live_postgis();
-        reservation.active = false;
+        drop(reservation);
         if empty_before {
             let e = ids.iter().filter_map(|id| s.map().layer(*id)).fold(rustgis_geom::Extent::EMPTY, |e, l| e.union(&l.extent()));
             if !e.is_empty() {
@@ -828,7 +810,8 @@ fn preresolve_origin_server_ids(
     }
     for entry in live_layers {
         if entry.instance_id != layer.instance_id() {
-            resolve(&entry.origin, entry.server_id.as_deref());
+            let entry_sid = entry.current_server_id();
+            resolve(&entry.origin, entry_sid.as_deref());
         }
     }
     resolved
@@ -871,7 +854,8 @@ fn check_replace_readers_with_resolved(
         if entry.instance_id == layer.instance_id() {
             continue;
         }
-        let sid = entry.server_id.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str));
+        let entry_sid = entry.current_server_id();
+        let sid = entry_sid.as_deref().or_else(|| resolved.get(&entry.origin.database).map(String::as_str));
         if origin_reads_table(&entry.origin, sid, db_label, target_server_id, schema, table)
             || (strict_unverified && (target_server_id.is_none() || sid.is_none()) && matches_table(&entry.origin.table, schema, table))
         {
@@ -1246,6 +1230,8 @@ mod tests {
                 crs: None,
             },
             server_id: Some("7001:gis".into()),
+            live_source: None,
+            reservation_id: None,
         }];
         let err = super::check_replace_readers(
             &other,

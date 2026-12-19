@@ -989,14 +989,14 @@ pub(crate) fn write_layer(
     // An in-memory layer with a definition query streams through a bounded chunk adapter on
     // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
     // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows,
-    // and keep untyped CSV layers on the whole-layer path so `first_kind` never infers Point from
-    // an excluded row.
+    // and keep untyped layers on the whole-layer path so `first_kind` never infers a geometry type
+    // from an excluded row before the definition query runs.
     let stream_in_memory = download.is_none()
         && !l.is_streamed()
         && chunks.is_none()
         && rustgis_data::export::streams(&ext)
         && ext != "shp"
-        && !(ext == "csv" && l.dataset.geometry_type == rustgis_data::GeometryType::None)
+        && l.dataset.geometry_type != rustgis_data::GeometryType::None
         && query.is_some_and(|q| !q.trim().is_empty());
     let mut query_report = if chunks.is_none() && !stream_in_memory {
         rustgis_data::export::filter_dataset(&mut whole, query).map_err(|e| e.to_string())?

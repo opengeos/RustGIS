@@ -321,6 +321,7 @@ pub struct Conn {
 struct PgClient {
     client: postgres::Client,
     plain: bool,
+    epoch: u64,
 }
 
 impl super::client_pool::Client for PgClient {
@@ -333,7 +334,7 @@ impl Conn {
     /// A connection whose pool starts with `first`: a writable one keeps to that one client.
     fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
         let size = if writable { 1 } else { Pool::<PgClient>::read_size() };
-        let first = first.map(|client| PgClient { client, plain });
+        let first = first.map(|client| PgClient { client, plain, epoch: 0 });
         Conn {
             config,
             tls,
@@ -391,10 +392,12 @@ impl Conn {
         Ok(())
     }
 
-    /// Whether a client can't be used: closed, or unencrypted on a connection since encrypted
-    /// (made before another client was).
+    /// Whether a client can't be used: closed, unencrypted on a connection since encrypted (made
+    /// before another client was), or opened before a reconnect (which may point at a superseded
+    /// server behind a proxy).
     fn unusable(&self, c: Option<&PgClient>) -> bool {
-        c.is_none_or(|c| c.client.is_closed() || (c.plain && !self.is_plain()))
+        let epoch = self.reconnect_gen.load(Ordering::Acquire);
+        c.is_none_or(|c| c.client.is_closed() || (c.plain && !self.is_plain()) || c.epoch != epoch)
     }
 
     /// Whether it has a client that may be open; one running a query or save counts, without
@@ -416,9 +419,9 @@ impl Conn {
         let (client, plain) = open_client(&cfg, &self.tls, self.writable)?;
         self.admit(plain)?;
         let mut slot = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.reconnect_gen.fetch_add(1, Ordering::Release);
+        let epoch = self.reconnect_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         *slot = None;
-        Ok(PgClient { client, plain })
+        Ok(PgClient { client, plain, epoch })
     }
 
     /// Runs `f` with the client, connecting again when the connection dropped: a drop (a server

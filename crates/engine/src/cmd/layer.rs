@@ -6922,6 +6922,10 @@ fn land_live(
                     Origin::Sqlserver(&ms)
                 }
             };
+            let _pg_reservation = match origin {
+                Origin::Postgis(pg) => Some(s.reserve_live_postgis(name.clone(), pg.clone(), pg_server_id.clone())),
+                _ => None,
+            };
             let mut q = json!({"name": name});
             if let Some(v) = p.get("stream") {
                 q["stream"] = v.clone();
@@ -6945,6 +6949,9 @@ fn land_live(
                         layer.postgis_server_id = Some(server_id.clone());
                     }
                 }
+            }
+            if matches!(live, LiveDb::Postgis(_)) {
+                s.sync_live_postgis();
             }
             ids.extend(new_ids);
         }
