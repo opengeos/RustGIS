@@ -296,8 +296,11 @@ pub(crate) fn area_candidates<'a>(s: &'a Session, p: &Value) -> Vec<&'a Layer> {
 }
 
 fn paste(s: &mut Session, p: &Value) -> CmdResult {
-    super::design::install_measured_areas(s)?;
-    let clip = s.symbology_clipboard.clone().ok_or("no symbology has been copied")?;
+    let measured = super::design::install_measured_areas(s)?;
+    let clip = match measured.as_ref().and_then(|m| m.clipboard.clone()) {
+        Some(clip) => clip,
+        None => s.symbology_clipboard.clone().ok_or("no symbology has been copied")?,
+    };
     let ids = super::layer::layer_ids(s, p)?;
     // Every layer is checked before one is changed: a paste that is refused changes nothing.
     let (mut pasting, mut refused) = (Vec::new(), Vec::new());
@@ -310,6 +313,14 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     }
     if pasting.is_empty() {
         return Err(if refused.is_empty() { "no layer to paste the symbology on".into() } else { crate::listed(&refused) });
+    }
+    if measured.is_some()
+        && let Look::Features(look) = &clip.look
+        && let Some(l) = pasting.iter().filter_map(|id| s.map().layer(*id)).find(|l| {
+            super::design::has_area_display_with(l, &look.renderer, &look.labels, &l.symbol_by) && l.ambiguous_areas_measure().is_some()
+        })
+    {
+        return Err(format!("{} changed while checking polygon areas; retry", l.name));
     }
     let what = format!("the symbology copied from {}", clip.source);
     let (mut names, mut in_units, mut labels) = (Vec::new(), Vec::new(), super::items::LabelsPut::default());

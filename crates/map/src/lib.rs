@@ -3080,7 +3080,9 @@ impl Layer {
     }
 
     /// Pending ambiguous-area scan for this layer if its cache is cold, its source does not
-    /// already report counts for these features, and its extent reaches both poles (#4381).
+    /// already report counts for these features, and no cached non-polar extent already rules out
+    /// polar rings (#4381). Runs in O(1) without scanning rows on the window thread: a layer whose
+    /// extent cache is cold is measured on the background worker rather than boxing its rows here.
     /// Returns `None` when [`Layer::ambiguous_areas`] can answer immediately without scanning.
     pub fn ambiguous_areas_measure(&self) -> Option<AreasMeasure> {
         if self.source.as_ref().and_then(|source| source.unavailable_areas(&self.dataset.features)).is_some() {
@@ -3088,20 +3090,26 @@ impl Layer {
         }
         let (rev, shapes, len, crs) =
             (self.geometry_rev, self.dataset.features.geometry_key(), self.dataset.features.len(), self.dataset.coord_crs());
+        if len == 0 {
+            return None;
+        }
         if let Some(k) = self.areas_cache.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
             && k.shapes.ptr_eq(&shapes)
             && (k.rev, k.len, k.crs) == (rev, len, crs)
         {
             return None;
         }
-        let extent = match self.source {
-            Some(_) => self.dataset.lonlat_extent(),
-            None => self.extent_cache.get(&self.dataset, rev),
+        let cached_extent = match self.source {
+            Some(_) => self.dataset.kept_lonlat_extent(),
+            None => self.extent_cache.peek(&self.dataset, rev).or_else(|| self.dataset.kept_lonlat_extent()),
         };
-        if !rustgis_geom::extent_reaches_both_poles(&extent) {
+        if let Some(extent) = cached_extent
+            && !rustgis_geom::extent_reaches_both_poles(&extent)
+        {
             return None;
         }
-        // `Features::clone` shares its columns by Arc: no copy of the layer.
+        // `Features::clone` shares its chunked columns by Arc (0x extra layer copy while unchanged;
+        // a concurrent edit copies only the modified 4096-row part of the touched column).
         Some(AreasMeasure { rev, shapes, len, crs, features: self.dataset.features.clone() })
     }
 
@@ -6429,6 +6437,15 @@ impl ExtentCache {
             *kept = None;
         }
         kept.get_or_insert_with(|| ExtentKept { rev, shapes, len, crs, extent: None, placeless: None })
+    }
+
+    /// Already kept [`Dataset::lonlat_extent`] of `ds` at revision `rev`, without scanning on a
+    /// cache miss.
+    fn peek(&self, ds: &Dataset, rev: u64) -> Option<Extent> {
+        let crs = ds.coord_crs();
+        let (shapes, len) = (ds.features.geometry_key(), ds.features.len());
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().filter(|k| k.shapes.ptr_eq(&shapes) && (k.rev, k.len, k.crs) == (rev, len, crs)).and_then(|k| k.extent)
     }
 
     /// [`Dataset::lonlat_extent`] of `ds` at revision `rev`, kept until its rows, revision or

@@ -133,6 +133,16 @@ struct AreaDone {
     areas: rustgis_data::Result<rustgis_map::source::AmbiguousAreas>,
 }
 
+struct AreaPrepared {
+    done: Vec<AreaDone>,
+    clipboard: Option<super::symbology_copy::SymbologyClip>,
+}
+
+/// Ask-time state preserved by [`areas_ahead`] and installed by [`install_measured_areas`].
+pub(crate) struct MeasuredAreas {
+    pub(crate) clipboard: Option<super::symbology_copy::SymbologyClip>,
+}
+
 fn areas_needed(s: &Session, command: &str, p: &Json) -> Vec<AreaNeeded> {
     let map = s.map().instance_id();
     let layers: Vec<&rustgis_map::Layer> = match command {
@@ -153,7 +163,7 @@ fn areas_needed(s: &Session, command: &str, p: &Json) -> Vec<AreaNeeded> {
 }
 
 /// Whether `command` (`style.apply` or `layer.pasteSymbology`) with `p` needs an uncached
-/// ambiguous-area scan on at least one pole-reaching layer (#4381).
+/// ambiguous-area scan on at least one target layer (#4381).
 pub fn measures_ambiguous_areas(s: &Session, command: &str, p: &Json) -> bool {
     AREA_COMMANDS.contains(&command) && !areas_needed(s, command, p).is_empty()
 }
@@ -165,6 +175,7 @@ pub(crate) fn areas_ahead(s: &Session, command: &str, p: &Json) -> Option<super:
     if needed.is_empty() {
         return None;
     }
+    let clipboard = (command == "layer.pasteSymbology").then(|| s.symbology_clipboard.clone()).flatten();
     Some(super::reads::ahead("Checking polygon areas", AREA_KEY.into(), move || {
         let total: usize = needed.iter().map(|n| n.measure.len()).sum();
         rustgis_data::progress::begin(total);
@@ -177,26 +188,31 @@ pub(crate) fn areas_ahead(s: &Session, command: &str, p: &Json) -> Option<super:
                 break;
             }
         }
-        done
+        AreaPrepared { done, clipboard }
     }))
 }
 
 /// Installs ambiguous-area counts measured off the window thread before `style.apply` or
-/// `layer.pasteSymbology` mutates the map. Returns `Err(Cancelled)` without modifying any layer
-/// or cache if the background scan was cancelled (#4381).
-pub(crate) fn install_measured_areas(s: &mut Session) -> Result<(), String> {
-    let Some(done) = super::reads::take::<Vec<AreaDone>>(s, AREA_KEY) else { return Ok(()) };
-    if done.iter().any(|d| matches!(d.areas, Err(rustgis_data::DataError::Cancelled))) {
-        return Err(rustgis_data::DataError::Cancelled.to_string());
-    }
-    for AreaDone { needed: AreaNeeded { map, layer, measure }, areas } in done {
-        if let Ok(areas) = areas
-            && let Some(l) = s.project.maps.iter().find(|m| m.instance_id() == map).and_then(|m| m.layer(layer))
-        {
-            l.keep_ambiguous_areas(&measure, areas);
+/// `layer.pasteSymbology` mutates the map. Returns `Ok(None)` when the command ran synchronously
+/// without a background scan, `Ok(Some(_))` when every measured layer installed cleanly, or `Err`
+/// without mutating any layer if the scan was cancelled, failed, or a layer's geometry changed
+/// while the scan was running (#4381).
+pub(crate) fn install_measured_areas(s: &mut Session) -> Result<Option<MeasuredAreas>, String> {
+    let Some(AreaPrepared { done, clipboard }) = super::reads::take::<AreaPrepared>(s, AREA_KEY) else { return Ok(None) };
+    for d in &done {
+        if let Err(err) = &d.areas {
+            return Err(err.to_string());
         }
     }
-    Ok(())
+    for AreaDone { needed: AreaNeeded { map, layer, measure }, areas } in done {
+        let areas = areas.map_err(|e| e.to_string())?;
+        if let Some(l) = s.project.maps.iter().find(|m| m.instance_id() == map).and_then(|m| m.layer(layer))
+            && !l.keep_ambiguous_areas(&measure, areas)
+        {
+            return Err(format!("{} changed while checking polygon areas; retry", l.name));
+        }
+    }
+    Ok(Some(MeasuredAreas { clipboard }))
 }
 
 /// Explain unavailable areas in retained display expressions without discarding their text.

@@ -211,7 +211,7 @@ impl ArchiveBatch {
                 }
                 if args.get("command").and_then(Value::as_str).map(str::trim).is_some_and(|c| {
                     rustgis_engine::cmd::design::AREA_COMMANDS.contains(&c)
-                        && !rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, &params)
+                        && (cfg!(target_arch = "wasm32") || !rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, &params))
                 }) {
                     return None;
                 }
