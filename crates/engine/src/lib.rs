@@ -3843,6 +3843,7 @@ impl Session {
         let mut landed = Vec::new();
         let mut dates: Vec<rustgis_data::loss::Note> = Vec::new();
         let mut not_utf8 = Vec::new();
+        let mut converted = Vec::new();
         let mut source_errors = notice_text::SourceFailures::default();
         for map in &mut self.project.maps {
             for layer in &mut map.layers {
@@ -3891,6 +3892,11 @@ impl Session {
                 for note in layer.source.as_mut().map(|source| source.take_read_notes()).unwrap_or_default() {
                     dates.push(note.prefixed(&layer.name));
                 }
+                // What a conversion made again as it opened off the frame lost (#4605).
+                let notes = layer.source.as_mut().map(|source| source.take_conversion_notes()).unwrap_or_default();
+                if !notes.is_empty() {
+                    converted.push((layer.name.clone(), notes));
+                }
                 if layer.source.as_mut().is_some_and(|source| source.take_display_news()) {
                     landed.push(&*layer);
                 }
@@ -3900,6 +3906,9 @@ impl Session {
             self.notify(message, false);
         }
         for note in dates {
+            self.say(note);
+        }
+        for note in cmd::project::conversion_notices(converted) {
             self.say(note);
         }
         for (loss, note) in not_utf8 {
