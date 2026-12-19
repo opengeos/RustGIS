@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	kolom dari masukan terkait y
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	Paket lapangan dibuka di komputer atau ponsel, yang memiliki folder untuk peta dasarnya: buka di sana. Bawa Kembali (Data › Offline) membawa suntingannya ke proyek di sini.
 A figure draws no locator.	Gambar tidak menggambar lokator.
 A figure is the map edge to edge: its title, texts and style go in its caption.	Gambar adalah peta dari tepi ke tepi: judul, teks, dan gayanya ada di keterangannya.
-A file chosen from for a project that was replaced wasn't added: add it again.	File yang dipilih untuk proyek yang telah diganti tidak ditambahkan: tambahkan lagi.
+A file chosen for a project that was replaced wasn't added: add it again.	File yang dipilih untuk proyek yang telah diganti tidak ditambahkan: tambahkan lagi.
 A file from the host page has no usable name, so it was left out	File dari halaman host tidak memiliki nama yang dapat digunakan, jadi dihilangkan
 A file picker is already open.	Pemilih file sudah terbuka.
 A flat scene centred on the view (azimuthal equidistant).	Scene datar yang berpusat pada tampilan (azimutal ekuidistan).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	{n} fitur dalam tampilan
 {n} features with no number in the field are left out.	{n} fitur tanpa angka di kolom ini dihilangkan.
 {n} files	{n} file
-{n} files chosen from for a project that was replaced weren't added: add them again.	{n} file yang dipilih untuk proyek yang telah diganti tidak ditambahkan: tambahkan lagi.
+{n} files chosen for a project that was replaced weren't added: add them again.	{n} file yang dipilih untuk proyek yang telah diganti tidak ditambahkan: tambahkan lagi.
 {n} found where the map is	{n} ditemukan di lokasi peta
 {n} found; the map holds more than one search reads: zoom in for the rest	{n} ditemukan; peta memuat lebih banyak dari yang dibaca satu pencarian: perbesar untuk melihat sisanya
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	{n} plugin terpasang tidak dapat dibaca (dari RustGIS yang lebih baru, atau rusak): tidak dimuat, dan disimpan apa adanya.

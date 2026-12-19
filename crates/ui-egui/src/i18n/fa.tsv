@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	یک فیلد از ورود�
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	بسته میدانی روی رایانه یا تلفن باز می‌شود که پوشه‌ای برای نقشه‌های پایه‌اش دارند: آن را آنجا باز کنید. «بازگرداندن» (داده › آفلاین) ویرایش‌هایش را به پروژه اینجا می‌آورد.
 A figure draws no locator.	شکل هیچ مکان‌یابی رسم نمی‌کند.
 A figure is the map edge to edge: its title, texts and style go in its caption.	شکل، نقشه از لبه تا لبه است: عنوان، متن‌ها و سبک آن در زیرنویس آن قرار می‌گیرند.
-A file chosen from for a project that was replaced wasn't added: add it again.	فایلی که برای پروژه‌ای جایگزین‌شده انتخاب شده بود افزوده نشد: دوباره آن را بیفزایید.
+A file chosen for a project that was replaced wasn't added: add it again.	فایلی که برای پروژه‌ای جایگزین‌شده انتخاب شده بود افزوده نشد: دوباره آن را بیفزایید.
 A file from the host page has no usable name, so it was left out	فایلی از صفحه میزبان نام قابل‌استفاده‌ای ندارد، بنابراین کنار گذاشته شد
 A file picker is already open.	یک انتخابگر فایل از قبل باز است.
 A flat scene centred on the view (azimuthal equidistant).	یک صحنهٔ تخت با مرکز روی نما (سمتی هم‌فاصله).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	{n} عنصر در نما
 {n} features with no number in the field are left out.	{n} عنصر بدون عدد در این فیلد کنار گذاشته شده است.
 {n} files	{n} فایل
-{n} files chosen from for a project that was replaced weren't added: add them again.	{n} فایل که برای پروژه‌ای جایگزین‌شده انتخاب شده بود افزوده نشد: دوباره آن‌ها را بیفزایید.
+{n} files chosen for a project that was replaced weren't added: add them again.	{n} فایل که برای پروژه‌ای جایگزین‌شده انتخاب شده بود افزوده نشد: دوباره آن‌ها را بیفزایید.
 {n} found where the map is	{n} مورد در محل نقشه پیدا شد
 {n} found; the map holds more than one search reads: zoom in for the rest	{n} مورد پیدا شد؛ نقشه بیش از آنچه یک جستجو می‌خواند در بر دارد: برای بقیه بزرگ‌نمایی کنید
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	{n} افزونه نصب‌شده خوانده نشد (از RustGIS جدیدتر، یا آسیب‌دیده): بارگذاری نشده‌اند و همان‌طور که بودند نگه داشته می‌شوند.

@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	pole powiązanego wejścia z
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	Pakiet terenowy otwiera się na komputerze lub telefonie, które mają folder na jego mapy bazowe: otwórz go tam. Odbierz (Dane › Offline) przenosi jego zmiany do tego projektu.
 A figure draws no locator.	Rycina nie rysuje mapki lokalizacyjnej.
 A figure is the map edge to edge: its title, texts and style go in its caption.	Rycina to mapa od krawędzi do krawędzi: jej tytuł, teksty i styl trafiają do podpisu.
-A file chosen from for a project that was replaced wasn't added: add it again.	Nie dodano pliku wybranego dla projektu, który został zastąpiony: dodaj go ponownie.
+A file chosen for a project that was replaced wasn't added: add it again.	Nie dodano pliku wybranego dla projektu, który został zastąpiony: dodaj go ponownie.
 A file from the host page has no usable name, so it was left out	Plik ze strony hosta nie ma użytecznej nazwy, więc go pominięto
 A file picker is already open.	Okno wyboru pliku jest już otwarte.
 A flat scene centred on the view (azimuthal equidistant).	Płaska scena wyśrodkowana na widoku (odwzorowanie azymutalne równoodległościowe).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	Obiekty w widoku: {n}
 {n} features with no number in the field are left out.	Pominięte obiekty bez liczby w polu: {n}.
 {n} files	Pliki: {n}
-{n} files chosen from for a project that was replaced weren't added: add them again.	Nie dodano plików ({n}) wybranych dla projektu, który został zastąpiony: dodaj je ponownie.
+{n} files chosen for a project that was replaced weren't added: add them again.	Nie dodano plików ({n}) wybranych dla projektu, który został zastąpiony: dodaj je ponownie.
 {n} found where the map is	Znaleziono w miejscu mapy: {n}
 {n} found; the map holds more than one search reads: zoom in for the rest	Znaleziono: {n}; mapa obejmuje więcej, niż odczytuje jedno wyszukiwanie: powiększ, aby zobaczyć resztę
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	Zainstalowane wtyczki, których nie udało się odczytać: {n} (z nowszego RustGIS lub uszkodzone). Nie są wczytywane i pozostają bez zmian.

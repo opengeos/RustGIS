@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	ένα πεδίο της σ�
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	Ένα πακέτο πεδίου ανοίγει σε υπολογιστή ή τηλέφωνο, που έχουν φάκελο για τα basemaps του: ανοίξτε το εκεί. Η «Επαναφορά» (Δεδομένα › Εκτός σύνδεσης) φέρνει τις αλλαγές του στο έργο εδώ.
 A figure draws no locator.	Μια εικόνα δεν σχεδιάζει εντοπιστή.
 A figure is the map edge to edge: its title, texts and style go in its caption.	Μια εικόνα είναι ο χάρτης από άκρη σε άκρη: ο τίτλος, τα κείμενα και το στυλ της μπαίνουν στη λεζάντα της.
-A file chosen from for a project that was replaced wasn't added: add it again.	Ένα αρχείο που επιλέχθηκε για έργο που αντικαταστάθηκε δεν προστέθηκε: προσθέστε το ξανά.
+A file chosen for a project that was replaced wasn't added: add it again.	Ένα αρχείο που επιλέχθηκε για έργο που αντικαταστάθηκε δεν προστέθηκε: προσθέστε το ξανά.
 A file from the host page has no usable name, so it was left out	Ένα αρχείο από τη σελίδα υποδοχής δεν έχει χρησιμοποιήσιμο όνομα, οπότε παραλείφθηκε
 A file picker is already open.	Ένας επιλογέας αρχείων είναι ήδη ανοιχτός.
 A flat scene centred on the view (azimuthal equidistant).	Μια επίπεδη σκηνή με κέντρο την προβολή (αζιμουθιακή ισαπέχουσα).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	{n} οντότητες στην προβολή
 {n} features with no number in the field are left out.	{n} οντότητες χωρίς αριθμό στο πεδίο παραλείπονται.
 {n} files	{n} αρχεία
-{n} files chosen from for a project that was replaced weren't added: add them again.	{n} αρχεία που επιλέχθηκαν για έργο που αντικαταστάθηκε δεν προστέθηκαν: προσθέστε τα ξανά.
+{n} files chosen for a project that was replaced weren't added: add them again.	{n} αρχεία που επιλέχθηκαν για έργο που αντικαταστάθηκε δεν προστέθηκαν: προσθέστε τα ξανά.
 {n} found where the map is	Βρέθηκαν {n} στην περιοχή του χάρτη
 {n} found; the map holds more than one search reads: zoom in for the rest	Βρέθηκαν {n}· ο χάρτης περιέχει περισσότερα από όσα διαβάζει μία αναζήτηση: μεγεθύνετε για τα υπόλοιπα
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	{n} εγκατεστημένα πρόσθετα δεν μπόρεσαν να διαβαστούν (από νεότερο RustGIS ή κατεστραμμένα): δεν φορτώνονται και διατηρούνται όπως ήταν.

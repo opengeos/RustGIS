@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	座標を保持する、関�
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	フィールド パッケージは、ベースマップ用のフォルダーがあるコンピューターまたはスマートフォンで開きます: そちらで開いてください。[持ち帰り] ([データ] › [オフライン]) で、その編集をここのプロジェクトに取り込みます。
 A figure draws no locator.	図にはロケーターが描画されません。
 A figure is the map edge to edge: its title, texts and style go in its caption.	図はマップ全体を端から端まで表示します。タイトル、テキスト、スタイルはキャプションに入ります。
-A file chosen from for a project that was replaced wasn't added: add it again.	置き換えられたプロジェクト用に選択したファイルは追加されませんでした: もう一度追加してください。
+A file chosen for a project that was replaced wasn't added: add it again.	置き換えられたプロジェクト用に選択したファイルは追加されませんでした: もう一度追加してください。
 A file from the host page has no usable name, so it was left out	ホスト ページからのファイルに使用可能な名前がないため、除外しました
 A file picker is already open.	ファイル ピッカーはすでに開いています。
 A flat scene centred on the view (azimuthal equidistant).	ビューを中心とした平面シーン (正距方位図法)。
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	表示範囲内のフィーチャ {n} 個
 {n} features with no number in the field are left out.	フィールドに数値がないフィーチャ {n} 個は除外しました。
 {n} files	ファイル {n} 個
-{n} files chosen from for a project that was replaced weren't added: add them again.	置き換えられたプロジェクト用に選択した {n} 個のファイルは追加されませんでした: もう一度追加してください。
+{n} files chosen for a project that was replaced weren't added: add them again.	置き換えられたプロジェクト用に選択した {n} 個のファイルは追加されませんでした: もう一度追加してください。
 {n} found where the map is	マップの場所で {n} 件見つかりました
 {n} found; the map holds more than one search reads: zoom in for the rest	{n} 件見つかりました。マップの範囲には 1 回の検索で読み込める数を超える結果があります: 残りを表示するには拡大してください
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	インストール済みのプラグイン {n} 個を読み取れませんでした (より新しい RustGIS のものか、破損しています): 読み込まずに、そのまま保持します。

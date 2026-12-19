@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	поле связанных 
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	Полевой пакет открывается на компьютере или телефоне, где есть папка для его базовых карт: откройте его там. «Вернуть» (Данные › Автономно) переносит его правки в этот проект.
 A figure draws no locator.	Рисунок не рисует локатор.
 A figure is the map edge to edge: its title, texts and style go in its caption.	Рисунок представляет собой карту от края до края: его заголовок, тексты и стиль помещаются в подпись.
-A file chosen from for a project that was replaced wasn't added: add it again.	Файл, выбранный для проекта, который был заменён, не добавлен: добавьте его снова.
+A file chosen for a project that was replaced wasn't added: add it again.	Файл, выбранный для проекта, который был заменён, не добавлен: добавьте его снова.
 A file from the host page has no usable name, so it was left out	Файл с главной страницы не имеет пригодного имени, поэтому он был пропущен
 A file picker is already open.	Диалог выбора файла уже открыт.
 A flat scene centred on the view (azimuthal equidistant).	Плоская сцена с центром в виде (азимутальная равнопромежуточная).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	Объектов в области просмотра: {n}
 {n} features with no number in the field are left out.	Пропущено объектов без числа в поле: {n}.
 {n} files	Файлов: {n}
-{n} files chosen from for a project that was replaced weren't added: add them again.	Не добавлено файлов, выбранных для проекта, который был заменён: {n}. Добавьте их снова.
+{n} files chosen for a project that was replaced weren't added: add them again.	Не добавлено файлов, выбранных для проекта, который был заменён: {n}. Добавьте их снова.
 {n} found where the map is	Найдено в области карты: {n}
 {n} found; the map holds more than one search reads: zoom in for the rest	Найдено: {n}; на карте больше, чем читает один поиск: приблизьте карту, чтобы увидеть остальное
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	Не удалось прочитать установленных модулей: {n} (они из более новой версии RustGIS или повреждены). Они не загружены и сохранены как были.

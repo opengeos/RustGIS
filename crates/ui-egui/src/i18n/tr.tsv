@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	ilişkili girdinin koordinat
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	Bir saha paketi, altlık haritaları için bir klasörü olan bir bilgisayarda veya telefonda açılır: orada açın. Geri Getir (Veri › Çevrimdışı) düzenlemelerini buradaki projeye alır.
 A figure draws no locator.	Bir şekil konum bulucu çizmez.
 A figure is the map edge to edge: its title, texts and style go in its caption.	Bir şekil, kenardan kenara haritadır: başlığı, metinleri ve stili altyazısına gider.
-A file chosen from for a project that was replaced wasn't added: add it again.	Yerine başka bir proje açılan proje için seçilen dosya eklenmedi: yeniden ekleyin.
+A file chosen for a project that was replaced wasn't added: add it again.	Yerine başka bir proje açılan proje için seçilen dosya eklenmedi: yeniden ekleyin.
 A file from the host page has no usable name, so it was left out	Ana sayfadan gelen bir dosyanın kullanılabilir bir adı yok, bu yüzden dışarıda bırakıldı
 A file picker is already open.	Bir dosya seçici zaten açık.
 A flat scene centred on the view (azimuthal equidistant).	Görünümün ortasında düz bir sahne (azimutal eşit uzaklık).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	Görünümde {n} detay
 {n} features with no number in the field are left out.	Alanında sayı bulunmayan {n} detay dışarıda bırakıldı.
 {n} files	{n} dosya
-{n} files chosen from for a project that was replaced weren't added: add them again.	Yerine başka bir proje açılan proje için seçilen {n} dosya eklenmedi: yeniden ekleyin.
+{n} files chosen for a project that was replaced weren't added: add them again.	Yerine başka bir proje açılan proje için seçilen {n} dosya eklenmedi: yeniden ekleyin.
 {n} found where the map is	Haritanın olduğu yerde {n} tane bulundu
 {n} found; the map holds more than one search reads: zoom in for the rest	{n} tane bulundu; haritadaki alan tek aramada okunandan fazlasını içeriyor: geri kalanı için yakınlaştırın
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	Yüklü {n} eklenti okunamadı (RustGIS'in daha yeni bir sürümünden veya hasarlı): yüklenmediler ve oldukları gibi tutuluyorlar.

@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	un campo dell'input associat
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	Un pacchetto per il campo si apre su un computer o un telefono, che hanno una cartella per le sue mappe di base: aprilo lì. Riporta (Dati › Offline) porta le sue modifiche nel progetto qui.
 A figure draws no locator.	Una figura non disegna un localizzatore.
 A figure is the map edge to edge: its title, texts and style go in its caption.	Una figura è la mappa da bordo a bordo: titolo, testi e stile vanno nella sua didascalia.
-A file chosen from for a project that was replaced wasn't added: add it again.	Un file scelto per un progetto che è stato sostituito non è stato aggiunto: aggiungilo di nuovo.
+A file chosen for a project that was replaced wasn't added: add it again.	Un file scelto per un progetto che è stato sostituito non è stato aggiunto: aggiungilo di nuovo.
 A file from the host page has no usable name, so it was left out	Un file della pagina ospitante non ha un nome utilizzabile, quindi è stato escluso
 A file picker is already open.	Un selettore di file è già aperto.
 A flat scene centred on the view (azimuthal equidistant).	Una scena piana centrata sulla vista (azimutale equidistante).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	{n} elementi nella vista
 {n} features with no number in the field are left out.	{n} elementi senza un numero nel campo sono esclusi.
 {n} files	{n} file
-{n} files chosen from for a project that was replaced weren't added: add them again.	{n} file scelti per un progetto che è stato sostituito non sono stati aggiunti: aggiungili di nuovo.
+{n} files chosen for a project that was replaced weren't added: add them again.	{n} file scelti per un progetto che è stato sostituito non sono stati aggiunti: aggiungili di nuovo.
 {n} found where the map is	{n} trovati dove si trova la mappa
 {n} found; the map holds more than one search reads: zoom in for the rest	{n} trovati; la mappa contiene più di quanto legge una ricerca: ingrandisci per vedere il resto
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	{n} plugin installati non sono leggibili (di un RustGIS più recente, o danneggiati): non vengono caricati e restano com'erano.

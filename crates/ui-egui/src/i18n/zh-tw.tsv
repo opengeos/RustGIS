@@ -104,7 +104,7 @@ a field of the associated input holding coordinates	關聯輸入中儲存坐標�
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	外業資料包在電腦或手機上開啟，它們有存放其底圖的資料夾：請在那裡開啟。「帶回」（「資料 › 離線」）會將其編輯帶入此處的專案。
 A figure draws no locator.	期刊插圖不繪製定位器。
 A figure is the map edge to edge: its title, texts and style go in its caption.	插圖即整幅地圖：其標題、文字和樣式都放在圖注中。
-A file chosen from for a project that was replaced wasn't added: add it again.	為已被取代的專案選擇的一個檔案未新增：請重新新增。
+A file chosen for a project that was replaced wasn't added: add it again.	為已被取代的專案選擇的一個檔案未新增：請重新新增。
 A file from the host page has no usable name, so it was left out	宿主頁面中的一個檔案沒有可用的名稱，因此已省略
 A file picker is already open.	已有一個檔案選擇器開啟中。
 A flat scene centred on the view (azimuthal equidistant).	以檢視為中心的平面場景（方位等距投影）。
@@ -7162,7 +7162,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features selected	已選取 {n} 個圖徵
 {n} features with no number in the field are left out.	有 {n} 個圖徵在這個欄位中沒有數字，已略過。
 {n} files	{n} 個檔案
-{n} files chosen from for a project that was replaced weren't added: add them again.	為已被取代的專案選擇的 {n} 個檔案未新增：請重新新增。
+{n} files chosen for a project that was replaced weren't added: add them again.	為已被取代的專案選擇的 {n} 個檔案未新增：請重新新增。
 {n} found where the map is	在地圖所在範圍找到 {n} 個
 {n} found; the map holds more than one search reads: zoom in for the rest	找到 {n} 個；地圖範圍內的數量超過一次搜尋能讀取的上限：放大地圖可看到其餘的
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	有 {n} 個已安裝的外掛無法讀取（來自較新版本的 RustGIS，或已損毀）：它們不會被載入，並保持原樣。

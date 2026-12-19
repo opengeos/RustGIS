@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	un champ de l'entrée associ
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	Un paquet de terrain s'ouvre sur un ordinateur ou un téléphone, qui disposent d'un dossier pour ses fonds de carte : ouvrez-le là-bas. Rapatrier (Données › Hors connexion) intègre ses modifications dans le projet ici.
 A figure draws no locator.	Une figure ne dessine pas de localisateur.
 A figure is the map edge to edge: its title, texts and style go in its caption.	Une figure est la carte de bord à bord : son titre, ses textes et son style vont dans sa légende.
-A file chosen from for a project that was replaced wasn't added: add it again.	Un fichier choisi pour un projet qui a été remplacé n'a pas été ajouté : ajoutez-le à nouveau.
+A file chosen for a project that was replaced wasn't added: add it again.	Un fichier choisi pour un projet qui a été remplacé n'a pas été ajouté : ajoutez-le à nouveau.
 A file from the host page has no usable name, so it was left out	Un fichier de la page hôte n'a pas de nom utilisable, il a donc été ignoré
 A file picker is already open.	Un sélecteur de fichiers est déjà ouvert.
 A flat scene centred on the view (azimuthal equidistant).	Une scène plane centrée sur la vue (azimutale équidistante).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	{n} entités visibles
 {n} features with no number in the field are left out.	{n} entités sans nombre dans le champ sont omises.
 {n} files	{n} fichiers
-{n} files chosen from for a project that was replaced weren't added: add them again.	{n} fichiers choisis pour un projet qui a été remplacé n'ont pas été ajoutés : ajoutez-les à nouveau.
+{n} files chosen for a project that was replaced weren't added: add them again.	{n} fichiers choisis pour un projet qui a été remplacé n'ont pas été ajoutés : ajoutez-les à nouveau.
 {n} found where the map is	{n} trouvés là où se trouve la carte
 {n} found; the map holds more than one search reads: zoom in for the rest	{n} trouvés ; la carte en contient plus qu'une recherche n'en lit : zoomez pour voir le reste
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	{n} extensions installées n'ont pas pu être lues (issues d'une version plus récente de RustGIS, ou endommagées) : elles ne sont pas chargées et sont conservées telles quelles.

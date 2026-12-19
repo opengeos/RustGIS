@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	স্থানাঙ্ক 
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	একটি ফিল্ড প্যাকেজ কম্পিউটার বা ফোনে খোলে, যেখানে এর বেসম্যাপের জন্য একটি ফোল্ডার থাকে: সেখানে খুলুন। ফিরিয়ে আনুন (ডেটা › অফলাইন) এর সম্পাদনাগুলো এখানকার প্রজেক্টে নিয়ে আসে।
 A figure draws no locator.	একটি ফিগার কোনো লোকেটর আঁকে না।
 A figure is the map edge to edge: its title, texts and style go in its caption.	একটি ফিগার হলো প্রান্ত থেকে প্রান্ত পর্যন্ত মানচিত্র: এর শিরোনাম, টেক্সট ও স্টাইল এর ক্যাপশনে যায়।
-A file chosen from for a project that was replaced wasn't added: add it again.	প্রতিস্থাপিত হওয়া একটি প্রজেক্টের জন্য বাছা ফাইল যোগ করা হয়নি: এটি আবার যোগ করুন।
+A file chosen for a project that was replaced wasn't added: add it again.	প্রতিস্থাপিত হওয়া একটি প্রজেক্টের জন্য বাছা ফাইল যোগ করা হয়নি: এটি আবার যোগ করুন।
 A file from the host page has no usable name, so it was left out	হোস্ট পেজ থেকে আসা একটি ফাইলের ব্যবহারযোগ্য নাম নেই, তাই এটি বাদ দেওয়া হয়েছে
 A file picker is already open.	একটি ফাইল পিকার আগে থেকেই খোলা আছে।
 A flat scene centred on the view (azimuthal equidistant).	দৃশ্যকে কেন্দ্র করে সমতল দৃশ্য (azimuthal equidistant)।
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	ভিউতে {n}টি ফিচার
 {n} features with no number in the field are left out.	ফিল্ডে সংখ্যা নেই এমন {n}টি ফিচার বাদ দেওয়া হয়েছে।
 {n} files	{n}টি ফাইল
-{n} files chosen from for a project that was replaced weren't added: add them again.	প্রতিস্থাপিত হওয়া একটি প্রজেক্টের জন্য বাছা {n}টি ফাইল যোগ করা হয়নি: সেগুলো আবার যোগ করুন।
+{n} files chosen for a project that was replaced weren't added: add them again.	প্রতিস্থাপিত হওয়া একটি প্রজেক্টের জন্য বাছা {n}টি ফাইল যোগ করা হয়নি: সেগুলো আবার যোগ করুন।
 {n} found where the map is	মানচিত্র যেখানে আছে সেখানে {n}টি পাওয়া গেছে
 {n} found; the map holds more than one search reads: zoom in for the rest	{n}টি পাওয়া গেছে; মানচিত্রে এক অনুসন্ধানে যতটা পড়া যায় তার চেয়ে বেশি আছে: বাকিগুলোর জন্য জুম ইন করুন
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	ইনস্টল করা {n}টি প্লাগইন পড়া যায়নি (নতুন RustGIS-এর, অথবা ক্ষতিগ্রস্ত): সেগুলো লোড করা হয়নি, যেমন ছিল তেমনই রাখা হয়েছে।

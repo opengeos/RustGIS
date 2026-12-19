@@ -103,7 +103,7 @@ a field of the associated input holding coordinates	დაკავშირე�
 A field package opens on a computer or a phone, which have a folder for its basemaps: open it there. Bring Back (Data › Offline) takes its edits into the project here.	საველე პაკეტი იხსნება კომპიუტერზე ან ტელეფონზე, სადაც მის საბაზისო რუკებს საქაღალდე აქვს: გახსენით იქ. „დაბრუნება“ (მონაცემები › ოფლაინ) მის ცვლილებებს აქ, პროექტში შემოიტანს.
 A figure draws no locator.	ილუსტრაცია ლოკატორს არ ხატავს.
 A figure is the map edge to edge: its title, texts and style go in its caption.	ილუსტრაცია არის რუკა კიდიდან კიდემდე: მისი სათაური, ტექსტები და სტილი მის წარწერაში გადადის.
-A file chosen from for a project that was replaced wasn't added: add it again.	უკვე ჩანაცვლებული პროექტისთვის არჩეული ფაილი არ დაემატა: დაამატეთ ის ხელახლა.
+A file chosen for a project that was replaced wasn't added: add it again.	უკვე ჩანაცვლებული პროექტისთვის არჩეული ფაილი არ დაემატა: დაამატეთ ის ხელახლა.
 A file from the host page has no usable name, so it was left out	მასპინძელი გვერდიდან მიღებულ ფაილს გამოსადეგი სახელი არ აქვს, ამიტომ გამოტოვებულია
 A file picker is already open.	ფაილის ამრჩევი უკვე გახსნილია.
 A flat scene centred on the view (azimuthal equidistant).	ბრტყელი სცენა ხედზე ცენტრირებული (აზიმუტული ტოლმანძილიანი).
@@ -7140,7 +7140,7 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} features in view	{n} ობიექტი ხედში
 {n} features with no number in the field are left out.	გამოტოვებულია {n} ობიექტი, რომელსაც ველში რიცხვი არ აქვს.
 {n} files	{n} ფაილი
-{n} files chosen from for a project that was replaced weren't added: add them again.	უკვე ჩანაცვლებული პროექტისთვის არჩეული {n} ფაილი არ დაემატა: დაამატეთ ისინი ხელახლა.
+{n} files chosen for a project that was replaced weren't added: add them again.	უკვე ჩანაცვლებული პროექტისთვის არჩეული {n} ფაილი არ დაემატა: დაამატეთ ისინი ხელახლა.
 {n} found where the map is	რუკის არეში ნაპოვნია {n}
 {n} found; the map holds more than one search reads: zoom in for the rest	ნაპოვნია {n}; რუკა იმაზე მეტს მოიცავს, რასაც ერთი ძიება კითხულობს: დანარჩენისთვის მიაახლოეთ
 {n} installed plugins couldn't be read (from a newer RustGIS, or damaged): they aren't loaded, and are kept as they were.	დაყენებული დანამატებიდან {n} ვერ წაიკითხა (უფრო ახალი RustGIS-იდანაა ან დაზიანებულია): ისინი არ ჩატვირთულა და უცვლელად შენარჩუნდა.
