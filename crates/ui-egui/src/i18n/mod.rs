@@ -729,15 +729,19 @@ impl FittedCache {
         if key.0.len() > FITTED_MAX_ENTRY_BYTES || entry_bytes > FITTED_MAX_BYTES {
             return;
         }
-        if self.map.len() >= FITTED_MAX_ENTRIES || self.bytes.saturating_add(entry_bytes) > FITTED_MAX_BYTES {
+        if let Some(prev) = self.map.get_mut(&key) {
+            let next_bytes = self.bytes.saturating_sub(prev.len()).saturating_add(value.len());
+            if next_bytes <= FITTED_MAX_BYTES {
+                *prev = value;
+                self.bytes = next_bytes;
+                return;
+            }
+            self.clear();
+        } else if self.map.len() >= FITTED_MAX_ENTRIES || self.bytes.saturating_add(entry_bytes) > FITTED_MAX_BYTES {
             self.clear();
         }
-        let val_len = value.len();
-        if let Some(prev) = self.map.insert(key, value) {
-            self.bytes = self.bytes.saturating_sub(prev.len()).saturating_add(val_len);
-        } else {
-            self.bytes = self.bytes.saturating_add(entry_bytes);
-        }
+        self.map.insert(key, value);
+        self.bytes = self.bytes.saturating_add(entry_bytes);
     }
 }
 

@@ -463,4 +463,20 @@ fn fitted_cache_bounds_total_bytes_and_skips_oversized_strings() {
         assert!(cache.bytes <= FITTED_MAX_BYTES, "cache exceeded byte cap: {}", cache.bytes);
         assert!(cache.map.len() <= FITTED_MAX_ENTRIES, "cache exceeded entry cap: {}", cache.map.len());
     }
+
+    // Overwriting an existing key when at entry capacity updates in place without evicting others.
+    cache.clear();
+    for i in 0..FITTED_MAX_ENTRIES {
+        cache.insert((format!("سلام {i}"), 200, 1, 0), format!("ردیف {i}"));
+    }
+    assert_eq!(cache.map.len(), FITTED_MAX_ENTRIES);
+    let before_bytes = cache.bytes;
+    let overwrite_key = ("سلام 0".to_owned(), 200, 1, 0);
+    let old_val_len = "ردیف 0".len();
+    let new_val = "ردیف به‌روزشده 0".to_owned();
+    let new_val_len = new_val.len();
+    cache.insert(overwrite_key.clone(), new_val.clone());
+    assert_eq!(cache.map.len(), FITTED_MAX_ENTRIES, "overwrite should not evict other entries");
+    assert_eq!(cache.map.get(&overwrite_key), Some(&new_val));
+    assert_eq!(cache.bytes, before_bytes - old_val_len + new_val_len);
 }
