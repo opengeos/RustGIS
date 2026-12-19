@@ -2376,6 +2376,12 @@ pub struct RustGisApp {
     seen_project: Option<std::path::PathBuf>,
 }
 
+/// Says how many features Calculate Geometry wrote, as it ran here or once it lands (#4568).
+fn geometry_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    app.session.notify(i18n::fmt("Calculated {rows} features", &[("rows", &v["rows"].to_string())]), false);
+}
+
 /// Says what `source.syncState` found, once its check lands: whether the layer and its file are
 /// in step, and which parts of the file changed. A check that failed was said already.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5001,6 +5007,21 @@ impl RustGisApp {
         if id.starts_with(rustgis_engine::plugins::PREFIX) {
             return self.ask_plugin(id, params).map(|()| Value::Null);
         }
+        // Calculate Geometry's work grows with the features: on a thread of its own on the desktop,
+        // with progress and Cancel; its count said once it lands, or at once where it runs here (#4568).
+        if id == "edit.calculateGeometry" {
+            // While a project opens, the run below refuses it at once, as before, so the dialog keeps
+            // what was entered.
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.reads_off_frame && !readjob::opening(self) {
+                let mut params = params;
+                i18n::logical_params(&mut params);
+                return readjob::run_then(self, "edit.calculateGeometry", params, Some(geometry_said));
+            }
+            let result = self.run(id, params);
+            geometry_said(self, Landed::Ran(result.clone()));
+            return result;
+        }
         if id == "raster.imageGrid" {
             #[cfg(not(target_arch = "wasm32"))]
             if self.reads_off_frame {
@@ -5219,7 +5240,7 @@ impl RustGisApp {
             // adding a service's layer or importing a QGIS project changes the project the open
             // replaces: refused.
             if readjob::opening(self) {
-                if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase") {
+                if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase" | "layer.addPhotos") {
                     return readjob::hold_for_open(self, id, params);
                 }
                 // Before the routes below start them (an export, a queued read or table edit, a
@@ -5237,13 +5258,23 @@ impl RustGisApp {
             if id == "service.layers" {
                 return readjob::run(self, "service.layers", params);
             }
+            // An ArcGIS package is unpacked and its datasets listed off the frame (#4650), as the
+            // layer picker lists it on a thread of its own.
+            if id == "info.fileLayers" && rustgis_engine::cmd::layer::lists_package_ahead(&params) {
+                return readjob::run(self, "info.fileLayers", params);
+            }
             if id == "service.add" {
                 return readjob::run(self, "service.add", params);
             }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
-            // A PostGIS database is connected to and its tables probed off the frame.
+            // Geotagged photos are listed, hashed, parsed and thumbnailed off the frame.
+            if id == "layer.addPhotos" {
+                return readjob::run(self, "layer.addPhotos", params);
+            }
+            // A PostGIS database is connected to and its tables probed off the frame, and a DuckDB
+            // file's tables converted there (#4605).
             if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
                 return readjob::run(self, "layer.addDatabase", params);
             }
@@ -5267,6 +5298,11 @@ impl RustGisApp {
                 && let Some((command, _)) = rustgis_engine::cmd::edit::table_edit_in_background(id)
             {
                 return readjob::run(self, command, params);
+            }
+            // Calculate Geometry asked by the Assistant or an attached agent: on a thread of its own
+            // as well (#4568). Its reply is theirs; only the user's run says the count, as before.
+            if id == "edit.calculateGeometry" {
+                return readjob::run(self, "edit.calculateGeometry", params);
             }
             // The topology check's work grows with the layers: on a thread of its own (#1291).
             if id == "topology.validate" {
@@ -5444,7 +5480,9 @@ impl RustGisApp {
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {
             let map = self.session.project.active_map;
-            self.map.popup = Some(mapview::Popup::new(info.clone(), rustgis_engine::geom::Coord::new(lon, lat), map, self.session.opened));
+            let mut popup = mapview::Popup::new(info.clone(), rustgis_engine::geom::Coord::new(lon, lat), map, self.session.opened);
+            popup.capture_layers(self.session.map());
+            self.map.popup = Some(popup);
             mapview::start_pixel_read(self, ahead);
         } else {
             self.map.popup = None;
@@ -7636,6 +7674,7 @@ impl RustGisApp {
                 match self.ws.recording.take() {
                     None => {
                         self.ws.recording = Some(Vec::new());
+                        self.ws.recording_gen = self.ws.recording_gen.wrapping_add(1);
                         self.ws.recording_full = false;
                         self.ws.recording_undo_said = false;
                         self.ws.recording_shared_said.clear();
