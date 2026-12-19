@@ -610,7 +610,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
     let path = target(s, p, &name, ext)?;
     #[cfg(not(target_arch = "wasm32"))]
-    reject_if_upload_active(&path, canonical_parent_key(Path::new(&path)))?;
+    reject_if_upload_active_sync(&path)?;
     // A share of another kind (or an uploaded file) at that path isn't replaced.
     if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
         return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
@@ -812,6 +812,19 @@ fn upload_lock_key(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_active_uploads() -> bool {
+    ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| !set.is_empty())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reject_if_upload_active_sync(path: &str) -> Result<(), String> {
+    if !has_active_uploads() {
+        return Ok(());
+    }
+    reject_if_upload_active(path, canonical_parent_key(Path::new(path)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1104,9 +1117,9 @@ fn save_web_link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Wo
 /// File created atomically with `create_new(true)` on the worker thread for `share.upload`:
 /// works on every filesystem (including FAT/exFAT/SMB/FUSE mounts without hard-link support),
 /// never overwrites an existing file or symbolic link, removes itself on drop if the worker fails,
-/// is cancelled, or landing fails/refuses (checking file identity on Unix so a replacement written
-/// by another process is never deleted), and disarms with zero I/O on the window thread once the
-/// `SharedItem` is recorded.
+/// is cancelled, or landing fails/refuses (verifying `(dev, ino)` on Unix before unlinking and
+/// skipping removal if identity metadata could not be read), and disarms with zero I/O on the
+/// window thread once the `SharedItem` is recorded.
 #[cfg(not(target_arch = "wasm32"))]
 struct StagedUpload {
     path: Option<PathBuf>,
@@ -1152,9 +1165,10 @@ impl Drop for StagedUpload {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if let Some(expected) = self.id
-                    && !std::fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == expected)
-                {
+                let Some(expected) = self.id else {
+                    return;
+                };
+                if !std::fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == expected) {
                     return;
                 }
             }
@@ -1363,11 +1377,17 @@ fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
 
 /// `share.upload`: copies a file into a data store, never over a file there.
 fn upload(s: &mut Session, p: &Value) -> CmdResult {
-    let UploadTarget { dest, store, .. } = upload_target(&s.input_context(), p)?;
+    let target = upload_target(&s.input_context(), p)?;
+    let (dest, store) = (target.dest, target.store);
     let src = ps(p, "path").ok_or("path is required")?;
     let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
     #[cfg(not(target_arch = "wasm32"))]
-    let _reservation = UploadReservation::reserve(&dest, canonical_parent_key(&dest), &store, &file)?;
+    let _reservation = {
+        let extra = cached_store_canonical_key(&target.store_path, &dest)
+            .or_else(|| has_active_uploads().then(|| canonical_parent_key(&dest)).flatten());
+        UploadReservation::reserve(&dest, extra, &store, &file)?
+    };
+    rustgis_data::open_guard::check(&dest).map_err(|e| super::exports::io_error(&e, dest.display()))?;
     // A file of that name in the store (another upload, or a share) is never overwritten.
     if dest.exists() {
         return Err(format!("{store} already has a file named {file}"));
