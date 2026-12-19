@@ -1566,6 +1566,9 @@ pub struct UiState {
     pub(crate) label_weights: bool,
     /// Preserve unreadable saved shortcuts until the user explicitly resets them.
     pub(crate) shortcut_preferences_blocked: bool,
+    /// Another copy of RustGIS changed readable saved shortcuts since this window loaded/saved;
+    /// keep changes session-only without repeating the notice until Reset All (#5025).
+    pub(crate) shortcut_preferences_overtaken: bool,
     /// The shortcut changes are too many to save: they apply only to this session.
     pub(crate) shortcut_preferences_full: bool,
     /// A checked shortcut save found the preferences lock busy and will be retried.
@@ -1922,6 +1925,7 @@ impl Default for UiState {
             shortcut_editor: shortcutui::Editor::default(),
             label_weights: false,
             shortcut_preferences_blocked: false,
+            shortcut_preferences_overtaken: false,
             shortcut_preferences_full: false,
             shortcut_preferences_retry: false,
             shortcut_preferences_retry_at: None,

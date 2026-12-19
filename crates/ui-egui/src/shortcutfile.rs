@@ -232,6 +232,9 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 if app.ui.shortcut_preferences_blocked {
                     return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
                 }
+                if app.ui.shortcut_preferences_overtaken {
+                    return Err(tl!("Another copy of RustGIS changed saved shortcuts; Reset All before importing.").into());
+                }
                 let previous = std::mem::replace(&mut app.ui.keymap, merged);
                 let prev_retry = (app.ui.shortcut_preferences_retry, app.ui.shortcut_preferences_retry_at);
                 match shortcutui::save_checked(app) {
