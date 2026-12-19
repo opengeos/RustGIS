@@ -395,7 +395,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "arrow-select",
- "flatbuffers",
+ "flatbuffers 25.12.19",
 ]
 
 [[package]]
@@ -2037,6 +2037,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatbuffers"
+version = "26.12.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
+dependencies = [
+ "bitflags 2.13.2",
+ "rustc_version",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2055,7 +2065,7 @@ checksum = "95a5ebb9672757a8901f1cd75f12e60ee306cbbc5a865daf0a2461dba51a92ba"
 dependencies = [
  "byteorder",
  "fallible-streaming-iterator",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "geo-traits",
  "geozero",
  "log",
@@ -5344,7 +5354,7 @@ dependencies = [
  "calamine",
  "csv",
  "encoding_rs",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "flate2",
  "flatgeobuf",
  "foldhash 0.2.0",
