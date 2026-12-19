@@ -970,10 +970,7 @@ fn projected_bytes_within(
                         let (bytes, left_out) = limit.whole(Ok((bytes, left_out)))?;
                         (bytes, left_out, notes)
                     }
-                    Err(e) => {
-                        limit.whole::<(Vec<u8>, usize)>(Err(e))?;
-                        return Err(DataError::Format("Shapefile export failed".into()));
-                    }
+                    Err(e) => return limit.whole(Err(e)).map(|(b, l)| (b, l, Vec::new())),
                 };
                 return Ok((bytes, left_out, notes));
             }
@@ -8400,6 +8397,9 @@ pub(crate) fn read_shapefile_slices_with_encoding(
 ) -> Result<(Dataset, ReadReport)> {
     use std::io::Cursor;
     let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
+    if crate::dbf::raw_table(dbf).is_some_and(|t| t.deleted > 0) {
+        return Err(DataError::Format(format!("{name}: .dbf contains deleted records")));
+    }
     let dbf_read = dbf_reader_slice(dbf, cpg, name, override_name)?;
     let orig_header: Option<[u8; 100]> = shp.get(..100).and_then(|h| h.try_into().ok());
     let actual_shp_len = shp.len();

@@ -113,16 +113,55 @@ impl<'a> Stream<'a> {
         }
     }
 
+    /// Copies `dst.len()` bytes starting at `at` into `dst` without heap allocation.
+    fn read_exact_slice(&self, at: usize, dst: &mut [u8]) -> Result<()> {
+        let len = dst.len();
+        let end = at.checked_add(len).ok_or_else(short)?;
+        if end > self.len() {
+            return Err(short());
+        }
+        match self {
+            Self::Slice(s) => {
+                dst.copy_from_slice(s.get(at..end).ok_or_else(short)?);
+                Ok(())
+            }
+            Self::Sectors { body, ids, sector_size, ends, .. } => {
+                let mut cur = at;
+                let mut written = 0usize;
+                while written < len {
+                    let (idx, in_sec) = if ends.is_empty() {
+                        (cur / *sector_size, cur % *sector_size)
+                    } else {
+                        let idx = ends.partition_point(|&e| e <= cur);
+                        let prev = idx.checked_sub(1).and_then(|p| ends.get(p).copied()).unwrap_or(0);
+                        (idx, cur.saturating_sub(prev))
+                    };
+                    let &id = ids.get(idx).ok_or_else(short)?;
+                    let sec = Self::sector_slice(body, id, *sector_size);
+                    let avail = sec.get(in_sec..).ok_or_else(short)?;
+                    if avail.is_empty() {
+                        return Err(short());
+                    }
+                    let take = (len - written).min(avail.len());
+                    dst.get_mut(written..written + take).ok_or_else(short)?.copy_from_slice(avail.get(..take).ok_or_else(short)?);
+                    cur = cur.saturating_add(take);
+                    written += take;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn word_at(&self, at: usize) -> Result<u16> {
-        let mut tmp = Vec::with_capacity(2);
-        self.read_into(at, 2, &mut tmp)?;
-        word(&tmp, 0)
+        let mut tmp = [0u8; 2];
+        self.read_exact_slice(at, &mut tmp)?;
+        Ok(u16::from_le_bytes(tmp))
     }
 
     fn header_at(&self, at: usize) -> Result<(u16, usize)> {
-        let mut tmp = Vec::with_capacity(4);
-        self.read_into(at, 4, &mut tmp)?;
-        Ok((word(&tmp, 0)?, usize::from(word(&tmp, 2)?)))
+        let mut tmp = [0u8; 4];
+        self.read_exact_slice(at, &mut tmp)?;
+        Ok((u16::from_le_bytes([tmp[0], tmp[1]]), usize::from(u16::from_le_bytes([tmp[2], tmp[3]]))))
     }
 }
 

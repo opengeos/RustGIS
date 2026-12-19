@@ -213,6 +213,29 @@ fn outward(e: &Extent) -> [f32; 4] {
     [down(e.min_x), down(e.min_y), up(e.max_x), up(e.max_y)]
 }
 
+/// Rounds a request extent outward to `f32`, keeping infinite bounds (such as
+/// [`Extent::whole_plane`]) as `f32` infinities instead of turning them into `NaN`.
+fn request_box(e: &Extent) -> [f32; 4] {
+    if e.is_empty() || [e.min_x, e.min_y, e.max_x, e.max_y].iter().any(|v| v.is_nan()) {
+        return [f32::NAN; 4];
+    }
+    let down = |v: f64| {
+        if !v.is_finite() {
+            return v as f32;
+        }
+        let f = v as f32;
+        if f64::from(f) > v { f.next_down() } else { f }
+    };
+    let up = |v: f64| {
+        if !v.is_finite() {
+            return v as f32;
+        }
+        let f = v as f32;
+        if f64::from(f) < v { f.next_up() } else { f }
+    };
+    [down(e.min_x), down(e.min_y), up(e.max_x), up(e.max_y)]
+}
+
 impl GeoJsonSource {
     /// Opens a GeoJSON FeatureCollection. Other GeoJSON documents (a single feature, a bare
     /// geometry) and TopoJSON aren't read in place: they fail here, to be read whole.
@@ -359,8 +382,9 @@ impl GeoJsonSource {
             (None, Some(e)) if self.lonlat_boxes.len() == self.boxes.len() => (&self.lonlat_boxes, Some(e)),
             _ => (&self.boxes, None),
         };
-        // Rounded outward to f32: never past a box rounded outward that meets the extent.
-        let e = active.map(|e| (e.is_empty(), outward(&e)));
+        // Rounded outward to f32: never past a box rounded outward that meets the extent, while
+        // preserving infinite request bounds such as `Extent::whole_plane()`.
+        let e = active.map(|e| (e.is_empty(), request_box(&e)));
         boxes.iter().enumerate().map(move |(i, b)| {
             let in_box = match e {
                 None => true,
@@ -816,14 +840,17 @@ fn convert_pass(file: &mut File, places: &[Place], t: &crate::raster::Transforme
     };
     // Counted as a step of its own, a feature at a time every so many.
     crate::progress::begin(places.len());
+    let mut read_failed = false;
     for (i, place) in places.iter().enumerate() {
         if i.is_multiple_of(PACE) {
             crate::progress::step(if i == 0 { 0 } else { PACE })?;
         }
         // A feature that can't be read now is left to the reads, which skip it.
-        if let Some(json) = read_place(&mut f, &mut pos, &mut buf, place)
-            && let Ok(Some(g)) = geojson_geometry(&json)
-        {
+        let Some(json) = read_place(&mut f, &mut pos, &mut buf, place) else {
+            read_failed = true;
+            continue;
+        };
+        if let Ok(Some(g)) = geojson_geometry(&json) {
             // The extent as a layer read whole gives it ([`crate::Dataset::lonlat_extent`]):
             // every place that converts to a finite one, beyond longitude/latitude too; each
             // place converted once.
@@ -847,6 +874,11 @@ fn convert_pass(file: &mut File, places: &[Place], t: &crate::raster::Transforme
                 pass.unplaced_at.push(i as u32);
             }
         }
+    }
+    if read_failed {
+        // Do not cache partial longitude/latitude boxes when a transient read error occurred, so
+        // later lonlat-fallback reads still retry the record instead of skipping it from a NaN slot.
+        pass.lonlat_boxes.clear();
     }
     Ok(pass)
 }
@@ -1193,5 +1225,10 @@ mod tests {
         let near_origin = Extent::new(-1.0, -1.0, 1.0, 1.0);
         let kept: Vec<u32> = source.matches(None, Some(near_origin), true).collect();
         assert_eq!(kept, vec![0]);
+        // An infinite native request keeps infinite bounds instead of turning them into NaN, so
+        // every finite feature matches.
+        let unbounded = Extent::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+        let all: Vec<u32> = source.matches(Some(unbounded), None, false).collect();
+        assert_eq!(all, vec![0, 1]);
     }
 }

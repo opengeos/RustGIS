@@ -248,38 +248,28 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     let mut notes = crate::loss::Notes::default();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
-    let (table_columns, ldid, mut encoding_notes) = {
-        let Some(table) = crate::dbf::raw_table(&original.dbf) else {
-            return Err(refused(path, "its .dbf's header doesn't describe its records"));
-        };
-        // A record marked deleted still has its shape in the `.shp`; a rewrite would drop both.
-        if table.deleted > 0 {
-            return Err(refused(
-                path,
-                format!("{} of its records are marked deleted, and writing it again would remove them from the file", table.deleted),
-            ));
-        }
-        let mut encoding_notes = crate::loss::Notes::new();
-        let ldid = original.dbf.get(29).copied().unwrap_or(0);
-        if ds.dbf_encoding.is_none() {
-            let _ = crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes);
-        }
-        (table.columns, ldid, encoding_notes)
+    let Some(table) = crate::dbf::raw_table(&original.dbf) else {
+        return Err(refused(path, "its .dbf's header doesn't describe its records"));
     };
-    let style = DbfStyle {
-        encoding: match ds.dbf_encoding.as_deref() {
-            Some(label) => crate::dbf::DbfEncoding::parse(label)?,
-            None => crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut crate::loss::Notes::new()),
-        },
-        ldid,
-        columns: table_columns.clone(),
+    // A record marked deleted still has its shape in the `.shp`; a rewrite would drop both.
+    if table.deleted > 0 {
+        return Err(refused(
+            path,
+            format!("{} of its records are marked deleted, and writing it again would remove them from the file", table.deleted),
+        ));
+    }
+    let ldid = original.dbf.get(29).copied().unwrap_or(0);
+    let mut encoding_notes = crate::loss::Notes::new();
+    let encoding = match ds.dbf_encoding.as_deref() {
+        Some(label) => crate::dbf::DbfEncoding::parse(label)?,
+        None => crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes),
     };
     // A code page RustGIS can't write (one it reads as UTF-8 for want of a decoder): edited text
     // would be written in UTF-8 under the file's language driver.
     if let Some(note) = encoding_notes.first() {
         return Err(refused(path, format!("{}, so its text can't be written in its own code page", note.as_str())));
     }
-    let _ = &mut encoding_notes;
+    let style = DbfStyle { encoding, ldid, columns: table.columns.clone() };
 
     // 1. It reads as the layer was read: in the layer's system, and in the file's own
     // coordinates (the system taken for longitude/latitude, which converts nothing).
@@ -316,9 +306,6 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     // 2. The file as read, written again, is the file.
     {
         let as_held = raw.as_ref().map(|raw| (&as_read, raw));
-        let Some(table) = crate::dbf::raw_table(&original.dbf) else {
-            return Err(refused(path, "its .dbf's header doesn't describe its records"));
-        };
         crate::progress::begin(as_read.features.len());
         let file_read = in_file(&as_read, crs, as_held)?;
         let (mut again, _, _) = crate::io::shapefile_parts_styled(&file_read, written_crs, Some(&style))?;
@@ -341,9 +328,6 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     }
     let (mut parts, widened) = {
         let as_held = raw.as_ref().map(|raw| (&as_read, raw));
-        let Some(table) = crate::dbf::raw_table(&original.dbf) else {
-            return Err(refused(path, "its .dbf's header doesn't describe its records"));
-        };
         crate::progress::begin(ds.features.len());
         let file_layer = in_file(ds, crs, as_held)?;
         let (mut parts, left_out, widened) = crate::io::shapefile_parts_styled(&file_layer, written_crs, Some(&style))?;
@@ -409,7 +393,7 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     // The file's columns no field of the layer has now (deleted or renamed): left out, and said.
     let kept_names = crate::io::shapefile_column_names(&ds.fields);
     let gone: Vec<String> =
-        table_columns.iter().filter(|c| !kept_names.iter().any(|n| n.as_bytes() == c.name.as_slice())).map(column).collect();
+        style.columns.iter().filter(|c| !kept_names.iter().any(|n| n.as_bytes() == c.name.as_slice())).map(column).collect();
     if !gone.is_empty() {
         let shown: Vec<&str> = gone.iter().take(5).map(String::as_str).collect();
         let more = if gone.len() > 5 { format!(" and {} more", gone.len() - 5) } else { String::new() };
