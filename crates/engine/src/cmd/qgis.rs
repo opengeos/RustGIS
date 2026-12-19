@@ -3678,7 +3678,14 @@ pub(crate) fn style_file(
 ) -> Result<(String, Vec<u8>, rustgis_data::loss::Notes), String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
-    let written = qgis::write_style_within(layer, out.most())?.ok_or_else(|| out.refusal())?;
+    // Past MAX_XML, Import QGIS Style (this reader) wouldn't read it back.
+    let written = qgis::write_style_within(layer, out.most().min(MAX_XML))?.ok_or_else(|| {
+        if out.most() < MAX_XML {
+            out.refusal()
+        } else {
+            format!("the style would be larger than the {} MiB a QGIS style may be read at", MAX_XML >> 20)
+        }
+    })?;
     let notes = written.notes.prefixed(&rustgis_data::loss::shown(&layer.name));
     Ok((layer.name.clone(), written.text.into_bytes(), notes))
 }

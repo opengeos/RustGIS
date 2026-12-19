@@ -547,7 +547,7 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
     out
 }
 
-/// QGIS's number for a blending mode (`QPainter::CompositionMode` as QGIS lists them).
+/// QGIS's number for a blending mode, as its style files hold it (and Import QGIS Style reads it).
 fn blend_mode(b: Blend) -> u8 {
     match b {
         Blend::Normal => 0,
