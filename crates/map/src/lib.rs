@@ -2464,7 +2464,10 @@ impl Layer {
 
     /// Drops the projected geometry cache (the feature cache).
     pub fn clear_cache(&mut self) {
-        self.cache_gen = self.cache_gen.wrapping_add(1);
+        // Monotonic token per clear: keeps invalidation per-layer while ensuring independently
+        // cleared clones of the same layer never share a cache generation.
+        static NEXT_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.cache_gen = NEXT_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.display = None;
         self.display_levels.clear();
         self.display_rejected.clear();
