@@ -618,7 +618,7 @@ impl Tiles {
         let visible = self.is_visible(key, header);
         match self.map.get_mut(key) {
             Some(TileState::Ready(b, _, used, reach, from))
-                if *from == header && *reach <= ceiling.min(crate::cache::ceiling_for(&key.0)) =>
+                if *from == header && reach.within(ceiling.narrow(crate::cache::ceiling_for(&key.0))) =>
             {
                 self.order.remove(&(visible, *used));
                 *used = now;
@@ -1037,7 +1037,7 @@ fn with_info_from(url: &str, ceiling: crate::address::Reach, source: HeaderSourc
     let wanted = source.clone();
     let then: InfoThen = Box::new(move |result| then(result.and_then(|info| wanted.check_info(&info).map(|()| info))));
     let then = caller_callback(then);
-    let started_reach = ceiling.min(crate::cache::ceiling_for(url));
+    let started_reach = ceiling.narrow(crate::cache::ceiling_for(url));
     if let Err(e) = crate::cache::check_still(&crate::cache::current_still()) {
         then(Err(e));
         return;
@@ -2336,7 +2336,7 @@ fn get_tile_at(
     };
     let nb = info.layout.chunk_bands();
     let per_band = (l.tile_width as usize).saturating_mul(l.tile_height as usize);
-    let started_reach = ceiling.min(info.reach).min(crate::cache::ceiling_for(&url));
+    let started_reach = ceiling.narrow(info.reach).narrow(crate::cache::ceiling_for(&url));
     // Join only the same version, for remote replacements as for local ones (#2814).
     // A changed version waits for older I/O to finish, then requests its own tile.
     let header = info.id;
