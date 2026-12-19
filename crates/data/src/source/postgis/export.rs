@@ -365,7 +365,21 @@ pub fn export_new_table_filtered(
                 return Ok(Err(DataError::Format(refusal)));
             }
             if let Some(check) = before_replace {
-                let server_id = super::server_identity_on(&mut t);
+                // Run the identity probe inside a savepoint so a restricted `pg_control_system()`
+                // permission error rolls back only the probe instead of aborting the replacement
+                // transaction.
+                let server_id = match t.savepoint("rustgis_server_id") {
+                    Ok(mut sp) => {
+                        let id = super::server_identity_on(&mut sp);
+                        if id.is_some() {
+                            let _ = sp.commit();
+                        } else {
+                            let _ = sp.rollback();
+                        }
+                        id
+                    }
+                    Err(_) => None,
+                };
                 if let Err(msg) = check(server_id.as_deref()) {
                     return Ok(Err(DataError::Format(msg)));
                 }

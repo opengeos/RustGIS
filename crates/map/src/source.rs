@@ -1982,6 +1982,11 @@ impl SourceLayer {
         self.handle.as_ref().filter(|h| !self.schema_refused && h.streams_chunks()).cloned()
     }
 
+    /// Cached server identity of a live PostGIS source, non-blocking (safe on the UI thread).
+    pub fn postgis_server_id(&self) -> Option<&str> {
+        self.handle.as_deref().and_then(FeatureSource::postgis_server_id)
+    }
+
     /// Reuses a complete source's thinning decision for a projection and LOD level. Both
     /// outcomes are retained across render snapshots; failed calculations are retried. The
     /// bounded cache follows the open handle, and explicit source resets discard it.

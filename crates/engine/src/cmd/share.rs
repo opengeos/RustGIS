@@ -988,10 +988,12 @@ pub(crate) fn write_layer(
     let query = l.definition_query.as_deref();
     // An in-memory layer with a definition query streams through a bounded chunk adapter on
     // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
+    // Keep `.shp` on the whole-layer path so `shapefile_geometry_notes` still inspects kept rows.
     let stream_in_memory = download.is_none()
         && !l.is_streamed()
         && chunks.is_none()
         && rustgis_data::export::streams(&ext)
+        && ext != "shp"
         && query.is_some_and(|q| !q.trim().is_empty());
     let mut query_report = if chunks.is_none() && !stream_in_memory {
         rustgis_data::export::filter_dataset(&mut whole, query).map_err(|e| e.to_string())?
@@ -1102,11 +1104,20 @@ pub(crate) fn write_layer(
         (ds.features.len().saturating_sub(left_out), left_out, unread, table, unfit, null_numbers, None, format_notes, dates)
     };
     // Use the extent of the rows kept by the export when available. Streamed writers count
-    // vertices moved in Web Mercator separately. A raster layer's extent is its raster's.
+    // vertices moved in Web Mercator separately, so pass metadata-only (empty-rows) datasets to
+    // `export_notes` on the streamed branch to avoid scanning unfiltered features (#4975).
     let extent = lonlat_extent.unwrap_or_else(|| l.extent());
-    let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes([(ds, extent)], path, crs);
-    coalesce_read_zm(&mut notes, path, ds, &unreadable);
-    if stream_zm_noted && let Some(generic) = rustgis_data::zm_export_note([ds], path) {
+    let streamed_meta = streamed_export.then(|| {
+        let mut meta = rustgis_data::Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
+        meta.crs = ds.crs;
+        meta.held_in = ds.held_in;
+        meta.zm_dropped = ds.zm_dropped;
+        meta
+    });
+    let notes_ds = streamed_meta.as_ref().unwrap_or(ds);
+    let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes([(notes_ds, extent)], path, crs);
+    coalesce_read_zm(&mut notes, path, notes_ds, &unreadable);
+    if stream_zm_noted && let Some(generic) = rustgis_data::zm_export_note([notes_ds], path) {
         notes.retain(|note| *note != generic);
     }
     notes.extend(default_note);
@@ -1276,4 +1287,47 @@ pub(crate) fn null_numbers_note(path: &str, count: usize) -> Option<crate::notic
 /// Whether `a` and `b` are the same existing file.
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn filtered_streamed_export_ignores_excluded_high_latitude_vertices_in_notices() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let mut ds = rustgis_data::Dataset::new(
+            "Pts",
+            rustgis_data::GeometryType::Point,
+            vec![rustgis_data::Field::new("keep", rustgis_data::FieldType::Integer)],
+        );
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 10.0))), vec![rustgis_data::Value::Int(1)]);
+        ds.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 89.0))), vec![rustgis_data::Value::Int(0)]);
+        let id = s.map_mut().add_dataset(ds);
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "keep = 1"})).unwrap();
+        let dir = std::env::temp_dir().join(format!("rustgis-filtered-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("kept.fgb");
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": id, "path": out.to_string_lossy(), "crs": "EPSG:3857"})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            !notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedPosition)),
+            "excluded lat=89 point must not produce a Web Mercator movement notice: {:?}",
+            notices.iter().map(|n| (&n.text, n.loss())).collect::<Vec<_>>()
+        );
+        // Clean/lossy contrast: including the lat=89 point produces ChangedPosition.
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "keep = 0"})).unwrap();
+        let out_lossy = dir.join("high_lat.fgb");
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": id, "path": out_lossy.to_string_lossy(), "crs": "EPSG:3857"})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedPosition)),
+            "included lat=89 point must produce ChangedPosition: {:?}",
+            notices.iter().map(|n| (&n.text, n.loss())).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

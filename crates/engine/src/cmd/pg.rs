@@ -713,7 +713,7 @@ fn origin_reads_table(
 
 /// Whether layer `l` reads the PostGIS table `schema.table` of the database `(label, server_id)`
 /// (as loaded for editing or read in place), which dropping it would pull from under the layer.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn reads_table_with_server(l: &rustgis_map::Layer, label: &str, target_server_id: Option<&str>, schema: &str, table: &str) -> bool {
     let origin = l.postgis.as_ref().map(|edit| &edit.origin).or_else(|| l.source.as_ref().and_then(|src| src.postgis.as_ref()));
     origin.is_some_and(|origin| origin_reads_table(origin, l.postgis_server_id.as_deref(), label, target_server_id, schema, table))
@@ -726,10 +726,19 @@ fn reads_table(l: &rustgis_map::Layer, label: &str, schema: &str, table: &str) -
 }
 
 /// Refuses an attribute-only (`GeometryType::None`) dataset with no geometries ahead of the EPSG
-/// check so users get a clear explanation instead of a missing-EPSG message.
+/// check so users get a clear explanation instead of a missing-EPSG message. Checks Cancel while
+/// scanning rows so large attribute-only tables stay responsive.
 #[cfg(not(target_arch = "wasm32"))]
 fn require_geometry(layer_name: &str, ds: &rustgis_data::Dataset) -> Result<(), String> {
-    if ds.geometry_type == rustgis_data::GeometryType::None && !ds.features.rows().any(|r| r.geometry().is_some()) {
+    if ds.geometry_type == rustgis_data::GeometryType::None {
+        for (i, r) in ds.features.rows().enumerate() {
+            if i.is_multiple_of(4096) {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            if r.geometry().is_some() {
+                return Ok(());
+            }
+        }
         return Err(format!(
             "{layer_name}: this layer has no geometry, so it can't be exported to a PostGIS geometry table; export it as a file (Export Features) instead"
         ));
@@ -737,8 +746,78 @@ fn require_geometry(layer_name: &str, ds: &rustgis_data::Dataset) -> Result<(), 
     Ok(())
 }
 
+/// Resolves the live server identity for a PostGIS origin whose cached `server_id` is absent
+/// (for example a layer reopened from a saved project before reconnecting), probing only on
+/// background worker threads when table names already match and offline names differ.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_origin_server_id(
+    origin: &rustgis_map::source::PostgisOrigin,
+    cached: Option<&str>,
+    db_label: &str,
+    target_server_id: Option<&str>,
+    schema: &str,
+    table: &str,
+    probe: bool,
+) -> Option<String> {
+    if let Some(id) = cached {
+        return Some(id.to_string());
+    }
+    if !probe
+        || target_server_id.is_none()
+        || !matches_table(&origin.table, schema, table)
+        || rustgis_data::source::postgis::same_database(&origin.database, db_label)
+    {
+        return None;
+    }
+    rustgis_data::source::postgis::connect(&origin.database, false)
+        .ok()
+        .and_then(|conn| rustgis_data::source::postgis::server_identity(&conn))
+}
+
 /// Checks whether replacing `schema.table` on `(db_label, target_server_id)` would drop a table
 /// read by the exported `layer` itself or by any currently open PostGIS layer in `live_layers`.
+/// When `probe_missing` is true (background worker thread), a reopened layer lacking a cached
+/// `postgis_server_id` whose table name matches is probed live before falling back to offline
+/// [`rustgis_data::source::postgis::same_database`].
+#[cfg(not(target_arch = "wasm32"))]
+fn check_replace_readers_with_probe(
+    layer: &rustgis_map::Layer,
+    live_layers: &[crate::LivePostgisLayer],
+    db_label: &str,
+    target_server_id: Option<&str>,
+    schema: &str,
+    table: &str,
+    probe_missing: bool,
+) -> Result<(), String> {
+    let layer_origin =
+        layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
+    let layer_server_id = layer.postgis_server_id.as_deref().or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()));
+    if let Some(origin) = layer_origin {
+        let sid = resolve_origin_server_id(origin, layer_server_id, db_label, target_server_id, schema, table, probe_missing);
+        if origin_reads_table(origin, sid.as_deref(), db_label, target_server_id, schema, table) {
+            return Err(format!(
+                "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
+                layer.name
+            ));
+        }
+    }
+    for entry in live_layers {
+        if entry.instance_id == layer.instance_id() {
+            continue;
+        }
+        let sid =
+            resolve_origin_server_id(&entry.origin, entry.server_id.as_deref(), db_label, target_server_id, schema, table, probe_missing);
+        if origin_reads_table(&entry.origin, sid.as_deref(), db_label, target_server_id, schema, table) {
+            return Err(format!(
+                "{}: another open layer ({}) reads {schema}.{table}, so it can't be replaced: remove that layer or export to another table name",
+                layer.name, entry.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Offline-only wrapper for [`check_replace_readers_with_probe`] (used on the UI thread and tests).
 #[cfg(not(target_arch = "wasm32"))]
 fn check_replace_readers(
     layer: &rustgis_map::Layer,
@@ -748,22 +827,7 @@ fn check_replace_readers(
     schema: &str,
     table: &str,
 ) -> Result<(), String> {
-    if reads_table_with_server(layer, db_label, target_server_id, schema, table) {
-        return Err(format!(
-            "{}: the layer reads {schema}.{table}, so it can't be exported over it: export to another table name",
-            layer.name
-        ));
-    }
-    if let Some(reader) = live_layers.iter().find(|entry| {
-        entry.instance_id != layer.instance_id()
-            && origin_reads_table(&entry.origin, entry.server_id.as_deref(), db_label, target_server_id, schema, table)
-    }) {
-        return Err(format!(
-            "{}: another open layer ({}) reads {schema}.{table}, so it can't be replaced: remove that layer or export to another table name",
-            layer.name, reader.name
-        ));
-    }
-    Ok(())
+    check_replace_readers_with_probe(layer, live_layers, db_label, target_server_id, schema, table, false)
 }
 
 /// `pg.exportLayer`'s work, its inputs taken from the session ([`super::exports`]): writes layer
@@ -794,9 +858,6 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
         if layer.is_raster() {
             return Err(format!("{}: {}", layer.name, super::FEATURE_LAYER_REQUIRED));
         }
-        if !layer.is_streamed() {
-            require_geometry(&layer.name, &layer.dataset)?;
-        }
         let table = ps(p, "table").map(str::trim).filter(|t| !t.is_empty()).ok_or("table is required")?.to_string();
         let schema = ps(p, "schema").map(str::trim).filter(|t| !t.is_empty()).unwrap_or("public").to_string();
         let replace = super::b(p, "replace").unwrap_or(false);
@@ -813,6 +874,11 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         Ok(Box::new(move || {
             let shown = format!("{schema}.{table}");
+            // Check attribute-only non-streamed layers on the background worker ahead of connect
+            // and EPSG checks so large untyped tables never scan on the UI thread.
+            if !layer.is_streamed() {
+                require_geometry(&layer.name, &layer.dataset)?;
+            }
             let conn =
                 postgis::connect_writable(&dsn, true).map_err(|e| format!("{} (connect again: pg.connect)", e.with_context(&label)))?;
             let refusal = format!(
@@ -848,7 +914,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             let into = postgis::ExportTarget { schema: &schema, table: &table, replace, srid };
             let guard = |server_id: Option<&str>| {
                 let live_snapshot = live_postgis.lock().map(|g| g.clone()).unwrap_or_default();
-                check_replace_readers(&layer, &live_snapshot, &db_label, server_id, &schema, &table)
+                check_replace_readers_with_probe(&layer, &live_snapshot, &db_label, server_id, &schema, &table, true)
             };
             let (done, query) = postgis::export_new_table_filtered(
                 &conn,

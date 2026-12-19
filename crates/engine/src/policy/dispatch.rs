@@ -1240,6 +1240,8 @@ impl Session {
         // where every command runs (a script's or a task's lines too), so the next one allocates
         // above them.
         self.keep_field_floors();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_postgis();
         result
     }
     /// [`Self::invoke`], before field packages' id floors are kept.

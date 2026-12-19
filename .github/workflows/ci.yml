@@ -210,7 +210,7 @@ jobs:
                   fi
                   # Live PostGIS integration tests (`held_databases`) run on PRs touching PostGIS
                   # code or tests, pushes to main, ci:full, and manual runs.
-                  if ! grep -zqE '^(crates/data/src/source/(postgis|pgconn|pg_where|edits)|crates/data/src/export|crates/engine/src/cmd/pg\.rs|crates/engine/tests/engine_part2/held_databases\.rs|Cargo\.lock$|rust-toolchain|\.github/workflows/ci\.yml$)' "$changed_file"; then
+                  if ! grep -zqE '^(crates/data/src/source/(postgis|pgconn|pg_where|edits)|crates/data/src/export|crates/engine/src/cmd/(pg|layer)\.rs|crates/engine/src/lib\.rs|crates/engine/src/policy/plan\.rs|crates/map/src/lib\.rs|crates/engine/tests/engine_part2/held_databases\.rs|Cargo\.lock$|rust-toolchain|\.github/workflows/ci\.yml$)' "$changed_file"; then
                     postgis=false
                   fi
                   # Exhaustive slow suites that run on every push to main and nightly: skip on PRs

@@ -329,9 +329,23 @@ impl Conn {
     }
 
     /// Server-side cluster + database identity (`<system_identifier>:<datname>`), cached on this
-    /// connection; `None` if the server restricts `pg_control_system()` or the probe fails.
+    /// connection only when the probe succeeds; a transient error is never cached as `None`.
     pub fn server_identity(&self) -> Option<&str> {
-        self.server_id.get_or_init(|| self.once(("identify", "identified"), |c| Ok(server_identity_on(c))).ok().flatten()).as_deref()
+        if let Some(cached) = self.server_id.get() {
+            return cached.as_deref();
+        }
+        match self.once(("identify", "identified"), |c| Ok(server_identity_on(c))) {
+            Ok(id) => {
+                let _ = self.server_id.set(id);
+                self.server_id.get().and_then(Option::as_deref)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Non-blocking accessor for an already-probed [`Conn::server_identity`] (safe on the UI thread).
+    pub fn cached_server_identity(&self) -> Option<&str> {
+        self.server_id.get().and_then(Option::as_deref)
     }
 
     fn is_plain(&self) -> bool {
@@ -1316,6 +1330,9 @@ impl PostgisSource {
     /// Opens a table's geometry column (`family`: the one family to read of a column of mixed
     /// types). `crs` (`EPSG:…`) is the coordinate system of a geometry that doesn't say its own.
     pub fn open(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>) -> Result<Self> {
+        // Probe and cache server identity while opening off the UI thread so reopened project and
+        // layer-file PostGIS sources participate in the server-identity replace guard (#4975).
+        let _ = conn.server_identity();
         let mut notes = crate::loss::Notes::new();
         let g = table.geom();
         // The SRID: the column's, else its rows', else the one given.
@@ -2333,6 +2350,10 @@ impl FeatureSource for PostgisSource {
 
     fn numbers_rows(&self) -> bool {
         self.numbered
+    }
+
+    fn postgis_server_id(&self) -> Option<&str> {
+        self.conn.cached_server_identity()
     }
 
     /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
