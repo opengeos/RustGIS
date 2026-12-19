@@ -95,6 +95,22 @@ pub struct RemoteItem {
     pub layer_id: Option<u32>,
 }
 
+/// Error returned when the project already holds `MAX_ITEMS` shared items and all are remote.
+fn shared_room_error() -> String {
+    format!(
+        "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
+    )
+}
+
+/// Checks whether a new shared item can be recorded (without removing anything yet).
+#[cfg(not(target_arch = "wasm32"))]
+fn check_shared_room(s: &Session) -> Result<(), String> {
+    if s.project.shared.len() >= MAX_ITEMS && s.project.shared.iter().all(|i| i.remote.is_some()) {
+        return Err(shared_room_error());
+    }
+    Ok(())
+}
+
 /// Makes room in the project's shared items for one more: at [`MAX_ITEMS`] the oldest item that
 /// isn't on a server goes, and that is said. An item on a server holds the key its next publish
 /// updates by, so when every item is one, the new share is refused instead.
@@ -103,11 +119,7 @@ pub(crate) fn make_room(s: &mut Session) -> Result<(), String> {
     if shared.len() < MAX_ITEMS {
         return Ok(());
     }
-    let oldest = shared.iter().position(|i| i.remote.is_none()).ok_or_else(|| {
-        format!(
-            "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
-        )
-    })?;
+    let oldest = shared.iter().position(|i| i.remote.is_none()).ok_or_else(shared_room_error)?;
     let gone = shared.remove(oldest);
     s.notify(
         format!(
@@ -698,7 +710,7 @@ fn share_work(
     p: &Value,
     kind: &'static str,
     label: &'static str,
-    expected_item: Option<u32>,
+    expected_item: Option<(u32, f64)>,
 ) -> Result<super::exports::Work, String> {
     if s.downloads_files() {
         return Err("the browser downloads shares directly instead of running a background export".into());
@@ -709,13 +721,8 @@ fn share_work(
     if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
         return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
     }
-    if !s.project.shared.iter().any(|i| i.path == path)
-        && s.project.shared.len() >= MAX_ITEMS
-        && s.project.shared.iter().all(|i| i.remote.is_some())
-    {
-        return Err(format!(
-            "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
-        ));
+    if !s.project.shared.iter().any(|i| i.path == path) {
+        check_shared_room(s)?;
     }
     let construction_notes = match kind {
         "webMap" | "geodataService" | "webScene" if s.constructions.len > 0 => {
@@ -770,8 +777,12 @@ fn share_work(
             .collect();
         let control = rustgis_analysis::control::current();
         let then: super::exports::Then = Box::new(move |s, answer| {
-            if let Some(expected_id) = expected_item
-                && !s.project.shared.iter().any(|i| i.id == expected_id && i.kind == kind && i.path == path)
+            if let Some((expected_id, expected_created)) = expected_item
+                && !s
+                    .project
+                    .shared
+                    .iter()
+                    .any(|i| i.id == expected_id && i.created.to_bits() == expected_created.to_bits() && i.kind == kind && i.path == path)
             {
                 return Err(format!("shared item {expected_id} was removed or replaced before the update finished"));
             }
@@ -781,13 +792,8 @@ fn share_work(
                     other_item.kind, other_item.name
                 ));
             }
-            if !s.project.shared.iter().any(|i| i.path == path)
-                && s.project.shared.len() >= MAX_ITEMS
-                && s.project.shared.iter().all(|i| i.remote.is_some())
-            {
-                return Err(format!(
-                    "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
-                ));
+            if !s.project.shared.iter().any(|i| i.path == path) {
+                check_shared_room(s)?;
             }
             {
                 let _probe = rustgis_analysis::control::install_progress(control);
@@ -946,12 +952,23 @@ impl StagedUpload {
                 Err(format!("{store} already has a file named {file}"))
             }
             Err(_) => {
-                if dest.exists() {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("{store} already has a file named {file}"));
-                }
-                if let Err(e) = std::fs::rename(&tmp, dest) {
-                    let _ = std::fs::remove_file(&tmp);
+                // `create_new` guarantees we never replace a file created after `dest.exists()`.
+                let mut to = match std::fs::OpenOptions::new().write(true).create_new(true).open(dest) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!("{store} already has a file named {file}")
+                        } else {
+                            super::exports::io_error(&e, dest.display())
+                        });
+                    }
+                };
+                let copied = std::fs::File::open(&tmp).and_then(|mut from| std::io::copy(&mut from, &mut to).map(drop));
+                let _ = std::fs::remove_file(&tmp);
+                if let Err(e) = copied {
+                    drop(to);
+                    let _ = std::fs::remove_file(dest);
                     return Err(super::exports::io_error(&e, dest.display()));
                 }
                 Ok(())
@@ -977,11 +994,7 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
     if dest.exists() {
         return Err(format!("{store} already has a file named {file}"));
     }
-    if s.project.shared.len() >= MAX_ITEMS && s.project.shared.iter().all(|i| i.remote.is_some()) {
-        return Err(format!(
-            "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
-        ));
-    }
+    check_shared_room(s)?;
     Ok(Box::new(move || {
         use std::io::{Read, Write};
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -1020,15 +1033,16 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
         drop(to);
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let path = dest.display().to_string();
+        let control = rustgis_analysis::control::current();
         let then: super::exports::Then = Box::new(move |s, answer| {
+            {
+                let _probe = rustgis_analysis::control::install_progress(control);
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
             let t = now();
             let mut recorded_id = 0u32;
             let path_for_edit = path.clone();
-            if s.project.shared.len() >= MAX_ITEMS && s.project.shared.iter().all(|i| i.remote.is_some()) {
-                return Err(format!(
-                    "the project already lists {MAX_ITEMS} shared items, all of them published to a server; the key of each is what its next publish updates by, so none is removed for this one: take one out with share.removeItem"
-                ));
-            }
+            check_shared_room(s)?;
             staged.commit(&dest, &store, &file)?;
             let res = share_edit(s, "Upload File", |s| {
                 make_room(s)?;
@@ -1245,10 +1259,12 @@ fn styled_features(
     // Visible features with a geometry from `from` on: the ones the limit leaves out. Features past
     // the limit are never converted, so one that couldn't be placed is counted here too: it is left
     // out of the page either way. Looks at Cancel as it counts (#2922).
-    let left_out = |from: usize| -> Result<usize, String> {
+    let left_out = |from: usize, already_stepped: bool| -> Result<usize, String> {
         let mut count = 0usize;
         for (i, ft) in l.dataset.features.rows().enumerate().skip(from) {
-            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            if !(already_stepped && i == from) {
+                rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            }
             if rows.get(i) == Some(&true) && ft.geometry().is_some() {
                 count += 1;
             }
@@ -1258,7 +1274,7 @@ fn styled_features(
     // A layer that can't be given in longitude/latitude fails the page, budget left or not.
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     if *budget == 0 {
-        *limited = limited.saturating_add(left_out(0)?);
+        *limited = limited.saturating_add(left_out(0, false)?);
         return Ok(());
     }
     let opacity = 1.0 - f64::from(l.transparency.clamp(0.0, 100.0)) / 100.0;
@@ -1269,7 +1285,7 @@ fn styled_features(
     for (row, ft) in l.dataset.features.rows().enumerate() {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         if *budget == 0 {
-            *limited = limited.saturating_add(left_out(row)?);
+            *limited = limited.saturating_add(left_out(row, true)?);
             break;
         }
         if rows.get(row) != Some(&true) {
@@ -1890,9 +1906,11 @@ fn locator(
             // omit. Each row is looked at as the rows before the limit were, so the count is what
             // the limit cut, checking Cancel as it goes (#2922).
             let mut unconverted = 0;
-            let mut skipped = 0usize;
+            let mut cut = 0usize;
             for (i, ft) in ds.features.rows().enumerate().skip(row) {
-                rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+                if i > row {
+                    rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+                }
                 let kept = ft.geometry().is_some_and(|g| match place(g) {
                     Place::At(_) => true,
                     // Counted as unplaced, as it is before the limit.
@@ -1907,10 +1925,10 @@ fn locator(
                     _ => true,
                 });
                 if kept {
-                    skipped += 1;
+                    cut += 1;
                 }
             }
-            *limited = skipped;
+            *limited = cut;
             if unconverted > 0 {
                 unplaced.add(&l.name, unconverted);
             }
@@ -2630,8 +2648,13 @@ fn shared_map<'a>(input: &'a impl super::InputSource, p: &Value) -> Result<&'a M
         None => Ok(s.map()),
     }
 }
-/// Reconstructs a managed item's id and effective stored source and path.
-fn update_item_params(input: &impl super::InputSource, p: &Value, kind: &str, new_source: Option<&str>) -> Result<(u32, Value), String> {
+/// Reconstructs a managed item's `(id, created)` identity and effective stored source and path.
+fn update_item_params(
+    input: &impl super::InputSource,
+    p: &Value,
+    kind: &str,
+    new_source: Option<&str>,
+) -> Result<((u32, f64), Value), String> {
     let context = input.input_context();
     let s = &context;
     let item = match p.get("item") {
@@ -2653,7 +2676,7 @@ fn update_item_params(input: &impl super::InputSource, p: &Value, kind: &str, ne
         "linkChart" => json!({"relationship": if source.is_empty() { Value::Null } else { json!(source) }, "path": item.path}),
         _ => json!({"map": source, "path": item.path}),
     };
-    Ok((item.id, q))
+    Ok(((item.id, item.created), q))
 }
 
 /// Reconstructs a managed item's effective stored source and path exactly as re-sharing uses them.

@@ -7584,42 +7584,54 @@ impl RustGisApp {
             }
             // Record Task: starts recording, or stops and makes the task (named `name`, else
             // "Recorded Task"). Says whether it is recording and how many steps it has.
-            "ui.taskRecord" => match self.ws.recording.take() {
-                None => {
-                    self.ws.recording = Some(Vec::new());
-                    self.ws.recording_full = false;
-                    self.ws.recording_undo_said = false;
-                    self.ws.recording_shared_said.clear();
-                    self.ws.recording_key_said = false;
-                    self.ws.recording_paste_said = false;
-                    self.ws.record_name.clear();
-                    return Ok(json!({"recording": true, "steps": 0}));
+            "ui.taskRecord" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ws.recording.is_some()
+                    && let Some(tool) = crate::exportjob::recorded_running_name(self)
+                {
+                    return Err(crate::i18n::fmt(
+                        "{tool} is still running: wait for it, or cancel it, before stopping recording.",
+                        &[("tool", tl_raw!(tool))],
+                    ));
                 }
-                Some(steps) if steps.is_empty() => {
-                    self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
-                    return Ok(json!({"recording": false, "steps": 0}));
-                }
-                Some(steps) => {
-                    let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Recorded Task");
-                    let n = steps.len();
-                    let r = match self.session.run("task.new", &json!({"name": name, "steps": &steps})) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // The exercise stays recorded: stopping again tries again.
-                            self.ws.recording = Some(steps);
-                            return Err(e);
-                        }
-                    };
-                    if let Some(task) = r.get("task").and_then(Value::as_str) {
-                        self.ws.task = task.to_string();
-                        self.ws.task_step = 0;
-                        self.ws.task_edit = None;
-                        self.ws.task_editing = true;
+                match self.ws.recording.take() {
+                    None => {
+                        self.ws.recording = Some(Vec::new());
+                        self.ws.recording_full = false;
+                        self.ws.recording_undo_said = false;
+                        self.ws.recording_shared_said.clear();
+                        self.ws.recording_key_said = false;
+                        self.ws.recording_paste_said = false;
+                        self.ws.record_name.clear();
+                        return Ok(json!({"recording": true, "steps": 0}));
                     }
-                    self.ui.open_right(RightPane::Tasks);
-                    return Ok(json!({"recording": false, "steps": n, "task": r.get("task")}));
+                    Some(steps) if steps.is_empty() => {
+                        self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
+                        return Ok(json!({"recording": false, "steps": 0}));
+                    }
+                    Some(steps) => {
+                        let name =
+                            p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Recorded Task");
+                        let n = steps.len();
+                        let r = match self.session.run("task.new", &json!({"name": name, "steps": &steps})) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                // The exercise stays recorded: stopping again tries again.
+                                self.ws.recording = Some(steps);
+                                return Err(e);
+                            }
+                        };
+                        if let Some(task) = r.get("task").and_then(Value::as_str) {
+                            self.ws.task = task.to_string();
+                            self.ws.task_step = 0;
+                            self.ws.task_edit = None;
+                            self.ws.task_editing = true;
+                        }
+                        self.ui.open_right(RightPane::Tasks);
+                        return Ok(json!({"recording": false, "steps": n, "task": r.get("task")}));
+                    }
                 }
-            },
+            }
             "ui.pane.jobs" => toggle_right(&mut self.ui, RightPane::Jobs),
             "ui.pane.profile" => toggle_right(&mut self.ui, RightPane::Profile),
             "ui.pane.timeSeries" => toggle_right(&mut self.ui, RightPane::TimeSeries),

@@ -59,6 +59,12 @@ pub fn idle(app: &RustGisApp) -> Result<(), String> {
     Ok(())
 }
 
+/// Name of a running background export/share whose completion will append a step to the active
+/// task recording, if any.
+pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    app.export_job.as_ref().filter(|j| j.table_step.is_some()).map(|j| j.name)
+}
+
 /// Refuses a save while an export or another save runs (one at a time). A read or table edit
 /// still to land doesn't hold it: a save writes the project as it is now, and what lands after
 /// is a change not saved yet.
