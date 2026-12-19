@@ -132,7 +132,9 @@ mod tests {
         let mut s = crate::Session::new(crate::Project::default());
         let err = s.run("map.zoomToLayer", &json!({"layer": "Cities"})).unwrap_err();
         assert_eq!(ErrorCode::from_message(&err), Some(ErrorCode::UnknownCommand), "{err}");
-        assert!(err.contains("unknown command 'map.zoomToLayer'; did you mean layer.zoomTo {layer?}, "), "{err}");
+        // The keys follow the first id only (a third suggestion, from a word only a label had,
+        // no longer counts).
+        assert!(err.contains("unknown command 'map.zoomToLayer'; did you mean layer.zoomTo {layer?} or "), "{err}");
         for (invented, real) in [("tool.run", "gp.run"), ("layout.delete", "layout.remove"), ("layer.zomTo", "layer.zoomTo")] {
             let err = s.run(invented, &json!({})).unwrap_err();
             assert!(err.contains(&format!("did you mean {real}")), "{invented}: {err}");
@@ -198,6 +200,11 @@ mod tests {
             // `layers` restates the namespace, so `layer.copy` ("Copy Layers") shares nothing.
             ("layer.listLayers", None),
             ("layer.listLyaers", None),
+            // `projection` starts with the namespace but doesn't restate it.
+            ("project.projection", Some("map.projection")),
+            // `style` is `symbology`, an id word; `map.setTheme` has it only in its label ("Set
+            // Basemap Style"), which isn't enough.
+            ("tool.styleLayer", Some("layer.symbol*")),
         ];
         let s = crate::Session::new(crate::Project::default());
         let mut wrong = Vec::new();
@@ -215,6 +222,7 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert!(!s.command_suggestions("layer.delete").contains("layer.select"));
+        assert!(!s.command_suggestions("tool.styleLayer").contains("map.setTheme"));
         let labels = s.command_suggestions("layer.showLabels");
         assert!(!labels.contains("layer.visibility") && !labels.contains("labels.move"), "{labels}");
     }

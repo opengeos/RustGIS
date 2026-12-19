@@ -11,7 +11,8 @@
 //! A near spelling whose first word is another known verb (`layout.close` for `layout.clone`) is
 //! another command, not a typo; a first word that is no known verb (`zom`) may be a misspelt one,
 //! so it can still be a typo.
-//! A candidate is suggested only when it shares a word other than the given namespace, or is such
+//! A candidate is suggested only when its id shares a word other than the given namespace (a
+//! word only its label has adds to the score but isn't enough), or is such
 //! a typo, or shares the verb and names nothing the given id doesn't, with either the namespace
 //! (`layer.delete` → `layer.remove`) or a label that holds every given word (`tool.run` →
 //! `gp.run`, "Run Tool"). One that shares only the namespace (`layer.*`) never is, and when
@@ -258,10 +259,13 @@ fn score(given: &Name, cand: &Name, label: &[String]) -> Option<(i64, bool)> {
         }
     }
     // Each word pairs with at most one word of the candidate's id, as many pairs as can be made.
-    let cand_words: Vec<&String> = cand.words().collect();
-    // A noun that only restates the given namespace (`layer.listLayers`) counts as the namespace
-    // below, never as a shared word.
-    let nouns: Vec<String> = given.nouns.iter().filter(|w| !given.space.iter().any(|s| near(s, w))).cloned().collect();
+    // A namespace word pairs only with the same word or a typo of it, not a longer word it starts
+    // (`projection` isn't `project.*`).
+    let cand_words: Vec<(&String, bool)> =
+        cand.space.iter().map(|w| (w, true)).chain(cand.nouns.iter().chain(&cand.verb).map(|w| (w, false))).collect();
+    // A noun that only restates the given namespace (`layer.listLayers`, or misspelt,
+    // `layer.listLyaers`) counts as the namespace below, never as a shared word.
+    let nouns: Vec<String> = given.nouns.iter().filter(|w| !given.space.iter().any(|s| same(s, w))).cloned().collect();
     let paired = pair(&nouns, &cand_words);
     let mut noun = false;
     for (word, paired) in nouns.iter().zip(&paired) {
@@ -269,8 +273,9 @@ fn score(given: &Name, cand: &Name, label: &[String]) -> Option<(i64, bool)> {
             score += 60;
             noun = true;
         } else if in_label(word) {
+            // Counts toward the score, never toward the floor: a label's words are broad
+            // ("Set Basemap Style" for `tool.styleLayer`).
             score += 25;
-            noun = true;
         }
     }
     // The namespace counts toward the score, never toward the floor by itself.
@@ -317,9 +322,10 @@ fn score(given: &Name, cand: &Name, label: &[String]) -> Option<(i64, bool)> {
 
 /// Which of `given` pair with a word of `cand`, the same word or one a typo away, as many pairs
 /// as can be made: a word that could pair with either of two leaves the one a later word needs.
-fn pair(given: &[String], cand: &[&String]) -> Vec<bool> {
+fn pair(given: &[String], cand: &[(&String, bool)]) -> Vec<bool> {
+    let fits = |g: &String, (w, strict): &(&String, bool)| if *strict { same(g, w) } else { near(g, w) };
     let edges: Vec<Vec<usize>> =
-        given.iter().map(|g| cand.iter().enumerate().filter(|(_, w)| near(g, w)).map(|(i, _)| i).collect()).collect();
+        given.iter().map(|g| cand.iter().enumerate().filter(|(_, w)| fits(g, w)).map(|(i, _)| i).collect()).collect();
     let mut owner: Vec<Option<usize>> = vec![None; cand.len()];
     let mut paired = vec![false; given.len()];
     for (g, p) in paired.iter_mut().enumerate() {
@@ -349,6 +355,12 @@ fn augment(g: usize, edges: &[Vec<usize>], owner: &mut [Option<usize>], seen: &m
         }
     }
     false
+}
+
+/// Whether two words are the same or one edit apart (both four letters or more), not one the
+/// start of the other as in [`near`].
+fn same(a: &str, b: &str) -> bool {
+    a == b || (a.chars().count().min(b.chars().count()) >= 4 && edit_distance(a, b) <= 1)
 }
 
 /// Whether two words are the same or differ by a typo: one edit apart, or one the start of the
@@ -485,6 +497,12 @@ mod tests {
     fn a_noun_restating_the_namespace_is_not_a_shared_word() {
         assert!(closest("layer.listLayers", [("layer.copy", "Copy Layers")], 3).is_empty());
         assert!(closest("layer.listLyaers", [("layer.copy", "Copy Layers")], 3).is_empty(), "misspelt, it still restates it");
+        assert_eq!(
+            closest("project.projection", [("map.projection", "Projection")], 3),
+            ["map.projection"],
+            "a longer word isn't the namespace"
+        );
+        assert!(closest("tool.styleLayer", [("map.setTheme", "Set Basemap Style")], 3).is_empty(), "a word only the label has");
     }
 
     /// The meaning of the verb comes before spelling: `clone` is `copy`, and `close` one letter
@@ -530,7 +548,7 @@ mod tests {
     fn competing_word_matches_find_the_maximum_pairing() {
         let given = ["layer".to_string(), "layerz".to_string()];
         let (layers, layed) = ("layers".to_string(), "layed".to_string());
-        assert_eq!(pair(&given, &[&layers, &layed]), [true, true]);
+        assert_eq!(pair(&given, &[(&layers, false), (&layed, false)]), [true, true]);
         let candidates = [("qq.layers", ""), ("qq.layersLayed", "")];
         assert_eq!(closest("zz.layerLayerz", candidates, 2).first(), Some(&"qq.layersLayed"));
         let exact_tie = [("qq.layers", ""), ("qq.layer", "")];
