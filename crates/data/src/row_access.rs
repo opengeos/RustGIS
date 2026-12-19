@@ -607,6 +607,12 @@ impl Features {
         t.extend(rows, &mut copy);
     }
 
+    /// What appending a read batch decodes while it is still held: the encoded columns of an
+    /// unfinished last part.
+    pub(crate) fn encoded_tail_bytes(&self) -> usize {
+        self.table.encoded_tail_bytes()
+    }
+
     /// Appends rows to a fresh reader-owned table, propagating allocation failures, typing numbers
     /// within `scratch` bytes (if given). A reader discards the table if allocation fails.
     pub(crate) fn try_extend_read(

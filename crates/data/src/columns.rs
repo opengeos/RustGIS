@@ -122,6 +122,15 @@ struct Packed {
     ends: Vec<u32>,
 }
 
+impl Packed {
+    /// Row `i`'s text, whether or not its bit is set: a Null written over a row leaves it here.
+    fn row(&self, i: usize) -> Option<&str> {
+        let end = *self.ends.get(i)? as usize;
+        let start = i.checked_sub(1).and_then(|j| self.ends.get(j)).map_or(0, |&s| s as usize);
+        Some(self.text.get(start..end).unwrap_or_default())
+    }
+}
+
 /// What type a chunk's values all have, if they have one ([`chunk_kind`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -268,11 +277,7 @@ impl Typed {
         let v = match &self.nums {
             Nums::Int(v) => ValueRef::Int(*v.get(i)?),
             Nums::Float(v) => ValueRef::Float(*v.get(i)?),
-            Nums::Text(p) => {
-                let end = *p.ends.get(i)? as usize;
-                let start = i.checked_sub(1).and_then(|j| p.ends.get(j)).map_or(0, |&s| s as usize);
-                ValueRef::Text(p.text.get(start..end).unwrap_or_default())
-            }
+            Nums::Text(p) => ValueRef::Text(p.row(i)?),
         };
         Some(if self.is_set(i) { v } else { ValueRef::Null })
     }
@@ -283,12 +288,11 @@ impl Typed {
 
     /// What row `i` keeps: its number, or its text and end (and on the first row, the box that
     /// holds them), and the chunk's bits a word at a time on every 64th row when it has an empty
-    /// row.
+    /// row. A Null row's text counts: it stays in the buffer until the chunk is next packed.
     fn kept_bytes(&self, i: usize) -> usize {
         let bits = if !self.set.is_empty() && i.is_multiple_of(64) { size_of::<u64>() } else { 0 };
-        let value = match (&self.nums, self.value(i)) {
-            (Nums::Text(_), Some(ValueRef::Text(s))) => size_of::<u32>().saturating_add(s.len()),
-            (Nums::Text(_), _) => size_of::<u32>(),
+        let value = match &self.nums {
+            Nums::Text(p) => size_of::<u32>().saturating_add(p.row(i).map_or(0, str::len)),
             _ => size_of::<i64>(),
         };
         let boxed = if i == 0 && matches!(self.nums, Nums::Text(_)) { size_of::<Packed>() } else { 0 };
@@ -463,8 +467,8 @@ impl Col {
 
     /// Stores `values` in the smallest of three ways that fits `budget` scratch bytes (if given):
     /// dictionary-encoded, as numbers or packed text ([`Typed`]) when they all have one of those
-    /// types or are Null, or as they are. Falls back cleanly to the values on high cardinality, allocation failure,
-    /// or a tight budget.
+    /// types or are Null, or as they are. Falls back cleanly to the values on high cardinality,
+    /// allocation failure, or a tight budget.
     pub(crate) fn try_from_values(values: Vec<Value>, budget: Option<usize>) -> Col {
         let len = values.len();
         if len < DICT_MIN_ROWS {
@@ -591,8 +595,8 @@ impl Col {
         Ok(Col::dense(reserved(n)?))
     }
 
-    /// Whether the column is kept other than as values (dictionary-encoded, typed or packed), so an edit
-    /// that adds, removes or moves rows decodes it first.
+    /// Whether the column is kept other than as values (dictionary-encoded, typed or packed), so an
+    /// edit that adds, removes or moves rows decodes it first.
     pub(crate) fn is_encoded(&self) -> bool {
         self.dict.is_some() || self.typed.is_some()
     }
@@ -1453,6 +1457,15 @@ impl Table {
         &self.parts
     }
 
+    /// What the encoded (typed or packed) columns of an unfinished last part hold: a read that
+    /// appends to that part decodes them while they are still held ([`Table::try_extend_read`]).
+    pub(crate) fn encoded_tail_bytes(&self) -> usize {
+        self.parts
+            .last()
+            .filter(|p| p.len() < PART)
+            .map_or(0, |p| p.cols.iter().filter(|c| c.is_encoded()).fold(0usize, |n, c| n.saturating_add(c.bytes())))
+    }
+
     /// The part row `row` is in and where in it, if there is a row `row`.
     #[inline]
     pub(crate) fn locate(&self, row: usize) -> Option<(usize, usize)> {
@@ -2261,11 +2274,12 @@ fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usi
         }
         Err(shared) => {
             let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
-            let kept = || (0..shared.len()).filter(|&i| is_kept(i)).filter_map(|i| shared.stored(i));
+            let kept = || (0..shared.len()).filter(|&i| is_kept(i));
             let bytes = allocation_block(count.saturating_mul(size_of::<Value>()));
-            copy(kept().fold(bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block))));
+            // Measured where the text is kept: packed text is copied only for the output.
+            copy(kept().fold(bytes, |n, i| n.saturating_add(shared.heap_bytes_at(i, &allocation_block))));
             let mut out = Vec::with_capacity(count);
-            out.extend(kept().map(Cow::into_owned));
+            out.extend(kept().filter_map(|i| shared.cloned(i)));
             out
         }
     }
@@ -3017,10 +3031,13 @@ mod tests {
         assert_eq!(t.set_value(PART + 2, 0, Value::Null, &mut |_| {}), Some(text_at(PART + 2)));
         assert!(t.parts()[1].cols[0].is_typed());
         assert_eq!(t.parts()[1].cols[0].value(2), Some(ValueRef::Null));
+        // The Null row's text is still held, and still counted in the row's share.
+        let col = &t.parts()[1].cols[0];
+        assert_eq!((0..PART).map(|i| col.kept_bytes(i)).sum::<usize>(), col.bytes());
         // Other text keeps that chunk as values from then on, its rows unmoved.
         let mut copied = 0;
         assert_eq!(t.set_value(PART + 3, 0, Value::Text("ünïcode".into()), &mut |n| copied += n), Some(text_at(PART + 3)));
-        assert_eq!(copied, 0, "the chunk was already copied from the snapshot by the Null");
+        assert_eq!(copied, 0, "the Null write made the chunk this table's own, so it is decoded in place");
         let typed: Vec<bool> = t.parts().iter().map(|p| p.cols[0].is_typed()).collect();
         assert_eq!(typed, [true, false, true]);
         assert!(Arc::ptr_eq(&t.parts()[0].cols[0], &snapshot.parts()[0].cols[0]), "the other chunks stay shared");
