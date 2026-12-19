@@ -37781,6 +37781,103 @@ fn session_log_records_input_fingerprints_and_version() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A DuckDB file's add is read off the frame on the desktop (#4605): `layer.addDatabase` names it
+/// for the read queue, and what the read converted lands as the inline add would: a table that
+/// converted added as a layer, an empty one left out and counted, one that failed said with its
+/// name, and the tables past the cap given in the result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
+    use crate::cmd::layer::{ConvertedFile, land_file_tables, reads_database_ahead};
+    use rustgis_data::source::{Family, duckdb};
+    assert!(reads_database_ahead(&json!({"database": "/tmp/a.duckdb"})));
+    assert!(reads_database_ahead(&json!({"database": "postgres:host=db dbname=gis"})));
+    assert!(!reads_database_ahead(&json!({"database": "mysql://me@db:3306/gis"})));
+    assert!(!reads_database_ahead(&json!({"database": " "})));
+    let dir = std::env::temp_dir().join(format!("rustgis-duckdb-ahead-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let database = dir.join("source.duckdb");
+    std::fs::write(&database, b"source identity").unwrap();
+    let cache = dir.join("cities.parquet");
+    let mut s = world();
+    rustgis_data::io::write_path(&s.map().layer_by_name("Cities").unwrap().dataset, &cache).unwrap();
+    let table = |name: &str| duckdb::Table { schema: "main".into(), name: name.into() };
+    let out = duckdb::Output {
+        parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
+        skipped: 0,
+        other_family: 0,
+    };
+    let converted = ConvertedFile {
+        stamp: None,
+        total: 66,
+        skipped: vec!["late1".into(), "late2".into()],
+        converted: vec![
+            (table("cities"), Ok(out)),
+            (table("blank"), Err(rustgis_data::DataError::Format(duckdb::NO_ROWS.into()))),
+            (table("broken"), Err(rustgis_data::DataError::Format("bad geometry".into()))),
+        ],
+    };
+    let before = s.map().layers.len();
+    let notices = s.notices.len();
+    let db = duckdb::Database::File(database.clone());
+    let out = land_file_tables(&mut s, &json!({"database": database}), &db, converted).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1, "the converted table is added");
+    assert_eq!((out["tables"].clone(), out["skippedCount"].clone()), (json!(66), json!(2)));
+    let said: Vec<String> = s.notices[notices..].iter().map(|n| n.text.clone()).collect();
+    let path = database.display().to_string();
+    assert!(said.iter().any(|t| t.contains(&format!("{path}: broken")) && t.contains("bad geometry")), "{said:?}");
+    assert!(said.iter().any(|t| t == &format!("{path}: 1 empty tables were left out")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("added the first 64 of 66 tables")), "{said:?}");
+    assert!(!said.iter().any(|t| t.contains("blank")), "an empty table isn't named: {said:?}");
+    // A file changed between converting its tables and adding them: refused, nothing added.
+    let changed = ConvertedFile { stamp: Some([None, None]), total: 1, skipped: Vec::new(), converted: Vec::new() };
+    let layers = s.map().layers.len();
+    let e = land_file_tables(&mut s, &json!({"database": database}), &db, changed).unwrap_err();
+    assert_eq!(e, format!("{path} changed while its tables were converted: add it again"));
+    assert_eq!(s.map().layers.len(), layers);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Add Data with a DuckDB file converts its tables on the desktop's read thread too, as Add Data
+/// From Database does (#4605): the read is placed by its key, and the add lands what it converted
+/// rather than converting again where the command runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_data_lands_a_duckdb_files_tables_converted_ahead() {
+    use crate::cmd::layer::{ConvertedFile, add_data_ahead, duckdb_data_key};
+    use rustgis_data::source::{Family, duckdb};
+    let dir = std::env::temp_dir().join(format!("rustgis-adddata-duckdb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let database = dir.join("source.duckdb");
+    std::fs::write(&database, b"source identity").unwrap();
+    let cache = dir.join("cities.parquet");
+    let mut s = world();
+    rustgis_data::io::write_path(&s.map().layer_by_name("Cities").unwrap().dataset, &cache).unwrap();
+    let path = database.display().to_string();
+    let p = json!({"path": path, "layer": "cities"});
+    let work = add_data_ahead(&p, false).expect("a DuckDB file is converted ahead");
+    assert_eq!(work.key(), duckdb_data_key(&path, &p), "taken by the key add_data takes it by");
+    // One the command refuses isn't converted: `fields`, or `columns`, are for Parquet files.
+    assert!(add_data_ahead(&json!({"path": path, "fields": ["name"]}), false).is_none());
+    assert!(add_data_ahead(&json!({"path": path, "columns": ["name"]}), false).is_none());
+    let out = duckdb::Output {
+        parts: vec![duckdb::Part { path: cache.clone(), family: Family::Points, count: 1, zm_dropped: 0 }],
+        skipped: 0,
+        other_family: 0,
+    };
+    let table = duckdb::Table { schema: "main".into(), name: "cities".into() };
+    let converted: Result<ConvertedFile, String> =
+        Ok(ConvertedFile { stamp: None, total: 1, skipped: Vec::new(), converted: vec![(table, Ok(out))] });
+    let before = s.map().layers.len();
+    let r = crate::cmd::reads::taking(&mut s, &duckdb_data_key(&path, &p), converted, |s| s.run("layer.addData", &p)).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1, "{r}");
+    // A conversion that failed ahead is the add's error, not a second try.
+    let failed: Result<ConvertedFile, String> = Err(format!("{path}: no such table"));
+    let e = crate::cmd::reads::taking(&mut s, &duckdb_data_key(&path, &p), failed, |s| s.run("layer.addData", &p)).unwrap_err();
+    assert_eq!(e, format!("{path}: no such table"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// DuckDB cache payloads never become inputs, including retained and restored streamed reads.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

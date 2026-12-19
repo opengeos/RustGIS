@@ -606,6 +606,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
         (true, "service.layers") => tl_raw!("List Service Layers"),
+        (true, "info.fileLayers") => tl_raw!("List Layers in File"),
         (true, "edit.previewShapeConversion") => tl_raw!("Preview Shape Conversion"),
         (true, "raster.imageGrid") => tl_raw!("Original Image Grid"),
         (true, "source.syncState") => tl_raw!("Source File State"),
@@ -1448,7 +1449,8 @@ mod tests {
     }
 
     /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
-    /// on the frame; other databases are added where the command runs.
+    /// on the frame, and a DuckDB file's tables are converted there (#4605); MySQL, MariaDB and
+    /// SQL Server are added where the command runs.
     #[test]
     fn a_postgis_database_is_added_off_the_frame() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -1458,6 +1460,15 @@ mod tests {
         assert!(app.reads.job.is_some(), "read on a thread of its own");
         landed(&mut app, 60);
         assert!(app.session.map().layers.is_empty());
+        // A DuckDB file that isn't there: converted on the read thread, so it fails after the
+        // command has returned, as the PostGIS read above does.
+        let missing = std::env::temp_dir().join(format!("rustgis-missing-{}.duckdb", std::process::id()));
+        app.run("layer.addDatabase", json!({"database": missing})).unwrap();
+        assert!(app.reads.job.is_some(), "converted on a thread of its own");
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty());
+        let named = missing.display().to_string();
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(&named)), "said: {:?}", app.session.notices.last());
         assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
         assert!(app.reads.job.is_none());
         // A read whose thread can't start isn't made on the frame instead: refused, to retry,
