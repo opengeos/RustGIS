@@ -431,7 +431,7 @@ anywhere (`"qgisStyle": false` leaves the style unread). A save that would repla
 existing file asks. The standalone server can't ask for approval, so it returns an error
 wherever the level still requires it. The error says what held the call back and what lets it
 run. At Full access it names the file when RustGIS can identify it (not, for example, a raster
-in a folder of more than 10,000 entries). It can start a new project or load the sample in its own
+or Shapefile in a folder of more than 10,000 entries). It can start a new project or load the sample in its own
 session at any level. Use the desktop relay to approve requests to replace the open desktop project.
 
 The older standalone `--yes` option still works. It grants file, network and plugin access in a

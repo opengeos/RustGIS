@@ -3064,9 +3064,9 @@ fn read_file_places(path: &Path) -> Result<Vec<std::path::PathBuf>, super::Unlis
     if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
         Ok(vec![path.to_path_buf()])
     } else if native_raster(path) {
-        raster_file_places(path, RASTER_FOLDER_LISTED)
+        raster_file_places(path, FOLDER_LISTED)
     } else {
-        super::whole::direct_file_places(path).ok_or(super::Unlisted::Unknown)
+        super::whole::direct_file_places(path)
     }
 }
 
@@ -3078,8 +3078,9 @@ fn native_raster(path: &Path) -> bool {
         .is_some_and(|ext| rustgis_data::raster::READ_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// The most entries of a raster's folder [`raster_file_places`] looks through.
-const RASTER_FOLDER_LISTED: usize = 10_000;
+/// The most entries of a file's folder looked through for its companion files: a raster's
+/// ([`raster_file_places`]) and a Shapefile's (`whole::direct_file_places`).
+pub(super) const FOLDER_LISTED: usize = 10_000;
 
 /// The files a native raster read opens: the raster and the files of its base name beside it, in
 /// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`) (#3985). Only
@@ -12996,12 +12997,16 @@ mod tests {
         std::fs::write(&tif, "x").unwrap();
         std::fs::write(dir.join("dem.qml"), "<qgis/>").unwrap();
         // Folders, not files: the entries count, and folders are quicker to make.
-        for i in 0..super::RASTER_FOLDER_LISTED {
+        for i in 0..super::FOLDER_LISTED {
             std::fs::create_dir(dir.join(format!("d{i}"))).unwrap();
         }
         let s = Session::new(crate::Project::default());
         let inputs = super::add_data_inputs(&s.input_context(), &json!({"path": tif})).unwrap();
         assert_eq!(inputs.unlisted, crate::cmd::Unlisted::LargeFolder(dir.clone()));
+        // A Shapefile's parts in such a folder aren't listed either, for the same reason.
+        let shp = dir.join("roads.shp");
+        std::fs::write(&shp, "x").unwrap();
+        assert_eq!(super::read_file_places(&shp), Err(crate::cmd::Unlisted::LargeFolder(dir.clone())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

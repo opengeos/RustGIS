@@ -17,6 +17,22 @@ fn assistant(id: u64) -> (Scope, Arc<Live>) {
     let live = Arc::new(Live(AtomicBool::new(true)));
     (Scope::assistant(id, live.clone()), live)
 }
+/// A new folder of its own under the system's temporary folder, removed however the test ends.
+struct TempFolder(std::path::PathBuf);
+impl TempFolder {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("rustgis-policy-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn outside_agent(level: AssistantAccess) -> Scope {
     Scope::agent(AgentAccess::Level(level), true, "outside", Some("outside".into()), Arc::new(Live(AtomicBool::new(true))))
 }
@@ -3326,9 +3342,8 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
     // as the file would be, each checked by itself.
     #[cfg(unix)]
     {
-        let dir = std::env::temp_dir().join(format!("rustgis-policy-protected-parts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let folder = TempFolder::new("protected-parts");
+        let dir = &folder.0;
         let shp = dir.join("cities.shp");
         s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
         let dbf = protected.join("cities.dbf");
@@ -3348,7 +3363,6 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
         // Without the style, the file beside it runs.
         let call = Call::command("layer.addData", json!({"path": geojson, "qgisStyle": false}));
         s.run_scoped(outside_agent(AssistantAccess::Full), &call).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4026,8 +4040,8 @@ fn permission_policy_line_layer_binds_existing_layer_and_model_wires() {
 #[test]
 fn permission_policy_full_access_reads_no_picture_file_a_style_beside_the_file_names() {
     let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
-    let dir = std::env::temp_dir().join(format!("rustgis-policy-style-pictures-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let folder = TempFolder::new("style-pictures");
+    let dir = &folder.0;
     for sub in ["qml", "data"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
@@ -4047,5 +4061,9 @@ fn permission_policy_full_access_reads_no_picture_file_a_style_beside_the_file_n
     assert!(agents.contains("sites.qml") && agents.contains(unread), "{agents}");
     let users = s.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
     assert!(users.contains("sites.qml") && !users.contains(unread), "{users}");
-    let _ = std::fs::remove_dir_all(&dir);
+    // Approved at Ask, the add reads what was listed: the style is applied, its picture file isn't read.
+    let ask = assistant(35693).0;
+    let permit = pending(&s, &ask, &call).allow();
+    let approved = s.run_permitted(ask, permit, &call).unwrap().to_string();
+    assert!(approved.contains("sites.qml") && approved.contains(unread), "{approved}");
 }

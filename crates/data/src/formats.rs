@@ -38,12 +38,15 @@ pub enum LinkedFiles {
 
 /// The files a read of the Shapefile at `path` opens: the `.shp` as given and as its folder
 /// spells it, and every entry its folder has for its `.shx`, `.dbf`, `.prj` and `.cpg`, in any
-/// case, found as its readers find them. Its spatial indexes aren't read, and a `.cst` is only
-/// looked for, not opened. Every one is named the `.shp`'s base name and a dot, beside it, so a
-/// run's open guard checks each again as it is opened ([`crate::open_guard`]), one made after
-/// this listing too. Bounded as the readers' own listing is.
-pub fn shapefile_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let parts = crate::sidecar::Sidecars::shapefile(path);
+/// case, found as its readers find them. Its spatial indexes and `.cst` aren't listed: they
+/// aren't read. Every one is named the `.shp`'s base name and a dot, beside it, so a run's open
+/// guard checks each again as it is opened ([`crate::open_guard`]), one made after this listing
+/// too. `None` when its folder holds more than `max` entries: it reads at most that many names.
+pub fn shapefile_files(path: &std::path::Path, max: usize) -> Option<Vec<std::path::PathBuf>> {
+    let (parts, past) = crate::sidecar::Sidecars::shapefile_within(path, max);
+    if past {
+        return None;
+    }
     let mut files = vec![path.to_path_buf()];
     let found = std::iter::once(parts.file()).chain(crate::sidecar::SHAPEFILE_COMPANIONS.iter().flat_map(|ext| parts.spellings(ext)));
     for file in found {
@@ -51,7 +54,7 @@ pub fn shapefile_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
             files.push(file.to_path_buf());
         }
     }
-    files
+    Some(files)
 }
 
 /// Where RustGIS offers a vector writer.
@@ -504,7 +507,7 @@ mod shapefile_files_tests {
         for name in ["roads.shp", "roads.SHX", "roads.dbf", "Roads.prj", "roads.qix", "roads.qml", "rivers.dbf"] {
             std::fs::write(at(name), b"").unwrap();
         }
-        let files = shapefile_files(&at("roads.shp"));
+        let files = shapefile_files(&at("roads.shp"), 10).unwrap();
         let ignores_case = at("ROADS.SHP").exists();
         for listed in ["roads.shp", "roads.SHX", "roads.dbf"] {
             assert!(files.contains(&at(listed)), "{listed}: {files:?}");
@@ -516,5 +519,7 @@ mod shapefile_files_tests {
             assert!(!files.contains(&at(unread)), "{unread}: {files:?}");
         }
         assert!(matches!(by_extension("shp").map(|f| f.linked_files), Some(LinkedFiles::Shapefile)));
+        // Seven entries: past a limit of six, nothing is listed.
+        assert_eq!(shapefile_files(&at("roads.shp"), 6), None);
     }
 }

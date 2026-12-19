@@ -786,7 +786,7 @@ pub enum Unlisted {
     Unchecked(std::path::PathBuf),
     /// The call itself is refused, for this reason.
     Refused(String),
-    /// A raster's companion files weren't listed: its folder has more entries than RustGIS looks through.
+    /// A raster's or Shapefile's companion files weren't listed: its folder has more entries than RustGIS looks through.
     LargeFolder(std::path::PathBuf),
 }
 

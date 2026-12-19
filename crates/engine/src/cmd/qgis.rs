@@ -3244,8 +3244,12 @@ pub(crate) fn with_style_text(s: &mut Session, p: &Value, add: impl FnOnce(&mut 
 
 /// Reads the style beside `path` ([`style_beside`]), when there is one. In a run under an open
 /// guard (a call whose files were listed and checked before it ran: an Assistant's, an agent's or
-/// a plugin's) only the images embedded in the style are read: the files it names may be anywhere,
-/// and aren't among those listed (`layer.addData`'s inputs list the style itself).
+/// a plugin's, at any access level) only the images embedded in the style are read: the files it
+/// names may be anywhere, and aren't among those listed (`layer.addData`'s inputs list the style
+/// itself). That holds for a call the user approved at Ask too: what they approved is the files
+/// listed, so a run reads no other, and each picture left unread is noted. A call the user
+/// approved for a file in RustGIS's own folders, or whose folders couldn't be listed, runs with no
+/// guard (`policy::decide::open_guard`), and reads them as the user's own add does.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     let qml = style_beside(path)?;

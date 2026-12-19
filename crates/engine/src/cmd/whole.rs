@@ -203,20 +203,26 @@ pub(super) fn file_places(l: &Layer) -> Option<Vec<std::path::PathBuf>> {
         if rustgis_data::source::is_remote_name(path) {
             return Some(Vec::new());
         }
-        return direct_file_places(std::path::Path::new(path));
+        return direct_file_places(std::path::Path::new(path)).ok();
     }
     source.embedded.as_ref().map(|_| Vec::new())
 }
 
-/// Readers with a single file or a fixed set of companion paths.
-pub(super) fn direct_file_places(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+/// Readers with a single file or a fixed set of companion paths, or why they can't be listed: a
+/// Shapefile in a folder of more than [`super::layer::FOLDER_LISTED`] entries
+/// ([`super::Unlisted::LargeFolder`]), any other reader ([`super::Unlisted::Unknown`]).
+pub(super) fn direct_file_places(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
     use rustgis_data::formats::{LinkedFiles, by_extension};
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match by_extension(&ext)?.linked_files {
-        LinkedFiles::Single => Some(vec![path.to_path_buf()]),
-        LinkedFiles::GeoPackage => Some(super::gpkg::file_places(path)),
-        LinkedFiles::Shapefile => Some(rustgis_data::formats::shapefile_files(path)),
-        LinkedFiles::Unbound => None,
+    let unknown = super::Unlisted::Unknown;
+    let ext = path.extension().and_then(|ext| ext.to_str()).ok_or(unknown.clone())?.to_ascii_lowercase();
+    match by_extension(&ext).ok_or(unknown.clone())?.linked_files {
+        LinkedFiles::Single => Ok(vec![path.to_path_buf()]),
+        LinkedFiles::GeoPackage => Ok(super::gpkg::file_places(path)),
+        LinkedFiles::Shapefile => rustgis_data::formats::shapefile_files(path, super::layer::FOLDER_LISTED).ok_or_else(|| {
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            super::Unlisted::LargeFolder(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
+        }),
+        LinkedFiles::Unbound => Err(unknown),
     }
 }
 

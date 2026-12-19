@@ -383,7 +383,7 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
         }
         Why::Files(Held::Unlisted(Unlisted::Refused(refused))) => refused.clone(),
         Why::Files(Held::Unlisted(Unlisted::LargeFolder(dir))) => format!(
-            "{} has too many entries for RustGIS to list a raster's companion files (world file, .aux.xml, .prj) before it runs; move the raster and its companion files to a smaller folder, or {yourself}",
+            "{} has too many entries for RustGIS to list a file's companion files (a raster's world file, .aux.xml and .prj, a Shapefile's .shx, .dbf and .prj) before it runs; move the file and its companion files to a smaller folder, or {yourself}",
             dir.display()
         ),
         Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown)) => {
@@ -527,7 +527,7 @@ mod tests {
             (Why::Files(Held::Unlisted(&replaces)), "dem.tif already exists and isn't the open project's file"),
             (Why::Files(Held::Unlisted(&unchecked)), "couldn't check C:/data/dem.tif against the open project's file"),
             (Why::Files(Held::Unlisted(&refused)), "this project hasn't been saved yet; use Save As (project.saveAs with a path)"),
-            (Why::Files(Held::Unlisted(&large)), "C:/data has too many entries for RustGIS to list a raster's companion files"),
+            (Why::Files(Held::Unlisted(&large)), "C:/data has too many entries for RustGIS to list a file's companion files"),
             (Why::Files(Held::UnknownRoots), "couldn't list its own settings and plugin folders"),
             (Why::Files(Held::Protected { path, with: false }), "C:/data/dem.tif is in, or links into, RustGIS's own settings"),
             (Why::Files(Held::Protected { path, with: true }), "a file it reads or writes with C:/data/dem.tif is in, or links into"),
