@@ -3181,16 +3181,20 @@ impl SourceLayer {
     fn take_open(&mut self, copy: &mut SourceLayer) {
         // An open both wait for lands in one slot, which the copy may have taken first.
         let landed = self.opening.as_ref().filter(|_| self.handle.is_none()).and_then(|slot| slot.lock().ok()?.clone());
+        let same_reader = matches!((&landed, &copy.handle), (Some(Ok(a)), Some(b)) if Arc::ptr_eq(a, b));
         let shared = match (&landed, &copy.handle) {
-            (Some(Ok(a)), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(Ok(_)), Some(_)) => same_reader,
             (Some(Err(e)), None) => copy.opening.is_none() && copy.error.as_ref() == Some(&e.message()),
             _ => false,
         };
         let unopened = self.handle.is_none() && self.opening.is_none() && self.error.is_none();
         if shared || (unopened && self.path == copy.path && self.table == copy.table) {
             self.opening = None;
-            // A conversion made again as it opened gave the copy the file it reads.
-            self.path.clone_from(&copy.path);
+            // A conversion made again as it opened gave the copy the file it reads: taken only
+            // from the copy holding the same reader, not one that failed alike.
+            if same_reader {
+                self.path.clone_from(&copy.path);
+            }
             self.handle.clone_from(&copy.handle);
             self.conversion_info.clone_from(&copy.conversion_info);
             self.conversion_fallback = copy.conversion_fallback.take();
