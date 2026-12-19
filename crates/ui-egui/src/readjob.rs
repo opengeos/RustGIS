@@ -1128,9 +1128,8 @@ pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
     {
         return Some(job.name);
     }
-    if app.reads.job.as_ref().is_some_and(|job| job.control.is_cancelled() && job.cancel_waiting) {
-        return None;
-    }
+    // Always inspect queued edits until they are actually discarded (a gone/cancelled front job
+    // may still allow later queued edits to run on landing).
     app.reads.waiting.iter().find_map(|asked| {
         app.records_command(asked.command, &asked.params).then(|| {
             asked

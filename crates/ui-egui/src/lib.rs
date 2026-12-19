@@ -5896,6 +5896,7 @@ impl RustGisApp {
     }
 
     /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
+    /// Keep aligned with the skip rules in [`Self::record_step`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn records_command(&self, id: &str, params: &Value) -> bool {
         if id.starts_with("ui.")
@@ -5915,6 +5916,12 @@ impl RustGisApp {
             return false;
         }
         if !self.session.registry.get(id).is_some_and(|c| c.mutates || id == "share.exportTable") {
+            return false;
+        }
+        if self.ui.landing_summary && matches!(id, "cube.trend" | "cube.reduce") {
+            return false;
+        }
+        if matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()) {
             return false;
         }
         let private_filter = id == "layer.addUrl" && params.get("where").is_some_and(rustgis_engine::sources::private_filter);

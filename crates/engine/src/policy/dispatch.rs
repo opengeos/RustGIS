@@ -209,8 +209,10 @@ impl Session {
         } else {
             params.as_object().cloned().ok_or("read parameters must be an object")?
         };
-        // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
-        // pins the resolved target; landing rechecks that these selectors still name it.
+        // Scoped image reads, previews, and geometry calculations retain the raw invocation that
+        // was approved. Their admitted owner pins the resolved target; landing rechecks that these
+        // selectors still name it (for `edit.calculateGeometry`, `geometry_calc::land_computed`
+        // re-resolves `s.layer_id(p)` and requires `id == c.plan.id && layer.instance_id() == c.instance`).
         let keeps_approved_selector =
             (matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral" | "edit.calculateGeometry")
                 || crate::cmd::surface::COMMANDS.contains(&command))

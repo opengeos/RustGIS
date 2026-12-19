@@ -2502,5 +2502,78 @@ mod tests {
             "terminal result delivered to transcript: {:?}",
             a.transcript
         );
+
+        // Renaming or shadowing the target layer before landing must refuse cleanly without
+        // writing to either layer (`geometry_calc::land_computed` re-resolves `layer`).
+        let mut ds2 = Dataset::new("Other", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds2.push(Some(Geometry::Point(Coord::new(30.0, 40.0))), vec![Cell::Text("Beta".into())]);
+        let id2 = s.map_mut().add_dataset(ds2);
+        let reply2 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "cg2",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({
+                                "command": "edit.calculateGeometry",
+                                "params": {
+                                    "layer": "Cities",
+                                    "field": "lat_y",
+                                    "create": true,
+                                    "property": "y",
+                                    "unit": "deg",
+                                    "scope": "all"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            a.receive(a.generation(), Ok(HttpResponse { status: 200, body: reply2.to_string().into_bytes(), headers: vec![] }), &mut s),
+            Step::Read
+        );
+        let ahead2 = a.take_read().expect("second pending read");
+        let done2 = ahead2.run(&rustgis_engine::analysis::control::Control::stoppable());
+        // Rename original Cities and rename Other -> Cities before landing.
+        s.map_mut().layer_mut(id).unwrap().name = "OldCities".into();
+        s.map_mut().layer_mut(id2).unwrap().name = "Cities".into();
+        let step2 = a.finish_read(a.generation(), done2, &mut s);
+        assert!(matches!(step2, Step::Send(_)), "{step2:?}");
+        assert!(s.map().layer(id).unwrap().dataset.field_index("lat_y").is_none(), "renamed original must stay untouched");
+        assert!(s.map().layer(id2).unwrap().dataset.field_index("lat_y").is_none(), "shadowing layer must stay untouched");
+
+        // A file-effect background read (`layer.addPhotos`) still requires approval before
+        // entering `Step::Read`.
+        let photos_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "ph1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": "layer.addPhotos", "params": {"folder": "/tmp"}}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            a.receive(
+                a.generation(),
+                Ok(HttpResponse { status: 200, body: photos_reply.to_string().into_bytes(), headers: vec![] }),
+                &mut s
+            ),
+            Step::Confirm,
+            "layer.addPhotos must still require approval before background dispatch"
+        );
     }
 }
